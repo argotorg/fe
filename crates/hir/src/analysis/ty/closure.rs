@@ -373,6 +373,9 @@ impl<'db> RegionWalk<'db> {
                     .for_each(|binding| self.expr(binding.value, region));
                 self.expr(*body, region);
             }
+            Expr::ItemQuote { holes, .. } => {
+                holes.iter().for_each(|(hole, _)| self.expr(*hole, region));
+            }
         }
     }
 

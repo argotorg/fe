@@ -1,33 +1,400 @@
+use salsa::SalsaValue;
+
 use crate::analysis::HirAnalysisDb;
+use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
+use crate::analysis::ty::corelib::{CtfeExternIntrinsic, ctfe_extern_intrinsic_kind};
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
+use crate::analysis::ty::effects::{EffectKeyKind, rows::RowExpansion};
 use crate::analysis::ty::trait_resolution::TraitSolveCx;
-use crate::analysis::ty::ty_check::{Callable, EffectParamSite, TypedBody};
-use crate::analysis::ty::ty_def::{BorrowKind, InvalidCause};
+use crate::analysis::ty::ty_check::{BodyOwner, Callable, EffectParamSite, TypedBody};
+use crate::analysis::ty::ty_def::{BorrowKind, InvalidCause, TyId};
 use crate::hir_def::{
-    Body, CallableDef, Cond, CondId, Expr, ExprId, Func, Partial, Pat, Stmt, StmtId,
+    Body, CallableDef, Cond, CondId, Expr, ExprId, Func, ItemKind, Partial, Pat, Stmt, StmtId,
+    scope_graph::ScopeId,
 };
-use crate::semantic::{EffectEnvView, EffectRequirementKey};
+use crate::semantic::{EffectEnvView, EffectRequirement, EffectRequirementKey};
 use crate::span::DynLazySpan;
 
-/// Const transport admits immutable trait dictionaries, not storage providers.
+/// Execution capability profile for compile-time evaluation.
+///
+/// A profile governs what a callee or instance may do when entered at compile
+/// time. `const fn` declarations are checked eagerly once for every possible
+/// instantiation under their declared profile (defaulting to
+/// [`EvalProfile::PureType`]), whereas ordinary `fn` items are admitted per
+/// instantiation when actually called at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum EvalProfile {
+    /// Pure compile-time evaluation for types, constants, array lengths,
+    /// `where` predicates, and opportunistic folding of pure `const fn` calls.
+    PureType,
+    /// Compile-time reflection profile extending [`EvalProfile::PureType`] with
+    /// strict queries over finished `Type` values (`core::reflect::*`).
+    Reflect,
+}
+
+impl EvalProfile {
+    /// Returns `true` when this profile grants compile-time reflection queries.
+    pub const fn allows_reflection(self) -> bool {
+        matches!(self, Self::Reflect)
+    }
+
+    /// Returns `true` when this profile allows inspecting `Type` values, which
+    /// breaks `PureType` parametricity and requires gating on closed types.
+    pub const fn is_inspecting(self) -> bool {
+        self.allows_reflection()
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PureType => "PureType",
+            Self::Reflect => "Reflect",
+        }
+    }
+}
+
+/// Returns `true` when `const_` declares a valid, immutable `uses (...)` clause
+/// requesting `core::reflect::Reflect` or `core::reflect::CompileTime` from the
+/// compile-time root capability provider.
+fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::Const<'_>) -> bool {
+    if !const_.has_effects(db) {
+        return false;
+    }
+    let Some(root_ty) = crate::analysis::ty::provider::registered_root_providers(
+        db,
+        EffectParamSite::Const(const_),
+    )
+    .first()
+    .map(|registration| registration.provider_ty) else {
+        return false;
+    };
+    let reflect_trait = crate::analysis::ty::corelib::resolve_core_trait(
+        db,
+        const_.scope(),
+        &["reflect", "Reflect"],
+    );
+    let requirements = EffectEnvView::new(EffectParamSite::Const(const_)).requirements(db);
+    if requirements.len() != const_.effects(db).data(db).len() || requirements.is_empty() {
+        return false;
+    }
+    let mut requests_reflect = false;
+    for req in &requirements {
+        if req.is_mut {
+            return false;
+        }
+        match req.key {
+            EffectRequirementKey::Type(ty) => {
+                if ty != root_ty {
+                    return false;
+                }
+                requests_reflect = true;
+            }
+            EffectRequirementKey::Trait(trait_inst) => {
+                let goal = super::trait_def::TraitInstId::new(
+                    db,
+                    trait_inst.def(db),
+                    std::iter::once(root_ty)
+                        .chain(trait_inst.args(db).iter().copied().skip(1))
+                        .collect::<Vec<_>>(),
+                    trait_inst.assoc_type_bindings(db).clone(),
+                    trait_inst.mode(db),
+                );
+                if !crate::analysis::ty::trait_resolution::goal_holds(
+                    db,
+                    TraitSolveCx::new(db, const_.scope()),
+                    goal,
+                ) {
+                    return false;
+                }
+                if reflect_trait.is_some_and(|reflect| trait_inst.def(db) == reflect) {
+                    requests_reflect = true;
+                }
+            }
+            EffectRequirementKey::Row(_) | EffectRequirementKey::Other => return false,
+        }
+    }
+    requests_reflect
+}
+
+/// Resolves the evaluation profile for the enclosing `const` item of `scope`
+/// based on its root capabilities (`const ... uses (...)`), defaulting to
+/// [`EvalProfile::PureType`].
+///
+/// Plain `const` items, type positions, array lengths, and `where` predicates
+/// remain strictly [`EvalProfile::PureType`].
+pub(crate) fn requested_eval_profile_for_scope(
+    db: &dyn HirAnalysisDb,
+    scope: ScopeId<'_>,
+) -> EvalProfile {
+    let current = match scope {
+        ScopeId::Item(item) => Some(item),
+        _ => scope.parent_item(db),
+    };
+    if let Some(item) = current {
+        match item {
+            ItemKind::Body(body) => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(db)
+                    && const_.body(db).to_opt() == Some(body)
+                {
+                    return if const_has_root_capabilities(db, const_) {
+                        EvalProfile::Reflect
+                    } else {
+                        EvalProfile::PureType
+                    };
+                }
+                return EvalProfile::PureType;
+            }
+            ItemKind::Const(const_) => {
+                return if const_has_root_capabilities(db, const_) {
+                    EvalProfile::Reflect
+                } else {
+                    EvalProfile::PureType
+                };
+            }
+            _ => return EvalProfile::PureType,
+        }
+    }
+    EvalProfile::PureType
+}
+
+/// Resolves the evaluation profile for the `const` item owning `body`,
+/// defaulting to [`EvalProfile::PureType`].
+pub(crate) fn requested_eval_profile_for_body(
+    db: &dyn HirAnalysisDb,
+    body: Body<'_>,
+) -> EvalProfile {
+    requested_eval_profile_for_scope(db, body.scope())
+}
+
+/// Resolves the evaluation profile for `owner`, defaulting to
+/// [`EvalProfile::PureType`].
+pub(crate) fn requested_eval_profile_for_owner(
+    db: &dyn HirAnalysisDb,
+    owner: BodyOwner<'_>,
+) -> EvalProfile {
+    match owner {
+        BodyOwner::Const(const_) => {
+            if const_has_root_capabilities(db, const_) {
+                EvalProfile::Reflect
+            } else {
+                EvalProfile::PureType
+            }
+        }
+        BodyOwner::AnonConstBody { body, .. } => requested_eval_profile_for_body(db, body),
+        _ => EvalProfile::PureType,
+    }
+}
+
+/// Admission outcome for calling a function under an `EvalProfile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalleeAdmission {
+    /// Function body or whitelisted compile-time intrinsic can execute.
+    Executable,
+    /// Declared `extern const fn` without an intrinsic implementation:
+    /// allowed in symbolic type-level terms, returns `NotConstEvaluable`
+    /// if forced to a concrete value.
+    SymbolicExtern,
+    /// External function outside the profile's capability set.
+    DisallowedExtern,
+    /// Intrinsic requires a higher capability profile than the active one.
+    CapabilityDenied { required: EvalProfile },
+    /// Function declares effects not provided by this profile.
+    UnsupportedEffects,
+}
+
+/// Expanded effect-row admission outcome for an instantiated body under an
+/// `EvalProfile`.
+pub(crate) enum InstanceEffects<'db> {
+    Pure,
+    MemoryProviders,
+    Unsupported,
+    Blocked(TyId<'db>),
+}
+
+impl EvalProfile {
+    /// Classifies whether `callee` may be called or evaluated under `self`.
+    pub(crate) fn admit_func(
+        self,
+        db: &dyn HirAnalysisDb,
+        func: Func<'_>,
+        mode: Option<BorrowKind>,
+    ) -> CalleeAdmission {
+        if func.is_extern(db) {
+            if func.has_effects(db) {
+                CalleeAdmission::UnsupportedEffects
+            } else {
+                match ctfe_extern_intrinsic_kind(db, func) {
+                    Some(CtfeExternIntrinsic::Reflect(_)) => {
+                        if self.allows_reflection() {
+                            CalleeAdmission::Executable
+                        } else {
+                            CalleeAdmission::CapabilityDenied {
+                                required: EvalProfile::Reflect,
+                            }
+                        }
+                    }
+                    Some(_) => CalleeAdmission::Executable,
+                    None if func.is_const(db) => CalleeAdmission::SymbolicExtern,
+                    None => CalleeAdmission::DisallowedExtern,
+                }
+            }
+        } else if const_effects_supported(db, func, mode) {
+            CalleeAdmission::Executable
+        } else {
+            CalleeAdmission::UnsupportedEffects
+        }
+    }
+
+    /// Classifies an instantiated function or closure's expanded effects under
+    /// `self`. A row introduces no slot of its own: every expanded component
+    /// must be an admitted memory provider or block on an uninstantiated type.
+    pub(crate) fn admit_instance_effects<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        key: SemanticInstanceKey<'db>,
+    ) -> InstanceEffects<'db> {
+        match self {
+            Self::PureType | Self::Reflect => {
+                let requirements = match key.owner(db) {
+                    BodyOwner::Func(func, mode) => const_fn_requirements(db, func, mode),
+                    BodyOwner::Closure { def, .. } => {
+                        let requirements =
+                            EffectEnvView::new(EffectParamSite::Closure(def)).requirements(db);
+                        requirements
+                            .iter()
+                            .all(const_declaration_requirement)
+                            .then_some(requirements)
+                    }
+                    _ => None,
+                };
+                let Some(requirements) = requirements else {
+                    return InstanceEffects::Unsupported;
+                };
+                let has_providers = requirements.iter().any(memory_effect_requirement);
+                if requirements
+                    .iter()
+                    .any(|requirement| requirement.key.key_row().is_some())
+                {
+                    return classify_expanded_effects(
+                        db,
+                        row_expansion_for_key(db, key),
+                        has_providers,
+                    );
+                }
+                provider_effects(has_providers)
+            }
+        }
+    }
+}
+
+fn memory_effect_requirement(requirement: &EffectRequirement<'_>) -> bool {
+    matches!(
+        requirement.key,
+        EffectRequirementKey::Trait(_) | EffectRequirementKey::Type(_)
+    )
+}
+
+fn const_declaration_requirement(requirement: &EffectRequirement<'_>) -> bool {
+    matches!(
+        requirement.key,
+        EffectRequirementKey::Trait(_)
+            | EffectRequirementKey::Type(_)
+            | EffectRequirementKey::Row(_)
+    )
+}
+
+fn const_fn_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> Option<Vec<EffectRequirement<'db>>> {
+    if !func.has_effects(db) {
+        return Some(Vec::new());
+    }
+    if func.is_extern(db) {
+        return None;
+    }
+    let requirements = EffectEnvView::new(EffectParamSite::Func(func, mode)).requirements(db);
+    (requirements.len() == func.effects(db).data(db).len()
+        && requirements.iter().all(const_declaration_requirement))
+    .then_some(requirements)
+}
+
+fn classify_expanded_effects<'db>(
+    db: &'db dyn HirAnalysisDb,
+    expansion: &RowExpansion<'db>,
+    mut has_providers: bool,
+) -> InstanceEffects<'db> {
+    if expansion.instantiation_failed {
+        return InstanceEffects::Unsupported;
+    }
+    let mut dependency = None;
+    for row in expansion.abstract_rows.iter().map(|&(_, row)| row).chain(
+        expansion
+            .components
+            .iter()
+            .filter_map(|component| component.requirement.key.key_row()),
+    ) {
+        let Some(ty) = row
+            .inst
+            .args(db)
+            .iter()
+            .copied()
+            .chain(row.inst.assoc_type_bindings(db).values().copied())
+            .find(|ty| ty.has_param(db) || ty.has_var(db) || ty.has_projection(db))
+        else {
+            return InstanceEffects::Unsupported;
+        };
+        dependency.get_or_insert(ty);
+    }
+    for component in &expansion.components {
+        if memory_effect_requirement(&component.requirement) {
+            has_providers = true;
+        } else if component.requirement.key.key_row().is_none() {
+            return InstanceEffects::Unsupported;
+        }
+    }
+    if let Some(dependency) = dependency {
+        return InstanceEffects::Blocked(dependency);
+    }
+    provider_effects(has_providers)
+}
+
+fn provider_effects<'db>(has_providers: bool) -> InstanceEffects<'db> {
+    if has_providers {
+        InstanceEffects::MemoryProviders
+    } else {
+        InstanceEffects::Pure
+    }
+}
+
+/// `PureType` admits frame-local memory providers for trait- and type-keyed
+/// effects (immutable or mutable) plus effect rows expanded per instance, while
+/// rejecting external effectful functions and non-memory providers at call
+/// sites and in CTFE.
 pub(crate) fn const_effects_supported(
     db: &dyn HirAnalysisDb,
     func: Func<'_>,
     mode: Option<BorrowKind>,
 ) -> bool {
-    if !func.has_effects(db) {
-        return true;
-    }
-    if func.is_extern(db) {
-        return false;
-    }
-    let requirements = EffectEnvView::new(EffectParamSite::Func(func, mode)).requirements(db);
-    requirements.len() == func.effects(db).data(db).len()
-        && requirements.iter().all(|requirement| {
-            !requirement.is_mut && matches!(requirement.key, EffectRequirementKey::Trait(_))
-        })
+    const_fn_requirements(db, func, mode).is_some()
 }
 
+/// Whether closures inside `body` resolve to a valid enclosing owner
+/// (a function body or a named `const` item's body, not an anonymous const
+/// expression such as an array length or `where` predicate).
+pub(crate) fn body_supports_const_closures(db: &dyn HirAnalysisDb, body: Body<'_>) -> bool {
+    body.containing_func(db)
+        .is_some_and(|func| func.body(db) == Some(body))
+        || matches!(
+            body.scope().parent_item(db),
+            Some(crate::hir_def::ItemKind::Const(const_)) if const_.body(db).to_opt() == Some(body)
+        )
+}
+
+/// Declaration-time admission check for `const fn` bodies: verifies that all
+/// instantiations satisfy `EvalProfile::PureType` regardless of generic
+/// parameters. Ordinary functions omit this check and are verified per
+/// instantiation when evaluated at compile time.
 pub(crate) fn check_const_fn_body<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
@@ -38,8 +405,8 @@ pub(crate) fn check_const_fn_body<'db>(
         return Vec::new();
     };
 
-    let mut diags = check_const_body_expressions(db, body, typed_body);
-    if !const_effects_supported(db, func, mode) {
+    let mut diags = ConstFnChecker::run(db, body, typed_body, EvalProfile::PureType, true).diags;
+    if const_fn_requirements(db, func, mode).is_none() {
         diags.insert(
             0,
             BodyDiag::ConstFnEffectsNotAllowed(func.span().effects().into()).into(),
@@ -54,7 +421,8 @@ pub(crate) fn check_const_body_expressions<'db>(
     body: Body<'db>,
     typed_body: &TypedBody<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    ConstFnChecker::run(db, body, typed_body).diags
+    let profile = requested_eval_profile_for_body(db, body);
+    ConstFnChecker::run(db, body, typed_body, profile, false).diags
 }
 
 /// The first call that a constant may not make, as the failure evaluation
@@ -65,24 +433,36 @@ pub(crate) fn const_body_language_failure<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     typed_body: &TypedBody<'db>,
+    allow_closures: bool,
 ) -> Option<InvalidCause<'db>> {
-    ConstFnChecker::run(db, body, typed_body).failure
+    let profile = requested_eval_profile_for_body(db, body);
+    ConstFnChecker::run(db, body, typed_body, profile, allow_closures).failure
 }
 
 struct ConstFnChecker<'db, 'a> {
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     typed_body: &'a TypedBody<'db>,
+    profile: EvalProfile,
+    allow_closures: bool,
     diags: Vec<FuncBodyDiag<'db>>,
     failure: Option<InvalidCause<'db>>,
 }
 
 impl<'db, 'a> ConstFnChecker<'db, 'a> {
-    fn run(db: &'db dyn HirAnalysisDb, body: Body<'db>, typed_body: &'a TypedBody<'db>) -> Self {
+    fn run(
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+        typed_body: &'a TypedBody<'db>,
+        profile: EvalProfile,
+        allow_closures: bool,
+    ) -> Self {
         let mut checker = Self {
             db,
             body,
             typed_body,
+            profile,
+            allow_closures,
             diags: Vec::new(),
             failure: None,
         };
@@ -95,8 +475,8 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         self.failure.get_or_insert(failure);
     }
 
-    /// Reports a callee that a `const fn` cannot call at `site`, and returns
-    /// whether it reported one.
+    /// Reports a callee that cannot be called under `self.profile` at `site`,
+    /// and returns whether it reported one.
     fn check_callable(
         &mut self,
         primary: DynLazySpan<'db>,
@@ -108,24 +488,34 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         };
 
         let (body, expr) = (self.body, site);
-        let (diag, failure) = if !callee.is_const(self.db) {
-            (
+        let (diag, failure) = match self.profile.admit_func(self.db, callee, callable.mode()) {
+            CalleeAdmission::Executable | CalleeAdmission::SymbolicExtern => return false,
+            CalleeAdmission::DisallowedExtern => (
                 BodyDiag::ConstFnNonConstCall {
                     primary,
                     callee: callable.callable_def(),
                 },
                 InvalidCause::ConstEvalNonConstCall { body, expr },
-            )
-        } else if !const_effects_supported(self.db, callee, callable.mode()) {
-            (
+            ),
+            CalleeAdmission::CapabilityDenied { required } => (
+                BodyDiag::ConstFnCapabilityDenied {
+                    primary,
+                    callee: callable.callable_def(),
+                    required,
+                },
+                InvalidCause::ConstEvalCapabilityDenied {
+                    body,
+                    expr,
+                    required,
+                },
+            ),
+            CalleeAdmission::UnsupportedEffects => (
                 BodyDiag::ConstFnEffectfulCall {
                     primary,
                     callee: callable.callable_def(),
                 },
                 InvalidCause::ConstEvalUnsupported { body, expr },
-            )
-        } else {
-            return false;
+            ),
         };
         self.push(diag, failure);
         true
@@ -157,12 +547,12 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         }
         if self.typed_body.call_effect_args(expr).is_some_and(|args| {
             args.iter().any(|arg| {
-                arg.required_mut
-                    || arg.key_kind != super::effects::EffectKeyKind::Trait
-                    || arg.provider.is_some_and(|space| {
-                        space != crate::analysis::ty::provider::AddressSpace::Memory
-                    })
-                    || arg.provider_target_ty.is_some()
+                !matches!(
+                    arg.key_kind,
+                    EffectKeyKind::Trait | EffectKeyKind::Type | EffectKeyKind::Row
+                ) || arg.provider.is_some_and(|space| {
+                    space != crate::analysis::ty::provider::AddressSpace::Memory
+                })
             })
         }) {
             self.push(
@@ -252,6 +642,7 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
 
             Expr::Block(stmts, _) => stmts.iter().for_each(|stmt| self.check_stmt(*stmt)),
 
+            Expr::Closure { body, .. } if self.allow_closures => self.check_expr(*body),
             Expr::Closure { .. } => self.push(
                 BodyDiag::ClosureInConstContext {
                     primary: expr.span(self.body).into(),
@@ -329,6 +720,9 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
             Expr::Tuple(elems) | Expr::Array(elems) => {
                 elems.iter().for_each(|elem| self.check_expr(*elem));
             }
+            Expr::ItemQuote { holes, .. } => {
+                holes.iter().for_each(|(hole, _)| self.check_expr(*hole));
+            }
         }
     }
 
@@ -369,5 +763,79 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
                 self.check_match_pat(*rhs);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::ty::effects::rows::{RowComponentRequirement, RowPath},
+        test_db::{HirAnalysisTestDb, find_func},
+    };
+
+    #[test]
+    fn const_effects_distinguish_empty_failed_and_dependent_nested_rows() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "const_rows.fe".into(),
+            "const fn consume<F: Fn(u256) -> u256>() uses F::E {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "consume");
+        let mut requirement = const_fn_requirements(&db, func, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let row = requirement.key.key_row().unwrap();
+        let mut expansion = RowExpansion::default();
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::Pure
+        ));
+        expansion.instantiation_failed = true;
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::Unsupported
+        ));
+        expansion.instantiation_failed = false;
+        expansion.abstract_rows.push((requirement.binding_idx, row));
+        let InstanceEffects::Blocked(direct) = classify_expanded_effects(&db, &expansion, false)
+        else {
+            panic!("expected the direct row to block on the generic parameter");
+        };
+        expansion.abstract_rows.clear();
+        let path = RowPath::entry(requirement.binding_idx);
+        expansion.components.push(RowComponentRequirement {
+            path: path.clone(),
+            requirement: requirement.clone(),
+        });
+        assert!(
+            matches!(classify_expanded_effects(&db, &expansion, false), InstanceEffects::Blocked(nested) if direct == nested)
+        );
+        let mut immutable = requirement.clone();
+        immutable.key = EffectRequirementKey::Trait(row.inst);
+        expansion.components[0].requirement = immutable;
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::MemoryProviders
+        ));
+        let mut mutable_type = requirement.clone();
+        mutable_type.is_mut = true;
+        mutable_type.key = EffectRequirementKey::Type(TyId::u256(&db));
+        expansion.components[0].requirement = mutable_type;
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::MemoryProviders
+        ));
+        expansion.components[0].requirement = requirement.clone();
+        requirement.key = EffectRequirementKey::Other;
+        expansion
+            .components
+            .push(RowComponentRequirement { path, requirement });
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::Unsupported
+        ));
     }
 }

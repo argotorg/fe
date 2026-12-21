@@ -356,7 +356,18 @@ where
         vis: Visibility,
         origin: HirOrigin<ast::Mod>,
     ) -> Mod<'db> {
-        let mod_ = Mod::new(self.db(), id, name, attributes, vis, self.top_mod(), origin);
+        let mod_ = Mod::new(
+            self.db(),
+            id,
+            name,
+            attributes,
+            vis,
+            None,
+            None,
+            false,
+            self.top_mod(),
+            origin,
+        );
         self.ctxt.leave_item_scope(mod_)
     }
 
@@ -449,10 +460,13 @@ where
             generic_params,
             where_clause,
             types,
-            false,
             consts,
             vec![],
-            false,
+            crate::hir_def::ImplTraitFlags {
+                callable_output_conflicts: false,
+                is_unsafe: false,
+                derive_provider: None,
+            },
             self.top_mod(),
             origin,
         )

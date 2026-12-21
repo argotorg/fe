@@ -250,7 +250,7 @@ pub struct Solution<T>
 where
     T: SalsaValue,
 {
-    pub(super) value: T,
+    pub(crate) value: T,
 }
 
 /// A struct that helps in converting types to their canonical form.

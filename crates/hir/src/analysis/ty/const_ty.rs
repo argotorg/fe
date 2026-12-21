@@ -4,8 +4,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 
 use crate::core::hir_def::{
-    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, HirIngot, IdentId, ImplTrait, IntegerId,
-    LitKind, Partial, PathId, Stmt, UnOp,
+    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait, IntegerId, LitKind,
+    Partial, PathId, Stmt, UnOp,
 };
 use salsa::SalsaValue;
 
@@ -115,7 +115,7 @@ pub enum CallableInputOrigin {
 
 /// Whether lowering evaluates anonymous const bodies now or keeps them as
 /// typed-later metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ConstBodyLowering {
     Eager,
     Deferred,
@@ -507,6 +507,7 @@ pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>)
         TyData::TyVar(_)
         | TyData::TyParam(_)
         | TyData::AssocTy(_)
+        | TyData::TypeEval(_)
         | TyData::QualifiedTy(_)
         | TyData::Invalid(_) => false,
         TyData::TyApp(abs, arg) => ty_is_fully_ground(db, *abs) && ty_is_fully_ground(db, *arg),
@@ -532,6 +533,8 @@ fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId
 fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
     match value.value(db) {
         SemConstValue::Unit => true,
+        SemConstValue::Type(ty) => ty_is_fully_ground(db, *ty),
+        SemConstValue::Meta { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Scalar { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Description(term) => const_ty_is_fully_ground(db, *term),
         SemConstValue::Tuple { ty, elems } | SemConstValue::Array { ty, elems } => {
@@ -843,7 +846,7 @@ impl<'db> RebaseConstUseEnv<'db> {
             }
         };
         (
-            ScopeId::Item(ItemKind::TopMod(scope.ingot(db).root_mod(db))),
+            ScopeId::Item(ItemKind::TopMod(scope.ingot_view(db).root_mod_at(db))),
             assumptions,
         )
     }
@@ -1283,6 +1286,11 @@ fn canonicalize_sem_const_for_mode<'db>(
     };
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
+        SemConstValue::Type(ty) => SemConstValue::Type(canonicalize(*ty)),
+        SemConstValue::Meta { ty, value } => SemConstValue::Meta {
+            ty: canonicalize(*ty),
+            value: value.clone(),
+        },
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: canonicalize(*ty),
             value: value.clone(),
@@ -1360,6 +1368,52 @@ pub fn canonicalize_ty_for_mode<'db>(
                 db,
                 canonicalize_trait_inst_for_mode(db, *trait_inst, env, mode),
             ),
+            TyData::TypeEval(eval) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&arg| canonicalize_ty_impl(db, arg, env, mode, true, memo))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(t) => TypeEvalArg::Type(canonicalize_ty_impl(
+                                    db, *t, env, mode, true, memo,
+                                )),
+                                TypeEvalArg::Const(c) => TypeEvalArg::Const(
+                                    canonicalize_const_ty_for_mode(db, *c, env, mode),
+                                ),
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: match capture {
+                            ConstCaptureEnv::Bound(subst) => ConstCaptureEnv::from_subst(
+                                db,
+                                subst.map_values(|t| {
+                                    canonicalize_ty_impl(db, t, env, mode, true, memo)
+                                }),
+                            ),
+                            ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => {
+                                capture.clone()
+                            }
+                        },
+                    },
+                };
+                TyId::new(
+                    db,
+                    TyData::TypeEval(TypeEvalId::new(db, data, kind, eval.profile(db))),
+                )
+            }
             TyData::TyVar(_)
             | TyData::TyParam(_)
             | TyData::TyBase(_)
@@ -1634,7 +1688,12 @@ pub(crate) fn validate_unevaluated_const_arg<'db>(
             db, *body, typed_body,
         )));
     }
-    if let Some(cause) = const_body_language_failure(db, *body, typed_body) {
+    if let Some(cause) = const_body_language_failure(
+        db,
+        *body,
+        typed_body,
+        super::const_check::body_supports_const_closures(db, *body),
+    ) {
         return Err(if const_def.is_some() {
             ArgumentFailure::Forwarded(cause)
         } else {
@@ -1777,7 +1836,7 @@ fn eval_int_expr<'db>(
         return Err(ConstIntError::NotIntExpr);
     };
     match data {
-        Expr::Block(stmts, _) => {
+        Expr::Block(stmts, crate::hir_def::BlockKind::Normal) => {
             let [stmt] = stmts.as_slice() else {
                 return Err(ConstIntError::NotIntExpr);
             };
@@ -2281,7 +2340,11 @@ fn evaluate_const_ty_impl<'db>(
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
-    let evaluated = match describe_const_computation(db, request, CtfeConfig::default()) {
+    let config = CtfeConfig {
+        profile: super::const_check::requested_eval_profile_for_body(db, body),
+        ..CtfeConfig::default()
+    };
+    let evaluated = match describe_const_computation(db, request, config) {
         EvalOutcome::Ready(description) => match description.repr() {
             ConstRepr::Value(value) => const_ty_from_sem_const(db, value.value()),
             ConstRepr::Term(_) => ConstTyId::new(
@@ -2367,6 +2430,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         }
         CtfeError::RecursiveConst { .. } => InvalidCause::ConstEvalRecursiveConst { body, expr },
         CtfeError::NonConstCall { .. } => InvalidCause::ConstEvalNonConstCall { body, expr },
+        CtfeError::CapabilityDenied { required, .. } => InvalidCause::ConstEvalCapabilityDenied {
+            body,
+            expr,
+            required: *required,
+        },
         CtfeError::InvalidBody { .. } => InvalidCause::Other,
         CtfeError::BodyCheckFailed { diagnostic, .. } => InvalidCause::ConstEvalBodyCheck {
             body,
@@ -2420,6 +2488,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }
         | CtfeError::NonConstCall { origin }
+        | CtfeError::CapabilityDenied { origin, .. }
         | CtfeError::InvalidBody { origin }
         | CtfeError::BodyCheckFailed { origin, .. }
         | CtfeError::DivisionByZero { origin }

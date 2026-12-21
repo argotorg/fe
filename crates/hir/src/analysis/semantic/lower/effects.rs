@@ -184,7 +184,7 @@ pub fn owner_effect_bindings<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
 ) -> Vec<LocalBinding<'db>> {
-    effect_param_site(owner)
+    effect_param_site_with_db(db, owner)
         .into_iter()
         .flat_map(|site| {
             resolved_effect_binding_infos_for_site(db, EffectEnvSite::new(db, site))
@@ -206,7 +206,7 @@ pub(super) fn provisional_owner_effect_bindings<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
 ) -> Vec<LocalBinding<'db>> {
-    effect_param_site(owner)
+    effect_param_site_with_db(db, owner)
         .into_iter()
         .flat_map(|site| {
             EffectEnvView::new(site)
@@ -231,10 +231,28 @@ pub(super) fn provisional_owner_effect_bindings<'db>(
         .collect()
 }
 
+pub fn effect_param_site_with_db<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<EffectParamSite<'db>> {
+    match owner {
+        BodyOwner::AnonConstBody { body, .. } => match body.scope().parent_item(db) {
+            Some(crate::hir_def::ItemKind::Const(const_))
+                if const_.body(db).to_opt() == Some(body) =>
+            {
+                Some(EffectParamSite::Const(const_))
+            }
+            _ => None,
+        },
+        _ => effect_param_site(owner),
+    }
+}
+
 pub fn effect_param_site<'db>(owner: BodyOwner<'db>) -> Option<EffectParamSite<'db>> {
     match owner {
         BodyOwner::Func(func, mode) => Some(EffectParamSite::Func(func, mode)),
-        BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => None,
+        BodyOwner::Const(const_) => Some(EffectParamSite::Const(const_)),
+        BodyOwner::AnonConstBody { .. } => None,
         BodyOwner::Closure { def, .. } => Some(EffectParamSite::Closure(def)),
         BodyOwner::ContractInit { contract } => Some(EffectParamSite::ContractInit { contract }),
         BodyOwner::ContractRecvArm {

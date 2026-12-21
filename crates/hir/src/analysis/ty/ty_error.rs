@@ -307,7 +307,7 @@ pub(crate) fn path_arg_diags<'db>(
                         }
                     }
                 }
-                GenericArg::Const(_) => Vec::new(),
+                GenericArg::Const(_) | GenericArg::Kind(_) => Vec::new(),
                 GenericArg::Mode(_) => vec![TyLowerDiag::ModeArgNotShape(span.into()).into()],
                 GenericArg::Infer => vec![TyLowerDiag::InferArgOutsideCall(span.into()).into()],
             }
@@ -752,7 +752,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             let mut slot_idx = 0usize;
             for (arg, arg_span) in path_generic_args(db, path, path_span) {
                 match arg {
-                    GenericArg::Infer | GenericArg::Mode(_) => slot_idx += 1,
+                    GenericArg::Infer | GenericArg::Mode(_) | GenericArg::Kind(_) => slot_idx += 1,
                     GenericArg::Type(_) | GenericArg::Const(_) => {
                         let param = match params {
                             Some(params) => params
@@ -811,6 +811,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                     GenericArg::Infer => self
                         .diags
                         .push(TyLowerDiag::InferArgOutsideCall(arg_span.into()).into()),
+                    GenericArg::Kind(_) => {}
                 }
             }
         }
@@ -1750,6 +1751,15 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::ConstEvalNonConstCall { body, expr } => {
             TyLowerDiag::ConstEvalNonConstCall(expr.span(body).into()).into()
         }
+        InvalidCause::ConstEvalCapabilityDenied {
+            body,
+            expr,
+            required,
+        } => TyLowerDiag::ConstEvalCapabilityDenied {
+            span: expr.span(body).into(),
+            required,
+        }
+        .into(),
 
         InvalidCause::ConstEvalDivisionByZero { body, expr } => {
             TyLowerDiag::ConstEvalDivisionByZero(expr.span(body).into()).into()
@@ -1832,6 +1842,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
 
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
+        InvalidCause::DeferredTypeExpr => return None,
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
 

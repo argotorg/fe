@@ -1,0 +1,46 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/compile_time_type_rejection.fe
+---
+error[3-0099]: `Type` is a compile-time-only type
+  ┌─ compile_time_type_rejection.fe:2:8
+  │
+2 │     t: Type,
+  │        ^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `(Type, u256)` is a compile-time-only type
+  ┌─ compile_time_type_rejection.fe:6:11
+  │
+6 │     pair: (Type, u256),
+  │           ^^^^^^^^^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `[Type; 2]` is a compile-time-only type
+   ┌─ compile_time_type_rejection.fe:10:10
+   │
+10 │     arr: [Type; 2],
+   │          ^^^^^^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ compile_time_type_rejection.fe:14:11
+   │
+14 │     Tuple(Type),
+   │           ^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ compile_time_type_rejection.fe:15:17
+   │
+15 │     Record { t: Type },
+   │                 ^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ compile_time_type_rejection.fe:19:8
+   │
+19 │     t: Type,
+   │        ^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ compile_time_type_rejection.fe:21:15
+   │
+21 │     init(_ p: Type) {}
+   │               ^^^^ a compile-time-only type cannot be a contract `init` parameter

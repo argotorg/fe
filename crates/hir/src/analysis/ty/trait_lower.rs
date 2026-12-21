@@ -3,14 +3,14 @@
 use crate::hir_def::ModeMarker;
 use crate::{
     core::hir_def::{
-        AssocTypeGenericArg, HirIngot, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait,
-        TraitRefId, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
+        AssocTypeGenericArg, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait, TraitRefId,
+        TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
         params::{FuncParamMode, GenericArg},
         scope_graph::ScopeId,
     },
     hir_def::Func,
 };
-use common::{indexmap::IndexMap, ingot::Ingot};
+use common::indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
@@ -77,8 +77,9 @@ fn raw_impl_self_key<'db>(
             HirTyKind::Mode(TypeMode::Own, inner) => lower(db, inner.to_opt()?, scope),
             HirTyKind::Path(path) => match resolve_type_path_definition(db, path.to_opt()?, scope)?
             {
-                NameResKind::Prim(prim) => match TyBase::from(prim) {
+                NameResKind::Prim(prim) => match TyBase::from_hir_prim_ty(db, prim) {
                     TyBase::Prim(prim) => Some(ImplSelfKey::Prim(prim)),
+                    TyBase::TypeVal(_) => None,
                     TyBase::Adt(_)
                     | TyBase::Contract(_)
                     | TyBase::Func(_)
@@ -95,7 +96,7 @@ fn raw_impl_self_key<'db>(
             },
             HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
             HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
-            HirTyKind::Never | HirTyKind::TraitFamily(_) => None,
+            HirTyKind::Never | HirTyKind::TraitFamily(_) | HirTyKind::Expr(..) => None,
         }
     }
 
@@ -118,10 +119,10 @@ fn raw_impl_self_key<'db>(
 #[salsa::tracked]
 pub(crate) fn collect_trait_impls<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> TraitImplTable<'db> {
     let mut impl_table = TraitImplTable::default();
-    for &impl_ in ingot.all_impl_traits(db).iter() {
+    for &impl_ in view.all_impl_traits_at(db).iter() {
         if let Some(trait_def) = raw_impl_trait_def(db, impl_) {
             impl_table
                 .by_trait
@@ -696,7 +697,7 @@ pub(crate) fn lower_trait_ref_parts<'db>(
     for (arg, lowered) in generic_args.data(db).iter().zip(lowered) {
         match arg {
             GenericArg::Type(_) | GenericArg::Const(_) => parts.explicit.push(lowered),
-            GenericArg::Mode(_) | GenericArg::Infer => {
+            GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {
                 parts.has_non_arguments = true;
                 return parts;
             }

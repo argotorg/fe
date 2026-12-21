@@ -24,6 +24,22 @@ impl<'db> Expr<'db> {
                 }
             }
 
+            ast::ExprKind::Quote(quote) => {
+                let candidates = crate::core::meta::quote_syntax_kinds(&quote).to_vec();
+                let holes = crate::core::meta::quote_holes(&quote)
+                    .into_iter()
+                    .map(|hole| (Self::push_to_body_opt(ctxt, Some(hole.expr)), hole.expected))
+                    .collect();
+                Self::ItemQuote { candidates, holes }
+            }
+
+            ast::ExprKind::QuoteHole(hole) => {
+                if let Some(val) = ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range()) {
+                    return ctxt.lower_frozen_hole_expr(&val);
+                }
+                return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
+            }
+
             ast::ExprKind::Block(block) => {
                 return Self::lower_block(ctxt, &ast, block, BlockKind::Normal, Vec::new());
             }
@@ -37,7 +53,16 @@ impl<'db> Expr<'db> {
                     .ret_ty()
                     .map(|ret_ty| TypeId::lower_ast(ctxt.f_ctxt, ret_ty));
                 let lets = ctxt.lower_param_lets(closure.params());
+                let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
+                if pushed_shadow {
+                    let shadows =
+                        super::FileLowerCtxt::collect_ast_func_param_shadows(closure.params());
+                    ctxt.f_ctxt.push_quote_capture_shadows(shadows);
+                }
                 let body = Self::lower_ast_after(ctxt, closure.body(), lets);
+                if pushed_shadow {
+                    ctxt.f_ctxt.pop_quote_capture_shadows();
+                }
                 Self::Closure {
                     params,
                     ret_ty,
@@ -80,11 +105,7 @@ impl<'db> Expr<'db> {
             ast::ExprKind::Call(call) => {
                 let args = call
                     .args()
-                    .map(|args| {
-                        args.into_iter()
-                            .map(|arg| CallArg::lower_ast(ctxt, arg))
-                            .collect()
-                    })
+                    .map(|args| CallArg::lower_ast_list(ctxt, args))
                     .unwrap_or_default();
                 let callee = Self::push_to_body_opt(ctxt, call.callee());
                 Self::Call(callee, args)
@@ -100,11 +121,7 @@ impl<'db> Expr<'db> {
                 }
                 let args = call
                     .args()
-                    .map(|args| {
-                        args.into_iter()
-                            .map(|arg| CallArg::lower_ast(ctxt, arg))
-                            .collect()
-                    })
+                    .map(|args| CallArg::lower_ast_list(ctxt, args))
                     .unwrap_or_default();
                 Self::Assert(args)
             }
@@ -117,17 +134,51 @@ impl<'db> Expr<'db> {
                     GenericArgListId::lower_ast_opt(ctxt.f_ctxt, method_call.generic_args());
                 let args = method_call
                     .args()
-                    .map(|args| {
-                        args.into_iter()
-                            .map(|arg| CallArg::lower_ast(ctxt, arg))
-                            .collect()
-                    })
+                    .map(|args| CallArg::lower_ast_list(ctxt, args))
                     .unwrap_or_default();
                 Self::MethodCall(receiver, method_name, generic_args, args)
             }
 
             ast::ExprKind::Path(path) => {
+                let mut value_shadowed_ident = false;
+                if let Some(path_ast) = path.path() {
+                    let mut segs = path_ast.into_iter();
+                    if let (Some(first), None) = (segs.next(), segs.next())
+                        && first.generic_args().is_none()
+                        && let Some(ast::PathSegmentKind::Ident(ident)) = first.kind()
+                    {
+                        if let Some(common::generation::FrozenTy::Const(fc)) =
+                            ctxt.f_ctxt.lookup_quote_capture(
+                                ident.text(),
+                                super::generated::CaptureDomain::Value,
+                            )
+                        {
+                            return match fc {
+                                common::generation::FrozenConst::Value(scalar) => {
+                                    ctxt.push_frozen_scalar(&scalar)
+                                }
+                                common::generation::FrozenConst::HeaderParam(idx) => {
+                                    let p = ctxt.f_ctxt.header_param_path(idx);
+                                    ctxt.push_expr(
+                                        Self::Path(Partial::Present(p)),
+                                        HirOrigin::raw(&ast),
+                                    )
+                                }
+                            };
+                        }
+                        value_shadowed_ident = ctxt.f_ctxt.is_quote_capture_shadowed(
+                            ident.text(),
+                            super::generated::CaptureDomain::Value,
+                        );
+                    }
+                }
+                if value_shadowed_ident {
+                    ctxt.f_ctxt.quote_capture_paused += 1;
+                }
                 let path = PathId::lower_ast_partial(ctxt.f_ctxt, path.path());
+                if value_shadowed_ident {
+                    ctxt.f_ctxt.quote_capture_paused -= 1;
+                }
                 Self::Path(path)
             }
 
@@ -151,6 +202,22 @@ impl<'db> Expr<'db> {
                     Some(FieldIndex::Ident(IdentId::lower_token(ctxt.f_ctxt, name))).into()
                 } else if let Some(num) = field.field_index() {
                     Some(FieldIndex::Index(IntegerId::lower_ast(ctxt.f_ctxt, num))).into()
+                } else if let Some(hole) = field
+                    .syntax()
+                    .children()
+                    .find(|n| n.kind() == parser::SyntaxKind::QuoteHole)
+                    .and_then(|n| ctxt.f_ctxt.lookup_quote_hole(n.text_range()))
+                {
+                    match hole {
+                        common::generation::FrozenHoleValue::Field(field_ref) => {
+                            Some(ctxt.f_ctxt.field_index_from_frozen_ref(&field_ref)).into()
+                        }
+                        common::generation::FrozenHoleValue::Ident(ident) => Some(
+                            FieldIndex::Ident(IdentId::new(ctxt.f_ctxt.db(), ident.spelling)),
+                        )
+                        .into(),
+                        _ => None.into(),
+                    }
                 } else {
                     None.into()
                 };
@@ -164,19 +231,40 @@ impl<'db> Expr<'db> {
             }
 
             ast::ExprKind::Tuple(tup) => {
-                let elems = tup
-                    .elems()
-                    .map(|elem| Self::push_to_body_opt(ctxt, elem))
-                    .collect();
-
+                let mut elems = Vec::new();
+                for elem in tup.elems() {
+                    if let Some(expr) = &elem
+                        && let ast::ExprKind::QuoteHole(hole) = expr.kind()
+                        && hole.is_spread()
+                    {
+                        if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                            ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range())
+                        {
+                            ctxt.lower_frozen_init_exprs_into(&code, &mut elems);
+                        }
+                    } else {
+                        elems.push(Self::push_to_body_opt(ctxt, elem));
+                    }
+                }
                 Self::Tuple(elems)
             }
 
             ast::ExprKind::Array(array) => {
-                let elems = array
-                    .elems()
-                    .map(|elem| Self::push_to_body_opt(ctxt, elem))
-                    .collect();
+                let mut elems = Vec::new();
+                for elem in array.elems() {
+                    if let Some(expr) = &elem
+                        && let ast::ExprKind::QuoteHole(hole) = expr.kind()
+                        && hole.is_spread()
+                    {
+                        if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                            ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range())
+                        {
+                            ctxt.lower_frozen_init_exprs_into(&code, &mut elems);
+                        }
+                    } else {
+                        elems.push(Self::push_to_body_opt(ctxt, elem));
+                    }
+                }
                 Self::Array(elems)
             }
 
@@ -205,9 +293,9 @@ impl<'db> Expr<'db> {
                 let arm = match_
                     .arms()
                     .map(|arms| {
-                        arms.into_iter()
-                            .map(|arm| MatchArm::lower_ast(ctxt, arm))
-                            .collect()
+                        let mut out = Vec::new();
+                        ctxt.lower_match_arm_list(&arms, &mut out);
+                        out
                     })
                     .into();
 
@@ -273,16 +361,32 @@ impl<'db> Expr<'db> {
         leading: Vec<StmtId>,
     ) -> ExprId {
         ctxt.f_ctxt.enter_block_scope();
-        let stmts = leading
-            .into_iter()
-            .chain(block.stmts().map(|stmt| Stmt::push_to_body(ctxt, stmt)))
-            .collect();
+        let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
+        if pushed_shadow {
+            ctxt.f_ctxt.push_quote_capture_shadows(Vec::new());
+        }
+        let mut stmts = leading;
+        for stmt in block.stmts() {
+            let let_binding_shadows =
+                if pushed_shadow && let ast::StmtKind::Let(ref let_stmt) = stmt.kind() {
+                    super::FileLowerCtxt::collect_ast_pat_binding_shadows(let_stmt.pat())
+                } else {
+                    Vec::new()
+                };
+            ctxt.lower_stmt_or_splice(stmt, &mut stmts);
+            if !let_binding_shadows.is_empty() {
+                ctxt.f_ctxt.add_quote_capture_shadows(let_binding_shadows);
+            }
+        }
         let expr_id = ctxt.push_expr(Self::Block(stmts, kind), HirOrigin::raw(ast));
 
         for item in block.items() {
             ItemKind::lower_ast(ctxt.f_ctxt, item);
         }
 
+        if pushed_shadow {
+            ctxt.f_ctxt.pop_quote_capture_shadows();
+        }
         ctxt.f_ctxt.leave_block_scope(expr_id);
         expr_id
     }
@@ -644,20 +748,55 @@ impl UnOp {
 }
 
 impl MatchArm {
-    fn lower_ast(ctxt: &mut BodyCtxt<'_, '_>, ast: ast::MatchArm) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut BodyCtxt<'_, '_>, ast: ast::MatchArm) -> Self {
         let pat = Pat::lower_ast_opt(ctxt, ast.pat());
+        let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
+        if pushed_shadow {
+            let shadows = super::FileLowerCtxt::collect_ast_pat_binding_shadows(ast.pat());
+            ctxt.f_ctxt.push_quote_capture_shadows(shadows);
+        }
         let body = Expr::push_to_body_opt(ctxt, ast.body());
+        if pushed_shadow {
+            ctxt.f_ctxt.pop_quote_capture_shadows();
+        }
         Self { pat, body }
     }
 }
 
 impl<'db> CallArg<'db> {
-    fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
         let label = ast
             .label()
             .map(|label| IdentId::lower_token(ctxt.f_ctxt, label));
         let expr = Expr::push_to_body_opt(ctxt, ast.expr());
         Self { label, expr }
+    }
+
+    pub(super) fn lower_ast_list(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        args: ast::CallArgList,
+    ) -> Vec<Self> {
+        let mut out = Vec::new();
+        for arg in args {
+            if arg.label().is_none()
+                && let Some(expr) = arg.expr()
+                && let ast::ExprKind::QuoteHole(hole) = expr.kind()
+                && hole.is_spread()
+            {
+                if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                    ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    let mut expr_ids = Vec::new();
+                    ctxt.lower_frozen_init_exprs_into(&code, &mut expr_ids);
+                    for expr in expr_ids {
+                        out.push(Self { label: None, expr });
+                    }
+                }
+            } else {
+                out.push(Self::lower_ast(ctxt, arg));
+            }
+        }
+        out
     }
 }
 

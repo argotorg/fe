@@ -1,8 +1,8 @@
 use crate::{
     analysis::place::{Place, is_grant_place_expr, is_pointer_place_expr},
     hir_def::{
-        Body, Contract, Expr, ExprId, Func, IdentId, ModeMarker, Partial, Pat, PatId, Stmt, StmtId,
-        TypeId as HirTypeId, scope_graph::ScopeId,
+        Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, ModeMarker, Partial, Pat,
+        PatId, Stmt, StmtId, TypeId as HirTypeId, scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
@@ -150,6 +150,7 @@ pub(crate) struct TyCheckEnv<'db> {
     rejected_exprs: FxHashSet<ExprId>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
+    type_construct_lowerings: BTreeMap<ExprId, super::TypeConstructLowering<'db>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
     semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
     record_init_lowering: SecondaryMap<ExprId, Option<super::RecordInitLowering<'db>>>,
@@ -337,6 +338,7 @@ impl<'db> TyCheckEnv<'db> {
             rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
+            type_construct_lowerings: BTreeMap::new(),
             callables: SecondaryMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
@@ -460,13 +462,41 @@ impl<'db> TyCheckEnv<'db> {
     fn register_effect_bindings(&mut self, base_assumptions: PredicateListId<'db>) {
         match self.owner {
             BodyOwner::Func(func, mode) => self.register_func_effect_bindings(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => self.register_const_effect_bindings(const_),
+            BodyOwner::AnonConstBody { body, .. } => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(self.db)
+                    && const_.body(self.db).to_opt() == Some(body)
+                {
+                    self.register_const_effect_bindings(const_);
+                }
+            }
+            BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
             BodyOwner::ContractRecvArm { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
+        }
+    }
+
+    fn register_const_effect_bindings(&mut self, const_: Const<'db>) {
+        let site = EffectParamSite::Const(const_);
+        for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
+            if !matches!(
+                binding.key.kind(),
+                EffectKeyKind::Type | EffectKeyKind::Trait
+            ) {
+                continue;
+            }
+            let idx = binding.binding_idx as usize;
+            let Some(resolved_binding) = self.resolved_effect_binding(site, idx) else {
+                continue;
+            };
+            self.register_var_in_current_scope(
+                resolved_binding.requirement.binding_name,
+                LocalBinding::effect_param(&resolved_binding),
+            );
         }
     }
 
@@ -599,6 +629,7 @@ impl<'db> TyCheckEnv<'db> {
     fn effect_binding_scope(&self, site: EffectParamSite<'db>) -> ScopeId<'db> {
         match site {
             EffectParamSite::Func(func, _) => func.scope(),
+            EffectParamSite::Const(const_) => const_.scope(),
             EffectParamSite::Contract(contract)
             | EffectParamSite::ContractInit { contract }
             | EffectParamSite::ContractRecvArm { contract, .. } => contract.scope(),
@@ -663,12 +694,66 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    fn effect_site_quote_frame(&self, site: EffectParamSite<'db>) -> Option<usize> {
+        match site {
+            EffectParamSite::Func(func, _) => func.scope().data(self.db).quote_frame_id,
+            EffectParamSite::Const(const_) => const_.scope().data(self.db).quote_frame_id,
+            EffectParamSite::Contract(contract)
+            | EffectParamSite::ContractInit { contract }
+            | EffectParamSite::ContractRecvArm { contract, .. } => {
+                contract.scope().data(self.db).quote_frame_id
+            }
+            EffectParamSite::Closure(def) => def
+                .body
+                .expr_quote_origin(self.db, def.expr)
+                .map(|o| o.frame_id)
+                .or_else(|| def.body.scope().data(self.db).quote_frame_id),
+        }
+    }
+
+    fn param_site_quote_frame(&self, site: ParamSite<'db>) -> Option<usize> {
+        match site {
+            ParamSite::Func(func) => func.scope().data(self.db).quote_frame_id,
+            ParamSite::ContractInit(contract) => contract.scope().data(self.db).quote_frame_id,
+            ParamSite::Closure(def) | ParamSite::ClosureEnv(def) => def
+                .body
+                .expr_quote_origin(self.db, def.expr)
+                .map(|o| o.frame_id)
+                .or_else(|| def.body.scope().data(self.db).quote_frame_id),
+            ParamSite::EffectField(effect_site) => self.effect_site_quote_frame(effect_site),
+        }
+    }
+
+    fn binding_quote_frame(&self, binding: LocalBinding<'db>) -> Option<usize> {
+        match binding {
+            LocalBinding::Local { pat, .. } => {
+                if let Partial::Present(Pat::Path(Partial::Present(pat_path), _)) =
+                    pat.data(self.db, self.body)
+                {
+                    pat_path.local_quote_origin(self.db).map(|o| o.frame_id)
+                } else {
+                    None
+                }
+            }
+            LocalBinding::Param { site, idx, .. } => {
+                if param_name(self.db, site, idx).is_some_and(|n| n.data(self.db) == "self") {
+                    None
+                } else {
+                    self.param_site_quote_frame(site)
+                }
+            }
+            LocalBinding::ParamPart { site, .. } => self.param_site_quote_frame(site),
+            LocalBinding::EffectParam { site, .. } => self.effect_site_quote_frame(site),
+        }
+    }
+
     fn register_var_in_current_scope(&mut self, name: IdentId<'db>, binding: LocalBinding<'db>) {
         let block_idx = self.current_block_idx();
+        let frame_id = self.binding_quote_frame(binding);
         self.var_env
             .last_mut()
             .expect("scope exists")
-            .register_var(name, binding);
+            .register_var(name, frame_id, binding);
         self.binding_block_idx.insert(binding, block_idx);
     }
 
@@ -748,6 +833,14 @@ impl<'db> TyCheckEnv<'db> {
         if self.value_path_refs[expr].replace(value_path).is_some() {
             panic!("value path ref is already registered for the given expr")
         }
+    }
+
+    pub(super) fn register_type_construct_lowering(
+        &mut self,
+        expr: ExprId,
+        lowering: super::TypeConstructLowering<'db>,
+    ) {
+        self.type_construct_lowerings.insert(expr, lowering);
     }
 
     pub(super) fn register_path_requirements(
@@ -1590,9 +1683,13 @@ impl<'db> TyCheckEnv<'db> {
     /// `pending_vars` map will be empty.
     pub(super) fn flush_pending_bindings(&mut self) {
         let block_idx = self.current_block_idx();
-        let var_env = self.var_env.last_mut().unwrap();
-        for (name, binding) in self.pending_vars.drain() {
-            var_env.register_var(name, binding);
+        let pending: Vec<_> = self.pending_vars.drain().collect();
+        for (name, binding) in pending {
+            let frame_id = self.binding_quote_frame(binding);
+            self.var_env
+                .last_mut()
+                .unwrap()
+                .register_var(name, frame_id, binding);
             self.binding_block_idx.insert(binding, block_idx);
         }
     }
@@ -1853,6 +1950,7 @@ impl<'db> TyCheckEnv<'db> {
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
+            type_construct_lowerings: self.type_construct_lowerings,
             semantic_expr_lowering: self.semantic_expr_lowering,
             record_init_lowering: self.record_init_lowering,
             closure_infos: self.closure_infos,
@@ -1905,9 +2003,61 @@ impl<'db> TyChecker<'db> {
     pub(super) fn seed_effect_witnesses(&mut self) {
         match self.env.owner {
             BodyOwner::Func(func, mode) => self.seed_func_effect_witnesses(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => self.seed_const_effect_witnesses(const_),
+            BodyOwner::AnonConstBody { body, .. } => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(self.db)
+                    && const_.body(self.db).to_opt() == Some(body)
+                {
+                    self.seed_const_effect_witnesses(const_);
+                }
+            }
+            BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
                 self.seed_contract_effect_witnesses();
+            }
+        }
+    }
+
+    fn seed_const_effect_witnesses(&mut self, const_: Const<'db>) {
+        let assumptions = self.env.base_assumptions();
+        let site = EffectParamSite::Const(const_);
+
+        for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
+            if !matches!(
+                binding.key.kind(),
+                EffectKeyKind::Type | EffectKeyKind::Trait
+            ) {
+                continue;
+            }
+
+            let idx = binding.binding_idx as usize;
+            let Some(resolved_binding) = self.env.resolved_effect_binding(site, idx) else {
+                continue;
+            };
+            let local_binding = LocalBinding::effect_param(&resolved_binding);
+            let provided = ProvidedEffect {
+                origin: EffectOrigin::Param(local_binding),
+                ty: EffectEnvView::new(site)
+                    .visible_effect_binding_ty(self.db, idx)
+                    .unwrap_or_else(|| self.env.lookup_binding_ty(&local_binding)),
+                is_mut: local_binding.is_mut(),
+            };
+
+            if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, &binding)
+                && let Some(forwarder) = seed_forwarder_from_requirement(
+                    self,
+                    &req,
+                    provided,
+                    const_.scope(),
+                    assumptions,
+                )
+            {
+                self.env.effect_env_mut().insert_forwarder(
+                    self.db,
+                    forwarder,
+                    const_.scope(),
+                    assumptions,
+                );
             }
         }
     }
@@ -2059,13 +2209,33 @@ impl<'db> TyChecker<'db> {
 
 pub(super) struct BlockEnv<'db> {
     pub(super) scope: ScopeId<'db>,
-    pub(super) vars: FxHashMap<IdentId<'db>, LocalBinding<'db>>,
+    pub(super) vars: FxHashMap<IdentId<'db>, Vec<(Option<usize>, LocalBinding<'db>)>>,
     idx: usize,
 }
 
 impl<'db> BlockEnv<'db> {
     pub(super) fn lookup_var(&self, var: IdentId<'db>) -> Option<LocalBinding<'db>> {
-        self.vars.get(&var).copied()
+        self.vars
+            .get(&var)
+            .and_then(|entries| entries.last().map(|(_, b)| *b))
+    }
+
+    pub(super) fn lookup_var_for_frame(
+        &self,
+        var: IdentId<'db>,
+        ref_frame: Option<usize>,
+    ) -> Option<LocalBinding<'db>> {
+        self.vars
+            .get(&var)?
+            .iter()
+            .rev()
+            .find_map(|&(bind_frame, binding)| {
+                let compatible = match (ref_frame, bind_frame) {
+                    (Some(r), Some(b)) => r == b,
+                    _ => true,
+                };
+                compatible.then_some(binding)
+            })
     }
 
     fn new(scope: ScopeId<'db>, idx: usize) -> Self {
@@ -2076,8 +2246,13 @@ impl<'db> BlockEnv<'db> {
         }
     }
 
-    fn register_var(&mut self, name: IdentId<'db>, var: LocalBinding<'db>) {
-        self.vars.insert(name, var);
+    fn register_var(
+        &mut self,
+        name: IdentId<'db>,
+        frame_id: Option<usize>,
+        var: LocalBinding<'db>,
+    ) {
+        self.vars.entry(name).or_default().push((frame_id, var));
     }
 }
 
@@ -2086,6 +2261,8 @@ pub enum EffectParamSite<'db> {
     /// A function's effects, at the mode of the body that binds them (`None`
     /// for a function without one).
     Func(Func<'db>, Option<BorrowKind>),
+    /// A `const` item's effects (e.g., `const X: T uses (Reflect) = ...`).
+    Const(Const<'db>),
     Contract(Contract<'db>),
     ContractInit {
         contract: Contract<'db>,
@@ -2303,6 +2480,7 @@ fn effect_param_name<'db>(
 ) -> Option<IdentId<'db>> {
     match site {
         EffectParamSite::Func(func, _) => func.effect_params(db).nth(idx).and_then(|p| p.name(db)),
+        EffectParamSite::Const(const_) => const_.effects(db).data(db).get(idx).and_then(|p| p.name),
         EffectParamSite::Contract(contract) => {
             contract.effects(db).data(db).get(idx).and_then(|p| p.name)
         }
@@ -2339,6 +2517,7 @@ pub(super) fn effect_param_span<'db>(
             .effects()
             .param_idx(func.effect_origin(db, idx))
             .into(),
+        EffectParamSite::Const(const_) => const_.span().effects().param_idx(idx).into(),
         EffectParamSite::Contract(contract) => contract.span().effects().param_idx(idx).into(),
         EffectParamSite::ContractInit { contract } => {
             contract.span().init_block().effects().param_idx(idx).into()

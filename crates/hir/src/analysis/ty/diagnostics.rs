@@ -205,6 +205,12 @@ pub enum TyLowerDiag<'db> {
         collection: TyId<'db>,
         position: &'static str,
     },
+    /// A compile-time-only type (such as `Type`) used in a runtime position.
+    CompileTimeOnlyType {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        position: &'static str,
+    },
     InvalidTypeArgKind {
         span: DynLazySpan<'db>,
         expected: Option<Kind<'db>>,
@@ -309,6 +315,10 @@ pub enum TyLowerDiag<'db> {
         abort: ConstAbort<'db>,
     },
     ConstEvalNonConstCall(DynLazySpan<'db>),
+    ConstEvalCapabilityDenied {
+        span: DynLazySpan<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstEvalDivisionByZero(DynLazySpan<'db>),
     ConstEvalOutOfBounds(DynLazySpan<'db>),
     ConstEvalInvalidOperation {
@@ -473,6 +483,7 @@ impl TyLowerDiag<'_> {
             Self::FamilyNonPlainConstParam { .. } => 98,
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
+            Self::CompileTimeOnlyType { .. } => 99,
             Self::InvalidTypeArgKind { .. } => 1,
             Self::RecursiveType { .. } => 2,
             Self::GrowingRecursiveType(_) => 57,
@@ -494,6 +505,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalAssertionFailed { .. } => 36,
             Self::ConstEvalAborted { .. } => 72,
             Self::ConstEvalNonConstCall(_) => 24,
+            Self::ConstEvalCapabilityDenied { .. } => 100,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
             Self::ConstEvalInvalidOperation { .. } => 52,
@@ -860,6 +872,12 @@ pub enum BodyDiag<'db> {
     /// arguments of this call, as `S<{N - 5}>` does at `N = 2`. `fault` is the
     /// evaluation failure, reported at the constant.
     CallReturnTypeConstFault {
+        call: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
+    /// A constant or compile-time type expression in a callee's parameter type
+    /// fails to evaluate for the generic arguments of this call.
+    CallParamTypeConstFault {
         call: DynLazySpan<'db>,
         fault: Box<TyDiagCollection<'db>>,
     },
@@ -1457,6 +1475,11 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
     },
+    ConstFnCapabilityDenied {
+        primary: DynLazySpan<'db>,
+        callee: CallableDef<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstFnEffectfulCall {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
@@ -1657,7 +1680,7 @@ impl<'db> BodyDiag<'db> {
             Self::RuntimeParameterInConst { .. } => 158,
             Self::ConstDependencyMustBeKnown { .. } => 90,
             Self::ConstEvaluationFailed { .. } => 89,
-            Self::CallReturnTypeConstFault { .. } => 96,
+            Self::CallReturnTypeConstFault { .. } | Self::CallParamTypeConstFault { .. } => 96,
             Self::FieldTypeConstFault { .. } => 163,
             Self::WhereConstPredicateFailed(..) => 91,
             Self::GenericConstPredicateUnsupported(..) => 92,
@@ -1766,6 +1789,7 @@ impl<'db> BodyDiag<'db> {
             Self::RecvFallbackReturnTypeNotAllowed { .. } => 80,
             Self::ConstFnEffectsNotAllowed(_) => 55,
             Self::ConstFnNonConstCall { .. } => 62,
+            Self::ConstFnCapabilityDenied { .. } => 165,
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,

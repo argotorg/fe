@@ -1,0 +1,113 @@
+struct Leaf<T> {
+    pub value: T,
+}
+
+struct Node<L, R> {
+    pub left: L,
+    pub right: R,
+}
+
+fn tree(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        Leaf<t>
+    } else {
+        let sub = tree(t, n - 1)
+        Node<sub, sub>
+    }
+}
+
+fn pair_or_array(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        (t, bool)
+    } else {
+        [t; n]
+    }
+}
+
+fn loop_select(_ n: usize) -> Type {
+    var acc: usize = 0
+    var i: usize = 0
+    while i < n {
+        acc += i
+        i += 1
+    }
+    match acc {
+        0 => u8,
+        3 => u64,
+        _ => u256,
+    }
+}
+
+const BIG: bool = true
+const SMALL: bool = false
+
+type SmallInt = if SMALL { u256 } else { u64 }
+type BigInt = if BIG { u256 } else { u64 }
+type PairTy = pair_or_array(u256, 0)
+type ArrTy = pair_or_array(u8, 4)
+type LoopTy = loop_select(3)
+
+fn make_tree_0() -> tree(u256, 0) {
+    Leaf { value: 42 }
+}
+
+fn make_tree_1() -> tree(u256, 1) {
+    Node {
+        left: Leaf { value: 1 },
+        right: Leaf { value: 2 },
+    }
+}
+
+fn make_tree_2() -> tree(u256, 2) {
+    Node {
+        left: Node {
+            left: Leaf { value: 1 },
+            right: Leaf { value: 2 },
+        },
+        right: Node {
+            left: Leaf { value: 3 },
+            right: Leaf { value: 4 },
+        },
+    }
+}
+
+fn check_conditionals(_ a: BigInt, _ b: SmallInt) -> (u256, u64) {
+    (a, b)
+}
+
+fn check_inline_if(_ x: if BIG { u256 } else { u64 }) -> u256 {
+    x
+}
+
+fn check_pair(_ p: PairTy) -> (u256, bool) {
+    p
+}
+
+fn check_arr(_ a: ArrTy) -> [u8; 4] {
+    a
+}
+
+fn check_loop_ty(_ x: LoopTy) -> u64 {
+    x
+}
+
+// Nested computed types in generic arguments (call and conditional).
+type WrappedTree = Leaf<tree(u256, 0)>
+type WrappedCond = Leaf<if BIG { u256 } else { u64 }>
+
+fn check_wrapped(_ a: WrappedTree, _ b: WrappedCond) -> (Leaf<Leaf<u256>>, Leaf<u256>) {
+    (a, b)
+}
+
+// Closure capturing a `Type` parameter inside a dynamic type constructor.
+fn apply_type<F: Fn() -> Type>(_ f: F) -> Type uses F::E {
+    f()
+}
+
+fn wrap_via_closure(_ t: Type) -> Type {
+    apply_type(|| Leaf<t>)
+}
+
+fn check_closure_ty(_ x: wrap_via_closure(u256)) -> Leaf<u256> {
+    x
+}

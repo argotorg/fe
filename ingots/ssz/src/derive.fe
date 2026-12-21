@@ -1,0 +1,837 @@
+use core::codec::{
+    ByteCursor, ByteSeq, ByteSink, validate_first_offset, validate_offset_step, write_le_u32,
+}
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{
+    Arm, BindMode, Code, Expr, Init, Item, ParamBinding, Pat, PatScope, Stmts, Where, append,
+    bind_locals, bind_param, construct, construct_variant, empty, ident_of, init, with_type_pat,
+    with_variant_pat,
+}
+use core::num::IntDowncast
+use core::reflect::{
+    Reflect, field, field_count, field_ty, is_tuple_variant, variant, variant_count,
+    variant_field, variant_field_count,
+}
+use core::result::Result
+use ingot::basic::{SszDecode, SszEncode, SszLayout}
+use ingot::error::{BYTES_PER_OFFSET, MAX_SSZ_OFFSET, SszError}
+use ingot::hasher::{Chunk, SszHash, SszHasher}
+use ingot::merkle::{Mixin, TreeShape, hash_progressive_container, hash_union, merkleize_chunks}
+
+// ============================================================================
+// Pure runtime helpers called by derived SSZ implementations
+// ============================================================================
+
+/// Extracts a bounded sub-cursor `[offset, offset + len)` from `cursor`.
+pub fn cursor_slice_at<S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ offset: usize,
+    _ len: usize,
+) -> Result<SszError, ByteCursor<S>> {
+    let (_skip, rest) = match cursor.take_slice(offset) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+    }
+    let (sub, _tail) = match rest.take_slice(len) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+    }
+    Result::Ok(sub)
+}
+
+/// Starts a two-pass container encode, validating `head_size <= MAX_SSZ_OFFSET`.
+pub fn ssz_encode_head_init<K: ByteSink>(
+    _ sink: own K,
+    _ head_size: usize,
+) -> Result<SszError, (K, usize)> {
+    if head_size > MAX_SSZ_OFFSET {
+        sink.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    Result::Ok((sink, head_size))
+}
+
+/// Encodes one field's head entry (inline fixed bytes or 4-byte LE offset).
+pub fn ssz_encode_head_field<T: SszEncode, K: ByteSink>(
+    _ acc: own Result<SszError, (K, usize)>,
+    _ val: T,
+) -> Result<SszError, (K, usize)> {
+    let (s, cur_offset) = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if T::IS_FIXED {
+        return match val.encode_to(s) {
+            Result::Ok(next) => Result::Ok((next, cur_offset)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    let off_u32: u32 = cur_offset.downcast_truncate()
+    let next = match write_le_u32(s, off_u32) {
+        Result::Ok(n) => n,
+        Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+    }
+    let flen = val.encoded_len()
+    if flen > MAX_SSZ_OFFSET - cur_offset {
+        next.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    Result::Ok((next, cur_offset + flen))
+}
+
+/// Drops the running offset after Pass 1 completes.
+pub fn ssz_encode_finish_head<K: ByteSink>(
+    _ acc: own Result<SszError, (K, usize)>,
+) -> Result<SszError, K> {
+    match acc {
+        Result::Ok((s, _off)) => Result::Ok(s),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+/// Encodes one variable field's tail payload (no-op for fixed fields).
+pub fn ssz_encode_tail_field<T: SszEncode, K: ByteSink>(
+    _ acc: own Result<SszError, K>,
+    _ val: T,
+) -> Result<SszError, K> {
+    let s = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if T::IS_FIXED {
+        Result::Ok(s)
+    } else {
+        val.encode_to(s)
+    }
+}
+
+/// Encodes one EIP-8016 `CompatibleUnion` variant (`selector || payload`).
+pub fn ssz_encode_union_variant<T: SszEncode, K: ByteSink>(
+    _ sink: own K,
+    _ selector: u8,
+    _ val: T,
+) -> Result<SszError, K> {
+    let s1 = match sink.write_byte(selector) {
+        Result::Ok(next) => next,
+        Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+    }
+    val.encode_to(s1)
+}
+
+/// Maximum field count supported by `SszDecodeDerive`'s stack-allocated head table.
+const MAX_DERIVE_FIELDS: usize = 64
+
+/// Pass-1 head-scan state for unified fixed and variable container decoding.
+pub struct SszHeadState<S: ByteSeq + Copy> {
+    pub cur: ByteCursor<S>,
+    pub head_cur: ByteCursor<S>,
+    pub scope: usize,
+    pub head_pos: usize,
+    pub starts: [usize; MAX_DERIVE_FIELDS],
+    pub lens: [usize; MAX_DERIVE_FIELDS],
+    pub var_offsets: [usize; MAX_DERIVE_FIELDS],
+    pub var_slots: [usize; MAX_DERIVE_FIELDS],
+    pub var_count: usize,
+}
+
+pub fn ssz_decode_head_init<S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ is_fixed: bool,
+    _ fixed_size: usize,
+    _ head_size: usize,
+) -> Result<SszError, SszHeadState<S>> {
+    let scope = cursor.remaining()
+    if scope > MAX_SSZ_OFFSET || head_size > MAX_SSZ_OFFSET {
+        cursor.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    if is_fixed {
+        if fixed_size == 0 {
+            cursor.abort()
+            return Result::Err(SszError::ScopeWidthless)
+        }
+        if scope != fixed_size {
+            cursor.abort()
+            return Result::Err(SszError::Scope {
+                expected: fixed_size,
+                actual: scope,
+            })
+        }
+    } else if scope < head_size {
+        cursor.abort()
+        return Result::Err(SszError::ScopeTooSmall {
+            expected: head_size,
+            actual: scope,
+        })
+    }
+    Result::Ok(SszHeadState {
+        cur: cursor,
+        head_cur: cursor,
+        scope,
+        head_pos: 0,
+        starts: [0; MAX_DERIVE_FIELDS],
+        lens: [0; MAX_DERIVE_FIELDS],
+        var_offsets: [0; MAX_DERIVE_FIELDS],
+        var_slots: [0; MAX_DERIVE_FIELDS],
+        var_count: 0,
+    })
+}
+
+pub fn ssz_decode_head_field<T: SszLayout, S: ByteSeq + Copy>(
+    _ acc: own Result<SszError, SszHeadState<S>>,
+    _ idx: usize,
+) -> Result<SszError, SszHeadState<S>> {
+    var st = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if T::IS_FIXED {
+        let fw = T::FIXED_SIZE
+        if fw == 0 {
+            st.head_cur.abort()
+            st.cur.abort()
+            return Result::Err(SszError::ScopeWidthless)
+        }
+        let (_skip, next_h) = match st.head_cur.take_slice(fw) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                st.cur.abort()
+                return Result::Err(SszError::from_codec(e))
+            }
+        }
+        st.starts[idx] = st.head_pos
+        st.lens[idx] = fw
+        st.head_pos += fw
+        st.head_cur = next_h
+    } else {
+        let (off_u32, next_h) = match st.head_cur.read_le_u32() {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                st.cur.abort()
+                return Result::Err(SszError::from_codec(e))
+            }
+        }
+        st.var_offsets[st.var_count] = off_u32 as usize
+        st.var_slots[st.var_count] = idx
+        st.var_count += 1
+        st.head_pos += BYTES_PER_OFFSET
+        st.head_cur = next_h
+    }
+    Result::Ok(st)
+}
+
+pub fn ssz_decode_head_finish<S: ByteSeq + Copy>(
+    _ acc: own Result<SszError, SszHeadState<S>>,
+    _ is_fixed: bool,
+    _ head_size: usize,
+) -> Result<SszError, (ByteCursor<S>, [usize; MAX_DERIVE_FIELDS], [usize; MAX_DERIVE_FIELDS])> {
+    var st = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    st.head_cur.abort()
+    if !is_fixed {
+        match validate_first_offset(st.var_offsets[0], head_size, st.scope) {
+            Result::Ok(()) => {}
+            Result::Err(e) => {
+                st.cur.abort()
+                return Result::Err(SszError::from_codec(e))
+            }
+        }
+        var k: usize = 1
+        while k < st.var_count {
+            match validate_offset_step(st.var_offsets[k - 1], st.var_offsets[k], st.scope) {
+                Result::Ok(()) => {}
+                Result::Err(e) => {
+                    st.cur.abort()
+                    return Result::Err(SszError::from_codec(e))
+                }
+            }
+            k += 1
+        }
+        var m: usize = 0
+        while m < st.var_count {
+            let end_off = if m + 1 < st.var_count {
+                st.var_offsets[m + 1]
+            } else {
+                st.scope
+            }
+            let slot = st.var_slots[m]
+            st.starts[slot] = st.var_offsets[m]
+            st.lens[slot] = end_off - st.var_offsets[m]
+            m += 1
+        }
+    }
+    Result::Ok((st.cur, st.starts, st.lens))
+}
+
+pub fn ssz_decode_field_at<T: SszDecode, S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ start: usize,
+    _ len: usize,
+) -> Result<SszError, T> {
+    let sub = match cursor_slice_at(cursor, start, len) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err(e),
+    }
+    T::ssz_decode(sub)
+}
+
+pub fn ssz_decode_union_header<S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+) -> Result<SszError, (u8, ByteCursor<S>)> {
+    let scope = cursor.remaining()
+    if scope == 0 {
+        cursor.abort()
+        return Result::Err(SszError::NoSelector)
+    }
+    if scope > MAX_SSZ_OFFSET {
+        cursor.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    match cursor.read_u8() {
+        Result::Ok(v) => Result::Ok(v),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+// ============================================================================
+// Derive providers
+// ============================================================================
+
+/// Generic `Derive` provider for `SszLayout` on structs and tuples.
+pub struct SszLayoutDerive {}
+impl Copy for SszLayoutDerive {}
+
+impl Derive<trait SszLayout> for SszLayoutDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszLayout }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = field_count(subject)
+        assert!(n > 0)
+        var is_fixed_expr: Code<Expr> = quote { true }
+        var head_size_expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            is_fixed_expr = quote { (${is_fixed_expr}) && <${ft} as SszLayout>::IS_FIXED }
+            head_size_expr = quote { (${head_size_expr}) + <${ft} as SszLayout>::HEAD_SIZE }
+            i += 1
+        }
+        quote {
+            const IS_FIXED: bool = ${is_fixed_expr}
+            const FIXED_SIZE: usize = if (${is_fixed_expr}) { ${head_size_expr} } else { 0 }
+            const HEAD_SIZE: usize = ${head_size_expr}
+        }
+    }
+}
+
+/// Generic `Derive` provider for `SszEncode` on fixed and variable structs and tuples.
+pub struct SszEncodeDerive {}
+impl Copy for SszEncodeDerive {}
+
+impl Derive<trait SszEncode> for SszEncodeDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszEncode }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = field_count(subject)
+        assert!(n > 0)
+        let len_method: Code<Item> =
+            with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                var total_expr: Code<Expr> = quote { Self::HEAD_SIZE }
+                var i: usize = 0
+                while i < n {
+                    let f = field(subject, i)
+                    let ft = field_ty(f)
+                    let fv = scope.field(f)
+                    total_expr = quote {
+                        (${total_expr})
+                            + (if <${ft} as SszLayout>::IS_FIXED {
+                                0
+                            } else {
+                                <${ft} as SszEncode>::encoded_len(${fv})
+                            })
+                    }
+                    i += 1
+                }
+                quote {
+                    fn encoded_len(self) -> usize {
+                        let ${pat} = self
+                        ${total_expr}
+                    }
+                }
+            })
+
+        let enc_method: Code<Item> =
+            with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                bind_param<Item>(ident_of([115]), |sb: ParamBinding| {
+                    let sp = sb.pattern()
+                    let sv = sb.value()
+                    var acc: Code<Expr> = quote { ssz_encode_head_init(${sv}, Self::HEAD_SIZE) }
+                    var i: usize = 0
+                    while i < n {
+                        let f = field(subject, i)
+                        let fv = scope.field(f)
+                        acc = quote { ssz_encode_head_field(${acc}, ${fv}) }
+                        i += 1
+                    }
+                    acc = quote { ssz_encode_finish_head(${acc}) }
+                    var j: usize = 0
+                    while j < n {
+                        let f = field(subject, j)
+                        let fv = scope.field(f)
+                        acc = quote { ssz_encode_tail_field(${acc}, ${fv}) }
+                        j += 1
+                    }
+                    quote {
+                        fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+                            let ${pat} = self
+                            let ${sp} = sink
+                            ${acc}
+                        }
+                    }
+                })
+            })
+
+        append<Item>(len_method, enc_method)
+    }
+}
+
+/// Generic `Derive` provider for `SszDecode` on fixed and variable structs and tuples.
+/// Validates the complete head and offset table before decoding any field.
+pub struct SszDecodeDerive {}
+impl Copy for SszDecodeDerive {}
+
+impl Derive<trait SszDecode> for SszDecodeDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszDecode }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = field_count(subject)
+        assert!(n > 0 && n <= MAX_DERIVE_FIELDS)
+        bind_param<Item>(ident_of([99]), |cb: ParamBinding| {
+            let cp = cb.pattern()
+            let cv = cb.value()
+            var head_acc: Code<Expr> = quote {
+                ssz_decode_head_init(${cv}, Self::IS_FIXED, Self::FIXED_SIZE, Self::HEAD_SIZE)
+            }
+            var i: usize = 0
+            while i < n {
+                let ft = field_ty(field(subject, i))
+                let idx = i
+                head_acc = quote {
+                    ssz_decode_head_field<${ft}, _>(${head_acc}, ${idx})
+                }
+                i += 1
+            }
+
+            let labels = [ident_of([99]), ident_of([115]), ident_of([108])]
+            let body_stmts: Code<Stmts> = bind_locals<3>(labels, |bs: [ParamBinding; 3]| {
+                let cur_p = bs[0].pattern()
+                let cur_v = bs[0].value()
+                let starts_p = bs[1].pattern()
+                let starts_v = bs[1].value()
+                let lens_p = bs[2].pattern()
+                let lens_v = bs[2].value()
+
+                var inits: Code<Init> = empty<Init>()
+                var j: usize = 0
+                while j < n {
+                    let ft = field_ty(field(subject, j))
+                    let idx = j
+                    let f_expr: Code<Expr> = quote {
+                        match ssz_decode_field_at<${ft}, _>(${cur_v}, (${starts_v})[${idx}], (${lens_v})[${idx}]) {
+                            Result::Ok(v) => v,
+                            Result::Err(e) => {
+                                (${cur_v}).abort()
+                                return Result::Err(e)
+                            }
+                        }
+                    }
+                    inits = append<Init>(inits, init(f_expr))
+                    j += 1
+                }
+                let ctor = construct(subject, inits)
+                quote stmts {
+                    let (${cur_p}, ${starts_p}, ${lens_p}) = match ssz_decode_head_finish(
+                        ${head_acc},
+                        Self::IS_FIXED,
+                        Self::HEAD_SIZE,
+                    ) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(e),
+                    }
+                    let value = ${ctor}
+                    (${cur_v}).abort()
+                    return Result::Ok(value)
+                }
+            })
+
+            quote {
+                fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+                    let ${cp} = cursor
+                    ${body_stmts}
+                }
+            }
+        })
+    }
+}
+
+/// Generic `Derive` provider for `SszHash<H>` on classical containers (structs and tuples).
+/// Emits `where FieldTy: SszHash<H>` for every field, enforcing hasher homogeneity at compile time.
+pub struct SszHashDerive {}
+impl Copy for SszHashDerive {}
+
+impl<H: SszHasher> Derive<trait SszHash<H>> for SszHashDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszHash<H> }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = field_count(subject)
+        assert!(n > 0)
+        with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            var chunks: Code<Init> = empty<Init>()
+            var i: usize = 0
+            while i < n {
+                let f = field(subject, i)
+                let ft = field_ty(f)
+                let fv = scope.field(f)
+                let expr: Code<Expr> = quote { <${ft} as SszHash<H>>::hash_tree_root(${fv}) }
+                chunks = append<Init>(chunks, init(expr))
+                i += 1
+            }
+            quote {
+                fn hash_tree_root(self) -> Chunk<H> {
+                    let ${pat} = self
+                    let roots: [Chunk<H>; ${n}] = [${..chunks}]
+                    match merkleize_chunks(
+                        TreeShape::Bounded { chunk_limit: ${n} },
+                        roots,
+                        ${n},
+                        Mixin<H>::None,
+                    ) {
+                        Result::Ok(r) => r,
+                        Result::Err(_) => panic(),
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Generic `Derive` provider for `SszHash<H>` on EIP-7495 `ProgressiveContainer` types.
+/// `ACTIVE_FIELDS` is the non-zero bitmask of active field slots; its popcount must match
+/// the struct's field count.
+pub struct SszProgressiveHashDerive<const ACTIVE_FIELDS: u256> {}
+impl<const ACTIVE_FIELDS: u256> Copy for SszProgressiveHashDerive<ACTIVE_FIELDS> {}
+
+impl<H: SszHasher, const ACTIVE_FIELDS: u256> Derive<trait SszHash<H>>
+    for SszProgressiveHashDerive<ACTIVE_FIELDS>
+{
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszHash<H> }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        assert!(ACTIVE_FIELDS != 0)
+        let n = field_count(subject)
+        var width: usize = 0
+        var tmp = ACTIVE_FIELDS
+        while tmp > 0 {
+            width += 1
+            tmp = tmp >> 1
+        }
+        assert!(width > 0 && width <= 256)
+        with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            var slots: Code<Init> = empty<Init>()
+            var fidx: usize = 0
+            var bit: usize = 0
+            while bit < width {
+                if ((ACTIVE_FIELDS >> (bit as u256)) & 1) != 0 {
+                    assert!(fidx < n)
+                    let f = field(subject, fidx)
+                    let ft = field_ty(f)
+                    let fv = scope.field(f)
+                    let expr: Code<Expr> = quote { <${ft} as SszHash<H>>::hash_tree_root(${fv}) }
+                    slots = append<Init>(slots, init(expr))
+                    fidx += 1
+                } else {
+                    let expr: Code<Expr> = quote { Chunk<H>::zero() }
+                    slots = append<Init>(slots, init(expr))
+                }
+                bit += 1
+            }
+            assert!(fidx == n)
+            quote {
+                fn hash_tree_root(self) -> Chunk<H> {
+                    let ${pat} = self
+                    let roots: [Chunk<H>; ${width}] = [${..slots}]
+                    match hash_progressive_container(roots, ${ACTIVE_FIELDS}) {
+                        Result::Ok(r) => r,
+                        Result::Err(_) => panic(),
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Generic `Derive` provider for EIP-8016 `CompatibleUnion` enums whose variants are
+/// single-payload tuple variants mapped to selectors `1..=variant_count` (`<= 127`).
+pub struct SszCompatibleUnionDerive {}
+impl Copy for SszCompatibleUnionDerive {}
+
+impl Derive<trait SszLayout> for SszCompatibleUnionDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let vc = variant_count(subject)
+        assert!(vc > 0 && vc <= 127)
+        quote {
+            const IS_FIXED: bool = false
+            const FIXED_SIZE: usize = 0
+            const HEAD_SIZE: usize = BYTES_PER_OFFSET
+        }
+    }
+}
+
+impl Derive<trait SszEncode> for SszCompatibleUnionDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let vc = variant_count(subject)
+        var i: usize = 0
+        while i < vc {
+            let v = variant(subject, i)
+            assert!(is_tuple_variant(v) && variant_field_count(v) == 1)
+            let ft = field_ty(variant_field(v, 0))
+            let p: Code<Where> = quote { where ${ft}: SszEncode }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let vc = variant_count(subject)
+        assert!(vc > 0 && vc <= 127)
+        var len_arms: Code<Arm> = empty<Arm>()
+        var i: usize = 0
+        while i < vc {
+            let v = variant(subject, i)
+            let f = variant_field(v, 0)
+            let ft = field_ty(f)
+            let l_arm: Code<Arm> =
+                with_variant_pat<Arm>(v, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                    let fv = scope.field(f)
+                    quote { ${pat} => 1 + <${ft} as SszEncode>::encoded_len(${fv}), }
+                })
+            len_arms = append<Arm>(len_arms, l_arm)
+            i += 1
+        }
+        let len_method: Code<Item> = quote {
+            fn encoded_len(self) -> usize {
+                match self {
+                    ${len_arms}
+                }
+            }
+        }
+        let enc_method: Code<Item> = bind_param<Item>(ident_of([115]), |sb: ParamBinding| {
+            let sp = sb.pattern()
+            let sv = sb.value()
+            var enc_arms: Code<Arm> = empty<Arm>()
+            var j: usize = 0
+            while j < vc {
+                let v = variant(subject, j)
+                let f = variant_field(v, 0)
+                let sel: u8 = (j + 1).downcast_truncate()
+                let e_arm: Code<Arm> =
+                    with_variant_pat<Arm>(v, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                        let fv = scope.field(f)
+                        quote {
+                            ${pat} => ssz_encode_union_variant(${sv}, ${sel}, ${fv}),
+                        }
+                    })
+                enc_arms = append<Arm>(enc_arms, e_arm)
+                j += 1
+            }
+            quote {
+                fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+                    let ${sp} = sink
+                    match self {
+                        ${enc_arms}
+                    }
+                }
+            }
+        })
+        append<Item>(len_method, enc_method)
+    }
+}
+
+impl Derive<trait SszDecode> for SszCompatibleUnionDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let vc = variant_count(subject)
+        var i: usize = 0
+        while i < vc {
+            let v = variant(subject, i)
+            assert!(is_tuple_variant(v) && variant_field_count(v) == 1)
+            let ft = field_ty(variant_field(v, 0))
+            let p: Code<Where> = quote { where ${ft}: SszDecode }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let vc = variant_count(subject)
+        assert!(vc > 0 && vc <= 127)
+        bind_param<Item>(ident_of([99]), |cb: ParamBinding| {
+            let cp = cb.pattern()
+            let cv = cb.value()
+            let labels = [ident_of([115]), ident_of([114])]
+            let body_stmts: Code<Stmts> = bind_locals<2>(labels, |bs: [ParamBinding; 2]| {
+                let sel_p = bs[0].pattern()
+                let sel_v = bs[0].value()
+                let rest_p = bs[1].pattern()
+                let rest_v = bs[1].value()
+                var dec_expr: Code<Expr> = quote {
+                    {
+                        (${rest_v}).abort()
+                        Result::Err(SszError::UnknownSelector { selector: ${sel_v} })
+                    }
+                }
+                var i: usize = vc
+                while i > 0 {
+                    i -= 1
+                    let v = variant(subject, i)
+                    let ft = field_ty(variant_field(v, 0))
+                    let sel: u8 = (i + 1).downcast_truncate()
+                    let val_expr: Code<Expr> = quote {
+                        match <${ft} as SszDecode>::ssz_decode(${rest_v}) {
+                            Result::Ok(x) => x,
+                            Result::Err(e) => return Result::Err(e),
+                        }
+                    }
+                    let ctor = construct_variant(v, init(val_expr))
+                    dec_expr = quote {
+                        if (${sel_v}) == ${sel} {
+                            Result::Ok(${ctor})
+                        } else {
+                            ${dec_expr}
+                        }
+                    }
+                }
+                quote stmts {
+                    let (${sel_p}, ${rest_p}) = match ssz_decode_union_header(${cv}) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(e),
+                    }
+                    return ${dec_expr}
+                }
+            })
+            quote {
+                fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+                    let ${cp} = cursor
+                    ${body_stmts}
+                }
+            }
+        })
+    }
+}
+
+impl<H: SszHasher> Derive<trait SszHash<H>> for SszCompatibleUnionDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let vc = variant_count(subject)
+        var i: usize = 0
+        while i < vc {
+            let v = variant(subject, i)
+            assert!(is_tuple_variant(v) && variant_field_count(v) == 1)
+            let ft = field_ty(variant_field(v, 0))
+            let p: Code<Where> = quote { where ${ft}: SszHash<H> }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let vc = variant_count(subject)
+        assert!(vc > 0 && vc <= 127)
+        var arms: Code<Arm> = empty<Arm>()
+        var i: usize = 0
+        while i < vc {
+            let v = variant(subject, i)
+            let f = variant_field(v, 0)
+            let ft = field_ty(f)
+            let sel: u8 = (i + 1).downcast_truncate()
+            let arm: Code<Arm> =
+                with_variant_pat<Arm>(v, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                    let fv = scope.field(f)
+                    quote {
+                        ${pat} => hash_union<H>(<${ft} as SszHash<H>>::hash_tree_root(${fv}), ${sel}),
+                    }
+                })
+            arms = append<Arm>(arms, arm)
+            i += 1
+        }
+        quote {
+            fn hash_tree_root(self) -> Chunk<H> {
+                match self {
+                    ${arms}
+                }
+            }
+        }
+    }
+}

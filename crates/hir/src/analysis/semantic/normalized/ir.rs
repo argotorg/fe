@@ -636,6 +636,14 @@ pub enum NExpr<'db> {
         args: Box<[NOperand]>,
         effect_args: Box<[NEffectArg<'db>]>,
     },
+    ConstructType {
+        op: crate::analysis::semantic::TypeConstructOp<'db>,
+        args: Box<[NOperand]>,
+    },
+    ItemQuote {
+        expression: crate::hir_def::ExprId,
+        holes: Box<[NOperand]>,
+    },
 }
 
 impl<'db> NExpr<'db> {
@@ -657,7 +665,9 @@ impl<'db> NExpr<'db> {
             Self::AggregateMake { fields, .. } | Self::EnumMake { fields, .. } => {
                 fields.iter().copied().for_each(f);
             }
-            Self::Call { args, .. } => args.iter().copied().for_each(f),
+            Self::Call { args, .. }
+            | Self::ConstructType { args, .. }
+            | Self::ItemQuote { holes: args, .. } => args.iter().copied().for_each(f),
             Self::Load { .. }
             | Self::Borrow { .. }
             | Self::MakeView { .. }
@@ -689,7 +699,9 @@ impl<'db> NExpr<'db> {
             | Self::GetEnumTag { .. }
             | Self::IsEnumVariant { .. }
             | Self::CodeRegionOffset { .. }
-            | Self::CodeRegionLen { .. } => {}
+            | Self::CodeRegionLen { .. }
+            | Self::ConstructType { .. }
+            | Self::ItemQuote { .. } => {}
         }
     }
 

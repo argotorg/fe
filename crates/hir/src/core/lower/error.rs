@@ -366,6 +366,7 @@ fn create_selector_const<'db>(
         body_ctxt.f_ctxt.top_mod(),
         body_ctxt.f_ctxt.lazy_func(),
         body_ctxt.source_map,
+        body_ctxt.expr_quote_origins,
         origin,
     );
     body_ctxt.f_ctxt.leave_item_scope(body);
