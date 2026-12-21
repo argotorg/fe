@@ -587,10 +587,18 @@ pub fn decompose_app(_ t: Type) -> (Type, usize) uses (Reflect) {
     (__reflect_app_head(t), __reflect_app_arg_count(t))
 }
 
+/// Returns `true` when `t` is a tuple or a struct whose declared fields are
+/// all accessible from the current reflection scope, without disclosing the
+/// count of any inaccessible fields. Refuses opaque formal type parameters.
+pub fn all_fields_visible(_ t: Type) -> bool uses (Reflect) {
+    __reflect_all_fields_visible(t)
+}
+
 extern {
     const fn __reflect_arity(_ t: Type) -> usize
     const fn __reflect_parameter(_ t: Type, _ index: usize) -> Type
     const fn __reflect_app_head(_ t: Type) -> Type
     const fn __reflect_app_arg_count(_ t: Type) -> usize
     const fn __reflect_app_arg(_ t: Type, _ index: usize) -> Type
+    const fn __reflect_all_fields_visible(_ t: Type) -> bool
 }

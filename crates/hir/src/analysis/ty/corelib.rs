@@ -345,6 +345,7 @@ pub(crate) enum ReflectIntrinsic {
     AppHead,
     AppArgCount,
     AppArg,
+    AllFieldsVisible,
 }
 
 #[derive(Clone, Copy)]
@@ -557,6 +558,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArgCount))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArg))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_all_fields_visible") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AllFieldsVisible,
+        ))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {

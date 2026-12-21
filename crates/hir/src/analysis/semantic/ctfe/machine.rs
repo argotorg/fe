@@ -443,6 +443,23 @@ fn eval_meta_hook<'db>(
     let origin = SemOrigin::Body(owner);
     let mut machine = CtfeMachine::new(db, config);
     machine.derive_subject_delegation = subject_delegation;
+    if subject_delegation.is_some()
+        && let Some(mapping) = subst.mapping(db)
+    {
+        machine.derive_provider_args = mapping
+            .values()
+            .iter()
+            .copied()
+            .filter(|&ty| {
+                CtfeMachine::as_unapplied_unary_adt(db, ty).is_some_and(|(adt, _)| {
+                    matches!(
+                        adt.adt_ref(db),
+                        crate::analysis::ty::adt_def::AdtRef::Struct(_)
+                    )
+                })
+            })
+            .collect();
+    }
     machine.request_scope = request_scope;
     let outcome = match subject_delegation {
         Some((subject_ty, _)) => {
@@ -628,6 +645,7 @@ struct CtfeMachine<'db, 'body> {
     /// Active cross-package `Derive` subject visibility delegation:
     /// `(subject_ty, request_site_scope)`. Strictly scoped to `subject_ty`.
     derive_subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
+    derive_provider_args: Vec<TyId<'db>>,
     /// Request site scope for `Derive` or `Generate` hooks (determines the
     /// authoritative ingot for `implements<P>` queries).
     request_scope: Option<crate::hir_def::scope_graph::ScopeId<'db>>,
@@ -1295,6 +1313,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             impl_ingots: Vec::new(),
             next_scope_id: 1,
             derive_subject_delegation: None,
+            derive_provider_args: Vec::new(),
             request_scope: None,
         }
     }
@@ -3132,25 +3151,37 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(ty)
     }
 
-    fn open_unary_constructor_if_needed(&self, ty: TyId<'db>) -> TyId<'db> {
-        let (base, applied_args) = ty.decompose_ty_app(self.db);
+    fn as_unapplied_unary_adt(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+    ) -> Option<(crate::analysis::ty::adt_def::AdtDef<'db>, TyId<'db>)> {
+        let unwrapped = ty.as_view(db).unwrap_or(ty);
+        let (base, applied_args) = unwrapped.decompose_ty_app(db);
         if !applied_args.is_empty() {
-            return ty;
+            return None;
         }
-        let crate::analysis::ty::ty_def::Kind::Abs(inner) = ty.kind(self.db) else {
-            return ty;
+        let crate::analysis::ty::ty_def::Kind::Abs(inner) = unwrapped.kind(db) else {
+            return None;
         };
         if inner.0 != crate::analysis::ty::ty_def::Kind::Star
             || inner.1 != crate::analysis::ty::ty_def::Kind::Star
         {
-            return ty;
+            return None;
         }
-        let TyData::TyBase(TyBase::Adt(adt)) = base.data(self.db) else {
-            return ty;
+        let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+            return None;
         };
-        let params = adt.params(self.db);
+        let params = adt.params(db);
         if params.len() == 1 {
-            TyId::app(self.db, base, params[0])
+            Some((*adt, base))
+        } else {
+            None
+        }
+    }
+
+    fn open_unary_constructor_if_needed(&self, ty: TyId<'db>) -> TyId<'db> {
+        if let Some((adt, base)) = Self::as_unapplied_unary_adt(self.db, ty) {
+            TyId::app(self.db, base, adt.params(self.db)[0])
         } else {
             ty
         }
@@ -3160,6 +3191,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
         subject_ty: TyId<'db>,
+        provider_args: &[TyId<'db>],
     ) -> bool {
         use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_ty};
         use rustc_hash::FxHashSet;
@@ -3197,6 +3229,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         {
             for &param in adt.params(db) {
                 allowed.params.insert(param);
+            }
+        }
+        for &arg in provider_args {
+            if let Some((adt, _)) = Self::as_unapplied_unary_adt(db, arg) {
+                allowed.params.insert(adt.params(db)[0]);
             }
         }
 
@@ -3273,7 +3310,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             && self
                 .derive_subject_delegation
                 .is_some_and(|(subject_ty, _)| {
-                    Self::ty_params_scoped_to_derive_subject(self.db, ty, subject_ty)
+                    Self::ty_params_scoped_to_derive_subject(
+                        self.db,
+                        ty,
+                        subject_ty,
+                        &self.derive_provider_args,
+                    )
                 });
         if ty.has_var(self.db)
             || ty.contains_type_eval(self.db)
@@ -4164,6 +4206,32 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     kind: CtfeConstKind::Type(arg_ty),
                 })
             }
+            ReflectIntrinsic::AllFieldsVisible => {
+                use crate::analysis::ty::adt_def::AdtRef;
+                use crate::hir_def::{FieldParent, scope_graph::ScopeId};
+
+                let [ty_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let raw_ty = self.expect_type_const(ty_arg, origin)?;
+                let ty = self.require_non_opaque_head_type(instance, raw_ty, origin)?;
+                let caller_scope = self.reflection_caller_scope(instance);
+                let opened =
+                    self.open_unary_constructor_if_needed(ty.as_view(self.db).unwrap_or(ty));
+                let all_visible = if let Some(AdtRef::Struct(struct_)) = opened.adt_ref(self.db) {
+                    FieldParent::Struct(struct_)
+                        .fields(self.db)
+                        .enumerate()
+                        .all(|(idx, _)| {
+                            let field_scope =
+                                ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
+                            self.is_field_visible_for_ty(opened, field_scope, caller_scope)
+                        })
+                } else {
+                    opened.is_tuple(self.db)
+                };
+                Ok(CtfeConstValue::bool(all_visible))
+            }
         }
     }
 
@@ -4845,13 +4913,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             let queried = self.open_unary_constructor_if_needed(
                 queried_ty.as_view(self.db).unwrap_or(queried_ty),
             );
+            let queried_id = crate::analysis::semantic::consts::const_identity_ty(self.db, queried);
             let subject = self.open_unary_constructor_if_needed(
                 subject_ty.as_view(self.db).unwrap_or(subject_ty),
             );
-            if crate::analysis::semantic::consts::const_identity_ty(self.db, queried)
-                == crate::analysis::semantic::consts::const_identity_ty(self.db, subject)
+            if queried_id == crate::analysis::semantic::consts::const_identity_ty(self.db, subject)
             {
                 return is_scope_visible_from(self.db, field_scope, request_scope);
+            }
+            for &arg in &self.derive_provider_args {
+                let Some((adt, base)) = Self::as_unapplied_unary_adt(self.db, arg) else {
+                    continue;
+                };
+                let opened = TyId::app(self.db, base, adt.params(self.db)[0]);
+                if queried_id
+                    == crate::analysis::semantic::consts::const_identity_ty(self.db, opened)
+                {
+                    return is_scope_visible_from(self.db, field_scope, request_scope);
+                }
             }
         }
         false
