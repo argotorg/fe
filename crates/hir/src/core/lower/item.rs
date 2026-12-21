@@ -14,7 +14,6 @@ use crate::{
         TupleTypeId, TypeBound, TypeId, WhereClauseId, item::*, params::KindBound,
     },
     lower::msg::lower_msg_as_mod,
-    span::HirOrigin,
 };
 
 /// Diagnostics produced while lowering or analyzing a `msg` block.
@@ -86,6 +85,23 @@ pub enum FieldModifierErrorKind {
 }
 
 /// Lowers the items of a module whose `#![cfg(..)]` attributes hold.
+fn lower_declared_name<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    token: Option<parser::SyntaxToken>,
+    hole: Option<ast::QuoteHole>,
+) -> Partial<IdentId<'db>> {
+    if let Some(tok) = token {
+        return Partial::Present(IdentId::lower_token(ctxt, tok));
+    }
+    if let Some(hole) = hole
+        && let Some(common::generation::FrozenHoleValue::Ident(ident)) =
+            ctxt.lookup_quote_hole(hole.syntax().text_range())
+    {
+        return Partial::Present(IdentId::new(ctxt.db(), ident.spelling));
+    }
+    Partial::Absent
+}
+
 pub(crate) fn lower_module_items(ctxt: &mut FileLowerCtxt<'_>, items: ast::ItemList) {
     if !cfg_holds(ctxt, items.inner_attr_list(), target("module", None)) {
         return;
@@ -180,13 +196,13 @@ pub(super) fn validate_module_inner_attrs<'db>(
 
 /// Where a function is declared, which decides the attributes it takes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FuncKind {
+pub(super) enum FuncKind {
     Free,
     Associated,
     Extern,
 }
 
-fn validate_func_attrs<'db>(
+pub(super) fn validate_func_attrs<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
     kind: FuncKind,
@@ -540,14 +556,27 @@ impl<'db> ItemKind<'db> {
             ast::ItemKind::Extern(extern_) => {
                 validate_unsupported_item_attrs(ctxt, extern_.attr_list(), "extern", None);
                 if let Some(extern_block) = extern_.extern_block() {
-                    for fn_ in extern_block {
-                        validate_func_attrs(
-                            ctxt,
-                            fn_.attr_list(),
-                            FuncKind::Extern,
-                            fn_.sig().name().map(|name| name.text().to_string()),
-                        );
-                        Func::lower_ast_extern(ctxt, fn_);
+                    for child in extern_block.syntax().children() {
+                        if let Some(fn_) = ast::Func::cast(child.clone()) {
+                            validate_func_attrs(
+                                ctxt,
+                                fn_.attr_list(),
+                                FuncKind::Extern,
+                                fn_.sig().name().map(|name| name.text().to_string()),
+                            );
+                            Func::lower_ast_extern(ctxt, fn_);
+                        } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                                ctxt.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                ctxt.lower_frozen_extern_items(&code);
+                            }
+                        } else if let Some(hole) = ast::QuoteHoleExpr::cast(child)
+                            && let Some(common::generation::FrozenHoleValue::Code(code)) =
+                                ctxt.lookup_quote_hole(hole.syntax().text_range())
+                        {
+                            ctxt.lower_frozen_extern_items(&code);
+                        }
                     }
                 }
             }
@@ -557,7 +586,14 @@ impl<'db> ItemKind<'db> {
 
 impl<'db> Mod<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Mod) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
+        let generate_provider = if ast.items().is_none() {
+            ast.generate_provider()
+                .and_then(|wp| wp.provider())
+                .map(|ty| TypeId::lower_ast(ctxt, ty))
+        } else {
+            None
+        };
         let id = ctxt.joined_id(TrackedItemVariant::Mod(name));
         ctxt.enter_item_scope(id, true);
 
@@ -570,12 +606,63 @@ impl<'db> Mod<'db> {
             ast.items().and_then(|items| items.inner_attr_list()),
         );
         let vis = super::lower_visibility(&ast);
-        if let Some(items) = ast.items() {
+
+        let generate_request_key = if generate_provider.is_some() {
+            if ctxt.generated_origin.is_some() {
+                ctxt.report_generation_error(
+                    "nested generated module `mod ... with (...)` inside generated output is not supported",
+                );
+                None
+            } else {
+                let db = ctxt.db();
+                ctxt.top_mod().file(db).url(db).map(|url| {
+                    common::generation::RequestKey::new(
+                        url,
+                        ast.syntax().text_range(),
+                        common::generation::RequestKind::Module,
+                    )
+                })
+            }
+        } else {
+            None
+        };
+
+        let mut is_pending_generated = false;
+        if let Some(key) = &generate_request_key {
+            let db = ctxt.db();
+            let ingot_base = ctxt.top_mod().ingot(db).base(db);
+            let stage = db.generation_inputs().stage_for_ingot(db, ingot_base);
+            match stage {
+                common::ingot::Stage::InterfaceInput => {
+                    is_pending_generated = true;
+                }
+                common::ingot::Stage::ClosedInterface | common::ingot::Stage::Prepared => {
+                    if let Some(plan) = db.generation_inputs().module_plans(db).get(key).cloned() {
+                        let prev_origin = ctxt.generated_origin;
+                        ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
+                        ctxt.lower_frozen_module_items(&plan.items);
+                        ctxt.generated_origin = prev_origin;
+                    }
+                }
+                common::ingot::Stage::Diagnostics { .. } => {}
+            }
+        } else if let Some(items) = ast.items() {
             lower_module_items(ctxt, items);
         }
 
-        let origin = HirOrigin::raw(&ast);
-        let mod_ = Self::new(ctxt.db(), id, name, attributes, vis, ctxt.top_mod(), origin);
+        let origin = ctxt.origin_for(&ast);
+        let mod_ = Self::new(
+            ctxt.db(),
+            id,
+            name,
+            attributes,
+            vis,
+            generate_provider,
+            generate_request_key,
+            is_pending_generated,
+            ctxt.top_mod(),
+            origin,
+        );
         ctxt.leave_item_scope(mod_)
     }
 }
@@ -591,11 +678,16 @@ impl<'db> Func<'db> {
 
     fn lower_ast_impl(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func, is_extern: bool) -> Self {
         let sig = ast.sig();
-        let name = IdentId::lower_token_partial(ctxt, sig.name());
+        let name = lower_declared_name(ctxt, sig.name(), sig.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Func(name));
         ctxt.enter_item_scope(id, false);
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(sig.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, sig.generic_params());
         let where_clause = WhereClauseId::lower_ast_opt(ctxt, sig.where_clause());
         let is_variadic = is_extern
@@ -619,10 +711,17 @@ impl<'db> Func<'db> {
         // A body that declares items is lowered with the module, which resolves
         // their imports and collects their impls. Other bodies are lowered when
         // first needed (`Func::body`).
+        if pushed_shadows {
+            let param_shadows = FileLowerCtxt::collect_ast_func_param_shadows(sig.params());
+            ctxt.push_quote_capture_shadows(param_shadows);
+        }
         let eager_body = ast
             .body()
             .filter(|body| ctxt.generated_origin.is_some() || body.declares_items())
             .map(|body| Body::lower_func_body(ctxt, &ast, body));
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         let origin = ctxt.origin_for(&ast);
         let top_mod = ctxt.top_mod();
 
@@ -641,6 +740,9 @@ impl<'db> Func<'db> {
             top_mod,
             origin,
         );
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         ctxt.leave_item_scope(fn_)
     }
 }
@@ -691,16 +793,21 @@ impl<'db> Struct<'db> {
     }
 
     fn lower_plain(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Struct, is_tuple: bool) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Struct(name));
         ctxt.enter_item_scope(id, false);
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let vis = super::lower_visibility(&ast);
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
         let where_clause = WhereClauseId::lower_ast_opt(ctxt, ast.where_clause());
         let fields = FieldDefListId::lower_ast_opt_with_context(ctxt, ast.fields(), "struct field");
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         let struct_ = Self::new(
             ctxt.db(),
@@ -715,6 +822,9 @@ impl<'db> Struct<'db> {
             ctxt.top_mod(),
             origin,
         );
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         ctxt.leave_item_scope(struct_)
     }
 }
@@ -773,16 +883,21 @@ impl<'db> AssocRow<'db> {
 
 impl<'db> Enum<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Enum) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Enum(name));
         ctxt.enter_item_scope(id, false);
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let vis = super::lower_visibility(&ast);
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
         let where_clause = WhereClauseId::lower_ast_opt(ctxt, ast.where_clause());
         let variants = VariantDefListId::lower_ast_opt(ctxt, ast.variants());
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         let enum_ = Self::new(
             ctxt.db(),
@@ -796,21 +911,29 @@ impl<'db> Enum<'db> {
             ctxt.top_mod(),
             origin,
         );
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         ctxt.leave_item_scope(enum_)
     }
 }
 
 impl<'db> TypeAlias<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TypeAlias) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.alias());
+        let name = lower_declared_name(ctxt, ast.alias(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::TypeAlias(name));
         ctxt.enter_item_scope(id, false);
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let vis = super::lower_visibility(&ast);
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         let alias = Self::new(
             ctxt.db(),
@@ -823,6 +946,9 @@ impl<'db> TypeAlias<'db> {
             ctxt.top_mod(),
             origin,
         );
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         ctxt.leave_item_scope(alias)
     }
 }
@@ -833,12 +959,17 @@ impl<'db> Impl<'db> {
         let id = ctxt.joined_id(TrackedItemVariant::Impl(idx));
         ctxt.enter_item_scope(id, false);
 
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
         // Lower generic params first so they are in scope for type and where-clause lowering.
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let where_clause = WhereClauseId::lower_ast_opt(ctxt, ast.where_clause());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         let mut consts = vec![];
         if let Some(item_list) = ast.item_list() {
@@ -877,18 +1008,26 @@ impl<'db> Impl<'db> {
             ctxt.top_mod(),
             origin,
         );
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         ctxt.leave_item_scope(impl_)
     }
 }
 
 impl<'db> Trait<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Trait) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Trait(name));
         ctxt.enter_item_scope(id, false);
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let vis = super::lower_visibility(&ast);
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
         let where_clause = WhereClauseId::lower_ast_opt(ctxt, ast.where_clause());
         let super_traits = if let Some(super_traits) = ast.super_trait_list() {
@@ -899,7 +1038,7 @@ impl<'db> Trait<'db> {
         } else {
             vec![]
         };
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         let mut types = vec![];
         let mut consts = vec![];
@@ -968,6 +1107,9 @@ impl<'db> Trait<'db> {
             origin,
         );
 
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         ctxt.leave_item_scope(trait_)
     }
 }
@@ -975,7 +1117,7 @@ impl<'db> Trait<'db> {
 impl<'db> AssocTyDecl<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitTypeItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let bounds = ast
             .bounds()
             .map(|bounds| {
@@ -1015,6 +1157,11 @@ impl<'db> ImplTrait<'db> {
         ctxt.enter_item_scope(id, false);
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
         // Lower generic params first so they are in scope for trait-ref/type and where-clause lowering.
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
         let mut where_clause = WhereClauseId::lower_ast_opt(ctxt, ast.where_clause());
@@ -1027,7 +1174,7 @@ impl<'db> ImplTrait<'db> {
         } else {
             None
         };
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         // The `-> R` of a callable trait's sugar,
         // `impl FnMut(u256) -> u256 for F`, is the implementation's
@@ -1111,67 +1258,73 @@ impl<'db> ImplTrait<'db> {
         }
 
         if derive_provider.is_some() && ast.item_list().is_none() {
-            let db = ctxt.db();
-            let gen_inputs = db.generation_inputs();
-            let ingot_base = ctxt.top_mod().ingot(db).base(db);
-            let stage = gen_inputs.stage_for_ingot(db, ingot_base);
-            if matches!(
-                stage,
-                common::ingot::Stage::ClosedInterface | common::ingot::Stage::Prepared
-            ) && let Some(file_url) = ctxt.top_mod().file(db).url(db)
-            {
-                let header_range = ast.syntax().text_range();
-                let key = common::generation::RequestKey::new(
-                    file_url,
-                    header_range,
-                    common::generation::RequestKind::Derive,
+            if ctxt.generated_origin.is_some() {
+                ctxt.report_generation_error(
+                    "nested derive request `impl ... with (...)` inside generated output is not supported",
                 );
-                if let Some(plan) = gen_inputs.derive_plans(db).get(&key).cloned() {
-                    let prev_origin = ctxt.generated_origin;
-                    let prev_header_range = ctxt.active_derive_header_range;
-                    ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
-                    ctxt.active_derive_header_range = Some(header_range);
+            } else {
+                let db = ctxt.db();
+                let gen_inputs = db.generation_inputs();
+                let ingot_base = ctxt.top_mod().ingot(db).base(db);
+                let stage = gen_inputs.stage_for_ingot(db, ingot_base);
+                if matches!(
+                    stage,
+                    common::ingot::Stage::ClosedInterface | common::ingot::Stage::Prepared
+                ) && let Some(file_url) = ctxt.top_mod().file(db).url(db)
+                {
+                    let header_range = ast.syntax().text_range();
+                    let key = common::generation::RequestKey::new(
+                        file_url,
+                        header_range,
+                        common::generation::RequestKind::Derive,
+                    );
+                    if let Some(plan) = gen_inputs.derive_plans(db).get(&key).cloned() {
+                        let prev_origin = ctxt.generated_origin;
+                        let prev_header_range = ctxt.active_derive_header_range;
+                        ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
+                        ctxt.active_derive_header_range = Some(header_range);
 
-                    // Wire `Derive::requires` predicates directly into `where_clause`.
-                    if let Some(req) = &plan.requires
-                        && !req.is_empty()
-                    {
-                        let mut preds = where_clause.predicates(db).to_vec();
-                        ctxt.lower_frozen_where_code(req, &mut preds);
-                        where_clause = WhereClauseId::new(db, preds);
-                    }
+                        // Wire `Derive::requires` predicates directly into `where_clause`.
+                        if let Some(req) = &plan.requires
+                            && !req.is_empty()
+                        {
+                            let mut preds = where_clause.predicates(db).to_vec();
+                            ctxt.lower_frozen_where_code(req, &mut preds);
+                            where_clause = WhereClauseId::new(db, preds);
+                        }
 
-                    let install_full = stage == common::ingot::Stage::Prepared
-                        && plan.level == common::generation::DerivePlanLevel::Full;
-                    let mut seen_funcs = rustc_hash::FxHashSet::default();
-                    if let Some(iface) = &plan.interface_items
-                        && !iface.is_empty()
-                    {
-                        ctxt.lower_frozen_impl_trait_items(
-                            iface,
-                            &mut types,
-                            &mut consts,
-                            &mut rows,
-                            &mut seen_funcs,
-                            install_full,
-                        );
-                    }
-                    if install_full
-                        && let Some(derived) = &plan.derive_items
-                        && !derived.is_empty()
-                    {
-                        ctxt.lower_frozen_impl_trait_items(
-                            derived,
-                            &mut types,
-                            &mut consts,
-                            &mut rows,
-                            &mut seen_funcs,
-                            false,
-                        );
-                    }
+                        let install_full = stage == common::ingot::Stage::Prepared
+                            && plan.level == common::generation::DerivePlanLevel::Full;
+                        let mut seen_funcs = rustc_hash::FxHashSet::default();
+                        if let Some(iface) = &plan.interface_items
+                            && !iface.is_empty()
+                        {
+                            ctxt.lower_frozen_impl_trait_items(
+                                iface,
+                                &mut types,
+                                &mut consts,
+                                &mut rows,
+                                &mut seen_funcs,
+                                install_full,
+                            );
+                        }
+                        if install_full
+                            && let Some(derived) = &plan.derive_items
+                            && !derived.is_empty()
+                        {
+                            ctxt.lower_frozen_impl_trait_items(
+                                derived,
+                                &mut types,
+                                &mut consts,
+                                &mut rows,
+                                &mut seen_funcs,
+                                false,
+                            );
+                        }
 
-                    ctxt.active_derive_header_range = prev_header_range;
-                    ctxt.generated_origin = prev_origin;
+                        ctxt.active_derive_header_range = prev_header_range;
+                        ctxt.generated_origin = prev_origin;
+                    }
                 }
             }
         }
@@ -1206,6 +1359,9 @@ impl<'db> ImplTrait<'db> {
             ctxt.top_mod(),
             origin,
         );
+        if pushed_shadows {
+            ctxt.pop_quote_capture_shadows();
+        }
         ctxt.leave_item_scope(impl_trait)
     }
 }
@@ -1235,7 +1391,7 @@ impl<'db> AssocTyDef<'db> {
 impl<'db> AssocConstDecl<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitConstItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
         let default = ast
             .value()
@@ -1266,7 +1422,7 @@ impl<'db> AssocConstDef<'db> {
 
 impl<'db> Const<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Const) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Const(name));
         ctxt.enter_item_scope(id, false);
 
@@ -1275,7 +1431,7 @@ impl<'db> Const<'db> {
         let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
         let body = ast.value().map(|ast| Body::lower_ast(ctxt, ast)).into();
         let vis = super::lower_visibility(&ast);
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         let const_ = Self::new(
             ctxt.db(),
@@ -1310,7 +1466,7 @@ impl<'db> StaticAssert<'db> {
         );
         let comparison =
             condition_ast.and_then(|expr| StaticAssertComparison::lower_ast(ctxt, expr));
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
 
         let assert_ = Self::new(
             ctxt.db(),
@@ -1374,19 +1530,28 @@ impl<'db> FieldDefListId<'db> {
         field_kind: &'static str,
     ) -> Self {
         let is_tuple = ast.is_tuple();
-        let fields = ast
-            .into_iter()
-            .enumerate()
-            .map(|(idx, field)| {
-                let mut field = FieldDef::lower_ast_with_context(ctxt, field, field_kind);
-                if is_tuple {
-                    // Tuple fields are named by their position, which is what
-                    // `s.0` resolves against.
-                    field.name = Partial::Present(IdentId::new(ctxt.db(), idx.to_string()));
+        let mut fields = Vec::new();
+        for child in ast.syntax().children() {
+            if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                    ctxt.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    ctxt.lower_frozen_fields_into(&code, field_kind, &mut fields);
                 }
-                field
-            })
-            .collect::<Vec<_>>();
+            } else if let Some(field_ast) = ast::RecordFieldDef::cast(child) {
+                fields.push(FieldDef::lower_ast_with_context(
+                    ctxt, field_ast, field_kind,
+                ));
+            }
+        }
+        if is_tuple {
+            // Tuple fields are named by their position, which is what `s.0`
+            // resolves against. Renumber after splicing so spread fields get
+            // consistent sequential indices too.
+            for (idx, field) in fields.iter_mut().enumerate() {
+                field.name = Partial::Present(IdentId::new(ctxt.db(), idx.to_string()));
+            }
+        }
         Self::new(ctxt.db(), fields)
     }
 
@@ -1402,7 +1567,7 @@ impl<'db> FieldDefListId<'db> {
 }
 
 impl<'db> FieldDef<'db> {
-    fn lower_ast_with_context(
+    pub(super) fn lower_ast_with_context(
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::RecordFieldDef,
         field_kind: &'static str,
@@ -1417,7 +1582,7 @@ impl<'db> FieldDef<'db> {
         );
         report_unsupported_field_mut(ctxt, &ast, field_kind);
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let type_ref = TypeId::lower_ast_partial(ctxt, ast.ty());
         let vis = super::lower_field_visibility(&ast);
 
@@ -1430,10 +1595,18 @@ impl<'db> FieldDef<'db> {
 
 impl<'db> VariantDefListId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDefList) -> Self {
-        let variants = ast
-            .into_iter()
-            .map(|variant| VariantDef::lower_ast(ctxt, variant))
-            .collect::<Vec<_>>();
+        let mut variants = Vec::new();
+        for child in ast.syntax().children() {
+            if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                    ctxt.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    ctxt.lower_frozen_variants_into(&code, &mut variants);
+                }
+            } else if let Some(variant) = ast::VariantDef::cast(child) {
+                variants.push(VariantDef::lower_ast(ctxt, variant));
+            }
+        }
         Self::new(ctxt.db(), variants)
     }
 
@@ -1445,10 +1618,10 @@ impl<'db> VariantDefListId<'db> {
 }
 
 impl<'db> VariantDef<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDef) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDef) -> Self {
         report_unsupported_member_attrs(ctxt, ast.attr_list(), "variant", None);
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let kind = match ast.kind() {
             ast::VariantKind::Unit => VariantKind::Unit,
             ast::VariantKind::Tuple(t) => VariantKind::Tuple(TupleTypeId::lower_ast(ctxt, t)),

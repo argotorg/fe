@@ -29,12 +29,20 @@ use crate::{
     span::HirOrigin,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureDomain {
+    Type,
+    Value,
+}
+
 #[derive(Clone)]
 pub(crate) struct ActiveQuoteFrame<'db> {
     pub(super) frame_id: usize,
     pub(super) quote_range: TextRange,
     pub(super) producer: AuthoredScope<'db>,
     pub(super) holes: Vec<(TextRange, FrozenHoleValue)>,
+    pub(super) captures: Vec<(String, FrozenTy)>,
+    pub(super) capture_shadows: Vec<Vec<(CaptureDomain, String)>>,
 }
 
 impl<'db> ActiveQuoteFrame<'db> {
@@ -51,6 +59,13 @@ impl<'db> ActiveQuoteFrame<'db> {
             .iter()
             .find(|(hole_range, _)| *hole_range == range)
             .map(|(_, val)| val)
+    }
+
+    pub(super) fn capture_named(&self, name: &str) -> Option<&FrozenTy> {
+        self.captures
+            .iter()
+            .find(|(param_name, _)| param_name == name)
+            .map(|(_, ty)| ty)
     }
 }
 
@@ -75,6 +90,250 @@ impl<'db> FileLowerCtxt<'db> {
         self.quote_frames
             .last()
             .and_then(|frame| frame.hole_at(range).cloned())
+    }
+
+    pub(super) fn push_quote_capture_shadows(&mut self, names: Vec<(CaptureDomain, String)>) {
+        if let Some(frame) = self.quote_frames.last_mut() {
+            frame.capture_shadows.push(names);
+        }
+    }
+
+    pub(super) fn add_quote_capture_shadows(
+        &mut self,
+        names: impl IntoIterator<Item = (CaptureDomain, String)>,
+    ) {
+        if let Some(frame) = self.quote_frames.last_mut()
+            && let Some(top) = frame.capture_shadows.last_mut()
+        {
+            top.extend(names);
+        }
+    }
+
+    pub(super) fn pop_quote_capture_shadows(&mut self) {
+        if let Some(frame) = self.quote_frames.last_mut() {
+            frame.capture_shadows.pop();
+        }
+    }
+
+    pub(super) fn collect_ast_generic_param_shadows(
+        params: Option<ast::GenericParamList>,
+    ) -> Vec<(CaptureDomain, String)> {
+        let Some(params) = params else {
+            return Vec::new();
+        };
+        params
+            .into_iter()
+            .filter_map(|p| match p.kind() {
+                ast::GenericParamKind::Type(tp) => tp
+                    .name()
+                    .map(|t| (CaptureDomain::Type, t.text().to_string())),
+                ast::GenericParamKind::Const(cp) => cp
+                    .name()
+                    .map(|t| (CaptureDomain::Value, t.text().to_string())),
+                ast::GenericParamKind::Shape(sp) => sp
+                    .name()
+                    .map(|t| (CaptureDomain::Type, t.text().to_string())),
+            })
+            .collect()
+    }
+
+    pub(super) fn collect_ast_func_param_shadows(
+        params: Option<ast::FuncParamList>,
+    ) -> Vec<(CaptureDomain, String)> {
+        let Some(params) = params else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for p in params {
+            if let Some(ast::FuncParamName::Ident(tok)) = p.name() {
+                out.push((CaptureDomain::Value, tok.text().to_string()));
+            }
+            if let Some(pat) = p.pat() {
+                Self::collect_ast_pat_binding_shadows_into(pat, &mut out);
+            }
+        }
+        out
+    }
+
+    pub(super) fn collect_ast_pat_binding_shadows(
+        pat: Option<ast::Pat>,
+    ) -> Vec<(CaptureDomain, String)> {
+        let mut out = Vec::new();
+        if let Some(pat) = pat {
+            Self::collect_ast_pat_binding_shadows_into(pat, &mut out);
+        }
+        out
+    }
+
+    fn collect_ast_pat_binding_shadows_into(pat: ast::Pat, out: &mut Vec<(CaptureDomain, String)>) {
+        use parser::ast::GenericArgsOwner;
+        match pat.kind() {
+            ast::PatKind::Path(path_pat) => {
+                if let Some(path) = path_pat.path() {
+                    let mut segs = path.into_iter();
+                    if let (Some(seg), None) = (segs.next(), segs.next())
+                        && seg.generic_args().is_none()
+                        && let Some(ast::PathSegmentKind::Ident(tok)) = seg.kind()
+                    {
+                        out.push((CaptureDomain::Value, tok.text().to_string()));
+                    }
+                }
+            }
+            ast::PatKind::Tuple(tup) => {
+                if let Some(elems) = tup.elems() {
+                    for elem in elems {
+                        Self::collect_ast_pat_binding_shadows_into(elem, out);
+                    }
+                }
+            }
+            ast::PatKind::PathTuple(pt) => {
+                if let Some(elems) = pt.elems() {
+                    for elem in elems {
+                        Self::collect_ast_pat_binding_shadows_into(elem, out);
+                    }
+                }
+            }
+            ast::PatKind::Record(rec) => {
+                if let Some(fields) = rec.fields() {
+                    for field in fields {
+                        if let Some(sub) = field.pat() {
+                            Self::collect_ast_pat_binding_shadows_into(sub, out);
+                        } else if let Some(name) = field.name() {
+                            out.push((CaptureDomain::Value, name.text().to_string()));
+                        }
+                    }
+                }
+            }
+            ast::PatKind::Or(or) => {
+                if let Some(lhs) = or.lhs() {
+                    Self::collect_ast_pat_binding_shadows_into(lhs, out);
+                }
+                if let Some(rhs) = or.rhs() {
+                    Self::collect_ast_pat_binding_shadows_into(rhs, out);
+                }
+            }
+            ast::PatKind::WildCard(_)
+            | ast::PatKind::Rest(_)
+            | ast::PatKind::Lit(_)
+            | ast::PatKind::QuoteHole(_) => {}
+        }
+    }
+
+    pub(super) fn is_quote_capture_shadowed(&self, name: &str, domain: CaptureDomain) -> bool {
+        self.quote_frames.last().is_some_and(|frame| {
+            frame
+                .capture_shadows
+                .iter()
+                .any(|names| names.iter().any(|(d, n)| *d == domain && n == name))
+        })
+    }
+
+    pub(super) fn lookup_quote_capture(
+        &self,
+        name: &str,
+        domain: CaptureDomain,
+    ) -> Option<FrozenTy> {
+        if self.quote_capture_paused > 0 || self.is_quote_capture_shadowed(name, domain) {
+            return None;
+        }
+        let ty = self
+            .quote_frames
+            .last()
+            .and_then(|frame| frame.capture_named(name).cloned())?;
+        let matches_domain = match domain {
+            CaptureDomain::Type => !matches!(ty, FrozenTy::Const(_)),
+            CaptureDomain::Value => matches!(ty, FrozenTy::Const(_)),
+        };
+        matches_domain.then_some(ty)
+    }
+
+    pub(super) fn lower_frozen_ty_as_path_segment(
+        &mut self,
+        ty: &FrozenTy,
+        generic_args: GenericArgListId<'db>,
+    ) -> Option<PathId<'db>> {
+        let db = self.db();
+        match ty {
+            FrozenTy::HeaderParam(idx) => {
+                let base = self.header_param_path(*idx);
+                if generic_args.is_empty(db) {
+                    Some(base)
+                } else {
+                    match base.kind(db) {
+                        PathKind::BoundItem { item, display, .. } => {
+                            Some(PathId::bound_item(db, item, generic_args, display))
+                        }
+                        PathKind::Ident { ident, .. } => Some(PathId::new(
+                            db,
+                            PathKind::Ident {
+                                ident,
+                                generic_args,
+                            },
+                            None,
+                        )),
+                        _ => Some(base),
+                    }
+                }
+            }
+            FrozenTy::Const(FrozenConst::HeaderParam(idx)) => Some(self.header_param_path(*idx)),
+            FrozenTy::AssocTy {
+                self_ty,
+                trait_decl,
+                trait_args,
+                name,
+            } => {
+                let (scope, display) = self.resolve_frozen_decl_ref(trait_decl)?;
+                let lowered_self = self.lower_frozen_ty(self_ty);
+                let lowered_args = self.lower_frozen_generic_args(Some(trait_args.as_slice()));
+                let trait_path = PathId::bound_item(db, scope, lowered_args, display);
+                let trait_ref = TraitRefId::new(db, Partial::Present(trait_path));
+                let qualified = PathId::new(
+                    db,
+                    PathKind::QualifiedType {
+                        type_: lowered_self,
+                        trait_: trait_ref,
+                    },
+                    None,
+                );
+                Some(PathId::new(
+                    db,
+                    PathKind::Ident {
+                        ident: Partial::Present(IdentId::new(db, name.clone())),
+                        generic_args,
+                    },
+                    Some(qualified),
+                ))
+            }
+            FrozenTy::Declared { decl, args, .. } => {
+                let (scope, display) = self.resolve_frozen_decl_ref(decl)?;
+                let effective_args = if generic_args.is_empty(db) {
+                    self.lower_frozen_generic_args(args.as_deref())
+                } else {
+                    generic_args
+                };
+                Some(PathId::bound_item(db, scope, effective_args, display))
+            }
+            FrozenTy::Primitive { name, args } => {
+                let effective_args = if generic_args.is_empty(db) && !args.is_empty() {
+                    self.lower_frozen_generic_args(Some(args.as_slice()))
+                } else {
+                    generic_args
+                };
+                Some(PathId::new(
+                    db,
+                    PathKind::Ident {
+                        ident: Partial::Present(IdentId::new(db, name.clone())),
+                        generic_args: effective_args,
+                    },
+                    None,
+                ))
+            }
+            FrozenTy::Tuple(_) | FrozenTy::Array { .. } | FrozenTy::Ptr(_) | FrozenTy::Never => {
+                let type_ = self.lower_frozen_ty(ty);
+                Some(PathId::new(db, PathKind::TypeBase { type_ }, None))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn enter_scoped_binding(&mut self, kind: ScopedBindingKind) -> usize {
@@ -108,6 +367,7 @@ impl<'db> FileLowerCtxt<'db> {
         producer_module: Option<TextRange>,
         producer_block: Option<TextRange>,
         holes: &[FrozenHoleValue],
+        captures: &[(String, FrozenTy)],
     ) -> Option<(ast::QuoteExpr, ActiveQuoteFrame<'db>)> {
         let db = self.db();
         let file = db.workspace().get(db, quote_file)?;
@@ -130,8 +390,55 @@ impl<'db> FileLowerCtxt<'db> {
             quote_range,
             producer,
             holes: mapped_holes,
+            captures: captures.to_vec(),
+            capture_shadows: Vec::new(),
         };
         Some((quote_expr, frame))
+    }
+
+    pub(super) fn resolve_completed_decl(
+        &self,
+        request_file: &url::Url,
+        request_site: common::generation::RequestSite,
+        path: &[common::generation::FrozenDeclPathSegment],
+    ) -> Option<(
+        crate::hir_def::TopLevelMod<'db>,
+        crate::hir_def::ItemKind<'db>,
+    )> {
+        let db = self.db();
+        let file = db.workspace().get(db, request_file)?;
+        let top_mod = map_file_to_mod_impl(db, file);
+        let s_graph = top_mod.scope_graph(db);
+        let request_mod = s_graph.items_dfs().find_map(|item| {
+            let crate::hir_def::ItemKind::Mod(m) = item else {
+                return None;
+            };
+            m.generate_request_key(db)
+                .as_ref()
+                .is_some_and(|k| k.site() == request_site)
+                .then_some(m)
+        })?;
+        let mut cur_scope = request_mod.scope();
+        let mut cur_item = crate::hir_def::ItemKind::Mod(request_mod);
+        for seg in path {
+            let mut ordinal_seen = 0u32;
+            let mut found = None;
+            for child in s_graph.child_items(cur_scope) {
+                if child
+                    .name(db)
+                    .is_some_and(|n| n.data(db).as_str() == seg.name.as_str())
+                {
+                    if ordinal_seen == seg.ordinal {
+                        found = Some(child);
+                        break;
+                    }
+                    ordinal_seen += 1;
+                }
+            }
+            cur_item = found?;
+            cur_scope = crate::hir_def::scope_graph::ScopeId::from_item(cur_item);
+        }
+        Some((top_mod, cur_item))
     }
 
     pub(super) fn resolve_frozen_decl_ref(
@@ -152,93 +459,135 @@ impl<'db> FileLowerCtxt<'db> {
                 ))
             }
             FrozenDeclRef::Completed {
-                request_file, path, ..
+                request_file,
+                request_site,
+                path,
             } => {
-                let file = db.workspace().get(db, request_file)?;
-                let top_mod = map_file_to_mod_impl(db, file);
-                let target_seg = path.last()?;
-                let target_name = target_seg.name.as_str();
-                let mut ordinal_seen = 0u32;
-                for item in top_mod.scope_graph(db).items_dfs() {
-                    if item
-                        .name(db)
-                        .is_some_and(|n| n.data(db).as_str() == target_name)
-                    {
-                        if ordinal_seen == target_seg.ordinal {
-                            let scope = AuthoredScope::new(
-                                db,
-                                top_mod,
-                                crate::hir_def::AuthoredLocator::Completed(item),
-                            );
-                            return Some((scope, IdentId::new(db, target_name.to_string())));
-                        }
-                        ordinal_seen += 1;
-                    }
-                }
-                None
+                let (top_mod, item) =
+                    self.resolve_completed_decl(request_file, *request_site, path)?;
+                let name = item.name(db)?;
+                let scope = AuthoredScope::new(
+                    db,
+                    top_mod,
+                    crate::hir_def::AuthoredLocator::Completed(item),
+                );
+                Some((scope, name))
             }
         }
     }
 
     /// Reads struct shape `(is_tuple, field_names)` directly from the already-parsed
-    /// syntax tree of `decl`, never triggering HIR lowering cycles and accurately
-    /// distinguishing `struct Empty {}` (`is_tuple = false`) from `struct Empty()`
-    /// (`is_tuple = true`).
+    /// syntax tree of an authored `decl` or the completed HIR of a generated `decl`,
+    /// accurately distinguishing `struct Empty {}` (`is_tuple = false`) from
+    /// `struct Empty()` (`is_tuple = true`).
     pub(super) fn struct_shape_from_decl(
         &self,
         decl: &FrozenDeclRef,
     ) -> Option<(bool, Vec<Option<String>>)> {
         let db = self.db();
-        let FrozenDeclRef::Authored { file, range } = decl else {
-            return None;
-        };
-        let file = db.workspace().get(db, file)?;
-        let top_mod = map_file_to_mod_impl(db, file);
-        let root = parser::SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
-        let node = find_node_at_range(&root, *range, SyntaxKind::Struct)?;
-        let struct_ast = ast::Struct::cast(node)?;
-        let is_tuple = struct_ast.fields().is_some_and(|fields| fields.is_tuple());
-        let names = struct_ast
-            .fields()
-            .map(|rec| {
-                rec.into_iter()
-                    .map(|f| f.name().map(|t| t.text().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some((is_tuple, names))
+        match decl {
+            FrozenDeclRef::Authored { file, range } => {
+                let file = db.workspace().get(db, file)?;
+                let top_mod = map_file_to_mod_impl(db, file);
+                let root = parser::SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
+                let node = find_node_at_range(&root, *range, SyntaxKind::Struct)?;
+                let struct_ast = ast::Struct::cast(node)?;
+                let is_tuple = struct_ast.fields().is_some_and(|fields| fields.is_tuple());
+                let names = struct_ast
+                    .fields()
+                    .map(|rec| {
+                        rec.into_iter()
+                            .map(|f| f.name().map(|t| t.text().to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some((is_tuple, names))
+            }
+            FrozenDeclRef::Completed {
+                request_file,
+                request_site,
+                path,
+            } => {
+                let (_, crate::hir_def::ItemKind::Struct(s)) =
+                    self.resolve_completed_decl(request_file, *request_site, path)?
+                else {
+                    return None;
+                };
+                let fields = s.fields(db).data(db);
+                let is_tuple = s.is_tuple(db);
+                let names = if is_tuple {
+                    vec![None; fields.len()]
+                } else {
+                    fields
+                        .iter()
+                        .map(|f| f.name.to_opt().map(|n| n.data(db).to_string()))
+                        .collect()
+                };
+                Some((is_tuple, names))
+            }
+        }
     }
 
     /// Reads enum variant shape `(variant_name, is_record, is_tuple, field_names)`
-    /// directly from the already-parsed syntax tree of `decl`.
+    /// directly from the already-parsed syntax tree of an authored `decl` or the
+    /// completed HIR of a generated `decl`.
     pub(super) fn enum_variant_shape_from_decl(
         &self,
         decl: &FrozenDeclRef,
         variant_index: usize,
     ) -> Option<(String, bool, bool, Vec<Option<String>>)> {
         let db = self.db();
-        let FrozenDeclRef::Authored { file, range } = decl else {
-            return None;
-        };
-        let file = db.workspace().get(db, file)?;
-        let top_mod = map_file_to_mod_impl(db, file);
-        let root = parser::SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
-        let node = find_node_at_range(&root, *range, SyntaxKind::Enum)?;
-        let enum_ast = ast::Enum::cast(node)?;
-        let variant = enum_ast.variants()?.into_iter().nth(variant_index)?;
-        let name = variant.name()?.text().to_string();
-        match variant.kind() {
-            ast::VariantKind::Unit => Some((name, false, false, Vec::new())),
-            ast::VariantKind::Tuple(tup) => {
-                let count = tup.into_iter().count();
-                Some((name, false, true, vec![None; count]))
+        match decl {
+            FrozenDeclRef::Authored { file, range } => {
+                let file = db.workspace().get(db, file)?;
+                let top_mod = map_file_to_mod_impl(db, file);
+                let root = parser::SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
+                let node = find_node_at_range(&root, *range, SyntaxKind::Enum)?;
+                let enum_ast = ast::Enum::cast(node)?;
+                let variant = enum_ast.variants()?.into_iter().nth(variant_index)?;
+                let name = variant.name()?.text().to_string();
+                match variant.kind() {
+                    ast::VariantKind::Unit => Some((name, false, false, Vec::new())),
+                    ast::VariantKind::Tuple(tup) => {
+                        let count = tup.into_iter().count();
+                        Some((name, false, true, vec![None; count]))
+                    }
+                    ast::VariantKind::Record(rec) => {
+                        let names = rec
+                            .into_iter()
+                            .map(|f| f.name().map(|t| t.text().to_string()))
+                            .collect();
+                        Some((name, true, false, names))
+                    }
+                }
             }
-            ast::VariantKind::Record(rec) => {
-                let names = rec
-                    .into_iter()
-                    .map(|f| f.name().map(|t| t.text().to_string()))
-                    .collect();
-                Some((name, true, false, names))
+            FrozenDeclRef::Completed {
+                request_file,
+                request_site,
+                path,
+            } => {
+                let (_, crate::hir_def::ItemKind::Enum(e)) =
+                    self.resolve_completed_decl(request_file, *request_site, path)?
+                else {
+                    return None;
+                };
+                let variant = e.variants_list(db).data(db).get(variant_index)?;
+                let name = variant.name.to_opt()?.data(db).to_string();
+                match &variant.kind {
+                    crate::hir_def::VariantKind::Unit => Some((name, false, false, Vec::new())),
+                    crate::hir_def::VariantKind::Tuple(tup) => {
+                        let count = tup.data(db).len();
+                        Some((name, false, true, vec![None; count]))
+                    }
+                    crate::hir_def::VariantKind::Record(rec) => {
+                        let names = rec
+                            .data(db)
+                            .iter()
+                            .map(|f| f.name.to_opt().map(|n| n.data(db).to_string()))
+                            .collect();
+                        Some((name, true, false, names))
+                    }
+                }
             }
         }
     }
@@ -355,6 +704,13 @@ impl<'db> FileLowerCtxt<'db> {
                 let path = self.header_param_path(*idx);
                 TypeId::new(db, TypeKind::Path(Partial::Present(path)))
             }
+            FrozenTy::Const(fc) => {
+                let body = self.lower_frozen_const_body(fc);
+                TypeId::new(
+                    db,
+                    TypeKind::Expr(Partial::Present(body), GenericArgListId::none(db)),
+                )
+            }
             FrozenTy::Declared { decl, args, .. } => {
                 if let Some((scope, display)) = self.resolve_frozen_decl_ref(decl) {
                     let generic_args = self.lower_frozen_generic_args(args.as_deref());
@@ -423,6 +779,7 @@ impl<'db> FileLowerCtxt<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.open_quote_template(
@@ -431,6 +788,7 @@ impl<'db> FileLowerCtxt<'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return TypeId::new(db, TypeKind::Path(Partial::Absent));
                 };
@@ -472,6 +830,7 @@ impl<'db> FileLowerCtxt<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.open_quote_template(
@@ -480,6 +839,7 @@ impl<'db> FileLowerCtxt<'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return;
                 };
@@ -519,6 +879,7 @@ impl<'db> FileLowerCtxt<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.open_quote_template(
@@ -527,6 +888,7 @@ impl<'db> FileLowerCtxt<'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return;
                 };
@@ -625,6 +987,7 @@ impl<'db> FileLowerCtxt<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.open_quote_template(
@@ -633,6 +996,7 @@ impl<'db> FileLowerCtxt<'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return;
                 };
@@ -1013,6 +1377,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.f_ctxt.open_quote_template(
@@ -1021,6 +1386,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return self.push_invalid_expr(origin);
                 };
@@ -1217,6 +1583,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.f_ctxt.open_quote_template(
@@ -1225,6 +1592,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return;
                 };
@@ -1301,6 +1669,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.f_ctxt.open_quote_template(
@@ -1309,6 +1678,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return self.push_pat(Pat::WildCard, origin);
                 };
@@ -1481,6 +1851,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
                 let Some((quote_expr, frame)) = self.f_ctxt.open_quote_template(
@@ -1489,6 +1860,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                     *producer_module,
                     *producer_block,
                     holes,
+                    captures,
                 ) else {
                     return;
                 };
@@ -1517,6 +1889,453 @@ impl<'db> BodyCtxt<'_, 'db> {
             } else if let Some(arm) = ast::MatchArm::cast(child) {
                 out.push(MatchArm::lower_ast(self, arm));
             }
+        }
+    }
+
+    pub(super) fn lower_frozen_init_exprs_into(
+        &mut self,
+        code: &FrozenCode,
+        out: &mut Vec<ExprId>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::InitList(parts) | FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_init_exprs_into(part, out);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.f_ctxt.enter_scoped_binding(*binder);
+                self.lower_frozen_init_exprs_into(body, out);
+                self.f_ctxt.leave_scoped_binding();
+            }
+            other => {
+                out.push(self.lower_frozen_expr_code(other));
+            }
+        }
+    }
+
+    pub(super) fn lower_frozen_pat_fields_into(
+        &mut self,
+        code: &FrozenCode,
+        out: &mut Vec<RecordPatField<'db>>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_pat_fields_into(part, out);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.f_ctxt.enter_scoped_binding(*binder);
+                self.lower_frozen_pat_fields_into(body, out);
+                self.f_ctxt.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.f_ctxt.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.f_ctxt.quote_frames.push(frame);
+                if let Some(pat_fields) = quote_expr
+                    .syntax()
+                    .children()
+                    .find_map(ast::RecordPatFieldList::cast)
+                {
+                    for child in pat_fields.syntax().children() {
+                        if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.f_ctxt.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_pat_fields_into(&nested, out);
+                            }
+                        } else if let Some(field) = ast::RecordPatField::cast(child) {
+                            out.push(RecordPatField::lower_ast(self, &field));
+                        }
+                    }
+                }
+                self.f_ctxt.quote_frames.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'db> FileLowerCtxt<'db> {
+    pub(super) fn lower_frozen_ty_list_into(
+        &mut self,
+        code: &FrozenCode,
+        out: &mut Vec<Partial<TypeId<'db>>>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_ty_list_into(part, out);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_ty_list_into(body, out);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(ty_list) = quote_expr.type_list() {
+                    for ty in ty_list {
+                        if let ast::TypeKind::QuoteHole(hole) = ty.kind()
+                            && hole.is_spread()
+                        {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_ty_list_into(&nested, out);
+                            }
+                        } else {
+                            out.push(Partial::Present(TypeId::lower_ast(self, ty)));
+                        }
+                    }
+                }
+                self.quote_frames.pop();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn lower_frozen_params_into(
+        &mut self,
+        code: &FrozenCode,
+        out: &mut Vec<crate::hir_def::FuncParam<'db>>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_params_into(part, out);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_params_into(body, out);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(param_list) = quote_expr.param_list() {
+                    for child in param_list.syntax().children() {
+                        if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_params_into(&nested, out);
+                            }
+                        } else if let Some(param) = ast::FuncParam::cast(child)
+                            && param.variadic_token().is_none()
+                        {
+                            let idx = out.len();
+                            out.push(crate::hir_def::FuncParam::lower_ast(self, param, idx));
+                        }
+                    }
+                }
+                self.quote_frames.pop();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn lower_frozen_fields_into(
+        &mut self,
+        code: &FrozenCode,
+        field_kind: &'static str,
+        out: &mut Vec<crate::hir_def::FieldDef<'db>>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_fields_into(part, field_kind, out);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_fields_into(body, field_kind, out);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(field_list) = quote_expr.field_list() {
+                    for child in field_list.syntax().children() {
+                        if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_fields_into(&nested, field_kind, out);
+                            }
+                        } else if let Some(field) = ast::RecordFieldDef::cast(child) {
+                            out.push(crate::hir_def::FieldDef::lower_ast_with_context(
+                                self, field, field_kind,
+                            ));
+                        }
+                    }
+                }
+                self.quote_frames.pop();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn lower_frozen_variants_into(
+        &mut self,
+        code: &FrozenCode,
+        out: &mut Vec<crate::hir_def::VariantDef<'db>>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_variants_into(part, out);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_variants_into(body, out);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(variant_list) = quote_expr.variant_list() {
+                    for child in variant_list.syntax().children() {
+                        if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_variants_into(&nested, out);
+                            }
+                        } else if let Some(variant) = ast::VariantDef::cast(child) {
+                            out.push(crate::hir_def::VariantDef::lower_ast(self, variant));
+                        }
+                    }
+                }
+                self.quote_frames.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// Lowers a `FrozenCode` of `CodeKind::Item` directly into module items
+    /// (structs, enums, functions, consts, type aliases, traits, impls, uses,
+    /// submodules, and `extern { ... }` blocks) inside a generated `mod name with (Provider)`.
+    pub(super) fn lower_frozen_module_items(&mut self, code: &FrozenCode) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_module_items(part);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_module_items(body);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(items) = quote_expr.item_list() {
+                    for child in items.syntax().children() {
+                        if let Some(item) = ast::Item::cast(child.clone()) {
+                            crate::hir_def::ItemKind::lower_ast(self, item);
+                        } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_module_items(&nested);
+                            }
+                        } else if let Some(hole) = ast::QuoteHoleExpr::cast(child)
+                            && let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                        {
+                            self.lower_frozen_module_items(&nested);
+                        }
+                    }
+                }
+                self.quote_frames.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// Lowers a `FrozenCode` of `CodeKind::Item` spliced inside an `extern { ... }` block.
+    pub(super) fn lower_frozen_extern_items(&mut self, code: &FrozenCode) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_extern_items(part);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_extern_items(body);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(items) = quote_expr.item_list() {
+                    for child in items.syntax().children() {
+                        if let Some(item) = ast::Item::cast(child.clone()) {
+                            if let Some(ast::ItemKind::Func(fn_)) = item.kind() {
+                                super::item::validate_func_attrs(
+                                    self,
+                                    fn_.attr_list(),
+                                    super::item::FuncKind::Extern,
+                                    fn_.sig().name().map(|name| name.text().to_string()),
+                                );
+                                crate::hir_def::Func::lower_ast_extern(self, fn_);
+                            } else if item.kind().is_some() {
+                                self.report_generation_error(
+                                    "only function declarations are allowed inside an `extern` block",
+                                );
+                            }
+                        } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_extern_items(&nested);
+                            }
+                        } else if let Some(hole) = ast::QuoteHoleExpr::cast(child)
+                            && let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                        {
+                            self.lower_frozen_extern_items(&nested);
+                        }
+                    }
+                }
+                self.quote_frames.pop();
+            }
+            _ => {}
         }
     }
 }

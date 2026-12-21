@@ -75,13 +75,21 @@ impl UnsafeTrust {
         if untrusted_ingot.is_none() {
             let mut cur = owner.scope().parent(db);
             while let Some(scope) = cur {
-                if let crate::hir_def::scope_graph::ScopeId::Item(ItemKind::ImplTrait(impl_trait)) =
-                    scope
-                {
-                    if let Some(key) = impl_trait.derive_request_key(db)
-                        && let Some(plan) = db.generation_inputs().derive_plans(db).get(&key)
-                    {
-                        for contributor in &plan.contributors {
+                if let crate::hir_def::scope_graph::ScopeId::Item(item) = scope {
+                    let contributors = match item {
+                        ItemKind::ImplTrait(impl_trait) => impl_trait
+                            .derive_request_key(db)
+                            .and_then(|key| db.generation_inputs().derive_plans(db).get(&key))
+                            .map(|plan| plan.contributors.as_slice()),
+                        ItemKind::Mod(m) => m
+                            .generate_request_key(db)
+                            .as_ref()
+                            .and_then(|key| db.generation_inputs().module_plans(db).get(key))
+                            .map(|plan| plan.contributors.as_slice()),
+                        _ => None,
+                    };
+                    if let Some(contributors) = contributors {
+                        for contributor in contributors {
                             if let Some(ingot) = db
                                 .workspace()
                                 .containing_ingot(db, contributor.quote_file.clone())
@@ -91,8 +99,10 @@ impl UnsafeTrust {
                                 break;
                             }
                         }
+                        if untrusted_ingot.is_some() {
+                            break;
+                        }
                     }
-                    break;
                 }
                 cur = scope.parent(db);
             }
@@ -108,8 +118,16 @@ impl UnsafeTrust {
 fn owner_has_derive_contributors<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
     let mut cur = owner.scope().parent(db);
     while let Some(scope) = cur {
-        if let crate::hir_def::scope_graph::ScopeId::Item(ItemKind::ImplTrait(impl_trait)) = scope {
-            return impl_trait.derive_request_key(db).is_some();
+        if let crate::hir_def::scope_graph::ScopeId::Item(item) = scope {
+            match item {
+                ItemKind::ImplTrait(impl_trait) if impl_trait.derive_request_key(db).is_some() => {
+                    return true;
+                }
+                ItemKind::Mod(m) if m.generate_request_key(db).is_some() => {
+                    return true;
+                }
+                _ => {}
+            }
         }
         cur = scope.parent(db);
     }

@@ -246,6 +246,19 @@ fn build_reflect_and_destructure() -> bool uses (Reflect) {
     let _ = generic_spread
     let _ = nested_array
 
+    // Field-access splice with `core::reflect::Field` and `init(with_type_pat<Expr>(...))`.
+    let _field_access_splice: Code<Expr> = quote { p.${p0} }
+    let _init_from_pat: Code<Init> = init(
+        with_type_pat<Expr>(Pair, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            let a = scope.field(p0)
+            quote {
+                match pair {
+                    ${pat} => ${a}
+                }
+            }
+        }),
+    )
+
     true
 }
 

@@ -74,8 +74,14 @@ impl Mod {
         support::token(self.syntax(), SK::Ident)
     }
 
-    /// Returns the function's parameter list.
+    /// Returns the module's body item list.
     pub fn items(&self) -> Option<ItemList> {
+        support::child(self.syntax())
+    }
+
+    /// Returns the `with (Provider)` clause for a bodyless module request
+    /// `mod name with (Provider)`.
+    pub fn generate_provider(&self) -> Option<WithProvider> {
         support::child(self.syntax())
     }
 }

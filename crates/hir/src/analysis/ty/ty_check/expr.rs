@@ -2071,10 +2071,10 @@ impl<'db> TyChecker<'db> {
     fn check_item_quote(
         &mut self,
         candidates: &[crate::core::meta::CodeKind],
-        holes: &[(ExprId, Option<crate::core::meta::CodeKind>)],
+        holes: &[(ExprId, crate::core::meta::QuoteHoleExpect)],
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
-        use crate::core::meta::{CodeKind, code_kind_from_ty, code_ty_for_kind};
+        use crate::core::meta::{CodeKind, QuoteHoleExpect, code_kind_from_ty, code_ty_for_kind};
 
         let expected_resolved = self.table.instantiate_to_term(expected);
         let default_kind = candidates.first().copied().unwrap_or(CodeKind::Item);
@@ -2083,24 +2083,69 @@ impl<'db> TyChecker<'db> {
             .unwrap_or(default_kind);
 
         let body = self.body();
-        for &(hole_expr, spread_kind) in holes {
-            if let Some(expected_spread_kind) = spread_kind {
-                let expected_spread_ty =
-                    code_ty_for_kind(self.db, self.env.scope(), expected_spread_kind)
+        for &(hole_expr, hole_expect) in holes {
+            match hole_expect {
+                QuoteHoleExpect::Spread(expected_spread_kind) => {
+                    let expected_spread_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), expected_spread_kind)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_spread_ty);
+                }
+                QuoteHoleExpect::Item => {
+                    let expected_item_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), CodeKind::Item)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_item_ty);
+                }
+                QuoteHoleExpect::Arm => {
+                    let expected_arm_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), CodeKind::Arm)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_arm_ty);
+                }
+                QuoteHoleExpect::Ident => {
+                    let expected_ident_ty = crate::analysis::ty::corelib::resolve_lib_type_path(
+                        self.db,
+                        self.env.scope(),
+                        "core::meta::Ident",
+                    )
+                    .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_ident_ty);
+                }
+                QuoteHoleExpect::Expr
+                | QuoteHoleExpect::StmtOrExpr
+                | QuoteHoleExpect::Type
+                | QuoteHoleExpect::Pat
+                | QuoteHoleExpect::FieldAccess => {
+                    let hole_expected = self.fresh_ty();
+                    let hole_prop = self.check_expr(hole_expr, hole_expected);
+                    let hole_ty = self.table.instantiate_to_term(hole_prop.ty);
+                    if !hole_ty.has_invalid(self.db)
+                        && !is_valid_single_splice_ty(self.db, hole_ty, hole_expect)
+                    {
+                        let expected_ty = match hole_expect {
+                            QuoteHoleExpect::Type => {
+                                code_ty_for_kind(self.db, self.env.scope(), CodeKind::Ty)
+                            }
+                            QuoteHoleExpect::Pat => {
+                                code_ty_for_kind(self.db, self.env.scope(), CodeKind::Pat)
+                            }
+                            QuoteHoleExpect::FieldAccess => {
+                                crate::analysis::ty::corelib::resolve_lib_type_path(
+                                    self.db,
+                                    self.env.scope(),
+                                    "core::reflect::Field",
+                                )
+                            }
+                            _ => code_ty_for_kind(self.db, self.env.scope(), CodeKind::Expr),
+                        }
                         .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
-                self.check_expr(hole_expr, expected_spread_ty);
-            } else {
-                let hole_expected = self.fresh_ty();
-                let hole_prop = self.check_expr(hole_expr, hole_expected);
-                let hole_ty = self.table.instantiate_to_term(hole_prop.ty);
-                if !hole_ty.has_invalid(self.db) && !is_valid_single_splice_ty(self.db, hole_ty) {
-                    let expected_expr = code_ty_for_kind(self.db, self.env.scope(), CodeKind::Expr)
-                        .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
-                    self.push_diag(BodyDiag::TypeMismatch {
-                        span: hole_expr.span(body).into(),
-                        expected: expected_expr,
-                        given: hole_ty,
-                    });
+                        self.push_diag(BodyDiag::TypeMismatch {
+                            span: hole_expr.span(body).into(),
+                            expected: expected_ty,
+                            given: hole_ty,
+                        });
+                    }
                 }
             }
         }
@@ -4414,14 +4459,137 @@ impl<'db> TyChecker<'db> {
         } else {
             let method_assumptions = self.env.assumptions();
             let canonical_r_ty = Canonicalized::new(self.db, selected_receiver_ty);
-            let candidate = select_method_candidate(
-                self.db,
-                &canonical_r_ty,
-                method_name,
-                self.env.scope(),
-                method_assumptions,
-                None,
-            );
+            let candidate = if let Some(origin) = self.body().expr_quote_origin(self.db, expr) {
+                let producer_scope = origin.producer.resolve(self.db);
+                let producer_cand = select_method_candidate(
+                    self.db,
+                    &canonical_r_ty,
+                    method_name,
+                    producer_scope,
+                    method_assumptions,
+                    None,
+                );
+                match producer_cand {
+                    Err(MethodSelectionError::NotFound) => {
+                        if let Some(gms) =
+                            crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                                self.db,
+                                self.env.scope(),
+                            )
+                        {
+                            let frame_id = origin.frame_id;
+                            let cand_in_frame = |cand: &MethodCandidate<'db>| match cand {
+                                MethodCandidate::InherentMethod(probed) => match probed.def {
+                                    CallableDef::Func(f) => {
+                                        f.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }
+                                    CallableDef::VariantCtor(v) => {
+                                        v.enum_.scope().data(self.db).quote_frame_id
+                                            == Some(frame_id)
+                                    }
+                                    CallableDef::StructCtor(s) => {
+                                        s.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }
+                                },
+                                MethodCandidate::TraitMethod(t)
+                                | MethodCandidate::NeedsConfirmation(t) => t
+                                    .method
+                                    .containing_trait(self.db)
+                                    .is_some_and(|tr| {
+                                        tr.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }),
+                            };
+                            match select_method_candidate(
+                                self.db,
+                                &canonical_r_ty,
+                                method_name,
+                                gms,
+                                method_assumptions,
+                                None,
+                            ) {
+                                Ok(cand) if cand_in_frame(&cand) => Ok(cand),
+                                Err(MethodSelectionError::AmbiguousTraitMethod(mut amb)) => {
+                                    amb.candidates.retain(|c| {
+                                        c.cand
+                                            .method
+                                            .containing_trait(self.db)
+                                            .is_some_and(|tr| {
+                                                tr.scope().data(self.db).quote_frame_id
+                                                    == Some(frame_id)
+                                            })
+                                    });
+                                    match amb.candidates.len() {
+                                        0 => producer_cand,
+                                        1 => {
+                                            let c = amb.candidates.pop().unwrap();
+                                            Ok(if c.needs_confirmation {
+                                                MethodCandidate::NeedsConfirmation(c.cand)
+                                            } else {
+                                                MethodCandidate::TraitMethod(c.cand)
+                                            })
+                                        }
+                                        _ => Err(MethodSelectionError::AmbiguousTraitMethod(amb)),
+                                    }
+                                }
+                                _ => producer_cand,
+                            }
+                        } else {
+                            producer_cand
+                        }
+                    }
+                    Err(MethodSelectionError::AmbiguousTraitMethod(_)) => {
+                        // A producer-scope trait ambiguity can only be resolved by an
+                        // inherent method declared in the same quotation fragment; a
+                        // same-frame trait method does not disambiguate producer traits.
+                        if let Some(gms) =
+                            crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                                self.db,
+                                self.env.scope(),
+                            )
+                        {
+                            let frame_id = origin.frame_id;
+                            match select_method_candidate(
+                                self.db,
+                                &canonical_r_ty,
+                                method_name,
+                                gms,
+                                method_assumptions,
+                                None,
+                            ) {
+                                Ok(cand @ MethodCandidate::InherentMethod(probed))
+                                    if match probed.def {
+                                        CallableDef::Func(f) => {
+                                            f.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                        }
+                                        CallableDef::VariantCtor(v) => {
+                                            v.enum_.scope().data(self.db).quote_frame_id
+                                                == Some(frame_id)
+                                        }
+                                        CallableDef::StructCtor(s) => {
+                                            s.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                        }
+                                    } =>
+                                {
+                                    Ok(cand)
+                                }
+                                _ => producer_cand,
+                            }
+                        } else {
+                            producer_cand
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                select_method_candidate(
+                    self.db,
+                    &canonical_r_ty,
+                    method_name,
+                    self.env.scope(),
+                    method_assumptions,
+                    None,
+                )
+            };
             let candidate = match candidate {
                 Ok(candidate) => candidate,
                 Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
@@ -4884,7 +5052,20 @@ impl<'db> TyChecker<'db> {
 
         let res = if path.is_bare_ident(self.db) {
             let ident_span: DynLazySpan<'db> = path_expr_span.clone().into();
-            resolve_ident_expr(self.db, &self.env, path, ident_span, &lowering_cx)
+            let expected_kind = if is_call_callee {
+                ExpectedPathKind::Function
+            } else {
+                ExpectedPathKind::Value
+            };
+            resolve_ident_expr(
+                self.db,
+                &self.env,
+                path,
+                path_span.clone(),
+                ident_span,
+                expected_kind,
+                &lowering_cx,
+            )
         } else {
             match self.resolve_path(
                 path,
@@ -6287,11 +6468,15 @@ impl<'db> TyChecker<'db> {
         } else {
             let selected_lhs_ty = lhs_ty;
             let c_lhs_ty = Canonicalized::new(self.db, selected_lhs_ty);
+            let op_scope = self
+                .body()
+                .expr_quote_origin(self.db, expr)
+                .map_or(self.env.scope(), |origin| origin.producer.resolve(self.db));
             let method_candidate = select_method_candidate(
                 self.db,
                 &c_lhs_ty,
                 op.trait_method(self.db),
-                self.env.scope(),
+                op_scope,
                 method_assumptions,
                 Some(trait_def),
             );
@@ -6715,7 +6900,9 @@ fn resolve_ident_expr<'db>(
     db: &'db dyn HirAnalysisDb,
     env: &TyCheckEnv<'db>,
     path: PathId<'db>,
+    path_span: super::LazyPathSpan<'db>,
     ident_span: DynLazySpan<'db>,
+    expected_kind: ExpectedPathKind,
     lowering_cx: &LoweringContext<'db>,
 ) -> ResolvedPathInBody<'db> {
     let ident = path.ident(db).unwrap();
@@ -6760,11 +6947,12 @@ fn resolve_ident_expr<'db>(
         ResolvedPathInBody::Reso(reso)
     };
 
+    let ref_frame = path.local_quote_origin(db).map(|o| o.frame_id);
     let mut current_idx = env.current_block_idx();
 
     loop {
         let block = env.get_block(current_idx);
-        if let Some(binding) = block.lookup_var(ident) {
+        if let Some(binding) = block.lookup_var_for_frame(ident, ref_frame) {
             return ResolvedPathInBody::Binding(binding);
         }
 
@@ -6784,14 +6972,67 @@ fn resolve_ident_expr<'db>(
         }
     }
 
-    let lookup_scope = if !path.is_self_ty(db)
+    let (lookup_scope, disallow_lex) = if !path.is_self_ty(db)
         && let Some(origin) = path.local_quote_origin(db)
     {
-        origin.producer.resolve(db)
+        if let Some(param_scope) =
+            crate::analysis::name_resolution::path_resolver::enclosing_quote_frame_generic_param_scope(
+                db,
+                env.body().scope(),
+                ident,
+                origin.frame_id,
+                true,
+            )
+        {
+            (param_scope, true)
+        } else {
+            if let Some(gms) =
+                crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                    db,
+                    env.body().scope(),
+                )
+            {
+                let local_dir = QueryDirective::for_scope(db, gms).disallow_lex();
+                let local_q = EarlyNameQueryId::new(db, ident, gms, local_dir);
+                let local_bucket = resolve_query(db, local_q);
+                for domain in [NameDomain::VALUE, NameDomain::TYPE] {
+                    if let Ok(res) = local_bucket.pick(domain)
+                        && crate::analysis::name_resolution::path_resolver::name_res_matches_quote_frame(
+                            db,
+                            res,
+                            origin.frame_id,
+                        )
+                    {
+                        return match resolve_name_res_with_minter(
+                            db,
+                            res,
+                            path,
+                            gms,
+                            env.assumptions(),
+                            lowering_cx,
+                        ) {
+                            Ok(reso) => ResolvedPathInBody::Reso(reso),
+                            Err(err) => {
+                                if let Some(diag) = err.into_diag(db, path, path_span, expected_kind)
+                                {
+                                    ResolvedPathInBody::Diag(diag.into())
+                                } else {
+                                    ResolvedPathInBody::Invalid
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+            (origin.producer.resolve(db), false)
+        }
     } else {
-        env.body().scope()
+        (env.body().scope(), false)
     };
-    let directive = QueryDirective::for_scope(db, lookup_scope);
+    let mut directive = QueryDirective::for_scope(db, lookup_scope);
+    if disallow_lex {
+        directive = directive.disallow_lex();
+    }
     let query = EarlyNameQueryId::new(db, ident, lookup_scope, directive);
     let bucket = resolve_query(db, query);
     match resolve_bucket(bucket, lookup_scope) {
@@ -6999,17 +7240,48 @@ impl TraitOps for AugAssignOp {
     }
 }
 
-fn is_valid_single_splice_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+fn is_valid_single_splice_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    expect: crate::core::meta::QuoteHoleExpect,
+) -> bool {
+    use crate::core::meta::{CodeKind, QuoteHoleExpect, code_kind_from_ty};
+
     let inner = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
-    crate::core::meta::code_kind_from_ty(db, inner).is_some()
-        || crate::core::meta::is_core_ident_ty(db, inner)
-        || inner.is_type_val(db).is_some()
-        || inner.is_integral(db)
-        || inner.is_bool(db)
-        || inner.is_string(db)
-        || inner.is_core_dyn_string(db)
-        || matches!(
-            inner.data(db),
-            TyData::TyVar(var) if matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Diverging)
-        )
+    let is_expr_value = || {
+        code_kind_from_ty(db, inner) == Some(CodeKind::Expr)
+            || crate::core::meta::is_core_ident_ty(db, inner)
+            || inner.is_type_val(db).is_some()
+            || inner.is_integral(db)
+            || inner.is_bool(db)
+            || inner.is_string(db)
+            || inner.is_core_dyn_string(db)
+            || matches!(
+                inner.data(db),
+                TyData::TyVar(var) if matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Diverging)
+            )
+    };
+    match expect {
+        QuoteHoleExpect::Expr => is_expr_value(),
+        QuoteHoleExpect::StmtOrExpr => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Stmts) || is_expr_value()
+        }
+        QuoteHoleExpect::Type => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Ty)
+                || inner.is_type_val(db).is_some()
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::Pat => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Pat)
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::FieldAccess => {
+            crate::core::meta::is_core_field_ty(db, inner)
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::Ident => crate::core::meta::is_core_ident_ty(db, inner),
+        QuoteHoleExpect::Item => code_kind_from_ty(db, inner) == Some(CodeKind::Item),
+        QuoteHoleExpect::Arm => code_kind_from_ty(db, inner) == Some(CodeKind::Arm),
+        QuoteHoleExpect::Spread(kind) => code_kind_from_ty(db, inner) == Some(kind),
+    }
 }

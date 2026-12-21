@@ -15,15 +15,21 @@ use common::{
     },
     file::File,
     generation::{
-        DerivePlanLevel, FrozenCode, FrozenDerivePlan, FrozenGenerationDiag, QuoteProvenance,
-        RequestKey,
+        DerivePlanLevel, FrozenCode, FrozenDerivePlan, FrozenGenerationDiag, FrozenModulePlan,
+        QuoteProvenance, RequestKey,
     },
     ingot::Stage,
     stdlib::is_embedded_builtin,
 };
 use hir::{
-    core::meta::{CodeKind, resolve_derive_provider},
-    hir_def::{ImplTrait, ItemKind, TopLevelMod},
+    core::{
+        meta::{CodeKind, resolve_derive_provider, resolve_module_provider},
+        meta_pending::{
+            PendingDiag, check_derive_request_pending, check_hook_body_pending,
+            check_module_request_pending, validate_generated_module_locality,
+        },
+    },
+    hir_def::{ImplTrait, ItemKind, Mod, TopLevelMod},
 };
 use url::Url;
 
@@ -112,28 +118,60 @@ pub fn prepare_ingots_in_place(db: &mut DriverDataBase, ingots: &[Url]) -> Vec<C
     prepare_ingots(db, ingots)
 }
 
-/// Converts any recorded [`FrozenGenerationDiag`]s on `db` into [`CompleteDiagnostic`]s.
-pub fn generation_diagnostics(db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
+fn collect_frozen_diagnostics(
+    db: &DriverDataBase,
+    scoped_urls: Option<&BTreeSet<&str>>,
+) -> Vec<CompleteDiagnostic> {
     let gen_inputs = db.generation_inputs();
     let diag_map = gen_inputs.diagnostics(db);
     let mut out = Vec::new();
-    for diags in diag_map.values() {
+    for (key, diags) in diag_map {
+        if let Some(urls) = scoped_urls
+            && !urls.contains(key.file.as_str())
+        {
+            continue;
+        }
         for diag in diags {
             let span = db
                 .workspace()
                 .get(db, &diag.file)
                 .map(|file| Span::new(file, diag.range, SpanKind::Original));
-            let sub = SubDiagnostic::new(LabelStyle::Primary, diag.message.clone(), span);
+            let mut subs = vec![SubDiagnostic::new(
+                LabelStyle::Primary,
+                diag.message.clone(),
+                span,
+            )];
+            for label in &diag.secondary_labels {
+                let sec_span = db
+                    .workspace()
+                    .get(db, &label.file)
+                    .map(|file| Span::new(file, label.range, SpanKind::Original));
+                subs.push(SubDiagnostic::new(
+                    LabelStyle::Secondary,
+                    label.message.clone(),
+                    sec_span,
+                ));
+            }
+            let code = if diag.is_pending_dependency {
+                GlobalErrorCode::new(DiagnosticPass::Generation, 0)
+            } else {
+                GlobalErrorCode::new(DiagnosticPass::TyCheck, 90)
+            };
             out.push(CompleteDiagnostic::new(
                 Severity::Error,
                 diag.message.clone(),
-                vec![sub],
+                subs,
                 Vec::new(),
-                GlobalErrorCode::new(DiagnosticPass::TyCheck, 90),
+                code,
             ));
         }
     }
     out
+}
+
+/// Converts any recorded [`FrozenGenerationDiag`]s on `db` into [`CompleteDiagnostic`]s.
+pub fn generation_diagnostics(db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
+    collect_frozen_diagnostics(db, None)
 }
 
 fn collect_derive_requests<'db>(
@@ -155,6 +193,74 @@ fn collect_derive_requests<'db>(
         }
     }
     requests
+}
+
+fn collect_module_requests<'db>(
+    db: &'db DriverDataBase,
+    file_urls: &[Url],
+) -> BTreeMap<RequestKey, Mod<'db>> {
+    let mut requests = BTreeMap::new();
+    for url in file_urls {
+        let Some(file) = db.workspace().get(db, url) else {
+            continue;
+        };
+        let top_mod: TopLevelMod<'db> = db.top_mod(file);
+        for item in top_mod.scope_graph(db).items_dfs() {
+            if let ItemKind::Mod(m) = item
+                && let Some(key) = m.generate_request_key(db).clone()
+            {
+                requests.insert(key, m);
+            }
+        }
+    }
+    requests
+}
+
+fn merge_reflected_ingots(lists: &[&[Url]]) -> Vec<Url> {
+    let mut out = Vec::new();
+    for list in lists {
+        for url in *list {
+            if !out.contains(url) {
+                out.push(url.clone());
+            }
+        }
+    }
+    out.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    out
+}
+
+fn push_plain_diag(
+    diags: &mut BTreeMap<RequestKey, Vec<FrozenGenerationDiag>>,
+    key: &RequestKey,
+    message: String,
+) {
+    diags
+        .entry(key.clone())
+        .or_default()
+        .push(FrozenGenerationDiag {
+            message,
+            file: key.file.clone(),
+            range: key.range,
+            is_pending_dependency: false,
+            secondary_labels: Vec::new(),
+        });
+}
+
+fn push_pending_diag(
+    diags: &mut BTreeMap<RequestKey, Vec<FrozenGenerationDiag>>,
+    key: &RequestKey,
+    pending: PendingDiag,
+) {
+    diags
+        .entry(key.clone())
+        .or_default()
+        .push(FrozenGenerationDiag {
+            message: pending.message,
+            file: key.file.clone(),
+            range: key.range,
+            is_pending_dependency: true,
+            secondary_labels: pending.secondary_labels,
+        });
 }
 
 fn merge_contributors(
@@ -179,29 +285,7 @@ fn diagnostics_for_urls(
     db: &DriverDataBase,
     scoped_urls: &BTreeSet<&str>,
 ) -> Vec<CompleteDiagnostic> {
-    let gen_inputs = db.generation_inputs();
-    let diag_map = gen_inputs.diagnostics(db);
-    let mut out = Vec::new();
-    for (key, diags) in diag_map {
-        if !scoped_urls.contains(key.file.as_str()) {
-            continue;
-        }
-        for diag in diags {
-            let span = db
-                .workspace()
-                .get(db, &diag.file)
-                .map(|file| Span::new(file, diag.range, SpanKind::Original));
-            let sub = SubDiagnostic::new(LabelStyle::Primary, diag.message.clone(), span);
-            out.push(CompleteDiagnostic::new(
-                Severity::Error,
-                diag.message.clone(),
-                vec![sub],
-                Vec::new(),
-                GlobalErrorCode::new(DiagnosticPass::TyCheck, 90),
-            ));
-        }
-    }
-    out
+    collect_frozen_diagnostics(db, Some(scoped_urls))
 }
 
 fn set_active_stage(db: &mut DriverDataBase, ingot_base: Option<&Url>, stage: Stage) {
@@ -265,6 +349,12 @@ fn prepare_file_urls(
         .filter(|(k, _)| !belongs_to_scope(&k.file))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let preserved_module_plans: BTreeMap<RequestKey, FrozenModulePlan> = gen_inputs
+        .module_plans(db)
+        .iter()
+        .filter(|(k, _)| !belongs_to_scope(&k.file))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let preserved_diags: BTreeMap<RequestKey, Vec<FrozenGenerationDiag>> = gen_inputs
         .diagnostics(db)
         .iter()
@@ -272,14 +362,16 @@ fn prepare_file_urls(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    // Fast path: if this file set has no derive requests, just remove any stale
-    // entries for these files while leaving unrelated ingots untouched.
+    // Fast path: if this file set has neither derive nor module requests, just
+    // remove any stale entries for these files while leaving unrelated ingots untouched.
     let has_any = {
-        let requests = collect_derive_requests(db, file_urls);
-        !requests.is_empty()
+        let derive_reqs = collect_derive_requests(db, file_urls);
+        let mod_reqs = collect_module_requests(db, file_urls);
+        !derive_reqs.is_empty() || !mod_reqs.is_empty()
     };
     if !has_any {
         gen_inputs.set_derive_plans_map(db, preserved_plans);
+        gen_inputs.set_module_plans_map(db, preserved_module_plans);
         gen_inputs.set_diagnostics_map(db, preserved_diags);
         set_active_stage(db, ingot_base, Stage::Prepared);
         return Vec::new();
@@ -287,9 +379,10 @@ fn prepare_file_urls(
 
     // Rollback guard: if stage execution panics or is cancelled by Salsa,
     // never leave `stage` / `ingot_stages` stuck in `InterfaceInput` or
-    // `ClosedInterface`; restore `preserved_plans` + `Stage::Diagnostics`
+    // `ClosedInterface`; restore `preserved_*_plans` + `Stage::Diagnostics`
     // and resume unwinding.
     let rollback_plans = preserved_plans.clone();
+    let rollback_module_plans = preserved_module_plans.clone();
     let rollback_diags = preserved_diags.clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         prepare_file_urls_staged(
@@ -298,6 +391,7 @@ fn prepare_file_urls(
             ingot_base,
             &scoped_urls,
             preserved_plans,
+            preserved_module_plans,
             preserved_diags,
         )
     }));
@@ -306,6 +400,7 @@ fn prepare_file_urls(
         Err(panic_info) => {
             let gen_inputs = db.generation_inputs();
             gen_inputs.set_derive_plans_map(db, rollback_plans);
+            gen_inputs.set_module_plans_map(db, rollback_module_plans);
             gen_inputs.set_diagnostics_map(db, rollback_diags);
             set_active_stage(
                 db,
@@ -325,33 +420,105 @@ fn prepare_file_urls_staged(
     ingot_base: Option<&Url>,
     scoped_urls: &BTreeSet<&str>,
     preserved_plans: BTreeMap<RequestKey, FrozenDerivePlan>,
+    preserved_module_plans: BTreeMap<RequestKey, FrozenModulePlan>,
     preserved_diags: BTreeMap<RequestKey, Vec<FrozenGenerationDiag>>,
 ) -> Vec<CompleteDiagnostic> {
     let gen_inputs = db.generation_inputs();
 
-    // Stage 1: `InterfaceInput` -- evaluate `requires` and `interface` with no sibling
-    // request outputs in this ingot visible (already-prepared dependency ingots keep
-    // their own `Stage::Prepared` and remain visible).
+    // Stage 1: `InterfaceInput` -- evaluate `Generate::generate` and `Derive::{requires, interface}`
+    // with no sibling request outputs in this ingot visible (already-prepared dependency ingots
+    // keep their own `Stage::Prepared` and remain visible).
     gen_inputs.set_derive_plans_map(db, preserved_plans.clone());
+    gen_inputs.set_module_plans_map(db, preserved_module_plans.clone());
     gen_inputs.set_diagnostics_map(db, preserved_diags.clone());
     set_active_stage(db, ingot_base, Stage::InterfaceInput);
 
     let mut interface_plans: BTreeMap<RequestKey, FrozenDerivePlan> = BTreeMap::new();
+    let mut new_module_plans: BTreeMap<RequestKey, FrozenModulePlan> = BTreeMap::new();
     let mut diags: BTreeMap<RequestKey, Vec<FrozenGenerationDiag>> = BTreeMap::new();
 
     {
-        let requests = collect_derive_requests(db, file_urls);
-        for (key, impl_trait) in requests {
+        let mod_requests = collect_module_requests(db, file_urls);
+        for (key, mod_) in mod_requests {
+            if let Some(pending) = check_module_request_pending(db, mod_) {
+                push_pending_diag(&mut diags, &key, pending);
+                continue;
+            }
+            match resolve_module_provider(db, mod_) {
+                Ok(provider) => {
+                    let pending_body = provider
+                        .provider_impl
+                        .methods(db)
+                        .find(|f| {
+                            f.name(db)
+                                .to_opt()
+                                .is_some_and(|n| n.data(db) == "generate")
+                        })
+                        .and_then(|hook_fn| {
+                            check_hook_body_pending(db, hook_fn, provider.target_ingot)
+                        });
+                    if let Some(pending) = pending_body {
+                        push_pending_diag(&mut diags, &key, pending);
+                        continue;
+                    }
+                    match provider.eval_generate(db) {
+                        Ok(eval) => {
+                            let mut contributors = Vec::new();
+                            eval.code.collect_contributors(&mut contributors);
+                            new_module_plans.insert(
+                                key,
+                                FrozenModulePlan {
+                                    items: eval.code,
+                                    contributors,
+                                    reflected_ingots: eval.reflected_ingots,
+                                },
+                            );
+                        }
+                        Err(msg) => push_plain_diag(&mut diags, &key, msg),
+                    }
+                }
+                Err(msg) => push_plain_diag(&mut diags, &key, msg),
+            }
+        }
+
+        let derive_requests = collect_derive_requests(db, file_urls);
+        for (key, impl_trait) in derive_requests {
+            if let Some(pending) = check_derive_request_pending(db, impl_trait) {
+                push_pending_diag(&mut diags, &key, pending);
+                continue;
+            }
             match resolve_derive_provider(db, impl_trait) {
                 Ok(provider) => {
+                    let mut hook_pending = None;
+                    for hook_name in ["requires", "interface"] {
+                        if let Some(hook_fn) = provider
+                            .provider_impl
+                            .methods(db)
+                            .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == hook_name))
+                            && let Some(pending) =
+                                check_hook_body_pending(db, hook_fn, provider.target_ingot)
+                        {
+                            hook_pending = Some(pending);
+                            break;
+                        }
+                    }
+                    if let Some(pending) = hook_pending {
+                        push_pending_diag(&mut diags, &key, pending);
+                        continue;
+                    }
                     let req_res = provider.eval_hook(db, "requires", CodeKind::Where);
                     let iface_res = provider.eval_hook(db, "interface", CodeKind::Item);
                     match (req_res, iface_res) {
-                        (Ok(req_code), Ok(iface_code)) => {
-                            let requires = (!req_code.is_empty()).then_some(req_code);
-                            let interface_items = (!iface_code.is_empty()).then_some(iface_code);
+                        (Ok(req_eval), Ok(iface_eval)) => {
+                            let requires = (!req_eval.code.is_empty()).then_some(req_eval.code);
+                            let interface_items =
+                                (!iface_eval.code.is_empty()).then_some(iface_eval.code);
                             let contributors =
                                 merge_contributors(&requires, &interface_items, &None);
+                            let reflected_ingots = merge_reflected_ingots(&[
+                                &req_eval.reflected_ingots,
+                                &iface_eval.reflected_ingots,
+                            ]);
                             interface_plans.insert(
                                 key,
                                 FrozenDerivePlan {
@@ -360,31 +527,14 @@ fn prepare_file_urls_staged(
                                     interface_items,
                                     derive_items: None,
                                     contributors,
+                                    reflected_ingots,
                                 },
                             );
                         }
-                        (Err(msg), _) | (_, Err(msg)) => {
-                            diags
-                                .entry(key.clone())
-                                .or_default()
-                                .push(FrozenGenerationDiag {
-                                    message: msg,
-                                    file: key.file.clone(),
-                                    range: key.range,
-                                });
-                        }
+                        (Err(msg), _) | (_, Err(msg)) => push_plain_diag(&mut diags, &key, msg),
                     }
                 }
-                Err(msg) => {
-                    diags
-                        .entry(key.clone())
-                        .or_default()
-                        .push(FrozenGenerationDiag {
-                            message: msg,
-                            file: key.file.clone(),
-                            range: key.range,
-                        });
-                }
+                Err(msg) => push_plain_diag(&mut diags, &key, msg),
             }
         }
     }
@@ -393,6 +543,7 @@ fn prepare_file_urls_staged(
         let mut merged_diags = preserved_diags;
         merged_diags.extend(diags);
         gen_inputs.set_derive_plans_map(db, preserved_plans);
+        gen_inputs.set_module_plans_map(db, preserved_module_plans);
         gen_inputs.set_diagnostics_map(db, merged_diags);
         set_active_stage(
             db,
@@ -404,74 +555,44 @@ fn prepare_file_urls_staged(
         return diagnostics_for_urls(db, scoped_urls);
     }
 
-    // Stage 2: `ClosedInterface` -- atomically install interface projections (`requires` + `interface`)
-    // and validate lowered impl headers.
+    // Stage 2: `ClosedInterface` -- atomically install generated module items and
+    // derive interface projections (`requires` + `interface`), validate lowered
+    // module/impl headers, and enforce SPEC §4.4 implementation locality.
     let mut closed_plans = preserved_plans.clone();
     closed_plans.extend(interface_plans.clone());
+    let mut closed_module_plans = preserved_module_plans.clone();
+    closed_module_plans.extend(new_module_plans.clone());
     gen_inputs.set_derive_plans_map(db, closed_plans);
+    gen_inputs.set_module_plans_map(db, closed_module_plans);
     set_active_stage(db, ingot_base, Stage::ClosedInterface);
     {
+        let mod_requests = collect_module_requests(db, file_urls);
         for url in file_urls {
             if let Some(file) = db.workspace().get(db, url) {
                 let top_mod = db.top_mod(file);
-                let _ = top_mod.scope_graph(db);
+                let sg = top_mod.scope_graph(db);
+                for (range, err) in &sg.generation_errors {
+                    let key = mod_requests
+                        .keys()
+                        .find(|k| &k.file == url && k.range == *range)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            RequestKey::new(
+                                url.clone(),
+                                *range,
+                                common::generation::RequestKind::Module,
+                            )
+                        });
+                    push_plain_diag(&mut diags, &key, err.clone());
+                }
             }
         }
-    }
-
-    // Stage 3: Evaluate `Derive::derive` against the clean `InterfaceInput` view, then
-    // atomically install full plans in `Stage::Prepared`.
-    gen_inputs.set_derive_plans_map(db, preserved_plans.clone());
-    set_active_stage(db, ingot_base, Stage::InterfaceInput);
-
-    let mut full_plans: BTreeMap<RequestKey, FrozenDerivePlan> = BTreeMap::new();
-    {
-        let requests = collect_derive_requests(db, file_urls);
-        for (key, impl_trait) in requests {
-            let Some(iface_plan) = interface_plans.get(&key) else {
+        for (key, mod_) in mod_requests {
+            if !new_module_plans.contains_key(&key) {
                 continue;
-            };
-            match resolve_derive_provider(db, impl_trait) {
-                Ok(provider) => match provider.eval_hook(db, "derive", CodeKind::Item) {
-                    Ok(derive_code) => {
-                        let derive_items = (!derive_code.is_empty()).then_some(derive_code);
-                        let contributors = merge_contributors(
-                            &iface_plan.requires,
-                            &iface_plan.interface_items,
-                            &derive_items,
-                        );
-                        full_plans.insert(
-                            key,
-                            FrozenDerivePlan {
-                                level: DerivePlanLevel::Full,
-                                requires: iface_plan.requires.clone(),
-                                interface_items: iface_plan.interface_items.clone(),
-                                derive_items,
-                                contributors,
-                            },
-                        );
-                    }
-                    Err(msg) => {
-                        diags
-                            .entry(key.clone())
-                            .or_default()
-                            .push(FrozenGenerationDiag {
-                                message: msg,
-                                file: key.file.clone(),
-                                range: key.range,
-                            });
-                    }
-                },
-                Err(msg) => {
-                    diags
-                        .entry(key.clone())
-                        .or_default()
-                        .push(FrozenGenerationDiag {
-                            message: msg,
-                            file: key.file.clone(),
-                            range: key.range,
-                        });
-                }
+            }
+            for err in validate_generated_module_locality(db, mod_) {
+                push_plain_diag(&mut diags, &key, err);
             }
         }
     }
@@ -480,6 +601,83 @@ fn prepare_file_urls_staged(
         let mut merged_diags = preserved_diags;
         merged_diags.extend(diags);
         gen_inputs.set_derive_plans_map(db, preserved_plans);
+        gen_inputs.set_module_plans_map(db, preserved_module_plans);
+        gen_inputs.set_diagnostics_map(db, merged_diags);
+        set_active_stage(
+            db,
+            ingot_base,
+            Stage::Diagnostics {
+                headers_checked: false,
+            },
+        );
+        return diagnostics_for_urls(db, scoped_urls);
+    }
+
+    // Stage 3: Evaluate `Derive::derive` against the clean `InterfaceInput` view
+    // (when any derive requests are present), then atomically install full derive
+    // and module plans in `Stage::Prepared`.
+    let mut full_plans: BTreeMap<RequestKey, FrozenDerivePlan> = BTreeMap::new();
+    if !interface_plans.is_empty() {
+        gen_inputs.set_derive_plans_map(db, preserved_plans.clone());
+        gen_inputs.set_module_plans_map(db, preserved_module_plans.clone());
+        set_active_stage(db, ingot_base, Stage::InterfaceInput);
+
+        let requests = collect_derive_requests(db, file_urls);
+        for (key, impl_trait) in requests {
+            let Some(iface_plan) = interface_plans.get(&key) else {
+                continue;
+            };
+            match resolve_derive_provider(db, impl_trait) {
+                Ok(provider) => {
+                    let pending_body = provider
+                        .provider_impl
+                        .methods(db)
+                        .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == "derive"))
+                        .and_then(|hook_fn| {
+                            check_hook_body_pending(db, hook_fn, provider.target_ingot)
+                        });
+                    if let Some(pending) = pending_body {
+                        push_pending_diag(&mut diags, &key, pending);
+                        continue;
+                    }
+                    match provider.eval_hook(db, "derive", CodeKind::Item) {
+                        Ok(derive_eval) => {
+                            let derive_items =
+                                (!derive_eval.code.is_empty()).then_some(derive_eval.code);
+                            let contributors = merge_contributors(
+                                &iface_plan.requires,
+                                &iface_plan.interface_items,
+                                &derive_items,
+                            );
+                            let reflected_ingots = merge_reflected_ingots(&[
+                                &iface_plan.reflected_ingots,
+                                &derive_eval.reflected_ingots,
+                            ]);
+                            full_plans.insert(
+                                key,
+                                FrozenDerivePlan {
+                                    level: DerivePlanLevel::Full,
+                                    requires: iface_plan.requires.clone(),
+                                    interface_items: iface_plan.interface_items.clone(),
+                                    derive_items,
+                                    contributors,
+                                    reflected_ingots,
+                                },
+                            );
+                        }
+                        Err(msg) => push_plain_diag(&mut diags, &key, msg),
+                    }
+                }
+                Err(msg) => push_plain_diag(&mut diags, &key, msg),
+            }
+        }
+    }
+
+    if !diags.is_empty() {
+        let mut merged_diags = preserved_diags;
+        merged_diags.extend(diags);
+        gen_inputs.set_derive_plans_map(db, preserved_plans);
+        gen_inputs.set_module_plans_map(db, preserved_module_plans);
         gen_inputs.set_diagnostics_map(db, merged_diags);
         set_active_stage(
             db,
@@ -493,7 +691,10 @@ fn prepare_file_urls_staged(
 
     let mut merged_plans = preserved_plans;
     merged_plans.extend(full_plans);
+    let mut merged_module_plans = preserved_module_plans;
+    merged_module_plans.extend(new_module_plans);
     gen_inputs.set_derive_plans_map(db, merged_plans);
+    gen_inputs.set_module_plans_map(db, merged_module_plans);
     gen_inputs.set_diagnostics_map(db, preserved_diags);
     set_active_stage(db, ingot_base, Stage::Prepared);
     Vec::new()

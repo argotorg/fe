@@ -1986,6 +1986,12 @@ where
                 |ctxt| visitor.visit_trait_ref(ctxt, trait_),
             );
         }
+        PathKind::TypeBase { type_ } => {
+            ctxt.with_new_ctxt(
+                |span| span.segment(idx).qualified_type().ty(),
+                |ctxt| visitor.visit_ty(ctxt, type_),
+            );
+        }
     }
     let generic_args = path.generic_args(ctxt.db);
     ctxt.with_new_ctxt(

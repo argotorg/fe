@@ -73,8 +73,13 @@ impl<'db> ScopeGraphBuilder<'db> {
         }
     }
 
-    pub(super) fn build(self, lower_diagnostics: Vec<LowerDiagnostic>) -> ScopeGraph<'db> {
-        self.graph.build(self.top_mod, lower_diagnostics)
+    pub(super) fn build(
+        self,
+        lower_diagnostics: Vec<LowerDiagnostic>,
+        generation_errors: Vec<(parser::TextRange, String)>,
+    ) -> ScopeGraph<'db> {
+        self.graph
+            .build(self.top_mod, lower_diagnostics, generation_errors)
     }
 
     pub(super) fn enter_item_scope(&mut self, id: TrackedItemId<'db>, is_mod: bool) {
@@ -87,12 +92,12 @@ impl<'db> ScopeGraphBuilder<'db> {
         self.enter_item_scope(id, false);
     }
 
-    pub(super) fn leave_item_scope(&mut self, item: ItemKind<'db>) {
+    pub(super) fn leave_item_scope(&mut self, item: ItemKind<'db>, quote_frame_id: Option<usize>) {
         use ItemKind::*;
 
         self.id_stack.pop();
         let item_node = self.scope_stack.pop().unwrap();
-        self.initialize_item_scope(item_node, item);
+        self.initialize_item_scope(item_node, item, quote_frame_id);
 
         if let ItemKind::TopMod(top_mod) = item {
             debug_assert!(self.scope_stack.is_empty());
@@ -360,8 +365,14 @@ impl<'db> ScopeGraphBuilder<'db> {
         id
     }
 
-    fn initialize_item_scope(&mut self, node: NodeId, item: ItemKind<'db>) {
-        self.graph.initialize_item_scope(self.db, node, item)
+    fn initialize_item_scope(
+        &mut self,
+        node: NodeId,
+        item: ItemKind<'db>,
+        quote_frame_id: Option<usize>,
+    ) {
+        self.graph
+            .initialize_item_scope(self.db, node, item, quote_frame_id)
     }
 
     fn finalize_block_scopes(&mut self, body: Body<'db>) {
@@ -530,6 +541,7 @@ impl<'db> IntermediateScopeGraph<'db> {
         mut self,
         top_mod: TopLevelMod<'db>,
         lower_diagnostics: Vec<LowerDiagnostic>,
+        generation_errors: Vec<(parser::TextRange, String)>,
     ) -> ScopeGraph<'db> {
         // The first scope entered is the root.
         let root = self.nodes[NodeId::new(0)].0;
@@ -553,6 +565,7 @@ impl<'db> IntermediateScopeGraph<'db> {
             scopes,
             unresolved_uses: self.unresolved_uses,
             lower_diagnostics,
+            generation_errors,
         }
     }
 
@@ -560,13 +573,20 @@ impl<'db> IntermediateScopeGraph<'db> {
         self.nodes.push((scope_id, scope_data))
     }
 
-    fn initialize_item_scope(&mut self, db: &dyn HirDb, node: NodeId, item: ItemKind<'db>) {
+    fn initialize_item_scope(
+        &mut self,
+        db: &dyn HirDb,
+        node: NodeId,
+        item: ItemKind<'db>,
+        quote_frame_id: Option<usize>,
+    ) {
         let scope_id = ScopeId::Item(item);
 
         let scope_data = &mut self.nodes[node];
         scope_data.0 = scope_id;
         scope_data.1.id = scope_id;
         scope_data.1.vis = item.vis(db);
+        scope_data.1.quote_frame_id = quote_frame_id;
     }
 
     fn finalize_block_scope(&mut self, node: NodeId, body: Body<'db>, block: ExprId) {

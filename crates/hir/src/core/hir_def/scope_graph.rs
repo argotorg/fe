@@ -34,6 +34,10 @@ pub struct ScopeGraph<'db> {
     pub unresolved_uses: FxHashSet<Use<'db>>,
     /// The diagnostics reported while lowering the graph's items.
     pub lower_diagnostics: Vec<LowerDiagnostic>,
+    /// Generation-specific lowering errors (e.g., nested `with (Provider)` or
+    /// non-function items spliced into `extern { ... }`), keyed by the request
+    /// header range.
+    pub generation_errors: Vec<(parser::TextRange, String)>,
 }
 
 impl<'db> ScopeGraph<'db> {
@@ -481,6 +485,7 @@ pub struct Scope<'db> {
     pub id: ScopeId<'db>,
     pub edges: IndexSet<ScopeEdge<'db>>,
     pub vis: Visibility,
+    pub quote_frame_id: Option<usize>,
 }
 
 impl<'db> Scope<'db> {
@@ -489,6 +494,7 @@ impl<'db> Scope<'db> {
             id: kind,
             edges: Default::default(),
             vis,
+            quote_frame_id: None,
         }
     }
 }

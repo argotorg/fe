@@ -259,8 +259,13 @@ fn where_doc<'a, N: ast::WhereClauseOwner + AstNode>(
     }
 }
 
-fn is_module_request(_item: &parser::SyntaxNode) -> bool {
-    false
+fn is_module_request(item: &parser::SyntaxNode) -> bool {
+    ast::Item::cast(item.clone())
+        .and_then(|item| match item.kind() {
+            Some(ast::ItemKind::Mod(m)) => m.generate_provider(),
+            _ => None,
+        })
+        .is_some()
 }
 
 /// Format a block of items `{ ... }`, preserving whether there was a blank line
@@ -1876,6 +1881,21 @@ impl ToDoc for ast::Mod {
             .append(alloc.text("mod "))
             .append(name);
 
+        let provider_doc = self.generate_provider().map_or_else(
+            || alloc.nil(),
+            |wp| {
+                wp.provider().map_or_else(
+                    || alloc.nil(),
+                    |provider| {
+                        alloc
+                            .text(" with (")
+                            .append(provider.to_doc(ctx))
+                            .append(alloc.text(")"))
+                    },
+                )
+            },
+        );
+
         let items_doc = self.items().map_or_else(
             || alloc.nil(),
             |items| {
@@ -1885,7 +1905,7 @@ impl ToDoc for ast::Mod {
             },
         );
 
-        header.append(items_doc)
+        header.append(provider_doc).append(items_doc)
     }
 }
 

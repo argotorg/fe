@@ -189,3 +189,29 @@ const EXPONENTIAL_QUOTE_BLOWUP: bool = {
     let _ = c
     true
 }
+
+// 14. `Seed` is sealed and cannot be implemented outside `core::meta`.
+impl core::meta::Seed for Point {}
+
+// 15. `construct_variant` and `with_variant_pat` require `uses (Reflect)`.
+fn variant_ops_no_reflect(_ v: core::meta::Variant) -> Code<Expr> {
+    let _ = core::meta::construct_variant(v, empty<Init>())
+    with_variant_pat<Expr>(v, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+        quote { 0 }
+    })
+}
+
+// 16. `with_type_pat<Init>` is rejected by sealed `PatResult`.
+const BAD_PAT_RESULT_INIT: bool uses (Reflect) = {
+    let _ = with_type_pat<Init>(Point, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+        empty<Init>()
+    })
+    true
+}
+
+// 17. Single-splice holes reject mismatched `Code<K>` sorts.
+fn bad_single_splice_sorts(p: Code<Pat>, e: Code<Expr>) -> (Code<Expr>, core::meta::Code<core::meta::Ty>) {
+    let a: Code<Expr> = quote { 1 + ${p} }
+    let b: core::meta::Code<core::meta::Ty> = quote type { ${e} }
+    (a, b)
+}

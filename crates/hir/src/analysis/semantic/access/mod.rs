@@ -490,17 +490,22 @@ fn collect_semantic_access_with_blocked<'db>(
             emit_runtime_compile_time_only_diags(db, instance, &mut diags);
         }
         if first_visit
-            && let (Some(trust), Some(call)) = (&trust, &call)
+            && let Some(trust) = &trust
             && let Some((untrusted_ingot, site)) = trust.untrusted_site(db, owner)
-            && seen_untrusted.insert((untrusted_ingot, call.clone()))
         {
-            diags.push(Box::new(UntrustedUnsafeUse {
-                root: top_mod.ingot(db),
-                untrusted_ingot,
-                call: call.clone(),
-                user: owner,
-                site,
-            }));
+            let call_origin = call.clone().unwrap_or(SemanticDiagnosticSpan::Origin {
+                owner,
+                origin: site,
+            });
+            if seen_untrusted.insert((untrusted_ingot, call_origin.clone())) {
+                diags.push(Box::new(UntrustedUnsafeUse {
+                    root: top_mod.ingot(db),
+                    untrusted_ingot,
+                    call: call_origin,
+                    user: owner,
+                    site,
+                }));
+            }
         }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {

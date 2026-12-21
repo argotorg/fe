@@ -347,6 +347,36 @@ impl super::Parse for ModScope {
         ]);
 
         parser.find_and_pop_name(SyntaxKind::Mod)?;
+        if starts_with_provider(parser) {
+            parser.parse(WithProviderScope::default())?;
+            parser.pop_recovery_stack();
+            parser.pop_recovery_stack();
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let trailing_kind = parser.current_kind();
+            parser.set_newline_as_trivia(newline_as_trivia);
+            if trailing_kind == Some(SyntaxKind::WhereKw) {
+                parser.error("generated `mod` cannot have a `where` clause");
+                parse_where_clause_opt(parser, ItemBlock::Absent)?;
+            }
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let has_trailing_brace = parser.current_kind() == Some(SyntaxKind::LBrace);
+            parser.set_newline_as_trivia(newline_as_trivia);
+            if has_trailing_brace {
+                parser.error("generated `mod` cannot have a body `{ ... }`");
+                parser.parse(ItemListScope::new(true))?;
+            }
+            return Ok(());
+        }
+        if parser.current_kind() == Some(SyntaxKind::WhereKw) {
+            parser.error("generated `mod` cannot have a `where` clause");
+            parse_where_clause_opt(parser, ItemBlock::Absent)?;
+            if starts_with_provider(parser) {
+                parser.parse(WithProviderScope::default())?;
+                parser.pop_recovery_stack();
+                parser.pop_recovery_stack();
+                return Ok(());
+            }
+        }
         if parser.find_and_pop(SyntaxKind::LBrace, ExpectedKind::Body(SyntaxKind::Mod))? {
             parser.parse(ItemListScope::new(true))?;
         }

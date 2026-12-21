@@ -186,6 +186,8 @@ pub enum FrozenTy {
         trait_args: Vec<FrozenGenericArg>,
         name: String,
     },
+    /// A captured const-generic argument (e.g., from `impl<const N: usize> Derive<...>`).
+    Const(FrozenConst),
 }
 
 /// Frozen enum variant identity retaining enum declaration provenance.
@@ -413,6 +415,27 @@ pub struct FrozenDerivePlan {
     pub derive_items: Option<FrozenCode>,
     /// Ordered, deduplicated quote sites that contributed to this expansion.
     pub contributors: Vec<QuoteProvenance>,
+    /// Ordered, deduplicated ingot base URLs reflected during hook evaluation.
+    pub reflected_ingots: Vec<Url>,
+}
+
+/// Frozen, URL-keyed expansion plan for a single `[pub] mod name with (Provider)` request.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenModulePlan {
+    pub items: FrozenCode,
+    /// Ordered, deduplicated quote sites that contributed to this expansion.
+    pub contributors: Vec<QuoteProvenance>,
+    /// Ordered, deduplicated ingot base URLs reflected during hook evaluation.
+    pub reflected_ingots: Vec<Url>,
+}
+
+/// Secondary label attached to a generation diagnostic (e.g. blocking
+/// request header or declaration for `19-0000` pending dependency errors).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenDiagLabel {
+    pub message: String,
+    pub file: Url,
+    pub range: TextRange,
 }
 
 /// Diagnostic recorded while preparing a generation request.
@@ -421,6 +444,8 @@ pub struct FrozenGenerationDiag {
     pub message: String,
     pub file: Url,
     pub range: TextRange,
+    pub is_pending_dependency: bool,
+    pub secondary_labels: Vec<FrozenDiagLabel>,
 }
 
 /// Single-DB Salsa input holding the active preparation `Stage` (global and
@@ -435,6 +460,8 @@ pub struct GenerationInputs {
     #[returns(ref)]
     pub derive_plans: BTreeMap<RequestKey, FrozenDerivePlan>,
     #[returns(ref)]
+    pub module_plans: BTreeMap<RequestKey, FrozenModulePlan>,
+    #[returns(ref)]
     pub diagnostics: BTreeMap<RequestKey, Vec<FrozenGenerationDiag>>,
 }
 
@@ -443,6 +470,7 @@ impl GenerationInputs {
         Self::new(
             db,
             Stage::Prepared,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -480,6 +508,16 @@ impl GenerationInputs {
         }
     }
 
+    pub fn set_module_plans_map(
+        self,
+        db: &mut dyn InputDb,
+        plans: BTreeMap<RequestKey, FrozenModulePlan>,
+    ) {
+        if self.module_plans(db) != &plans {
+            self.set_module_plans(db).to(plans);
+        }
+    }
+
     pub fn set_diagnostics_map(
         self,
         db: &mut dyn InputDb,
@@ -494,6 +532,7 @@ impl GenerationInputs {
         self.set_stage_to(db, Stage::Prepared);
         self.set_ingot_stages(db).to(BTreeMap::new());
         self.set_derive_plans_map(db, BTreeMap::new());
+        self.set_module_plans_map(db, BTreeMap::new());
         self.set_diagnostics_map(db, BTreeMap::new());
     }
 }
