@@ -1982,34 +1982,77 @@ fn trait_reaches_assoc_type_binding<'db>(
 
 type EqualityNode<'db> = (crate::hir_def::Trait<'db>, Vec<TyId<'db>>);
 
+struct ActiveFrame<'db> {
+    node: EqualityNode<'db>,
+    lowlink: usize,
+    min_pruned_anc: usize,
+}
+
 fn expand_independent_equalities<'db>(
     db: &'db dyn HirAnalysisDb,
     root: EqualityNode<'db>,
     seen_self_independent_traits: &mut FxHashSet<EqualityNode<'db>>,
     mut emit: impl FnMut(TraitInstId<'db>),
 ) {
-    let mut visited_this_root = FxHashSet::default();
-    let mut active_stack: Vec<EqualityNode<'db>> = Vec::new();
-    let mut active_set = FxHashSet::default();
-    let mut pruned_by_growing_cycle = false;
+    let mut active_stack: Vec<ActiveFrame<'db>> = Vec::new();
+    let mut active_index: FxHashMap<EqualityNode<'db>, usize> = FxHashMap::default();
+    let mut scc_stack: Vec<(EqualityNode<'db>, usize)> = Vec::new();
+    let mut in_scc: FxHashMap<EqualityNode<'db>, (usize, usize)> = FxHashMap::default();
     // A None frame finishes the current node after all its children.
     let mut pending = vec![Some(root)];
     while let Some(frame) = pending.pop() {
         let Some(node) = frame else {
-            let finished = active_stack.pop().unwrap();
-            active_set.remove(&finished);
-            visited_this_root.insert(finished);
+            let frame = active_stack.pop().unwrap();
+            let depth = active_stack.len();
+            active_index.remove(&frame.node);
+            if let Some(parent) = active_stack.last_mut() {
+                parent.lowlink = parent.lowlink.min(frame.lowlink);
+                parent.min_pruned_anc = parent.min_pruned_anc.min(frame.min_pruned_anc);
+            }
+            if frame.lowlink < depth {
+                if frame.min_pruned_anc == usize::MAX || frame.min_pruned_anc <= frame.lowlink {
+                    scc_stack.push((frame.node.clone(), depth));
+                    in_scc.insert(frame.node, (frame.lowlink, frame.min_pruned_anc));
+                }
+            } else {
+                let mut members = Vec::new();
+                while let Some((_, member_depth)) = scc_stack.last()
+                    && *member_depth >= depth
+                {
+                    let (member, _) = scc_stack.pop().unwrap();
+                    in_scc.remove(&member);
+                    members.push(member);
+                }
+                if frame.min_pruned_anc == usize::MAX {
+                    seen_self_independent_traits.insert(frame.node);
+                    seen_self_independent_traits.extend(members);
+                } else if frame.min_pruned_anc >= depth {
+                    seen_self_independent_traits.insert(frame.node);
+                }
+            }
             continue;
         };
-        if seen_self_independent_traits.contains(&node)
-            || visited_this_root.contains(&node)
-            || active_set.contains(&node)
-        {
+        if seen_self_independent_traits.contains(&node) {
             continue;
         }
-        let (trait_, args) = &node;
-        if active_stack.iter().any(|(ancestor, old_args)| {
-            if ancestor != trait_ {
+        if let Some(&anc_idx) = active_index.get(&node) {
+            if let Some(parent) = active_stack.last_mut() {
+                parent.lowlink = parent.lowlink.min(anc_idx);
+            }
+            continue;
+        }
+        if let Some(&(scc_low, scc_pruned)) = in_scc.get(&node) {
+            if let Some(parent) = active_stack.last_mut() {
+                parent.lowlink = parent.lowlink.min(scc_low);
+                parent.min_pruned_anc = parent.min_pruned_anc.min(scc_pruned);
+            }
+            continue;
+        }
+        let trait_ = node.0;
+        let args = &node.1;
+        if let Some(anc_idx) = active_stack.iter().position(|anc| {
+            let (ancestor, old_args) = &anc.node;
+            if *ancestor != trait_ {
                 return false;
             }
             let mut subtys = FxHashSet::default();
@@ -2029,20 +2072,29 @@ fn expand_independent_equalities<'db>(
                 old_args.iter().any(|old| nested.contains(old))
             })
         }) {
-            pruned_by_growing_cycle = true;
+            if let Some(parent) = active_stack.last_mut() {
+                parent.min_pruned_anc = parent.min_pruned_anc.min(anc_idx);
+            }
             continue;
         }
 
         let formal_self = trait_.params(db)[0];
         let mut formal_args = vec![formal_self];
         formal_args.extend_from_slice(args);
+        let depth = active_stack.len();
+        active_index.insert(node.clone(), depth);
+        active_stack.push(ActiveFrame {
+            node,
+            lowlink: depth,
+            min_pruned_anc: usize::MAX,
+        });
         pending.push(None);
-        for edge in trait_direct_expansion_edges(db, *trait_) {
+        for edge in trait_direct_expansion_edges(db, trait_) {
             let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
             if edge.assoc_type_bindings(db).is_empty() && !reaches_binding {
                 continue;
             }
-            let inst = Binder::bind((*trait_).into(), edge).instantiate(db, &formal_args);
+            let inst = Binder::bind(trait_.into(), edge).instantiate(db, &formal_args);
             if !inst.assoc_type_bindings(db).is_empty() {
                 emit_binding_consequences(db, inst, formal_self, &mut emit);
             }
@@ -2050,14 +2102,6 @@ fn expand_independent_equalities<'db>(
                 pending.push(Some((inst.def(db), inst.args(db)[1..].to_vec())));
             }
         }
-        active_set.insert(node.clone());
-        active_stack.push(node);
-    }
-
-    // A back edge may depend on a later sibling. Publish the traversal as
-    // a unit so no member of a partially explored cycle looks complete.
-    if !pruned_by_growing_cycle {
-        seen_self_independent_traits.extend(visited_this_root);
     }
 }
 
