@@ -1797,13 +1797,13 @@ impl<'db> PredicateListId<'db> {
             // 2. Collect depth-1 associated type bounds (when `pred`'s subject
             // is not an associated-type projection), propagate bounds for
             // explicitly bound associated types (including mode-qualified shape
-            // bindings), and preserve acyclic depth-2+ bounds that can reach an
+            // bindings), and preserve finite depth-2+ bounds that can reach an
             // associated-type equality binding (such as `type Out: Sub<Elem = X>`).
             // Recursive or pure-bound projection chains are resolved on demand
             // in the trait solver.
             let subject_is_assoc_ty = matches!(pred.self_ty(db).data(db), TyData::AssocTy(_));
             let reaches_assoc_binding =
-                subject_is_assoc_ty && trait_reaches_assoc_type_binding_acyclically(db, hir_trait);
+                subject_is_assoc_ty && trait_reaches_assoc_type_binding(db, hir_trait);
             if subject_is_assoc_ty
                 && pred.assoc_type_bindings(db).is_empty()
                 && !reaches_assoc_binding
@@ -1833,8 +1833,7 @@ impl<'db> PredicateListId<'db> {
                     if subject_is_assoc_ty
                         && !explicitly_bound
                         && bound.assoc_type_bindings(db).is_empty()
-                        && (trait_can_reach_trait(db, bound.def(db), hir_trait)
-                            || !trait_reaches_assoc_type_binding_acyclically(db, bound.def(db)))
+                        && !trait_reaches_assoc_type_binding(db, bound.def(db))
                     {
                         continue;
                     }
@@ -1946,14 +1945,15 @@ fn trait_direct_expansion_edges<'db>(
     edges
 }
 
-fn trait_can_reach_trait<'db>(
+// Reachability only decides which bounds are worth expanding. A return
+// path through a sibling says nothing about the current derivation.
+// step_introduces_recursive_assoc_projection checks repeated (trait, name)
+// pairs on the instantiated projection path before we enqueue each bound.
+#[salsa::tracked(returns(copy), cycle_initial = trait_reaches_binding_cycle_initial)]
+fn trait_reaches_assoc_type_binding<'db>(
     db: &'db dyn HirAnalysisDb,
     start: crate::hir_def::Trait<'db>,
-    target: crate::hir_def::Trait<'db>,
 ) -> bool {
-    if start == target {
-        return true;
-    }
     let mut visited = FxHashSet::default();
     let mut stack = vec![start];
     while let Some(trait_) = stack.pop() {
@@ -1961,28 +1961,13 @@ fn trait_can_reach_trait<'db>(
             continue;
         }
         for edge in trait_direct_expansion_edges(db, trait_) {
-            let next = edge.def(db);
-            if next == target {
+            if !edge.assoc_type_bindings(db).is_empty() {
                 return true;
             }
-            stack.push(next);
+            stack.push(edge.def(db));
         }
     }
     false
-}
-
-#[salsa::tracked(returns(copy), cycle_initial = trait_reaches_binding_cycle_initial)]
-fn trait_reaches_assoc_type_binding_acyclically<'db>(
-    db: &'db dyn HirAnalysisDb,
-    trait_: crate::hir_def::Trait<'db>,
-) -> bool {
-    trait_direct_expansion_edges(db, trait_)
-        .into_iter()
-        .any(|edge| {
-            !edge.assoc_type_bindings(db).is_empty()
-                || (!trait_can_reach_trait(db, edge.def(db), trait_)
-                    && trait_reaches_assoc_type_binding_acyclically(db, edge.def(db)))
-        })
 }
 
 fn trait_reaches_binding_cycle_initial<'db>(

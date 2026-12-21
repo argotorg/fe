@@ -703,6 +703,30 @@ fn check<T: A, U: R>() {
 }
 
 #[test]
+fn recursive_return_edge_preserves_finite_equality_transfer() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "recursive_return_edge.fe".into(),
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait A<X> { type B: B<X> }
+trait B<X> { type C: C<X> }
+trait C<X> {
+    type Back: B<X>
+    type Out: Sub<Elem = X>
+}
+fn needs_marker<T: Marker>() {}
+fn check<T: A<U>, U>() {
+    needs_marker<U>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
 fn acyclic_depth_two_equality_transfer_and_composite_subject_preserve_bounds() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
