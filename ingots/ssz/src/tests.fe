@@ -8,7 +8,10 @@ use ingot::collections::{
     Bitlist, Bitvector, ByteList, ByteVector, List, ProgressiveBitlist, ProgressiveByteList,
     ProgressiveList, Vector,
 }
-use ingot::derive::SszLayoutDerive
+use ingot::derive::{
+    SszCompatibleUnionDerive, SszDecodeDerive, SszEncodeDerive, SszHashDerive, SszLayoutDerive,
+    SszProgressiveHashDerive,
+}
 use ingot::error::{MAX_SSZ_OFFSET, SszError}
 use ingot::gindex::{
     bounded_leaf_gindex, chunks_for_basic, gindex_concat, gindex_depth, packed_chunk_index,
@@ -452,10 +455,191 @@ pub struct SampleHeader {
 
 impl Copy for SampleHeader {}
 impl SszLayout for SampleHeader with (SszLayoutDerive)
+impl SszEncode for SampleHeader with (SszEncodeDerive)
+impl SszDecode for SampleHeader with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for SampleHeader with (SszHashDerive)
+
+pub struct SampleEnvelope {
+    pub nonce: u64,
+    pub payload: ByteList<8>,
+    pub tag: u16,
+    pub extra: ByteList<8>,
+}
+
+impl Copy for SampleEnvelope {}
+impl SszLayout for SampleEnvelope with (SszLayoutDerive)
+impl SszEncode for SampleEnvelope with (SszEncodeDerive)
+impl SszDecode for SampleEnvelope with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for SampleEnvelope with (SszHashDerive)
+
+pub struct DerivedSquare {
+    pub side: u16,
+    pub color: u8,
+}
+
+impl Copy for DerivedSquare {}
+impl SszLayout for DerivedSquare with (SszLayoutDerive)
+impl SszEncode for DerivedSquare with (SszEncodeDerive)
+impl SszDecode for DerivedSquare with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for DerivedSquare with (SszProgressiveHashDerive<5>)
+
+pub struct DerivedCircle {
+    pub radius: u16,
+    pub color: u8,
+}
+
+impl Copy for DerivedCircle {}
+impl SszLayout for DerivedCircle with (SszLayoutDerive)
+impl SszEncode for DerivedCircle with (SszEncodeDerive)
+impl SszDecode for DerivedCircle with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for DerivedCircle with (SszProgressiveHashDerive<6>)
+
+pub enum DerivedShape {
+    Square(DerivedSquare),
+    Circle(DerivedCircle),
+}
+
+impl Copy for DerivedShape {}
+impl SszLayout for DerivedShape with (SszCompatibleUnionDerive)
+impl SszEncode for DerivedShape with (SszCompatibleUnionDerive)
+impl SszDecode for DerivedShape with (SszCompatibleUnionDerive)
+impl<H: SszHasher> SszHash<H> for DerivedShape with (SszCompatibleUnionDerive)
 
 #[test]
-fn test_derived_layout_constants() {
+fn test_derived_fixed_variable_progressive_and_union() {
+    // 1. Fixed container: layout, encode, decode, CountingSink law, dual-hasher hash_tree_root, fault.
     assert!(SampleHeader::IS_FIXED)
     assert!(SampleHeader::FIXED_SIZE == 13)
     assert!(SampleHeader::HEAD_SIZE == 13)
+    let hdr = SampleHeader {
+        slot: 42,
+        proposer: 7,
+        active: true,
+    }
+    assert_encoded_len_law<SampleHeader>(hdr)
+    let hdr_bytes = match encode_fixed<SampleHeader, 13>(hdr) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    let hdr_dec = match decode_from<SampleHeader, [u8; 13]>(hdr_bytes) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(hdr_dec.slot == 42 && hdr_dec.proposer == 7 && hdr_dec.active)
+    match decode_from<SampleHeader, [u8; 12]>([0; 12]) {
+        Result::Err(SszError::Scope { expected, actual }) => {
+            assert!(expected == 13 && actual == 12)
+        }
+        _ => panic(),
+    }
+    let manual_hdr32 = match merkleize_chunks<Sha256Soft, 3>(
+        TreeShape::Bounded { chunk_limit: 3 },
+        [
+            hash_tree_root<u64, Sha256Soft>(42),
+            hash_tree_root<u32, Sha256Soft>(7),
+            hash_tree_root<bool, Sha256Soft>(true),
+        ],
+        3,
+        Mixin<Sha256Soft>::None,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    assert!(hash_tree_root<SampleHeader, Sha256Soft>(hdr) == manual_hdr32)
+
+    // 2. Variable container: head = 8 + 4 + 2 + 4 = 18; roundtrip + offset faults.
+    assert!(!SampleEnvelope::IS_FIXED)
+    assert!(SampleEnvelope::FIXED_SIZE == 0)
+    assert!(SampleEnvelope::HEAD_SIZE == 18)
+    let p1 = match ByteList<8>::from_parts([0xaa, 0xbb, 0, 0, 0, 0, 0, 0], 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    let p2 = match ByteList<8>::from_parts([0xcc, 0xdd, 0xee, 0, 0, 0, 0, 0], 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    let env = SampleEnvelope {
+        nonce: 9,
+        payload: p1,
+        tag: 0x1234,
+        extra: p2,
+    }
+    assert_encoded_len_law<SampleEnvelope>(env)
+    assert!(env.encoded_len() == 23)
+    let env_wire = match encode_fixed<SampleEnvelope, 23>(env) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    let env_dec = match decode_from<SampleEnvelope, [u8; 23]>(env_wire) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(env_dec.nonce == 9 && env_dec.tag == 0x1234 && env_dec.payload == p1 && env_dec.extra == p2)
+
+    // Variable container faults: ScopeTooSmall, FirstOffset, OffsetUnordered.
+    match decode_from<SampleEnvelope, [u8; 10]>([0; 10]) {
+        Result::Err(SszError::ScopeTooSmall { expected, actual }) => {
+            assert!(expected == 18 && actual == 10)
+        }
+        _ => panic(),
+    }
+    var bad_first = env_wire
+    bad_first[8] = 19
+    match decode_from<SampleEnvelope, [u8; 23]>(bad_first) {
+        Result::Err(SszError::FirstOffset { expected, actual }) => {
+            assert!(expected == 18 && actual == 19)
+        }
+        _ => panic(),
+    }
+    var bad_order = env_wire
+    bad_order[14] = 17
+    match decode_from<SampleEnvelope, [u8; 23]>(bad_order) {
+        Result::Err(SszError::OffsetUnordered { prev, next }) => {
+            assert!(prev == 18 && next == 17)
+        }
+        _ => panic(),
+    }
+
+    // 3. Derived EIP-7495 ProgressiveContainer (EIP-8526 Square) & EIP-8016 CompatibleUnion (Case L).
+    let sq = DerivedSquare { side: 1, color: 2 }
+    assert!(
+        hash_tree_root<DerivedSquare, Shake256_320>(sq)
+            == Chunk<Shake256_320>::from_bytes([
+                0xcd, 0xc2, 0xe5, 0x19, 0x53, 0xba, 0x90, 0x9e, 0xea, 0x00,
+                0x32, 0x8a, 0x4d, 0x87, 0x07, 0x07, 0xb5, 0xc3, 0x40, 0x7e,
+                0xd3, 0x3d, 0xd0, 0xa5, 0x87, 0x59, 0xd0, 0xa4, 0x06, 0x66,
+                0x1e, 0x53, 0x79, 0xb4, 0x73, 0x8d, 0x67, 0xc4, 0x4e, 0xd4,
+            ])
+    )
+    let shape = DerivedShape::Square(sq)
+    assert_encoded_len_law<DerivedShape>(shape)
+    assert!(shape.encoded_len() == 4)
+    let shape_wire = match encode_fixed<DerivedShape, 4>(shape) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    assert!(shape_wire[0] == 1 && shape_wire[1] == 1 && shape_wire[2] == 0 && shape_wire[3] == 2)
+    match decode_from<DerivedShape, [u8; 4]>(shape_wire) {
+        Result::Ok(DerivedShape::Square(s)) => assert!(s.side == 1 && s.color == 2),
+        _ => panic(),
+    }
+    assert!(
+        hash_tree_root<DerivedShape, Shake256_320>(shape)
+            == Chunk<Shake256_320>::from_bytes([
+                0x3f, 0xd5, 0xb3, 0xd0, 0x01, 0x99, 0xcc, 0xfb, 0x8d, 0xfb,
+                0xc4, 0xab, 0x62, 0xcb, 0xf3, 0xe0, 0x2d, 0xc5, 0x72, 0x59,
+                0x67, 0x63, 0x72, 0xad, 0xec, 0x3b, 0x43, 0xe2, 0xc0, 0x07,
+                0xd1, 0xcc, 0xe9, 0x03, 0xd5, 0xab, 0x95, 0xbb, 0x68, 0x8c,
+            ])
+    )
+    // CompatibleUnion faults: NoSelector and UnknownSelector.
+    match decode_from<DerivedShape, [u8; 0]>([]) {
+        Result::Err(SszError::NoSelector) => {}
+        _ => panic(),
+    }
+    match decode_from<DerivedShape, [u8; 4]>([9, 1, 0, 2]) {
+        Result::Err(SszError::UnknownSelector { selector }) => assert!(selector == 9),
+        _ => panic(),
+    }
 }

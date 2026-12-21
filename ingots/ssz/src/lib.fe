@@ -26,4 +26,7 @@ pub use gindex::{
     progressive_chunk_gindex, validate_multiproof_indices, verify_merkle_multiproof,
     verify_merkle_proof,
 }
-pub use derive::SszLayoutDerive
+pub use derive::{
+    SszCompatibleUnionDerive, SszDecodeDerive, SszEncodeDerive, SszHashDerive, SszLayoutDerive,
+    SszProgressiveHashDerive, cursor_slice_at,
+}

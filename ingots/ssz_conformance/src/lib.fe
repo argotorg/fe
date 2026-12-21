@@ -5,6 +5,10 @@ use ssz::basic::{SszDecode, SszEncode, SszLayout, decode_from}
 use ssz::collections::{
     Bitlist, Bitvector, ByteList, ByteVector, List, ProgressiveBitlist, ProgressiveList, Vector,
 }
+use ssz::derive::{
+    SszCompatibleUnionDerive, SszDecodeDerive, SszEncodeDerive, SszHashDerive, SszLayoutDerive,
+    SszProgressiveHashDerive,
+}
 use ssz::error::SszError
 use ssz::gindex::validate_multiproof_indices
 use ssz::hasher::{Chunk, Sha256Soft, Shake256_320, SszHash, hash_tree_root, shake256_to_40}
@@ -669,4 +673,104 @@ fn test_ssz_v020_offset_and_scope_faults() {
         }
         _ => panic(),
     }
+}
+
+pub struct DerivedCaseE {
+    pub x: u64,
+}
+impl Copy for DerivedCaseE {}
+impl SszLayout for DerivedCaseE with (SszLayoutDerive)
+impl SszEncode for DerivedCaseE with (SszEncodeDerive)
+impl SszDecode for DerivedCaseE with (SszDecodeDerive)
+impl<H: ssz::hasher::SszHasher> SszHash<H> for DerivedCaseE with (SszHashDerive)
+
+pub struct DerivedEip8526Square {
+    pub side: u16,
+    pub color: u8,
+}
+impl Copy for DerivedEip8526Square {}
+impl SszLayout for DerivedEip8526Square with (SszLayoutDerive)
+impl SszEncode for DerivedEip8526Square with (SszEncodeDerive)
+impl SszDecode for DerivedEip8526Square with (SszDecodeDerive)
+impl<H: ssz::hasher::SszHasher> SszHash<H> for DerivedEip8526Square
+    with (SszProgressiveHashDerive<5>)
+
+pub struct DerivedEip8526Circle {
+    pub color: u8,
+    pub radius: u16,
+}
+impl Copy for DerivedEip8526Circle {}
+impl SszLayout for DerivedEip8526Circle with (SszLayoutDerive)
+impl SszEncode for DerivedEip8526Circle with (SszEncodeDerive)
+impl SszDecode for DerivedEip8526Circle with (SszDecodeDerive)
+impl<H: ssz::hasher::SszHasher> SszHash<H> for DerivedEip8526Circle
+    with (SszProgressiveHashDerive<6>)
+
+pub enum DerivedEip8526Shape {
+    Square(DerivedEip8526Square),
+    Circle(DerivedEip8526Circle),
+}
+impl Copy for DerivedEip8526Shape {}
+impl SszLayout for DerivedEip8526Shape with (SszCompatibleUnionDerive)
+impl SszEncode for DerivedEip8526Shape with (SszCompatibleUnionDerive)
+impl SszDecode for DerivedEip8526Shape with (SszCompatibleUnionDerive)
+impl<H: ssz::hasher::SszHasher> SszHash<H> for DerivedEip8526Shape
+    with (SszCompatibleUnionDerive)
+
+#[test]
+fn test_eip8526_derived_containers_and_unions() {
+    // Derived Case E(x=1) under both Shake256_320 and Sha256Soft.
+    let ce = DerivedCaseE { x: 1 }
+    assert!(DerivedCaseE::IS_FIXED && DerivedCaseE::FIXED_SIZE == 8)
+    let sink_e = match ce.encode_to(BoundedSink<8>::new()) {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic(),
+    }
+    let (buf_e, len_e) = match sink_e.finish() {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(len_e == 8 && buf_e[0] == 1 && buf_e[7] == 0)
+    let ce_rt = match decode_from<DerivedCaseE, [u8; 8]>(buf_e) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(ce_rt.x == 1)
+    assert!(hash_tree_root<DerivedCaseE, Shake256_320>(ce) == Chunk<Shake256_320>::from_le_u64(1))
+    assert!(hash_tree_root<DerivedCaseE, Sha256Soft>(ce) == Chunk<Sha256Soft>::from_le_u64(1))
+
+    // Derived ProgressiveContainer Square(side=1, color=2) and CompatibleUnion Case L.
+    let sq = DerivedEip8526Square { side: 1, color: 2 }
+    assert_chunk40(
+        hash_tree_root<DerivedEip8526Square, Shake256_320>(sq),
+        [
+            0xcd, 0xc2, 0xe5, 0x19, 0x53, 0xba, 0x90, 0x9e, 0xea, 0x00,
+            0x32, 0x8a, 0x4d, 0x87, 0x07, 0x07, 0xb5, 0xc3, 0x40, 0x7e,
+            0xd3, 0x3d, 0xd0, 0xa5, 0x87, 0x59, 0xd0, 0xa4, 0x06, 0x66,
+            0x1e, 0x53, 0x79, 0xb4, 0x73, 0x8d, 0x67, 0xc4, 0x4e, 0xd4,
+        ],
+    )
+    let u = DerivedEip8526Shape::Square(sq)
+    let sink_u = match u.encode_to(BoundedSink<4>::new()) {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic(),
+    }
+    let (buf_u, len_u) = match sink_u.finish() {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(len_u == 4 && buf_u[0] == 1 && buf_u[1] == 1 && buf_u[2] == 0 && buf_u[3] == 2)
+    match decode_from<DerivedEip8526Shape, [u8; 4]>(buf_u) {
+        Result::Ok(DerivedEip8526Shape::Square(s)) => assert!(s.side == 1 && s.color == 2),
+        _ => panic(),
+    }
+    assert_chunk40(
+        hash_tree_root<DerivedEip8526Shape, Shake256_320>(u),
+        [
+            0x3f, 0xd5, 0xb3, 0xd0, 0x01, 0x99, 0xcc, 0xfb, 0x8d, 0xfb,
+            0xc4, 0xab, 0x62, 0xcb, 0xf3, 0xe0, 0x2d, 0xc5, 0x72, 0x59,
+            0x67, 0x63, 0x72, 0xad, 0xec, 0x3b, 0x43, 0xe2, 0xc0, 0x07,
+            0xd1, 0xcc, 0xe9, 0x03, 0xd5, 0xab, 0x95, 0xbb, 0x68, 0x8c,
+        ],
+    )
 }
