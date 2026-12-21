@@ -26,6 +26,12 @@ error[3-0011]: given type doesn't match the expected const type
 63 │ │ }>) {}
    │ ╰──^ expected `u8` type here, but `bool` is given
 
+error[8-0012]: undefined variable
+   ┌─ const_arg_unchecked_lowering.fe:61:13
+   │
+61 │     let _ = missing
+   │             ^^^^^^^ undefined variable `missing`
+
 warning[8-0121]: `var` copies a `mut` access
    ┌─ const_arg_unchecked_lowering.fe:55:9
    │

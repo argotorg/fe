@@ -26,3 +26,15 @@ error[3-0087]: integer literal out of range
   │
 5 │ const NEG: i8 = -1
   │                 ^^ `-1` is not representable in `usize`
+
+error[8-0000]: type mismatch
+  ┌─ const_arg_retyped_operands.fe:9:35
+  │
+9 │ fn mixed_widths(_ h: Holder<{ A + B }>) {}
+  │                                   ^ expected `u8`, but `u16` is given
+
+error[8-0000]: type mismatch
+   ┌─ const_arg_retyped_operands.fe:17:35
+   │
+17 │ fn mixed_generic<T>(_ h: Holder<{ A + B }>) {}
+   │                                   ^^^^^ expected `usize`, but `u8` is given

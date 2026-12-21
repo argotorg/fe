@@ -1075,6 +1075,13 @@ fn anon_const_position_check<'db>(
         &LoweringContext::new(),
     )
     .evaluate(db, Some(expected));
+    let const_mismatch = lowered
+        .ty(db)
+        .invalid_cause(db)
+        .and_then(|cause| match cause {
+            InvalidCause::ConstTyMismatch { expected, given } => Some((expected, given)),
+            _ => None,
+        });
     let owns_all = matches!(lowered.data(db), ConstTyData::UnEvaluated { .. })
         || lowered.ty(db).invalid_cause(db).is_some_and(|cause| {
             !matches!(cause, InvalidCause::ParseError)
@@ -1083,11 +1090,23 @@ fn anon_const_position_check<'db>(
     let diags = diags
         .iter()
         .filter(|diag| {
-            owns_all
-                || matches!(
+            if owns_all {
+                return true;
+            }
+            if let Some((m_exp, m_giv)) = const_mismatch {
+                return !matches!(
                     diag,
-                    FuncBodyDiag::NameRes(_) | FuncBodyDiag::Ty(TyDiagCollection::PathRes(_))
-                )
+                    FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, given: g, .. })
+                        if *e == m_exp && *g == m_giv
+                );
+            }
+            matches!(
+                diag,
+                FuncBodyDiag::NameRes(_) | FuncBodyDiag::Ty(TyDiagCollection::PathRes(_))
+            ) || matches!(
+                diag,
+                FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, .. }) if *e != expected
+            )
         })
         .cloned()
         .collect();

@@ -1512,7 +1512,7 @@ trait Loop<const N: usize = { count<u8>() }> {}
     ] {
         let codes = diagnostic_codes(name, src);
         assert!(
-            codes.iter().all(|c| c == "3-0023") && !codes.is_empty(),
+            codes.iter().all(|c| c == "6-0003") && !codes.is_empty(),
             "{name}: {codes:?}"
         );
     }
