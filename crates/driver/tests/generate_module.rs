@@ -1,6 +1,52 @@
-use common::InputDb;
+use std::collections::BTreeSet;
+
+use common::{InputDb, diagnostics::CompleteDiagnostic, file::File, stdlib::is_embedded_builtin};
 use fe_driver::DriverDataBase;
+use hir::{
+    analysis::{analysis_pass::GenerationDiag, diagnostics::DiagnosticVoucher},
+    core::generation::{
+        RequestEvalOutcome, eval_module_request, file_generation_requests,
+        ingot_generation_diagnostics,
+    },
+};
 use url::Url;
+
+fn file_gen_diags(db: &DriverDataBase, file: File) -> Vec<CompleteDiagnostic> {
+    let Some(ingot) = file.containing_ingot(db) else {
+        return Vec::new();
+    };
+    ingot_generation_diagnostics(db, ingot)
+        .iter()
+        .map(|d| GenerationDiag(d.clone()).to_complete(db))
+        .collect()
+}
+
+fn ingot_gen_diags(db: &DriverDataBase, root_url: &Url) -> Vec<CompleteDiagnostic> {
+    fn collect(
+        db: &DriverDataBase,
+        url: &Url,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<CompleteDiagnostic>,
+    ) {
+        if is_embedded_builtin(url) || !seen.insert(url.as_str().to_string()) {
+            return;
+        }
+        for (_, dep_url) in db.dependency_graph().direct_dependencies(db, url) {
+            collect(db, &dep_url, seen, out);
+        }
+        if let Some(ingot) = db.workspace().containing_ingot(db, url.clone()) {
+            out.extend(
+                ingot_generation_diagnostics(db, ingot)
+                    .iter()
+                    .map(|d| GenerationDiag(d.clone()).to_complete(db)),
+            );
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    collect(db, root_url, &mut seen, &mut out);
+    out
+}
 
 #[test]
 fn multi_item_generated_module_and_typed_interface_smoke() {
@@ -71,19 +117,18 @@ static_assert(api::make(5).value_of() == 17)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///generate_multi_item.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
         db.format_complete_diagnostics(&gen_diags)
     );
-    assert_eq!(db.generation_inputs().module_plans(&db).len(), 1);
-    let plan = db
-        .generation_inputs()
-        .module_plans(&db)
-        .values()
-        .next()
-        .expect("module plan");
+    let slots = file_generation_requests(&db, file);
+    assert_eq!(slots.len(), 1);
+    let ingot = file.containing_ingot(&db).expect("standalone ingot");
+    let RequestEvalOutcome::Ok(plan) = eval_module_request(&db, ingot, slots[0]) else {
+        panic!("expected module plan");
+    };
     assert!(
         !plan.reflected_ingots.is_empty(),
         "expected reflected_ingots evidence to be persisted on module plan"
@@ -188,7 +233,7 @@ static_assert(right::Item::make_one().val == 1)
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     assert!(
         gen_diags.is_empty(),
         "unexpected cross-package gen diags:\n{}",
@@ -234,7 +279,7 @@ pub mod b with (a::GenB)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///pending_path.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty() && formatted.contains("19-0000") && formatted.contains("`a`"),
@@ -265,7 +310,7 @@ pub mod b with (GenB)
     let file = db
         .workspace()
         .touch(&mut db, url, Some(named_src.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty() && formatted.contains("19-0000") && formatted.contains("`a`"),
@@ -292,7 +337,7 @@ pub mod b with (GenB)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(glob_src.to_string()));
-    let gen_diags2 = db.prepare_file(file2);
+    let gen_diags2 = file_gen_diags(&db, file2);
     let formatted2 = db.format_complete_diagnostics(&gen_diags2);
     assert!(
         !gen_diags2.is_empty() && formatted2.contains("19-0000") && formatted2.contains("`a`"),
@@ -326,7 +371,7 @@ pub mod b with (GenA)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///pending_candidate.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty()
@@ -368,7 +413,7 @@ pub mod b with (OpenGen)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///pending_open_input.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty() && formatted.contains("19-0000"),
@@ -421,7 +466,7 @@ static_assert(ok_mod::LocalTrait::local_val(ForeignType {}) == 3)
     let ok_file = db
         .workspace()
         .touch(&mut db, ok_url, Some(ok_source.to_string()));
-    let ok_diags = db.prepare_file(ok_file);
+    let ok_diags = file_gen_diags(&db, ok_file);
     assert!(
         ok_diags.is_empty(),
         "expected local generated impls to pass, got:\n{}",
@@ -463,7 +508,7 @@ pub mod bad_mod with (NonLocalGen)
     let bad_file = db
         .workspace()
         .touch(&mut db, bad_url, Some(bad_source.to_string()));
-    let bad_diags = db.prepare_file(bad_file);
+    let bad_diags = file_gen_diags(&db, bad_file);
     let formatted = db.format_complete_diagnostics(&bad_diags);
     assert!(
         !bad_diags.is_empty() && formatted.contains("rigid occurrence"),
@@ -505,7 +550,7 @@ pub fn entry() -> u32 {
     let file = db
         .workspace()
         .touch(&mut db, url, Some(ok_source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags for quoted extern:\n{}",
@@ -579,7 +624,7 @@ pub fn run() -> u32 {
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut pkg_db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut pkg_db, &app_url));
-    let pkg_gen_diags = pkg_db.prepare_ingots(std::slice::from_ref(&app_url));
+    let pkg_gen_diags = ingot_gen_diags(&pkg_db, &app_url);
     assert!(
         pkg_gen_diags.is_empty(),
         "generation itself should succeed:\n{}",
@@ -637,20 +682,20 @@ static_assert(m::VAL == 20)
     let url = Url::parse("file:///stale_mod.fe").unwrap();
 
     let file = db.workspace().touch(&mut db, url.clone(), Some(v1.into()));
-    assert!(db.prepare_file(file).is_empty());
-    assert_eq!(db.generation_inputs().module_plans(&db).len(), 1);
+    assert!(file_gen_diags(&db, file).is_empty());
+    assert_eq!(file_generation_requests(&db, file).len(), 1);
     assert!(!db.run_on_top_mod(db.top_mod(file)).has_errors(&db));
 
     let file = db.workspace().update(&mut db, url.clone(), v2.into());
-    assert!(db.prepare_file(file).is_empty());
-    assert_eq!(db.generation_inputs().module_plans(&db).len(), 1);
+    assert!(file_gen_diags(&db, file).is_empty());
+    assert_eq!(file_generation_requests(&db, file).len(), 1);
     assert!(!db.run_on_top_mod(db.top_mod(file)).has_errors(&db));
 
     let file = db.workspace().update(&mut db, url, v3.into());
-    assert!(db.prepare_file(file).is_empty());
+    assert!(file_gen_diags(&db, file).is_empty());
     assert!(
-        db.generation_inputs().module_plans(&db).is_empty(),
-        "stale module plans should be purged when request is removed"
+        file_generation_requests(&db, file).is_empty(),
+        "stale module requests should disappear when request is removed"
     );
     assert!(!db.run_on_top_mod(db.top_mod(file)).has_errors(&db));
 }
@@ -693,7 +738,7 @@ static_assert(h::take_dup(Dup { x: 10 }) == 15)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///fragment_hygiene.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -809,7 +854,7 @@ static_assert(tup::Empty::build().sum() == 0)
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     assert!(
         gen_diags.is_empty(),
         "unexpected tuple reflection gen diags:\n{}",
@@ -863,7 +908,7 @@ static_assert(b::FROM_B == 42)
     let file = db
         .workspace()
         .touch(&mut db, url, Some(benign_glob.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "benign `use a::*` should not false-positive 19-0000:\n{}",
@@ -900,7 +945,7 @@ pub mod b with (re::GenB)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(reexport_src.to_string()));
-    let diags2 = db.prepare_file(file2);
+    let diags2 = file_gen_diags(&db, file2);
     let fmt2 = db.format_complete_diagnostics(&diags2);
     assert!(
         !diags2.is_empty() && fmt2.contains("19-0000"),
@@ -929,7 +974,7 @@ mod child {
     let file3 = db
         .workspace()
         .touch(&mut db, url3, Some(super_src.to_string()));
-    let diags3 = db.prepare_file(file3);
+    let diags3 = file_gen_diags(&db, file3);
     let fmt3 = db.format_complete_diagnostics(&diags3);
     assert!(
         !diags3.is_empty() && fmt3.contains("19-0000"),
@@ -957,7 +1002,7 @@ pub mod b with (MyGenAlias)
     let file4 = db
         .workspace()
         .touch(&mut db, url4, Some(alias_src.to_string()));
-    let diags4 = db.prepare_file(file4);
+    let diags4 = file_gen_diags(&db, file4);
     let fmt4 = db.format_complete_diagnostics(&diags4);
     assert!(
         !diags4.is_empty() && fmt4.contains("19-0000"),
@@ -996,7 +1041,7 @@ pub mod fam with (FamGen)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///locality_trait_family.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(ok_src.to_string()));
-    let diags = db.prepare_file(file);
+    let diags = file_gen_diags(&db, file);
     assert!(
         diags.is_empty(),
         "expected TraitFamily owned by generated mod to satisfy locality:\n{}",
@@ -1038,7 +1083,7 @@ pub mod bypass with (BypassGen)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(bypass_src.to_string()));
-    let diags2 = db.prepare_file(file2);
+    let diags2 = file_gen_diags(&db, file2);
     let fmt2 = db.format_complete_diagnostics(&diags2);
     assert!(
         !diags2.is_empty() && fmt2.contains("rigid occurrence"),
@@ -1076,7 +1121,7 @@ pub mod outer with (OuterGen)
     let file = db
         .workspace()
         .touch(&mut db, url, Some(nested_mod_src.to_string()));
-    let diags = db.prepare_file(file);
+    let diags = file_gen_diags(&db, file);
     let fmt = db.format_complete_diagnostics(&diags);
     assert!(
         !diags.is_empty() && fmt.contains("nested generated module"),
@@ -1106,7 +1151,7 @@ pub mod bad_ext with (BadExternGen)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(bad_extern_src.to_string()));
-    let diags2 = db.prepare_file(file2);
+    let diags2 = file_gen_diags(&db, file2);
     let fmt2 = db.format_complete_diagnostics(&diags2);
     assert!(
         !diags2.is_empty() && fmt2.contains("only function declarations"),
@@ -1147,7 +1192,7 @@ static_assert(dest::DEST_VAL == 111)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///super_hole_hygiene.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1216,7 +1261,7 @@ pub fn call_raw() -> u256 {
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1331,7 +1376,7 @@ pub fn test_all(
     let file = db
         .workspace()
         .touch(&mut db, url, Some(ok_source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected param derive gen diags:\n{}",
@@ -1386,7 +1431,7 @@ pub fn call_bad(_ h: Holder<Unimplemented>) -> u256 {
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(bad_source.to_string()));
-    assert!(db.prepare_file(file2).is_empty());
+    assert!(file_gen_diags(&db, file2).is_empty());
     let bad_diags = db.run_on_top_mod(db.top_mod(file2));
     assert!(bad_diags.has_errors(&db));
     let formatted = bad_diags.format_diags(&db);
@@ -1425,7 +1470,7 @@ pub fn check() -> u256 {
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///nested_super_self.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1473,7 +1518,7 @@ pub mod b with (GenB)
     let file = db
         .workspace()
         .touch(&mut db, url, Some(multi_path_src.to_string()));
-    let diags = db.prepare_file(file);
+    let diags = file_gen_diags(&db, file);
     let fmt = db.format_complete_diagnostics(&diags);
     assert!(
         fmt.contains("19-0000"),
@@ -1509,7 +1554,7 @@ pub mod b with (GenB)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(glob_then_named_src.to_string()));
-    let diags2 = db.prepare_file(file2);
+    let diags2 = file_gen_diags(&db, file2);
     let fmt2 = db.format_complete_diagnostics(&diags2);
     assert!(
         fmt2.contains("19-0000"),
@@ -1546,7 +1591,7 @@ pub mod b with (GenB)
     let file3 = db
         .workspace()
         .touch(&mut db, url3, Some(const_generic_glob_src.to_string()));
-    let diags3 = db.prepare_file(file3);
+    let diags3 = file_gen_diags(&db, file3);
     assert!(
         diags3.is_empty(),
         "const generic param `N` must not trigger 19-0000 under `use a::*`, got:\n{}",
@@ -1659,7 +1704,7 @@ pub fn check_all() -> u8 {
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///quoted_method_generics.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1704,7 +1749,7 @@ pub mod m with (BadGen)
     let file = db
         .workspace()
         .touch(&mut db, url, Some(nested_derive_src.to_string()));
-    let diags = db.prepare_file(file);
+    let diags = file_gen_diags(&db, file);
     assert!(
         !diags.is_empty(),
         "expected diagnostic for nested `impl ... with (Derive)` inside generated module"
@@ -1737,7 +1782,7 @@ static_assert(out_mod::OUT == 77)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(const_producer_src.to_string()));
-    let gen_diags2 = db.prepare_file(file2);
+    let gen_diags2 = file_gen_diags(&db, file2);
     assert!(
         gen_diags2.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1779,7 +1824,7 @@ pub mod h with (SibGen)
     let file = db
         .workspace()
         .touch(&mut db, url, Some(sibling_reject_src.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1819,7 +1864,7 @@ static_assert(h2::Y == 100)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(ext_completed_src.to_string()));
-    let gen_diags2 = db.prepare_file(file2);
+    let gen_diags2 = file_gen_diags(&db, file2);
     assert!(
         gen_diags2.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1866,7 +1911,7 @@ mod consumer {
     let file3 = db
         .workspace()
         .touch(&mut db, url3, Some(super_escape_src.to_string()));
-    let gen_diags3 = db.prepare_file(file3);
+    let gen_diags3 = file_gen_diags(&db, file3);
     assert!(
         gen_diags3.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1951,7 +1996,7 @@ static_assert(gen_cap::CHUNKS == 32)
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///capture_shadow_const_non_nominal.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -1997,7 +2042,7 @@ pub mod b with (GenB<Cyc2>)
         .workspace()
         .touch(&mut db, url, Some(cyclic_alias_src.to_string()));
     // Must terminate cleanly (no stack overflow) and either diagnose pending dep or type cycle.
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     let hir_diags = db.run_on_top_mod(db.top_mod(file));
     assert!(
         !gen_diags.is_empty() || hir_diags.has_errors(&db),
@@ -2027,7 +2072,7 @@ pub mod m_ext with (BadExternAttr)
     let file2 = db
         .workspace()
         .touch(&mut db, url2, Some(invalid_extern_attr_src.to_string()));
-    let gen_diags2 = db.prepare_file(file2);
+    let gen_diags2 = file_gen_diags(&db, file2);
     let hir_diags2 = db.run_on_top_mod(db.top_mod(file2));
     assert!(
         !gen_diags2.is_empty() || hir_diags2.has_errors(&db),

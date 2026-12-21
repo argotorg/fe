@@ -83,7 +83,7 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
         return Pin::Pinned(space);
     }
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(PredicateListId::empty_list(db));
-    let may_apply = impls_for_trait_def(db, adt.ingot(db), pinned)
+    let may_apply = impls_for_trait_def(db, adt.ingot_view(db), pinned)
         .iter()
         .any(|implementor| {
             // A pin to another space is an error at the implementation.
@@ -388,6 +388,13 @@ impl<'db> AdtDef<'db> {
         match self.adt_ref(db) {
             AdtRef::Enum(e) => e.top_mod(db).ingot(db),
             AdtRef::Struct(s) => s.top_mod(db).ingot(db),
+        }
+    }
+
+    pub(crate) fn ingot_view(self, db: &'db dyn HirAnalysisDb) -> crate::hir_def::IngotView<'db> {
+        match self.adt_ref(db) {
+            AdtRef::Enum(e) => e.top_mod(db).ingot_view(db),
+            AdtRef::Struct(s) => s.top_mod(db).ingot_view(db),
         }
     }
 

@@ -1774,18 +1774,11 @@ fn prepare_tests_single_file(
             single_jobs: Vec::new(),
         };
     };
-    let gen_diags = db.prepare_file(file);
     let top_mod = db.top_mod(file);
 
     let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &file_url);
     let mut has_errors = false;
     let mut formatted = String::new();
-    if !gen_diags.is_empty() {
-        formatted.push_str(&db.format_complete_diagnostics(&gen_diags));
-        has_errors |= gen_diags
-            .iter()
-            .any(|diag| diag.severity == common::diagnostics::Severity::Error);
-    }
     if !diagnostics.hir.is_empty() {
         formatted.push_str(&diagnostics.hir.format_diags(db));
         has_errors |= diagnostics.hir.has_errors(db);
@@ -1962,7 +1955,6 @@ fn prepare_tests_ingot(
         };
     }
 
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&ingot_url));
     let Some(ingot) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
         return SuitePreparation {
             results: suite_error_result(
@@ -1977,12 +1969,6 @@ fn prepare_tests_ingot(
     let diagnostics = CompilationDiagnostics::for_ingot(db, ingot);
     let mut has_errors = false;
     let mut formatted = String::new();
-    if !gen_diags.is_empty() {
-        formatted.push_str(&db.format_complete_diagnostics(&gen_diags));
-        has_errors |= gen_diags
-            .iter()
-            .any(|diag| diag.severity == common::diagnostics::Severity::Error);
-    }
     if !diagnostics.hir.is_empty() {
         formatted.push_str(&diagnostics.hir.format_diags(db));
         has_errors |= diagnostics.hir.has_errors(db);

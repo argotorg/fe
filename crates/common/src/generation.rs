@@ -1,14 +1,9 @@
-use std::collections::BTreeMap;
-
 use parser::TextRange;
-use salsa::Setter;
 use smol_str::SmolStr;
 use url::Url;
 
-use crate::{InputDb, ingot::Stage};
-
 /// Kind of compile-time generation request site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, salsa::SalsaValue)]
 pub enum RequestKind {
     Derive,
     Module,
@@ -446,93 +441,4 @@ pub struct FrozenGenerationDiag {
     pub range: TextRange,
     pub is_pending_dependency: bool,
     pub secondary_labels: Vec<FrozenDiagLabel>,
-}
-
-/// Single-DB Salsa input holding the active preparation `Stage` (global and
-/// per-ingot) and all canonically URL-keyed generation plans and diagnostics.
-#[salsa::input]
-#[derive(Debug)]
-pub struct GenerationInputs {
-    #[returns(copy)]
-    pub stage: Stage,
-    #[returns(ref)]
-    pub ingot_stages: BTreeMap<Url, Stage>,
-    #[returns(ref)]
-    pub derive_plans: BTreeMap<RequestKey, FrozenDerivePlan>,
-    #[returns(ref)]
-    pub module_plans: BTreeMap<RequestKey, FrozenModulePlan>,
-    #[returns(ref)]
-    pub diagnostics: BTreeMap<RequestKey, Vec<FrozenGenerationDiag>>,
-}
-
-impl GenerationInputs {
-    pub fn default(db: &dyn salsa::Database) -> Self {
-        Self::new(
-            db,
-            Stage::Prepared,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-    }
-
-    pub fn stage_for_ingot(self, db: &dyn InputDb, ingot_base: &Url) -> Stage {
-        self.ingot_stages(db)
-            .get(ingot_base)
-            .copied()
-            .unwrap_or_else(|| self.stage(db))
-    }
-
-    pub fn set_stage_to(self, db: &mut dyn InputDb, stage: Stage) {
-        if self.stage(db) != stage {
-            self.set_stage(db).to(stage);
-        }
-    }
-
-    pub fn set_ingot_stage(self, db: &mut dyn InputDb, ingot_base: Url, stage: Stage) {
-        let mut stages = self.ingot_stages(db).clone();
-        if stages.get(&ingot_base).copied() != Some(stage) {
-            stages.insert(ingot_base, stage);
-            self.set_ingot_stages(db).to(stages);
-        }
-    }
-
-    pub fn set_derive_plans_map(
-        self,
-        db: &mut dyn InputDb,
-        plans: BTreeMap<RequestKey, FrozenDerivePlan>,
-    ) {
-        if self.derive_plans(db) != &plans {
-            self.set_derive_plans(db).to(plans);
-        }
-    }
-
-    pub fn set_module_plans_map(
-        self,
-        db: &mut dyn InputDb,
-        plans: BTreeMap<RequestKey, FrozenModulePlan>,
-    ) {
-        if self.module_plans(db) != &plans {
-            self.set_module_plans(db).to(plans);
-        }
-    }
-
-    pub fn set_diagnostics_map(
-        self,
-        db: &mut dyn InputDb,
-        diagnostics: BTreeMap<RequestKey, Vec<FrozenGenerationDiag>>,
-    ) {
-        if self.diagnostics(db) != &diagnostics {
-            self.set_diagnostics(db).to(diagnostics);
-        }
-    }
-
-    pub fn clear(self, db: &mut dyn InputDb) {
-        self.set_stage_to(db, Stage::Prepared);
-        self.set_ingot_stages(db).to(BTreeMap::new());
-        self.set_derive_plans_map(db, BTreeMap::new());
-        self.set_module_plans_map(db, BTreeMap::new());
-        self.set_diagnostics_map(db, BTreeMap::new());
-    }
 }

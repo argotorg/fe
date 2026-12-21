@@ -4,8 +4,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 
 use crate::core::hir_def::{
-    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, HirIngot, IdentId, ImplTrait, IntegerId,
-    LitKind, Partial, PathId, Stmt, UnOp,
+    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait, IntegerId, LitKind,
+    Partial, PathId, Stmt, UnOp,
 };
 use salsa::SalsaValue;
 
@@ -846,7 +846,7 @@ impl<'db> RebaseConstUseEnv<'db> {
             }
         };
         (
-            ScopeId::Item(ItemKind::TopMod(scope.ingot(db).root_mod(db))),
+            ScopeId::Item(ItemKind::TopMod(scope.ingot_view(db).root_mod_at(db))),
             assumptions,
         )
     }

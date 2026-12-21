@@ -1,9 +1,52 @@
 //! Regression tests for single-DB staged `Derive` preparation across edits
 //! (verifying zero DB-forking / cross-DB `File` ID panics).
 
-use common::{InputDb, ingot::Stage};
+use std::collections::BTreeSet;
+
+use common::{InputDb, diagnostics::CompleteDiagnostic, file::File, stdlib::is_embedded_builtin};
 use fe_driver::DriverDataBase;
+use hir::{
+    analysis::{analysis_pass::GenerationDiag, diagnostics::DiagnosticVoucher},
+    core::generation::{ingot_generation_diagnostics, ingot_generation_gate},
+};
 use url::Url;
+
+fn file_gen_diags(db: &DriverDataBase, file: File) -> Vec<CompleteDiagnostic> {
+    let Some(ingot) = file.containing_ingot(db) else {
+        return Vec::new();
+    };
+    ingot_generation_diagnostics(db, ingot)
+        .iter()
+        .map(|d| GenerationDiag(d.clone()).to_complete(db))
+        .collect()
+}
+
+fn ingot_gen_diags(db: &DriverDataBase, root_url: &Url) -> Vec<CompleteDiagnostic> {
+    fn collect(
+        db: &DriverDataBase,
+        url: &Url,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<CompleteDiagnostic>,
+    ) {
+        if is_embedded_builtin(url) || !seen.insert(url.as_str().to_string()) {
+            return;
+        }
+        for (_, dep_url) in db.dependency_graph().direct_dependencies(db, url) {
+            collect(db, &dep_url, seen, out);
+        }
+        if let Some(ingot) = db.workspace().containing_ingot(db, url.clone()) {
+            out.extend(
+                ingot_generation_diagnostics(db, ingot)
+                    .iter()
+                    .map(|d| GenerationDiag(d.clone()).to_complete(db)),
+            );
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    collect(db, root_url, &mut seen, &mut out);
+    out
+}
 
 const VALID_V1: &str = r#"
 use core::derive::Derive
@@ -76,16 +119,17 @@ fn standalone_file_edit_and_recheck_stays_on_single_db() {
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///derive_single_db_edit.fe").unwrap();
 
-    // 1. Initial valid derive prepares cleanly to `Stage::Prepared`.
+    // 1. Initial valid derive evaluates cleanly on demand.
     let file = db
         .workspace()
         .update(&mut db, url.clone(), VALID_V1.to_string());
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected v1 gen diags: {gen_diags:?}"
     );
-    assert_eq!(db.generation_inputs().stage(&db), Stage::Prepared);
+    let ingot = file.containing_ingot(&db).unwrap();
+    assert!(ingot_generation_gate(&db, ingot));
     {
         let hir_diags = db.run_on_top_mod(db.top_mod(file));
         assert!(
@@ -95,18 +139,21 @@ fn standalone_file_edit_and_recheck_stays_on_single_db() {
         );
     }
 
-    // 2. Edit the same standalone file in-place and re-prepare: no cross-DB panic,
+    // 2. Edit the same standalone file in-place and recheck: no cross-DB panic,
     // updated derived body takes effect.
     let file2 = db
         .workspace()
         .update(&mut db, url.clone(), VALID_V2.to_string());
     assert_eq!(file, file2);
-    let gen_diags2 = db.prepare_file(file2);
+    let gen_diags2 = file_gen_diags(&db, file2);
     assert!(
         gen_diags2.is_empty(),
         "unexpected v2 gen diags: {gen_diags2:?}"
     );
-    assert_eq!(db.generation_inputs().stage(&db), Stage::Prepared);
+    assert!(ingot_generation_gate(
+        &db,
+        file2.containing_ingot(&db).unwrap()
+    ));
     {
         let hir_diags2 = db.run_on_top_mod(db.top_mod(file2));
         assert!(
@@ -116,29 +163,31 @@ fn standalone_file_edit_and_recheck_stays_on_single_db() {
         );
     }
 
-    // 3. Introduce a derive failure: enters `Stage::Diagnostics` with zero partial plans.
+    // 3. Introduce a derive failure: gate closes atomically and reports diagnostics.
     let file3 = db
         .workspace()
         .update(&mut db, url.clone(), BROKEN_PROVIDER.to_string());
-    let gen_diags3 = db.prepare_file(file3);
+    let gen_diags3 = file_gen_diags(&db, file3);
     assert!(
         !gen_diags3.is_empty(),
         "expected generation diagnostic for missing Derive impl"
     );
-    assert!(matches!(
-        db.generation_inputs().stage(&db),
-        Stage::Diagnostics { .. }
+    assert!(!ingot_generation_gate(
+        &db,
+        file3.containing_ingot(&db).unwrap()
     ));
-    assert!(db.generation_inputs().derive_plans(&db).is_empty());
 
-    // 4. Recover back to valid: cleanly restores `Stage::Prepared` with zero errors.
+    // 4. Recover back to valid: cleanly re-opens gate with zero errors.
     let file4 = db.workspace().update(&mut db, url, VALID_V1.to_string());
-    let gen_diags4 = db.prepare_file(file4);
+    let gen_diags4 = file_gen_diags(&db, file4);
     assert!(
         gen_diags4.is_empty(),
         "unexpected recovery gen diags: {gen_diags4:?}"
     );
-    assert_eq!(db.generation_inputs().stage(&db), Stage::Prepared);
+    assert!(ingot_generation_gate(
+        &db,
+        file4.containing_ingot(&db).unwrap()
+    ));
     let hir_diags4 = db.run_on_top_mod(db.top_mod(file4));
     assert!(
         !hir_diags4.has_errors(&db),
@@ -160,22 +209,28 @@ fn incremental_ingot_prep_preserves_other_ingots() {
         .workspace()
         .update(&mut db, url_b.clone(), VALID_V2.to_string());
 
-    assert!(db.prepare_file(file_a).is_empty());
-    assert!(db.prepare_file(file_b).is_empty());
-    assert_eq!(
-        db.generation_inputs().derive_plans(&db).len(),
-        2,
-        "both files' derive plans should coexist on the single DB"
-    );
+    assert!(file_gen_diags(&db, file_a).is_empty());
+    assert!(file_gen_diags(&db, file_b).is_empty());
+    assert!(ingot_generation_gate(
+        &db,
+        file_a.containing_ingot(&db).unwrap()
+    ));
+    assert!(ingot_generation_gate(
+        &db,
+        file_b.containing_ingot(&db).unwrap()
+    ));
 
-    // Re-preparing file_a alone must NOT wipe file_b's derive plan.
+    // Updating file_a must leave file_b's derive gate and analysis intact.
     let file_a2 = db.workspace().update(&mut db, url_a, VALID_V2.to_string());
-    assert!(db.prepare_file(file_a2).is_empty());
-    assert_eq!(
-        db.generation_inputs().derive_plans(&db).len(),
-        2,
-        "updating file_a must preserve file_b's derive plan"
-    );
+    assert!(file_gen_diags(&db, file_a2).is_empty());
+    assert!(ingot_generation_gate(
+        &db,
+        file_a2.containing_ingot(&db).unwrap()
+    ));
+    assert!(ingot_generation_gate(
+        &db,
+        file_b.containing_ingot(&db).unwrap()
+    ));
     let hir_b = db.run_on_top_mod(db.top_mod(file_b));
     assert!(
         !hir_b.has_errors(&db),
@@ -185,7 +240,7 @@ fn incremental_ingot_prep_preserves_other_ingots() {
 }
 
 #[test]
-fn two_ingot_prepare_ingots_keeps_dependency_derives_visible() {
+fn two_ingot_keeps_dependency_derives_visible() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dep_dir = tmp.path().join("dep_a");
     let app_dir = tmp.path().join("app_b");
@@ -270,7 +325,7 @@ static_assert(AppItem {}.combined() == 20)
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     assert!(
         gen_diags.is_empty(),
         "unexpected two-ingot gen diags:\n{}",
@@ -352,7 +407,7 @@ impl Tag for Victim with (SneakyDerive)
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty()
@@ -445,7 +500,7 @@ pub fn use_mid() -> MidVictim {
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty()
@@ -518,7 +573,7 @@ impl Tag for Victim with (SneakyConstDerive)
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty()
@@ -529,7 +584,7 @@ impl Tag for Victim with (SneakyConstDerive)
 }
 
 #[test]
-fn nested_ingot_prepare_ingots_does_not_wipe_sub_ingot_plans() {
+fn nested_ingot_preserves_sub_ingot_derives() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws_dir = tmp.path().join("ws");
     let sub_dir = ws_dir.join("sub");
@@ -615,7 +670,7 @@ static_assert(WsItem {}.ws_val() == 42)
     let sub_url = Url::from_directory_path(&sub_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &ws_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&ws_url));
+    let gen_diags = ingot_gen_diags(&db, &ws_url);
     assert!(
         gen_diags.is_empty(),
         "unexpected nested-ingot gen diags:\n{}",
@@ -704,7 +759,7 @@ fn fail_check(b: Boxed<Bad>) -> u256 {
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///nested_where_spread.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
-    let gen_diags = db.prepare_file(file);
+    let gen_diags = file_gen_diags(&db, file);
     assert!(
         gen_diags.is_empty(),
         "unexpected gen diags:\n{}",
@@ -790,7 +845,7 @@ impl Tag for Victim with (SneakyTraitConstDerive)
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty()
@@ -864,7 +919,7 @@ impl Tag for Victim with (SneakyAliasDerive)
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!fe_driver::init_ingot(&mut db, &app_url));
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
     let formatted = db.format_complete_diagnostics(&gen_diags);
     assert!(
         !gen_diags.is_empty()

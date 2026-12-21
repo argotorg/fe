@@ -77,19 +77,14 @@ impl UnsafeTrust {
             while let Some(scope) = cur {
                 if let crate::hir_def::scope_graph::ScopeId::Item(item) = scope {
                     let contributors = match item {
-                        ItemKind::ImplTrait(impl_trait) => impl_trait
-                            .derive_request_key(db)
-                            .and_then(|key| db.generation_inputs().derive_plans(db).get(&key))
-                            .map(|plan| plan.contributors.as_slice()),
-                        ItemKind::Mod(m) => m
-                            .generate_request_key(db)
-                            .as_ref()
-                            .and_then(|key| db.generation_inputs().module_plans(db).get(key))
-                            .map(|plan| plan.contributors.as_slice()),
+                        ItemKind::ImplTrait(impl_trait) => {
+                            crate::core::generation::derive_contributors(db, impl_trait)
+                        }
+                        ItemKind::Mod(m) => crate::core::generation::module_contributors(db, m),
                         _ => None,
                     };
                     if let Some(contributors) = contributors {
-                        for contributor in contributors {
+                        for contributor in &contributors {
                             if let Some(ingot) = db
                                 .workspace()
                                 .containing_ingot(db, contributor.quote_file.clone())
@@ -116,6 +111,9 @@ impl UnsafeTrust {
 /// derive-plan contributors (so an embedded builtin without derived
 /// contributors can fast-path without reading the dependency graph).
 fn owner_has_derive_contributors<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
+    if owner.scope().top_mod(db).stage(db) != common::ingot::Stage::Prepared {
+        return false;
+    }
     let mut cur = owner.scope().parent(db);
     while let Some(scope) = cur {
         if let crate::hir_def::scope_graph::ScopeId::Item(item) = scope {

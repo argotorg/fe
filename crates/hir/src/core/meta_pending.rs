@@ -20,8 +20,8 @@ use crate::{
     },
     hir_def::{
         Body, CallableDef, Expr, Func, GenericArg, GenericArgListId, GenericParam,
-        GenericParamListId, GenericParamOwner, HirIngot, IdentId, ImplTrait, ItemKind, Mod,
-        Partial, Pat, PathId, Stmt, Trait, TypeAlias, TypeBound, TypeId as HirTyId, TypeKind, Use,
+        GenericParamListId, GenericParamOwner, IdentId, ImplTrait, ItemKind, Mod, Partial, Pat,
+        PathId, Stmt, Trait, TypeAlias, TypeBound, TypeId as HirTyId, TypeKind, Use,
         UsePathSegment, VariantKind, WhereClauseId, WhereClausePredicate, scope_graph::ScopeId,
     },
     span::HirOrigin,
@@ -88,12 +88,13 @@ fn mod_display_name(db: &dyn HirAnalysisDb, m: Mod<'_>) -> String {
         .map_or_else(|| "<mod>".to_string(), |n| n.data(db).to_string())
 }
 
+#[salsa::tracked(returns(ref))]
 fn collect_pending_mods<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: common::ingot::Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> Vec<Mod<'db>> {
     let mut out = Vec::new();
-    for top_mod in ingot.module_tree(db).all_modules() {
+    for top_mod in view.module_tree_at(db).all_modules() {
         for item in top_mod.scope_graph(db).items_dfs() {
             if let ItemKind::Mod(m) = item
                 && m.is_pending_mod(db)
@@ -1052,13 +1053,13 @@ fn check_adt_fields_pending<'db>(
 /// depending on a pending module.
 fn check_authored_candidates_pending<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: common::ingot::Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     target_trait: Option<Trait<'db>>,
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
     let target_name = target_trait.and_then(|t| t.name(db).to_opt());
     let no_locals = FxHashSet::default();
-    for top_mod in ingot.module_tree(db).all_modules() {
+    for top_mod in view.module_tree_at(db).all_modules() {
         for item in top_mod.scope_graph(db).items_dfs() {
             match item {
                 ItemKind::ImplTrait(it) => {
@@ -1186,8 +1187,8 @@ pub fn check_module_request_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_: Mod<'db>,
 ) -> Option<PendingDiag> {
-    let ingot = mod_.top_mod(db).ingot(db);
-    let pending_mods = collect_pending_mods(db, ingot);
+    let view = mod_.top_mod(db).ingot_view(db);
+    let pending_mods = collect_pending_mods(db, view);
     if pending_mods.is_empty() {
         return None;
     }
@@ -1199,7 +1200,7 @@ pub fn check_module_request_pending<'db>(
         return Some(diag);
     }
     let gen_trait = crate::core::meta::find_core_generate_trait(db);
-    check_authored_candidates_pending(db, ingot, gen_trait, &mut cx)
+    check_authored_candidates_pending(db, view, gen_trait, &mut cx)
 }
 
 /// Recursively inspects a reflected derive subject type (following transparent
@@ -1278,8 +1279,9 @@ pub fn check_derive_request_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<PendingDiag> {
-    let ingot = impl_trait.top_mod(db).ingot(db);
-    let pending_mods = collect_pending_mods(db, ingot);
+    let view = impl_trait.top_mod(db).ingot_view(db);
+    let ingot = view.ingot(db);
+    let pending_mods = collect_pending_mods(db, view);
     if pending_mods.is_empty() {
         return None;
     }
@@ -1325,7 +1327,7 @@ pub fn check_derive_request_pending<'db>(
         return Some(diag);
     }
     let derive_trait = crate::core::meta::find_core_derive_trait(db, scope);
-    check_authored_candidates_pending(db, ingot, derive_trait, &mut cx)
+    check_authored_candidates_pending(db, view, derive_trait, &mut cx)
 }
 
 /// Checks Tests 1-4 on a provider hook body (and its transitive same-ingot callees)
@@ -1333,9 +1335,9 @@ pub fn check_derive_request_pending<'db>(
 pub fn check_hook_body_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     hook_fn: Func<'db>,
-    request_ingot: common::ingot::Ingot<'db>,
+    request_view: crate::hir_def::IngotView<'db>,
 ) -> Option<PendingDiag> {
-    let pending_mods = collect_pending_mods(db, request_ingot);
+    let pending_mods = collect_pending_mods(db, request_view);
     if pending_mods.is_empty() {
         return None;
     }
@@ -1348,8 +1350,8 @@ pub fn check_hook_body_pending<'db>(
         if !visited.insert(owner) {
             continue;
         }
-        // Only inspect bodies in the same ingot as the pending modules.
-        if owner.scope().ingot(db) != request_ingot {
+        // Only inspect bodies in the same ingot and stage as the pending modules.
+        if owner.scope().ingot_view(db) != request_view {
             continue;
         }
 
@@ -1399,7 +1401,7 @@ pub fn check_hook_body_pending<'db>(
                     PathRes::Trait(inst) | PathRes::TraitMethod(inst, _) => {
                         if let Some(diag) = check_authored_candidates_pending(
                             db,
-                            request_ingot,
+                            request_view,
                             Some(inst.def(db)),
                             &mut cx,
                         ) {
@@ -1464,7 +1466,7 @@ pub fn check_hook_body_pending<'db>(
         });
         if has_open_trait_diag || has_open_trait_var {
             let mut labels = Vec::new();
-            for &pm in &pending_mods {
+            for &pm in pending_mods {
                 let mod_name = mod_display_name(db, pm);
                 if let Some(lbl) = item_label(
                     db,

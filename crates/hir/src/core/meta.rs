@@ -1233,13 +1233,14 @@ fn freeze_item_code_inner<'db>(
             holes,
             captures,
         } => {
-            let Some(quote_node) = find_quote_ast_node(db, *body, *expr) else {
+            let Some((quote_range, quote_node, producer_module, producer_block)) =
+                find_quote_ast_node(db, *body, *expr)
+            else {
                 return Err("could not locate source AST for `quote` expression".into());
             };
             let Some(quote_file) = body.top_mod(db).file(db).url(db) else {
                 return Err("`quote` expression file has no URL".into());
             };
-            let quote_range = quote_node.syntax().text_range();
             let hole_nodes = quote_holes(&quote_node);
             if hole_nodes.len() != holes.len() {
                 return Err(format!(
@@ -1248,8 +1249,6 @@ fn freeze_item_code_inner<'db>(
                     holes.len()
                 ));
             }
-            let (producer_module, producer_block) =
-                find_producer_scope_ranges(db, *body, quote_node.syntax());
             let mut frozen_holes = Vec::with_capacity(holes.len());
             for &hole_const in holes.iter() {
                 frozen_holes.push(freeze_hole_value(
@@ -1420,37 +1419,22 @@ fn find_quote_ast_node<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expr: ExprId,
-) -> Option<ast::QuoteExpr> {
+) -> Option<(
+    parser::TextRange,
+    ast::QuoteExpr,
+    Option<parser::TextRange>,
+    Option<parser::TextRange>,
+)> {
     let top_mod = body.top_mod(db);
-    let root = parser::SyntaxNode::new_root(
-        crate::core::lower::parse_file_impl(db, top_mod)
-            .root
-            .clone(),
-    );
     let origin = body.source_map(db).expr_map.node_to_source.get(expr)?;
     let crate::span::HirOrigin::Raw(ptr) = origin else {
         return None;
     };
-    let expr_ast = ptr.to_node(&root);
-    ast::QuoteExpr::cast(expr_ast.syntax().clone())
-}
-
-fn find_producer_scope_ranges<'db>(
-    db: &'db dyn HirAnalysisDb,
-    body: Body<'db>,
-    quote_syntax: &parser::SyntaxNode,
-) -> (Option<parser::TextRange>, Option<parser::TextRange>) {
-    let mut producer_module = None;
-    let mut producer_block = None;
-    for ancestor in quote_syntax.ancestors().skip(1) {
-        if producer_block.is_none() && ancestor.kind() == SyntaxKind::BlockExpr {
-            producer_block = Some(ancestor.text_range());
-        }
-        if producer_module.is_none() && ancestor.kind() == SyntaxKind::Mod {
-            producer_module = Some(ancestor.text_range());
-            break;
-        }
-    }
+    let quote_range = ptr.syntax_node_ptr().text_range();
+    let info =
+        crate::core::lower::quote_template_info(db, top_mod.file(db), quote_range).as_ref()?;
+    let quote_expr = ast::QuoteExpr::cast(parser::SyntaxNode::new_root(info.green.clone()))?;
+    let mut producer_module = info.producer_module;
     if producer_module.is_none() {
         let mut cur = body.scope().parent(db);
         while let Some(scope) = cur {
@@ -1463,7 +1447,12 @@ fn find_producer_scope_ranges<'db>(
             cur = scope.parent(db);
         }
     }
-    (producer_module, producer_block)
+    Some((
+        quote_range,
+        quote_expr,
+        producer_module,
+        info.producer_block,
+    ))
 }
 
 fn freeze_hole_value<'db>(
@@ -2116,10 +2105,10 @@ pub fn find_core_derive_trait<'db>(
     db: &'db dyn HirAnalysisDb,
     _scope: crate::hir_def::scope_graph::ScopeId<'db>,
 ) -> Option<crate::hir_def::Trait<'db>> {
-    use crate::hir_def::{HirIngot, ItemKind};
+    use crate::hir_def::{IngotView, ItemKind};
     let core_url = url::Url::parse(common::stdlib::BUILTIN_CORE_BASE_URL).ok()?;
     let core_ingot = db.workspace().containing_ingot(db, core_url)?;
-    let tree = core_ingot.module_tree(db);
+    let tree = IngotView::prepared(db, core_ingot).module_tree_at(db);
     for top_mod in tree.all_modules() {
         if top_mod.name(db).data(db) != "derive" {
             continue;
@@ -2264,10 +2253,10 @@ pub fn resolve_derive_provider<'db>(
 pub fn find_core_generate_trait<'db>(
     db: &'db dyn HirAnalysisDb,
 ) -> Option<crate::hir_def::Trait<'db>> {
-    use crate::hir_def::{HirIngot, ItemKind};
+    use crate::hir_def::{IngotView, ItemKind};
     let core_url = url::Url::parse(common::stdlib::BUILTIN_CORE_BASE_URL).ok()?;
     let core_ingot = db.workspace().containing_ingot(db, core_url)?;
-    let tree = core_ingot.module_tree(db);
+    let tree = IngotView::prepared(db, core_ingot).module_tree_at(db);
     for top_mod in tree.all_modules() {
         if top_mod.name(db).data(db) != "meta" {
             continue;

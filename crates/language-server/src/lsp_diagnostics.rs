@@ -87,23 +87,6 @@ impl LspDiagnostics for DriverDataBase {
             }
         }
 
-        let mut gen_diags = driver::generation::generation_diagnostics(self);
-        gen_diags.sort_by(cmp_complete_diagnostics);
-        for diag in gen_diags {
-            let lsp_diags = diag_to_lsp(self, diag.clone()).clone();
-            let mut belongs_to_ingot = false;
-            for (uri, more_diags) in lsp_diags {
-                if result.contains_key(&uri) || ingot_files.iter().any(|(u, _)| u == uri) {
-                    belongs_to_ingot = true;
-                    let diags = result.entry(uri).or_default();
-                    diags.extend(more_diags);
-                }
-            }
-            if belongs_to_ingot && diag.severity == common::diagnostics::Severity::Error {
-                hir_has_errors = true;
-            }
-        }
-
         let t_mir = std::time::Instant::now();
         // Skip MIR diagnostics when HIR already has errors: MIR assumes HIR is
         // sound and panics on broken input. Also skip for ingots with no modules.

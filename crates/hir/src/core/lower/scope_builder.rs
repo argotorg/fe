@@ -7,9 +7,8 @@ use crate::{
     HirDb,
     hir_def::{
         Body, Enum, EnumVariant, ExprId, FieldDefListId, FieldParent, Func, FuncParamListId,
-        FuncParamName, GenericParamListId, GenericParamOwner, HirIngot, Impl, ItemKind,
-        TopLevelMod, TrackedItemId, TrackedItemVariant, Trait, Use, VariantDefListId, VariantKind,
-        Visibility,
+        FuncParamName, GenericParamListId, GenericParamOwner, Impl, ItemKind, TopLevelMod,
+        TrackedItemId, TrackedItemVariant, Trait, Use, VariantDefListId, VariantKind, Visibility,
         scope_graph::{EdgeKind, Scope, ScopeEdge, ScopeGraph, ScopeId},
     },
 };
@@ -106,7 +105,7 @@ impl<'db> ScopeGraphBuilder<'db> {
 
             self.graph.add_external_edge(
                 item_node,
-                ScopeId::Item(top_mod.ingot(self.db).root_mod(self.db).into()),
+                ScopeId::Item(top_mod.ingot_view(self.db).root_mod_at(self.db).into()),
                 EdgeKind::ingot(),
             );
             for child in top_mod.child_top_mods(self.db) {
@@ -148,7 +147,7 @@ impl<'db> ScopeGraphBuilder<'db> {
                 );
                 self.graph.add_external_edge(
                     item_node,
-                    ScopeId::Item(self.top_mod.ingot(self.db).root_mod(self.db).into()),
+                    ScopeId::Item(self.top_mod.ingot_view(self.db).root_mod_at(self.db).into()),
                     EdgeKind::ingot(),
                 );
                 self.graph.add_edge(item_node, item_node, EdgeKind::self_());

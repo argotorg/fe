@@ -15,7 +15,7 @@ use crate::{
     hir_def::{
         AttrListId, Body, ExprId, Func, IdentId, IntegerId, ItemKind, LitKind, ModuleTree, Partial,
         PathId, StringId, TopLevelMod, TrackedItemId, TrackedItemVariant, Use, Visibility,
-        module_tree_impl,
+        module_tree_at_impl,
         scope_graph::ScopeGraph,
         use_tree::{UsePathId, UsePathSegment},
     },
@@ -30,6 +30,7 @@ pub use item::{FieldModifierError, FieldModifierErrorKind, MsgDiagnostic, MsgDia
 pub use params::{VariadicParamError, VariadicParamErrorKind};
 pub use parse::{ParsedFile, parse_file_impl};
 
+pub(crate) use generated::quote_template_info;
 pub(crate) mod parse;
 
 mod abi_field;
@@ -108,7 +109,7 @@ pub(super) fn lower_is_unsafe(owner: &impl ItemModifierOwner) -> bool {
     owner.unsafe_kw().is_some()
 }
 
-/// Maps the given file to a top-level module.
+/// Maps the given file to a top-level module at `Stage::Prepared`.
 /// This function just maps the file to a top-level module, and doesn't perform
 /// any parsing or lowering.
 /// To perform the actual lowering, use [`scope_graph`] instead.
@@ -124,26 +125,41 @@ pub fn scope_graph<'db>(
     scope_graph_impl(db, top_mod)
 }
 
-/// Returns the ingot module tree of the given ingot.
+/// Returns the ingot module tree of the given ingot at `Stage::Prepared`.
 pub fn module_tree<'db>(db: &'db dyn LowerHirDb, ingot: Ingot<'db>) -> &'db ModuleTree<'db> {
-    module_tree_impl(db, ingot)
+    module_tree_at(db, crate::hir_def::IngotView::prepared(db, ingot))
+}
+
+/// Returns the ingot module tree of the given `(ingot, stage)` view.
+pub(crate) fn module_tree_at<'db>(
+    db: &'db dyn HirDb,
+    view: crate::hir_def::IngotView<'db>,
+) -> &'db ModuleTree<'db> {
+    module_tree_at_impl(db, view)
+}
+
+pub(crate) fn map_file_to_mod_impl<'db>(db: &'db dyn HirDb, file: File) -> TopLevelMod<'db> {
+    map_file_to_mod_at_stage_impl(db, file, common::ingot::Stage::Prepared)
 }
 
 #[salsa::tracked(returns(copy))]
-pub(crate) fn map_file_to_mod_impl<'db>(db: &'db dyn HirDb, file: File) -> TopLevelMod<'db> {
+pub(crate) fn map_file_to_mod_at_stage_impl<'db>(
+    db: &'db dyn HirDb,
+    file: File,
+    stage: common::ingot::Stage,
+) -> TopLevelMod<'db> {
     let path = file.path(db);
     let path = path.as_ref().unwrap_or_else(|| {
         panic!(
             "File path is not valid: {:?}, containing ingot: {:?}, file url: {:?}",
             path,
             file.containing_ingot(db),
-            // .expect("should have ingot")
             file.url(db)
         )
     });
     let name = path.file_stem().unwrap();
     let mod_name = IdentId::new(db, name.to_string());
-    TopLevelMod::new(db, mod_name, file)
+    TopLevelMod::new(db, mod_name, file, stage)
 }
 
 #[salsa::tracked]
@@ -217,7 +233,7 @@ pub(crate) fn top_mod_attributes_impl<'db>(
 }
 
 pub(crate) fn top_mod_ast(db: &dyn HirDb, top_mod: TopLevelMod) -> ast::Root {
-    let node = SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
+    let node = SyntaxNode::new_root(parse_file_impl(db, top_mod.file(db)).root.clone());
     // This cast never fails even if the file content is empty.
     ast::Root::cast(node).unwrap()
 }
@@ -240,6 +256,8 @@ pub(super) struct FileLowerCtxt<'db> {
     next_impl_idx: u32,
     next_impl_trait_idx: u32,
     next_static_assert_idx: u32,
+    next_derive_request_ordinal: u32,
+    next_module_request_ordinal: u32,
     diagnostics: Vec<LowerDiagnostic>,
     generation_errors: Vec<(parser::TextRange, String)>,
     /// When lowering synthetic AST fragments produced by a `Derive` expansion,
@@ -260,6 +278,8 @@ impl<'db> FileLowerCtxt<'db> {
             next_impl_idx: 0,
             next_impl_trait_idx: 0,
             next_static_assert_idx: 0,
+            next_derive_request_ordinal: 0,
+            next_module_request_ordinal: 0,
             diagnostics: Vec::new(),
             generation_errors: Vec::new(),
             generated_origin: None,
@@ -277,6 +297,8 @@ impl<'db> FileLowerCtxt<'db> {
             next_impl_idx: 0,
             next_impl_trait_idx: 0,
             next_static_assert_idx: 0,
+            next_derive_request_ordinal: 0,
+            next_module_request_ordinal: 0,
             diagnostics: Vec::new(),
             generation_errors: Vec::new(),
             generated_origin: None,
@@ -295,6 +317,26 @@ impl<'db> FileLowerCtxt<'db> {
         match self.generated_origin {
             Some(ptr) => HirOrigin::Expanded(ptr),
             None => HirOrigin::raw(ast),
+        }
+    }
+
+    pub(super) fn next_derive_request_slot(&mut self) -> crate::core::generation::RequestSlot {
+        let ordinal = self.next_derive_request_ordinal;
+        self.next_derive_request_ordinal += 1;
+        crate::core::generation::RequestSlot {
+            file: self.top_mod().file(self.db()),
+            kind: common::generation::RequestKind::Derive,
+            ordinal,
+        }
+    }
+
+    pub(super) fn next_module_request_slot(&mut self) -> crate::core::generation::RequestSlot {
+        let ordinal = self.next_module_request_ordinal;
+        self.next_module_request_ordinal += 1;
+        crate::core::generation::RequestSlot {
+            file: self.top_mod().file(self.db()),
+            kind: common::generation::RequestKind::Module,
+            ordinal,
         }
     }
 

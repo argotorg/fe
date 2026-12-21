@@ -10,7 +10,7 @@ use parser::ast;
 
 use super::{
     AttrListId, Body, CompBinOp, EffectParamListId, FuncParamListId, FuncParamName,
-    GenericParamListId, HirIngot, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, KindBound,
+    GenericParamListId, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, KindBound,
     ManualContractRootAttr, Partial, Pat, PatId, TupleTypeId, TypeBound, TypeId, UseAlias,
     WhereClauseId,
     scope_graph::{ScopeGraph, ScopeId},
@@ -416,12 +416,14 @@ impl<'db> From<WhereClauseOwner<'db>> for GenericParamOwner<'db> {
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct TopLevelMod<'db> {
-    // No #[id] here, because `TopLevelMod` is always unique to a `InputFile` that is an argument
-    // of `module_scope_graph`.
+    // No #[id] here, because `TopLevelMod` is always unique to a `(File, Stage)` pair
+    // created by `map_file_to_mod_at_stage_impl`.
     #[returns(copy)]
     pub name: IdentId<'db>,
     #[returns(copy)]
     pub(crate) file: File,
+    #[returns(copy)]
+    pub stage: common::ingot::Stage,
 }
 
 #[salsa::tracked]
@@ -433,6 +435,10 @@ impl<'db> TopLevelMod<'db> {
         self.file(db)
             .containing_ingot(db)
             .expect("top level mod should have an ingot")
+    }
+
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> super::IngotView<'db> {
+        super::IngotView::new(db, self.ingot(db), self.stage(db))
     }
 
     pub fn lazy_span(self) -> LazyTopModSpan<'db> {
@@ -456,7 +462,7 @@ impl<'db> TopLevelMod<'db> {
         self,
         db: &'db dyn HirDb,
     ) -> impl Iterator<Item = TopLevelMod<'db>> + 'db {
-        let module_tree = self.ingot(db).module_tree(db);
+        let module_tree = self.ingot_view(db).module_tree_at(db);
         // Error is logged by tree_node() if module not found
         module_tree.children(self)
     }
@@ -489,7 +495,7 @@ impl<'db> TopLevelMod<'db> {
     }
 
     pub fn parent(self, db: &'db dyn HirDb) -> Option<TopLevelMod<'db>> {
-        let module_tree = self.ingot(db).module_tree(db);
+        let module_tree = self.ingot_view(db).module_tree_at(db);
         // Error is logged by tree_node() if module not found
         module_tree.parent(self)
     }
@@ -822,7 +828,7 @@ impl<'db> Func<'db> {
             && self.params(db).next().is_none()
             && matches!(
                 self.scope().parent_item(db),
-                Some(ItemKind::TopMod(top_mod)) if top_mod == top_mod.ingot(db).root_mod(db)
+                Some(ItemKind::TopMod(top_mod)) if top_mod == top_mod.ingot_view(db).root_mod_at(db)
             )
     }
 

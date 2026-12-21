@@ -588,41 +588,9 @@ fn apply_file_change(
                 }
 
                 sync_project_target(backend);
-                prepare_workspace_generation(backend);
 
                 emit_workspace_diagnostics(backend);
                 return Ok(());
-            }
-        }
-    }
-
-    if let Ok(internal_url) = url::Url::from_file_path(&path) {
-        let ingot_url = backend
-            .db
-            .workspace()
-            .containing_ingot(&backend.db, internal_url)
-            .map(|ingot| ingot.base(&backend.db).clone());
-        if let Some(ingot_url) = ingot_url {
-            // Re-prepare the changed ingot and any transitive dependent ingots
-            // so downstream derives pick up upstream provider/interface edits.
-            let mut affected = vec![ingot_url.clone()];
-            let mut idx = 0;
-            while idx < affected.len() {
-                let cur = affected[idx].clone();
-                idx += 1;
-                for (dep, _) in backend.db.dependency_graph().dependents(&backend.db, &cur) {
-                    if !affected.contains(&dep) {
-                        affected.push(dep);
-                    }
-                }
-            }
-            if let Err(panic_info) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                backend.db.prepare_ingots(&affected)
-            })) {
-                if panic_info.is::<salsa::Cancelled>() {
-                    std::panic::resume_unwind(panic_info);
-                }
-                warn!("generation preparation panicked on intermediate edit");
             }
         }
     }
@@ -686,26 +654,10 @@ fn load_ingot_files(
         backend.project_ingots.push(ingot_url);
     }
     sync_project_target(backend);
-    prepare_workspace_generation(backend);
 
     emit_workspace_diagnostics(backend);
 
     Ok(())
-}
-
-fn prepare_workspace_generation(backend: &mut Backend) {
-    if backend.project_ingots.is_empty() {
-        return;
-    }
-    let ingot_urls = backend.project_ingots.clone();
-    if let Err(panic_info) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        backend.db.prepare_ingots(&ingot_urls)
-    })) {
-        if panic_info.is::<salsa::Cancelled>() {
-            std::panic::resume_unwind(panic_info);
-        }
-        warn!("workspace generation preparation panicked");
-    }
 }
 
 fn emit_workspace_diagnostics(backend: &Backend) {

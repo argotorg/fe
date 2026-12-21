@@ -4,7 +4,7 @@
 //! to concrete types when possible. This happens before type unification to ensure
 //! that types are in their most resolved form.
 
-use crate::core::hir_def::{HirIngot, IdentId, ImplTrait, scope_graph::ScopeId};
+use crate::core::hir_def::{IdentId, ImplTrait, scope_graph::ScopeId};
 use crate::core::semantic::param_env;
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
@@ -551,7 +551,7 @@ impl<'db> TypeNormalizer<'db> {
         } else {
             // Normalization depends only on the originating ingot, not the
             // enclosing item or block scope.
-            let ingot_scope = self.scope.ingot(db).root_mod(db).scope();
+            let ingot_scope = self.scope.ingot_view(db).root_mod_at(db).scope();
             let query = ProjectionQuery::new(
                 db,
                 ty,

@@ -245,9 +245,14 @@ impl<'db> ScopeId<'db> {
         false
     }
 
-    /// Return the `IngotDescription` containing the scope.
+    /// Return the `Ingot` containing the scope.
     pub fn ingot(self, db: &'db dyn HirDb) -> Ingot<'db> {
         self.top_mod(db).ingot(db)
+    }
+
+    /// Return the stage-indexed `IngotView` containing the scope.
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> super::IngotView<'db> {
+        self.top_mod(db).ingot_view(db)
     }
 
     /// Returns the `Scope` data for this scope.
