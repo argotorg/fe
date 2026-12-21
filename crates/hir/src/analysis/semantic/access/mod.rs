@@ -578,6 +578,11 @@ struct InstanceConstSummary<'db> {
     callees: Vec<(SemanticInstance<'db>, SemOrigin<'db>)>,
 }
 
+struct ConstFailureComponent<'db> {
+    direct: Vec<(SemanticInstanceKey<'db>, EvalFailure<'db>)>,
+    children: Vec<usize>,
+}
+
 struct RuntimeConstEvalCollector<'db> {
     db: &'db dyn HirAnalysisDb,
     root_set: FxHashSet<SemanticInstance<'db>>,
@@ -589,7 +594,7 @@ struct RuntimeConstEvalCollector<'db> {
     on_stack: FxHashSet<SemanticInstance<'db>>,
     tarjan_stack: Vec<SemanticInstance<'db>>,
     scc_of: FxHashMap<SemanticInstance<'db>, usize>,
-    scc_failures: Vec<Vec<(SemanticInstanceKey<'db>, EvalFailure<'db>)>>,
+    components: Vec<ConstFailureComponent<'db>>,
 }
 
 impl<'db> RuntimeConstEvalCollector<'db> {
@@ -726,6 +731,25 @@ impl<'db> RuntimeConstEvalCollector<'db> {
         frames.push((node, 0));
     }
 
+    // Flatten only the requested component, preserving depth-first diagnostic order.
+    fn reachable_failures(
+        &self,
+        start: usize,
+    ) -> Vec<&(SemanticInstanceKey<'db>, EvalFailure<'db>)> {
+        let mut pending = vec![start];
+        let mut visited = FxHashSet::default();
+        let mut seen = FxHashSet::default();
+        let mut failures = Vec::new();
+        while let Some(id) = pending.pop() {
+            if visited.insert(id) {
+                let component = &self.components[id];
+                failures.extend(component.direct.iter().filter(|(key, _)| seen.insert(*key)));
+                pending.extend(component.children.iter().rev().copied());
+            }
+        }
+        failures
+    }
+
     fn reachable_failures_scc(&mut self, start: SemanticInstance<'db>) -> usize {
         if let Some(&scc_id) = self.scc_of.get(&start) {
             return scc_id;
@@ -759,8 +783,9 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                         break;
                     }
                 }
-                let scc_id = self.scc_failures.len();
+                let scc_id = self.components.len();
                 let mut seen_consts = FxHashSet::default();
+                let mut children = Vec::new();
                 let mut seen_child_sccs = FxHashSet::default();
                 let mut failures = Vec::new();
                 for &member in &members {
@@ -777,15 +802,14 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                             && child_scc != scc_id
                             && seen_child_sccs.insert(child_scc)
                         {
-                            for (const_key, failure) in &self.scc_failures[child_scc] {
-                                if seen_consts.insert(*const_key) {
-                                    failures.push((*const_key, failure.clone()));
-                                }
-                            }
+                            children.push(child_scc);
                         }
                     }
                 }
-                self.scc_failures.push(failures);
+                self.components.push(ConstFailureComponent {
+                    direct: failures,
+                    children,
+                });
             }
             if let Some(&(parent, _)) = frames.last() {
                 let v_low = self.lowlink[&v];
@@ -862,7 +886,7 @@ fn collect_runtime_const_eval_failures<'db>(
         on_stack: FxHashSet::default(),
         tarjan_stack: Vec::new(),
         scc_of: FxHashMap::default(),
-        scc_failures: Vec::new(),
+        components: Vec::new(),
     };
     let mut emitted = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
@@ -893,7 +917,7 @@ fn collect_runtime_const_eval_failures<'db>(
             }
             let site = make_site(origin);
             let scc_id = collector.reachable_failures_scc(callee);
-            for (const_key, failure) in &collector.scc_failures[scc_id] {
+            for (const_key, failure) in collector.reachable_failures(scc_id) {
                 if emitted.insert((*const_key, site.clone())) {
                     diags.push(Box::new(ReachedConstEvalFailure {
                         const_owner: const_key.owner(db),

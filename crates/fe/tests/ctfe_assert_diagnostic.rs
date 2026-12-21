@@ -10,30 +10,56 @@ fn run_fe(args: &[&str], file: &std::path::Path) -> std::process::Output {
 
 fn assert_structured_const_assert_diag(
     output: &str,
-    expected_site: &str,
+    expected_sites: &[&str],
     expected_note: Option<&str>,
 ) {
-    assert!(
-        output.contains("assertion failed in const context"),
-        "expected structured const assert diagnostic, got:\n{output}"
-    );
-    assert!(
-        output.contains("while evaluating this"),
-        "expected caller evaluation site label, got:\n{output}"
-    );
-    assert!(
-        output.contains(expected_site),
-        "expected `{expected_site}` in diagnostic output, got:\n{output}"
-    );
-    assert!(
-        output.contains("`assert!` evaluated to `false`"),
-        "expected inner assert! span label, got:\n{output}"
-    );
-    if let Some(note) = expected_note {
-        assert!(
-            output.contains(&format!("assertion message: {note}")),
-            "expected assertion message `{note}`, got:\n{output}"
-        );
+    let mut blocks: Vec<_> = output
+        .split("error[")
+        .skip(1)
+        .filter(|block| {
+            block
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("assertion failed in const context"))
+        })
+        .collect();
+    assert_eq!(blocks.len(), expected_sites.len(), "{output}");
+    for site in expected_sites {
+        let index = blocks
+            .iter()
+            .position(|block| {
+                let lines: Vec<_> = block.lines().collect();
+                let Some(label_idx) = lines
+                    .iter()
+                    .position(|line| line.contains("while evaluating this") && line.contains('^'))
+                else {
+                    return false;
+                };
+                if lines[label_idx].contains('╰') {
+                    let Some(start_idx) = lines[..label_idx]
+                        .iter()
+                        .rposition(|line| line.contains('╭'))
+                    else {
+                        return false;
+                    };
+                    let span_start = start_idx.saturating_sub(1);
+                    lines[span_start..label_idx]
+                        .iter()
+                        .any(|line| line.contains(site))
+                } else {
+                    label_idx > 0 && lines[label_idx - 1].contains(site)
+                }
+            })
+            .unwrap_or_else(|| panic!("missing primary label for {site} in {output}"));
+        let block = blocks.swap_remove(index);
+        assert_eq!(block.matches("while evaluating this").count(), 1, "{block}");
+        assert!(block.contains("`assert!` evaluated to `false`"), "{block}");
+        if let Some(note) = expected_note {
+            assert!(
+                block.contains(&format!("assertion message: {note}")),
+                "{block}"
+            );
+        }
     }
     assert!(
         !output.contains("MIR lowering failed")
@@ -89,7 +115,7 @@ fn associated_const_assert_without_message_reports_spans_in_check_and_test() {
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(!check.status.success(), "fe check unexpectedly succeeded");
     let check_stderr = String::from_utf8_lossy(&check.stderr);
-    assert_structured_const_assert_diag(&check_stderr, "BoundedWord<0>::from_word(1)", None);
+    assert_structured_const_assert_diag(&check_stderr, &["BoundedWord<0>::from_word(1)"], None);
     assert!(
         check_stderr.contains("bounded_word.fe:22:")
             && check_stderr.contains("3 │     assert!(n > 0 && n <= 32)"),
@@ -103,7 +129,7 @@ fn associated_const_assert_without_message_reports_spans_in_check_and_test() {
         String::from_utf8_lossy(&test.stdout),
         String::from_utf8_lossy(&test.stderr)
     );
-    assert_structured_const_assert_diag(&test_out, "BoundedWord<0>::from_word(1)", None);
+    assert_structured_const_assert_diag(&test_out, &["BoundedWord<0>::from_word(1)"], None);
 }
 
 #[test]
@@ -123,7 +149,11 @@ fn associated_const_assert_with_message_reports_message_and_spans() {
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(!check.status.success(), "fe check unexpectedly succeeded");
     let check_stderr = String::from_utf8_lossy(&check.stderr);
-    assert_structured_const_assert_diag(&check_stderr, "BoundedWord<0>::from_word(1)", Some(msg));
+    assert_structured_const_assert_diag(
+        &check_stderr,
+        &["BoundedWord<0>::from_word(1)"],
+        Some(msg),
+    );
 
     let test = run_fe(&["test", "--color", "never"], &path);
     assert!(!test.status.success(), "fe test unexpectedly succeeded");
@@ -132,7 +162,7 @@ fn associated_const_assert_with_message_reports_message_and_spans() {
         String::from_utf8_lossy(&test.stdout),
         String::from_utf8_lossy(&test.stderr)
     );
-    assert_structured_const_assert_diag(&test_out, "BoundedWord<0>::from_word(1)", Some(msg));
+    assert_structured_const_assert_diag(&test_out, &["BoundedWord<0>::from_word(1)"], Some(msg));
 }
 
 #[test]
@@ -152,7 +182,7 @@ fn direct_associated_const_reference_reports_assert_message_and_spans() {
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(!check.status.success(), "fe check unexpectedly succeeded");
     let check_stderr = String::from_utf8_lossy(&check.stderr);
-    assert_structured_const_assert_diag(&check_stderr, "BoundedWord<0>::SHIFT", Some(msg));
+    assert_structured_const_assert_diag(&check_stderr, &["BoundedWord<0>::SHIFT"], Some(msg));
 }
 
 #[test]
@@ -294,7 +324,7 @@ fn bad_runtime(_ b: bool) -> usize {
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(!check.status.success(), "fe check unexpectedly succeeded");
     let check_stderr = String::from_utf8_lossy(&check.stderr);
-    assert_structured_const_assert_diag(&check_stderr, "pick(b)", Some("boom"));
+    assert_structured_const_assert_diag(&check_stderr, &["pick(b)"], Some("boom"));
 }
 
 #[test]
@@ -395,7 +425,7 @@ fn bad_panic() {
     let check_stderr = String::from_utf8_lossy(&check.stderr);
     assert_structured_const_assert_diag(
         &check_stderr,
-        "core::panic_with_value(Oops<0> {})",
+        &["core::panic_with_value(Oops<0> {})"],
         Some("boom"),
     );
 }
@@ -516,7 +546,7 @@ fn drop_delegating_wrapper() {
     let check_stderr = String::from_utf8_lossy(&check.stderr);
     assert_structured_const_assert_diag(
         &check_stderr,
-        "DelegatingWrapper<0>",
+        &["DelegatingWrapper<0>"],
         Some("token drop forbidden"),
     );
 }
@@ -644,7 +674,7 @@ pub contract C uses (storage: mut RawStorage) {{
     let check_stderr = String::from_utf8_lossy(&check.stderr);
     assert_structured_const_assert_diag(
         &check_stderr,
-        "counters[key] = val",
+        &["counters[key] = val"],
         Some("lane set forbidden"),
     );
 
@@ -730,9 +760,11 @@ fn second_caller() -> usize {
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(!check.status.success(), "fe check unexpectedly succeeded");
     let check_stderr = String::from_utf8_lossy(&check.stderr);
-    assert_structured_const_assert_diag(&check_stderr, "helper<0>(1)", Some("boom"));
-    assert_structured_const_assert_diag(&check_stderr, "helper<0>(2)", Some("boom"));
-    assert_structured_const_assert_diag(&check_stderr, "helper<0>(3)", Some("boom"));
+    assert_structured_const_assert_diag(
+        &check_stderr,
+        &["helper<0>(1)", "helper<0>(2)", "helper<0>(3)"],
+        Some("boom"),
+    );
 }
 
 #[test]
@@ -780,8 +812,11 @@ fn reassign_and_forget() {
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(!check.status.success(), "fe check unexpectedly succeeded");
     let check_stderr = String::from_utf8_lossy(&check.stderr);
-    assert_structured_const_assert_diag(&check_stderr, "t = Token<0> { x: 2 }", Some("drop boom"));
-    assert_structured_const_assert_diag(&check_stderr, "t = Token<0> { x: 3 }", Some("drop boom"));
+    assert_structured_const_assert_diag(
+        &check_stderr,
+        &["t = Token<0> { x: 2 }", "t = Token<0> { x: 3 }"],
+        Some("drop boom"),
+    );
 }
 
 #[test]
@@ -823,6 +858,9 @@ fn caller() -> usize {
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(!check.status.success(), "fe check unexpectedly succeeded");
     let check_stderr = String::from_utf8_lossy(&check.stderr);
-    assert_structured_const_assert_diag(&check_stderr, "ping<0>(true)", Some("cycle boom"));
-    assert_structured_const_assert_diag(&check_stderr, "pong<0>(false)", Some("cycle boom"));
+    assert_structured_const_assert_diag(
+        &check_stderr,
+        &["ping<0>(true)", "pong<0>(false)"],
+        Some("cycle boom"),
+    );
 }
