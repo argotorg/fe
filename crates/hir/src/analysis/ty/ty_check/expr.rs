@@ -3513,6 +3513,7 @@ impl<'db> TyChecker<'db> {
                 ) || inference_keys(self.db, &row.inst)
                     .iter()
                     .any(|key| failed_provider_keys.contains(key)) => {}
+                None if self.env.late_closure().is_none() && self.ambiguous_row_candidate(row) => {}
                 None => self.push_diag(match self.env.late_closure() {
                     Some(closure) => BodyDiag::LateClosureEffect {
                         primary: call_span.clone(),
@@ -3542,6 +3543,34 @@ impl<'db> TyChecker<'db> {
         *callable.effect_providers_mut() = providers;
 
         Some(resolved_args)
+    }
+
+    /// An ambiguous declaration retains its candidates in the diagnostic.
+    /// They explain a missing row but cannot supply a forwarding binding.
+    fn ambiguous_row_candidate(&self, row: RowKey<'db>) -> bool {
+        self.diags.iter().any(|diag| {
+            let FuncBodyDiag::Body(BodyDiag::AmbiguousEffectRow {
+                key, candidates, ..
+            }) = diag
+            else {
+                return false;
+            };
+            let TypeKind::Path(path) = key.data(self.db) else {
+                return false;
+            };
+            path.to_opt()
+                .and_then(|path| path.ident(self.db).to_opt())
+                .is_some_and(|name| row.name(self.db) == Some(name))
+                && candidates.iter().any(|&inst| {
+                    normalize_effect_identity_trait(
+                        self.db,
+                        inst,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        None,
+                    ) == row.inst
+                })
+        })
     }
 
     /// The callee's rows as this call instantiates them.

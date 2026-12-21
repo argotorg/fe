@@ -47,30 +47,6 @@ error[8-0040]: multiple effect candidates found
     │
     = choose its provider with `with (Frame = value) { .. }`
 
-error[8-0106]: missing effect row `stage::E` required by `handle`
-    ┌─ effect_row_composition.fe:110:5
-    │
-110 │     stage.handle(Blur { radius: 2 })
-    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `stage::E`
-    │
-    = a row whose implementation is not known here is forwarded: require it via `uses stage::E`
-
-error[8-0106]: missing effect row `A::E` required by `handle`
-    ┌─ effect_row_composition.fe:120:5
-    │
-120 │     a.handle(Blur { radius: 1 })
-    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `A::E`
-    │
-    = a row whose implementation is not known here is forwarded: require it via `uses A::E`
-
-error[8-0106]: missing effect row `A::E` required by `handle`
-    ┌─ effect_row_composition.fe:128:5
-    │
-128 │     a.handle(Blur { radius: 1 })
-    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `A::E`
-    │
-    = a row whose implementation is not known here is forwarded: require it via `uses A::E`
-
 error[8-0106]: missing effect row `stage::E` required by `send`
     ┌─ effect_row_composition.fe:177:5
     │
