@@ -1,0 +1,404 @@
+use core::num::IntDowncast
+use core::result::Result
+use ingot::collections::ceil_div
+use ingot::error::SszError
+use ingot::hasher::{Chunk, SszHasher}
+
+/// Whole-element chunk count for a basic element type, parameterized by `CHUNK_BYTES`.
+/// Never splits a basic element across chunk boundaries (EIP-8526).
+pub const fn chunks_for_basic<const CHUNK_BYTES: usize>(
+    _ count: usize,
+    _ item_bytes: usize,
+) -> usize {
+    assert!(item_bytes > 0 && item_bytes <= CHUNK_BYTES)
+    ceil_div(count, CHUNK_BYTES / item_bytes)
+}
+
+pub const fn chunks_for_bytes<const CHUNK_BYTES: usize>(_ byte_len: usize) -> usize {
+    assert!(CHUNK_BYTES > 0)
+    ceil_div(byte_len, CHUNK_BYTES)
+}
+
+pub const fn chunks_for_bits<const CHUNK_BYTES: usize>(_ bit_len: usize) -> usize {
+    assert!(CHUNK_BYTES > 0)
+    ceil_div(bit_len, 8 * CHUNK_BYTES)
+}
+
+/// Packed chunk index for basic element `position` under `CHUNK_BYTES`.
+pub const fn packed_chunk_index<const CHUNK_BYTES: usize>(
+    _ position: usize,
+    _ item_bytes: usize,
+) -> usize {
+    assert!(item_bytes > 0 && item_bytes <= CHUNK_BYTES)
+    position / (CHUNK_BYTES / item_bytes)
+}
+
+/// Packed chunk index for bit `bit_position` under `CHUNK_BYTES`.
+pub const fn bit_chunk_index<const CHUNK_BYTES: usize>(_ bit_position: usize) -> usize {
+    assert!(CHUNK_BYTES > 0)
+    bit_position / (8 * CHUNK_BYTES)
+}
+
+/// Depth of a balanced binary tree holding `chunk_limit` leaves (`ceil(log2(max(n, 1)))`).
+pub const fn depth_for(_ chunk_limit: usize) -> usize {
+    if chunk_limit <= 1 {
+        return 0
+    }
+    var n = chunk_limit
+    var d: usize = 0
+    while n > 1 {
+        n = (n - 1) / 2 + 1
+        d += 1
+    }
+    d
+}
+
+/// Generalized index depth (`floor(log2(g))`); rejects `g == 0` with `NotAGindex`.
+pub const fn gindex_depth(_ g: u64) -> Result<SszError, usize> {
+    if g == 0 {
+        return Result::Err(SszError::NotAGindex { gindex: 0 })
+    }
+    var v = g
+    var d: usize = 0
+    while v > 1 {
+        v = v >> 1
+        d += 1
+    }
+    Result::Ok(d)
+}
+
+/// Sibling generalized index (`g ^ 1`), rejecting `0` (`NotAGindex`) and `1` (`RootHasNoBranch`).
+pub const fn gindex_sibling(_ g: u64) -> Result<SszError, u64> {
+    if g == 0 {
+        return Result::Err(SszError::NotAGindex { gindex: 0 })
+    }
+    if g == 1 {
+        return Result::Err(SszError::RootHasNoBranch)
+    }
+    Result::Ok(g ^ 1)
+}
+
+/// Concatenates generalized index `outer` with relative path `inner`.
+pub const fn gindex_concat(_ outer: u64, _ inner: u64) -> Result<SszError, u64> {
+    let d_outer = match gindex_depth(outer) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    let d_inner = match gindex_depth(inner) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if d_outer + d_inner >= 64 {
+        return Result::Err(SszError::MerkleLimit)
+    }
+    let shift: u64 = d_inner.downcast_truncate()
+    let base: u64 = 1 << shift
+    Result::Ok(outer * base + (inner - base))
+}
+
+/// Generalized index of leaf `chunk_idx` in a bounded tree with `chunk_limit` leaves.
+/// Rejects depths >= 64 (`MerkleLimit`) and out-of-range `chunk_idx` (`NotAPosition`),
+/// guarding against EVM `u256 -> u64` truncation before narrowing.
+pub const fn bounded_leaf_gindex(_ chunk_limit: usize, _ chunk_idx: usize) -> Result<SszError, u64> {
+    let d = depth_for(chunk_limit)
+    if d >= 64 {
+        return Result::Err(SszError::MerkleLimit)
+    }
+    let shift: u64 = d.downcast_truncate()
+    let base: u64 = 1 << shift
+    if (chunk_idx as u256) >= (base as u256) {
+        return Result::Err(SszError::NotAPosition)
+    }
+    let idx: u64 = chunk_idx.downcast_truncate()
+    Result::Ok(base + idx)
+}
+
+/// Generalized index of chunk `chunk` on an EIP-7916 / EIP-7495 progressive spine
+/// (measured from the shape root, where node 2 is the spine and node 3 is the mixin).
+/// Rejects chunks exceeding 64-bit generalized index capacity (`MerkleLimit`), guarding
+/// against EVM `u256 -> u64` truncation before narrowing.
+pub const fn progressive_chunk_gindex(_ chunk: usize) -> Result<SszError, u64> {
+    if (chunk as u256) > 18446744073709551615 {
+        return Result::Err(SszError::MerkleLimit)
+    }
+    var rem: u64 = chunk.downcast_truncate()
+    var depth: u64 = 0
+    var spine: u64 = 2
+    while depth < 42 {
+        let width: u64 = 1 << depth
+        if rem < width {
+            return Result::Ok(spine * 2 * width + rem)
+        }
+        rem -= width
+        depth += 2
+        spine = spine * 2 + 1
+    }
+    Result::Err(SszError::MerkleLimit)
+}
+
+/// Verifies a single-branch Merkle inclusion proof against `root`.
+/// Rejects `gindex == 0` (`NotAGindex`), `gindex == 1` (`RootHasNoBranch`),
+/// and mismatched `branch_len` (`BranchLength`).
+pub fn verify_merkle_proof<H: SszHasher, const MAX_BRANCH: usize>(
+    _ leaf: Chunk<H>,
+    _ branch: [Chunk<H>; MAX_BRANCH],
+    _ branch_len: usize,
+    _ gindex: u64,
+    _ root: Chunk<H>,
+) -> Result<SszError, bool> {
+    if gindex == 0 {
+        return Result::Err(SszError::NotAGindex { gindex: 0 })
+    }
+    if gindex == 1 {
+        return Result::Err(SszError::RootHasNoBranch)
+    }
+    let depth = match gindex_depth(gindex) {
+        Result::Ok(d) => d,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if branch_len != depth || branch_len > MAX_BRANCH {
+        return Result::Err(SszError::BranchLength {
+            expected: depth,
+            actual: branch_len,
+        })
+    }
+    var acc = leaf
+    var cur = gindex
+    var i: usize = 0
+    while i < depth {
+        if (cur & 1) == 1 {
+            acc = Chunk<H>::hash_pair(branch[i], acc)
+        } else {
+            acc = Chunk<H>::hash_pair(acc, branch[i])
+        }
+        cur = cur >> 1
+        i += 1
+    }
+    Result::Ok(acc == root)
+}
+
+/// Checks whether `a` is a strict ancestor of `b` in the generalized index binary tree.
+const fn is_ancestor(_ a: u64, _ b: u64) -> bool {
+    if a == 0 || b <= a {
+        return false
+    }
+    var cur = b
+    while cur > a {
+        cur = cur >> 1
+    }
+    cur == a
+}
+
+/// Validates multiproof index preconditions (`EmptyRequest`, `NotAGindex`,
+/// `RepeatedIndex`, `NestedIndex`, `LeafCount`, `BufferOverflow`) before verification.
+pub fn validate_multiproof_indices<const MAX_LEAVES: usize>(
+    _ indices: [u64; MAX_LEAVES],
+    _ count: usize,
+    _ leaf_count: usize,
+) -> Result<SszError, ()> {
+    if count == 0 {
+        return Result::Err(SszError::EmptyRequest)
+    }
+    if count > MAX_LEAVES {
+        return Result::Err(SszError::BufferOverflow)
+    }
+    if count != leaf_count {
+        return Result::Err(SszError::LeafCount {
+            expected: count,
+            actual: leaf_count,
+        })
+    }
+    var i: usize = 0
+    while i < count {
+        if indices[i] == 0 {
+            return Result::Err(SszError::NotAGindex { gindex: 0 })
+        }
+        var j: usize = i + 1
+        while j < count {
+            if indices[i] == indices[j] {
+                return Result::Err(SszError::RepeatedIndex { gindex: indices[i] })
+            }
+            if is_ancestor(indices[i], indices[j]) {
+                return Result::Err(SszError::NestedIndex {
+                    outer: indices[i],
+                    inner: indices[j],
+                })
+            }
+            if is_ancestor(indices[j], indices[i]) {
+                return Result::Err(SszError::NestedIndex {
+                    outer: indices[j],
+                    inner: indices[i],
+                })
+            }
+            j += 1
+        }
+        i += 1
+    }
+    Result::Ok(())
+}
+
+fn contains_u64<const CAP: usize>(_ arr: [u64; CAP], _ len: usize, _ val: u64) -> bool {
+    var i: usize = 0
+    while i < len {
+        if arr[i] == val {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Verifies a generalized Merkle multiproof against `root`.
+/// `proof` must supply helper nodes in canonical descending generalized-index order.
+/// Enforces `EmptyRequest`, `NotAGindex`, `RepeatedIndex`, `NestedIndex`,
+/// `LeafCount`, `ProofLength`, `ProofIncomplete`, and `BufferOverflow`.
+pub fn verify_merkle_multiproof<
+    H: SszHasher,
+    const MAX_LEAVES: usize,
+    const MAX_PROOF: usize,
+    const MAX_NODES: usize,
+>(
+    _ leaves: [Chunk<H>; MAX_LEAVES],
+    _ leaf_count: usize,
+    _ proof: [Chunk<H>; MAX_PROOF],
+    _ proof_len: usize,
+    _ indices: [u64; MAX_LEAVES],
+    _ index_count: usize,
+    _ root: Chunk<H>,
+) -> Result<SszError, bool> {
+    match validate_multiproof_indices<MAX_LEAVES>(indices, index_count, leaf_count) {
+        Result::Ok(()) => {}
+        Result::Err(e) => return Result::Err(e),
+    }
+
+    // 1. Collect all path nodes (target indices + all ancestors).
+    var path_nodes: [u64; MAX_NODES] = [0; MAX_NODES]
+    var path_len: usize = 0
+    var i: usize = 0
+    while i < index_count {
+        var cur = indices[i]
+        while cur >= 1 {
+            if !contains_u64<MAX_NODES>(path_nodes, path_len, cur) {
+                if path_len >= MAX_NODES {
+                    return Result::Err(SszError::BufferOverflow)
+                }
+                path_nodes[path_len] = cur
+                path_len += 1
+            }
+            if cur == 1 {
+                break
+            }
+            cur = cur >> 1
+        }
+        i += 1
+    }
+
+    // 2. Collect helper indices = { sibling(p) | p in path_nodes, p > 1 } \ path_nodes.
+    var helpers: [u64; MAX_NODES] = [0; MAX_NODES]
+    var helper_len: usize = 0
+    var p: usize = 0
+    while p < path_len {
+        let g = path_nodes[p]
+        if g > 1 {
+            let sib = g ^ 1
+            if !contains_u64<MAX_NODES>(path_nodes, path_len, sib)
+                && !contains_u64<MAX_NODES>(helpers, helper_len, sib)
+            {
+                if helper_len >= MAX_NODES {
+                    return Result::Err(SszError::BufferOverflow)
+                }
+                helpers[helper_len] = sib
+                helper_len += 1
+            }
+        }
+        p += 1
+    }
+
+    if proof_len != helper_len || proof_len > MAX_PROOF {
+        return Result::Err(SszError::ProofLength {
+            expected: helper_len,
+            actual: proof_len,
+        })
+    }
+
+    // 3. Sort helper indices in descending order (canonical Ethereum SSZ multiproof order).
+    var a: usize = 0
+    while a < helper_len {
+        var b: usize = a + 1
+        while b < helper_len {
+            if helpers[b] > helpers[a] {
+                let tmp = helpers[a]
+                helpers[a] = helpers[b]
+                helpers[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+
+    // 4. Populate active node table with leaves + helper proof chunks.
+    if leaf_count + proof_len > MAX_NODES {
+        return Result::Err(SszError::BufferOverflow)
+    }
+    var keys: [u64; MAX_NODES] = [0; MAX_NODES]
+    var vals: [Chunk<H>; MAX_NODES] = [Chunk<H>::zero(); MAX_NODES]
+    var active: usize = 0
+    var li: usize = 0
+    while li < leaf_count {
+        keys[active] = indices[li]
+        vals[active] = leaves[li]
+        active += 1
+        li += 1
+    }
+    var hi: usize = 0
+    while hi < proof_len {
+        keys[active] = helpers[hi]
+        vals[active] = proof[hi]
+        active += 1
+        hi += 1
+    }
+
+    // 5. Reduce bottom-up by repeatedly hashing the highest generalized index with its sibling.
+    while active > 0 {
+        var max_pos: usize = 0
+        var k: usize = 1
+        while k < active {
+            if keys[k] > keys[max_pos] {
+                max_pos = k
+            }
+            k += 1
+        }
+        let g = keys[max_pos]
+        if g == 1 {
+            return Result::Ok(vals[max_pos] == root)
+        }
+        let sib = g ^ 1
+        var sib_pos: usize = active
+        var s: usize = 0
+        while s < active {
+            if keys[s] == sib {
+                sib_pos = s
+                break
+            }
+            s += 1
+        }
+        if sib_pos == active {
+            return Result::Err(SszError::ProofIncomplete)
+        }
+        let parent_val = if (g & 1) == 1 {
+            Chunk<H>::hash_pair(vals[sib_pos], vals[max_pos])
+        } else {
+            Chunk<H>::hash_pair(vals[max_pos], vals[sib_pos])
+        }
+        // Replace `max_pos` with the parent and swap-remove `sib_pos`.
+        keys[max_pos] = g >> 1
+        vals[max_pos] = parent_val
+        active -= 1
+        if sib_pos < active {
+            keys[sib_pos] = keys[active]
+            vals[sib_pos] = vals[active]
+        }
+    }
+
+    Result::Err(SszError::ProofIncomplete)
+}
