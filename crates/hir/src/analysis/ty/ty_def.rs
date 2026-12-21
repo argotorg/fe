@@ -300,6 +300,14 @@ impl<'db> TyId<'db> {
         super::adt_def::ty_contains_compile_time_only(db, self)
     }
 
+    pub fn contains_root_only_provider(self, db: &'db dyn HirAnalysisDb) -> bool {
+        super::adt_def::ty_contains_root_only_provider(db, self)
+    }
+
+    pub fn contains_u64(self, db: &'db dyn HirAnalysisDb) -> bool {
+        super::adt_def::ty_contains_u64(db, self)
+    }
+
     /// Returns `true` if the type is a never type.
     pub fn is_never(self, db: &dyn HirAnalysisDb) -> bool {
         matches!(self.data(db), TyData::Never)
@@ -999,22 +1007,7 @@ impl<'db> TyId<'db> {
     /// Returns `true` if this type is the sealed compile-time root capability
     /// type `core::reflect::CompileTime`.
     pub fn is_core_compile_time_root(self, db: &'db dyn HirAnalysisDb) -> bool {
-        let ty = self.as_capability(db).map_or(self, |(_, inner)| inner);
-        let base = ty.base_ty(db);
-        let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
-            return false;
-        };
-        let adt_ref = adt.adt_ref(db);
-        let Some(name) = adt_ref.name(db) else {
-            return false;
-        };
-        if name.data(db) != "CompileTime" {
-            return false;
-        }
-
-        base.ingot(db)
-            .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
-            && adt_ref.scope().top_mod(db).name(db).data(db) == "reflect"
+        super::is_compile_time_root_provider_ty(db, self)
     }
 
     /// Returns `true` if this type is a canonical compile-time-only reflection

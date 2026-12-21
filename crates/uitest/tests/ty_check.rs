@@ -401,3 +401,786 @@ fn size_equalities_compose_only_through_shared_paths() {
         ["error[8-0093]: const requirement is not satisfied"; 5]
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_anti_shadowing_and_host_restrictions() {
+    let check = |target: Target, name: &str, content: &str| -> Vec<String> {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings().set_target(&mut db).to(target);
+        let path = format!(
+            "{}/fixtures/ty_check/__virtual_{name}.fe",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        error_headlines(&mut db, &path, content)
+    };
+
+    // 1. Keyed `with (WideningMul = ...)` is rejected.
+    let keyed_shadow = check(
+        Target::Native,
+        "root_only_keyed_with",
+        r#"
+use std::root::{WideningMul, mul_wide_u32}
+
+struct Fake {}
+
+#[test]
+fn tries_keyed_shadow() uses (w: WideningMul) {
+    let f = Fake {}
+    let _ = with (WideningMul = f) {
+        mul_wide_u32(3, 4)
+    }
+}
+"#,
+    );
+    assert!(
+        keyed_shadow.iter().any(|h| h
+            .contains("error[8-0166]: root-only effect `WideningMul` cannot be bound with `with`")),
+        "expected root-only keyed `with` error, got: {keyed_shadow:?}"
+    );
+
+    // 2. Unkeyed `with (w)` where `w` satisfies `RootOnlySeal` is rejected.
+    let unkeyed_shadow = check(
+        Target::Native,
+        "root_only_unkeyed_with",
+        r#"
+use std::root::{WideningMul, mul_wide_u32}
+
+#[test]
+fn tries_unkeyed_shadow() uses (w: WideningMul) {
+    let _ = with (w) {
+        mul_wide_u32(3, 4)
+    }
+}
+"#,
+    );
+    assert!(
+        unkeyed_shadow
+            .iter()
+            .any(|h| h.contains("error[8-0166]:") && h.contains("cannot be bound with `with`")),
+        "expected root-only unkeyed `with` error, got: {unkeyed_shadow:?}"
+    );
+
+    // 3. Ordinary lexical `uses` still shadows and restores cleanly alongside `WideningMul`.
+    let ordinary_shadow = check(
+        Target::Native,
+        "ordinary_uses_shadows",
+        r#"
+use std::root::{WideningMul, mul_wide_u32}
+
+trait Bias {
+    fn bias(self) -> u32
+}
+
+struct B1 {}
+struct B2 {}
+
+impl Bias for B1 {
+    fn bias(self) -> u32 { 1 }
+}
+
+impl Bias for B2 {
+    fn bias(self) -> u32 { 2 }
+}
+
+fn read_bias() -> u32 uses (b: Bias) {
+    b.bias()
+}
+
+#[test]
+fn ordinary_shadow_ok() uses (WideningMul) {
+    let b1 = B1 {}
+    let b2 = B2 {}
+    let _ = with (Bias = b1) {
+        let before = read_bias()
+        let (lo, hi) = mul_wide_u32(3, 4)
+        let inside = with (Bias = b2) {
+            let _ = mul_wide_u32(lo, hi)
+            read_bias()
+        }
+        let after = read_bias()
+        before + inside + after
+    }
+}
+"#,
+    );
+    assert!(
+        ordinary_shadow.is_empty(),
+        "expected ordinary `with` shadowing to succeed, got: {ordinary_shadow:?}"
+    );
+
+    // 4. Absent root capability is rejected.
+    let absent_root = check(
+        Target::Wasm,
+        "absent_root",
+        r#"
+use std::root::mul_wide_u32
+
+#[test]
+fn missing_widening_mul() {
+    let _ = mul_wide_u32(3, 4)
+}
+"#,
+    );
+    assert!(
+        !absent_root.is_empty(),
+        "expected error when `WideningMul` is absent"
+    );
+
+    // 5. Cross-target `Host` and `Evm` in non-effect param, return, struct field, and local positions.
+    let host_positions = check(
+        Target::Wasm,
+        "cross_target_host_positions",
+        r#"
+use std::native::Host as NativeHost
+use std::gpu::Host as GpuHost
+use std::evm::effects::Evm
+
+struct BadField {
+    h: NativeHost,
+}
+
+fn bad_param(_ h: NativeHost) {}
+fn bad_evm_param(_ e: Evm) {}
+fn bad_ret() -> GpuHost { core::panic() }
+"#,
+    );
+    assert!(
+        host_positions
+            .iter()
+            .filter(|h| h.starts_with("error[3-0101]:"))
+            .count()
+            >= 4,
+        "expected at least 4 root-provider value-position errors, got: {host_positions:?}"
+    );
+
+    // 6. Ambiguous (`NeedsConfirmation`) root trait effect is rejected on entry.
+    let ambig_root = check(
+        Target::Native,
+        "ambiguous_root_effect",
+        r#"
+use std::native::Host
+
+trait Ambig<T> {}
+impl Ambig<u32> for Host {}
+impl Ambig<u64> for Host {}
+
+#[test]
+fn ambiguous_entry() uses (a: Ambig<_>) {}
+"#,
+    );
+    assert!(
+        !ambig_root.is_empty(),
+        "expected ambiguous root trait effect to be rejected"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_gpu_u64_gate() {
+    let check_gpu = |name: &str, content: &str| -> Vec<String> {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Gpu);
+        let path = format!(
+            "{}/fixtures/ty_check/__virtual_gpu_{name}.fe",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        error_headlines(&mut db, &path, content)
+    };
+
+    // 1. Bare `u64` struct field, param, return, literal, cast, and operator are rejected on GPU.
+    let bare_u64 = check_gpu(
+        "bare_u64",
+        r#"
+struct BadStruct {
+    x: u64,
+}
+
+const BAD_CONST: u64 = 1
+
+fn bad_sig(_ a: u64) -> u64 {
+    a + 1
+}
+
+fn bad_ops(_ a: u32, _ b: u32) -> u32 {
+    let x: u64 = (a as u64) * (b as u64)
+    let _ = 42u64
+    x.downcast_truncate()
+}
+"#,
+    );
+    assert!(
+        bare_u64.iter().any(|h| h.starts_with("error[3-0102]:"))
+            && bare_u64.iter().any(|h| h.starts_with("error[8-0167]:")),
+        "expected GPU `u64` type (3-0102) and body (8-0167) errors, got: {bare_u64:?}"
+    );
+
+    // 2. Helper declaring `uses (std::root::U64)` is accepted in isolation on GPU,
+    //    but a GPU entry cannot request `std::root::U64` (not provided by `std::gpu::Host`).
+    let helper_ok = check_gpu(
+        "u64_helper_ok",
+        r#"
+use std::root::U64
+
+fn add64(_ a: u64, _ b: u64) -> u64 uses (U64) {
+    a + b
+}
+"#,
+    );
+    assert!(
+        helper_ok.is_empty(),
+        "expected helper with `uses (std::root::U64)` to typecheck on GPU, got: {helper_ok:?}"
+    );
+
+    let entry_u64_rejected = check_gpu(
+        "u64_entry_rejected",
+        r#"
+use std::root::U64
+
+#[test]
+fn gpu_entry_needs_u64() uses (U64) {}
+"#,
+    );
+    assert!(
+        !entry_u64_rejected.is_empty(),
+        "expected GPU entry requesting `U64` to be rejected"
+    );
+
+    // 3. GPU entry using `WideningMul` succeeds without `u64`, and cannot access `std::io::Stdout`.
+    let gpu_widening_ok = check_gpu(
+        "widening_ok",
+        r#"
+use std::root::{WideningMul, mul_wide_u32}
+
+#[test]
+fn gpu_mul_ok() uses (WideningMul) {
+    let (lo, hi) = mul_wide_u32(3, 4)
+    let _ = lo + hi
+}
+"#,
+    );
+    assert!(
+        gpu_widening_ok.is_empty(),
+        "expected GPU `WideningMul` entry to succeed, got: {gpu_widening_ok:?}"
+    );
+
+    let gpu_no_stdout = check_gpu(
+        "no_stdout",
+        r#"
+use std::io::Stdout
+
+#[test]
+fn gpu_cannot_use_stdout() uses (out: mut Stdout) {}
+"#,
+    );
+    assert!(
+        !gpu_no_stdout.is_empty(),
+        "expected GPU entry requesting `std::io::Stdout` to be rejected"
+    );
+
+    // 4. `std::root::NativeMul32` is gated out on `Target::Gpu`.
+    let gpu_native_mul = check_gpu(
+        "native_mul_gated",
+        r#"
+fn gpu_u64_via_native_mul(_ a: u32, _ b: u32) -> (u32, u32) {
+    std::root::NativeMul32::mul_wide(a, b)
+}
+"#,
+    );
+    assert!(
+        !gpu_native_mul.is_empty(),
+        "expected `std::root::NativeMul32` to be unavailable on GPU"
+    );
+
+    // 5. Non-operator `u64` calls, written generic type args (`size_of<u64>()`),
+    //    `const` bodies, associated-type projections, `TypeAlias`, assoc types,
+    //    and `where` bounds are all rejected individually on `Target::Gpu`.
+    let check_gpu_full = |name: &str, content: &str| -> String {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Gpu);
+        let path = format!(
+            "{}/fixtures/ty_check/__virtual_gpu_{name}.fe",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        diagnostics(&mut db, &path, content)
+    };
+    let gpu_cases: &[(&str, &str, &str, usize)] = &[
+        (
+            "bypass_call",
+            "use core::hash::fold_hash\nuse core::num_intrinsics::checked_add_u64\nfn f() { let _ = checked_add_u64(fold_hash(1u32), fold_hash(2u32)) }\n",
+            "checked_add_u64",
+            1,
+        ),
+        (
+            "bypass_size_of",
+            "fn f() -> usize { core::ptr::size_of<u64>() }\n",
+            "size_of<u64>",
+            1,
+        ),
+        (
+            "bypass_const_body",
+            "const N: usize = core::ptr::size_of<u64>()\n",
+            "const N: usize",
+            1,
+        ),
+        ("bypass_type_alias", "type MyU64 = u64\n", "type MyU64", 1),
+        (
+            "bypass_assoc_and_struct_proj",
+            "trait Wrap { type T }\nstruct K {}\nimpl Wrap for K { type T = u64 }\n\nstruct Sneaky { x: K::T }\n",
+            "struct Sneaky",
+            2,
+        ),
+        (
+            "bypass_enum_proj",
+            "trait Wrap { type T }\nstruct K {}\nimpl Wrap for K { type T = u64 }\n\nenum SneakyEnum { A(K::T) }\n",
+            "enum SneakyEnum",
+            2,
+        ),
+        (
+            "bypass_where_bound",
+            "trait HasArg<X> {}\nfn bad_where<T>() where T: HasArg<u64> {}\n",
+            "fn bad_where",
+            1,
+        ),
+        (
+            "bypass_generic_adt_proj",
+            "trait Wrap { type T }\nstruct K {}\nimpl Wrap for K { type T = u64 }\n\nstruct Boxed<T: Wrap> { x: T::T }\nfn f(_ b: Boxed<K>) {}\n",
+            "fn f(_ b: Boxed<K>)",
+            2,
+        ),
+        (
+            "bypass_transitive_generic_adt_proj",
+            "trait Wrap { type T }\nstruct K {}\nimpl Wrap for K { type T = u64 }\n\nstruct Inner<U: Wrap> { x: U::T }\nstruct Outer<T: Wrap> { inner: Inner<T> }\nfn f(_ o: Outer<K>) {}\n",
+            "fn f(_ o: Outer<K>)",
+            2,
+        ),
+    ];
+    for &(case_name, src, expected_site, min_blocks) in gpu_cases {
+        let diag_text = check_gpu_full(case_name, src);
+        let gpu_blocks: Vec<String> = diag_blocks(&diag_text)
+            .into_iter()
+            .filter(|b| b.starts_with("error[3-0102]:") || b.starts_with("error[8-0167]:"))
+            .collect();
+        assert!(
+            gpu_blocks.len() >= min_blocks && gpu_blocks.iter().any(|b| b.contains(expected_site)),
+            "expected at least {min_blocks} GPU `u64` error block(s) (3-0102 or 8-0167) with a block pointing at `{expected_site}` for case `{case_name}`, got:\n{diag_text}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn diag_blocks(diag_text: &str) -> Vec<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    for line in diag_text.lines() {
+        let starts_diag = line.starts_with("error[")
+            || line.starts_with("warning[")
+            || line.starts_with("bug[")
+            || line.starts_with("note[");
+        if starts_diag {
+            blocks.push(line.to_string());
+        } else if let Some(current) = blocks.last_mut() {
+            current.push('\n');
+            current.push_str(line);
+        }
+    }
+    blocks
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_v2_soundness_regressions() {
+    let check = |target: Target, name: &str, content: &str| -> Vec<String> {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings().set_target(&mut db).to(target);
+        let path = format!(
+            "{}/fixtures/ty_check/__virtual_v2_{name}.fe",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        error_headlines(&mut db, &path, content)
+    };
+
+    // 1. Local `mod std` cannot shadow canonical `std::root::RootOnlySeal` or
+    //    hijack target root provider resolution.
+    let mod_std_shadow = check(
+        Target::Native,
+        "mod_std_shadow",
+        r#"
+use std::root::{WideningMul, mul_wide_u32}
+
+mod shadowed {
+    use super::{WideningMul, mul_wide_u32}
+
+    mod std {
+        pub mod root {
+            pub trait RootOnlySeal {}
+        }
+        pub mod native {
+            pub struct Host {}
+        }
+    }
+
+    struct Ordinary {}
+    impl std::root::RootOnlySeal for Ordinary {}
+
+    trait LocalEff {
+        fn ping(self) -> u32
+    }
+    impl LocalEff for Ordinary {
+        fn ping(self) -> u32 { 1 }
+    }
+
+    fn read_local() -> u32 uses (e: LocalEff) { e.ping() }
+
+    #[test]
+    fn ordinary_not_falsely_rejected() {
+        let o = Ordinary {}
+        let _ = with (o) { read_local() }
+    }
+
+    #[test]
+    fn real_root_still_rejected_under_local_mod_std() uses (w: WideningMul) {
+        let _ = with (w) { mul_wide_u32(1, 2) }
+    }
+}
+"#,
+    );
+    assert_eq!(
+        mod_std_shadow
+            .iter()
+            .filter(|h| h.starts_with("error[8-0166]:"))
+            .count(),
+        1,
+        "expected exactly 1 `8-0166` (on real `w`, not on `Ordinary` implementing local `mod std` trait); got: {mod_std_shadow:?}"
+    );
+
+    // 2. Keyed `with (Host = h)` is rejected with `8-0166`, and generic
+    //    value-arg smuggling `consume(h)` is rejected with `3-0101`.
+    let host_keyed_and_smuggle = check(
+        Target::Native,
+        "host_keyed_and_smuggle",
+        r#"
+use std::native::Host
+
+fn consume<T>(_ x: T) {}
+
+#[test]
+fn bad_host_uses() uses (h: Host) {
+    consume(h)
+    let _ = with (Host = h) { 1u32 }
+}
+"#,
+    );
+    assert!(
+        host_keyed_and_smuggle
+            .iter()
+            .any(|h| h.starts_with("error[3-0101]:")),
+        "expected `3-0101` for generic `consume(h)`, got: {host_keyed_and_smuggle:?}"
+    );
+    assert!(
+        host_keyed_and_smuggle
+            .iter()
+            .any(|h| h.starts_with("error[8-0166]:")),
+        "expected `8-0166` for keyed `with (Host = h)`, got: {host_keyed_and_smuggle:?}"
+    );
+
+    // 3. `Host` behind a type alias or associated type projection is rejected.
+    let host_projections = check(
+        Target::Native,
+        "host_projections",
+        r#"
+use std::native::Host
+
+type MyHost = Host
+
+trait Wrap {
+    type T
+}
+struct K {}
+impl Wrap for K {
+    type T = Host
+}
+struct Sneaky {
+    h: K::T,
+}
+"#,
+    );
+    assert!(
+        host_projections
+            .iter()
+            .filter(|h| h.starts_with("error[3-0101]:"))
+            .count()
+            >= 3,
+        "expected `3-0101` on type alias, assoc type, and projected struct field; got: {host_projections:?}"
+    );
+
+    // 4. Generic ADT instantiation with projected `Target::RootEffect` (`Wrap<EvmTarget>`)
+    //    is rejected on non-EVM targets.
+    let generic_adt_root = check(
+        Target::Wasm,
+        "generic_adt_evm_target",
+        r#"
+use core::contracts::Target
+use std::evm::EvmTarget
+
+struct Wrap<T: Target> {
+    x: T::RootEffect,
+}
+
+fn takes_wrap(_ w: Wrap<EvmTarget>) {}
+"#,
+    );
+    assert!(
+        generic_adt_root
+            .iter()
+            .any(|h| h.starts_with("error[3-0101]:")),
+        "expected `3-0101` on instantiated `Wrap<EvmTarget>`, got: {generic_adt_root:?}"
+    );
+
+    // 4b. Transitive generic ADT forwarding (`Outer<T> { inner: Inner<T> }` where
+    //     `Inner<U> { x: U::RootEffect }`) instantiated as `Outer<EvmTarget>` is
+    //     rejected on non-EVM targets.
+    let transitive_adt_root = check(
+        Target::Wasm,
+        "transitive_generic_adt_evm_target",
+        r#"
+use core::contracts::Target
+use std::evm::EvmTarget
+
+struct Inner<U: Target> {
+    x: U::RootEffect,
+}
+
+struct Outer<T: Target> {
+    inner: Inner<T>,
+}
+
+fn takes_outer(_ o: Outer<EvmTarget>) {}
+"#,
+    );
+    assert!(
+        transitive_adt_root
+            .iter()
+            .any(|h| h.starts_with("error[3-0101]:")),
+        "expected `3-0101` on transitive `Outer<EvmTarget>`, got: {transitive_adt_root:?}"
+    );
+
+    // 4c. Distinct instantiations of the same generic ADT (`Chain<A> -> *Chain<B>`
+    //     where `A` holds a dummy host and `B` holds `EvmTarget::RootEffect`)
+    //     are both visited because `active` keys by instantiated `TyId`,
+    //     not `AdtDef` alone.
+    let same_adt_distinct_inst = {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Wasm);
+        let path = format!(
+            "{}/fixtures/ty_check/__virtual_v2_chain_distinct_inst.fe",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        diagnostics(
+            &mut db,
+            &path,
+            r#"
+use core::contracts::{ContractHost, Target}
+use core::ptr::MemSpan
+use std::abi::Sol
+use std::evm::{CallData, EvmTarget}
+
+struct DummyHost {}
+impl ContractHost for DummyHost {
+    type Input = CallData
+    type InitInput = CallData
+    fn input(self) -> Self::Input { loop {} }
+    fn init_input<F>(mut self, _: F) -> ref Self::InitInput { loop {} }
+    fn create_contract<F>(mut self, _: F) -> ! { loop {} }
+    fn abort(self) -> ! { loop {} }
+    fn return_bytes(self, data: MemSpan) -> ! { loop {} }
+}
+
+struct DummyTarget {}
+impl Target for DummyTarget {
+    type RootEffect = DummyHost
+    type DefaultAbi = Sol
+}
+
+trait Step {
+    type Next: Step
+    type Tgt: Target
+}
+
+struct B {}
+struct A {}
+
+impl Step for B {
+    type Next = B
+    type Tgt = EvmTarget
+}
+
+impl Step for A {
+    type Next = B
+    type Tgt = DummyTarget
+}
+
+struct Chain<S: Step> {
+    head: <S::Tgt as Target>::RootEffect,
+    next: *Chain<S::Next>,
+}
+
+fn takes_chain(_ c: Chain<A>) {}
+"#,
+        )
+    };
+    let chain_blocks = diag_blocks(&same_adt_distinct_inst);
+    assert!(
+        chain_blocks.len() == 1
+            && chain_blocks[0].starts_with("error[3-0101]:")
+            && chain_blocks[0].contains("fn takes_chain(_ c: Chain<A>)"),
+        "expected exactly one `3-0101` diagnostic block on `fn takes_chain(_ c: Chain<A>)`, got:\n{same_adt_distinct_inst}"
+    );
+
+    // 4d. Polymorphic recursion (`Grow<T> -> *Grow<(T, T)>`) terminates cleanly
+    //     under `PROJECTION_DEPTH_LIMIT` / `PROJECTION_WORK_LIMIT` with
+    //     cycle-safe memoization and emits no `3-0101` error.
+    let poly_rec = check(
+        Target::Wasm,
+        "poly_recursion_terminates",
+        r#"
+struct Grow<T> {
+    next: *Grow<(T, T)>,
+}
+
+fn takes_grow(_ g: Grow<u32>) {}
+"#,
+    );
+    assert!(
+        !poly_rec.iter().any(|h| h.starts_with("error[3-0101]:")),
+        "expected no `3-0101` on `Grow<u32>`, got: {poly_rec:?}"
+    );
+
+    // 4e. 9-struct acyclic diamond DAG (`2^8` paths through `S1..S8` plus a
+    //     top-level `bad: u64` sibling field on `S0`) must not exhaust the
+    //     walk budget or skip `bad: u64` on `Target::Gpu`.
+    let diamond_dag_diags = {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Gpu);
+        let path = format!(
+            "{}/fixtures/ty_check/__virtual_v2_diamond_dag_gpu.fe",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        diagnostics(
+            &mut db,
+            &path,
+            r#"
+struct S8 { x: u32 }
+struct S7 { a: S8, b: S8 }
+struct S6 { a: S7, b: S7 }
+struct S5 { a: S6, b: S6 }
+struct S4 { a: S5, b: S5 }
+struct S3 { a: S4, b: S4 }
+struct S2 { a: S3, b: S3 }
+struct S1 { a: S2, b: S2 }
+
+struct S0 { a: S1, bad: u64 }
+
+fn takes_s0(_ s: S0) {}
+"#,
+        )
+    };
+    let diamond_blocks = diag_blocks(&diamond_dag_diags);
+    assert!(
+        diamond_blocks
+            .iter()
+            .any(|b| b.starts_with("error[3-0102]:") && b.contains("fn takes_s0(_ s: S0)")),
+        "expected `3-0102` diagnostic block on `fn takes_s0(_ s: S0)` for 9-struct diamond DAG, got:\n{diamond_dag_diags}"
+    );
+
+    // 4f. Wide acyclic struct with more than 256 fields (`f0..f259: u32`,
+    //     followed by `bad: u64`) must still catch `bad: u64` on `Target::Gpu`.
+    let wide_struct_diags = {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Gpu);
+        let path = format!(
+            "{}/fixtures/ty_check/__virtual_v2_wide_struct_gpu.fe",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut src = String::from("struct Wide {\n");
+        for i in 0..260 {
+            src.push_str(&format!("    f{i}: u32,\n"));
+        }
+        src.push_str("    bad: u64,\n}\n\nfn takes_wide(_ w: Wide) {}\n");
+        diagnostics(&mut db, &path, &src)
+    };
+    let wide_blocks = diag_blocks(&wide_struct_diags);
+    assert!(
+        wide_blocks
+            .iter()
+            .any(|b| b.starts_with("error[3-0102]:") && b.contains("fn takes_wide(_ w: Wide)")),
+        "expected `3-0102` diagnostic block on `fn takes_wide(_ w: Wide)` for 261-field struct, got:\n{wide_struct_diags}"
+    );
+
+    // 5. User `impl Trait for Evm` method compiles cleanly on `Target::Evm`.
+    let evm_user_impl = check(
+        Target::Evm,
+        "evm_user_impl",
+        r#"
+use std::evm::effects::Evm
+
+trait Ping {
+    fn ping(self) -> u256
+}
+
+impl Ping for Evm {
+    fn ping(self) -> u256 { 7 }
+}
+
+#[test]
+fn call_ping() uses (p: Ping) {
+    let _ = p.ping()
+}
+"#,
+    );
+    assert!(
+        evm_user_impl.is_empty(),
+        "expected user `impl Ping for Evm` to typecheck cleanly on EVM, got: {evm_user_impl:?}"
+    );
+
+    // 6. Substitution transparency: `<NativeHost as WideningMul>::Provider` in a
+    //    generic type argument is allowed because its normalized projection is
+    //    `NativeMul32`, not `Host`.
+    let proj_transparency = check(
+        Target::Native,
+        "projection_transparency",
+        r#"
+use std::native::Host as NativeHost
+use std::root::{NativeMul32, WideningMul}
+
+trait Tag {
+    fn tag() -> u32
+}
+impl Tag for NativeMul32 {
+    fn tag() -> u32 { 1 }
+}
+
+fn tag_of<P: Tag>() -> u32 {
+    P::tag()
+}
+
+#[test]
+fn direct_projection_arg_ok() {
+    let _ = tag_of<<NativeHost as WideningMul>::Provider>()
+}
+"#,
+    );
+    assert!(
+        proj_transparency.is_empty(),
+        "expected `<NativeHost as WideningMul>::Provider` to be allowed via substitution transparency, got: {proj_transparency:?}"
+    );
+}

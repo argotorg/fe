@@ -319,14 +319,26 @@ impl<'db> EffectEnv<'db> {
         self.current_frame_mut().unkeyed.push(binding);
     }
 
+    fn query_is_root_only(&self, db: &'db dyn HirAnalysisDb, query: &EffectQuery<'db>) -> bool {
+        match &query.key {
+            EffectPatternKey::Trait(trait_key) => {
+                crate::analysis::ty::is_root_only_trait(db, trait_key.def)
+            }
+            EffectPatternKey::Type(type_key) => {
+                crate::analysis::ty::is_restricted_root_provider_ty(db, type_key.carrier)
+            }
+        }
+    }
+
     pub fn lookup_effect_frames(
         &self,
         query: &EffectQuery<'db>,
         tc: &mut TyChecker<'db>,
     ) -> Vec<FrameLookupResult<'db>> {
+        let root_only = self.query_is_root_only(tc.db, query);
         match query.mode {
-            EffectQueryMode::Precise => self.lookup_precise(query, tc),
-            EffectQueryMode::FamilyFallback => self.lookup_family_fallback(query, tc),
+            EffectQueryMode::Precise => self.lookup_precise(query, tc, root_only),
+            EffectQueryMode::FamilyFallback => self.lookup_family_fallback(query, tc, root_only),
         }
     }
 
@@ -334,14 +346,20 @@ impl<'db> EffectEnv<'db> {
         &self,
         query: &EffectQuery<'db>,
         tc: &mut TyChecker<'db>,
+        root_only: bool,
     ) -> Vec<FrameLookupResult<'db>> {
         debug_assert!(
             !query_contains_unresolved_inference(tc.db, &query.key)
                 && !contains_projection_or_invalid_query_state(tc.db, &query.key),
             "precise effect lookup requires a fully resolved query",
         );
+        let frames = if root_only {
+            &self.frames[..1]
+        } else {
+            &self.frames[..]
+        };
         let mut out = Vec::new();
-        for frame in self.frames.iter().rev() {
+        for frame in frames.iter().rev() {
             let (entries, blocked_by_barrier) = frame.match_keyed(query, tc);
             if !entries.is_empty() || blocked_by_barrier {
                 out.push(FrameLookupResult::KeyedMatched {
@@ -367,9 +385,15 @@ impl<'db> EffectEnv<'db> {
         &self,
         query: &EffectQuery<'db>,
         tc: &mut TyChecker<'db>,
+        root_only: bool,
     ) -> Vec<FrameLookupResult<'db>> {
+        let frames = if root_only {
+            &self.frames[..1]
+        } else {
+            &self.frames[..]
+        };
         let mut out = Vec::new();
-        for frame in self.frames.iter().rev() {
+        for frame in frames.iter().rev() {
             let (entries, _) = frame.match_keyed(query, tc);
             let providers = frame.unkeyed.clone();
             if !entries.is_empty() || !providers.is_empty() {

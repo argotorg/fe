@@ -124,6 +124,9 @@ impl BuildBackend {
             Target::Wasm => {
                 Err("`target = \"wasm\"` in `fe.toml` requires the `wasm` feature".to_string())
             }
+            Target::Gpu => {
+                Err("`target = \"gpu\"` has no codegen backend yet; use `fe check`".to_string())
+            }
         }
     }
 

@@ -219,7 +219,17 @@ pub fn check_const_body<'db>(
         );
         if errors.is_empty() {
             diags.extend(
-                const_type_diag(db, const_.span().ty().into(), const_.ty(db)).map(Into::into),
+                const_type_diag(
+                    db,
+                    const_.span().ty().into(),
+                    normalize_ty(
+                        db,
+                        const_.ty(db),
+                        const_.scope(),
+                        PredicateListId::empty_list(db),
+                    ),
+                )
+                .map(Into::into),
             );
         }
         diags.extend(errors.into_iter().map(Into::into));
@@ -254,6 +264,25 @@ pub(crate) fn const_type_diag<'db>(
             }
             .into(),
         );
+    }
+    if ty.contains_root_only_provider(db) {
+        return Some(
+            TyLowerDiag::RootEffectTypeInValuePosition {
+                span,
+                ty,
+                position: "the type of a `const`",
+            }
+            .into(),
+        );
+    }
+    if crate::analysis::ty::active_gated_prim_spec(db, crate::analysis::ty::ty_def::PrimTy::U64)
+        .is_some()
+        && !span.top_mod(db).is_some_and(|top_mod| {
+            crate::analysis::ty::ingot_exempt_from_target_prim_gate(top_mod.ingot(db).kind(db))
+        })
+        && ty.contains_u64(db)
+    {
+        return Some(TyLowerDiag::GpuU64RequiresCapability { span }.into());
     }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
         return Some(
@@ -1961,6 +1990,24 @@ impl<'db> TyChecker<'db> {
                         }));
                         continue;
                     }
+                    if ty.contains_root_only_provider(self.db) {
+                        self.push_diag(TyDiagCollection::from(
+                            TyLowerDiag::RootEffectTypeInValuePosition {
+                                span,
+                                ty,
+                                position: "a contract `init` parameter",
+                            },
+                        ));
+                        continue;
+                    }
+                    if !crate::analysis::ty::scope_has_u64_capability(self.db, scope)
+                        && ty.contains_u64(self.db)
+                    {
+                        self.push_diag(TyDiagCollection::from(
+                            TyLowerDiag::GpuU64RequiresCapability { span },
+                        ));
+                        continue;
+                    }
                     let source = normalize_ty(
                         self.db,
                         lower_hir_ty_deferred(self.db, hir_ty, scope, assumptions),
@@ -2071,7 +2118,7 @@ impl<'db> TyChecker<'db> {
                 self.push_diag(diag);
             } else if let Some(root_ty) = root_ty {
                 let provided = match key {
-                    ResolvedEffectKey::Trait(schema) => !matches!(
+                    ResolvedEffectKey::Trait(schema) => matches!(
                         is_goal_satisfiable(
                             self.db,
                             TraitSolveCx::new(self.db, const_.scope()),
@@ -2081,7 +2128,7 @@ impl<'db> TyChecker<'db> {
                                 root_ty,
                             ),
                         ),
-                        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                        GoalSatisfiability::Satisfied(_)
                     ),
                     ResolvedEffectKey::Type(schema) => {
                         normalize_ty(
@@ -2166,7 +2213,7 @@ impl<'db> TyChecker<'db> {
                 // only as its own type: on a native target, `Host` is no
                 // `Evm`.
                 let provided = match key {
-                    ResolvedEffectKey::Trait(schema) => !matches!(
+                    ResolvedEffectKey::Trait(schema) => matches!(
                         is_goal_satisfiable(
                             self.db,
                             TraitSolveCx::new(self.db, func.scope()),
@@ -2176,7 +2223,7 @@ impl<'db> TyChecker<'db> {
                                 root_ty
                             ),
                         ),
-                        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                        GoalSatisfiability::Satisfied(_)
                     ),
                     ResolvedEffectKey::Type(schema) => {
                         normalize_ty(
@@ -2290,13 +2337,13 @@ impl<'db> TyChecker<'db> {
                             schema.into_trait_inst(self.db),
                             root_effect_ty,
                         );
-                        if matches!(
+                        if !matches!(
                             is_goal_satisfiable(
                                 self.db,
                                 TraitSolveCx::new(self.db, contract.scope()),
                                 trait_req
                             ),
-                            GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                            GoalSatisfiability::Satisfied(_)
                         ) {
                             self.push_diag(BodyDiag::ContractRootEffectTraitNotImplemented {
                                 owner,
@@ -8563,7 +8610,158 @@ impl<'db> TyCheckerFinalizer<'db> {
         self.check_written_tys();
         self.check_unknown_types();
         self.check_path_bounds();
+        self.check_root_provider_locals();
+        self.check_gpu_u64_uses();
         (self.diags, self.body)
+    }
+
+    /// Rejects local variable bindings and non-effect value expressions (such
+    /// as generic call arguments or composite literals) whose type contains a
+    /// restricted target root provider (`std::{native,wasm,gpu}::Host`, or
+    /// `std::evm::effects::Evm` on non-EVM targets).
+    fn check_root_provider_locals(&mut self) {
+        let Some(body) = self.body.body() else {
+            return;
+        };
+        let db = self.db;
+        let scope = body.scope();
+        let assumptions = self.assumptions;
+        for (pat_id, pat_partial) in body.pats(db).iter() {
+            if !pat_partial.is_present() {
+                continue;
+            }
+            let ty = normalize_ty(db, self.body.pat_ty(db, pat_id), scope, assumptions);
+            if ty.contains_root_only_provider(db) {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: pat_id.span(body).into(),
+                        ty,
+                        position: "a local variable",
+                    })
+                    .into(),
+                );
+            }
+        }
+        if crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+            return;
+        }
+        for (_, expr_partial) in body.exprs(db).iter() {
+            let Partial::Present(expr) = expr_partial else {
+                continue;
+            };
+            match expr {
+                Expr::Call(_, args) | Expr::MethodCall(_, _, _, args) => {
+                    for arg in args {
+                        let ty =
+                            normalize_ty(db, self.body.expr_ty(db, arg.expr), scope, assumptions);
+                        if ty.contains_root_only_provider(db) {
+                            self.diags.push(
+                                TyDiagCollection::from(
+                                    TyLowerDiag::RootEffectTypeInValuePosition {
+                                        span: arg.expr.span(body).into(),
+                                        ty,
+                                        position: "a function argument",
+                                    },
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+                Expr::Tuple(elems) | Expr::Array(elems) => {
+                    for &elem in elems {
+                        let ty = normalize_ty(db, self.body.expr_ty(db, elem), scope, assumptions);
+                        if ty.contains_root_only_provider(db) {
+                            self.diags.push(
+                                TyDiagCollection::from(
+                                    TyLowerDiag::RootEffectTypeInValuePosition {
+                                        span: elem.span(body).into(),
+                                        ty,
+                                        position: "a value expression",
+                                    },
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+                Expr::RecordInit(_, fields) => {
+                    for field in fields {
+                        let ty =
+                            normalize_ty(db, self.body.expr_ty(db, field.expr), scope, assumptions);
+                        if ty.contains_root_only_provider(db) {
+                            self.diags.push(
+                                TyDiagCollection::from(
+                                    TyLowerDiag::RootEffectTypeInValuePosition {
+                                        span: field.expr.span(body).into(),
+                                        ty,
+                                        position: "a field initializer",
+                                    },
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// On `Target::Gpu`, rejects bare `u64` across all expressions and pattern
+    /// bindings unless the enclosing function declares `std::root::U64`.
+    fn check_gpu_u64_uses(&mut self) {
+        let Some(body) = self.body.body() else {
+            return;
+        };
+        if crate::analysis::ty::scope_has_u64_capability(self.db, body.scope()) {
+            return;
+        }
+        let db = self.db;
+        let scope = body.scope();
+        let assumptions = self.assumptions;
+        for (expr_id, expr_partial) in body.exprs(db).iter() {
+            let Partial::Present(expr) = expr_partial else {
+                continue;
+            };
+            let expr_ty = normalize_ty(db, self.body.expr_ty(db, expr_id), scope, assumptions);
+            let is_disallowed_u64 = expr_ty.contains_u64(db)
+                || match expr {
+                    Expr::Cast(inner, _) | Expr::Un(inner, _) => {
+                        normalize_ty(db, self.body.expr_ty(db, *inner), scope, assumptions)
+                            .contains_u64(db)
+                    }
+                    Expr::Bin(lhs, rhs, _) | Expr::AugAssign(lhs, rhs, _) => {
+                        normalize_ty(db, self.body.expr_ty(db, *lhs), scope, assumptions)
+                            .contains_u64(db)
+                            || normalize_ty(db, self.body.expr_ty(db, *rhs), scope, assumptions)
+                                .contains_u64(db)
+                    }
+                    _ => false,
+                };
+            if is_disallowed_u64 {
+                self.diags.push(
+                    BodyDiag::GpuU64RequiresCapability {
+                        primary: expr_id.span(body).into(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        for (pat_id, pat_partial) in body.pats(db).iter() {
+            if !pat_partial.is_present() {
+                continue;
+            }
+            let pat_ty = normalize_ty(db, self.body.pat_ty(db, pat_id), scope, assumptions);
+            if pat_ty.contains_u64(db) {
+                self.diags.push(
+                    BodyDiag::GpuU64RequiresCapability {
+                        primary: pat_id.span(body).into(),
+                    }
+                    .into(),
+                );
+            }
+        }
     }
 
     /// Checks the well-formedness of each type written in the body where it is
@@ -8597,6 +8795,66 @@ impl<'db> TyCheckerFinalizer<'db> {
                     }
                 }
                 self.diags.push(diag.into());
+            }
+        }
+        // Check written type annotations and explicit generic type arguments
+        // inside the body (e.g. `size_of<u64>()`, `Option::<u64>::None`,
+        // `size_of<Host>()`, and const bodies). Entries nested inside an
+        // enclosing projection (such as `NativeHost` in
+        // `<NativeHost as WideningMul>::Provider`) are skipped so substitution
+        // transparency holds on the normalized projection result.
+        let mut enclosed_by_projection = vec![false; entries.len()];
+        let mut raw_tys: Vec<Option<TyId<'db>>> = vec![None; entries.len()];
+        for (idx, entry) in entries.iter().enumerate() {
+            let const_requirements::WrittenEntry::Type(written) = entry else {
+                continue;
+            };
+            if written.ty_span.is_none() {
+                continue;
+            }
+            let raw = written.lower_in_position(db, assumptions);
+            if raw.has_projection(db) {
+                for slot in &mut enclosed_by_projection[written.nested_from..idx] {
+                    *slot = true;
+                }
+            }
+            raw_tys[idx] = Some(raw);
+        }
+        for (idx, entry) in entries.iter().enumerate() {
+            if enclosed_by_projection[idx] {
+                continue;
+            }
+            let const_requirements::WrittenEntry::Type(written) = entry else {
+                continue;
+            };
+            let Some(raw) = raw_tys[idx] else {
+                continue;
+            };
+            let ty = normalize_ty(db, raw, written.scope, assumptions);
+            if ty.has_invalid(db) {
+                continue;
+            }
+            if !crate::analysis::ty::scope_has_u64_capability(db, written.scope)
+                && ty.contains_u64(db)
+            {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability {
+                        span: written.span.clone(),
+                    })
+                    .into(),
+                );
+            }
+            if !crate::analysis::ty::is_builtin_ingot(written.scope.ingot(db).kind(db))
+                && ty.contains_root_only_provider(db)
+            {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: written.span.clone(),
+                        ty,
+                        position: "a type annotation or argument",
+                    })
+                    .into(),
+                );
             }
         }
         // Normalization resolves a projection without proving its trait

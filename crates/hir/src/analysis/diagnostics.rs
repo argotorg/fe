@@ -1779,6 +1779,22 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::RootEffectTypeInValuePosition { span, ty, position } => primary_diag(
+                Severity::Error,
+                format!("`{}` is a target root provider type", ty.pretty_print(db)),
+                format!("a target root provider type cannot be {position}"),
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::GpuU64RequiresCapability { span } => primary_diag(
+                Severity::Error,
+                "`u64` is not available on the `gpu` target without `std::root::U64`".to_string(),
+                "bare `u64` requires the `std::root::U64` root capability on `gpu`".to_string(),
+                span.resolve(db),
+                error_code,
+            ),
+
             Self::StateOnlyValue {
                 span,
                 ty,
@@ -4021,6 +4037,37 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             "`{given_ty}` does not implement `{trait_str}` for effect `{key_str}`"
                         ), primary.resolve(db), error_code)
             }
+
+            Self::WithRootOnlyEffect {
+                primary,
+                key,
+                given,
+            } => {
+                let given_ty = given.pretty_print(db);
+                let (message, label) = if let Some(key) = key {
+                    let key_str = key.pretty_print(db);
+                    (
+                        format!("root-only effect `{key_str}` cannot be bound with `with`"),
+                        format!("`{key_str}` is supplied only by the target root"),
+                    )
+                } else {
+                    (
+                        format!(
+                            "provider `{given_ty}` implements a root-only effect and cannot be bound with `with`"
+                        ),
+                        format!("`{given_ty}` cannot shadow root-only target capabilities"),
+                    )
+                };
+                primary_diag(severity, message, label, primary.resolve(db), error_code)
+            }
+
+            Self::GpuU64RequiresCapability { primary } => primary_diag(
+                severity,
+                "`u64` is not available on the `gpu` target without `std::root::U64`".to_string(),
+                "bare `u64` requires the `std::root::U64` root capability on `gpu`".to_string(),
+                primary.resolve(db),
+                error_code,
+            ),
 
             Self::DuplicateWithKey {
                 primary,

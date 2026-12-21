@@ -98,10 +98,13 @@ fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::C
                     trait_inst.assoc_type_bindings(db).clone(),
                     trait_inst.mode(db),
                 );
-                if !crate::analysis::ty::trait_resolution::goal_holds(
-                    db,
-                    TraitSolveCx::new(db, const_.scope()),
-                    goal,
+                if !matches!(
+                    crate::analysis::ty::trait_resolution::is_goal_satisfiable(
+                        db,
+                        TraitSolveCx::new(db, const_.scope()),
+                        goal,
+                    ),
+                    crate::analysis::ty::trait_resolution::GoalSatisfiability::Satisfied(_)
                 ) {
                     return false;
                 }
