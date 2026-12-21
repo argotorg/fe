@@ -1,0 +1,186 @@
+use core::actor::Request
+use core::marker::Copy
+use core::meta::{
+    Code, DiagSite, Expr, Generate, Ident, Item, ParamBinding, append, bind_param,
+    construct_variant, empty, fail, ident_eq, ident_of, init,
+}
+use core::reflect::{
+    AttrValueKind, Reflect, TypeKind, attr_arg_count, attr_name, attr_value_kind, field_ty,
+    is_tuple_variant, kind_of, variant, variant_attr, variant_attr_count, variant_count,
+    variant_field, variant_field_count,
+}
+
+/// Marker trait for a finite disjoint sum of `Request` types.
+///
+/// Note on sealing: until first-class sealed traits land, `impl Member<P> for M`
+/// can still be written manually in the defining ingot of `P` or `M`. Use
+/// `ProtocolItems<P>` as the canonical generator.
+pub trait Protocol {
+    type Value
+}
+
+/// Proof that request type `Self` belongs to protocol `P` with injection `inject`.
+pub trait Member<P: Protocol>: Request {
+    fn inject(_ m: own Self) -> P::Value
+}
+
+/// Returns `true` if enum variant `v` carries a bare `#[compose]` attribute.
+/// Rejects `#[compose(...)]` or `#[compose = ...]` with a diagnostic on `v`.
+pub fn variant_has_compose(_ v: core::reflect::Variant) -> bool uses (Reflect) {
+    let compose_id = ident_of([99, 111, 109, 112, 111, 115, 101]) // "compose"
+    let ac = variant_attr_count(v)
+    var i: usize = 0
+    while i < ac {
+        let a = variant_attr(v, i)
+        if ident_eq(attr_name(a), compose_id) {
+            if attr_arg_count(a) != 0 || attr_value_kind(a) != AttrValueKind::None {
+                fail(
+                    DiagSite::Variant(v),
+                    [
+                        35, 91, 99, 111, 109, 112, 111, 115, 101, 93, 32, 100, 111, 101, 115, 32,
+                        110, 111, 116, 32, 97, 99, 99, 101, 112, 116, 32, 97, 114, 103, 117, 109,
+                        101, 110, 116, 115,
+                    ], // "#[compose] does not accept arguments"
+                )
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Validates that `ty` is an enum whose variants are single-payload tuple variants.
+pub fn validate_protocol_enum(_ ty: Type) uses (Reflect) {
+    if kind_of(ty) != TypeKind::Enum {
+        fail(
+            DiagSite::Type(ty),
+            [
+                112, 114, 111, 116, 111, 99, 111, 108, 32, 109, 117, 115, 116, 32, 98, 101, 32,
+                97, 110, 32, 101, 110, 117, 109,
+            ], // "protocol must be an enum"
+        )
+    }
+    let vc = variant_count(ty)
+    var i: usize = 0
+    while i < vc {
+        let v = variant(ty, i)
+        if !is_tuple_variant(v) || variant_field_count(v) != 1 {
+            fail(
+                DiagSite::Variant(v),
+                [
+                    112, 114, 111, 116, 111, 99, 111, 108, 32, 118, 97, 114, 105, 97, 110, 116,
+                    32, 109, 117, 115, 116, 32, 104, 97, 118, 101, 32, 49, 32, 116, 117, 112,
+                    108, 101, 32, 102, 105, 101, 108, 100,
+                ], // "protocol variant must have 1 tuple field"
+            )
+        }
+        i += 1
+    }
+}
+
+/// Validates a `#[compose]` child protocol enum and rejects nested `#[compose]`
+/// beyond 2 levels with a diagnostic on the offending inner variant.
+pub fn validate_composed_protocol(_ ty: Type) uses (Reflect) {
+    validate_protocol_enum(ty)
+    let svc = variant_count(ty)
+    var j: usize = 0
+    while j < svc {
+        let sv = variant(ty, j)
+        if variant_has_compose(sv) {
+            fail(
+                DiagSite::Variant(sv),
+                [
+                    110, 101, 115, 116, 101, 100, 32, 35, 91, 99, 111, 109, 112, 111, 115, 101,
+                    93, 32, 98, 101, 121, 111, 110, 100, 32, 50, 32, 108, 101, 118, 101, 108, 115,
+                    32, 105, 115, 32, 110, 111, 116, 32, 115, 117, 112, 112, 111, 114, 116, 101,
+                    100,
+                ], // "nested #[compose] beyond 2 levels is not supported"
+            )
+        }
+        j += 1
+    }
+}
+
+fn emit_member_impls(
+    _ proto_name: Ident,
+    _ root_ty: Type,
+    _ cur_ty: Type,
+) -> Code<Item> uses (Reflect) {
+    validate_protocol_enum(cur_ty)
+    var items: Code<Item> = empty<Item>()
+    let vc = variant_count(cur_ty)
+    var i: usize = 0
+    while i < vc {
+        let v = variant(cur_ty, i)
+        let payload_ty = field_ty(variant_field(v, 0))
+        if variant_has_compose(v) {
+            // Nested protocol composition (up to 2 levels via explicit #[compose]).
+            validate_composed_protocol(payload_ty)
+            let svc = variant_count(payload_ty)
+            var j: usize = 0
+            while j < svc {
+                let sv = variant(payload_ty, j)
+                let leaf_ty = field_ty(variant_field(sv, 0))
+                let member_impl: Code<Item> = bind_param<Item>(ident_of([109]), |mb: ParamBinding| {
+                    let mp = mb.pattern()
+                    let mv = mb.value()
+                    let inner_ctor: Code<Expr> = construct_variant(sv, init(mv))
+                    let outer_ctor: Code<Expr> = construct_variant(v, init(inner_ctor))
+                    quote {
+                        impl Member<${proto_name}> for ${leaf_ty} {
+                            fn inject(_ m: own Self) -> ${root_ty} {
+                                let ${mp} = m
+                                ${outer_ctor}
+                            }
+                        }
+                    }
+                })
+                items = append<Item>(items, member_impl)
+                j += 1
+            }
+        } else {
+            let member_impl: Code<Item> = bind_param<Item>(ident_of([109]), |mb: ParamBinding| {
+                let mp = mb.pattern()
+                let mv = mb.value()
+                let ctor: Code<Expr> = construct_variant(v, init(mv))
+                quote {
+                    impl Member<${proto_name}> for ${payload_ty} {
+                        fn inject(_ m: own Self) -> ${root_ty} {
+                            let ${mp} = m
+                            ${ctor}
+                        }
+                    }
+                }
+            })
+            items = append<Item>(items, member_impl)
+        }
+        i += 1
+    }
+    items
+}
+
+/// Module generator emitting `pub struct Proto {}`, `impl Protocol for Proto`,
+/// and flattened `impl Member<Proto> for M` for every leaf request in `P`
+/// (including `#[compose]` sub-protocols). Duplicate members are rejected by
+/// trait coherence (`5-0001`).
+pub struct ProtocolItems<P> {}
+
+impl<P> Copy for ProtocolItems<P> {}
+
+impl<P> Generate for ProtocolItems<P> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let p_ty: Type = P
+        let proto_name: Ident = ident_of([80, 114, 111, 116, 111]) // "Proto"
+        validate_protocol_enum(p_ty)
+        let proto_impl: Code<Item> = quote {
+            pub struct ${proto_name} {}
+            impl Copy for ${proto_name} {}
+            impl Protocol for ${proto_name} {
+                type Value = ${p_ty}
+            }
+        }
+        let members = emit_member_impls(proto_name, p_ty, p_ty)
+        append<Item>(proto_impl, members)
+    }
+}

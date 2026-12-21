@@ -1,0 +1,628 @@
+use core::abi::{AbiSize, ByteInput, ByteSource, Decode, Encode}
+use core::actor::{Handles, Request}
+use core::codec::{BoundedSink, ByteCursor, ByteSeq, ByteSink, write_le_u32}
+use core::marker::Copy
+use core::message::MsgVariant
+use core::num::IntDowncast
+use core::result::Result
+use ingot::direct::{Direct, Send}
+use ingot::protocol::{Member, Protocol, ProtocolItems}
+use ingot::serve::{ReplyTo, Serve, ServeDerive}
+use ingot::sol::{Fallback, Inert, Outcome, SolEntry, SolEntryItems}
+use ingot::ssz::{
+    SszEntry, SszEntryItems, SszFallback, SszInert, SszOutcome, SszWire, encode_ssz_request,
+}
+use ssz::basic::{SszDecode, SszEncode, SszLayout, decode_from}
+use ssz::derive::{SszDecodeDerive, SszEncodeDerive, SszLayoutDerive}
+use std::abi::{Sol, sol}
+use std::evm::effects::encode_msg_calldata
+
+// Pure byte-array ByteSource for target-neutral SolEntry tests (Native, Wasm, EVM).
+pub struct SliceInput<const N: usize> {
+    pub bytes: [u8; N],
+    pub len: usize,
+}
+
+impl<const N: usize> Copy for SliceInput<N> {}
+
+impl<const N: usize> ByteSource for SliceInput<N> {
+    fn size(self) -> u64 {
+        self.len.downcast_truncate()
+    }
+
+    fn byte_at(self, _ byte_offset: u256) -> u8 {
+        let idx: usize = byte_offset.downcast_truncate()
+        if idx < self.len { self.bytes[idx] } else { 0 }
+    }
+
+    fn word_at(self, _ byte_offset: u256) -> u256 {
+        let base: usize = byte_offset.downcast_truncate()
+        var word: u256 = 0
+        var i: usize = 0
+        while i < 32 {
+            let b: u8 = if base + i < self.len {
+                self.bytes[base + i]
+            } else {
+                0
+            }
+            word = (word << 8) | (b as u256)
+            i += 1
+        }
+        word
+    }
+
+    unsafe fn copy_to_memory(self, dest: *u8, src_offset: u256, len: u256) {
+        let start: usize = src_offset.downcast_truncate()
+        let count: usize = len.downcast_truncate()
+        let span = mut core::ptr::MemSpan::from_raw_parts(ptr: dest, len: count)
+        var i: usize = 0
+        while i < count {
+            let b: u8 = if start + i < self.len {
+                self.bytes[start + i]
+            } else {
+                0
+            }
+            span.set(i, b)
+            i += 1
+        }
+    }
+}
+
+// ============================================================================
+// 1. Wire-free Request + non-Copy own-move + shared Reply type
+// ============================================================================
+
+pub struct NonCopyTicket {
+    pub value: u32,
+}
+
+pub struct Blur {
+    pub ticket: NonCopyTicket,
+}
+impl Request for Blur {
+    type Reply = u32
+}
+
+pub struct Threshold {
+    pub cutoff: u32,
+}
+impl Request for Threshold {
+    type Reply = u32
+}
+
+pub enum ImageCmd {
+    Blur(Blur),
+    Threshold(Threshold),
+}
+
+pub mod image_proto with (ProtocolItems<ImageCmd>)
+
+pub struct ImageActor {
+    pub factor: u32,
+}
+
+impl Handles<Blur> for ImageActor {
+    uses E = ()
+
+    fn handle(mut self, _ message: own Blur) -> u32 {
+        let Blur { ticket } = message
+        ticket.value * self.factor
+    }
+}
+
+impl Handles<Threshold> for ImageActor {
+    uses E = ()
+
+    fn handle(mut self, _ message: own Threshold) -> u32 {
+        message.cutoff + self.factor
+    }
+}
+
+pub struct ImageSink {
+    pub expected_blur: u32,
+    pub expected_thresh: u32,
+}
+
+impl ReplyTo<Blur> for ImageSink {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.expected_blur)
+    }
+}
+
+impl ReplyTo<Threshold> for ImageSink {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.expected_thresh)
+    }
+}
+
+impl Serve<ImageActor, ImageSink> for ImageCmd with (ServeDerive)
+
+// Empty protocol
+pub enum EmptyProto {}
+pub mod empty_proto with (ProtocolItems<EmptyProto>)
+impl Serve<ImageActor, ImageSink> for EmptyProto with (ServeDerive)
+impl SolEntry<ImageActor, Inert> for EmptyProto with (SolEntryItems)
+impl SszEntry<ImageActor, SszInert> for EmptyProto with (SszEntryItems)
+
+#[test]
+fn test_wire_free_non_copy_serve_and_distinct_reply_to() {
+    var actor = ImageActor { factor: 3 }
+    let cmd1: ImageCmd = <Blur as Member<image_proto::Proto>>::inject(Blur {
+        ticket: NonCopyTicket { value: 7 },
+    })
+    cmd1.serve(
+        mut actor,
+        ImageSink {
+            expected_blur: 21,
+            expected_thresh: 0,
+        },
+    )
+
+    let cmd2: ImageCmd = <Threshold as Member<image_proto::Proto>>::inject(Threshold { cutoff: 10 })
+    cmd2.serve(
+        mut actor,
+        ImageSink {
+            expected_blur: 0,
+            expected_thresh: 13,
+        },
+    )
+
+    // Direct handle
+    var d = Direct {
+        actor: ImageActor { factor: 5 },
+    }
+    assert!(d.send(Threshold { cutoff: 4 }) == 9)
+}
+
+// ============================================================================
+// 2. Multi-wire SolEntry + SszEntry + shared effect row + #[compose]
+// ============================================================================
+
+pub struct CounterState {
+    pub count: u32,
+}
+
+msg CounterMsg {
+    #[selector = sol("add(uint32)")]
+    Add { delta: u32 } -> u32,
+
+    #[selector = sol("get()")]
+    Get {} -> u32,
+}
+
+impl Copy for CounterMsg::Add {}
+impl SszLayout for CounterMsg::Add with (SszLayoutDerive)
+impl SszEncode for CounterMsg::Add with (SszEncodeDerive)
+impl SszDecode for CounterMsg::Add with (SszDecodeDerive)
+impl SszWire for CounterMsg::Add {
+    const SELECTOR: u32 = 0x01020304
+}
+
+impl Copy for CounterMsg::Get {}
+impl SszLayout for CounterMsg::Get {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = 0
+}
+impl SszEncode for CounterMsg::Get {
+    fn encoded_len(self) -> usize { 0 }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<ssz::error::SszError, K> {
+        Result::Ok(sink)
+    }
+}
+impl SszDecode for CounterMsg::Get {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<ssz::error::SszError, Self> {
+        match cursor.finish() {
+            Result::Ok(()) => Result::Ok(CounterMsg::Get {}),
+            Result::Err(e) => Result::Err(ssz::error::SszError::from_codec(e)),
+        }
+    }
+}
+impl SszWire for CounterMsg::Get {
+    const SELECTOR: u32 = 0x05060708
+}
+
+pub enum InnerCounterProto {
+    Add(CounterMsg::Add),
+    Get(CounterMsg::Get),
+}
+
+pub mod inner_counter_proto with (ProtocolItems<InnerCounterProto>)
+
+pub enum OuterCounterProto {
+    #[compose]
+    Inner(InnerCounterProto),
+}
+
+pub mod outer_counter_proto with (ProtocolItems<OuterCounterProto>)
+
+pub struct CounterActor {}
+
+impl Handles<CounterMsg::Add> for CounterActor {
+    uses E = (state: mut CounterState)
+
+    fn handle(mut self, _ message: own CounterMsg::Add) -> u32 uses E {
+        state.count += message.delta
+        state.count
+    }
+}
+
+impl Handles<CounterMsg::Get> for CounterActor {
+    uses E = (state: CounterState)
+
+    fn handle(mut self, _ message: own CounterMsg::Get) -> u32 uses E {
+        let _ = message
+        state.count
+    }
+}
+
+impl SolEntry<CounterActor, Inert> for OuterCounterProto with (SolEntryItems)
+impl SszEntry<CounterActor, SszInert> for OuterCounterProto with (SszEntryItems)
+
+fn span_byte(_ span: ref core::ptr::MemSpan, _ i: usize) -> u8 {
+    match span.get(i) {
+        core::option::Option::Some(b) => b,
+        core::option::Option::None => core::panic(),
+    }
+}
+
+#[test]
+fn test_multi_wire_sol_and_ssz_entry_and_shared_effect_row() {
+    var st = CounterState { count: 10 }
+    var actor = CounterActor {}
+    var sol_fb = Inert {}
+    var ssz_fb = SszInert {}
+
+    // 1. SolEntry dispatch: Add(5) -> 15 (trailing bytes accepted by Solidity ABI)
+    let sol_buf = encode_msg_calldata(CounterMsg::Add { delta: 5 })
+    var sol_padded: [u8; 40] = [0; 40]
+    let sol_span = sol_buf.span()
+    var i: usize = 0
+    while i < sol_buf.len() {
+        sol_padded[i] = span_byte(sol_span, i)
+        i += 1
+    }
+    sol_padded[39] = 0xee // trailing byte accepted by Sol framing
+    let sol_in = SliceInput {
+        bytes: sol_padded,
+        len: 40,
+    }
+    with (CounterState = mut st) {
+        match <OuterCounterProto as SolEntry<CounterActor, Inert>>::enter(
+            mut actor,
+            mut sol_fb,
+            sol_in,
+        ) {
+            Outcome::Replied(out_buf) => {
+                assert!(out_buf.len() == 32 && span_byte(out_buf.span(), 31) == 15)
+            }
+            _ => core::panic(),
+        }
+    }
+    assert!(st.count == 15)
+
+    // 2. SszEntry dispatch on the SAME protocol & actor: Add(7) -> 22
+    let ssz_buf = match encode_ssz_request(CounterMsg::Add { delta: 7 }) {
+        Result::Ok(b) => b,
+        Result::Err(_) => core::panic(),
+    }
+    var ssz_arr: [u8; 8] = [0; 8]
+    let ssz_span = ssz_buf.span()
+    var j: usize = 0
+    while j < 8 {
+        ssz_arr[j] = span_byte(ssz_span, j)
+        j += 1
+    }
+    with (CounterState = mut st) {
+        match <OuterCounterProto as SszEntry<CounterActor, SszInert>>::enter(
+            mut actor,
+            mut ssz_fb,
+            ssz_arr,
+        ) {
+            SszOutcome::Replied(out_buf) => {
+                assert!(out_buf.len() == 4)
+                var reply_arr: [u8; 4] = [0; 4]
+                let rspan = out_buf.span()
+                reply_arr[0] = span_byte(rspan, 0)
+                reply_arr[1] = span_byte(rspan, 1)
+                reply_arr[2] = span_byte(rspan, 2)
+                reply_arr[3] = span_byte(rspan, 3)
+                match decode_from<u32, [u8; 4]>(reply_arr) {
+                    Result::Ok(v) => assert!(v == 22),
+                    Result::Err(_) => core::panic(),
+                }
+            }
+            _ => core::panic(),
+        }
+    }
+    assert!(st.count == 22)
+
+    // 3. SszEntry rejects trailing byte with Malformed (NOT Unknown!)
+    var ssz_trailing: [u8; 9] = [0; 9]
+    var k: usize = 0
+    while k < 8 {
+        ssz_trailing[k] = ssz_arr[k]
+        k += 1
+    }
+    ssz_trailing[8] = 0xff
+    with (CounterState = mut st) {
+        match <OuterCounterProto as SszEntry<CounterActor, SszInert>>::enter(
+            mut actor,
+            mut ssz_fb,
+            ssz_trailing,
+        ) {
+            SszOutcome::Malformed(_) => {}
+            _ => core::panic(),
+        }
+    }
+    assert!(st.count == 22)
+
+    // 4. Unknown selector hits Fallback -> Unknown
+    let unknown_bytes: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    with (CounterState = mut st) {
+        match <OuterCounterProto as SszEntry<CounterActor, SszInert>>::enter(
+            mut actor,
+            mut ssz_fb,
+            unknown_bytes,
+        ) {
+            SszOutcome::Unknown => {}
+            _ => core::panic(),
+        }
+    }
+
+    // 5. Zero-field msg dispatch (CounterMsg::Get) via both SolEntry and SszEntry
+    let get_sol_buf = encode_msg_calldata(CounterMsg::Get {})
+    var get_sol_arr: [u8; 4] = [0; 4]
+    let get_sol_span = get_sol_buf.span()
+    get_sol_arr[0] = span_byte(get_sol_span, 0)
+    get_sol_arr[1] = span_byte(get_sol_span, 1)
+    get_sol_arr[2] = span_byte(get_sol_span, 2)
+    get_sol_arr[3] = span_byte(get_sol_span, 3)
+    let get_sol_in = SliceInput {
+        bytes: get_sol_arr,
+        len: 4,
+    }
+    with (CounterState = mut st) {
+        match <OuterCounterProto as SolEntry<CounterActor, Inert>>::enter(
+            mut actor,
+            mut sol_fb,
+            get_sol_in,
+        ) {
+            Outcome::Replied(out_buf) => {
+                assert!(out_buf.len() == 32 && span_byte(out_buf.span(), 31) == 22)
+            }
+            _ => core::panic(),
+        }
+    }
+
+    let get_ssz_buf = match encode_ssz_request(CounterMsg::Get {}) {
+        Result::Ok(b) => b,
+        Result::Err(_) => core::panic(),
+    }
+    var get_ssz_arr: [u8; 4] = [0; 4]
+    let get_ssz_span = get_ssz_buf.span()
+    get_ssz_arr[0] = span_byte(get_ssz_span, 0)
+    get_ssz_arr[1] = span_byte(get_ssz_span, 1)
+    get_ssz_arr[2] = span_byte(get_ssz_span, 2)
+    get_ssz_arr[3] = span_byte(get_ssz_span, 3)
+    with (CounterState = mut st) {
+        match <OuterCounterProto as SszEntry<CounterActor, SszInert>>::enter(
+            mut actor,
+            mut ssz_fb,
+            get_ssz_arr,
+        ) {
+            SszOutcome::Replied(out_buf) => {
+                assert!(out_buf.len() == 4)
+                var reply_arr: [u8; 4] = [0; 4]
+                let rspan = out_buf.span()
+                reply_arr[0] = span_byte(rspan, 0)
+                reply_arr[1] = span_byte(rspan, 1)
+                reply_arr[2] = span_byte(rspan, 2)
+                reply_arr[3] = span_byte(rspan, 3)
+                match decode_from<u32, [u8; 4]>(reply_arr) {
+                    Result::Ok(v) => assert!(v == 22),
+                    Result::Err(_) => core::panic(),
+                }
+            }
+            _ => core::panic(),
+        }
+    }
+}
+
+// ============================================================================
+// 3. Composed ServeDerive, EmptyProto entries, custom SszFallback, non-Copy wire
+// ============================================================================
+
+pub struct CounterSink {
+    pub expected: u32,
+}
+
+impl ReplyTo<CounterMsg::Add> for CounterSink {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.expected)
+    }
+}
+
+impl ReplyTo<CounterMsg::Get> for CounterSink {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.expected)
+    }
+}
+
+impl Serve<CounterActor, CounterSink> for OuterCounterProto with (ServeDerive)
+
+pub struct CountingSszFallback {
+    pub hits: u32,
+}
+
+impl SszFallback<CounterActor> for CountingSszFallback {
+    uses E = ()
+
+    fn fallback<S: ByteSeq + Copy>(mut self, _ target: mut CounterActor, _ input: S) -> SszOutcome uses E {
+        let _ = target
+        let _ = input
+        self.hits += 1
+        SszOutcome::Unknown
+    }
+}
+
+impl SszEntry<CounterActor, CountingSszFallback> for OuterCounterProto with (SszEntryItems)
+
+msg NonCopyMsg {
+    #[selector = sol("consume(uint32)")]
+    Consume { amount: u32 } -> u32,
+}
+
+// Deliberately NOT Copy to verify non-Copy own-move through SolEntry and SszEntry.
+impl SszLayout for NonCopyMsg::Consume {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 4
+    const HEAD_SIZE: usize = 4
+}
+impl SszEncode for NonCopyMsg::Consume {
+    fn encoded_len(self) -> usize { 4 }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<ssz::error::SszError, K> {
+        match write_le_u32(sink, self.amount) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(ssz::error::SszError::from_codec(e)),
+        }
+    }
+}
+impl SszDecode for NonCopyMsg::Consume {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<ssz::error::SszError, Self> {
+        match cursor.read_le_u32() {
+            Result::Ok((amount, rest)) => match rest.finish() {
+                Result::Ok(()) => Result::Ok(NonCopyMsg::Consume { amount }),
+                Result::Err(e) => Result::Err(ssz::error::SszError::from_codec(e)),
+            },
+            Result::Err(e) => Result::Err(ssz::error::SszError::from_codec(e)),
+        }
+    }
+}
+impl SszWire for NonCopyMsg::Consume {
+    const SELECTOR: u32 = 0x11223344
+}
+
+pub enum NonCopyProto {
+    Consume(NonCopyMsg::Consume),
+}
+
+pub struct NonCopyActor {}
+
+impl Handles<NonCopyMsg::Consume> for NonCopyActor {
+    uses E = ()
+
+    fn handle(mut self, _ message: own NonCopyMsg::Consume) -> u32 uses E {
+        message.amount + 1
+    }
+}
+
+impl SolEntry<NonCopyActor, Inert> for NonCopyProto with (SolEntryItems)
+impl SszEntry<NonCopyActor, SszInert> for NonCopyProto with (SszEntryItems)
+
+#[test]
+fn test_composed_serve_empty_proto_custom_ssz_fallback_and_non_copy_entries() {
+    // 1. Composed ServeDerive on OuterCounterProto
+    var st = CounterState { count: 3 }
+    var actor = CounterActor {}
+    let msg_val: OuterCounterProto =
+        <CounterMsg::Add as Member<outer_counter_proto::Proto>>::inject(CounterMsg::Add { delta: 4 })
+    with (CounterState = mut st) {
+        msg_val.serve(mut actor, CounterSink { expected: 7 })
+    }
+    assert!(st.count == 7)
+
+    // 2. EmptyProto SolEntry & SszEntry return Unknown
+    var img_actor = ImageActor { factor: 1 }
+    var sol_fb = Inert {}
+    var ssz_fb = SszInert {}
+    let empty_sol_in = SliceInput {
+        bytes: [0x01, 0x02, 0x03, 0x04],
+        len: 4,
+    }
+    match <EmptyProto as SolEntry<ImageActor, Inert>>::enter(mut img_actor, mut sol_fb, empty_sol_in) {
+        Outcome::Unknown => {}
+        _ => core::panic(),
+    }
+    let empty_ssz_in: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    match <EmptyProto as SszEntry<ImageActor, SszInert>>::enter(
+        mut img_actor,
+        mut ssz_fb,
+        empty_ssz_in,
+    ) {
+        SszOutcome::Unknown => {}
+        _ => core::panic(),
+    }
+
+    // 3. Custom SszFallback + short (<4 byte) SSZ input
+    var custom_fb = CountingSszFallback { hits: 0 }
+    let short_ssz: [u8; 2] = [0xaa, 0xbb]
+    with (CounterState = mut st) {
+        match <OuterCounterProto as SszEntry<CounterActor, CountingSszFallback>>::enter(
+            mut actor,
+            mut custom_fb,
+            short_ssz,
+        ) {
+            SszOutcome::Unknown => {}
+            _ => core::panic(),
+        }
+    }
+    assert!(custom_fb.hits == 1)
+
+    // 4. Non-Copy request dispatched via both SolEntry and SszEntry
+    var nc_actor = NonCopyActor {}
+    let nc_sol_buf = encode_msg_calldata(NonCopyMsg::Consume { amount: 41 })
+    var nc_sol_arr: [u8; 36] = [0; 36]
+    let nc_sol_span = nc_sol_buf.span()
+    var idx: usize = 0
+    while idx < 36 {
+        nc_sol_arr[idx] = span_byte(nc_sol_span, idx)
+        idx += 1
+    }
+    match <NonCopyProto as SolEntry<NonCopyActor, Inert>>::enter(
+        mut nc_actor,
+        mut sol_fb,
+        SliceInput {
+            bytes: nc_sol_arr,
+            len: 36,
+        },
+    ) {
+        Outcome::Replied(out_buf) => {
+            assert!(out_buf.len() == 32 && span_byte(out_buf.span(), 31) == 42)
+        }
+        _ => core::panic(),
+    }
+
+    let nc_ssz_buf = match encode_ssz_request(NonCopyMsg::Consume { amount: 41 }) {
+        Result::Ok(b) => b,
+        Result::Err(_) => core::panic(),
+    }
+    var nc_ssz_arr: [u8; 8] = [0; 8]
+    let nc_ssz_span = nc_ssz_buf.span()
+    var j: usize = 0
+    while j < 8 {
+        nc_ssz_arr[j] = span_byte(nc_ssz_span, j)
+        j += 1
+    }
+    match <NonCopyProto as SszEntry<NonCopyActor, SszInert>>::enter(
+        mut nc_actor,
+        mut ssz_fb,
+        nc_ssz_arr,
+    ) {
+        SszOutcome::Replied(out_buf) => {
+            assert!(out_buf.len() == 4)
+            let rspan = out_buf.span()
+            let reply_arr: [u8; 4] = [
+                span_byte(rspan, 0),
+                span_byte(rspan, 1),
+                span_byte(rspan, 2),
+                span_byte(rspan, 3),
+            ]
+            match decode_from<u32, [u8; 4]>(reply_arr) {
+                Result::Ok(v) => assert!(v == 42),
+                Result::Err(_) => core::panic(),
+            }
+        }
+        _ => core::panic(),
+    }
+}

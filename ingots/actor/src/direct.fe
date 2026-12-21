@@ -1,0 +1,20 @@
+use core::actor::{Handles, Request}
+
+/// Synchronous typed request sender.
+pub trait Send<M: Request> {
+    uses E
+    fn send(mut self, _ message: own M) -> M::Reply uses E
+}
+
+/// Direct in-process handle wrapping an actor `A`.
+pub struct Direct<A> {
+    pub actor: A,
+}
+
+impl<A, M: Request> Send<M> for Direct<A> where A: Handles<M> {
+    uses E = <A as Handles<M>>::E
+
+    fn send(mut self, _ message: own M) -> M::Reply uses E {
+        <A as Handles<M>>::handle(mut self.actor, message)
+    }
+}

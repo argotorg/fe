@@ -1,0 +1,58 @@
+use core::actor::Request
+use core::marker::Copy
+use core::ops::Eq
+
+/// Monotonic causal identifier for asynchronous actor occurrences.
+///
+/// Kept outside synchronous `core::actor` so `Request` and `Handles` remain
+/// free of `u64` on `Target::Gpu`.
+pub struct Occurrence {
+    pub incarnation: u64,
+    pub serial: u64,
+}
+
+impl Copy for Occurrence {}
+
+impl Eq for Occurrence {
+    const fn eq(self, _ other: Self) -> bool {
+        self.incarnation == other.incarnation && self.serial == other.serial
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Reason an asynchronous request did not complete with a reply.
+pub enum FaultCause {
+    Cancelled,
+    Dropped,
+    Trapped,
+    Timeout,
+    Unknown,
+}
+
+impl Copy for FaultCause {}
+
+impl Eq for FaultCause {
+    const fn eq(self, _ other: Self) -> bool {
+        match (self, other) {
+            (FaultCause::Cancelled, FaultCause::Cancelled) => true,
+            (FaultCause::Dropped, FaultCause::Dropped) => true,
+            (FaultCause::Trapped, FaultCause::Trapped) => true,
+            (FaultCause::Timeout, FaultCause::Timeout) => true,
+            (FaultCause::Unknown, FaultCause::Unknown) => true,
+            _ => false,
+        }
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Asynchronous outcome of a pending request `M`.
+pub enum Resolution<M: Request> {
+    Ready(M::Reply),
+    Blocked(Occurrence, FaultCause),
+}

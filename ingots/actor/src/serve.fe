@@ -1,0 +1,162 @@
+use core::actor::{Handles, Request}
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{
+    Arm, BindMode, Code, Item, ParamBinding, Pat, PatScope, Uses, Where, append, bind_param, empty,
+    ident_of, with_variant_pat,
+}
+use core::reflect::{Reflect, field_ty, variant, variant_count, variant_field}
+use ingot::protocol::{validate_composed_protocol, validate_protocol_enum, variant_has_compose}
+
+/// Request-keyed one-shot continuation consuming `own self` and `own M::Reply`.
+///
+/// Keyed by `M` rather than `M::Reply` so distinct requests sharing the same
+/// reply type route to distinct continuations. Taking `own self` keeps the
+/// interface linear-ready.
+pub trait ReplyTo<M: Request> {
+    fn put(own self, _ reply: own M::Reply)
+}
+
+/// Universal coproduct eliminator over a protocol enum `Self`, dispatching
+/// each variant to `A: Handles<M>` and forwarding its reply to `K: ReplyTo<M>`.
+pub trait Serve<A, K> {
+    uses E
+    fn serve(own self, _ actor: mut A, _ reply_to: own K) uses E
+}
+
+/// Generic `Derive` provider for `Serve<A, K>` using `BindMode::Own` and
+/// qualified effect-row composition (`uses E = (<A as Handles<M_i>>::E, ...)`).
+pub struct ServeDerive {}
+
+impl Copy for ServeDerive {}
+
+impl<A, K> Derive<trait Serve<A, K>> for ServeDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        validate_protocol_enum(subject)
+        var preds: Code<Where> = empty<Where>()
+        let vc = variant_count(subject)
+        var i: usize = 0
+        while i < vc {
+            let v = variant(subject, i)
+            let payload_ty = field_ty(variant_field(v, 0))
+            if variant_has_compose(v) {
+                validate_composed_protocol(payload_ty)
+                let svc = variant_count(payload_ty)
+                var j: usize = 0
+                while j < svc {
+                    let sv = variant(payload_ty, j)
+                    let leaf_ty = field_ty(variant_field(sv, 0))
+                    preds = append<Where>(preds, quote { where A: Handles<${leaf_ty}> })
+                    preds = append<Where>(preds, quote { where K: ReplyTo<${leaf_ty}> })
+                    j += 1
+                }
+            } else {
+                preds = append<Where>(preds, quote { where A: Handles<${payload_ty}> })
+                preds = append<Where>(preds, quote { where K: ReplyTo<${payload_ty}> })
+            }
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        validate_protocol_enum(subject)
+        let vc = variant_count(subject)
+        if vc == 0 {
+            return quote {
+                uses E = ()
+
+                fn serve(own self, _ target: mut A, _ reply_to: own K) uses E {
+                    match self {}
+                }
+            }
+        }
+
+        bind_param<Item>(ident_of([97]), |ab: ParamBinding| {
+            let ap = ab.pattern()
+            let av = ab.value()
+            bind_param<Item>(ident_of([107]), |kb: ParamBinding| {
+                let kp = kb.pattern()
+                let kv = kb.value()
+
+                var row_items: Code<Uses> = empty<Uses>()
+                var arms: Code<Arm> = empty<Arm>()
+                var i: usize = 0
+                while i < vc {
+                    let v = variant(subject, i)
+                    let payload_ty = field_ty(variant_field(v, 0))
+                    if variant_has_compose(v) {
+                        validate_composed_protocol(payload_ty)
+                        let svc = variant_count(payload_ty)
+                        var sub_arms: Code<Arm> = empty<Arm>()
+                        var j: usize = 0
+                        while j < svc {
+                            let sv = variant(payload_ty, j)
+                            let leaf_ty = field_ty(variant_field(sv, 0))
+                            row_items = append<Uses>(
+                                row_items,
+                                quote uses { <A as Handles<${leaf_ty}>>::E },
+                            )
+                            let sub_arm: Code<Arm> = with_variant_pat<Arm>(
+                                sv,
+                                BindMode::Own,
+                                |spat: Code<Pat>, sscope: PatScope| {
+                                    let sreq = sscope.field(variant_field(sv, 0))
+                                    quote {
+                                        ${spat} => {
+                                            let reply =
+                                                <A as Handles<${leaf_ty}>>::handle(mut ${av}, ${sreq})
+                                            <K as ReplyTo<${leaf_ty}>>::put(${kv}, reply)
+                                        }
+                                    }
+                                },
+                            )
+                            sub_arms = append<Arm>(sub_arms, sub_arm)
+                            j += 1
+                        }
+                        let outer_arm: Code<Arm> =
+                            with_variant_pat<Arm>(v, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+                                let sub_val = scope.field(variant_field(v, 0))
+                                quote {
+                                    ${pat} => match ${sub_val} {
+                                        ${sub_arms}
+                                    },
+                                }
+                            })
+                        arms = append<Arm>(arms, outer_arm)
+                    } else {
+                        row_items = append<Uses>(
+                            row_items,
+                            quote uses { <A as Handles<${payload_ty}>>::E },
+                        )
+                        let arm: Code<Arm> =
+                            with_variant_pat<Arm>(v, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+                                let req = scope.field(variant_field(v, 0))
+                                quote {
+                                    ${pat} => {
+                                        let reply =
+                                            <A as Handles<${payload_ty}>>::handle(mut ${av}, ${req})
+                                        <K as ReplyTo<${payload_ty}>>::put(${kv}, reply)
+                                    }
+                                }
+                            })
+                        arms = append<Arm>(arms, arm)
+                    }
+                    i += 1
+                }
+
+                quote {
+                    uses E = (${..row_items})
+
+                    fn serve(own self, _ target: mut A, _ reply_to: own K) uses E {
+                        let ${ap} = mut target
+                        let ${kp} = reply_to
+                        match self {
+                            ${arms}
+                        }
+                    }
+                }
+            })
+        })
+    }
+}
