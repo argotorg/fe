@@ -102,10 +102,10 @@ impl<'db> WhereClauseId<'db> {
         let mut const_idx = 0;
         let predicates: Vec<_> = ast
             .iter()
-            .map(|pred| match pred.kind() {
-                ast::WherePredicateKind::Type(pred) => {
-                    WhereClausePredicate::Type(WherePredicate::lower_ast(ctxt, pred))
-                }
+            .filter_map(|pred| match pred.kind() {
+                ast::WherePredicateKind::Type(pred) => Some(WhereClausePredicate::Type(
+                    WherePredicate::lower_ast(ctxt, pred),
+                )),
                 ast::WherePredicateKind::Const(pred) => {
                     let body = Body::lower_ast_with_variant(
                         ctxt,
@@ -115,8 +115,9 @@ impl<'db> WhereClauseId<'db> {
                         BodyKind::Anonymous,
                     );
                     const_idx += 1;
-                    WhereClausePredicate::Const(body)
+                    Some(WhereClausePredicate::Const(body))
                 }
+                ast::WherePredicateKind::Hole(_) => None,
             })
             .collect();
         Self::new(ctxt.db(), predicates)

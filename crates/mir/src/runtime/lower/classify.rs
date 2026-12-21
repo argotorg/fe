@@ -781,7 +781,7 @@ impl<'a, 'db> BodyEnv<'a, 'db> {
                     false,
                 ));
             }
-            NExpr::ConstructType { .. } => return None,
+            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } => return None,
         })
     }
 }
@@ -1587,7 +1587,7 @@ impl<'db> ExprStaticFactsBuilder<'_, 'db> {
                     }),
                 })
             }
-            NExpr::ConstructType { .. } => return None,
+            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } => return None,
         })
     }
 }
@@ -2569,7 +2569,8 @@ fn normalized_value_runtime_class<'db>(
         | NExpr::Call { .. }
         | NExpr::CodeRegionOffset { .. }
         | NExpr::CodeRegionLen { .. }
-        | NExpr::ConstructType { .. } => fallback(),
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => fallback(),
     }
 }
 

@@ -125,7 +125,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::IsEnumVariant { .. }
             | SExpr::CodeRegionOffset { .. }
             | SExpr::CodeRegionLen { .. }
-            | SExpr::ConstructType { .. } => ordinary_direct_value_role(),
+            | SExpr::ConstructType { .. }
+            | SExpr::ItemQuote { .. } => ordinary_direct_value_role(),
         }
     }
 
@@ -167,7 +168,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::IsEnumVariant { .. }
             | SExpr::CodeRegionOffset { .. }
             | SExpr::CodeRegionLen { .. }
-            | SExpr::ConstructType { .. } => None,
+            | SExpr::ConstructType { .. }
+            | SExpr::ItemQuote { .. } => None,
         }
     }
 
@@ -256,7 +258,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::IsEnumVariant { .. }
             | SExpr::CodeRegionOffset { .. }
             | SExpr::CodeRegionLen { .. }
-            | SExpr::ConstructType { .. } => Vec::new(),
+            | SExpr::ConstructType { .. }
+            | SExpr::ItemQuote { .. } => Vec::new(),
         }
     }
 

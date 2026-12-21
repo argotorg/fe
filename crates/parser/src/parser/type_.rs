@@ -30,6 +30,14 @@ pub fn parse_type<S: TokenStream>(
         Some(SyntaxKind::Not) => parser
             .parse_cp(NeverTypeScope::default(), checkpoint)
             .map_err(|e| e.into()),
+        Some(SyntaxKind::Dollar)
+            if !super::expr_atom::quote_hole_followed_by(
+                parser,
+                &[SyntaxKind::Colon2, SyntaxKind::Lt],
+            ) =>
+        {
+            parser.parse_cp(super::expr_atom::QuoteHoleTypeScope::default(), checkpoint)
+        }
         _ => {
             let cp = parser.parse_cp(PathTypeScope::default(), checkpoint)?;
             if parser.current_kind() == Some(SyntaxKind::LParen) {
@@ -65,7 +73,8 @@ pub(crate) fn is_type_start(kind: SyntaxKind) -> bool {
         | SyntaxKind::LBracket
         | SyntaxKind::TraitKw
         | SyntaxKind::IfKw
-        | SyntaxKind::MatchKw => true,
+        | SyntaxKind::MatchKw
+        | SyntaxKind::Dollar => true,
         SyntaxKind::MutKw | SyntaxKind::MaybeMutKw | SyntaxKind::RefKw | SyntaxKind::OwnKw => true,
         kind if is_path_segment(kind) => true,
         _ => false,
@@ -190,6 +199,9 @@ impl super::Parse for TupleTypeScope {
             SyntaxKind::TupleType,
             (SyntaxKind::LParen, SyntaxKind::RParen),
             |parser| {
+                if super::expr_atom::at_spread_hole(parser) {
+                    return parser.parse(super::expr_atom::QuoteHoleTypeScope::new(true));
+                }
                 parse_type(parser, None)?;
                 Ok(())
             },

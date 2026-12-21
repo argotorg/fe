@@ -1,0 +1,192 @@
+use core::meta::{
+    Code, Expr, Ident, Init, Item, ParamBinding, Pat, PatScope, RecvArms, Stmts, Ty, bind_local,
+    bind_param, construct, empty, ident, ident_of, with_type_pat, with_type_pat_own,
+    with_variant_pat,
+}
+use core::reflect::{
+    Field, Reflect, Variant, field, field_count, field_name, variant, variant_field,
+}
+
+mod vault {
+    pub struct Secret {
+        pub id: u64,
+        hidden: u256,
+    }
+}
+
+struct Point {
+    pub x: u256,
+}
+
+struct Other {
+    pub y: u256,
+}
+
+enum Flag {
+    On,
+    Pair(u8, u8),
+}
+
+// 1. Compile-time-only carriers rejected in runtime const declarations.
+const LEAK_CODE: Code<Item> = empty<Item>()
+const LEAK_IDENT: Ident = ident_of([97])
+const LEAK_FIELD: Field uses (Reflect) = field(Point, 0)
+const LEAK_VARIANT: Variant uses (Reflect) = variant(Flag, 0)
+
+// 2. Compile-time-only carriers rejected in runtime struct fields.
+struct BadHolder {
+    pub c: Code<Expr>,
+    pub i: Ident,
+    pub f: Field,
+    pub v: Variant,
+    pub b: ParamBinding,
+    pub s: PatScope,
+}
+
+// 3. Reflection handle queries require `uses (Reflect)`.
+const NO_REFLECT: usize = field_count(Point)
+
+// 4. Invalid identifier bytes (keyword `fn`).
+const BAD_IDENT: bool = {
+    let _ = ident_of([102, 110])
+    true
+}
+
+// 5. Tuple field has no identifier name.
+const TUPLE_FIELD_NAME: bool uses (Reflect) = {
+    let _ = field_name(field((u8, u256), 0))
+    true
+}
+
+// 6. Mismatched `PatScope::field` (passing a field of `Other` into `Point`'s pattern scope).
+const WRONG_SCOPE_FIELD: bool uses (Reflect) = {
+    let other_field = field(Other, 0)
+    let _ = with_type_pat<Expr>(Point, |_pat: Code<Pat>, scope: PatScope| {
+        scope.field(other_field)
+    })
+    true
+}
+
+// 7. Spread splice `${..x}` requires a `Code<K>` matching the slot's list category
+// (params, call args -> Init, generic args -> TyList).
+fn bad_spread() -> Code<Item> {
+    let n: u256 = 1
+    let e: Code<Expr> = quote { 1 }
+    let _bad_call: Code<Expr> = quote { foo(1, ${..e}) }
+    let _bad_gen: Code<Ty> = quote type { Foo<u8, ${..e}> }
+    quote {
+        pub fn f(${..n}, ${..e}) {}
+    }
+}
+
+// 8. Non-spread single splice `${x}` rejects non-spliceable types (user structs, handles).
+fn bad_single_splice(p: Point, f: Field) -> Code<Expr> {
+    quote {
+        (${p}, ${f})
+    }
+}
+
+// 9. `construct` and `with_type_pat` require `uses (Reflect)`.
+const CONSTRUCT_NO_REFLECT: bool = {
+    let _ = construct(Point, empty<Init>())
+    true
+}
+
+const TYPE_PAT_NO_REFLECT: bool = {
+    let _ = with_type_pat<Expr>(Point, |_pat: Code<Pat>, _scope: PatScope| {
+        quote { 0 }
+    })
+    true
+}
+
+// 10. Private fields block external `construct`, `with_type_pat`, and `with_type_pat_own`
+// without leaking the private field count.
+const CONSTRUCT_PRIVATE_STRUCT: bool uses (Reflect) = {
+    let _ = construct(vault::Secret, empty<Init>())
+    true
+}
+
+const PAT_PRIVATE_STRUCT: bool uses (Reflect) = {
+    let _ = with_type_pat<Expr>(vault::Secret, |_pat: Code<Pat>, _scope: PatScope| {
+        quote { 0 }
+    })
+    true
+}
+
+const OWN_PAT_PRIVATE_STRUCT: bool uses (Reflect) = {
+    let _ = with_type_pat_own<Expr>(vault::Secret, |_pat: Code<Pat>, _scope: PatScope| {
+        quote { 0 }
+    })
+    true
+}
+
+// 11. Mutable-effect escape of scoped bindings is rejected at CTFE close time.
+fn stash_pat(_ p: Code<Pat>) uses (slot: mut Code<Pat>) {
+    slot = p
+}
+
+fn stash_expr(_ e: Code<Expr>) uses (slot: mut Code<Expr>) {
+    slot = e
+}
+
+const ESCAPED_LOCAL_BINDING: bool = {
+    var leaked: Code<Pat> = quote { _ }
+    let label = ident_of([120])
+    with (Code<Pat> = leaked) {
+        let _ = bind_local(label, |b: ParamBinding| {
+            stash_pat(b.pattern())
+            empty<Stmts>()
+        })
+    }
+    let _ = leaked
+    true
+}
+
+const ESCAPED_PARAM_BINDING: bool = {
+    var leaked: Code<Expr> = quote { 0 }
+    let label = ident_of([120])
+    with (Code<Expr> = leaked) {
+        let _ = bind_param<RecvArms>(label, |b: ParamBinding| {
+            stash_expr(b.value())
+            empty<RecvArms>()
+        })
+    }
+    let _ = leaked
+    true
+}
+
+const ESCAPED_PAT_SCOPE: bool uses (Reflect) = {
+    var leaked: Code<Expr> = quote { 0 }
+    let f0 = field(Point, 0)
+    with (Code<Expr> = leaked) {
+        let _ = with_type_pat<Expr>(Point, |_pat: Code<Pat>, scope: PatScope| {
+            stash_expr(scope.field(f0))
+            quote { 0 }
+        })
+    }
+    let _ = leaked
+    true
+}
+
+// 12. Wrong-variant `PatScope::field` is rejected.
+const WRONG_VARIANT_SCOPE_FIELD: bool uses (Reflect) = {
+    let v0 = variant(Flag, 0)
+    let v1 = variant(Flag, 1)
+    let vf = variant_field(v1, 0)
+    let _ = with_variant_pat<Expr>(v0, |_pat: Code<Pat>, scope: PatScope| {
+        scope.field(vf)
+    })
+    true
+}
+
+// 13. Exponential `quote { (${c}, ${c}) }` loop hits the node budget cleanly.
+const EXPONENTIAL_QUOTE_BLOWUP: bool = {
+    var c: Code<Expr> = quote { 1 }
+    var i: usize = 0
+    while i < 20 {
+        c = quote { (${c}, ${c}) }
+        i += 1
+    }
+    let _ = c
+    true
+}

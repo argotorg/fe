@@ -249,6 +249,7 @@ where
             }
         }
         SemConstValue::Type(ty) => visitor.visit_ty(*ty),
+        SemConstValue::Meta { ty, .. } => visitor.visit_ty(*ty),
         SemConstValue::Unit | SemConstValue::Scalar { .. } => {}
     }
 }

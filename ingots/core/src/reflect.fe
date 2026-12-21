@@ -1,4 +1,5 @@
 use super::marker::Copy
+use super::meta::Ident
 use super::ops::Eq
 
 struct Private {}
@@ -16,6 +17,24 @@ pub struct CompileTime {
 
 impl Copy for CompileTime {}
 impl CtfeCapabilitySeal for CompileTime {}
+
+/// A distinct field identity belonging to a record, tuple, or enum variant
+/// payload, retaining its owner provenance and field ordinal.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Field {
+    unsafe seal: Private,
+}
+
+impl Copy for Field {}
+
+/// A distinct variant identity belonging to an enum type, retaining its enum
+/// provenance and variant ordinal.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Variant {
+    unsafe seal: Private,
+}
+
+impl Copy for Variant {}
 
 /// Maximum byte length of inline reflected names (`String<31>`).
 pub const MAX_NAME_LEN: usize = 31
@@ -112,6 +131,20 @@ pub trait Reflect: CtfeCapabilitySeal {
     fn kind_of(self, _ t: Type) -> TypeKind
     fn describe(self, _ t: Type) -> TypeDesc
     fn field_type(self, _ t: Type, _ index: usize) -> Type
+    fn field_count(self, _ t: Type) -> usize
+    fn field(self, _ t: Type, _ index: usize) -> Field
+    fn field_index(self, _ f: Field) -> usize
+    fn field_name(self, _ f: Field) -> Ident
+    fn field_ty(self, _ f: Field) -> Type
+    fn variant_count(self, _ t: Type) -> usize
+    fn variant(self, _ t: Type, _ index: usize) -> Variant
+    fn variant_index(self, _ v: Variant) -> usize
+    fn variant_name(self, _ v: Variant) -> Ident
+    fn is_unit_variant(self, _ v: Variant) -> bool
+    fn is_tuple_variant(self, _ v: Variant) -> bool
+    fn is_record_variant(self, _ v: Variant) -> bool
+    fn variant_field_count(self, _ v: Variant) -> usize
+    fn variant_field(self, _ v: Variant, _ index: usize) -> Field
 }
 
 extern {
@@ -120,6 +153,20 @@ extern {
     const fn __reflect_kind_of(_ t: Type) -> TypeKind
     const fn __reflect_describe(_ t: Type) -> TypeDesc
     const fn __reflect_field_type(_ t: Type, _ index: usize) -> Type
+    const fn __reflect_field_count(_ t: Type) -> usize
+    const fn __reflect_field(_ t: Type, _ index: usize) -> Field
+    const fn __reflect_field_index(_ f: Field) -> usize
+    const fn __reflect_field_name(_ f: Field) -> Ident
+    const fn __reflect_field_ty(_ f: Field) -> Type
+    const fn __reflect_variant_count(_ t: Type) -> usize
+    const fn __reflect_variant(_ t: Type, _ index: usize) -> Variant
+    const fn __reflect_variant_index(_ v: Variant) -> usize
+    const fn __reflect_variant_name(_ v: Variant) -> Ident
+    const fn __reflect_is_unit_variant(_ v: Variant) -> bool
+    const fn __reflect_is_tuple_variant(_ v: Variant) -> bool
+    const fn __reflect_is_record_variant(_ v: Variant) -> bool
+    const fn __reflect_variant_field_count(_ v: Variant) -> usize
+    const fn __reflect_variant_field(_ v: Variant, _ index: usize) -> Field
 }
 
 impl Reflect for CompileTime {
@@ -141,6 +188,62 @@ impl Reflect for CompileTime {
 
     fn field_type(self, _ t: Type, _ index: usize) -> Type {
         __reflect_field_type(t, index)
+    }
+
+    fn field_count(self, _ t: Type) -> usize {
+        __reflect_field_count(t)
+    }
+
+    fn field(self, _ t: Type, _ index: usize) -> Field {
+        __reflect_field(t, index)
+    }
+
+    fn field_index(self, _ f: Field) -> usize {
+        __reflect_field_index(f)
+    }
+
+    fn field_name(self, _ f: Field) -> Ident {
+        __reflect_field_name(f)
+    }
+
+    fn field_ty(self, _ f: Field) -> Type {
+        __reflect_field_ty(f)
+    }
+
+    fn variant_count(self, _ t: Type) -> usize {
+        __reflect_variant_count(t)
+    }
+
+    fn variant(self, _ t: Type, _ index: usize) -> Variant {
+        __reflect_variant(t, index)
+    }
+
+    fn variant_index(self, _ v: Variant) -> usize {
+        __reflect_variant_index(v)
+    }
+
+    fn variant_name(self, _ v: Variant) -> Ident {
+        __reflect_variant_name(v)
+    }
+
+    fn is_unit_variant(self, _ v: Variant) -> bool {
+        __reflect_is_unit_variant(v)
+    }
+
+    fn is_tuple_variant(self, _ v: Variant) -> bool {
+        __reflect_is_tuple_variant(v)
+    }
+
+    fn is_record_variant(self, _ v: Variant) -> bool {
+        __reflect_is_record_variant(v)
+    }
+
+    fn variant_field_count(self, _ v: Variant) -> usize {
+        __reflect_variant_field_count(v)
+    }
+
+    fn variant_field(self, _ v: Variant, _ index: usize) -> Field {
+        __reflect_variant_field(v, index)
     }
 }
 
@@ -168,4 +271,74 @@ pub fn describe(_ t: Type) -> TypeDesc uses (r: Reflect) {
 /// finished struct or tuple type.
 pub fn field_type(_ t: Type, _ index: usize) -> Type uses (r: Reflect) {
     r.field_type(t, index)
+}
+
+/// Returns the number of visible fields of a finished struct or tuple type.
+pub fn field_count(_ t: Type) -> usize uses (r: Reflect) {
+    r.field_count(t)
+}
+
+/// Returns a handle to the `index`-th visible field of a finished struct or tuple.
+pub fn field(_ t: Type, _ index: usize) -> Field uses (r: Reflect) {
+    r.field(t, index)
+}
+
+/// Returns the declaration ordinal of `f` in its owning struct, tuple, or variant.
+pub fn field_index(_ f: Field) -> usize uses (r: Reflect) {
+    r.field_index(f)
+}
+
+/// Returns the checked identifier spelling of a named field.
+pub fn field_name(_ f: Field) -> Ident uses (r: Reflect) {
+    r.field_name(f)
+}
+
+/// Returns the compile-time `Type` of `f`.
+pub fn field_ty(_ f: Field) -> Type uses (r: Reflect) {
+    r.field_ty(f)
+}
+
+/// Returns the number of variants of a finished enum type.
+pub fn variant_count(_ t: Type) -> usize uses (r: Reflect) {
+    r.variant_count(t)
+}
+
+/// Returns a handle to the `index`-th variant of a finished enum type.
+pub fn variant(_ t: Type, _ index: usize) -> Variant uses (r: Reflect) {
+    r.variant(t, index)
+}
+
+/// Returns the declaration ordinal of `v` in its owning enum.
+pub fn variant_index(_ v: Variant) -> usize uses (r: Reflect) {
+    r.variant_index(v)
+}
+
+/// Returns the checked identifier spelling of an enum variant.
+pub fn variant_name(_ v: Variant) -> Ident uses (r: Reflect) {
+    r.variant_name(v)
+}
+
+/// Returns `true` if `v` is a unit enum variant.
+pub fn is_unit_variant(_ v: Variant) -> bool uses (r: Reflect) {
+    r.is_unit_variant(v)
+}
+
+/// Returns `true` if `v` is a tuple enum variant.
+pub fn is_tuple_variant(_ v: Variant) -> bool uses (r: Reflect) {
+    r.is_tuple_variant(v)
+}
+
+/// Returns `true` if `v` is a record enum variant.
+pub fn is_record_variant(_ v: Variant) -> bool uses (r: Reflect) {
+    r.is_record_variant(v)
+}
+
+/// Returns the number of payload fields of an enum variant.
+pub fn variant_field_count(_ v: Variant) -> usize uses (r: Reflect) {
+    r.variant_field_count(v)
+}
+
+/// Returns a handle to the `index`-th payload field of an enum variant.
+pub fn variant_field(_ v: Variant, _ index: usize) -> Field uses (r: Reflect) {
+    r.variant_field(v, index)
 }

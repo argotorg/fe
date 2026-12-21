@@ -575,6 +575,9 @@ impl<'db> TyChecker<'db> {
             Expr::With(bindings, body) => {
                 self.check_with(expr, bindings, *body, expected, result_discarded)
             }
+            Expr::ItemQuote { candidates, holes } => {
+                self.check_item_quote(candidates, holes, expected)
+            }
         };
         self.env.leave_expr();
         // Only `ref p`, `mut p`, projection calls and a product parameter grant
@@ -2063,6 +2066,48 @@ impl<'db> TyChecker<'db> {
             }
             None => unknown_ty,
         }
+    }
+
+    fn check_item_quote(
+        &mut self,
+        candidates: &[crate::core::meta::CodeKind],
+        holes: &[(ExprId, Option<crate::core::meta::CodeKind>)],
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
+        use crate::core::meta::{CodeKind, code_kind_from_ty, code_ty_for_kind};
+
+        let expected_resolved = self.table.instantiate_to_term(expected);
+        let default_kind = candidates.first().copied().unwrap_or(CodeKind::Item);
+        let chosen_kind = code_kind_from_ty(self.db, expected_resolved)
+            .filter(|kind| candidates.contains(kind))
+            .unwrap_or(default_kind);
+
+        let body = self.body();
+        for &(hole_expr, spread_kind) in holes {
+            if let Some(expected_spread_kind) = spread_kind {
+                let expected_spread_ty =
+                    code_ty_for_kind(self.db, self.env.scope(), expected_spread_kind)
+                        .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                self.check_expr(hole_expr, expected_spread_ty);
+            } else {
+                let hole_expected = self.fresh_ty();
+                let hole_prop = self.check_expr(hole_expr, hole_expected);
+                let hole_ty = self.table.instantiate_to_term(hole_prop.ty);
+                if !hole_ty.has_invalid(self.db) && !is_valid_single_splice_ty(self.db, hole_ty) {
+                    let expected_expr = code_ty_for_kind(self.db, self.env.scope(), CodeKind::Expr)
+                        .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.push_diag(BodyDiag::TypeMismatch {
+                        span: hole_expr.span(body).into(),
+                        expected: expected_expr,
+                        given: hole_ty,
+                    });
+                }
+            }
+        }
+
+        let ty = code_ty_for_kind(self.db, self.env.scope(), chosen_kind)
+            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+        ExprProp::new(ty, false)
     }
 
     fn check_with(
@@ -6953,4 +6998,19 @@ impl TraitOps for AugAssignOp {
             Range => unreachable!("Range operator cannot be used in augmented assignment"),
         }
     }
+}
+
+fn is_valid_single_splice_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    let inner = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
+    crate::core::meta::code_kind_from_ty(db, inner).is_some()
+        || crate::core::meta::is_core_ident_ty(db, inner)
+        || inner.is_type_val(db).is_some()
+        || inner.is_integral(db)
+        || inner.is_bool(db)
+        || inner.is_string(db)
+        || inner.is_core_dyn_string(db)
+        || matches!(
+            inner.data(db),
+            TyData::TyVar(var) if matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Diverging)
+        )
 }

@@ -8,7 +8,7 @@ use parser::syntax_kind::SyntaxKind;
 
 use super::types::{
     Doc, ToDoc, TokenPiece, block_list_auto, block_list_spaced_auto, has_comment_tokens,
-    singleton_tuple, token_doc,
+    quote_hole_doc, singleton_tuple, token_doc,
 };
 
 impl ToDoc for ast::Pat {
@@ -22,6 +22,7 @@ impl ToDoc for ast::Pat {
             PatKind::PathTuple(path_tuple) => path_tuple.to_doc(ctx),
             PatKind::Record(record) => record.to_doc(ctx),
             PatKind::Or(or) => or.to_doc(ctx),
+            PatKind::QuoteHole(hole) => quote_hole_doc(ctx, hole.syntax()),
         }
     }
 }
@@ -141,7 +142,7 @@ impl ToDoc for ast::RecordPatFieldList {
             self.syntax(),
             "{",
             "}",
-            ast::RecordPatField::cast,
+            ast::DeclListElement::<ast::RecordPatField>::cast,
             indent,
             true,
         )
@@ -151,6 +152,19 @@ impl ToDoc for ast::RecordPatFieldList {
 impl ToDoc for ast::RecordPatField {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
+        if has_comment_tokens(self.syntax()) {
+            return alloc.text(ctx.snippet(self.syntax().text_range()));
+        }
+
+        let hole = self.syntax().children().find_map(ast::QuoteHole::cast);
+        if let Some(hole) = hole {
+            let label = hole.to_doc(ctx);
+            return if let Some(pat) = self.pat() {
+                label.append(alloc.text(": ")).append(pat.to_doc(ctx))
+            } else {
+                label
+            };
+        }
 
         match (self.name(), self.pat()) {
             (Some(name), Some(pat)) => alloc

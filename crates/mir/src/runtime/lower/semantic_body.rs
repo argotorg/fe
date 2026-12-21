@@ -281,7 +281,8 @@ impl<'db> RuntimeSemanticBody<'db> {
             | NExpr::IsEnumVariant { .. }
             | NExpr::CodeRegionOffset { .. }
             | NExpr::CodeRegionLen { .. }
-            | NExpr::ConstructType { .. } => {}
+            | NExpr::ConstructType { .. }
+            | NExpr::ItemQuote { .. } => {}
         }
     }
 

@@ -71,6 +71,7 @@ impl<'db> Pat<'db> {
                 let rhs = Self::lower_ast_opt(ctxt, or.rhs());
                 Pat::Or(lhs, rhs)
             }
+            ast::PatKind::QuoteHole(_) => Pat::WildCard,
         };
 
         ctxt.push_pat(pat, HirOrigin::raw(&ast))

@@ -69,6 +69,7 @@ impl<'db> TypeId<'db> {
             ast::TypeKind::TraitFamily(family) => {
                 TypeKind::TraitFamily(TraitRefId::lower_ast_partial(ctxt, family.trait_ref()))
             }
+            ast::TypeKind::QuoteHole(_) => TypeKind::Path(Partial::Absent),
         };
 
         TypeId::new(ctxt.db(), kind)

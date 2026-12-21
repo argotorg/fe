@@ -7643,6 +7643,18 @@ impl<'db> TypedBody<'db> {
                     seen,
                 );
             }
+            Expr::ItemQuote { holes, .. } => {
+                for &(hole, _) in holes {
+                    self.collect_explicit_return_param_sources_in_expr(
+                        db,
+                        body,
+                        hole,
+                        out,
+                        saw_non_param,
+                        seen,
+                    );
+                }
+            }
             Expr::Closure { .. } => {
                 *saw_non_param = true;
             }
