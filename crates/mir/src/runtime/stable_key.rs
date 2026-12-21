@@ -361,6 +361,7 @@ fn ty_mentions_effect_provider_param<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'
     match ty.data(db) {
         TyData::TyParam(param) => param.is_effect_provider(),
         TyData::AssocTy(assoc) => trait_ref_mentions_effect_provider_param(db, assoc.trait_),
+        TyData::TypeEval(_) => false,
         TyData::QualifiedTy(trait_inst) => {
             trait_inst_mentions_effect_provider_param(db, *trait_inst)
         }
@@ -379,6 +380,7 @@ fn root_provider_scope_identity<'db>(
 ) -> String {
     match scope {
         RootProviderScope::Func(func) => format!("func${}", item_identity(db, func.into())),
+        RootProviderScope::Const(const_) => format!("const${}", item_identity(db, const_.into())),
         RootProviderScope::Contract(contract) => {
             format!("contract${}", item_identity(db, contract.into()))
         }
@@ -395,6 +397,7 @@ fn effect_param_site_identity<'db>(
             item_identity(db, func.into()),
             mode_identity(mode.or(mode_body(db, func)))
         ),
+        EffectParamSite::Const(const_) => format!("const${}", item_identity(db, const_.into())),
         EffectParamSite::Contract(contract) => {
             format!("contract${}", item_identity(db, contract.into()))
         }
@@ -496,6 +499,7 @@ pub fn type_identity<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> String {
                     family.written(db)
                 )
             }
+            TyBase::TypeVal(kind_id) => format!("type_val${}", kind_id.kind(db).pretty_print(db)),
         },
         TyData::TyParam(param) => {
             format!(
@@ -517,6 +521,10 @@ pub fn type_identity<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> String {
                 stable_identity_fingerprint(&const_ty.pretty_print_concrete(db))
             )
         }
+        TyData::TypeEval(_) => format!(
+            "type_eval${}",
+            stable_identity_fingerprint(ty.pretty_print(db))
+        ),
         TyData::Never => "never".to_string(),
         TyData::TyVar(_) => format!("var${}", stable_identity_fingerprint(ty.pretty_print(db))),
         TyData::Invalid(cause) => {

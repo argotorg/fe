@@ -321,8 +321,8 @@ pub contract Store {
     }
 }
 
-fn run<M>(_ message: own M) -> M::Return uses (evm: mut Evm)
-where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+fn run<M>(_ message: own M) -> M::Reply uses (evm: mut Evm)
+where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
 {
     let addr = evm.create2<Store>(value: Wei::zero(), args: (), salt: 0)
     evm.call(addr: addr, gas: 1000000, value: Wei::zero(), message: message)

@@ -146,6 +146,17 @@ fn lower_hir_ty_impl<'db>(
             TyId::app(db, array, TyId::const_ty(db, len_ty))
         }
 
+        HirTyKind::Expr(body, generic_args) => {
+            let base = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
+            if generic_args.data(db).is_empty() {
+                base
+            } else {
+                let args =
+                    lower_generic_arg_list(db, *generic_args, scope, assumptions, lowering_cx);
+                TyId::foldl(db, base, &args)
+            }
+        }
+
         HirTyKind::Never => TyId::never(db),
     };
     // A `#[view]` type exists only behind accesses, never inside a value.
@@ -372,6 +383,206 @@ pub(crate) fn lower_opt_const_body<'db>(
     }
     lower_const_body_path(db, body, scope, assumptions, lowering_cx)
         .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = lower_type_expr_body_cycle_initial)]
+pub(crate) fn lower_type_expr_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Partial<Body<'db>>,
+    mode: ConstBodyLowering,
+) -> TyId<'db> {
+    let Some(body) = body.to_opt() else {
+        return TyId::invalid(db, InvalidCause::ParseError);
+    };
+    if mode == ConstBodyLowering::Deferred {
+        // Deferred lowering (used for structural/cycle scans) avoids running
+        // CTFE before the surrounding definitions are indexed, while signalling
+        // to `adt_field_params` that this field may hold any parameter.
+        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
+    }
+    lower_type_expr_body_with_capture(
+        db,
+        Partial::Present(body),
+        ConstCaptureEnv::identity_for_body(db, body),
+        mode,
+    )
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = lower_type_expr_body_with_capture_cycle_initial
+)]
+pub(crate) fn lower_type_expr_body_with_capture<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Partial<Body<'db>>,
+    capture: ConstCaptureEnv<'db>,
+    mode: ConstBodyLowering,
+) -> TyId<'db> {
+    let Some(body) = body.to_opt() else {
+        return TyId::invalid(db, InvalidCause::ParseError);
+    };
+    if mode == ConstBodyLowering::Deferred {
+        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
+    }
+    let expected = infer_type_expr_expected_ty(db, body);
+    let const_ty = ConstTyId::unevaluated(
+        db,
+        Partial::Present(body),
+        Some(expected),
+        Some(expected),
+        capture.clone(),
+        super::const_ty::UnevaluatedConstPolicy::Evaluate,
+    );
+    let evaluated = const_ty.evaluate(db, Some(expected));
+    match evaluated.data(db) {
+        ConstTyData::Value(value) => match value.value().value(db) {
+            crate::analysis::semantic::SemConstValue::Type(ty) => *ty,
+            _ => TyId::invalid(
+                db,
+                InvalidCause::ConstTyMismatch {
+                    expected,
+                    given: evaluated.ty(db),
+                },
+            ),
+        },
+        ConstTyData::Invalid(ty) => *ty,
+        _ => build_stuck_type_eval(db, body, expected, capture),
+    }
+}
+
+fn lower_type_expr_body_with_capture_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: Partial<Body<'db>>,
+    _: ConstCaptureEnv<'db>,
+    _: ConstBodyLowering,
+) -> TyId<'db> {
+    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+}
+
+fn infer_type_expr_expected_ty<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> TyId<'db> {
+    use crate::hir_def::Expr;
+    let exprs = body.exprs(db);
+    if let Some(Expr::Call(callee_expr, _)) =
+        exprs.get(body.expr(db)).and_then(|e| e.clone().to_opt())
+        && let Some(Expr::Path(Partial::Present(callee_path))) =
+            exprs.get(callee_expr).and_then(|e| e.clone().to_opt())
+        && let Ok(NameResKind::Scope(ScopeId::Item(ItemKind::Func(func)))) =
+            resolve_ident_to_bucket(db, callee_path, body.scope())
+                .pick(NameDomain::VALUE)
+                .as_ref()
+                .map(|res| res.kind)
+        && let Some(hir_ret_ty) = func.ret_type_ref(db)
+    {
+        let ret_ty = lower_hir_ty(
+            db,
+            hir_ret_ty,
+            func.scope(),
+            PredicateListId::empty_list(db),
+        );
+        if ret_ty.is_type_val(db).is_some() {
+            return ret_ty;
+        }
+    }
+    TyId::type_ty(db)
+}
+
+fn build_stuck_type_eval<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expected: TyId<'db>,
+    capture: ConstCaptureEnv<'db>,
+) -> TyId<'db> {
+    use super::ty_check::{BodyOwner, ValuePathRef, infer_body};
+    use super::ty_def::{TypeEvalArg, TypeEvalData};
+    use crate::hir_def::{Expr, LitKind};
+
+    let expected_kind = expected.is_type_val(db).unwrap_or(Kind::Star);
+    let profile = super::const_check::requested_eval_profile_for_body(db, body);
+    let owner = BodyOwner::AnonConstBody { body, expected };
+    let (_, typed_body) = infer_body(db, owner);
+    let root_expr = body.expr(db);
+
+    if let Some(Expr::Call(_, call_args)) = body
+        .exprs(db)
+        .get(root_expr)
+        .and_then(|e| e.clone().to_opt())
+        && let Some(callable) = typed_body.callable_expr(root_expr)
+    {
+        let mut extracted_args = Vec::with_capacity(call_args.len());
+        let mut all_extracted = true;
+        for arg in &call_args {
+            let arg_ty = typed_body.expr_ty(db, arg.expr);
+            if arg_ty.is_type_val(db).is_some() {
+                if let Some(ValuePathRef::TypeValue(ty)) = typed_body.value_path_ref(arg.expr) {
+                    extracted_args.push(TypeEvalArg::Type(ty));
+                } else {
+                    all_extracted = false;
+                    break;
+                }
+            } else if let Some(ValuePathRef::TypeConst(ty)) = typed_body.value_path_ref(arg.expr)
+                && let TyData::ConstTy(const_ty) = ty.data(db)
+            {
+                extracted_args.push(TypeEvalArg::Const(*const_ty));
+            } else if let Some(Expr::Lit(LitKind::Int(int_id))) = body
+                .exprs(db)
+                .get(arg.expr)
+                .and_then(|e| e.clone().to_opt())
+            {
+                let value = num_bigint::BigInt::from(int_id.data(db).clone());
+                let const_ty = ConstTyId::integer(db, arg_ty, value);
+                extracted_args.push(TypeEvalArg::Const(const_ty));
+            } else if let Some(Expr::Lit(LitKind::Bool(b))) = body
+                .exprs(db)
+                .get(arg.expr)
+                .and_then(|e| e.clone().to_opt())
+            {
+                let const_ty = crate::analysis::ty::const_ty::const_ty_from_sem_const(
+                    db,
+                    crate::analysis::semantic::bool_const(db, b),
+                );
+                extracted_args.push(TypeEvalArg::Const(const_ty));
+            } else {
+                all_extracted = false;
+                break;
+            }
+        }
+        if all_extracted {
+            let eval_ty = TyId::type_eval_with_profile(
+                db,
+                TypeEvalData::Call {
+                    callee: callable.callable_def(),
+                    generic_args: callable.generic_args().to_vec(),
+                    args: extracted_args,
+                },
+                expected_kind,
+                profile,
+            );
+            return match capture {
+                ConstCaptureEnv::Bound(subst) => {
+                    crate::analysis::ty::subst::substitute_complete(db, eval_ty, &subst)
+                        .unwrap_or(eval_ty)
+                }
+                ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => eval_ty,
+            };
+        }
+    }
+
+    TyId::type_eval_with_profile(
+        db,
+        TypeEvalData::Expr { body, capture },
+        expected_kind,
+        profile,
+    )
+}
+
+fn lower_type_expr_body_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: Partial<Body<'db>>,
+    _: ConstBodyLowering,
+) -> TyId<'db> {
+    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
 }
 
 /// Whether lowering reads an anonymous constant as the constant, trait
@@ -962,9 +1173,28 @@ fn lower_type_alias_from_hir_in_mode<'db>(
             cycle.push(alias);
             TyId::invalid(db, InvalidCause::AliasCycle(cycle))
         }
+    } else if matches!(
+        alias_to.data(db),
+        TyData::Invalid(
+            InvalidCause::ConstEvalRecursiveConst { .. } | InvalidCause::TypeLoweringCycle
+        )
+    ) {
+        TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
+    } else if matches!(
+        alias_to.data(db),
+        TyData::Invalid(InvalidCause::DeferredTypeExpr)
+    ) {
+        alias_to
     } else if alias_to.has_invalid(db) {
-        // Should be reported by TypeAliasAnalysisPass
-        TyId::invalid(db, InvalidCause::Other)
+        if let Some(ref cause @ InvalidCause::ConstEvalInvalidOperation { ref message, .. }) =
+            crate::analysis::ty::ty_error::first_invalid_ty_cause(db, alias_to)
+            && message.contains(crate::analysis::semantic::access::trust::CTFE_TRUST_ERROR_FRAGMENT)
+        {
+            TyId::invalid(db, cause.clone())
+        } else {
+            // Should be reported by TypeAliasAnalysisPass
+            TyId::invalid(db, InvalidCause::Other)
+        }
     } else if let Some(space) = crate::core::semantic::type_alias_pointer_space(db, alias) {
         match alias_to.as_ptr(db) {
             Some((target, AddressSpace::Memory)) => TyId::ptr_in(db, space, target),
@@ -1178,6 +1408,8 @@ pub(crate) fn lower_generic_arg_list_reporting<'db>(
             GenericArg::AssocType(_) => {
                 invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
             }
+            // Kind arguments are only valid on `Type<K>`, handled in path resolution.
+            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::Other),
         })
         .collect()
 }
@@ -2046,7 +2278,7 @@ fn non_recursive_const_param_ty<'db>(
     }
 }
 
-pub(super) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
+pub(crate) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
     match kind {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Constraint => Kind::Constraint,

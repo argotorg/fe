@@ -1,0 +1,645 @@
+use core::codec::{
+    ArraySink, BoundedSink, ByteCursor, ByteSink, CountingSink,
+}
+use core::marker::Copy
+use core::result::Result
+use ingot::basic::{SszDecode, SszEncode, SszLayout, decode_from, decode_u64, encode_fixed, encode_u64}
+use ingot::collections::{
+    Bitlist, Bitvector, ByteList, ByteVector, List, ProgressiveBitlist, ProgressiveByteList,
+    ProgressiveList, Vector,
+}
+use ingot::derive::{
+    SszCompatibleUnionDerive, SszDecodeDerive, SszEncodeDerive, SszHashDerive, SszLayoutDerive,
+    SszProgressiveHashDerive,
+}
+use ingot::error::{MAX_SSZ_OFFSET, SszError}
+use ingot::gindex::{
+    bounded_leaf_gindex, chunks_for_basic, gindex_concat, gindex_depth, packed_chunk_index,
+    progressive_chunk_gindex, validate_multiproof_indices, verify_merkle_multiproof,
+    verify_merkle_proof,
+}
+use ingot::hasher::{
+    Chunk, Sha256Soft, Shake256_320, SszHash, SszHasher, hash_tree_root, sha256_64,
+    shake256_80_to_40, shake256_to_40,
+}
+use ingot::merkle::{
+    Mixin, TreeShape, hash_basic_list, hash_basic_progressive_list, hash_basic_vector,
+    hash_progressive_container, merkleize_chunks,
+}
+use ingot::zero_hashes::{SHA256_ZERO_HASHES, SHAKE256_320_ZERO_HASHES}
+
+fn assert_encoded_len_law<T: SszEncode + Copy>(_ v: T) {
+    let sink = match v.encode_to(CountingSink::new(MAX_SSZ_OFFSET)) {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic(),
+    }
+    let counted = match sink.finish() {
+        Result::Ok(n) => n,
+        Result::Err(_) => panic(),
+    }
+    assert!(counted == v.encoded_len())
+}
+
+#[test]
+fn test_u64_and_bool_roundtrip_and_faults() {
+    let bytes = encode_u64(0x0102030405060708)
+    assert!(bytes[0] == 0x08)
+    assert!(bytes[7] == 0x01)
+    let decoded = match decode_u64(bytes) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(decoded == 0x0102030405060708)
+
+    match decode_from<bool, [u8; 1]>([2]) {
+        Result::Err(e) => {
+            let want = SszError::NotABit { value: 2 }
+            let other = SszError::NotABit { value: 3 }
+            assert!(e == want)
+            assert!(e != other)
+            assert!(e.reason() == "NOT_A_BIT")
+        }
+        _ => panic(),
+    }
+
+    match decode_from<u64, [u8; 4]>([0; 4]) {
+        Result::Err(e) => {
+            let want = SszError::Scope {
+                expected: 8,
+                actual: 4,
+            }
+            let swapped = SszError::Scope {
+                expected: 4,
+                actual: 8,
+            }
+            assert!(e == want)
+            assert!(e != swapped)
+            assert!(e.reason() == "SCOPE")
+        }
+        _ => panic(),
+    }
+}
+
+#[test]
+fn test_bitvector_and_bitlist_faults() {
+    match decode_from<Bitvector<5>, [u8; 1]>([0x20]) {
+        Result::Err(e) => {
+            assert!(e == SszError::PaddingBits)
+            assert!(e.reason() == "PADDING_BITS")
+        }
+        _ => panic(),
+    }
+    let bv = match decode_from<Bitvector<5>, [u8; 1]>([0x15]) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(bv.bit(0))
+    assert!(!bv.bit(1))
+    assert!(bv.bit(2))
+    assert!(bv.bit(4))
+
+    match decode_from<Bitlist<8>, [u8; 0]>([]) {
+        Result::Err(SszError::EmptyEncoding) => {}
+        _ => panic(),
+    }
+    match decode_from<Bitlist<8>, [u8; 2]>([0, 0]) {
+        Result::Err(SszError::NoDelimiter) => {}
+        _ => panic(),
+    }
+    match decode_from<Bitlist<8>, [u8; 2]>([1, 0]) {
+        Result::Err(SszError::TrailingZeros) => {}
+        _ => panic(),
+    }
+    let bl = match decode_from<Bitlist<8>, [u8; 1]>([0x0d]) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(bl.len() == 3)
+    assert!(bl.bit(0))
+    assert!(!bl.bit(1))
+    assert!(bl.bit(2))
+    let bl2 = match Bitlist<8>::from_parts([0xfd], 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(bl == bl2)
+    let sink = match bl.encode_to(BoundedSink<4>::new()) {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic(),
+    }
+    let (buf, n) = match sink.finish() {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(n == 1)
+    assert!(buf[0] == 0x0d)
+}
+
+#[test]
+fn test_nested_list_and_counting_sink_law() {
+    let a = ByteVector<4>::new([1, 2, 3, 4])
+    let b = ByteVector<4>::new([5, 6, 7, 8])
+    let list = match List<ByteVector<4>, 4>::from_parts(
+        [a, b, ByteVector<4>::zero(), ByteVector<4>::zero()],
+        2,
+    ) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    let sink = match list.encode_to(BoundedSink<16>::new()) {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic(),
+    }
+    let (buf, n) = match sink.finish() {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(n == 8)
+    let wire: [u8; 8] = [
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]
+    let decoded = match decode_from<List<ByteVector<4>, 4>, [u8; 8]>(wire) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(decoded == list)
+
+    // CountingSink == encoded_len law across basic and collection types.
+    assert_encoded_len_law<u64>(42)
+    assert_encoded_len_law<bool>(true)
+    assert_encoded_len_law<ByteVector<4>>(a)
+    let blist = match ByteList<4>::from_parts([1, 2, 0, 0], 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_encoded_len_law<ByteList<4>>(blist)
+    let pblist = match ProgressiveByteList<4>::from_parts([9, 8, 7, 0], 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_encoded_len_law<ProgressiveByteList<4>>(pblist)
+    assert_encoded_len_law<List<ByteVector<4>, 4>>(list)
+    let vlist = match List<ByteList<4>, 2>::from_parts([blist, ByteList<4>::empty()], 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_encoded_len_law<List<ByteList<4>, 2>>(vlist)
+    let bv5 = match Bitvector<5>::from_bytes([0x15]) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_encoded_len_law<Bitvector<5>>(bv5)
+    let bl8 = match Bitlist<8>::from_parts([0x05], 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_encoded_len_law<Bitlist<8>>(bl8)
+    let pbl8 = match ProgressiveBitlist<8>::from_parts([0x05], 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_encoded_len_law<ProgressiveBitlist<8>>(pbl8)
+    assert_encoded_len_law<Vector<u64, 2>>(Vector<u64, 2>::new([1, 2]))
+    let plist = match ProgressiveList<u64, 4>::from_parts([1, 2, 3, 0], 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_encoded_len_law<ProgressiveList<u64, 4>>(plist)
+}
+
+#[test]
+fn test_sha256_and_shake256_zero_tables_and_multiblock() {
+    var z32 = Chunk<Sha256Soft>::zero()
+    var z40 = Chunk<Shake256_320>::zero()
+    var d: usize = 0
+    while d < 8 {
+        assert!(z32 == Chunk<Sha256Soft>::from_bytes(SHA256_ZERO_HASHES[d]))
+        assert!(z32 == Chunk<Sha256Soft>::zero_root(d))
+        assert!(z40 == Chunk<Shake256_320>::from_bytes(SHAKE256_320_ZERO_HASHES[d]))
+        assert!(z40 == Chunk<Shake256_320>::zero_root(d))
+        z32 = Chunk<Sha256Soft>::hash_pair(z32, z32)
+        z40 = Chunk<Shake256_320>::hash_pair(z40, z40)
+        d += 1
+    }
+    assert!(SHA256_ZERO_HASHES[1][0] == 0xf5)
+    assert!(SHA256_ZERO_HASHES[1][31] == 0x4b)
+    assert!(SHAKE256_320_ZERO_HASHES[1][0] == 0xe2)
+    assert!(SHAKE256_320_ZERO_HASHES[1][39] == 0x99)
+
+    // FIPS 202 multi-block SHAKE256 boundary checks: N = 135 (0x9F), 136 (empty final block), 200.
+    var d135: [u8; 135] = [0; 135]
+    var i: usize = 0
+    while i < 135 {
+        d135[i] = ((i * 7 + 3) % 256).downcast_truncate()
+        i += 1
+    }
+    assert!(
+        Chunk<Shake256_320>::from_bytes(shake256_to_40<135>(d135))
+            == Chunk<Shake256_320>::from_bytes([
+                0x02, 0x13, 0xfc, 0x98, 0x35, 0x2f, 0x00, 0x9f, 0xaf, 0xdf,
+                0x8e, 0xe1, 0xea, 0x36, 0x39, 0x14, 0x85, 0xa8, 0x5a, 0xa6,
+                0xf6, 0xc0, 0x7a, 0x5c, 0xd8, 0x12, 0x66, 0xd2, 0x1e, 0xb1,
+                0x7f, 0x9a, 0xf3, 0xe3, 0xa6, 0xaa, 0x4a, 0x5e, 0x03, 0x79,
+            ])
+    )
+
+    var d136: [u8; 136] = [0; 136]
+    i = 0
+    while i < 136 {
+        d136[i] = ((i * 7 + 3) % 256).downcast_truncate()
+        i += 1
+    }
+    assert!(
+        Chunk<Shake256_320>::from_bytes(shake256_to_40<136>(d136))
+            == Chunk<Shake256_320>::from_bytes([
+                0xc0, 0x0f, 0x43, 0x81, 0x1e, 0x5b, 0x4a, 0x38, 0xe1, 0x4e,
+                0x3c, 0x06, 0xd8, 0xa5, 0xce, 0x34, 0x11, 0x5a, 0x19, 0xcd,
+                0x60, 0x4c, 0xe5, 0xba, 0xc6, 0xc3, 0x82, 0x3b, 0x76, 0x04,
+                0x6d, 0x5c, 0x6b, 0x14, 0x9f, 0x17, 0x3b, 0xef, 0x30, 0x89,
+            ])
+    )
+
+    var d200: [u8; 200] = [0; 200]
+    i = 0
+    while i < 200 {
+        d200[i] = ((i * 7 + 3) % 256).downcast_truncate()
+        i += 1
+    }
+    assert!(
+        Chunk<Shake256_320>::from_bytes(shake256_to_40<200>(d200))
+            == Chunk<Shake256_320>::from_bytes([
+                0xcd, 0x24, 0x48, 0x2e, 0x6e, 0x8e, 0xca, 0x55, 0x6b, 0xce,
+                0x1c, 0xad, 0x6d, 0xfe, 0xc6, 0xf4, 0xb5, 0x3b, 0xac, 0x32,
+                0xf6, 0xa0, 0xeb, 0x0a, 0x99, 0xaa, 0xaf, 0x25, 0x01, 0x8d,
+                0xb3, 0xc1, 0x59, 0x3c, 0xc1, 0x30, 0x4b, 0x2e, 0x7b, 0x90,
+            ])
+    )
+}
+
+#[test]
+fn test_eip8526_chunk_packing_and_gindex() {
+    assert!(chunks_for_basic<32>(5, 8) == 2)
+    assert!(chunks_for_basic<40>(5, 8) == 1)
+    match bounded_leaf_gindex(chunks_for_basic<32>(5, 8), packed_chunk_index<32>(4, 8)) {
+        Result::Ok(g) => assert!(g == 3),
+        Result::Err(_) => panic(),
+    }
+    match bounded_leaf_gindex(chunks_for_basic<40>(5, 8), packed_chunk_index<40>(4, 8)) {
+        Result::Ok(g) => assert!(g == 1),
+        Result::Err(_) => panic(),
+    }
+    // Out-of-range chunk_idx must return NotAPosition.
+    match bounded_leaf_gindex(2, 2) {
+        Result::Err(SszError::NotAPosition) => {}
+        _ => panic(),
+    }
+
+    assert!(chunks_for_basic<32>(5, 16) == 3)
+    assert!(chunks_for_basic<40>(5, 16) == 3)
+    match bounded_leaf_gindex(chunks_for_basic<40>(5, 16), packed_chunk_index<40>(2, 16)) {
+        Result::Ok(g) => assert!(g == 5),
+        Result::Err(_) => panic(),
+    }
+
+    match progressive_chunk_gindex(0) {
+        Result::Ok(g) => assert!(g == 4),
+        Result::Err(_) => panic(),
+    }
+    match progressive_chunk_gindex(1) {
+        Result::Ok(g) => assert!(g == 40),
+        Result::Err(_) => panic(),
+    }
+    match progressive_chunk_gindex(4) {
+        Result::Ok(g) => assert!(g == 43),
+        Result::Err(_) => panic(),
+    }
+    match progressive_chunk_gindex(5) {
+        Result::Ok(g) => assert!(g == 352),
+        Result::Err(_) => panic(),
+    }
+
+    // Progressive container validation rejects empty active_fields and trailing gap.
+    let c1 = hash_tree_root<u64, Sha256Soft>(1)
+    match hash_progressive_container<Sha256Soft, 2>([c1, c1], 0) {
+        Result::Err(SszError::ContainerEmpty) => {}
+        _ => panic(),
+    }
+    match hash_progressive_container<Sha256Soft, 2>([c1, c1], 1) {
+        Result::Err(SszError::LayoutTrailingGap) => {}
+        _ => panic(),
+    }
+    match hash_progressive_container<Sha256Soft, 2>([c1, c1], 4) {
+        Result::Err(SszError::LayoutWidth) => {}
+        _ => panic(),
+    }
+    // Inactive slot (bit 1 = 0 in active_fields = 0b101 = 5) must be masked to Chunk::zero().
+    let masked_a = match hash_progressive_container<Sha256Soft, 3>([c1, c1, c1], 5) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    let masked_b =
+        match hash_progressive_container<Sha256Soft, 3>([c1, Chunk<Sha256Soft>::zero(), c1], 5) {
+            Result::Ok(r) => r,
+            Result::Err(_) => panic(),
+        }
+    assert!(masked_a == masked_b)
+    // Width > 256 must fail with LayoutTooWide { width: 257 }.
+    let wide: [Chunk<Sha256Soft>; 257] = [Chunk<Sha256Soft>::zero(); 257]
+    match hash_progressive_container<Sha256Soft, 257>(wide, 1) {
+        Result::Err(e) => {
+            let want = SszError::LayoutTooWide { width: 257 }
+            assert!(e == want)
+            assert!(e.reason() == "LAYOUT_TOO_WIDE")
+        }
+        _ => panic(),
+    }
+}
+
+#[test]
+fn test_merkle_proof_and_multiproof_both_hashers() {
+    let c0 = hash_tree_root<u64, Sha256Soft>(1)
+    let c1 = hash_tree_root<u64, Sha256Soft>(2)
+    let c2 = hash_tree_root<u64, Sha256Soft>(3)
+    let c3 = hash_tree_root<u64, Sha256Soft>(4)
+    let root4 = match merkleize_chunks<Sha256Soft, 4>(
+        TreeShape::Bounded { chunk_limit: 4 },
+        [c0, c1, c2, c3],
+        4,
+        Mixin<Sha256Soft>::None,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+
+    let right_sub = Chunk<Sha256Soft>::hash_pair(c2, c3)
+    let ok = match verify_merkle_proof<Sha256Soft, 2>(c0, [c1, right_sub], 2, 4, root4) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    assert!(ok)
+
+    let mok = match verify_merkle_multiproof<Sha256Soft, 2, 2, 8>(
+        [c0, c2],
+        2,
+        [c3, c1],
+        2,
+        [4, 6],
+        2,
+        root4,
+    ) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    assert!(mok)
+
+    match verify_merkle_multiproof<Sha256Soft, 2, 2, 8>(
+        [c0, c2],
+        2,
+        [c3, c1],
+        1,
+        [4, 6],
+        2,
+        root4,
+    ) {
+        Result::Err(e) => {
+            let want = SszError::ProofLength {
+                expected: 2,
+                actual: 1,
+            }
+            assert!(e == want)
+            assert!(e.reason() == "PROOF_LENGTH")
+        }
+        _ => panic(),
+    }
+
+    match verify_merkle_multiproof<Sha256Soft, 2, 2, 8>(
+        [c0, c2],
+        2,
+        [c3, c1],
+        2,
+        [2, 4],
+        2,
+        root4,
+    ) {
+        Result::Err(e) => {
+            let want = SszError::NestedIndex { outer: 2, inner: 4 }
+            assert!(e == want)
+            assert!(e.reason() == "NESTED_INDEX")
+        }
+        _ => panic(),
+    }
+
+    let k0 = hash_tree_root<u64, Shake256_320>(1)
+    let k1 = hash_tree_root<u64, Shake256_320>(2)
+    let kroot = match merkleize_chunks<Shake256_320, 2>(
+        TreeShape::Bounded { chunk_limit: 2 },
+        [k0, k1],
+        2,
+        Mixin<Shake256_320>::None,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    let kok = match verify_merkle_proof<Shake256_320, 1>(k1, [k0], 1, 3, kroot) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    assert!(kok)
+}
+
+pub struct SampleHeader {
+    pub slot: u64,
+    pub proposer: u32,
+    pub active: bool,
+}
+
+impl Copy for SampleHeader {}
+impl SszLayout for SampleHeader with (SszLayoutDerive)
+impl SszEncode for SampleHeader with (SszEncodeDerive)
+impl SszDecode for SampleHeader with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for SampleHeader with (SszHashDerive)
+
+pub struct SampleEnvelope {
+    pub nonce: u64,
+    pub payload: ByteList<8>,
+    pub tag: u16,
+    pub extra: ByteList<8>,
+}
+
+impl Copy for SampleEnvelope {}
+impl SszLayout for SampleEnvelope with (SszLayoutDerive)
+impl SszEncode for SampleEnvelope with (SszEncodeDerive)
+impl SszDecode for SampleEnvelope with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for SampleEnvelope with (SszHashDerive)
+
+pub struct DerivedSquare {
+    pub side: u16,
+    pub color: u8,
+}
+
+impl Copy for DerivedSquare {}
+impl SszLayout for DerivedSquare with (SszLayoutDerive)
+impl SszEncode for DerivedSquare with (SszEncodeDerive)
+impl SszDecode for DerivedSquare with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for DerivedSquare with (SszProgressiveHashDerive<5>)
+
+pub struct DerivedCircle {
+    pub radius: u16,
+    pub color: u8,
+}
+
+impl Copy for DerivedCircle {}
+impl SszLayout for DerivedCircle with (SszLayoutDerive)
+impl SszEncode for DerivedCircle with (SszEncodeDerive)
+impl SszDecode for DerivedCircle with (SszDecodeDerive)
+impl<H: SszHasher> SszHash<H> for DerivedCircle with (SszProgressiveHashDerive<6>)
+
+pub enum DerivedShape {
+    Square(DerivedSquare),
+    Circle(DerivedCircle),
+}
+
+impl Copy for DerivedShape {}
+impl SszLayout for DerivedShape with (SszCompatibleUnionDerive)
+impl SszEncode for DerivedShape with (SszCompatibleUnionDerive)
+impl SszDecode for DerivedShape with (SszCompatibleUnionDerive)
+impl<H: SszHasher> SszHash<H> for DerivedShape with (SszCompatibleUnionDerive)
+
+#[test]
+fn test_derived_fixed_variable_progressive_and_union() {
+    // 1. Fixed container: layout, encode, decode, CountingSink law, dual-hasher hash_tree_root, fault.
+    assert!(SampleHeader::IS_FIXED)
+    assert!(SampleHeader::FIXED_SIZE == 13)
+    assert!(SampleHeader::HEAD_SIZE == 13)
+    let hdr = SampleHeader {
+        slot: 42,
+        proposer: 7,
+        active: true,
+    }
+    assert_encoded_len_law<SampleHeader>(hdr)
+    let hdr_bytes = match encode_fixed<SampleHeader, 13>(hdr) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    let hdr_dec = match decode_from<SampleHeader, [u8; 13]>(hdr_bytes) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(hdr_dec.slot == 42 && hdr_dec.proposer == 7 && hdr_dec.active)
+    match decode_from<SampleHeader, [u8; 12]>([0; 12]) {
+        Result::Err(SszError::Scope { expected, actual }) => {
+            assert!(expected == 13 && actual == 12)
+        }
+        _ => panic(),
+    }
+    let manual_hdr32 = match merkleize_chunks<Sha256Soft, 3>(
+        TreeShape::Bounded { chunk_limit: 3 },
+        [
+            hash_tree_root<u64, Sha256Soft>(42),
+            hash_tree_root<u32, Sha256Soft>(7),
+            hash_tree_root<bool, Sha256Soft>(true),
+        ],
+        3,
+        Mixin<Sha256Soft>::None,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    assert!(hash_tree_root<SampleHeader, Sha256Soft>(hdr) == manual_hdr32)
+
+    // 2. Variable container: head = 8 + 4 + 2 + 4 = 18; roundtrip + offset faults.
+    assert!(!SampleEnvelope::IS_FIXED)
+    assert!(SampleEnvelope::FIXED_SIZE == 0)
+    assert!(SampleEnvelope::HEAD_SIZE == 18)
+    let p1 = match ByteList<8>::from_parts([0xaa, 0xbb, 0, 0, 0, 0, 0, 0], 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    let p2 = match ByteList<8>::from_parts([0xcc, 0xdd, 0xee, 0, 0, 0, 0, 0], 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    let env = SampleEnvelope {
+        nonce: 9,
+        payload: p1,
+        tag: 0x1234,
+        extra: p2,
+    }
+    assert_encoded_len_law<SampleEnvelope>(env)
+    assert!(env.encoded_len() == 23)
+    let env_wire = match encode_fixed<SampleEnvelope, 23>(env) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    let env_dec = match decode_from<SampleEnvelope, [u8; 23]>(env_wire) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert!(env_dec.nonce == 9 && env_dec.tag == 0x1234 && env_dec.payload == p1 && env_dec.extra == p2)
+
+    // Variable container faults: ScopeTooSmall, FirstOffset, OffsetUnordered.
+    match decode_from<SampleEnvelope, [u8; 10]>([0; 10]) {
+        Result::Err(SszError::ScopeTooSmall { expected, actual }) => {
+            assert!(expected == 18 && actual == 10)
+        }
+        _ => panic(),
+    }
+    var bad_first = env_wire
+    bad_first[8] = 19
+    match decode_from<SampleEnvelope, [u8; 23]>(bad_first) {
+        Result::Err(SszError::FirstOffset { expected, actual }) => {
+            assert!(expected == 18 && actual == 19)
+        }
+        _ => panic(),
+    }
+    var bad_order = env_wire
+    bad_order[14] = 17
+    match decode_from<SampleEnvelope, [u8; 23]>(bad_order) {
+        Result::Err(SszError::OffsetUnordered { prev, next }) => {
+            assert!(prev == 18 && next == 17)
+        }
+        _ => panic(),
+    }
+
+    // 3. Derived EIP-7495 ProgressiveContainer (EIP-8526 Square) & EIP-8016 CompatibleUnion (Case L).
+    let sq = DerivedSquare { side: 1, color: 2 }
+    assert!(
+        hash_tree_root<DerivedSquare, Shake256_320>(sq)
+            == Chunk<Shake256_320>::from_bytes([
+                0xcd, 0xc2, 0xe5, 0x19, 0x53, 0xba, 0x90, 0x9e, 0xea, 0x00,
+                0x32, 0x8a, 0x4d, 0x87, 0x07, 0x07, 0xb5, 0xc3, 0x40, 0x7e,
+                0xd3, 0x3d, 0xd0, 0xa5, 0x87, 0x59, 0xd0, 0xa4, 0x06, 0x66,
+                0x1e, 0x53, 0x79, 0xb4, 0x73, 0x8d, 0x67, 0xc4, 0x4e, 0xd4,
+            ])
+    )
+    let shape = DerivedShape::Square(sq)
+    assert_encoded_len_law<DerivedShape>(shape)
+    assert!(shape.encoded_len() == 4)
+    let shape_wire = match encode_fixed<DerivedShape, 4>(shape) {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic(),
+    }
+    assert!(shape_wire[0] == 1 && shape_wire[1] == 1 && shape_wire[2] == 0 && shape_wire[3] == 2)
+    match decode_from<DerivedShape, [u8; 4]>(shape_wire) {
+        Result::Ok(DerivedShape::Square(s)) => assert!(s.side == 1 && s.color == 2),
+        _ => panic(),
+    }
+    assert!(
+        hash_tree_root<DerivedShape, Shake256_320>(shape)
+            == Chunk<Shake256_320>::from_bytes([
+                0x3f, 0xd5, 0xb3, 0xd0, 0x01, 0x99, 0xcc, 0xfb, 0x8d, 0xfb,
+                0xc4, 0xab, 0x62, 0xcb, 0xf3, 0xe0, 0x2d, 0xc5, 0x72, 0x59,
+                0x67, 0x63, 0x72, 0xad, 0xec, 0x3b, 0x43, 0xe2, 0xc0, 0x07,
+                0xd1, 0xcc, 0xe9, 0x03, 0xd5, 0xab, 0x95, 0xbb, 0x68, 0x8c,
+            ])
+    )
+    // CompatibleUnion faults: NoSelector and UnknownSelector.
+    match decode_from<DerivedShape, [u8; 0]>([]) {
+        Result::Err(SszError::NoSelector) => {}
+        _ => panic(),
+    }
+    match decode_from<DerivedShape, [u8; 4]>([9, 1, 0, 2]) {
+        Result::Err(SszError::UnknownSelector { selector }) => assert!(selector == 9),
+        _ => panic(),
+    }
+}

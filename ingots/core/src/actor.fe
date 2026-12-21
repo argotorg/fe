@@ -1,0 +1,12 @@
+/// A typed request paired with its unique reply type.
+///
+/// Target-neutral and wire-neutral: carries no ABI, wire, or `u64` assumptions.
+pub trait Request {
+    type Reply
+}
+
+/// Effectful handler answering a single request type `M`.
+pub trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ message: own M) -> M::Reply uses E
+}

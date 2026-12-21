@@ -118,6 +118,123 @@ fn sizes_connected<'db>(
     false
 }
 
+/// Computes the `#2180` size-equality representative map for `caller`, mapping
+/// each `usize` const parameter to the lowest-index parameter in its equivalence
+/// class.
+#[salsa::tracked(returns(ref), cycle_initial = size_equality_representatives_cycle_initial)]
+fn size_equality_representatives<'db>(
+    db: &'db dyn HirAnalysisDb,
+    caller: GenericParamOwner<'db>,
+) -> FxHashMap<ConstTyId<'db>, ConstTyId<'db>> {
+    let Ok(premises) = caller_premises(db, caller) else {
+        return FxHashMap::default();
+    };
+    let mut edges = FxHashMap::<SizePath<'db>, Vec<SizePath<'db>>>::default();
+    for (premise, premise_subst) in premises {
+        let Some(premise_typed) = check_predicate_formation(db, premise).well_formed() else {
+            continue;
+        };
+        let Ok(Some(premise_key)) = predicate_key(db, premise, premise_typed, &premise_subst)
+        else {
+            continue;
+        };
+        if let Some((a, b)) = premise_key.size_equality(db) {
+            edges.entry(a).or_default().push(b);
+            edges.entry(b).or_default().push(a);
+        }
+    }
+    if edges.is_empty() {
+        return FxHashMap::default();
+    }
+    let mut reps = FxHashMap::default();
+    let mut visited = FxHashSet::default();
+    for &start in edges.keys() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut pending = vec![start];
+        let mut component_params: Vec<(usize, ConstTyId<'db>)> = Vec::new();
+        while let Some(path) = pending.pop() {
+            if let SizePath::Param(ty) = path
+                && let TyData::ConstTy(cid) = ty.data(db)
+                && let ConstTyData::TyParam(p, _) = cid.data(db)
+            {
+                component_params.push((p.idx, *cid));
+            }
+            if let Some(neighbors) = edges.get(&path) {
+                for &next in neighbors {
+                    if visited.insert(next) {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        if let Some(&(_, best)) = component_params.iter().min_by_key(|(idx, _)| *idx) {
+            for &(_, cid) in &component_params {
+                if cid != best {
+                    reps.insert(cid, best);
+                }
+            }
+        }
+    }
+    reps
+}
+
+fn size_equality_representatives_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: GenericParamOwner<'db>,
+) -> FxHashMap<ConstTyId<'db>, ConstTyId<'db>> {
+    FxHashMap::default()
+}
+
+/// Canonicalizes a `usize` const-parameter path to the lowest-index parameter
+/// in its `#2180` `where` size-equality equivalence class for `scope`.
+pub(crate) fn canonical_size_equality_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    const_ty: ConstTyId<'db>,
+) -> ConstTyId<'db> {
+    let ConstTyData::TyParam(param, _) = const_ty.data(db) else {
+        return const_ty;
+    };
+    // Keep external item headers/signatures in their declared parameter names
+    // so callers can infer each const parameter independently before checking
+    // the callee's `where` equalities. Bodies and module-level trait-solver
+    // scopes apply the representative quotient.
+    if matches!(
+        scope,
+        ScopeId::Item(
+            ItemKind::Func(_)
+                | ItemKind::Impl(_)
+                | ItemKind::ImplTrait(_)
+                | ItemKind::Struct(_)
+                | ItemKind::Enum(_)
+                | ItemKind::TypeAlias(_)
+        )
+    ) {
+        return const_ty;
+    }
+    let caller = match premise_owner_in_scope(db, scope) {
+        Some(caller) => caller,
+        // `table_solver` normalizes goals under a module scope rather than the
+        // body scope; only fall back to the parameter's owner from module
+        // scopes (never from `where`-clause predicate bodies where
+        // `premise_owner_in_scope` intentionally refused to avoid cycles).
+        None if matches!(scope.item(), ItemKind::Mod(_) | ItemKind::TopMod(_)) => {
+            let Some(caller) = premise_owner_in_scope(db, param.owner) else {
+                return const_ty;
+            };
+            caller
+        }
+        None => return const_ty,
+    };
+    size_equality_representatives(db, caller)
+        .get(&const_ty)
+        .copied()
+        .unwrap_or(const_ty)
+}
+
 // A declaration's full parameter schema also resolves the parameters that
 // lexical lookup keeps owned by an enclosing impl, so one simultaneous
 // substitution instantiates a method's requirement with its callable arguments.
@@ -1394,6 +1511,9 @@ fn expression_const_bodies<'db>(
 
     let mut found: Vec<(Body<'db>, TyId<'db>)> = Vec::new();
     for (expr, data) in body.exprs(db).iter() {
+        if typed.type_construct_lowering(expr).is_some() {
+            continue;
+        }
         let entries = match data.borrowed().to_opt() {
             Some(Expr::ArrayRep(_, len)) => {
                 len.to_opt().zip(array_length_ty(db)).into_iter().collect()

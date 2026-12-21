@@ -562,7 +562,7 @@ impl<'db> TyChecker<'db> {
                 ExprProp::invalid(self.db)
             }
             Expr::MethodCall(..) => self.check_method_call(expr, expr_data),
-            Expr::Path(..) => self.check_path(expr, expr_data),
+            Expr::Path(..) => self.check_path(expr, expr_data, expected),
             Expr::RecordInit(..) => self.check_record_init(expr, expr_data, expected),
             Expr::Field(..) => self.check_field(expr, expr_data),
             Expr::Tuple(..) => self.check_tuple(expr, expr_data, expected),
@@ -574,6 +574,9 @@ impl<'db> TyChecker<'db> {
             Expr::AugAssign(..) => self.check_aug_assign(expr, expr_data),
             Expr::With(bindings, body) => {
                 self.check_with(expr, bindings, *body, expected, result_discarded)
+            }
+            Expr::ItemQuote { candidates, holes } => {
+                self.check_item_quote(candidates, holes, expected)
             }
         };
         self.env.leave_expr();
@@ -800,10 +803,9 @@ impl<'db> TyChecker<'db> {
         };
         let params = params.data(self.db);
         let span: DynLazySpan<'db> = expr.span(self.body()).into();
-        if matches!(
-            self.env.owner(),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
-        ) {
+        if matches!(self.env.owner(), BodyOwner::AnonConstBody { .. })
+            && !crate::analysis::ty::const_check::body_supports_const_closures(self.db, self.body())
+        {
             self.push_diag(BodyDiag::ClosureInConstContext {
                 primary: span.clone(),
             });
@@ -2066,6 +2068,93 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    fn check_item_quote(
+        &mut self,
+        candidates: &[crate::core::meta::CodeKind],
+        holes: &[(ExprId, crate::core::meta::QuoteHoleExpect)],
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
+        use crate::core::meta::{CodeKind, QuoteHoleExpect, code_kind_from_ty, code_ty_for_kind};
+
+        let expected_resolved = self.table.instantiate_to_term(expected);
+        let default_kind = candidates.first().copied().unwrap_or(CodeKind::Item);
+        let chosen_kind = code_kind_from_ty(self.db, expected_resolved)
+            .filter(|kind| candidates.contains(kind))
+            .unwrap_or(default_kind);
+
+        let body = self.body();
+        for &(hole_expr, hole_expect) in holes {
+            match hole_expect {
+                QuoteHoleExpect::Spread(expected_spread_kind) => {
+                    let expected_spread_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), expected_spread_kind)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_spread_ty);
+                }
+                QuoteHoleExpect::Item => {
+                    let expected_item_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), CodeKind::Item)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_item_ty);
+                }
+                QuoteHoleExpect::Arm => {
+                    let expected_arm_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), CodeKind::Arm)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_arm_ty);
+                }
+                QuoteHoleExpect::Ident => {
+                    let expected_ident_ty = crate::analysis::ty::corelib::resolve_lib_type_path(
+                        self.db,
+                        self.env.scope(),
+                        "core::meta::Ident",
+                    )
+                    .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_ident_ty);
+                }
+                QuoteHoleExpect::Expr
+                | QuoteHoleExpect::StmtOrExpr
+                | QuoteHoleExpect::Type
+                | QuoteHoleExpect::Pat
+                | QuoteHoleExpect::FieldAccess => {
+                    let hole_expected = self.fresh_ty();
+                    let hole_prop = self.check_expr(hole_expr, hole_expected);
+                    let hole_ty = self.table.instantiate_to_term(hole_prop.ty);
+                    if !hole_ty.has_invalid(self.db)
+                        && !is_valid_single_splice_ty(self.db, hole_ty, hole_expect)
+                    {
+                        let expected_ty = match hole_expect {
+                            QuoteHoleExpect::Type => {
+                                code_ty_for_kind(self.db, self.env.scope(), CodeKind::Ty)
+                            }
+                            QuoteHoleExpect::Pat => {
+                                code_ty_for_kind(self.db, self.env.scope(), CodeKind::Pat)
+                            }
+                            QuoteHoleExpect::FieldAccess => {
+                                crate::analysis::ty::corelib::resolve_lib_type_path(
+                                    self.db,
+                                    self.env.scope(),
+                                    "core::reflect::Field",
+                                )
+                            }
+                            _ => code_ty_for_kind(self.db, self.env.scope(), CodeKind::Expr),
+                        }
+                        .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                        self.push_diag(BodyDiag::TypeMismatch {
+                            span: hole_expr.span(body).into(),
+                            expected: expected_ty,
+                            given: hole_ty,
+                        });
+                    }
+                }
+            }
+        }
+
+        let ty = code_ty_for_kind(self.db, self.env.scope(), chosen_kind)
+            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+        ExprProp::new(ty, false)
+    }
+
     fn check_with(
         &mut self,
         expr: ExprId,
@@ -2947,6 +3036,24 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    pub(super) fn report_instantiated_param_const_fault(
+        &mut self,
+        param_ty: TyId<'db>,
+        ret_ty: TyId<'db>,
+        arg_span: DynLazySpan<'db>,
+    ) {
+        if let Some(cause) = first_invalid_ty_cause(self.db, param_ty)
+            && cause.const_eval_fault().is_some()
+            && first_invalid_ty_cause(self.db, ret_ty).as_ref() != Some(&cause)
+            && let Some(fault) = diag_from_invalid_cause(arg_span.clone(), &cause)
+        {
+            self.push_diag(BodyDiag::CallParamTypeConstFault {
+                call: arg_span,
+                fault: Box::new(fault),
+            });
+        }
+    }
+
     /// A field's type with the initializer's generic arguments filled in can
     /// hold a const that fails to evaluate only now, such as `[u256; N - 1]`
     /// at `N = 0`. The failure leaves an invalid type, which matches any
@@ -3028,9 +3135,9 @@ impl<'db> TyChecker<'db> {
     }
 
     pub(super) fn check_callable_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
-        if self.rows_awaiting_inference(callable).is_empty() {
-            self.resolve_call_effects(expr, callable);
-        } else {
+        if !self.rows_awaiting_inference(callable).is_empty()
+            || !self.resolve_call_effects(expr, callable, false)
+        {
             let site = self.env.call_site();
             self.env.register_pending_effects(PendingEffects {
                 target: PendingEffectsTarget::Call(expr),
@@ -3039,13 +3146,25 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn resolve_call_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
+    fn resolve_call_effects(
+        &mut self,
+        expr: ExprId,
+        callable: &mut Callable<'db>,
+        force: bool,
+    ) -> bool {
         let call_span: DynLazySpan<'db> = expr.span(self.body()).into();
-        let args =
-            self.resolve_callable_effects(call_span, callable, PendingEffectsTarget::Call(expr));
+        let Some(args) = self.resolve_callable_effects(
+            call_span,
+            callable,
+            PendingEffectsTarget::Call(expr),
+            force,
+        ) else {
+            return false;
+        };
         for arg in args {
             self.env.push_call_effect_arg(expr, arg);
         }
+        true
     }
 
     /// The rows of `callable`'s callee that stay abstract only because
@@ -3058,6 +3177,19 @@ impl<'db> TyChecker<'db> {
         if !func.has_effects(self.db) {
             return Vec::new();
         }
+        let unbound_provider_vars: Vec<_> = place_effect_provider_param_index_map(self.db, func)
+            .iter()
+            .flatten()
+            .filter_map(|&idx| {
+                let ty = callable
+                    .generic_args()
+                    .get(idx)
+                    .copied()?
+                    .fold_with(self.db, &mut self.table);
+                matches!(ty.data(self.db), TyData::TyVar(_)).then_some(ty)
+            })
+            .collect();
+        let provider_keys = inference_keys(self.db, &unbound_provider_vars);
         let rows = self.callee_rows(callable, func);
         rows.abstract_rows
             .iter()
@@ -3067,7 +3199,11 @@ impl<'db> TyChecker<'db> {
                     .iter()
                     .filter_map(|component| component.requirement.key.key_row()),
             )
-            .filter(|row| row.inst.args(self.db).iter().any(|ty| ty.has_var(self.db)))
+            .filter(|row| {
+                inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| !provider_keys.contains(key))
+            })
             .collect()
     }
 
@@ -3106,54 +3242,72 @@ impl<'db> TyChecker<'db> {
             self.table.unify(arg, settled).ok();
         }
         self.env.enter_call_site(&pending.site);
+        let mut resolved = true;
         match pending.target {
             PendingEffectsTarget::Call(expr) => {
                 for mut callable in callables {
-                    self.resolve_call_effects(expr, &mut callable);
-                    self.env
-                        .set_call_effect_providers(expr, callable.effect_providers());
+                    if self.resolve_call_effects(expr, &mut callable, force) {
+                        self.env
+                            .set_call_effect_providers(expr, callable.effect_providers());
+                    } else {
+                        resolved = false;
+                        break;
+                    }
                 }
             }
             PendingEffectsTarget::Loop(stmt) => {
                 if let Some(plan) = self.env.for_loop_plan(stmt) {
                     let span: DynLazySpan<'db> = plan.base.span(self.body()).into();
-                    for (step, mut callable) in callables.into_iter().enumerate() {
-                        let effect_args = self.resolve_callable_effects(
+                    let mut loop_calls = Vec::with_capacity(callables.len());
+                    for mut callable in callables {
+                        let Some(effect_args) = self.resolve_callable_effects(
                             span.clone(),
                             &mut callable,
                             PendingEffectsTarget::Loop(stmt),
-                        );
-                        self.env.set_for_loop_call(
-                            stmt,
-                            step,
-                            ForLoopCall {
-                                callable,
-                                effect_args,
-                            },
-                        );
+                            force,
+                        ) else {
+                            resolved = false;
+                            break;
+                        };
+                        loop_calls.push(ForLoopCall {
+                            callable,
+                            effect_args,
+                        });
+                    }
+                    if resolved {
+                        for (step, loop_call) in loop_calls.into_iter().enumerate() {
+                            self.env.set_for_loop_call(stmt, step, loop_call);
+                        }
                     }
                 }
             }
         }
         self.env.leave_call_site();
+        if !resolved {
+            self.env.register_pending_effects(pending);
+            return false;
+        }
         true
     }
 
     /// Resolves the effects `callable` requires where it is called. A missing
     /// effect of a `mut?` call at `ref`, `call`, is reported once the call's
-    /// mode is final.
+    /// mode is final. Returns `None` when a trait-keyed effect provider
+    /// unifies to a type with remaining inference variables needed by row
+    /// expansion and `force` is false.
     pub(super) fn resolve_callable_effects(
         &mut self,
         call_span: DynLazySpan<'db>,
         callable: &mut Callable<'db>,
         target: PendingEffectsTarget,
-    ) -> Vec<super::ResolvedEffectArg<'db>> {
+        force: bool,
+    ) -> Option<Vec<super::ResolvedEffectArg<'db>>> {
         let CallableDef::Func(func) = callable.callable_def else {
-            return Vec::new();
+            return Some(Vec::new());
         };
 
         if !func.has_effects(self.db) {
-            return Vec::new();
+            return Some(Vec::new());
         }
 
         let call = match target {
@@ -3169,211 +3323,266 @@ impl<'db> TyChecker<'db> {
         let callee_site = EffectParamSite::Func(func, callable.mode());
         let callee_effect_env = crate::core::semantic::EffectEnvView::new(callee_site);
 
-        // Each component of a callee row the call expands is resolved like the
-        // callee's own effects, and named by its path.
-        let rows = self.callee_rows(callable, func);
-        let reqs: Vec<(Option<&RowPath>, _)> =
-            effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode())
-                .into_iter()
-                .map(|req| (None, req))
-                .chain(rows.components.iter().filter_map(|component| {
-                    let req = EffectRequirementDecl::from_effect_requirement(
-                        self.db,
-                        &component.requirement,
-                    )?;
-                    Some((Some(&component.path), req))
-                }))
-                .collect();
+        let declared_reqs =
+            effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode());
         let in_drop = self.env.in_drop();
+        let diag_start = self.diags.len();
+        let missing_start = self.missing_effects.len();
+        let mut failed_provider_vars: Vec<TyId<'db>> = Vec::new();
         let mut requested = 0;
-        for &(path, ref req) in &reqs {
-            let key_ty = req.key_ty;
-            let mode = if req.required_mut {
-                ModeMarker::Mut
-            } else {
-                ModeMarker::None
-            };
-            let missing = || BodyDiag::MissingEffect {
-                primary: call_span.clone(),
-                func,
-                key: key_ty,
-                mode,
-                in_drop,
-            };
-            // A `mut?` call at `ref` may be raised, so its missing effect is
-            // reported once its mode is final.
-            let defer = call
-                .filter(|_| callable.mode() == Some(BorrowKind::Ref) && path.is_none())
-                .map(|call| (call, req.binding_idx));
-            let Some(query) = build_effect_query_for_call(self, callable, req) else {
-                continue;
-            };
-            requested += 1;
-            let provider_arg_idx_for_param = path
-                .is_none()
-                .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
-                .flatten()
-                .copied()
-                .flatten();
+        let mut resolve_one =
+            |this: &mut Self,
+             callable: &mut Callable<'db>,
+             path: Option<&RowPath>,
+             req: &EffectRequirementDecl<'db>,
+             failed_provider_vars: &mut Vec<TyId<'db>>| {
+                let key_ty = req.key_ty;
+                let mode = if req.required_mut {
+                    ModeMarker::Mut
+                } else {
+                    ModeMarker::None
+                };
+                let missing = || BodyDiag::MissingEffect {
+                    primary: call_span.clone(),
+                    func,
+                    key: key_ty,
+                    mode,
+                    in_drop,
+                };
+                // A `mut?` call at `ref` may be raised, so its missing effect is
+                // reported once its mode is final.
+                let defer = call
+                    .filter(|_| callable.mode() == Some(BorrowKind::Ref) && path.is_none())
+                    .map(|call| (call, req.binding_idx));
+                let provider_arg_idx_for_param = path
+                    .is_none()
+                    .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
+                    .flatten()
+                    .copied()
+                    .flatten();
+                let provider_var = provider_arg_idx_for_param
+                    .and_then(|idx| callable.generic_args().get(idx).copied());
+                let Some(query) = build_effect_query_for_call(this, callable, req) else {
+                    if let Some(provider_var) = provider_var {
+                        failed_provider_vars.push(provider_var);
+                    }
+                    return;
+                };
+                requested += 1;
 
-            let mut resolution = self.resolve_effect_query(query.clone());
-            if matches!(resolution, EffectResolution::Missing)
-                && self.provide_closure_effect(req, &query)
-            {
-                resolution = self.resolve_effect_query(query.clone());
-            }
-            match resolution {
-                EffectResolution::Chosen(evidence) => {
-                    let EffectEvidence {
-                        provider,
-                        target_ty: instantiated_key_ty,
-                        commit,
-                    } = *evidence;
-                    let committed = self.apply_effect_commit_plan(commit);
-                    debug_assert!(committed, "chosen effect evidence commit failed");
-                    if !committed {
-                        self.push_missing_effect(defer, missing());
-                        continue;
-                    }
+                let mut resolution = this.resolve_effect_query(query.clone());
+                if matches!(resolution, EffectResolution::Missing)
+                    && this.provide_closure_effect(req, &query)
+                {
+                    resolution = this.resolve_effect_query(query.clone());
+                }
+                match resolution {
+                    EffectResolution::Chosen(evidence) => {
+                        let EffectEvidence {
+                            provider,
+                            target_ty: instantiated_key_ty,
+                            commit,
+                        } = *evidence;
+                        let committed = this.apply_effect_commit_plan(commit);
+                        debug_assert!(committed, "chosen effect evidence commit failed");
+                        if !committed {
+                            if let Some(provider_var) = provider_var {
+                                failed_provider_vars.push(provider_var);
+                            }
+                            this.push_missing_effect(defer, missing());
+                            return;
+                        }
 
-                    if req.required_mut
-                        && !self.require_mut_provider(call_span.clone(), func, key_ty, provider)
-                    {
-                        continue;
-                    }
-                    // A raise to `mut` requires the provider as this does.
-                    if let Some(call) = call
-                        && callable.mode() == Some(BorrowKind::Ref)
-                        && path.is_none()
-                    {
-                        self.effect_providers
-                            .insert((call, req.binding_idx), provider);
-                    }
-                    let arg = match provider.origin {
-                        EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
-                        EffectOrigin::Param(binding) => EffectArg::Binding(binding),
-                    };
-                    // A type key's provider is the place it names, or a
-                    // temporary; a trait key's is the provider as it is.
-                    let place = instantiated_key_ty.and_then(|_| self.provider_place(provider));
-                    let provider_target_ty =
-                        instantiated_key_ty.map(|ty| self.table.fold_ty(self.db, ty));
-                    // A trait key's provider is of the callee's provider
-                    // parameter for the effect.
-                    if instantiated_key_ty.is_none()
-                        && let Some(provider_arg_idx) = provider_arg_idx_for_param
-                        && let Some(provider_var) =
-                            callable.generic_args().get(provider_arg_idx).copied()
-                    {
-                        let given = self.table.fold_ty(self.db, provider.ty);
-                        let existing_provider = self.table.fold_ty(self.db, provider_var);
-                        let snapshot = self.table.snapshot();
-                        if self.table.unify(provider_var, given).is_err() {
-                            self.table.rollback_to(snapshot);
-                            self.push_diag(BodyDiag::EffectProviderMismatch {
-                                primary: call_span.clone(),
-                                func,
-                                key: key_ty,
-                                expected: existing_provider,
-                                given,
-                                provided_span: Some(provider.origin.span(self.db, self.body())),
-                            });
-                        }
-                    }
-                    let provider_space = match (&place, arg) {
-                        (Some(place), _) => self.concrete_borrow_provider_for_place(place),
-                        (None, EffectArg::With(value)) => {
-                            self.env.typed_expr(value).and_then(|prop| {
-                                prop.borrow_provider.or_else(|| {
-                                    self.concrete_borrow_provider_for_capability_ty(prop.ty)
-                                })
-                            })
-                        }
-                        (None, EffectArg::Binding(binding)) => {
-                            self.concrete_borrow_provider_for_binding(binding)
-                        }
-                    }
-                    .or_else(|| self.concrete_borrow_provider_for_capability_ty(provider.ty))
-                    // A temporary lies in memory.
-                    .or_else(|| {
-                        (place.is_none() && instantiated_key_ty.is_some())
-                            .then_some(AddressSpace::Memory)
-                    });
-                    // A declared effect's provider has a slot in every view
-                    // of the callee. A component's is given one by each
-                    // instance of the call.
-                    let target = if let Some(path) = path {
-                        EffectArgTarget::Component {
-                            path: path.clone(),
-                            provider: self.effect_arg_provider(
-                                provider,
-                                place.as_ref(),
-                                provider_target_ty,
-                                provider_space,
-                            ),
-                        }
-                    } else {
-                        if let Some(binding) =
-                            callee_effect_env.resolved_binding(self.db, req.binding_idx as usize)
+                        if req.required_mut
+                            && !this.require_mut_provider(call_span.clone(), func, key_ty, provider)
                         {
-                            let provider_idx = binding.provider.provider_idx;
-                            let specialization = self
-                                .effect_arg_provider(
+                            if let Some(provider_var) = provider_var {
+                                failed_provider_vars.push(provider_var);
+                            }
+                            return;
+                        }
+                        // A raise to `mut` requires the provider as this does.
+                        if let Some(call) = call
+                            && callable.mode() == Some(BorrowKind::Ref)
+                            && path.is_none()
+                        {
+                            this.effect_providers
+                                .insert((call, req.binding_idx), provider);
+                        }
+                        let arg = match provider.origin {
+                            EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
+                            EffectOrigin::Param(binding) => EffectArg::Binding(binding),
+                        };
+                        // A type key's provider is the place it names, or a
+                        // temporary; a trait key's is the provider as it is.
+                        let place = instantiated_key_ty.and_then(|_| this.provider_place(provider));
+                        let provider_target_ty =
+                            instantiated_key_ty.map(|ty| this.table.fold_ty(this.db, ty));
+                        // A trait key's provider is of the callee's provider
+                        // parameter for the effect.
+                        if instantiated_key_ty.is_none()
+                            && let Some(provider_var) = provider_var
+                        {
+                            let given = this.table.fold_ty(this.db, provider.ty);
+                            let existing_provider = this.table.fold_ty(this.db, provider_var);
+                            let snapshot = this.table.snapshot();
+                            if this.table.unify(provider_var, given).is_err() {
+                                this.table.rollback_to(snapshot);
+                                failed_provider_vars.push(provider_var);
+                                this.push_diag(BodyDiag::EffectProviderMismatch {
+                                    primary: call_span.clone(),
+                                    func,
+                                    key: key_ty,
+                                    expected: existing_provider,
+                                    given,
+                                    provided_span: Some(provider.origin.span(this.db, this.body())),
+                                });
+                            }
+                        }
+                        let provider_space = match (&place, arg) {
+                            (Some(place), _) => this.concrete_borrow_provider_for_place(place),
+                            (None, EffectArg::With(value)) => {
+                                this.env.typed_expr(value).and_then(|prop| {
+                                    prop.borrow_provider.or_else(|| {
+                                        this.concrete_borrow_provider_for_capability_ty(prop.ty)
+                                    })
+                                })
+                            }
+                            (None, EffectArg::Binding(binding)) => {
+                                this.concrete_borrow_provider_for_binding(binding)
+                            }
+                        }
+                        .or_else(|| this.concrete_borrow_provider_for_capability_ty(provider.ty))
+                        // A temporary lies in memory.
+                        .or_else(|| {
+                            (place.is_none() && instantiated_key_ty.is_some())
+                                .then_some(AddressSpace::Memory)
+                        });
+                        // A declared effect's provider has a slot in every view
+                        // of the callee. A component's is given one by each
+                        // instance of the call.
+                        let target = if let Some(path) = path {
+                            EffectArgTarget::Component {
+                                path: path.clone(),
+                                provider: this.effect_arg_provider(
                                     provider,
                                     place.as_ref(),
                                     provider_target_ty,
                                     provider_space,
-                                )
-                                .in_slot(provider_idx, binding.provider.source);
-                            if let Some(previous) =
-                                specialized_providers.insert(provider_idx, specialization.clone())
-                            {
-                                assert_eq!(
-                                    previous, specialization,
-                                    "conflicting call-site provider specialization for function effect provider slot {provider_idx} at {key_ty:?}",
-                                );
+                                ),
                             }
-                        }
-                        EffectArgTarget::Declared(req.binding_idx)
-                    };
-                    resolved_args.push(super::ResolvedEffectArg {
-                        target,
-                        key: key_ty,
-                        arg,
-                        required_mut: req.required_mut,
-                        key_kind: if instantiated_key_ty.is_some() {
-                            EffectKeyKind::Type
                         } else {
-                            EffectKeyKind::Trait
-                        },
-                        instantiated_key_ty,
-                        provider_target_ty,
-                        provider: provider_space,
-                    });
-                }
-                EffectResolution::BlockedByBarrier => {}
-                EffectResolution::Missing => {
-                    let diag = match self.env.late_closure() {
-                        Some(closure) => BodyDiag::LateClosureEffect {
+                            if let Some(binding) = callee_effect_env
+                                .resolved_binding(this.db, req.binding_idx as usize)
+                            {
+                                let provider_idx = binding.provider.provider_idx;
+                                let specialization = this
+                                    .effect_arg_provider(
+                                        provider,
+                                        place.as_ref(),
+                                        provider_target_ty,
+                                        provider_space,
+                                    )
+                                    .in_slot(provider_idx, binding.provider.source);
+                                if let Some(previous) = specialized_providers
+                                    .insert(provider_idx, specialization.clone())
+                                {
+                                    assert_eq!(
+                                        previous, specialization,
+                                        "conflicting call-site provider specialization for function effect provider slot {provider_idx} at {key_ty:?}",
+                                    );
+                                }
+                            }
+                            EffectArgTarget::Declared(req.binding_idx)
+                        };
+                        resolved_args.push(super::ResolvedEffectArg {
+                            target,
+                            key: key_ty,
+                            arg,
+                            required_mut: req.required_mut,
+                            key_kind: if instantiated_key_ty.is_some() {
+                                EffectKeyKind::Type
+                            } else {
+                                EffectKeyKind::Trait
+                            },
+                            instantiated_key_ty,
+                            provider_target_ty,
+                            provider: provider_space,
+                        });
+                    }
+                    EffectResolution::BlockedByBarrier => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                    }
+                    EffectResolution::Missing => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                        let diag = match this.env.late_closure() {
+                            Some(closure) => BodyDiag::LateClosureEffect {
+                                primary: call_span.clone(),
+                                func,
+                                key: key_ty,
+                                is_mut: req.required_mut,
+                                closure: closure.expr.span(this.body()).into(),
+                                literal: call.and_then(|call| this.deferred_literal_label(call)),
+                            },
+                            None => missing(),
+                        };
+                        this.push_missing_effect(defer, diag);
+                    }
+                    EffectResolution::Ambiguous => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                        this.push_diag(BodyDiag::AmbiguousEffect {
                             primary: call_span.clone(),
                             func,
                             key: key_ty,
-                            is_mut: req.required_mut,
-                            closure: closure.expr.span(self.body()).into(),
-                            literal: call.and_then(|call| self.deferred_literal_label(call)),
-                        },
-                        None => missing(),
-                    };
-                    self.push_missing_effect(defer, diag);
+                        });
+                    }
                 }
-                EffectResolution::Ambiguous => {
-                    self.push_diag(BodyDiag::AmbiguousEffect {
-                        primary: call_span.clone(),
-                        func,
-                        key: key_ty,
-                    });
-                }
-            }
+            };
+        // Resolve declared effects before expanding callee rows so trait-keyed
+        // effect providers (needed by `stage::E`) unify first.
+        for req in &declared_reqs {
+            resolve_one(self, callable, None, req, &mut failed_provider_vars);
+        }
+        let failed_provider_keys = inference_keys(self.db, &failed_provider_vars);
+        let rows = self.callee_rows(callable, func);
+        let rows_waiting = rows
+            .abstract_rows
+            .iter()
+            .map(|&(_, row)| row)
+            .chain(
+                rows.components
+                    .iter()
+                    .filter_map(|component| component.requirement.key.key_row()),
+            )
+            .any(|row| {
+                inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| !failed_provider_keys.contains(key))
+            });
+        if !force && rows_waiting {
+            self.diags.truncate(diag_start);
+            self.missing_effects.truncate(missing_start);
+            return None;
+        }
+        for component in &rows.components {
+            let Some(req) =
+                EffectRequirementDecl::from_effect_requirement(self.db, &component.requirement)
+            else {
+                continue;
+            };
+            resolve_one(
+                self,
+                callable,
+                Some(&component.path),
+                &req,
+                &mut failed_provider_vars,
+            );
         }
         // A row that stays abstract is the caller's own row, forwarded.
         let effects = func.effect_requirements(self.db, callable.mode());
@@ -3408,7 +3617,9 @@ impl<'db> TyChecker<'db> {
                         row.inst,
                     ),
                     GoalSatisfiability::UnSat(_)
-                ) => {}
+                ) || inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| failed_provider_keys.contains(key)) => {}
                 None => self.push_diag(match self.env.late_closure() {
                     Some(closure) => BodyDiag::LateClosureEffect {
                         primary: call_span.clone(),
@@ -3437,7 +3648,7 @@ impl<'db> TyChecker<'db> {
         providers.sort_by_key(|provider| provider.provider.provider_idx);
         *callable.effect_providers_mut() = providers;
 
-        resolved_args
+        Some(resolved_args)
     }
 
     /// The callee's rows as this call instantiates them.
@@ -4352,14 +4563,137 @@ impl<'db> TyChecker<'db> {
         } else {
             let method_assumptions = self.env.assumptions();
             let canonical_r_ty = Canonicalized::new(self.db, selected_receiver_ty);
-            let candidate = select_method_candidate(
-                self.db,
-                &canonical_r_ty,
-                method_name,
-                self.env.scope(),
-                method_assumptions,
-                None,
-            );
+            let candidate = if let Some(origin) = self.body().expr_quote_origin(self.db, expr) {
+                let producer_scope = origin.producer.resolve(self.db);
+                let producer_cand = select_method_candidate(
+                    self.db,
+                    &canonical_r_ty,
+                    method_name,
+                    producer_scope,
+                    method_assumptions,
+                    None,
+                );
+                match producer_cand {
+                    Err(MethodSelectionError::NotFound) => {
+                        if let Some(gms) =
+                            crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                                self.db,
+                                self.env.scope(),
+                            )
+                        {
+                            let frame_id = origin.frame_id;
+                            let cand_in_frame = |cand: &MethodCandidate<'db>| match cand {
+                                MethodCandidate::InherentMethod(probed) => match probed.def {
+                                    CallableDef::Func(f) => {
+                                        f.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }
+                                    CallableDef::VariantCtor(v) => {
+                                        v.enum_.scope().data(self.db).quote_frame_id
+                                            == Some(frame_id)
+                                    }
+                                    CallableDef::StructCtor(s) => {
+                                        s.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }
+                                },
+                                MethodCandidate::TraitMethod(t)
+                                | MethodCandidate::NeedsConfirmation(t) => t
+                                    .method
+                                    .containing_trait(self.db)
+                                    .is_some_and(|tr| {
+                                        tr.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }),
+                            };
+                            match select_method_candidate(
+                                self.db,
+                                &canonical_r_ty,
+                                method_name,
+                                gms,
+                                method_assumptions,
+                                None,
+                            ) {
+                                Ok(cand) if cand_in_frame(&cand) => Ok(cand),
+                                Err(MethodSelectionError::AmbiguousTraitMethod(mut amb)) => {
+                                    amb.candidates.retain(|c| {
+                                        c.cand
+                                            .method
+                                            .containing_trait(self.db)
+                                            .is_some_and(|tr| {
+                                                tr.scope().data(self.db).quote_frame_id
+                                                    == Some(frame_id)
+                                            })
+                                    });
+                                    match amb.candidates.len() {
+                                        0 => producer_cand,
+                                        1 => {
+                                            let c = amb.candidates.pop().unwrap();
+                                            Ok(if c.needs_confirmation {
+                                                MethodCandidate::NeedsConfirmation(c.cand)
+                                            } else {
+                                                MethodCandidate::TraitMethod(c.cand)
+                                            })
+                                        }
+                                        _ => Err(MethodSelectionError::AmbiguousTraitMethod(amb)),
+                                    }
+                                }
+                                _ => producer_cand,
+                            }
+                        } else {
+                            producer_cand
+                        }
+                    }
+                    Err(MethodSelectionError::AmbiguousTraitMethod(_)) => {
+                        // A producer-scope trait ambiguity can only be resolved by an
+                        // inherent method declared in the same quotation fragment; a
+                        // same-frame trait method does not disambiguate producer traits.
+                        if let Some(gms) =
+                            crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                                self.db,
+                                self.env.scope(),
+                            )
+                        {
+                            let frame_id = origin.frame_id;
+                            match select_method_candidate(
+                                self.db,
+                                &canonical_r_ty,
+                                method_name,
+                                gms,
+                                method_assumptions,
+                                None,
+                            ) {
+                                Ok(cand @ MethodCandidate::InherentMethod(probed))
+                                    if match probed.def {
+                                        CallableDef::Func(f) => {
+                                            f.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                        }
+                                        CallableDef::VariantCtor(v) => {
+                                            v.enum_.scope().data(self.db).quote_frame_id
+                                                == Some(frame_id)
+                                        }
+                                        CallableDef::StructCtor(s) => {
+                                            s.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                        }
+                                    } =>
+                                {
+                                    Ok(cand)
+                                }
+                                _ => producer_cand,
+                            }
+                        } else {
+                            producer_cand
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                select_method_candidate(
+                    self.db,
+                    &canonical_r_ty,
+                    method_name,
+                    self.env.scope(),
+                    method_assumptions,
+                    None,
+                )
+            };
             let candidate = match candidate {
                 Ok(candidate) => candidate,
                 Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
@@ -4581,7 +4915,206 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn check_path(&mut self, expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
+    fn try_check_dynamic_type_app(
+        &mut self,
+        expr: ExprId,
+        path: PathId<'db>,
+        expected: TyId<'db>,
+        path_span: crate::span::path::LazyPathSpan<'db>,
+        path_expr_span: crate::span::expr::LazyPathExprSpan<'db>,
+        lowering_cx: &LoweringContext<'db>,
+    ) -> Option<ExprProp<'db>> {
+        use super::{TypeConstructArg, TypeConstructLowering};
+        use crate::hir_def::GenericArg;
+
+        let generic_args = path.generic_args(self.db);
+        if generic_args.data(self.db).is_empty() {
+            return None;
+        }
+        let expected_type_kind = expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db);
+        let has_local_arg = generic_args.data(self.db).iter().any(|arg| match arg {
+            GenericArg::Type(ty_arg) => ty_arg
+                .ty
+                .to_opt()
+                .and_then(|ty| ty.as_path(self.db))
+                .filter(|p| p.is_bare_ident(self.db))
+                .and_then(|p| p.as_ident(self.db))
+                .is_some_and(|ident| self.env.visible_binding(ident).is_some()),
+            GenericArg::Const(const_arg) => const_arg
+                .value
+                .to_opt()
+                .and_then(|body| {
+                    let expr_id = body.expr(self.db);
+                    match body.exprs(self.db).get(expr_id)?.clone().to_opt()? {
+                        Expr::Path(Partial::Present(p)) if p.is_bare_ident(self.db) => {
+                            p.as_ident(self.db)
+                        }
+                        _ => None,
+                    }
+                })
+                .is_some_and(|ident| self.env.visible_binding(ident).is_some()),
+            _ => false,
+        });
+        if expected_type_kind.is_none() && !has_local_arg {
+            return None;
+        }
+
+        let head_path = path.strip_generic_args(self.db);
+        let head_res = self
+            .resolve_path(
+                head_path,
+                false,
+                path_span,
+                path_expr_span.clone().into(),
+                BodyPathSite::Expr(self.body(), expr),
+                lowering_cx,
+            )
+            .ok()?;
+        let (PathRes::Ty(head_ty) | PathRes::TyAlias(_, head_ty, _)) = head_res else {
+            return None;
+        };
+        let head_ty = head_ty.base_ty(self.db);
+        if head_ty.const_ty_ty(self.db).is_some() || head_ty.applicable_ty(self.db).is_none() {
+            return None;
+        }
+
+        let mut args = Vec::with_capacity(generic_args.data(self.db).len());
+        let mut any_local = false;
+        let mut cur_kind = head_ty.kind(self.db).clone();
+        for arg in generic_args.data(self.db) {
+            let (param_kind, expected_const_ty, next_kind) = match cur_kind {
+                crate::analysis::ty::ty_def::Kind::Abs(pair) => {
+                    let (lhs, rhs) = *pair;
+                    (Some(lhs), None, rhs)
+                }
+                crate::analysis::ty::ty_def::Kind::ConstAbs(pair) => {
+                    let (const_ty, rhs) = *pair;
+                    (None, const_ty, rhs)
+                }
+                other => (None, None, other),
+            };
+            match arg {
+                GenericArg::Type(ty_arg) => {
+                    if let Some(ident) = ty_arg
+                        .ty
+                        .to_opt()
+                        .and_then(|ty| ty.as_path(self.db))
+                        .filter(|p| p.is_bare_ident(self.db))
+                        .and_then(|p| p.as_ident(self.db))
+                        && let Some(binding) = self.env.visible_binding(ident)
+                    {
+                        let binding_ty = self
+                            .env
+                            .lookup_binding_ty(&binding)
+                            .fold_with(self.db, &mut self.table);
+                        if self.env.binding_is_capture(binding) {
+                            self.env.record_capture(binding, binding_ty);
+                        }
+                        let expected_arg_ty = if let Some(const_ty) = expected_const_ty {
+                            const_ty
+                        } else if let Some(ref k) = param_kind {
+                            TyId::type_of_kind(self.db, k.clone())
+                        } else {
+                            TyId::type_ty(self.db)
+                        };
+                        let _ = self.unify_ty(
+                            (expr, ExprProp::new(binding_ty, false)),
+                            binding_ty,
+                            expected_arg_ty,
+                        );
+                        cur_kind = next_kind;
+                        args.push(TypeConstructArg::Local(binding));
+                        any_local = true;
+                        continue;
+                    }
+                    let lowered = ty_arg.ty.to_opt().map_or_else(
+                        || TyId::invalid(self.db, InvalidCause::ParseError),
+                        |hir_ty| {
+                            crate::analysis::ty::ty_lower::lower_hir_ty(
+                                self.db,
+                                hir_ty,
+                                self.env.scope(),
+                                self.env.assumptions(),
+                            )
+                        },
+                    );
+                    if lowered.contains_compile_time_only(self.db) {
+                        self.push_diag(TyDiagCollection::from(
+                            crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                                span: path_expr_span.clone().into(),
+                                ty: lowered,
+                                position: "a `Type` value",
+                            },
+                        ));
+                        return Some(ExprProp::invalid(self.db));
+                    }
+                    cur_kind = next_kind;
+                    args.push(TypeConstructArg::Static(lowered));
+                }
+                GenericArg::Const(const_arg) => {
+                    if let Some(ident) = const_arg.value.to_opt().and_then(|body| {
+                        let expr_id = body.expr(self.db);
+                        match body.exprs(self.db).get(expr_id)?.clone().to_opt()? {
+                            Expr::Path(Partial::Present(p)) if p.is_bare_ident(self.db) => {
+                                p.as_ident(self.db)
+                            }
+                            _ => None,
+                        }
+                    }) && let Some(binding) = self.env.visible_binding(ident)
+                    {
+                        let binding_ty = self
+                            .env
+                            .lookup_binding_ty(&binding)
+                            .fold_with(self.db, &mut self.table);
+                        if self.env.binding_is_capture(binding) {
+                            self.env.record_capture(binding, binding_ty);
+                        }
+                        if let Some(expected_const_ty) = expected_const_ty {
+                            let _ = self.unify_ty(
+                                (expr, ExprProp::new(binding_ty, false)),
+                                binding_ty,
+                                expected_const_ty,
+                            );
+                        }
+                        cur_kind = next_kind;
+                        args.push(TypeConstructArg::Local(binding));
+                        any_local = true;
+                        continue;
+                    }
+                    let const_ty = const_arg.value.to_opt().map_or_else(
+                        || ConstTyId::invalid(self.db, InvalidCause::ParseError),
+                        |body| ConstTyId::from_body(self.db, body, expected_const_ty, None),
+                    );
+                    let lowered = TyId::const_ty(self.db, const_ty);
+                    cur_kind = next_kind;
+                    args.push(TypeConstructArg::Static(lowered));
+                }
+                _ => return None,
+            }
+        }
+
+        if !any_local {
+            return None;
+        }
+        self.env.register_type_construct_lowering(
+            expr,
+            TypeConstructLowering::Apply {
+                base: head_ty,
+                args,
+            },
+        );
+        let result_ty = TyId::type_of_kind(self.db, cur_kind);
+        Some(ExprProp::new(result_ty, true))
+    }
+
+    fn check_path(
+        &mut self,
+        expr: ExprId,
+        expr_data: &Expr<'db>,
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
         let Expr::Path(path) = expr_data else {
             unreachable!()
         };
@@ -4605,13 +5138,38 @@ impl<'db> TyChecker<'db> {
         let generic_args = path.generic_args(self.db);
         let generic_args_span = path_span.clone().segment(idx).generic_args();
         let lowering_cx = self.operand_lowering_context();
+        if !is_call_callee
+            && let Some(prop) = self.try_check_dynamic_type_app(
+                expr,
+                path,
+                expected,
+                path_span.clone(),
+                path_expr_span.clone(),
+                &lowering_cx,
+            )
+        {
+            return prop;
+        }
         let unify_generic_args = |tc: &mut Self, callable: &mut Callable<'db>| {
             callable.unify_generic_args(tc, expr, generic_args, generic_args_span.clone())
         };
 
         let res = if path.is_bare_ident(self.db) {
             let ident_span: DynLazySpan<'db> = path_expr_span.clone().into();
-            resolve_ident_expr(self.db, &self.env, path, ident_span, &lowering_cx)
+            let expected_kind = if is_call_callee {
+                ExpectedPathKind::Function
+            } else {
+                ExpectedPathKind::Value
+            };
+            resolve_ident_expr(
+                self.db,
+                &self.env,
+                path,
+                path_span.clone(),
+                ident_span,
+                expected_kind,
+                &lowering_cx,
+            )
         } else {
             match self.resolve_path(
                 path,
@@ -4748,6 +5306,36 @@ impl<'db> TyChecker<'db> {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeConst(ty));
                         ExprProp::new(self.table.instantiate_to_term(const_ty_ty), true)
+                    } else if !is_call_callee
+                        && let Some(expected_kind) = expected
+                            .fold_with(self.db, &mut self.table)
+                            .is_type_val(self.db)
+                    {
+                        let candidate = if path.generic_args(self.db).data(self.db).is_empty()
+                            && !ty.kind(self.db).does_match(&expected_kind)
+                        {
+                            ty.base_ty(self.db)
+                        } else {
+                            ty
+                        };
+                        if candidate.contains_compile_time_only(self.db) {
+                            self.push_diag(TyDiagCollection::from(
+                                crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                                    span: path_expr_span.clone().into(),
+                                    ty: candidate,
+                                    position: "a `Type` value",
+                                },
+                            ));
+                            return ExprProp::invalid(self.db);
+                        }
+                        let actual_ty = if candidate.has_invalid(self.db) {
+                            TyId::type_of_kind(self.db, expected_kind)
+                        } else {
+                            TyId::type_of_kind(self.db, candidate.kind(self.db).clone())
+                        };
+                        self.env
+                            .register_value_path_ref(expr, ValuePathRef::TypeValue(candidate));
+                        ExprProp::new(actual_ty, true)
                     } else if matches!(reso, PathRes::Ty(_))
                         && let Some(ctor_ty) = ty.tuple_struct_ctor_ty(self.db)
                     {
@@ -5330,13 +5918,27 @@ impl<'db> TyChecker<'db> {
 
     fn check_tuple(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
         let Expr::Tuple(elems) = expr_data else {
             unreachable!()
         };
+
+        if expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db)
+            .is_some()
+        {
+            let type_ty = TyId::type_ty(self.db);
+            for elem in elems {
+                self.check_expr(*elem, type_ty);
+            }
+            self.env
+                .register_type_construct_lowering(expr, super::TypeConstructLowering::Tuple);
+            return ExprProp::new(type_ty, true);
+        }
 
         let elem_tys = match expected.decompose_ty_app(self.db) {
             (base, args) if base.is_tuple(self.db) && args.len() == elems.len() => args.to_vec(),
@@ -5383,6 +5985,56 @@ impl<'db> TyChecker<'db> {
         let Expr::ArrayRep(elem, len) = expr_data else {
             unreachable!()
         };
+
+        if expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db)
+            .is_some()
+        {
+            let type_ty = TyId::type_ty(self.db);
+            self.check_expr(*elem, type_ty);
+            let usize_ty = TyId::usize(self.db);
+            let len_arg = if let Some(len_body) = len.to_opt() {
+                if let Some(ident) = {
+                    let expr_id = len_body.expr(self.db);
+                    match len_body
+                        .exprs(self.db)
+                        .get(expr_id)
+                        .and_then(|e| e.clone().to_opt())
+                    {
+                        Some(Expr::Path(Partial::Present(p))) if p.is_bare_ident(self.db) => {
+                            p.as_ident(self.db)
+                        }
+                        _ => None,
+                    }
+                } && let Some(binding) = self.env.visible_binding(ident)
+                {
+                    let binding_ty = self
+                        .env
+                        .lookup_binding_ty(&binding)
+                        .fold_with(self.db, &mut self.table);
+                    if self.env.binding_is_capture(binding) {
+                        self.env.record_capture(binding, binding_ty);
+                    }
+                    let _ = self.unify_ty(
+                        (expr, ExprProp::new(binding_ty, false)),
+                        binding_ty,
+                        usize_ty,
+                    );
+                    super::TypeConstructArg::Local(binding)
+                } else {
+                    let len_ty = ConstTyId::from_body(self.db, len_body, Some(usize_ty), None);
+                    super::TypeConstructArg::Static(TyId::const_ty(self.db, len_ty))
+                }
+            } else {
+                super::TypeConstructArg::Static(TyId::invalid(self.db, InvalidCause::ParseError))
+            };
+            self.env.register_type_construct_lowering(
+                expr,
+                super::TypeConstructLowering::Array { len: len_arg },
+            );
+            return ExprProp::new(type_ty, true);
+        }
 
         let mut expected_elem_ty = match expected.decompose_ty_app(self.db) {
             (base, args) if base.is_array(self.db) => args[0],
@@ -5920,11 +6572,15 @@ impl<'db> TyChecker<'db> {
         } else {
             let selected_lhs_ty = lhs_ty;
             let c_lhs_ty = Canonicalized::new(self.db, selected_lhs_ty);
+            let op_scope = self
+                .body()
+                .expr_quote_origin(self.db, expr)
+                .map_or(self.env.scope(), |origin| origin.producer.resolve(self.db));
             let method_candidate = select_method_candidate(
                 self.db,
                 &c_lhs_ty,
                 op.trait_method(self.db),
-                self.env.scope(),
+                op_scope,
                 method_assumptions,
                 Some(trait_def),
             );
@@ -6348,7 +7004,9 @@ fn resolve_ident_expr<'db>(
     db: &'db dyn HirAnalysisDb,
     env: &TyCheckEnv<'db>,
     path: PathId<'db>,
+    path_span: super::LazyPathSpan<'db>,
     ident_span: DynLazySpan<'db>,
+    expected_kind: ExpectedPathKind,
     lowering_cx: &LoweringContext<'db>,
 ) -> ResolvedPathInBody<'db> {
     let ident = path.ident(db).unwrap();
@@ -6393,11 +7051,12 @@ fn resolve_ident_expr<'db>(
         ResolvedPathInBody::Reso(reso)
     };
 
+    let ref_frame = path.local_quote_origin(db).map(|o| o.frame_id);
     let mut current_idx = env.current_block_idx();
 
     loop {
         let block = env.get_block(current_idx);
-        if let Some(binding) = block.lookup_var(ident) {
+        if let Some(binding) = block.lookup_var_for_frame(ident, ref_frame) {
             return ResolvedPathInBody::Binding(binding);
         }
 
@@ -6417,11 +7076,70 @@ fn resolve_ident_expr<'db>(
         }
     }
 
-    let body_scope = env.body().scope();
-    let directive = QueryDirective::for_scope(db, body_scope);
-    let query = EarlyNameQueryId::new(db, ident, body_scope, directive);
+    let (lookup_scope, disallow_lex) = if !path.is_self_ty(db)
+        && let Some(origin) = path.local_quote_origin(db)
+    {
+        if let Some(param_scope) =
+            crate::analysis::name_resolution::path_resolver::enclosing_quote_frame_generic_param_scope(
+                db,
+                env.body().scope(),
+                ident,
+                origin.frame_id,
+                true,
+            )
+        {
+            (param_scope, true)
+        } else {
+            if let Some(gms) =
+                crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                    db,
+                    env.body().scope(),
+                )
+            {
+                let local_dir = QueryDirective::for_scope(db, gms).disallow_lex();
+                let local_q = EarlyNameQueryId::new(db, ident, gms, local_dir);
+                let local_bucket = resolve_query(db, local_q);
+                for domain in [NameDomain::VALUE, NameDomain::TYPE] {
+                    if let Ok(res) = local_bucket.pick(domain)
+                        && crate::analysis::name_resolution::path_resolver::name_res_matches_quote_frame(
+                            db,
+                            res,
+                            origin.frame_id,
+                        )
+                    {
+                        return match resolve_name_res_with_minter(
+                            db,
+                            res,
+                            path,
+                            gms,
+                            env.assumptions(),
+                            lowering_cx,
+                        ) {
+                            Ok(reso) => ResolvedPathInBody::Reso(reso),
+                            Err(err) => {
+                                if let Some(diag) = err.into_diag(db, path, path_span, expected_kind)
+                                {
+                                    ResolvedPathInBody::Diag(diag.into())
+                                } else {
+                                    ResolvedPathInBody::Invalid
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+            (origin.producer.resolve(db), false)
+        }
+    } else {
+        (env.body().scope(), false)
+    };
+    let mut directive = QueryDirective::for_scope(db, lookup_scope);
+    if disallow_lex {
+        directive = directive.disallow_lex();
+    }
+    let query = EarlyNameQueryId::new(db, ident, lookup_scope, directive);
     let bucket = resolve_query(db, query);
-    match resolve_bucket(bucket, env.scope()) {
+    match resolve_bucket(bucket, lookup_scope) {
         ResolvedPathInBody::Invalid => ResolvedPathInBody::NewBinding(ident),
         r => r,
     }
@@ -6623,5 +7341,51 @@ impl TraitOps for AugAssignOp {
             // Range doesn't have an augmented assignment form
             Range => unreachable!("Range operator cannot be used in augmented assignment"),
         }
+    }
+}
+
+fn is_valid_single_splice_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    expect: crate::core::meta::QuoteHoleExpect,
+) -> bool {
+    use crate::core::meta::{CodeKind, QuoteHoleExpect, code_kind_from_ty};
+
+    let inner = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
+    let is_expr_value = || {
+        code_kind_from_ty(db, inner) == Some(CodeKind::Expr)
+            || crate::core::meta::is_core_ident_ty(db, inner)
+            || inner.is_type_val(db).is_some()
+            || inner.is_integral(db)
+            || inner.is_bool(db)
+            || inner.is_string(db)
+            || inner.is_core_dyn_string(db)
+            || matches!(
+                inner.data(db),
+                TyData::TyVar(var) if matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Diverging)
+            )
+    };
+    match expect {
+        QuoteHoleExpect::Expr => is_expr_value(),
+        QuoteHoleExpect::StmtOrExpr => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Stmts) || is_expr_value()
+        }
+        QuoteHoleExpect::Type => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Ty)
+                || inner.is_type_val(db).is_some()
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::Pat => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Pat)
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::FieldAccess => {
+            crate::core::meta::is_core_field_ty(db, inner)
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::Ident => crate::core::meta::is_core_ident_ty(db, inner),
+        QuoteHoleExpect::Item => code_kind_from_ty(db, inner) == Some(CodeKind::Item),
+        QuoteHoleExpect::Arm => code_kind_from_ty(db, inner) == Some(CodeKind::Arm),
+        QuoteHoleExpect::Spread(kind) => code_kind_from_ty(db, inner) == Some(kind),
     }
 }

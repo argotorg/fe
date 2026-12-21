@@ -1,0 +1,206 @@
+// Covers trait-qualified rows (`<A as Tr<M>>::E`), ambiguous multi-bound
+// `A::E` diagnostics, and trait-keyed effect binding rows (`stage::E`).
+
+pub trait Request {
+    type Reply
+}
+
+pub trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ m: own M) -> M::Reply uses E
+}
+
+pub trait Send<M: Request> {
+    uses E
+    fn send(mut self, _ m: own M) -> M::Reply uses E
+}
+
+pub struct Frame {
+    pub px: u32,
+}
+
+pub struct Blur {
+    pub radius: u32,
+}
+
+pub struct Threshold {
+    pub level: u32,
+}
+
+impl Request for Blur {
+    type Reply = u32
+}
+
+impl Request for Threshold {
+    type Reply = bool
+}
+
+pub struct Stage {}
+
+impl Handles<Blur> for Stage {
+    uses E = (frame: mut Frame)
+    fn handle(mut self, _ m: own Blur) -> u32 uses E {
+        frame.px += m.radius
+        frame.px
+    }
+}
+
+impl Handles<Threshold> for Stage {
+    uses E = (frame: Frame)
+    fn handle(mut self, _ m: own Threshold) -> bool uses E {
+        frame.px > m.level
+    }
+}
+
+impl Send<Blur> for Stage {
+    uses E = (frame: mut Frame)
+    fn send(mut self, _ m: own Blur) -> u32 uses E {
+        frame.px += m.radius
+        frame.px
+    }
+}
+
+pub struct Bad {}
+
+// Positive: qualified associated effect rows in a generic function.
+pub fn both<A>(_ a: mut A) -> u32
+uses (<A as Handles<Blur>>::E, <A as Handles<Threshold>>::E)
+where
+    A: Handles<Blur> + Handles<Threshold>,
+{
+    let b = a.handle(Blur { radius: 3 })
+    if a.handle(Threshold { level: 9 }) { b + 1 } else { b }
+}
+
+// Positive: trait-qualified row union inside an impl row.
+pub trait Both {
+    uses E
+    fn run(mut self) -> u32 uses E
+}
+
+impl Both for Stage {
+    uses E = (<Stage as Handles<Blur>>::E, <Stage as Handles<Threshold>>::E)
+    fn run(mut self) -> u32 uses E {
+        both(mut self)
+    }
+}
+
+// Positive: trait-keyed effect binding row in both declaration orders and forwarded.
+pub fn client() -> u32 uses (stage: mut Send<Blur>, stage::E) {
+    stage.send(Blur { radius: 4 })
+}
+
+pub fn client_reversed() -> u32 uses (stage::E, stage: mut Send<Blur>) {
+    stage.send(Blur { radius: 4 })
+}
+
+pub fn client_outer() -> u32 uses (s: mut Send<Blur>, s::E) {
+    client()
+}
+
+pub trait Dual: Handles<Blur> + Handles<Threshold> {}
+
+// Positive: qualified supertrait row on a trait-keyed effect binding.
+pub fn dual_qualified() -> u32 uses (stage: mut Dual, <stage as Handles<Blur>>::E) {
+    stage.handle(Blur { radius: 2 })
+}
+
+// Negative: unqualified `stage::E` on a supertrait-bounded effect binding is ambiguous.
+fn dual_ambiguous() -> u32 uses (stage: mut Dual, stage::E) {
+    stage.handle(Blur { radius: 2 })
+}
+
+// Negative: unqualified `A::E` with multiple bounds defining `E` reports
+// ambiguity regardless of bound order.
+fn blur_first<A>(_ a: mut A) -> u32
+uses A::E
+where
+    A: Handles<Blur> + Handles<Threshold>,
+{
+    a.handle(Blur { radius: 1 })
+}
+
+fn threshold_first<A>(_ a: mut A) -> u32
+uses A::E
+where
+    A: Handles<Threshold> + Handles<Blur>,
+{
+    a.handle(Blur { radius: 1 })
+}
+
+// Negative: qualified row whose trait bound is unsatisfied.
+fn unsatisfied_qualified() uses (<Bad as Handles<Blur>>::E) {}
+
+// Positive: valid bodyless trait method using `<stage as Trait>::E`.
+pub trait Runner {
+    fn run() -> u32 uses (stage: mut Dual, <stage as Handles<Blur>>::E)
+}
+
+// Positive: deferred nested inference inside `Direct<A>` row expansion.
+pub struct Direct<A> {
+    pub actor: A,
+}
+
+impl<A: Handles<Blur>> Send<Blur> for Direct<A> {
+    uses E = (<A as Handles<Blur>>::E)
+    fn send(mut self, _ m: own Blur) -> u32 uses E {
+        self.actor.handle(m)
+    }
+}
+
+extern {
+    fn todo() -> !
+}
+
+fn make_unknown<T>() -> T {
+    unsafe { todo() }
+}
+
+fn use_direct(_ d: mut Direct<Stage>) {}
+
+fn take_direct<A: Handles<Blur>>(_ d: mut Direct<A>) -> u32 uses (<Direct<A> as Send<Blur>>::E) {
+    d.send(Blur { radius: 2 })
+}
+
+pub fn deferred_direct_row() -> u32 {
+    var d = Direct { actor: make_unknown() }
+    var frame = Frame { px: 0 }
+    let r = with (mut frame) {
+        take_direct(mut d)
+    }
+    use_direct(mut d)
+    r
+}
+
+// Negative: trait-keyed binding without its row still requires `stage::E`.
+fn missing_binding_row() -> u32 uses (stage: mut Send<Blur>) {
+    stage.send(Blur { radius: 4 })
+}
+
+// Negative: unsatisfied qualified row on a trait-keyed binding names `stage`, not `__effprov0`.
+pub trait Unimpl {
+    uses E
+}
+
+fn unsatisfied_binding_qualified() uses (stage: mut Send<Blur>, <stage as Unimpl>::E) {}
+
+// Negative: unstable keyed provider and missing `stage` do not cascade into `8-0106`.
+fn unstable_keyed_direct_no_cascade() -> u32 {
+    var d = Direct { actor: make_unknown() }
+    var frame = Frame { px: 0 }
+    let r = with (mut frame, Send<Blur> = mut d) {
+        client()
+    }
+    use_direct(mut d)
+    r
+}
+
+fn missing_stage_no_cascade() -> u32 {
+    client()
+}
+
+// Negative: an explicit immutable declared effect is not overwritten by a `mut` row component.
+fn declared_ref_and_row_mut() -> u32 uses (a: Frame, <Stage as Handles<Blur>>::E) {
+    var stage = Stage {}
+    stage.handle(Blur { radius: 1 })
+}

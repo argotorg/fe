@@ -1190,14 +1190,20 @@ impl<T> core::abi::Decode<std::abi::Sol> for GenericMsg<T>
     }
 }
 
+impl core::actor::Request for GenericMsg<u8> {
+    type Reply = u8
+}
+
 impl core::message::MsgVariant<std::abi::Sol> for GenericMsg<u8> {
     const SELECTOR: u32 = sol("genericMsg(uint8)")
-    type Return = u8
+}
+
+impl core::actor::Request for GenericMsg<u16> {
+    type Reply = u16
 }
 
 impl core::message::MsgVariant<std::abi::Sol> for GenericMsg<u16> {
     const SELECTOR: u32 = sol("genericMsg(uint16)")
-    type Return = u16
 }
 
 pub contract GenericRecvContract {
@@ -1255,9 +1261,12 @@ impl core::abi::Decode<std::abi::Sol> for Weird {
     }
 }
 
+impl core::actor::Request for Weird {
+    type Reply = ()
+}
+
 impl core::message::MsgVariant<std::abi::Sol> for Weird {
     const SELECTOR: u32 = sol("foo(bool,uint64)")
-    type Return = ()
 }
 
 pub contract Foo {
@@ -1315,9 +1324,12 @@ mod TokenMsg {
         }
     }
 
+    impl core::actor::Request for Transfer {
+        type Reply = bool
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Transfer {
         const SELECTOR: u32 = sol("transfer(uint64,uint64)")
-        type Return = bool
     }
 }
 

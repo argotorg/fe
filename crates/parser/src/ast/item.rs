@@ -64,13 +64,24 @@ ast_node! {
 impl super::AttrListOwner for Mod {}
 impl super::ItemModifierOwner for Mod {}
 impl Mod {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the function.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }
 
-    /// Returns the function's parameter list.
+    /// Returns the module's body item list.
     pub fn items(&self) -> Option<ItemList> {
+        support::child(self.syntax())
+    }
+
+    /// Returns the `with (Provider)` clause for a bodyless module request
+    /// `mod name with (Provider)`.
+    pub fn generate_provider(&self) -> Option<WithProvider> {
         support::child(self.syntax())
     }
 }
@@ -91,6 +102,11 @@ impl FuncSignature {
     /// Returns the name of the function.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
+    }
+
+    /// `${n}` in place of the name inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
     }
 
     /// Returns the function's parameter list.
@@ -148,6 +164,11 @@ impl super::WhereClauseOwner for Struct {}
 impl super::AttrListOwner for Struct {}
 impl super::ItemModifierOwner for Struct {}
 impl Struct {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the struct.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -167,6 +188,11 @@ ast_node! {
 impl super::AttrListOwner for Contract {}
 impl super::ItemModifierOwner for Contract {}
 impl Contract {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the contract.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -282,6 +308,11 @@ impl super::WhereClauseOwner for Enum {}
 impl super::AttrListOwner for Enum {}
 impl super::ItemModifierOwner for Enum {}
 impl Enum {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the enum.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -302,6 +333,11 @@ impl super::GenericParamsOwner for TypeAlias {}
 impl super::AttrListOwner for TypeAlias {}
 impl super::ItemModifierOwner for TypeAlias {}
 impl TypeAlias {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the type alias.
     /// `Foo` in `type Foo<T> = Bar<T>`
     pub fn alias(&self) -> Option<SyntaxToken> {
@@ -325,6 +361,11 @@ impl super::WhereClauseOwner for Trait {}
 impl super::AttrListOwner for Trait {}
 impl super::ItemModifierOwner for Trait {}
 impl Trait {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the trait.
     /// `Foo` in `trait Foo<..> where .. { .. }`
     pub fn name(&self) -> Option<SyntaxToken> {
@@ -361,6 +402,11 @@ ast_node! {
 }
 impl super::AttrListOwner for TraitTypeItem {}
 impl TraitTypeItem {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the associated type
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -389,6 +435,11 @@ impl TraitConstItem {
         support::token(self.syntax(), SK::Ident)
     }
 
+    /// `${n}` in place of the name inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the type of the associated const
     pub fn ty(&self) -> Option<super::Type> {
         support::child(self.syntax())
@@ -408,6 +459,11 @@ ast_node! {
 }
 impl super::AttrListOwner for TraitUsesItem {}
 impl TraitUsesItem {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the row
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -437,6 +493,11 @@ ast_node! {
 }
 impl super::AttrListOwner for TraitShapeItem {}
 impl TraitShapeItem {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// The shape's name, after the `shape` keyword.
     pub fn name(&self) -> Option<SyntaxToken> {
         self.syntax()
@@ -557,6 +618,24 @@ impl ImplTrait {
     pub fn item_list(&self) -> Option<TraitItemList> {
         support::child(self.syntax())
     }
+
+    /// Returns the derive provider clause, if this is a bodyless derive request:
+    /// `with (Provider)` in `impl<T> Foo for Bar<T> with (Provider)`.
+    pub fn derive_provider(&self) -> Option<WithProvider> {
+        support::child(self.syntax())
+    }
+}
+
+ast_node! {
+    /// `with (Provider)` clause on an `impl ... with (Provider)` or `mod name with (Provider)` header.
+    pub struct WithProvider,
+    SK::WithProvider,
+}
+impl WithProvider {
+    /// Returns the provider path type inside `with (Provider)`.
+    pub fn provider(&self) -> Option<super::Type> {
+        support::child(self.syntax())
+    }
 }
 
 ast_node! {
@@ -573,9 +652,19 @@ impl Const {
         support::token(self.syntax(), SK::Ident)
     }
 
+    /// `${n}` in place of the name inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the type of the const.
     /// `u32` in `const FOO: u32 = 42;`
     pub fn ty(&self) -> Option<super::Type> {
+        support::child(self.syntax())
+    }
+
+    /// Optional uses clause (e.g., `uses (Reflect)`).
+    pub fn uses_clause(&self) -> Option<super::UsesClause> {
         support::child(self.syntax())
     }
 
@@ -641,6 +730,12 @@ ast_node! {
     IntoIterator<Item=RecordFieldDef>
 }
 impl RecordFieldDefList {
+    pub fn elements(&self) -> impl Iterator<Item = super::DeclListElement<RecordFieldDef>> {
+        self.syntax()
+            .children()
+            .filter_map(super::DeclListElement::cast)
+    }
+
     /// Returns `true` if this is the field list of a tuple struct.
     pub fn is_tuple(&self) -> bool {
         self.syntax().kind() == SK::TupleFieldDefList
@@ -654,6 +749,11 @@ ast_node! {
 
 impl super::AttrListOwner for RecordFieldDef {}
 impl RecordFieldDef {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the pub keyword if exists.
     pub fn pub_kw(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::PubKw)
@@ -690,6 +790,13 @@ ast_node! {
     SK::VariantDefList,
     IntoIterator<Item=VariantDef>
 }
+impl VariantDefList {
+    pub fn elements(&self) -> impl Iterator<Item = super::DeclListElement<VariantDef>> {
+        self.syntax()
+            .children()
+            .filter_map(super::DeclListElement::cast)
+    }
+}
 
 ast_node! {
     /// `Foo(i32, u32)`
@@ -698,6 +805,10 @@ ast_node! {
 }
 impl super::AttrListOwner for VariantDef {}
 impl VariantDef {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
     /// Returns the name of the variant.
     /// `Foo` in `Foo(i32, u32)`
     pub fn name(&self) -> Option<SyntaxToken> {
@@ -734,11 +845,21 @@ ast_node! {
     SK::TraitItemList,
     IntoIterator<Item=TraitItem>,
 }
+impl TraitItemList {
+    pub fn hole_items(&self) -> impl Iterator<Item = super::QuoteHole> {
+        support::children(self.syntax())
+    }
+}
 
 ast_node! {
     pub struct ImplItemList,
     SK::ImplItemList,
     IntoIterator<Item=ImplItem>,
+}
+impl ImplItemList {
+    pub fn hole_items(&self) -> impl Iterator<Item = super::QuoteHole> {
+        support::children(self.syntax())
+    }
 }
 
 ast_node! {
@@ -790,6 +911,11 @@ ast_node! {
 impl super::AttrListOwner for Msg {}
 impl super::ItemModifierOwner for Msg {}
 impl Msg {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the message interface.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -816,6 +942,11 @@ ast_node! {
 }
 impl super::AttrListOwner for MsgVariant {}
 impl MsgVariant {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }

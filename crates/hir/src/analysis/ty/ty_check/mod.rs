@@ -2,7 +2,9 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
+pub(crate) use const_requirements::{
+    canonical_size_equality_const, check_declared_type_requirements, written_type_bounds,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
@@ -242,6 +244,16 @@ pub(crate) fn const_type_diag<'db>(
             return Some(TyLowerDiag::NormalTypeExpected { span, given: ty }.into());
         }
         return Some(TyLowerDiag::ExpectedStarKind(span).into());
+    }
+    if ty.contains_compile_time_only(db) {
+        return Some(
+            TyLowerDiag::CompileTimeOnlyType {
+                span,
+                ty,
+                position: "the type of a `const`",
+            }
+            .into(),
+        );
     }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
         return Some(
@@ -847,6 +859,30 @@ pub(crate) fn effect_key_wf_diag<'db>(
     report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
+    if let ResolvedEffectKey::Row(row) = key
+        && let TypeKind::Path(Partial::Present(path)) = key_ty.data(db)
+        && let Some(parent) = path.parent(db)
+        && let PathKind::QualifiedType { type_, .. } = parent.kind(db)
+        && matches!(
+            is_goal_satisfiable(db, solve_cx, row.inst),
+            GoalSatisfiability::UnSat(_)
+        )
+    {
+        let ty = match row.inst.self_ty(db).data(db) {
+            TyData::TyParam(param) if param.is_effect_provider() => {
+                type_.pretty_print(db).to_string()
+            }
+            _ => row.inst.self_ty(db).pretty_print(db).to_string(),
+        };
+        return row.inst.def(db).name(db).to_opt().map(|trait_name| {
+            BodyDiag::TraitNotImplemented {
+                primary: span.into(),
+                ty,
+                trait_name,
+            }
+            .into()
+        });
+    }
     if matches!(
         key,
         ResolvedEffectKey::Type(_) | ResolvedEffectKey::Trait(_)
@@ -898,7 +934,17 @@ fn check_effect_key_at<'db>(
     solve_cx: TraitSolveCx<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let key = resolve_effect_key(db, key_ty, scope, assumptions);
-    if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+    if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+        vec![
+            BodyDiag::AmbiguousEffectRow {
+                owner,
+                key: key_ty,
+                idx,
+                candidates,
+            }
+            .into(),
+        ]
+    } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
         invalid_effect_key_diags(db, owner, idx, key_ty, scope, assumptions)
     } else if owner.key_is_ill_formed(db, key_ty) {
         Vec::new()
@@ -958,9 +1004,7 @@ fn check_bodyless_func_effect_keys<'db>(
     mode: Option<BorrowKind>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let scope = func.scope();
-    let assumptions = crate::semantic::func_body_assumptions(db, func)
-        .at_mode(db, mode)
-        .extend_all_bounds(db);
+    let assumptions = func_declared_bounds(db, func, mode).extend_all_bounds(db);
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     let mut diags = Vec::new();
     for (idx, effect) in func.effects(db).data(db).iter().enumerate() {
@@ -1371,7 +1415,12 @@ fn const_body_ctfe_diags_with_context<'db>(
     };
     // A dependent body waits on its parameters before reaching a call it may
     // not make, so the const language is checked before any evaluation.
-    let language_failure = const_body_language_failure(db, body, &infer_body(db, owner).1);
+    let language_failure = const_body_language_failure(
+        db,
+        body,
+        &infer_body(db, owner).1,
+        crate::analysis::ty::const_check::body_supports_const_closures(db, body),
+    );
     let outcome = if let Some(cause) = language_failure {
         Err(cause)
     } else if require_value {
@@ -1388,7 +1437,11 @@ fn const_body_ctfe_diags_with_context<'db>(
             EvidenceList::none(db),
         );
         let request = const_computation_for_instance(db, key, Vec::new());
-        match describe_const_computation(db, request, CtfeConfig::default()) {
+        let config = CtfeConfig {
+            profile: crate::analysis::ty::const_check::requested_eval_profile_for_body(db, body),
+            ..CtfeConfig::default()
+        };
+        match describe_const_computation(db, request, config) {
             EvalOutcome::Failed(failure) => Ok(EvalOutcome::Failed(failure)),
             EvalOutcome::Ready(_) | EvalOutcome::Blocked(_) => return diags,
         }
@@ -1401,7 +1454,10 @@ fn const_body_ctfe_diags_with_context<'db>(
         Err(cause) => cause,
         Ok(EvalOutcome::Failed(failure)) => {
             if let EvalFailure::Ctfe(error @ CtfeError::CalleeError { origin, .. }) = &failure
-                && matches!(root_ctfe_error(db, owner, error).0, BodyOwner::Func(..))
+                && matches!(
+                    root_ctfe_error(db, owner, error).0,
+                    BodyOwner::Func(..) | BodyOwner::Closure { .. }
+                )
             {
                 revealed_at = Some(origin_expr_for_const_eval_diag(db, body, *origin));
             }
@@ -1485,7 +1541,8 @@ fn const_body_ctfe_diags_with_context<'db>(
             InvalidCause::ConstEvalAborted { abort, .. } => abort.reason(db),
             InvalidCause::ConstEvalDivisionByZero { .. } => "divided by zero".into(),
             InvalidCause::ConstEvalOutOfBounds { .. } => "indexed out of bounds".into(),
-            InvalidCause::ConstEvalInvalidOperation { message, .. } => message.clone(),
+            InvalidCause::ConstEvalInvalidOperation { message, .. }
+            | InvalidCause::ConstEvalUserFail { message, .. } => message.clone(),
             InvalidCause::ConstEvalInvalidBorrow { .. } => "used an invalid borrow".into(),
             InvalidCause::ConstEvalInvalidProviderUse { .. } => {
                 "used an invalid effect provider".into()
@@ -1505,7 +1562,15 @@ fn const_body_ctfe_diags_with_context<'db>(
                 "exceeded the CTFE recursion limit".into()
             }
             InvalidCause::ConstEvalRecursiveConst { .. } => "depends recursively on itself".into(),
-            InvalidCause::ConstEvalNonConstCall { .. } => "called a non-const function".into(),
+            InvalidCause::ConstEvalNonConstCall { .. } => {
+                "called a function not supported in const context".into()
+            }
+            InvalidCause::ConstEvalCapabilityDenied { required, .. } => {
+                format!(
+                    "required `{}` compile-time capability profile",
+                    required.name()
+                )
+            }
             InvalidCause::ConstEvalInvariant { message, .. } => {
                 format!("hit a compiler invariant: {message}")
             }
@@ -1627,6 +1692,7 @@ fn typed_body_for_bodyless_func<'db>(
         covered_providers: FxHashSet::default(),
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
+        type_construct_lowerings: BTreeMap::new(),
         semantic_expr_lowering: BTreeMap::new(),
         record_init_lowering: SecondaryMap::new(),
         closure_infos: SecondaryMap::new(),
@@ -1770,7 +1836,7 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
                         | ConstTyData::Computation { .. }
                         | ConstTyData::UnEvaluated { .. }
                 ),
-                TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+                TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => true,
                 _ => false,
             };
             if !self.found {
@@ -1914,6 +1980,14 @@ impl<'db> TyChecker<'db> {
                         assumptions,
                     );
                     let span: DynLazySpan<'db> = ty_span.into();
+                    if ty.contains_compile_time_only(self.db) {
+                        self.push_diag(TyDiagCollection::from(TyLowerDiag::CompileTimeOnlyType {
+                            span,
+                            ty,
+                            position: "a contract `init` parameter",
+                        }));
+                        continue;
+                    }
                     let source = normalize_ty(
                         self.db,
                         lower_hir_ty_deferred(self.db, hir_ty, scope, assumptions),
@@ -1956,12 +2030,115 @@ impl<'db> TyChecker<'db> {
             BodyOwner::Func(func, _) => {
                 self.check_free_func_effect_list(func, func.effects(self.db))
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => {
+                self.check_const_effect_list(const_, const_.effects(self.db))
+            }
+            BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
             owner @ BodyOwner::ContractInit { contract } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
             }
             owner @ BodyOwner::ContractRecvArm { contract, .. } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
+            }
+        }
+    }
+
+    fn check_const_effect_list(
+        &mut self,
+        const_: Const<'db>,
+        effects: crate::hir_def::EffectParamListId<'db>,
+    ) {
+        let root_ty = registered_root_providers(self.db, EffectParamSite::Const(const_))
+            .first()
+            .map(|registration| registration.provider_ty);
+        for (idx, effect) in effects.data(self.db).iter().enumerate() {
+            if effect.mode == ModeMarker::MaybeMut {
+                self.push_diag(BodyDiag::MaybeMutWithoutMode {
+                    primary: EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(self.db, idx)
+                        .into(),
+                });
+            } else if effect.mode == ModeMarker::Mut {
+                self.push_diag(BodyDiag::ConstFnEffectsNotAllowed(
+                    EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(self.db, idx)
+                        .into(),
+                ));
+            }
+            let Some(key_ty) = effect.key_ty.to_opt() else {
+                continue;
+            };
+            let key = resolve_effect_key(self.db, key_ty, const_.scope(), self.env.assumptions());
+            if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+                self.push_diag(BodyDiag::AmbiguousEffectRow {
+                    owner: EffectParamOwner::Const(const_),
+                    key: key_ty,
+                    idx,
+                    candidates,
+                });
+            } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+                for diag in invalid_effect_key_diags(
+                    self.db,
+                    EffectParamOwner::Const(const_),
+                    idx,
+                    key_ty,
+                    const_.scope(),
+                    self.env.assumptions(),
+                ) {
+                    self.push_diag(diag);
+                }
+            } else if EffectParamOwner::Const(const_).key_is_ill_formed(self.db, key_ty) {
+                // Reported with the const's written types.
+            } else if let Some(diag) = effect_key_wf_diag(
+                self.db,
+                EffectParamOwner::Const(const_),
+                idx,
+                key_ty,
+                &key,
+                (
+                    const_.scope(),
+                    TraitSolveCx::new(self.db, const_.scope())
+                        .with_assumptions(self.env.assumptions()),
+                ),
+                |diag| self.diags.push(diag),
+            ) {
+                self.push_diag(diag);
+            } else if let Some(root_ty) = root_ty {
+                let provided = match key {
+                    ResolvedEffectKey::Trait(schema) => !matches!(
+                        is_goal_satisfiable(
+                            self.db,
+                            TraitSolveCx::new(self.db, const_.scope()),
+                            instantiate_trait_self(
+                                self.db,
+                                schema.into_trait_inst(self.db),
+                                root_ty,
+                            ),
+                        ),
+                        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                    ),
+                    ResolvedEffectKey::Type(schema) => {
+                        normalize_ty(
+                            self.db,
+                            schema.carrier,
+                            const_.scope(),
+                            self.env.assumptions(),
+                        ) == root_ty
+                    }
+                    ResolvedEffectKey::Row(_) => false,
+                    ResolvedEffectKey::Invalid | ResolvedEffectKey::Other => true,
+                    ResolvedEffectKey::AmbiguousRow(_) => {
+                        unreachable!("ambiguous effect rows are diagnosed before entry check")
+                    }
+                };
+                if !provided {
+                    self.push_diag(BodyDiag::EntryEffectNotProvided {
+                        owner: EffectParamOwner::Const(const_),
+                        key: key_ty,
+                        idx,
+                        root_ty,
+                    });
+                }
             }
         }
     }
@@ -1990,7 +2167,16 @@ impl<'db> TyChecker<'db> {
             let from_row = func.effect_from_row(self.db, idx);
 
             let key = resolve_effect_key(self.db, key_ty, func.scope(), self.env.assumptions());
-            if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+            if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+                if !from_row {
+                    self.push_diag(BodyDiag::AmbiguousEffectRow {
+                        owner: EffectParamOwner::Func(func),
+                        key: key_ty,
+                        idx,
+                        candidates,
+                    });
+                }
+            } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
                 if !from_row {
                     for diag in invalid_effect_key_diags(
                         self.db,
@@ -2047,6 +2233,7 @@ impl<'db> TyChecker<'db> {
                         ) == root_ty
                     }
                     ResolvedEffectKey::Row(_)
+                    | ResolvedEffectKey::AmbiguousRow(_)
                     | ResolvedEffectKey::Invalid
                     | ResolvedEffectKey::Other => true,
                 };
@@ -2178,7 +2365,7 @@ impl<'db> TyChecker<'db> {
                             });
                         }
                     }
-                    ResolvedEffectKey::Row(_) => {
+                    ResolvedEffectKey::Row(_) | ResolvedEffectKey::AmbiguousRow(_) => {
                         self.push_diag(BodyDiag::InvalidEffectKey {
                             owner,
                             key: key_ty,
@@ -2791,8 +2978,16 @@ impl<'db> TyChecker<'db> {
             equality.actual = equality.actual.fold_with(self.db, &mut prober);
             equality.expected = equality.expected.fold_with(self.db, &mut prober);
         }
+        let expected_had_type_eval = equality.expected.contains_type_eval(self.db);
         equality.actual = self.normalize_ty(equality.actual);
         equality.expected = self.normalize_ty(equality.expected);
+        if expected_had_type_eval {
+            self.report_instantiated_param_const_fault(
+                equality.expected,
+                TyId::invalid(self.db, InvalidCause::Other),
+                equality.span.clone(),
+            );
+        }
         match self.table.unify(equality.actual, equality.expected) {
             Ok(()) => true,
             Err(UnificationError::TypeMismatch) => !self.retain_or_report_mismatch(equality),
@@ -5135,6 +5330,7 @@ mod typed_body_tables {
         pub(super) covered_providers: FxHashSet<ExprId>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
+        pub(super) type_construct_lowerings: BTreeMap<ExprId, TypeConstructLowering<'db>>,
         pub(super) semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
         pub(super) closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
@@ -5290,7 +5486,27 @@ fn call_like_expr_args(expr: &Expr<'_>, value_call: bool) -> Option<Vec<ExprId>>
 pub enum ValuePathRef<'db> {
     UnitVariant(ResolvedVariant<'db>),
     TypeConst(TyId<'db>),
+    /// A static compile-time `Type` value (e.g., `u256`, `Leaf<u256>`, `T`).
+    TypeValue(TyId<'db>),
     FunctionItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+pub enum TypeConstructArg<'db> {
+    Static(TyId<'db>),
+    Local(LocalBinding<'db>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+pub enum TypeConstructLowering<'db> {
+    Apply {
+        base: TyId<'db>,
+        args: Vec<TypeConstructArg<'db>>,
+    },
+    Tuple,
+    Array {
+        len: TypeConstructArg<'db>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -5395,8 +5611,63 @@ impl<'db> TyVisitable<'db> for ValuePathRef<'db> {
     {
         match self {
             Self::UnitVariant(variant) => variant.ty.visit_with(visitor),
-            Self::TypeConst(ty) => ty.visit_with(visitor),
+            Self::TypeConst(ty) | Self::TypeValue(ty) => ty.visit_with(visitor),
             Self::FunctionItem => {}
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for TypeConstructLowering<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
+    {
+        match self {
+            Self::Apply { base, args } => {
+                base.visit_with(visitor);
+                for arg in args {
+                    if let TypeConstructArg::Static(ty) = arg {
+                        ty.visit_with(visitor);
+                    }
+                }
+            }
+            Self::Tuple => {}
+            Self::Array { len } => {
+                if let TypeConstructArg::Static(ty) = len {
+                    ty.visit_with(visitor);
+                }
+            }
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for TypeConstructLowering<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: crate::analysis::ty::fold::TyFolder<'db>,
+    {
+        match self {
+            Self::Apply { base, args } => Self::Apply {
+                base: base.fold_with(db, folder),
+                args: args
+                    .into_iter()
+                    .map(|arg| match arg {
+                        TypeConstructArg::Static(ty) => {
+                            TypeConstructArg::Static(ty.fold_with(db, folder))
+                        }
+                        TypeConstructArg::Local(binding) => TypeConstructArg::Local(binding),
+                    })
+                    .collect(),
+            },
+            Self::Tuple => Self::Tuple,
+            Self::Array { len } => Self::Array {
+                len: match len {
+                    TypeConstructArg::Static(ty) => {
+                        TypeConstructArg::Static(ty.fold_with(db, folder))
+                    }
+                    TypeConstructArg::Local(binding) => TypeConstructArg::Local(binding),
+                },
+            },
         }
     }
 }
@@ -5419,6 +5690,7 @@ impl<'db> TyFoldable<'db> for ValuePathRef<'db> {
             // Folding it here would retain only the actual value and erase
             // which formal const parameter the expression referenced.
             Self::TypeConst(ty) => Self::TypeConst(ty),
+            Self::TypeValue(ty) => Self::TypeValue(ty.fold_with(db, folder)),
             Self::FunctionItem => Self::FunctionItem,
         }
     }
@@ -5534,6 +5806,9 @@ impl<'db> TypedBody<'db> {
         for value_path in self.tables.value_path_refs.values().flatten() {
             value_path.visit_with(visitor);
         }
+        for lowering in self.tables.type_construct_lowerings.values() {
+            lowering.visit_with(visitor);
+        }
         for lowering in self.tables.semantic_expr_lowering.values() {
             lowering.visit_with(visitor);
         }
@@ -5601,6 +5876,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .values_mut()
             .flatten()
             .for_each(|path| *path = (*path).fold_with(db, folder));
+        this.type_construct_lowerings
+            .values_mut()
+            .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
         this.semantic_expr_lowering
             .values_mut()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
@@ -5767,12 +6045,22 @@ impl<'db> TypedBody<'db> {
                 | Partial::Absent => {}
             }
         }
-        issues.extend(
-            body.pats(db)
-                .keys()
-                .filter(|pat| !sub_pats.contains(pat) && self.pattern_root(*pat).is_none())
-                .map(SmirLoweringIssue::InvalidPat),
-        );
+        let target = db.compilation_settings().target(db);
+        issues.extend(body.pats(db).iter().filter_map(|(pat, pat_data)| {
+            let unlowerable_root = !sub_pats.contains(&pat) && self.pattern_root(pat).is_none();
+            let out_of_range_int = match pat_data {
+                Partial::Present(Pat::Lit(Partial::Present(LitKind::Int(int)))) => {
+                    let pat_ty =
+                        crate::analysis::place::projectable_place_ty(db, self.pat_ty(db, pat));
+                    pat_ty.as_prim(db).is_some_and(|prim| {
+                        prim.is_integral()
+                            && !int_literal_fits_prim(target, prim, int.data(db), false)
+                    })
+                }
+                _ => false,
+            };
+            (unlowerable_root || out_of_range_int).then_some(SmirLoweringIssue::InvalidPat(pat))
+        }));
         issues
     }
 
@@ -6075,6 +6363,10 @@ impl<'db> TypedBody<'db> {
 
     pub fn value_path_ref(&self, expr: ExprId) -> Option<ValuePathRef<'db>> {
         self.tables.value_path_refs[expr]
+    }
+
+    pub fn type_construct_lowering(&self, expr: ExprId) -> Option<&TypeConstructLowering<'db>> {
+        self.tables.type_construct_lowerings.get(&expr)
     }
 
     pub fn expr_code_region_ref(
@@ -7414,6 +7706,18 @@ impl<'db> TypedBody<'db> {
                     seen,
                 );
             }
+            Expr::ItemQuote { holes, .. } => {
+                for &(hole, _) in holes {
+                    self.collect_explicit_return_param_sources_in_expr(
+                        db,
+                        body,
+                        hole,
+                        out,
+                        saw_non_param,
+                        seen,
+                    );
+                }
+            }
             Expr::Closure { .. } => {
                 *saw_non_param = true;
             }
@@ -7683,6 +7987,7 @@ impl<'db> TypedBody<'db> {
             covered_providers: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
+            type_construct_lowerings: BTreeMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),

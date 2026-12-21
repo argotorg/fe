@@ -850,11 +850,11 @@ pub trait Call: EvmCapabilitySeal {
         copy_call_outcome(raw)
     }
 
-    fn call<M>(mut self, addr: own Address, gas: u256, value: Wei, message: own M) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    fn call<M>(mut self, addr: own Address, gas: u256, value: Wei, message: own M) -> M::Reply
+    where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
-        let ret = typed_return_buffer<M::Return>()
+        let ret = typed_return_buffer<M::Reply>()
         let success = unsafe {
             ops::call(
                 gas: gas,
@@ -883,9 +883,9 @@ pub trait Call: EvmCapabilitySeal {
         gas: u256,
         value: Wei,
         message: own M,
-        default: own M::Return,
-    ) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+        default: own M::Reply,
+    ) -> M::Reply
+    where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
     {
         let outcome = self.try_call(addr, gas, value, message)
         if outcome.success() && outcome.returndata_len() == 0 {
@@ -894,11 +894,11 @@ pub trait Call: EvmCapabilitySeal {
         outcome.decode()
     }
 
-    fn static<M>(self, addr: own Address, gas: u256, message: own M) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    fn static<M>(self, addr: own Address, gas: u256, message: own M) -> M::Reply
+    where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
-        let ret = typed_return_buffer<M::Return>()
+        let ret = typed_return_buffer<M::Reply>()
         let success = unsafe {
             ops::staticcall(
                 gas: gas,
@@ -912,11 +912,11 @@ pub trait Call: EvmCapabilitySeal {
         decode_call_output(success, ret)
     }
 
-    fn delegate<M>(mut self, addr: own Address, gas: u256, message: own M) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    fn delegate<M>(mut self, addr: own Address, gas: u256, message: own M) -> M::Reply
+    where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
-        let ret = typed_return_buffer<M::Return>()
+        let ret = typed_return_buffer<M::Reply>()
         let success = unsafe {
             ops::delegatecall(
                 gas: gas,
@@ -935,8 +935,8 @@ impl Address {
     /// Call a contract at this address with a typed message.
     ///
     /// Forwards all available gas and sends no value. Reverts on failure.
-    pub fn call<M>(self, _ message: own M) -> M::Return
-    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    pub fn call<M>(self, _ message: own M) -> M::Reply
+    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
     {
         call.call(addr: self, gas: ops::gas(), value: Wei::zero(), message)
     }
@@ -944,8 +944,8 @@ impl Address {
     /// `STATICCALL` a contract at this address with a typed message.
     ///
     /// Forwards all available gas. Bubbles the callee's revert data on failure.
-    pub fn static<M>(self, _ message: own M) -> M::Return
-    uses (call: Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    pub fn static<M>(self, _ message: own M) -> M::Reply
+    uses (call: Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
     {
         call.static(addr: self, gas: ops::gas(), message)
     }
@@ -972,8 +972,8 @@ impl Address {
     /// Forwards all available gas and sends no value. Reverts are bubbled and
     /// non-empty returndata is decoded strictly; see `Call::call_with_default`
     /// for the no-code-at-address caveat.
-    pub fn call_with_default<M>(self, _ message: own M, default: own M::Return) -> M::Return
-    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    pub fn call_with_default<M>(self, _ message: own M, default: own M::Reply) -> M::Reply
+    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
     {
         call.call_with_default(addr: self, gas: ops::gas(), value: Wei::zero(), message, default)
     }

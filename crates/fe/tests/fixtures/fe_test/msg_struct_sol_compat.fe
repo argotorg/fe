@@ -35,7 +35,7 @@ use std::abi::sol
 use std::evm::Evm
 
 #[abi]
-pub struct Request {
+pub struct RecordRequest {
     pub account: AddressWord,
     pub count: u256,
 }
@@ -44,7 +44,7 @@ pub msg WrapperMsg {
     #[selector = sol("echo(address)")]
     Echo { value: AddressWord } -> AddressWord,
     #[selector = sol("record((address,uint256))")]
-    Record { value: Request } -> Request,
+    Record { value: RecordRequest } -> RecordRequest,
     #[selector = sol("array(address[2])")]
     Array { values: [AddressWord; 2] } -> [AddressWord; 2],
 }
@@ -58,7 +58,7 @@ pub msg RawMsg {
 pub contract Wrapper {
     recv WrapperMsg {
         Echo { value } -> AddressWord { value }
-        Record { value } -> Request { value }
+        Record { value } -> RecordRequest { value }
         Array { values } -> [AddressWord; 2] { values }
     }
 }
@@ -71,7 +71,7 @@ fn scalar_struct_and_nested_records_round_trip() uses (evm: mut Evm) {
         message: WrapperMsg::Echo { value: AddressWord::from_address(address) })
     assert!(scalar.word() == address.word())
     let record = evm.call(addr: target, gas: 1000000, value: Wei::zero(),
-        message: WrapperMsg::Record { value: Request {
+        message: WrapperMsg::Record { value: RecordRequest {
             account: AddressWord::from_address(address), count: 9,
         } })
     assert!(record.account.word() == address.word() && record.count == 9)

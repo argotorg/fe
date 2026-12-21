@@ -94,7 +94,7 @@ pub fn is_scope_visible_from(db: &dyn HirAnalysisDb, scope: ScopeId, from_scope:
 pub(crate) fn is_ty_visible_from(db: &dyn HirAnalysisDb, ty: TyId, from_scope: ScopeId) -> bool {
     match ty.base_ty(db).data(db) {
         TyData::TyBase(base) => match base {
-            TyBase::Prim(_) | TyBase::Closure(_) | TyBase::Shape(_) => true,
+            TyBase::Prim(_) | TyBase::Closure(_) | TyBase::Shape(_) | TyBase::TypeVal(_) => true,
             TyBase::Adt(adt) => is_scope_visible_from(db, adt.scope(db), from_scope),
             TyBase::Contract(c) => is_scope_visible_from(db, c.scope(), from_scope),
             TyBase::Func(func) => is_scope_visible_from(db, func.scope(), from_scope),
@@ -107,7 +107,7 @@ pub(crate) fn is_ty_visible_from(db: &dyn HirAnalysisDb, ty: TyId, from_scope: S
         // semantic types, not free type items. They should be usable wherever the
         // projection type itself is well-formed, regardless of the visibility of
         // the associated type declaration inside the trait. Treat them as visible.
-        TyData::AssocTy(_assoc_ty) => true,
+        TyData::AssocTy(_) | TyData::TypeEval(_) => true,
 
         TyData::ConstTy(const_ty) => match const_ty.data(db) {
             ConstTyData::TyVar(_, _) => true,
@@ -164,8 +164,8 @@ fn is_scope_nameable_by_plain_path_impl<'db>(
 
     let target = NameResKind::Scope(scope);
     let directive = QueryDirective::new().disallow_external().disallow_lex();
-    let scope_ingot = scope.ingot(db);
-    let from_ingot = (from_scope.ingot(db) != scope_ingot).then_some(from_scope.ingot(db));
+    let scope_view = scope.ingot_view(db);
+    let from_view = (from_scope.ingot_view(db) != scope_view).then_some(from_scope.ingot_view(db));
     let resolves_here = |import_scope: ScopeId<'db>, ident| {
         resolve_query(
             db,
@@ -176,8 +176,8 @@ fn is_scope_nameable_by_plain_path_impl<'db>(
         .is_ok_and(|res| res.kind == target && res.is_visible(db, from_scope))
     };
 
-    for ingot in [Some(scope_ingot), from_ingot].into_iter().flatten() {
-        let imports = &resolve_imports(db, ingot).1;
+    for view in [Some(scope_view), from_view].into_iter().flatten() {
+        let imports = &resolve_imports(db, view).1;
 
         let named_scopes = imports
             .named_resolved

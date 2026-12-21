@@ -237,7 +237,7 @@ pub contract C {
 /// returns what `Get` reads afterwards.
 fn halts<M>(_ c: Address, _ message: own M) -> u256
     uses (evm: mut Evm)
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
 {
     evm.call(addr: c, gas: 10000000, value: Wei::zero(), message)
     evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Msg::Get {})

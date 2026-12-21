@@ -669,6 +669,27 @@ pub enum SExpr<'db> {
         args: Box<[SOperand]>,
         effect_args: Box<[SEffectArg<'db>]>,
     },
+    /// Compile-time construction of a `Type` value from `Type` and scalar operands.
+    ConstructType {
+        op: TypeConstructOp<'db>,
+        args: Box<[SOperand]>,
+    },
+    /// Compile-time syntax quotation `quote { .. }` with evaluated hole operands.
+    ItemQuote {
+        expression: crate::hir_def::ExprId,
+        holes: Box<[SOperand]>,
+    },
+}
+
+/// Compile-time type construction operation evaluated under `EvalProfile::PureType`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TypeConstructOp<'db> {
+    /// Apply `base` (nominal ADT or `String`) to type and/or const arguments.
+    Apply { base: TyId<'db> },
+    /// Construct a tuple type `(T0, T1, ...)` from `Type` operands.
+    Tuple,
+    /// Construct an array type `[T; N]` from `(elem: Type, len: usize)`.
+    Array,
 }
 
 impl SExpr<'_> {
@@ -698,7 +719,10 @@ impl SExpr<'_> {
                 locals.push(lhs.value);
                 locals.push(rhs.value);
             }
-            Self::AggregateMake { fields, .. } | Self::EnumMake { fields, .. } => {
+            Self::AggregateMake { fields, .. }
+            | Self::EnumMake { fields, .. }
+            | Self::ConstructType { args: fields, .. }
+            | Self::ItemQuote { holes: fields, .. } => {
                 locals.extend(fields.iter().map(|field| field.value));
             }
             Self::Call {
@@ -786,6 +810,16 @@ pub enum STerminatorKind<'db> {
         cases: Box<[(VariantIndex, SBlockId)]>,
         default: Option<SBlockId>,
     },
+    /// Goes to the case whose key equals `value`, else to `default`. `ty` is an
+    /// integer type; every key is an integer constant of `ty`; keys are
+    /// distinct. An integer switch always has a default, because the integer
+    /// constructor space is open.
+    SwitchInt {
+        value: SOperand,
+        ty: TyId<'db>,
+        cases: Box<[(SemConstId<'db>, SBlockId)]>,
+        default: SBlockId,
+    },
     /// Execution fails.
     Fail(FailReason<'db>),
     /// Control never reaches here: the rest of a block after a call that
@@ -812,6 +846,11 @@ impl STerminatorKind<'_> {
                 .map(|(_, block)| *block)
                 .chain(*default)
                 .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter()
+                .map(|(_, block)| *block)
+                .chain(std::iter::once(*default))
+                .collect(),
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
         }
     }
@@ -828,6 +867,11 @@ impl STerminatorKind<'_> {
                 .map(|(_, block)| block)
                 .chain(default.as_mut())
                 .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter_mut()
+                .map(|(_, block)| block)
+                .chain(std::iter::once(default))
+                .collect(),
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
         }
     }
@@ -837,6 +881,7 @@ impl STerminatorKind<'_> {
             Self::Goto(_) | Self::Fail(_) | Self::Unreachable | Self::Return(None) => Vec::new(),
             Self::Branch { cond: value, .. }
             | Self::MatchEnum { value, .. }
+            | Self::SwitchInt { value, .. }
             | Self::Return(Some(value))
             | Self::Yield { value, .. } => vec![value.value],
         }

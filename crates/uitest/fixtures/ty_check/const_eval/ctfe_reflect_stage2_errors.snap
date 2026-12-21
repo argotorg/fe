@@ -1,0 +1,88 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage2_errors.fe
+---
+error[3-0037]: recursive constant definition
+    ┌─ src/reflect.fe:212:9
+    │
+212 │         __reflect_size_of(t)
+    │         ^^^^^^^^^^^^^^^^^^^^ this constant requires its own value
+
+error[3-0073]: index out of bounds in const context
+    ┌─ ctfe_reflect_stage2_errors.fe:21:50
+    │
+ 21 │ const OOB_PRIVATE: bool uses (Reflect) = type_eq(field_type(vault::Account, 2), bool)
+    │                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/reflect.fe:224:9
+    │
+224 │         __reflect_field(t, index)
+    │         ------------------------- index is outside the evaluated value
+
+error[3-0073]: recursive constant definition
+    ┌─ ctfe_reflect_stage2_errors.fe:28:46
+    │
+ 28 │ const DESC_SELF_SIZE: usize uses (Reflect) = size_of(DescSelfRef)
+    │                                              ^^^^^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/reflect.fe:212:9
+    │
+212 │         __reflect_size_of(t)
+    │         -------------------- this constant requires its own value
+
+error[3-0073]: recursive constant definition
+    ┌─ ctfe_reflect_stage2_errors.fe:32:41
+    │
+ 32 │ const DESC_SELF: usize uses (Reflect) = size_of(DescSelfRef)
+    │                                         ^^^^^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/reflect.fe:212:9
+    │
+212 │         __reflect_size_of(t)
+    │         -------------------- this constant requires its own value
+
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ ctfe_reflect_stage2_errors.fe:12:20
+   │
+12 │ const ESCAPE_TYPE: Type uses (Reflect) = field_type(vault::Account, 0)
+   │                    ^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[3-0099]: `CompileTime` is a compile-time-only type
+   ┌─ ctfe_reflect_stage2_errors.fe:15:16
+   │
+15 │ const LEAK_CT: CompileTime uses (r: CompileTime) = r
+   │                ^^^^^^^^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[8-0036]: missing effect `Reflect` required by `field_count`
+   ┌─ ctfe_reflect_stage2_errors.fe:24:23
+   │
+24 │ const BAD_FC: usize = field_count(vault::Account)
+   │                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `field_count` requires effect `Reflect` to be in scope
+   │
+   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0036]: missing effect `Reflect` required by `type_eq`
+   ┌─ ctfe_reflect_stage2_errors.fe:25:22
+   │
+25 │ const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
+   │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
+   │
+   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0036]: missing effect `Reflect` required by `field_type`
+   ┌─ ctfe_reflect_stage2_errors.fe:25:30
+   │
+25 │ const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
+   │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `field_type` requires effect `Reflect` to be in scope
+   │
+   = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0055]: unsupported effects in a `const fn`
+   ┌─ ctfe_reflect_stage2_errors.fe:18:35
+   │
+18 │ const BAD_MUT: usize uses (r: mut Reflect) = r.size_of(u256)
+   │                                   ^^^^^^^ a `const fn` may only use memory-backed effect providers

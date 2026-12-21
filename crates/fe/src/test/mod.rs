@@ -1781,7 +1781,7 @@ fn prepare_tests_single_file(
     let mut formatted = String::new();
     if !diagnostics.hir.is_empty() {
         formatted.push_str(&diagnostics.hir.format_diags(db));
-        has_errors = diagnostics.hir.has_errors(db);
+        has_errors |= diagnostics.hir.has_errors(db);
     }
     if !diagnostics.mir.is_empty() {
         formatted.push_str(&db.format_complete_diagnostics(&diagnostics.mir));
@@ -1971,7 +1971,7 @@ fn prepare_tests_ingot(
     let mut formatted = String::new();
     if !diagnostics.hir.is_empty() {
         formatted.push_str(&diagnostics.hir.format_diags(db));
-        has_errors = diagnostics.hir.has_errors(db);
+        has_errors |= diagnostics.hir.has_errors(db);
     }
     if !diagnostics.mir.is_empty() {
         formatted.push_str(&db.format_complete_diagnostics(&diagnostics.mir));

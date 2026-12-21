@@ -3671,9 +3671,12 @@ impl core::abi::Decode<std::abi::Sol> for Weird {
     }
 }
 
+impl core::actor::Request for Weird {
+    type Reply = ()
+}
+
 impl core::message::MsgVariant<std::abi::Sol> for Weird {
     const SELECTOR: u32 = sol("foo(bool,uint64)")
-    type Return = ()
 }
 
 pub contract Foo {

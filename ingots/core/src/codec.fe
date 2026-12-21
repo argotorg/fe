@@ -1,0 +1,721 @@
+use super::marker::Copy
+use super::num::IntDowncast
+use super::ops::{CheckedAdd, Eq}
+use super::option::Option
+use super::result::Result
+
+/// Platform-agnostic framing and buffer errors produced by `ByteCursor`,
+/// `ByteSink`, and generic head/tail offset-table validators.
+pub enum CodecError {
+    /// Input ended before the required number of bytes could be read.
+    Truncated,
+    /// Cursor finished with unconsumed trailing bytes in `[pos, end)`.
+    TrailingBytes { pub pos: usize, pub end: usize },
+    /// Fixed-capacity sink finished with fewer bytes than required.
+    Underflow { pub written: usize, pub expected: usize },
+    /// Fixed-capacity sink ran out of space before writing all bytes.
+    BufferOverflow,
+    /// Encoded length or offset exceeded the format's maximum offset width.
+    OffsetOverflow,
+    /// First variable offset did not equal the composite head size.
+    FirstOffset { pub expected: usize, pub actual: usize },
+    /// Consecutive variable offsets were not monotonically non-decreasing.
+    OffsetUnordered { pub prev: usize, pub next: usize },
+    /// Variable offset pointed past the enclosing scope boundary.
+    OffsetPastScope { pub offset: usize, pub scope: usize },
+}
+
+impl Copy for CodecError {}
+
+impl Eq for CodecError {
+    const fn eq(self, _ other: Self) -> bool {
+        match (self, other) {
+            (CodecError::Truncated, CodecError::Truncated) => true,
+            (
+                CodecError::TrailingBytes { pos: p1, end: e1 },
+                CodecError::TrailingBytes { pos: p2, end: e2 },
+            ) => p1 == p2 && e1 == e2,
+            (
+                CodecError::Underflow {
+                    written: w1,
+                    expected: e1,
+                },
+                CodecError::Underflow {
+                    written: w2,
+                    expected: e2,
+                },
+            ) => w1 == w2 && e1 == e2,
+            (CodecError::BufferOverflow, CodecError::BufferOverflow) => true,
+            (CodecError::OffsetOverflow, CodecError::OffsetOverflow) => true,
+            (
+                CodecError::FirstOffset {
+                    expected: x1,
+                    actual: a1,
+                },
+                CodecError::FirstOffset {
+                    expected: x2,
+                    actual: a2,
+                },
+            ) => x1 == x2 && a1 == a2,
+            (
+                CodecError::OffsetUnordered { prev: p1, next: n1 },
+                CodecError::OffsetUnordered { prev: p2, next: n2 },
+            ) => p1 == p2 && n1 == n2,
+            (
+                CodecError::OffsetPastScope {
+                    offset: o1,
+                    scope: s1,
+                },
+                CodecError::OffsetPastScope {
+                    offset: o2,
+                    scope: s2,
+                },
+            ) => o1 == o2 && s1 == s2,
+            _ => false,
+        }
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Read-only exact-length byte source (target-neutral; no word-size assumption).
+pub trait ByteSeq {
+    fn byte_len(self) -> usize
+    fn byte_at(self, _ index: usize) -> u8
+}
+
+impl<const N: usize> ByteSeq for [u8; N] {
+    const fn byte_len(self) -> usize {
+        N
+    }
+
+    const fn byte_at(self, _ index: usize) -> u8 {
+        self[index]
+    }
+}
+
+/// Consuming sequential byte output sink.
+///
+/// Linear contract: callers thread `own self` through writes and terminate
+/// via `finish(own self)` or `abort(own self)`.
+pub trait ByteSink {
+    type Output
+    fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self>
+    fn write_byte(own self, _ b: u8) -> Result<CodecError, Self> {
+        self.write_bytes([b])
+    }
+    fn finish(own self) -> Result<CodecError, Self::Output>
+    fn abort(own self) {}
+}
+
+/// Strictly bounded read cursor over a `ByteSeq`.
+///
+/// Linear contract: callers thread `own self` through reads and terminate every
+/// cursor via `finish(own self)` (asserting `remaining() == 0`) or `abort(own self)`.
+pub struct ByteCursor<S: ByteSeq> {
+    src: S,
+    pos: usize,
+    end: usize,
+}
+
+impl<S: ByteSeq + Copy> Copy for ByteCursor<S> {}
+
+impl<S: ByteSeq> ByteCursor<S> {
+    pub const fn new(_ src: own S) -> Self {
+        let end = src.byte_len()
+        Self { src, pos: 0, end }
+    }
+
+    pub fn subrange(_ src: own S, _ start: usize, _ end: usize) -> Result<CodecError, Self> {
+        let total = src.byte_len()
+        if start > end || end > total {
+            return Result::Err(CodecError::Truncated)
+        }
+        Result::Ok(Self {
+            src,
+            pos: start,
+            end,
+        })
+    }
+
+    pub const fn remaining(self) -> usize {
+        self.end - self.pos
+    }
+
+    pub const fn position(self) -> usize {
+        self.pos
+    }
+
+    pub const fn end(self) -> usize {
+        self.end
+    }
+
+    pub const fn peek_at(self, _ offset: usize) -> Result<CodecError, u8> {
+        if offset >= self.end - self.pos {
+            return Result::Err(CodecError::Truncated)
+        }
+        Result::Ok(self.src.byte_at(self.pos + offset))
+    }
+
+    /// Advance the cursor by `len` bytes without allocating or copying.
+    pub fn skip(own self, _ len: usize) -> Result<CodecError, Self> {
+        if len > self.end - self.pos {
+            return Result::Err(CodecError::Truncated)
+        }
+        Result::Ok(Self {
+            src: self.src,
+            pos: self.pos + len,
+            end: self.end,
+        })
+    }
+
+    /// Consume exactly `len` bytes, returning `(child_cursor, advanced_parent)`.
+    pub const fn take_slice(own self, _ len: usize) -> Result<CodecError, (Self, Self)>
+        where S: Copy
+    {
+        if len > self.end - self.pos {
+            return Result::Err(CodecError::Truncated)
+        }
+        let mid = self.pos + len
+        let child = Self {
+            src: self.src,
+            pos: self.pos,
+            end: mid,
+        }
+        let rest = Self {
+            src: self.src,
+            pos: mid,
+            end: self.end,
+        }
+        Result::Ok((child, rest))
+    }
+
+    /// Read one byte, advancing `pos` by 1.
+    pub fn read_u8(own self) -> Result<CodecError, (u8, Self)> {
+        if self.pos >= self.end {
+            return Result::Err(CodecError::Truncated)
+        }
+        let b = self.src.byte_at(self.pos)
+        Result::Ok((
+            b,
+            Self {
+                src: self.src,
+                pos: self.pos + 1,
+                end: self.end,
+            },
+        ))
+    }
+
+    /// Read `W` bytes sequentially into a fixed byte array.
+    pub fn read_exact<const W: usize>(own self) -> Result<CodecError, ([u8; W], Self)> {
+        if W > self.end - self.pos {
+            return Result::Err(CodecError::Truncated)
+        }
+        var out: [u8; W] = [0; W]
+        var i: usize = 0
+        while i < W {
+            out[i] = self.src.byte_at(self.pos + i)
+            i += 1
+        }
+        Result::Ok((
+            out,
+            Self {
+                src: self.src,
+                pos: self.pos + W,
+                end: self.end,
+            },
+        ))
+    }
+
+    pub fn read_le_u256_width<const W: usize>(own self) -> Result<CodecError, (u256, Self)> {
+        let (bytes, next) = match self.read_exact<W>() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        Result::Ok((decode_le_u256(bytes), next))
+    }
+
+    pub fn read_be_u256_width<const W: usize>(own self) -> Result<CodecError, (u256, Self)> {
+        let (bytes, next) = match self.read_exact<W>() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        Result::Ok((decode_be_u256(bytes), next))
+    }
+
+    pub fn read_le_u16(own self) -> Result<CodecError, (u16, Self)> {
+        match self.read_le_u256_width<2>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_le_u32(own self) -> Result<CodecError, (u32, Self)> {
+        match self.read_le_u256_width<4>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_le_u64(own self) -> Result<CodecError, (u64, Self)> {
+        match self.read_le_u256_width<8>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_le_u128(own self) -> Result<CodecError, (u128, Self)> {
+        match self.read_le_u256_width<16>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_le_u256(own self) -> Result<CodecError, (u256, Self)> {
+        self.read_le_u256_width<32>()
+    }
+
+    pub fn read_be_u16(own self) -> Result<CodecError, (u16, Self)> {
+        match self.read_be_u256_width<2>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_be_u32(own self) -> Result<CodecError, (u32, Self)> {
+        match self.read_be_u256_width<4>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_be_u64(own self) -> Result<CodecError, (u64, Self)> {
+        match self.read_be_u256_width<8>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_be_u128(own self) -> Result<CodecError, (u128, Self)> {
+        match self.read_be_u256_width<16>() {
+            Result::Ok((v, next)) => Result::Ok((v.downcast_truncate(), next)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fn read_be_u256(own self) -> Result<CodecError, (u256, Self)> {
+        self.read_be_u256_width<32>()
+    }
+
+    /// Consuming finalizer: succeeds iff every byte in `[start, end)` was consumed.
+    pub fn finish(own self) -> Result<CodecError, ()> {
+        if self.pos == self.end {
+            Result::Ok(())
+        } else {
+            Result::Err(CodecError::TrailingBytes {
+                pos: self.pos,
+                end: self.end,
+            })
+        }
+    }
+
+    /// Explicit abandonment after an error or after handing ownership to sub-cursors.
+    pub fn abort(own self) {}
+}
+
+/// Pure bounded-capacity sink returning `(buffer, len)` for variable-length outputs.
+pub struct BoundedSink<const MAX: usize> {
+    buf: [u8; MAX],
+    pos: usize,
+}
+
+impl<const MAX: usize> BoundedSink<MAX> {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; MAX],
+            pos: 0,
+        }
+    }
+
+    pub const fn written(self) -> usize {
+        self.pos
+    }
+
+    /// Consumes the sink, requiring that all `MAX` bytes were written.
+    pub const fn finish_exact(own self) -> Result<CodecError, [u8; MAX]> {
+        if self.pos == MAX {
+            Result::Ok(self.buf)
+        } else {
+            Result::Err(CodecError::Underflow {
+                written: self.pos,
+                expected: MAX,
+            })
+        }
+    }
+}
+
+impl<const MAX: usize> ByteSink for BoundedSink<MAX> {
+    type Output = ([u8; MAX], usize)
+
+    const fn write_bytes<const M: usize>(own self, _ bytes: [u8; M]) -> Result<CodecError, Self> {
+        if M > MAX - self.pos {
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var buf = self.buf
+        var i: usize = 0
+        while i < M {
+            buf[self.pos + i] = bytes[i]
+            i += 1
+        }
+        Result::Ok(Self {
+            buf,
+            pos: self.pos + M,
+        })
+    }
+
+    const fn finish(own self) -> Result<CodecError, ([u8; MAX], usize)> {
+        Result::Ok((self.buf, self.pos))
+    }
+}
+
+/// Pure exact-width byte sink backed by `BoundedSink<N>`; `finish` requires `written == N`.
+pub struct ArraySink<const N: usize> {
+    inner: BoundedSink<N>,
+}
+
+impl<const N: usize> ArraySink<N> {
+    pub const fn new() -> Self {
+        Self {
+            inner: BoundedSink<N>::new(),
+        }
+    }
+
+    pub const fn written(self) -> usize {
+        self.inner.written()
+    }
+}
+
+impl<const N: usize> ByteSink for ArraySink<N> {
+    type Output = [u8; N]
+
+    const fn write_bytes<const M: usize>(own self, _ bytes: [u8; M]) -> Result<CodecError, Self> {
+        match self.inner.write_bytes(bytes) {
+            Result::Ok(inner) => Result::Ok(Self { inner }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    const fn finish(own self) -> Result<CodecError, [u8; N]> {
+        self.inner.finish_exact()
+    }
+}
+
+/// Allocation-free sink that counts emitted bytes and enforces a maximum limit.
+pub struct CountingSink {
+    count: usize,
+    limit: usize,
+}
+
+impl Copy for CountingSink {}
+
+impl CountingSink {
+    pub const fn new(_ limit: usize) -> Self {
+        Self { count: 0, limit }
+    }
+
+    pub const fn count(self) -> usize {
+        self.count
+    }
+}
+
+impl ByteSink for CountingSink {
+    type Output = usize
+
+    const fn write_bytes<const M: usize>(own self, _ bytes: [u8; M]) -> Result<CodecError, Self> {
+        if M > self.limit - self.count {
+            return Result::Err(CodecError::OffsetOverflow)
+        }
+        Result::Ok(Self {
+            count: self.count + M,
+            limit: self.limit,
+        })
+    }
+
+    const fn finish(own self) -> Result<CodecError, usize> {
+        Result::Ok(self.count)
+    }
+}
+
+// --- Generic endian primitives & typed wrappers ---
+
+pub const fn decode_le_u256<const W: usize>(_ bytes: [u8; W]) -> u256 {
+    assert!(W <= 32)
+    var val: u256 = 0
+    var i: usize = 0
+    while i < W {
+        val = val | ((bytes[i] as u256) << ((i * 8) as u256))
+        i += 1
+    }
+    val
+}
+
+pub const fn decode_be_u256<const W: usize>(_ bytes: [u8; W]) -> u256 {
+    assert!(W <= 32)
+    var val: u256 = 0
+    var i: usize = 0
+    while i < W {
+        val = (val << 8) | (bytes[i] as u256)
+        i += 1
+    }
+    val
+}
+
+pub const fn encode_le<const W: usize>(_ v: u256) -> [u8; W] {
+    assert!(W <= 32)
+    var out: [u8; W] = [0; W]
+    var i: usize = 0
+    while i < W {
+        out[i] = (v >> ((i * 8) as u256)).downcast_truncate()
+        i += 1
+    }
+    out
+}
+
+pub const fn encode_be<const W: usize>(_ v: u256) -> [u8; W] {
+    assert!(W <= 32)
+    var out: [u8; W] = [0; W]
+    var i: usize = 0
+    while i < W {
+        out[i] = (v >> (((W - 1 - i) * 8) as u256)).downcast_truncate()
+        i += 1
+    }
+    out
+}
+
+pub const fn u16_to_le_bytes(_ v: u16) -> [u8; 2] {
+    encode_le<2>(v as u256)
+}
+pub const fn u32_to_le_bytes(_ v: u32) -> [u8; 4] {
+    encode_le<4>(v as u256)
+}
+pub const fn u64_to_le_bytes(_ v: u64) -> [u8; 8] {
+    encode_le<8>(v as u256)
+}
+pub const fn u128_to_le_bytes(_ v: u128) -> [u8; 16] {
+    encode_le<16>(v as u256)
+}
+pub const fn u256_to_le_bytes(_ v: u256) -> [u8; 32] {
+    encode_le<32>(v)
+}
+
+pub const fn u16_to_be_bytes(_ v: u16) -> [u8; 2] {
+    encode_be<2>(v as u256)
+}
+pub const fn u32_to_be_bytes(_ v: u32) -> [u8; 4] {
+    encode_be<4>(v as u256)
+}
+pub const fn u64_to_be_bytes(_ v: u64) -> [u8; 8] {
+    encode_be<8>(v as u256)
+}
+pub const fn u128_to_be_bytes(_ v: u128) -> [u8; 16] {
+    encode_be<16>(v as u256)
+}
+pub const fn u256_to_be_bytes(_ v: u256) -> [u8; 32] {
+    encode_be<32>(v)
+}
+
+pub const fn write_le_u16<K: ByteSink>(_ sink: own K, _ v: u16) -> Result<CodecError, K> {
+    sink.write_bytes(u16_to_le_bytes(v))
+}
+pub const fn write_le_u32<K: ByteSink>(_ sink: own K, _ v: u32) -> Result<CodecError, K> {
+    sink.write_bytes(u32_to_le_bytes(v))
+}
+pub const fn write_le_u64<K: ByteSink>(_ sink: own K, _ v: u64) -> Result<CodecError, K> {
+    sink.write_bytes(u64_to_le_bytes(v))
+}
+pub const fn write_le_u128<K: ByteSink>(_ sink: own K, _ v: u128) -> Result<CodecError, K> {
+    sink.write_bytes(u128_to_le_bytes(v))
+}
+pub const fn write_le_u256<K: ByteSink>(_ sink: own K, _ v: u256) -> Result<CodecError, K> {
+    sink.write_bytes(u256_to_le_bytes(v))
+}
+
+pub const fn write_be_u16<K: ByteSink>(_ sink: own K, _ v: u16) -> Result<CodecError, K> {
+    sink.write_bytes(u16_to_be_bytes(v))
+}
+pub const fn write_be_u32<K: ByteSink>(_ sink: own K, _ v: u32) -> Result<CodecError, K> {
+    sink.write_bytes(u32_to_be_bytes(v))
+}
+pub const fn write_be_u64<K: ByteSink>(_ sink: own K, _ v: u64) -> Result<CodecError, K> {
+    sink.write_bytes(u64_to_be_bytes(v))
+}
+pub const fn write_be_u128<K: ByteSink>(_ sink: own K, _ v: u128) -> Result<CodecError, K> {
+    sink.write_bytes(u128_to_be_bytes(v))
+}
+pub const fn write_be_u256<K: ByteSink>(_ sink: own K, _ v: u256) -> Result<CodecError, K> {
+    sink.write_bytes(u256_to_be_bytes(v))
+}
+
+// Alignment and zero-padding helpers
+
+/// Overflow-safe upward rounding of `n` to the next multiple of `align`.
+pub const fn align_up(_ n: usize, _ align: usize) -> Result<CodecError, usize> {
+    if align == 0 {
+        return Result::Err(CodecError::OffsetOverflow)
+    }
+    let rem = n % align
+    if rem == 0 {
+        return Result::Ok(n)
+    }
+    let add = align - rem
+    match n.checked_add(add) {
+        Option::Some(v) => Result::Ok(v),
+        Option::None => Result::Err(CodecError::OffsetOverflow),
+    }
+}
+
+/// Writes `count` zero bytes into `sink` in 32-byte chunks plus remainder.
+pub fn write_zeros<K: ByteSink>(_ sink: own K, _ count: usize) -> Result<CodecError, K> {
+    let zeros32: [u8; 32] = [0; 32]
+    var s = sink
+    var rem = count
+    while rem >= 32 {
+        s = match s.write_bytes(zeros32) {
+            Result::Ok(next) => next,
+            Result::Err(e) => return Result::Err(e),
+        }
+        rem -= 32
+    }
+    while rem > 0 {
+        s = match s.write_byte(0) {
+            Result::Ok(next) => next,
+            Result::Err(e) => return Result::Err(e),
+        }
+        rem -= 1
+    }
+    Result::Ok(s)
+}
+
+// --- Shared two-pass head/tail offset-table validators ---
+
+pub const fn validate_first_offset(
+    _ first: usize,
+    _ head_size: usize,
+    _ scope_len: usize,
+) -> Result<CodecError, ()> {
+    if first != head_size {
+        return Result::Err(CodecError::FirstOffset {
+            expected: head_size,
+            actual: first,
+        })
+    }
+    if first > scope_len {
+        return Result::Err(CodecError::OffsetPastScope {
+            offset: first,
+            scope: scope_len,
+        })
+    }
+    Result::Ok(())
+}
+
+pub const fn validate_offset_step(
+    _ prev: usize,
+    _ next: usize,
+    _ scope_len: usize,
+) -> Result<CodecError, ()> {
+    if next < prev {
+        return Result::Err(CodecError::OffsetUnordered { prev, next })
+    }
+    if next > scope_len {
+        return Result::Err(CodecError::OffsetPastScope {
+            offset: next,
+            scope: scope_len,
+        })
+    }
+    Result::Ok(())
+}
+
+pub const fn validate_offset_table<const N: usize>(
+    _ offsets: [usize; N],
+    _ head_size: usize,
+    _ scope_len: usize,
+) -> Result<CodecError, ()> {
+    if N == 0 {
+        return Result::Ok(())
+    }
+    match validate_first_offset(offsets[0], head_size, scope_len) {
+        Result::Ok(()) => {}
+        Result::Err(e) => return Result::Err(e),
+    }
+    var i: usize = 1
+    while i < N {
+        match validate_offset_step(offsets[i - 1], offsets[i], scope_len) {
+            Result::Ok(()) => {}
+            Result::Err(e) => return Result::Err(e),
+        }
+        i += 1
+    }
+    Result::Ok(())
+}
+
+/// Constant-space canonical offset-table validator checking `o_0 == head_size`
+/// and `o_0 <= o_1 <= ... <= scope` with zero field-count cap.
+pub struct HeadScan {
+    expected_head: usize,
+    prev: usize,
+    scope: usize,
+    seen: usize,
+}
+
+impl Copy for HeadScan {}
+
+impl HeadScan {
+    pub const fn new(_ head_size: usize, _ scope: usize) -> Self {
+        Self {
+            expected_head: head_size,
+            prev: head_size,
+            scope,
+            seen: 0,
+        }
+    }
+
+    pub const fn step(self, _ offset: usize) -> Result<CodecError, Self> {
+        if self.seen == 0 {
+            match validate_first_offset(offset, self.expected_head, self.scope) {
+                Result::Ok(()) => {}
+                Result::Err(e) => return Result::Err(e),
+            }
+        } else {
+            match validate_offset_step(self.prev, offset, self.scope) {
+                Result::Ok(()) => {}
+                Result::Err(e) => return Result::Err(e),
+            }
+        }
+        Result::Ok(Self {
+            expected_head: self.expected_head,
+            prev: offset,
+            scope: self.scope,
+            seen: self.seen + 1,
+        })
+    }
+
+    pub const fn finish(self) -> Result<CodecError, usize> {
+        if self.seen == 0 && self.expected_head > self.scope {
+            return Result::Err(CodecError::OffsetPastScope {
+                offset: self.expected_head,
+                scope: self.scope,
+            })
+        }
+        Result::Ok(self.prev)
+    }
+
+    pub const fn count(self) -> usize {
+        self.seen
+    }
+
+    pub const fn last_offset(self) -> usize {
+        self.prev
+    }
+}

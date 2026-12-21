@@ -1,4 +1,5 @@
 pub mod attr;
+pub mod authored;
 pub mod body;
 pub mod effects;
 pub mod expr;
@@ -18,8 +19,9 @@ mod scope_graph_viz;
 pub(crate) mod module_tree;
 
 pub use attr::*;
+pub use authored::*;
 pub use body::*;
-use common::ingot::{Ingot, IngotKind};
+use common::ingot::{Ingot, IngotKind, Stage};
 pub use effects::*;
 pub use expr::*;
 pub use ident::*;
@@ -36,6 +38,132 @@ pub use use_tree::*;
 
 use crate::HirDb;
 
+/// A stage-indexed view of an ingot.
+///
+/// Intra-ingot analysis preserves `stage`; cross-ingot dependencies always
+/// project to `Stage::Prepared`. Intentionally omits `From<Ingot<'db>>` so
+/// stage propagation cannot be silently dropped inside HIR analysis.
+#[salsa::interned]
+#[derive(Debug)]
+pub struct IngotView<'db> {
+    #[returns(copy)]
+    pub ingot: Ingot<'db>,
+    #[returns(copy)]
+    pub stage: Stage,
+}
+
+impl<'db> IngotView<'db> {
+    pub fn prepared(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Self {
+        Self::new(db, ingot, Stage::Prepared)
+    }
+
+    pub fn is_core(self, db: &'db dyn HirDb) -> bool {
+        matches!(self.ingot(db).kind(db), IngotKind::Core)
+    }
+
+    pub fn module_tree_at(self, db: &'db dyn HirDb) -> &'db ModuleTree<'db> {
+        module_tree_at_impl(db, self)
+    }
+
+    pub fn all_modules_at(self, db: &'db dyn HirDb) -> &'db Vec<TopLevelMod<'db>> {
+        all_modules_at_impl(db, self)
+    }
+
+    pub fn root_mod_at(self, db: &'db dyn HirDb) -> TopLevelMod<'db> {
+        self.module_tree_at(db)
+            .root_data()
+            .expect("root_mod called on empty ingot (deleted or no files?)")
+            .top_mod
+    }
+
+    pub fn resolved_external_ingots_at(
+        self,
+        db: &'db dyn HirDb,
+    ) -> &'db Vec<(IdentId<'db>, IngotView<'db>)> {
+        resolved_external_ingots_at_impl(db, self)
+    }
+
+    pub fn all_enums_at(self, db: &'db dyn HirDb) -> &'db Vec<Enum<'db>> {
+        all_enums_at_impl(db, self)
+    }
+
+    pub fn all_impl_traits_at(self, db: &'db dyn HirDb) -> &'db Vec<ImplTrait<'db>> {
+        all_impl_traits_at_impl(db, self)
+    }
+
+    pub fn all_funcs_at(self, db: &'db dyn HirDb) -> &'db Vec<Func<'db>> {
+        all_funcs_at_impl(db, self)
+    }
+
+    pub fn all_impls_at(self, db: &'db dyn HirDb) -> &'db Vec<Impl<'db>> {
+        all_impls_at_impl(db, self)
+    }
+}
+
+#[salsa::tracked]
+pub(crate) fn all_modules_at_impl<'db>(
+    db: &'db dyn HirDb,
+    view: IngotView<'db>,
+) -> Vec<TopLevelMod<'db>> {
+    view.module_tree_at(db).all_modules().collect()
+}
+
+#[salsa::tracked]
+pub(crate) fn resolved_external_ingots_at_impl<'db>(
+    db: &'db dyn HirDb,
+    view: IngotView<'db>,
+) -> Vec<(IdentId<'db>, IngotView<'db>)> {
+    view.ingot(db)
+        .dependencies(db)
+        .iter()
+        .filter_map(|(name, url)| {
+            db.workspace()
+                .containing_ingot(db, url.clone())
+                // Skip ingots with no files (e.g. deleted during incremental
+                // workspace change). Name resolution will naturally report
+                // "unresolved import" for the missing dependency.
+                .map(|dep| IngotView::prepared(db, dep))
+                .filter(|dep| dep.module_tree_at(db).root_data().is_some())
+                .map(|dep| (IdentId::new(db, name.as_str()), dep))
+        })
+        .collect()
+}
+
+#[salsa::tracked]
+pub(crate) fn all_enums_at_impl<'db>(db: &'db dyn HirDb, view: IngotView<'db>) -> Vec<Enum<'db>> {
+    view.all_modules_at(db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_enums(db).to_vec())
+        .collect()
+}
+
+#[salsa::tracked]
+pub(crate) fn all_impl_traits_at_impl<'db>(
+    db: &'db dyn HirDb,
+    view: IngotView<'db>,
+) -> Vec<ImplTrait<'db>> {
+    view.all_modules_at(db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_impl_traits(db).to_vec())
+        .collect()
+}
+
+#[salsa::tracked]
+pub(crate) fn all_funcs_at_impl<'db>(db: &'db dyn HirDb, view: IngotView<'db>) -> Vec<Func<'db>> {
+    view.all_modules_at(db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_funcs(db).to_vec())
+        .collect()
+}
+
+#[salsa::tracked]
+pub(crate) fn all_impls_at_impl<'db>(db: &'db dyn HirDb, view: IngotView<'db>) -> Vec<Impl<'db>> {
+    view.all_modules_at(db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_impls(db).to_vec())
+        .collect()
+}
+
 pub trait HirIngot<'db> {
     fn module_tree(self, db: &'db dyn HirDb) -> &'db ModuleTree<'db>;
     fn all_modules(self, db: &'db dyn HirDb) -> &'db Vec<TopLevelMod<'db>>;
@@ -50,89 +178,44 @@ pub trait HirIngot<'db> {
 
 #[salsa::tracked]
 impl<'db> HirIngot<'db> for Ingot<'db> {
-    /// Returns a module tree of the given ingot. The resulted tree only includes
-    /// top level modules. This function only depends on an ingot structure and
-    /// external ingot dependency, and not depends on file contents.
+    /// Returns a module tree of the given ingot at `Stage::Prepared`.
     fn module_tree(self, db: &'db dyn HirDb) -> &'db ModuleTree<'db> {
-        module_tree_impl(db, self)
+        IngotView::prepared(db, self).module_tree_at(db)
     }
 
-    #[salsa::tracked]
-    fn all_modules(self, db: &'db dyn HirDb) -> Vec<TopLevelMod<'db>> {
-        self.module_tree(db).all_modules().collect()
+    fn all_modules(self, db: &'db dyn HirDb) -> &'db Vec<TopLevelMod<'db>> {
+        IngotView::prepared(db, self).all_modules_at(db)
     }
 
     fn root_mod(self, db: &'db dyn HirDb) -> TopLevelMod<'db> {
-        self.module_tree(db)
-            .root_data()
-            .expect("root_mod called on empty ingot (deleted or no files?)")
-            .top_mod
+        IngotView::prepared(db, self).root_mod_at(db)
     }
 
     /// Returns the root modules and names of external ingots that the given `ingot`
     /// depends on.
-    /// From the outside of the crate, this functionality can be accessed via
-    /// [`TopLevelMod::external_ingots`](crate::TopLevelMod::external_ingots).
-    // The reason why this function is not a public API is that we want to prohibit users of `HirDb` to
-    // access `InputIngot` directly.
     #[salsa::tracked]
     fn resolved_external_ingots(self, db: &'db dyn HirDb) -> Vec<(IdentId<'db>, Ingot<'db>)> {
-        self.dependencies(db)
+        IngotView::prepared(db, self)
+            .resolved_external_ingots_at(db)
             .iter()
-            .filter_map(|(name, url)| {
-                db.workspace()
-                    .containing_ingot(db, url.clone())
-                    // Skip ingots with no files (e.g. deleted during incremental
-                    // workspace change). Name resolution will naturally report
-                    // "unresolved import" for the missing dependency.
-                    .filter(|ingot| ingot.module_tree(db).root_data().is_some())
-                    .map(|ingot_description| (IdentId::new(db, name.as_str()), ingot_description))
-            })
+            .map(|(name, dep)| (*name, dep.ingot(db)))
             .collect()
     }
 
-    #[salsa::tracked]
-    fn all_enums(self, db: &'db dyn HirDb) -> Vec<Enum<'db>> {
-        self.all_modules(db)
-            .iter()
-            .flat_map(|top_mod| {
-                let enums = top_mod.all_enums(db);
-                enums.to_vec()
-            })
-            .collect()
+    fn all_enums(self, db: &'db dyn HirDb) -> &'db Vec<Enum<'db>> {
+        IngotView::prepared(db, self).all_enums_at(db)
     }
 
-    #[salsa::tracked]
-    fn all_impl_traits(self, db: &'db dyn HirDb) -> Vec<ImplTrait<'db>> {
-        self.all_modules(db)
-            .iter()
-            .flat_map(|top_mod| {
-                let impl_traits = top_mod.all_impl_traits(db);
-                impl_traits.to_vec()
-            })
-            .collect()
+    fn all_impl_traits(self, db: &'db dyn HirDb) -> &'db Vec<ImplTrait<'db>> {
+        IngotView::prepared(db, self).all_impl_traits_at(db)
     }
 
-    #[salsa::tracked]
-    fn all_funcs(self, db: &'db dyn HirDb) -> Vec<Func<'db>> {
-        self.all_modules(db)
-            .iter()
-            .flat_map(|top_mod| {
-                let funcs = top_mod.all_funcs(db);
-                funcs.to_vec()
-            })
-            .collect()
+    fn all_funcs(self, db: &'db dyn HirDb) -> &'db Vec<Func<'db>> {
+        IngotView::prepared(db, self).all_funcs_at(db)
     }
 
-    #[salsa::tracked]
-    fn all_impls(self, db: &'db dyn HirDb) -> Vec<Impl<'db>> {
-        self.all_modules(db)
-            .iter()
-            .flat_map(|top_mod| {
-                let impls = top_mod.all_impls(db);
-                impls.to_vec()
-            })
-            .collect()
+    fn all_impls(self, db: &'db dyn HirDb) -> &'db Vec<Impl<'db>> {
+        IngotView::prepared(db, self).all_impls_at(db)
     }
 
     fn is_core(&self, db: &'db dyn HirDb) -> bool {

@@ -1,6 +1,6 @@
 ---
 source: crates/hir/tests/frontend/desugar.rs
-assertion_line: 28
+assertion_line: 30
 expression: output
 input_file: test_files/desugar/msg.fe
 ---
@@ -14,8 +14,11 @@ mod CounterMsg {
 
     pub struct Increment {}
 
+    impl core::actor::Request for Increment {
+        type Reply = ()
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Increment {
-        type Return = ()
         const SELECTOR: u32 = 1
     }
 
@@ -50,8 +53,11 @@ mod CounterMsg {
 
     pub struct Get {}
 
+    impl core::actor::Request for Get {
+        type Reply = (u64, u64)
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Get {
-        type Return = (u64, u64)
         const SELECTOR: u32 = 2
     }
 
@@ -88,8 +94,11 @@ mod CounterMsg {
         pub val: u64,
     }
 
+    impl core::actor::Request for Set {
+        type Reply = u64
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Set {
-        type Return = u64
         const SELECTOR: u32 = 3
     }
 

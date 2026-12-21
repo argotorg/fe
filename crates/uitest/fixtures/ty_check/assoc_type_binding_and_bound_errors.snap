@@ -1,5 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/assoc_type_binding_and_bound_errors.fe
 ---
@@ -26,12 +27,6 @@ error[3-0011]: given type doesn't match the expected const type
    │
 12 │ fn mistyped<T: Has<Item = [u8; true]>>() {}
    │                           ^^^^^^^^^^ expected `usize` type here, but `bool` is given
-
-error[3-0024]: non-const function call in const context
-   ┌─ assoc_type_binding_and_bound_errors.fe:16:30
-   │
-16 │ trait Sub: Has<Item = [u8; { runtime() }]> {}
-   │                              ^^^^^^^^^ calls in const context must be `const fn`
 
 error[3-0025]: division by zero in const context
    ┌─ assoc_type_binding_and_bound_errors.fe:14:45

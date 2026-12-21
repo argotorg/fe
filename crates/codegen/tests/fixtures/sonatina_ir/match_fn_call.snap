@@ -21,8 +21,7 @@ func private %example() -> i256 {
 
     block1:
         v0.i256 = call %read_selector;
-        v2.i1 = eq v0 305419896.i256;
-        br v2 block3 block6;
+        br_table v0 block5 (305419896.i256 block3) (591751049.i256 block4);
 
     block2:
         v3.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5);
@@ -36,13 +35,6 @@ func private %example() -> i256 {
 
     block5:
         jump block2;
-
-    block6:
-        v9.i1 = eq v0 591751049.i256;
-        br v9 block4 block7;
-
-    block7:
-        jump block5;
 }
 
 func private %main() -> i256 {

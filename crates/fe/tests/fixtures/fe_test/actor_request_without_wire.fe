@@ -1,0 +1,59 @@
+use core::actor::{Request, Handles}
+use std::abi::sol
+
+struct OpaqueHandle {
+    id: u32,
+}
+
+struct OpenSession {
+    handle: OpaqueHandle,
+    delta: u32,
+}
+
+impl Request for OpenSession {
+    type Reply = OpaqueHandle
+}
+
+struct Worker {
+    bias: u32,
+}
+
+impl Handles<OpenSession> for Worker {
+    uses E = ()
+
+    fn handle(mut self, _ m: own OpenSession) -> OpaqueHandle uses E {
+        OpaqueHandle { id: m.handle.id + m.delta + self.bias }
+    }
+}
+
+msg CounterMsg {
+    #[selector = sol("bump(uint32)")]
+    Bump { delta: u32 } -> u32,
+}
+
+struct CounterActor {
+    base: u32,
+}
+
+impl Handles<CounterMsg::Bump> for CounterActor {
+    uses E = ()
+
+    fn handle(mut self, _ m: own CounterMsg::Bump) -> u32 uses E {
+        self.base = self.base + m.delta
+        self.base
+    }
+}
+
+#[test]
+fn actor_request_without_wire() {
+    var worker = Worker { bias: 5 }
+    let out = worker.handle(OpenSession {
+        handle: OpaqueHandle { id: 10 },
+        delta: 7,
+    })
+    assert(out.id == 22)
+
+    var actor = CounterActor { base: 100 }
+    let reply = actor.handle(CounterMsg::Bump { delta: 23 })
+    assert(reply == 123)
+}

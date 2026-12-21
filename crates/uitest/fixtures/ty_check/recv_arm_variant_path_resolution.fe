@@ -50,9 +50,12 @@ pub mod Manual {
         }
     }
 
+    impl core::actor::Request for Generic<u8> {
+        type Reply = u8
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Generic<u8> {
         const SELECTOR: u32 = sol("generic(uint8)")
-        type Return = u8
     }
 
     struct Private {
@@ -82,9 +85,12 @@ pub mod Manual {
         }
     }
 
+    impl core::actor::Request for Private {
+        type Reply = u8
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Private {
         const SELECTOR: u32 = sol("private(uint8)")
-        type Return = u8
     }
 }
 

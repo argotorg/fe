@@ -1,0 +1,266 @@
+use core::abi::{Abi, AbiSize, ByteInput, Decode, Encode, decode_frame_from, encode_return_alloc}
+use core::actor::{Handles, Request}
+use core::codec::ByteSeq
+use core::derive::Derive
+use core::marker::Copy
+use core::message::MsgVariant
+use core::meta::{
+    Arm, Code, Item, ParamBinding, Uses, Where, append, bind_param, empty, ident_of,
+}
+use core::num::IntDowncast
+use core::ptr::MemBuffer
+use core::reflect::{Reflect, field_ty, variant, variant_count, variant_field}
+use ingot::protocol::{
+    Member, Protocol, validate_composed_protocol, validate_protocol_enum, variant_has_compose,
+}
+use std::abi::Sol
+use std::evm::{Address, Call, RawOps}
+
+/// Zero-unsafe adapter exposing any `core::abi::ByteInput` as a `core::codec::ByteSeq`.
+pub struct AbiByteSeq<I: ByteInput> {
+    pub input: I,
+}
+
+impl<I: ByteInput + Copy> Copy for AbiByteSeq<I> {}
+
+impl<I: ByteInput> ByteSeq for AbiByteSeq<I> {
+    fn byte_len(self) -> usize {
+        match self.input.size().downcast() {
+            core::option::Option::Some(len) => len,
+            core::option::Option::None => core::panic(),
+        }
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        self.input.byte_at(index as u256)
+    }
+}
+
+/// Outcome of a single-input Solidity ABI entry dispatch.
+pub enum Outcome {
+    Replied(MemBuffer),
+    Unknown,
+    Malformed,
+    Refused,
+}
+
+/// Optional fallback handler invoked only when the selector is short or unknown.
+pub trait Fallback<A> {
+    uses E
+    fn fallback<I: ByteInput + Copy>(mut self, _ actor: mut A, _ input: I) -> Outcome uses E
+}
+
+/// Default no-op fallback returning `Outcome::Unknown`.
+pub struct Inert {}
+
+impl Copy for Inert {}
+
+impl<A> Fallback<A> for Inert {
+    uses E = ()
+
+    fn fallback<I: ByteInput + Copy>(mut self, _ actor: mut A, _ input: I) -> Outcome uses E {
+        let _ = actor
+        let _ = input
+        Outcome::Unknown
+    }
+}
+
+/// Terminates an EVM contract frame according to `Outcome`.
+pub fn respond(_ outcome: own Outcome) -> ! uses (ops: RawOps) {
+    match outcome {
+        Outcome::Replied(buf) => ops.return_data(data: buf.span()),
+        Outcome::Unknown => ops.revert(data: MemBuffer::new(0).span()),
+        Outcome::Malformed => ops.revert(data: MemBuffer::new(0).span()),
+        Outcome::Refused => ops.revert(data: MemBuffer::new(0).span()),
+    }
+}
+
+/// Typed remote handle narrowed to protocol `P`.
+pub struct Remote<P: Protocol> {
+    pub addr: Address,
+}
+
+impl<P: Protocol> Copy for Remote<P> {}
+
+impl<P: Protocol> Remote<P> {
+    pub fn new(_ addr: Address) -> Self {
+        Self { addr }
+    }
+
+    pub fn call<M>(self, _ message: own M) -> M::Reply
+        uses (call: mut Call)
+        where M: Member<P> + MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
+    {
+        self.addr.call(message)
+    }
+
+    pub fn static<M>(self, _ message: own M) -> M::Reply
+        uses (call: Call)
+        where M: Member<P> + MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
+    {
+        self.addr.static(message)
+    }
+}
+
+/// Reads the big-endian 4-byte Solidity selector from `input`, returning
+/// `(true, sel)` when `input.len() >= 4` or `(false, 0)` when shorter.
+pub fn read_sol_selector<I: ByteInput>(_ input: I) -> (bool, u32) {
+    if input.len() < 4 {
+        return (false, 0)
+    }
+    let word = input.word_at(0)
+    let sel: u32 = (word >> 224).downcast_truncate()
+    (true, sel)
+}
+
+/// Flat single-input Solidity ABI entry for protocol `Self` over actor `A` and
+/// fallback `F`. The selector is read once from `input` (never passed separately).
+/// Malformed Solidity payload frames trigger `Sol::decode_error()` during
+/// `decode_frame_from` (reverting on EVM and panicking on Native/Wasm) without
+/// invoking `Fallback`.
+pub trait SolEntry<A, F> {
+    uses E
+    fn enter<I: ByteInput + Copy>(_ actor: mut A, _ fallback: mut F, _ input: I) -> Outcome uses E
+}
+
+/// Generic `Derive` provider for `SolEntry<A, F>` emitting a flat `match sel`
+/// jump table with qualified effect-row composition.
+pub struct SolEntryItems {}
+
+impl Copy for SolEntryItems {}
+
+impl<A, F: Fallback<A>> Derive<trait SolEntry<A, F>> for SolEntryItems {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        validate_protocol_enum(subject)
+        var preds: Code<Where> = empty<Where>()
+        let vc = variant_count(subject)
+        var i: usize = 0
+        while i < vc {
+            let v = variant(subject, i)
+            let payload_ty = field_ty(variant_field(v, 0))
+            if variant_has_compose(v) {
+                validate_composed_protocol(payload_ty)
+                let svc = variant_count(payload_ty)
+                var j: usize = 0
+                while j < svc {
+                    let sv = variant(payload_ty, j)
+                    let leaf_ty = field_ty(variant_field(sv, 0))
+                    preds = append<Where>(preds, quote { where ${leaf_ty}: MsgVariant<Sol> })
+                    preds = append<Where>(preds, quote { where A: Handles<${leaf_ty}> })
+                    preds = append<Where>(
+                        preds,
+                        quote { where <${leaf_ty} as Request>::Reply: Encode<Sol> + AbiSize },
+                    )
+                    j += 1
+                }
+            } else {
+                preds = append<Where>(preds, quote { where ${payload_ty}: MsgVariant<Sol> })
+                preds = append<Where>(preds, quote { where A: Handles<${payload_ty}> })
+                preds = append<Where>(
+                    preds,
+                    quote { where <${payload_ty} as Request>::Reply: Encode<Sol> + AbiSize },
+                )
+            }
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        validate_protocol_enum(subject)
+        let vc = variant_count(subject)
+        if vc == 0 {
+            return quote {
+                uses E = <F as Fallback<A>>::E
+
+                fn enter<I: ByteInput + Copy>(
+                    _ target: mut A,
+                    _ fallback: mut F,
+                    _ input: I,
+                ) -> Outcome uses E {
+                    <F as Fallback<A>>::fallback(mut fallback, mut target, input)
+                }
+            }
+        }
+
+        bind_param<Item>(ident_of([97]), |ab: ParamBinding| {
+            let ap = ab.pattern()
+            let av = ab.value()
+            bind_param<Item>(ident_of([105]), |ib: ParamBinding| {
+                let ip = ib.pattern()
+                let iv = ib.value()
+
+                var row_items: Code<Uses> = quote uses { <F as Fallback<A>>::E }
+                var arms: Code<Arm> = empty<Arm>()
+                var i: usize = 0
+                while i < vc {
+                    let v = variant(subject, i)
+                    let payload_ty = field_ty(variant_field(v, 0))
+                    if variant_has_compose(v) {
+                        validate_composed_protocol(payload_ty)
+                        let svc = variant_count(payload_ty)
+                        var j: usize = 0
+                        while j < svc {
+                            let sv = variant(payload_ty, j)
+                            let leaf_ty = field_ty(variant_field(sv, 0))
+                            row_items = append<Uses>(
+                                row_items,
+                                quote uses { <A as Handles<${leaf_ty}>>::E },
+                            )
+                            let arm: Code<Arm> = quote {
+                                <${leaf_ty} as MsgVariant<Sol>>::SELECTOR => {
+                                    let req: ${leaf_ty} =
+                                        decode_frame_from<Sol, ${leaf_ty}, _>(${iv}, 4, (${iv}).len())
+                                    let reply = <A as Handles<${leaf_ty}>>::handle(mut ${av}, req)
+                                    Outcome::Replied(
+                                        encode_return_alloc<Sol, <${leaf_ty} as Request>::Reply>(reply),
+                                    )
+                                }
+                            }
+                            arms = append<Arm>(arms, arm)
+                            j += 1
+                        }
+                    } else {
+                        row_items = append<Uses>(
+                            row_items,
+                            quote uses { <A as Handles<${payload_ty}>>::E },
+                        )
+                        let arm: Code<Arm> = quote {
+                            <${payload_ty} as MsgVariant<Sol>>::SELECTOR => {
+                                let req: ${payload_ty} =
+                                    decode_frame_from<Sol, ${payload_ty}, _>(${iv}, 4, (${iv}).len())
+                                let reply = <A as Handles<${payload_ty}>>::handle(mut ${av}, req)
+                                Outcome::Replied(
+                                    encode_return_alloc<Sol, <${payload_ty} as Request>::Reply>(reply),
+                                )
+                            }
+                        }
+                        arms = append<Arm>(arms, arm)
+                    }
+                    i += 1
+                }
+
+                quote {
+                    uses E = (${..row_items})
+
+                    fn enter<I: ByteInput + Copy>(
+                        _ target: mut A,
+                        _ fallback: mut F,
+                        _ input: I,
+                    ) -> Outcome uses E {
+                        let (ok, sel) = read_sol_selector(input)
+                        if !ok {
+                            return <F as Fallback<A>>::fallback(mut fallback, mut target, input)
+                        }
+                        let ${ap} = mut target
+                        let ${ip} = input
+                        match sel {
+                            ${arms}
+                            _ => <F as Fallback<A>>::fallback(mut fallback, mut ${av}, ${iv}),
+                        }
+                    }
+                }
+            })
+        })
+    }
+}

@@ -4,13 +4,18 @@ pub use default::Default
 pub use clone::Clone
 pub use marker::{Clearable, Copy, Pinned, Snapshot}
 pub use abi::{self, *}
+pub use actor::{self, Handles, Request}
 pub use message::MsgVariant
 pub use error::ErrorVariant
 pub use ops::{self, *}
 pub use ptr::{self, *}
 pub use bytes::{AsBytes, ByteWriter, PackedBytes, keccak}
+pub use codec
 pub use string::{self, concat}
 pub use intrinsic::{contract_field_slot, size_of}
+pub use reflect
+pub use meta
+pub use derive
 pub use hash
 pub use map::HashMap
 pub use functional::{Fn, FnMut, Functor, Applicative, Monad}

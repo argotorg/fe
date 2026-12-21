@@ -1,0 +1,55 @@
+use core::actor::{Request, Handles}
+
+struct NonCopyToken {
+    amount: u32,
+}
+
+struct Credit {
+    token: NonCopyToken,
+}
+
+impl Request for Credit {
+    type Reply = u32
+}
+
+struct Query {}
+
+impl Request for Query {
+    type Reply = u32
+}
+
+struct Ledger {
+    total: u32,
+}
+
+struct Vault {}
+
+impl Handles<Credit> for Vault {
+    uses E = (ledger: mut Ledger)
+
+    fn handle(mut self, _ m: own Credit) -> u32 uses E {
+        ledger.total = ledger.total + m.token.amount
+        ledger.total
+    }
+}
+
+impl Handles<Query> for Vault {
+    uses E = (ledger: Ledger)
+
+    fn handle(mut self, _ m: own Query) -> u32 uses E {
+        ledger.total
+    }
+}
+
+#[test]
+fn actor_core_minimum() {
+    var ledger = Ledger { total: 10 }
+    var vault = Vault {}
+    let next = with (Ledger = ledger) {
+        let after = vault.handle(Credit { token: NonCopyToken { amount: 32 } })
+        assert(after == 42)
+        vault.handle(Query {})
+    }
+    assert(next == 42)
+    assert(ledger.total == 42)
+}

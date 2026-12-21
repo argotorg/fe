@@ -633,9 +633,9 @@ const BAD: u8 = Marker<0>::FIRST
 #[test]
 fn symbolic_repeat_still_evaluates_its_element() {
     for source in [
-        "fn runtime() -> u8 { 7 }\nstruct Marker<const N: usize> {}\nimpl<const N: usize> Marker<N> { const VALUE: [u8; N] = [runtime(); N] }",
+        "extern { fn runtime() -> u8 }\nstruct Marker<const N: usize> {}\nimpl<const N: usize> Marker<N> { const VALUE: [u8; N] = [unsafe { runtime() }; N] }",
         "struct Marker<const N: usize> {}\nimpl<const N: usize> Marker<N> { const VALUE: [u8; N] = [1 / 0; N] }",
-        "fn runtime() -> u8 { 7 }\nconst BAD: [u8; 0] = [runtime(); 0]",
+        "extern { fn runtime() -> u8 }\nconst BAD: [u8; 0] = [unsafe { runtime() }; 0]",
     ] {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone("invalid_repeat.fe".into(), source);

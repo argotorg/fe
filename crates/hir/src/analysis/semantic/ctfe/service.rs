@@ -11,20 +11,23 @@ use crate::analysis::{
     HirAnalysisDb,
     semantic::{
         BinaryOp, EffectProviderSubst, ImplEnv, SConst, SExpr, SLocalId, SStmt, SStmtKind,
-        STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticBody,
-        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, UnaryOp, array_const, bool_const,
+        STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
+        SemanticAccessCheckResult, SemanticBody, SemanticInstance, SemanticInstanceKey,
+        SemanticLocalRole, UnaryOp,
+        access::{body_check, first_non_trivial_drop_diag},
+        array_const, bool_const,
         consts::{instantiate_const_template, retype_verified_sem_const},
         enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
         int_const, int_ty_shape, normalize_int_to_shape, sem_const_from_ty, sem_const_ty,
         struct_const, tuple_const,
     },
     ty::{
+        const_check::{CalleeAdmission, EvalProfile, InstanceEffects},
         const_expr::{ConstExpr, ConstExprId, ConstInvocation},
         const_ty::{
             ConstTyData, ConstTyId, const_ty_from_assoc_const_use,
             const_ty_from_inherent_const_use, const_ty_from_sem_const,
         },
-        corelib::ctfe_extern_intrinsic_kind,
         evidence::EvidenceList,
         subst::instantiate_scoped_into,
         ty_check::BodyOwner,
@@ -242,10 +245,12 @@ pub fn describe_const_computation<'db>(
     if let Some(provenance) = extracted.as_ref()
         && let ConstTyData::Abstract(expr, _) = provenance.term.data(db)
         && let ConstExpr::Invocation(invocation) = expr.data(db)
-        && let BodyOwner::Func(func, _) = invocation.key.owner(db)
-        && func.is_extern(db)
+        && let BodyOwner::Func(func, mode) = invocation.key.owner(db)
         && func.body(db).is_none()
-        && ctfe_extern_intrinsic_kind(db, func).is_none()
+        && matches!(
+            config.profile.admit_func(db, func, mode),
+            CalleeAdmission::SymbolicExtern
+        )
     {
         for (index, arg) in invocation.args.iter().copied().enumerate() {
             let child = match term_child_provenance(
@@ -316,6 +321,7 @@ fn extract_whole_const_term<'db>(
         next_order: 0,
         remaining: config.step_limit.min(256),
         depth_limit: config.recursion_limit.min(64),
+        profile: config.profile,
     };
     let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction)?;
     let mut observed = 0;
@@ -331,6 +337,7 @@ struct TermExtraction {
     next_order: usize,
     remaining: usize,
     depth_limit: usize,
+    profile: EvalProfile,
 }
 
 fn operation_provenance<'db>(
@@ -360,17 +367,39 @@ fn extract_pure_body_term<'db>(
     frames: &[TermCallFrame<'db>],
     extraction: &mut TermExtraction,
 ) -> Option<TermProvenance<'db>> {
-    // Execution rejects a non-const function, so a term must not erase it.
+    // Execution only accepts pure instances whose bodies pass access and
+    // compile-time trivial-destruction checks, and rejects extern bodies.
+    let owner = key.owner(db);
     if stack.len() >= extraction.depth_limit
-        || stack.contains(&key.owner(db))
-        || matches!(key.owner(db), BodyOwner::Func(func, _) if !func.is_const(db))
+        || stack.contains(&owner)
+        || matches!(
+            owner,
+            BodyOwner::Func(func, mode)
+                if func.is_extern(db)
+                    || !matches!(
+                        extraction.profile.admit_func(db, func, mode),
+                        CalleeAdmission::Executable
+                    )
+        )
+        || (matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. })
+            && !matches!(
+                extraction.profile.admit_instance_effects(db, key),
+                InstanceEffects::Pure
+            ))
     {
         return None;
     }
     extraction.remaining = extraction.remaining.checked_sub(1)?;
     let mut stack = stack.to_vec();
-    stack.push(key.owner(db));
-    let body = SemanticInstance::new(db, key).admitted_body(db).ok()?;
+    stack.push(owner);
+    let instance = SemanticInstance::new(db, key);
+    let body = instance.admitted_body(db).ok()?;
+    let SemanticAccessCheckResult::Ok { drops, .. } = body_check(db, instance) else {
+        return None;
+    };
+    if first_non_trivial_drop_diag(db, instance, drops).is_some() {
+        return None;
+    }
     if body.entry_locals.len() != inputs.len() || body.blocks.is_empty() {
         return None;
     }
@@ -534,6 +563,7 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 STerminatorKind::Return(_)
                 | STerminatorKind::Yield { .. }
                 | STerminatorKind::MatchEnum { .. }
+                | STerminatorKind::SwitchInt { .. }
                 | STerminatorKind::Fail(_)
                 | STerminatorKind::Unreachable => return None,
             }
@@ -875,7 +905,7 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 effect_args,
                 ..
             } if effect_args.is_empty() => {
-                let BodyOwner::Func(func, _) = callee.key.owner(db) else {
+                let BodyOwner::Func(func, mode) = callee.key.owner(db) else {
                     return None;
                 };
                 let operands = args
@@ -903,9 +933,26 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 } else {
                     None
                 };
+                let admitted_for_invocation =
+                    match self.extraction.profile.admit_func(db, func, mode) {
+                        CalleeAdmission::SymbolicExtern => true,
+                        CalleeAdmission::Executable => {
+                            func.is_extern(db)
+                                || matches!(
+                                    self.extraction
+                                        .profile
+                                        .admit_instance_effects(db, callee.key),
+                                    InstanceEffects::Pure
+                                )
+                        }
+                        CalleeAdmission::DisallowedExtern
+                        | CalleeAdmission::CapabilityDenied { .. }
+                        | CalleeAdmission::UnsupportedEffects => false,
+                    };
                 let term = if let Some(term) = inlined {
                     term
-                } else if !func.is_associated_func(db)
+                } else if admitted_for_invocation
+                    && !func.is_associated_func(db)
                     && callee.key.effect_providers(db).providers(db).is_empty()
                 {
                     self.extraction.next_order = saved_order;
@@ -984,6 +1031,7 @@ impl ForceContext {
         let config = CtfeConfig {
             step_limit: self.config.step_limit.saturating_sub(self.steps),
             recursion_limit: self.config.recursion_limit.saturating_sub(self.depth),
+            ..self.config
         };
         let (outcome, steps) = force_const_computation_with_cost(db, computation, config);
         self.steps = self.steps.saturating_add(steps);
@@ -1193,7 +1241,12 @@ fn force_immutable_description<'db>(
         }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems,
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => fields,
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => return Ok(value),
+        SemConstValue::Unit
+        | SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
+        | SemConstValue::Scalar { .. } => {
+            return Ok(value);
+        }
     };
     let fields = fields
         .iter()

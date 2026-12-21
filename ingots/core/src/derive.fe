@@ -1,0 +1,25 @@
+use ingot::meta::{Code, Item, Where, empty}
+use ingot::reflect::Reflect
+
+/// Compile-time derivation protocol for `impl<...> Tr for T with (Provider)`.
+///
+/// Providers implement `Derive<trait Tr>` (where `P` is a `* -> Constraint`
+/// trait family). All three hooks are ordinary colour-free functions gated by
+/// the sealed `Reflect` capability:
+/// - `requires` emits additional `where` predicates checked on the derived impl header.
+/// - `interface` emits associated types and signature declarations visible during
+///   interface closure.
+/// - `derive` emits the full member implementations installed in `Stage::Prepared`.
+pub trait Derive<P: * -> Constraint> {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        empty<Where>()
+    }
+
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        empty<Item>()
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        empty<Item>()
+    }
+}

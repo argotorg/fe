@@ -5,7 +5,7 @@ use crate::analysis::{
     HirAnalysisDb,
     semantic::{BinaryOp, ImplEnv, SemanticInstanceKey, UnaryOp},
 };
-use crate::hir_def::{CompBinOp, HirIngot, UnOp};
+use crate::hir_def::{CompBinOp, UnOp};
 use salsa::SalsaValue;
 
 #[salsa::interned]
@@ -85,7 +85,7 @@ impl<'db> ConstInvocation<'db> {
         let scope = env.normalization_scope(db);
         let key = if env.assumptions(db).is_empty(db)
             && env.witnesses(db).is_empty()
-            && scope == scope.ingot(db).root_mod(db).scope()
+            && scope == scope.ingot_view(db).root_mod_at(db).scope()
         {
             let owner = key.owner(db);
             SemanticInstanceKey::of(
@@ -93,7 +93,7 @@ impl<'db> ConstInvocation<'db> {
                 owner,
                 key.subst(db),
                 key.effect_providers(db),
-                ImplEnv::empty(db, owner.scope().ingot(db).root_mod(db).scope()),
+                ImplEnv::empty(db, owner.scope().ingot_view(db).root_mod_at(db).scope()),
                 key.evidence(db),
             )
         } else {

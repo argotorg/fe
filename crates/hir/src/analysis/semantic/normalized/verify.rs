@@ -4,9 +4,9 @@ use rustc_hash::FxHashSet;
 use crate::analysis::{
     HirAnalysisDb,
     semantic::{
-        BinaryOp, FieldIndex, Mutability, SConst, SemanticInstance, UnaryOp, VariantIndex,
-        capability::semantics::contains_capability, int_ty_shape, lower::enum_tag_ty,
-        normalized::*, sem_const_ty,
+        BinaryOp, FieldIndex, Mutability, SConst, SemConstScalar, SemConstValue, SemanticInstance,
+        UnaryOp, VariantIndex, capability::semantics::contains_capability, int_ty_shape,
+        lower::enum_tag_ty, normalize_int, normalized::*, sem_const_ty,
     },
     ty::{
         adt_def::AdtRef,
@@ -551,7 +551,10 @@ fn verify_expr<'db>(
             }
             Ok(())
         }
-        NExpr::Forward { .. } | NExpr::CodeRegionRef { .. } => Ok(()),
+        NExpr::Forward { .. }
+        | NExpr::CodeRegionRef { .. }
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => Ok(()),
     }
 }
 
@@ -601,6 +604,35 @@ fn verify_terminator<'db>(
                 verify_successor(body, target)?;
             }
             Ok(())
+        }
+        NTerminatorKind::SwitchInt {
+            value,
+            ty,
+            cases,
+            default,
+        } => {
+            verify_scalar_ty(db, body, *value)?;
+            if !ty.as_prim(db).is_some_and(PrimTy::is_integral)
+                || operand_ty(body, *value)? != *ty
+                || cases.is_empty()
+            {
+                return Err(NormalizedBodyVerifyError::OperandType);
+            }
+            let mut keys = FxHashSet::default();
+            for (key, target) in cases {
+                let is_valid_key = matches!(
+                    key.value(db),
+                    SemConstValue::Scalar {
+                        ty: key_ty,
+                        value: SemConstScalar::Int { value },
+                    } if *key_ty == *ty && normalize_int(db, *ty, value.clone()) == *value
+                );
+                if !is_valid_key || !keys.insert(*key) {
+                    return Err(NormalizedBodyVerifyError::OperandType);
+                }
+                verify_successor(body, target)?;
+            }
+            verify_successor(body, default)
         }
         NTerminatorKind::Return(Some(value)) | NTerminatorKind::Yield { value, .. } => {
             let actual = operand_ty(body, *value)?;
@@ -998,7 +1030,9 @@ fn value_has_mutable_view_origin<'db>(
         | NExpr::IsEnumVariant { .. }
         | NExpr::Call { .. }
         | NExpr::CodeRegionOffset { .. }
-        | NExpr::CodeRegionLen { .. } => None,
+        | NExpr::CodeRegionLen { .. }
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => None,
     };
     source.is_some_and(|source| value_has_mutable_view_origin(db, body, source, visiting))
 }
@@ -1128,6 +1162,11 @@ fn terminator_successors(terminator: &NTerminatorKind<'_>) -> Vec<NBlockId> {
             .map(|(_, target)| target.block)
             .chain(default.iter().map(|target| target.block))
             .collect(),
+        NTerminatorKind::SwitchInt { cases, default, .. } => cases
+            .iter()
+            .map(|(_, target)| target.block)
+            .chain(std::iter::once(default.block))
+            .collect(),
         NTerminatorKind::Yield { resume, .. } => vec![resume.block],
         NTerminatorKind::Fail(_) | NTerminatorKind::Unreachable | NTerminatorKind::Return(_) => {
             Vec::new()
@@ -1162,6 +1201,18 @@ fn collect_terminator_values(terminator: &NTerminatorKind<'_>, values: &mut Vec<
             if let Some(target) = default {
                 values.extend(target.args.iter().map(|argument| argument.value));
             }
+        }
+        NTerminatorKind::SwitchInt {
+            value,
+            cases,
+            default,
+            ..
+        } => {
+            values.push(value.value);
+            for (_, target) in cases {
+                values.extend(target.args.iter().map(|argument| argument.value));
+            }
+            values.extend(default.args.iter().map(|argument| argument.value));
         }
         NTerminatorKind::Return(Some(value)) => values.push(value.value),
         NTerminatorKind::Yield { value, resume } => {

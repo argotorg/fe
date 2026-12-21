@@ -153,7 +153,7 @@ const INIT: u256 = 0x010203050406
 /// Sends `message` and returns what `Get` reads afterwards.
 fn send<M>(_ c: Address, _ message: own M) -> u256
     uses (evm: mut Evm)
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol> + AbiSize
 {
     evm.call(addr: c, gas: 10000000, value: Wei::zero(), message)
     get(c)

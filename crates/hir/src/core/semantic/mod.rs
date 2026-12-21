@@ -130,7 +130,7 @@ use crate::analysis::ty::{
 };
 use crate::core::adt_lower::{lower_adt, lower_contract_fields};
 use common::indexmap::IndexMap;
-use common::ingot::{Ingot, IngotKind};
+use common::ingot::IngotKind;
 use indexmap::IndexSet;
 use salsa::SalsaValue;
 // Re-export from crate root for backwards compatibility
@@ -1037,6 +1037,14 @@ impl<'db> CallableDef<'db> {
         }
     }
 
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> crate::hir_def::IngotView<'db> {
+        match self {
+            Self::Func(func) => func.top_mod(db).ingot_view(db),
+            Self::VariantCtor(v) => v.enum_.top_mod(db).ingot_view(db),
+            Self::StructCtor(s) => s.top_mod(db).ingot_view(db),
+        }
+    }
+
     pub fn scope(self) -> ScopeId<'db> {
         match self {
             Self::Func(func) => func.scope(),
@@ -1785,8 +1793,7 @@ impl<'db> RecvArmView<'db> {
         let variant_ty = self.variant_ty(db);
         let selector_info = get_variant_selector_info(db, variant_ty, contract.scope());
 
-        let Some(msg_variant_trait) =
-            resolve_core_trait(db, contract.scope(), &["message", "MsgVariant"])
+        let Some(request_trait) = resolve_core_trait(db, contract.scope(), &["actor", "Request"])
         else {
             return RecvArmAbiInfo {
                 is_fallback: false,
@@ -1796,12 +1803,12 @@ impl<'db> RecvArmView<'db> {
                 ret_ty: None,
             };
         };
-        let return_ident = IdentId::new(db, "Return".to_string());
+        let reply_ident = IdentId::new(db, "Reply".to_string());
 
         let variant_ret_ty = if !variant_ty.has_invalid(db) && !abi.has_invalid(db) {
-            let inst = TraitInstId::new_simple(db, msg_variant_trait, vec![variant_ty, abi]);
-            let return_proj = TyId::assoc_ty(db, inst.trait_ref(db), return_ident);
-            normalize_ty(db, return_proj, contract.scope(), assumptions)
+            let inst = TraitInstId::new_simple(db, request_trait, vec![variant_ty]);
+            let reply_proj = TyId::assoc_ty(db, inst.trait_ref(db), reply_ident);
+            normalize_ty(db, reply_proj, contract.scope(), assumptions)
         } else {
             TyId::invalid(db, InvalidCause::Other)
         };
@@ -2362,12 +2369,72 @@ enum ContractResolutionSource {
     Unresolved,
 }
 
+fn const_effect_requirements_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<EffectRequirement<'db>> {
+    let assumptions = PredicateListId::empty_list(db);
+    const_
+        .effects(db)
+        .data(db)
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, effect)| {
+            let key_syntax = effect.key_ty.to_opt()?;
+            let binding_name = effect
+                .name
+                .or_else(|| key_syntax.as_path(db)?.ident(db).to_opt())
+                .unwrap_or_else(|| IdentId::new(db, "_effect".to_string()));
+            let key = match resolve_effect_key(db, key_syntax, const_.scope(), assumptions)
+                .into_requirement_key(db)
+            {
+                EffectRequirementKey::Trait(trait_inst) => EffectRequirementKey::Trait(
+                    canonicalize_effect_binding_trait_inst(db, trait_inst),
+                ),
+                key => key,
+            };
+            Some(EffectRequirement {
+                binding_name,
+                key,
+                is_mut: matches!(effect.mode, ModeMarker::Mut),
+                binding_site: EffectParamSite::Const(const_),
+                binding_idx: idx as u32,
+                binding_ty: key_syntax,
+            })
+        })
+        .collect()
+}
+
+fn const_provider_bindings_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<ProviderBinding<'db>> {
+    registered_root_providers(db, EffectParamSite::Const(const_))
+        .iter()
+        .cloned()
+        .map(|registration| {
+            let provider_ty = registration.provider_ty;
+            ProviderBinding {
+                provider_idx: registration.idx,
+                provider_ty,
+                is_mut: false,
+                source: ProviderSource::RootProvider {
+                    scope: RootProviderScope::Const(const_),
+                    registration,
+                },
+                semantics: provider_semantics(db, provider_ty),
+            }
+        })
+        .collect()
+}
+
 pub fn effect_requirements_for_site<'db>(
     db: &'db dyn HirAnalysisDb,
     site: EffectParamSite<'db>,
 ) -> Vec<EffectRequirement<'db>> {
     match site {
         EffectParamSite::Func(func, mode) => func.effect_requirements(db, mode).clone(),
+        EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_),
         EffectParamSite::Contract(contract) => contract.effect_requirements(db).clone(),
         EffectParamSite::ContractInit { contract } => contract.init_effect_requirements(db).clone(),
         EffectParamSite::ContractRecvArm {
@@ -2448,6 +2515,7 @@ fn provider_bindings_for_site_query<'db>(
     let site = site.site(db);
     match site {
         EffectParamSite::Func(func, mode) => func_provider_bindings_canonical(db, func, mode),
+        EffectParamSite::Const(const_) => const_provider_bindings_canonical(db, const_),
         EffectParamSite::Contract(contract)
         | EffectParamSite::ContractInit { contract }
         | EffectParamSite::ContractRecvArm { contract, .. } => {
@@ -2477,6 +2545,13 @@ fn effect_resolutions_for_site_query<'db>(
     let site = site.site(db);
     match site {
         EffectParamSite::Func(func, mode) => func_effect_resolutions_canonical(db, func, mode),
+        EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_)
+            .iter()
+            .map(|requirement| ResolvedEffectBinding {
+                requirement_idx: requirement.binding_idx,
+                provider_idx: 0,
+            })
+            .collect(),
         EffectParamSite::Contract(contract) => {
             contract_effect_resolutions_canonical(db, contract, site, contract.effects(db))
         }
@@ -2898,14 +2973,14 @@ pub(crate) fn get_variant_selector_info<'db>(
         };
     };
     let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    let scope_view = scope.ingot_view(db);
+    let search_views = [
+        Some(scope_view),
+        variant_ty.ingot_view(db).filter(|&view| view != scope_view),
     ];
 
-    let Some(impl_) = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
+    let Some(impl_) = search_views.into_iter().flatten().find_map(|view| {
+        impls_for_ty(db, view, canonical_ty)
             .iter()
             .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
             .copied()
@@ -3762,6 +3837,10 @@ impl<'db> Trait<'db> {
         self.top_mod(db).ingot(db)
     }
 
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> crate::hir_def::IngotView<'db> {
+        self.top_mod(db).ingot_view(db)
+    }
+
     /// Iterate associated types as contextual views.
     pub fn assoc_types(
         self,
@@ -3980,7 +4059,7 @@ impl<'db> AdtDef<'db> {
 #[salsa::tracked(cycle_initial = ingot_growing_cycles_cycle_initial)]
 pub fn ingot_growing_cycles<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> GrowingCycles<'db> {
     struct Edge<'db> {
         from: usize,
@@ -3989,8 +4068,8 @@ pub fn ingot_growing_cycles<'db>(
         member: Option<AdtCycleMember<'db>>,
     }
 
-    let adts: Vec<_> = ingot
-        .all_modules(db)
+    let adts: Vec<_> = view
+        .all_modules_at(db)
         .iter()
         .flat_map(|top_mod| top_mod.scope_graph(db).items_dfs())
         .filter_map(AdtRef::try_from_item)
@@ -4280,7 +4359,7 @@ pub fn ingot_growing_cycles<'db>(
 fn ingot_growing_cycles_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _: Ingot<'db>,
+    _: crate::hir_def::IngotView<'db>,
 ) -> GrowingCycles<'db> {
     GrowingCycles {
         cycles: IndexMap::default(),
@@ -4301,7 +4380,9 @@ pub struct GrowingCycles<'db> {
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    ingot_growing_cycles(db, adt.ingot(db)).adts.contains(&adt)
+    ingot_growing_cycles(db, adt.ingot_view(db))
+        .adts
+        .contains(&adt)
 }
 
 /// Calls `f` on `ty` and on each type a value of `ty` holds in place: not
@@ -4684,7 +4765,7 @@ impl<'db> ImplTrait<'db> {
 
         // Conflict check
         let trait_ = implementor.trait_(db);
-        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot(db), trait_.def(db)) {
+        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot_view(db), trait_.def(db)) {
             let cand_impl_trait = cand_view.hir_impl_trait(db);
             if cand_impl_trait == self {
                 continue;
@@ -4857,7 +4938,7 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         marker: Trait<'db>,
     ) -> impl Iterator<Item = ImplTrait<'db>> {
-        collect_trait_impls(db, marker.ingot(db))
+        collect_trait_impls(db, marker.ingot_view(db))
             .by_trait
             .get(&marker)
             .into_iter()
@@ -4956,7 +5037,8 @@ impl<'db> ImplTrait<'db> {
             | TyBase::Func(_)
             | TyBase::Closure(_)
             | TyBase::Shape(_)
-            | TyBase::TraitFamily(_) => false,
+            | TyBase::TraitFamily(_)
+            | TyBase::TypeVal(_) => false,
         })
     }
 
@@ -6144,6 +6226,10 @@ impl<'db> FieldView<'db> {
         list.data(db)[self.idx].name.to_opt()
     }
 
+    pub fn vis(self, db: &dyn HirDb) -> Visibility {
+        self.parent.fields_list(db).data(db)[self.idx].vis
+    }
+
     /// Whether this is an `unsafe` field, whose value its type's safe
     /// methods trust.
     pub fn is_unsafe(self, db: &'db dyn HirDb) -> bool {
@@ -6309,6 +6395,20 @@ impl<'db> FieldView<'db> {
                     span: span.clone(),
                     ty,
                     mode: "a field",
+                }
+                .into(),
+            );
+            return out;
+        }
+        let is_core_meta_carrier_struct = matches!(self.parent, FieldParent::Struct(s)
+            if s.top_mod(db).ingot(db).kind(db) == common::ingot::IngotKind::Core
+                && s.top_mod(db).name(db).data(db) == "meta");
+        if ty.contains_compile_time_only(db) && !is_core_meta_carrier_struct {
+            out.push(
+                TyLowerDiag::CompileTimeOnlyType {
+                    span: span.clone(),
+                    ty,
+                    position: "a field",
                 }
                 .into(),
             );

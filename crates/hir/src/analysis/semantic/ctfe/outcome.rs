@@ -2,6 +2,7 @@
 // put them just past clippy's 128-byte `Err` threshold.
 #![allow(clippy::result_large_err)]
 
+use common::ingot::Ingot;
 use salsa::SalsaValue;
 
 use crate::analysis::{
@@ -28,6 +29,24 @@ pub enum ConstDemandKind {
     EnumVariant,
     Layout,
     CallableSelection,
+    Reflection,
+}
+
+/// Package dependency evidence recorded during compile-time evaluation.
+///
+/// Downstream trust checks attach package evidence for every reflected defining
+/// ingot using the same mechanism as constant evaluation from that package.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub struct EvalEvidence<'db> {
+    pub reflected_ingots: Vec<Ingot<'db>>,
+    pub impl_ingots: Vec<Ingot<'db>>,
+}
+
+/// Compile-time evaluation outcome paired with recorded package evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct EvalReport<'db, T> {
+    pub outcome: EvalOutcome<'db, T>,
+    pub evidence: EvalEvidence<'db>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]

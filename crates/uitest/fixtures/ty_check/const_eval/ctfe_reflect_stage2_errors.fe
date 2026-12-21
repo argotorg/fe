@@ -1,0 +1,32 @@
+use core::reflect::{CompileTime, Reflect, field_count, field_type, size_of, type_eq}
+
+mod vault {
+    pub struct Account {
+        pub id: u64,
+        secret: u256,
+        pub active: bool,
+    }
+}
+
+// Compile-time `Type` returned by `field_type` cannot escape into a runtime const.
+const ESCAPE_TYPE: Type uses (Reflect) = field_type(vault::Account, 0)
+
+// Compile-time root `CompileTime` cannot be the type of a const item.
+const LEAK_CT: CompileTime uses (r: CompileTime) = r
+
+// Mutable capability effects are rejected on const items at declaration time.
+const BAD_MUT: usize uses (r: mut Reflect) = r.size_of(u256)
+
+// External caller sees only 2 public fields, so index 2 is out of bounds.
+const OOB_PRIVATE: bool uses (Reflect) = type_eq(field_type(vault::Account, 2), bool)
+
+// Calling `field_count` or `field_type` without `uses (Reflect)` is rejected.
+const BAD_FC: usize = field_count(vault::Account)
+const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
+
+// Self-referential `size_of(SelfRef)` propagates the cycle error instead of returning size 0.
+const DESC_SELF_SIZE: usize uses (Reflect) = size_of(DescSelfRef)
+struct DescSelfRef {
+    pub buf: [u8; DESC_SELF_SIZE],
+}
+const DESC_SELF: usize uses (Reflect) = size_of(DescSelfRef)

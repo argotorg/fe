@@ -65,9 +65,9 @@ fn implements_msg_variant<'db>(db: &'db dyn HirAnalysisDb, struct_: Struct<'db>)
     let adt_def = AdtRef::from(struct_).as_adt(db);
     let ty = TyId::adt(db, adt_def);
     let canonical_ty = Canonical::new(db, ty);
-    let ingot = struct_.top_mod(db).ingot(db);
+    let view = struct_.top_mod(db).ingot_view(db);
 
-    impls_for_ty(db, ingot, canonical_ty)
+    impls_for_ty(db, view, canonical_ty)
         .iter()
         .any(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
 }
@@ -796,13 +796,13 @@ pub(crate) fn eval_msg_variant_selector<'db>(
     let msg_variant_trait = resolve_core_trait(db, scope, &["message", "MsgVariant"])?;
 
     let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    let scope_view = scope.ingot_view(db);
+    let search_views = [
+        Some(scope_view),
+        variant_ty.ingot_view(db).filter(|&view| view != scope_view),
     ];
-    let impl_ = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
+    let impl_ = search_views.into_iter().flatten().find_map(|view| {
+        impls_for_ty(db, view, canonical_ty)
             .iter()
             .find(|impl_| impl_.trait_def(db) == msg_variant_trait)
             .copied()
@@ -1045,34 +1045,29 @@ pub fn check_contract_init_body<'db>(
     check_body(db, BodyOwner::ContractInit { contract })
 }
 
-/// Gets the Return type from a type's MsgVariant trait implementation.
-/// Specifically looks for the MsgVariant trait and returns `None` if no impl is found.
+/// Gets the `Reply` type from a type's `core::actor::Request` trait implementation.
+/// Returns `None` if no matching `Request` impl is found.
 pub(super) fn get_msg_variant_return_type<'db>(
     db: &'db dyn HirAnalysisDb,
     variant_ty: TyId<'db>,
     scope: ScopeId<'db>,
 ) -> Option<TyId<'db>> {
-    let msg_variant_trait = resolve_core_trait(db, scope, &["message", "MsgVariant"])?;
+    let request_trait = resolve_core_trait(db, scope, &["actor", "Request"])?;
 
     let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    let scope_view = scope.ingot_view(db);
+    let search_views = [
+        Some(scope_view),
+        variant_ty.ingot_view(db).filter(|&view| view != scope_view),
     ];
 
-    // Find the MsgVariant impl specifically, probing both:
-    // - the call-site ingot (for local traits implemented for external types), and
-    // - the receiver type's ingot (for external traits implemented in the type's ingot).
-    let msg_variant_impl = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
+    let request_impl = search_views.into_iter().flatten().find_map(|view| {
+        impls_for_ty(db, view, canonical_ty)
             .iter()
-            .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
+            .find(|impl_| impl_.trait_def(db).eq(&request_trait))
             .copied()
     })?;
 
-    // The candidate impl leaves the constants of its associated types
-    // unevaluated: take `Return` as the impl defines it, checked.
-    let return_name = IdentId::new(db, "Return".to_string());
-    complete_impl_assoc_ty(db, msg_variant_impl, return_name)?.assoc_ty(db, return_name)
+    let reply_name = IdentId::new(db, "Reply".to_string());
+    complete_impl_assoc_ty(db, request_impl, reply_name)?.assoc_ty(db, reply_name)
 }

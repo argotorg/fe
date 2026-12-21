@@ -31,6 +31,7 @@ completions:
   - ErrorVariant (Interface)
   - Evm (Struct)
   - FixedMemBuffer (Struct)
+  - Handles (Interface)
   - HashMap (Struct)
   - Helpable (Interface) [use utils::Helpable [Helpable]] {+0:use utils::Helpable}
   - Helper (Struct) [use utils::Helper [Helper]] {+0:use utils::Helper}
@@ -49,6 +50,7 @@ completions:
   - OtherThing (Struct) [use other_stuff::OtherThing [OtherThing]] {+0:use other_stuff::OtherThing}
   - Panic (Struct)
   - Point (Struct)
+  - Request (Interface)
   - Result (Enum)
   - Snapshot (Interface)
   - Sol (Struct)
@@ -346,6 +348,7 @@ completions:
   - ErrorVariant (Interface)
   - Evm (Struct)
   - FixedMemBuffer (Struct)
+  - Handles (Interface)
   - HashMap (Struct)
   - Helpable (Interface) [use utils::Helpable [Helpable]] {+0:use utils::Helpable}
   - Helper (Struct) [use utils::Helper [Helper]] {+0:use utils::Helper}
@@ -364,6 +367,7 @@ completions:
   - OtherThing (Struct) [use other_stuff::OtherThing [OtherThing]] {+0:use other_stuff::OtherThing}
   - Panic (Struct)
   - Point (Struct)
+  - Request (Interface)
   - Result (Enum)
   - Snapshot (Interface)
   - Sol (Struct)

@@ -266,6 +266,25 @@ impl ChainInitiator for ChainRoot<'_> {
 impl LazySpan for SpanTransitionChain<'_> {
     fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span> {
         let mut resolved = self.root.init(db);
+        let fallback_node = match self.root {
+            ChainRoot::ImplTrait(it) | ChainRoot::ItemKind(ItemKind::ImplTrait(it))
+                if it.derive_provider(db).is_some() =>
+            {
+                match &resolved.kind {
+                    ResolvedOriginKind::Node(node) => Some(node.clone()),
+                    _ => None,
+                }
+            }
+            ChainRoot::Mod(m) | ChainRoot::ItemKind(ItemKind::Mod(m))
+                if m.generate_request_key(db).is_some() =>
+            {
+                match &resolved.kind {
+                    ResolvedOriginKind::Node(node) => Some(node.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
 
         for LazyTransitionFn { f, arg } in &self.chain {
             resolved = f(resolved, *arg);
@@ -284,7 +303,10 @@ impl LazySpan for SpanTransitionChain<'_> {
             ResolvedOriginKind::Desugared(root, desugared) => {
                 desugared.resolve(db, root, resolved.file)
             }
-            ResolvedOriginKind::None => return None,
+            ResolvedOriginKind::None => {
+                let node = fallback_node?;
+                Span::new(resolved.file, node.text_range(), SpanKind::Expanded)
+            }
         })
     }
 }

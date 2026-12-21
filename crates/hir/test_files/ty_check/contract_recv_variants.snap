@@ -1,6 +1,6 @@
 ---
 source: crates/hir/tests/frontend/ty_check.rs
-assertion_line: 46
+assertion_line: 48
 expression: res
 input_file: test_files/ty_check/contract_recv_variants.fe
 ---
@@ -225,577 +225,577 @@ note:
    │                        ^^^^^^ u64
 
 note:
-   ┌─ contract_recv_variants.fe:61:53
+   ┌─ contract_recv_variants.fe:64:53
    │
-61 │           fn encode(self, _ out: core::abi::AbiFrame) {
+64 │           fn encode(self, _ out: core::abi::AbiFrame) {
    │ ╭─────────────────────────────────────────────────────^
-62 │ │             let Self { addr } = self
-63 │ │             addr.encode(out)
-64 │ │         }
+65 │ │             let Self { addr } = self
+66 │ │             addr.encode(out)
+67 │ │         }
    │ ╰─────────^ ()
 
 note:
-   ┌─ contract_recv_variants.fe:62:17
+   ┌─ contract_recv_variants.fe:65:17
    │
-62 │             let Self { addr } = self
+65 │             let Self { addr } = self
    │                 ^^^^^^^^^^^^^ Balance
 
 note:
-   ┌─ contract_recv_variants.fe:62:24
+   ┌─ contract_recv_variants.fe:65:24
    │
-62 │             let Self { addr } = self
+65 │             let Self { addr } = self
    │                        ^^^^ u64
 
 note:
-   ┌─ contract_recv_variants.fe:62:33
+   ┌─ contract_recv_variants.fe:65:33
    │
-62 │             let Self { addr } = self
+65 │             let Self { addr } = self
    │                                 ^^^^ Balance
 
 note:
-   ┌─ contract_recv_variants.fe:63:13
+   ┌─ contract_recv_variants.fe:66:13
    │
-63 │             addr.encode(out)
+66 │             addr.encode(out)
    │             ^^^^ u64
 
 note:
-   ┌─ contract_recv_variants.fe:63:13
+   ┌─ contract_recv_variants.fe:66:13
    │
-63 │             addr.encode(out)
+66 │             addr.encode(out)
    │             ^^^^^^^^^^^^^^^^ ()
 
 note:
-   ┌─ contract_recv_variants.fe:63:25
+   ┌─ contract_recv_variants.fe:66:25
    │
-63 │             addr.encode(out)
+66 │             addr.encode(out)
    │                         ^^^ AbiFrame
 
 note:
-   ┌─ contract_recv_variants.fe:68:125
+   ┌─ contract_recv_variants.fe:71:125
    │
-68 │           fn decode_payload<D: core::abi::AbiDecoder<std::abi::Sol>, I: core::abi::ByteInput>(_ d: mut D, _ input: I) -> Self {
+71 │           fn decode_payload<D: core::abi::AbiDecoder<std::abi::Sol>, I: core::abi::ByteInput>(_ d: mut D, _ input: I) -> Self {
    │ ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^
-69 │ │             let addr = u64::decode_payload(mut d, input)
-70 │ │             Self { addr }
-71 │ │         }
+72 │ │             let addr = u64::decode_payload(mut d, input)
+73 │ │             Self { addr }
+74 │ │         }
    │ ╰─────────^ Balance
 
 note:
-   ┌─ contract_recv_variants.fe:69:17
+   ┌─ contract_recv_variants.fe:72:17
    │
-69 │             let addr = u64::decode_payload(mut d, input)
+72 │             let addr = u64::decode_payload(mut d, input)
    │                 ^^^^ u64
 
 note:
-   ┌─ contract_recv_variants.fe:69:24
+   ┌─ contract_recv_variants.fe:72:24
    │
-69 │             let addr = u64::decode_payload(mut d, input)
+72 │             let addr = u64::decode_payload(mut d, input)
    │                        ^^^^^^^^^^^^^^^^^^^ fn decode_payload<u64, Sol, D, I>
 
 note:
-   ┌─ contract_recv_variants.fe:69:24
+   ┌─ contract_recv_variants.fe:72:24
    │
-69 │             let addr = u64::decode_payload(mut d, input)
+72 │             let addr = u64::decode_payload(mut d, input)
    │                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ u64
 
 note:
-   ┌─ contract_recv_variants.fe:69:44
+   ┌─ contract_recv_variants.fe:72:44
    │
-69 │             let addr = u64::decode_payload(mut d, input)
+72 │             let addr = u64::decode_payload(mut d, input)
    │                                            ^^^^^ D
 
 note:
-   ┌─ contract_recv_variants.fe:69:48
+   ┌─ contract_recv_variants.fe:72:48
    │
-69 │             let addr = u64::decode_payload(mut d, input)
+72 │             let addr = u64::decode_payload(mut d, input)
    │                                                ^ D
 
 note:
-   ┌─ contract_recv_variants.fe:69:51
+   ┌─ contract_recv_variants.fe:72:51
    │
-69 │             let addr = u64::decode_payload(mut d, input)
+72 │             let addr = u64::decode_payload(mut d, input)
    │                                                   ^^^^^ I
 
 note:
-   ┌─ contract_recv_variants.fe:70:13
+   ┌─ contract_recv_variants.fe:73:13
    │
-70 │             Self { addr }
+73 │             Self { addr }
    │             ^^^^^^^^^^^^^ Balance
 
 note:
-   ┌─ contract_recv_variants.fe:70:20
+   ┌─ contract_recv_variants.fe:73:20
    │
-70 │             Self { addr }
+73 │             Self { addr }
    │                    ^^^^ u64
 
 note:
-   ┌─ contract_recv_variants.fe:93:49
-   │
-93 │       fn encode(self, _ out: core::abi::AbiFrame) {
-   │ ╭─────────────────────────────────────────────────^
-94 │ │         let Self { key } = self
-95 │ │         key.encode(out)
-96 │ │     }
-   │ ╰─────^ ()
-
-note:
-   ┌─ contract_recv_variants.fe:94:13
-   │
-94 │         let Self { key } = self
-   │             ^^^^^^^^^^^^ CustomQuery
-
-note:
-   ┌─ contract_recv_variants.fe:94:20
-   │
-94 │         let Self { key } = self
-   │                    ^^^ u64
-
-note:
-   ┌─ contract_recv_variants.fe:94:28
-   │
-94 │         let Self { key } = self
-   │                            ^^^^ CustomQuery
-
-note:
-   ┌─ contract_recv_variants.fe:95:9
-   │
-95 │         key.encode(out)
-   │         ^^^ u64
-
-note:
-   ┌─ contract_recv_variants.fe:95:9
-   │
-95 │         key.encode(out)
-   │         ^^^^^^^^^^^^^^^ ()
-
-note:
-   ┌─ contract_recv_variants.fe:95:20
-   │
-95 │         key.encode(out)
-   │                    ^^^ AbiFrame
-
-note:
-    ┌─ contract_recv_variants.fe:100:121
+    ┌─ contract_recv_variants.fe:99:49
     │
-100 │       fn decode_payload<D: core::abi::AbiDecoder<std::abi::Sol>, I: core::abi::ByteInput>(_ d: mut D, _ input: I) -> Self {
+ 99 │       fn encode(self, _ out: core::abi::AbiFrame) {
+    │ ╭─────────────────────────────────────────────────^
+100 │ │         let Self { key } = self
+101 │ │         key.encode(out)
+102 │ │     }
+    │ ╰─────^ ()
+
+note:
+    ┌─ contract_recv_variants.fe:100:13
+    │
+100 │         let Self { key } = self
+    │             ^^^^^^^^^^^^ CustomQuery
+
+note:
+    ┌─ contract_recv_variants.fe:100:20
+    │
+100 │         let Self { key } = self
+    │                    ^^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:100:28
+    │
+100 │         let Self { key } = self
+    │                            ^^^^ CustomQuery
+
+note:
+    ┌─ contract_recv_variants.fe:101:9
+    │
+101 │         key.encode(out)
+    │         ^^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:101:9
+    │
+101 │         key.encode(out)
+    │         ^^^^^^^^^^^^^^^ ()
+
+note:
+    ┌─ contract_recv_variants.fe:101:20
+    │
+101 │         key.encode(out)
+    │                    ^^^ AbiFrame
+
+note:
+    ┌─ contract_recv_variants.fe:106:121
+    │
+106 │       fn decode_payload<D: core::abi::AbiDecoder<std::abi::Sol>, I: core::abi::ByteInput>(_ d: mut D, _ input: I) -> Self {
     │ ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^
-101 │ │         let key = u64::decode_payload(mut d, input)
-102 │ │         Self { key }
-103 │ │     }
+107 │ │         let key = u64::decode_payload(mut d, input)
+108 │ │         Self { key }
+109 │ │     }
     │ ╰─────^ CustomQuery
 
 note:
-    ┌─ contract_recv_variants.fe:101:13
+    ┌─ contract_recv_variants.fe:107:13
     │
-101 │         let key = u64::decode_payload(mut d, input)
+107 │         let key = u64::decode_payload(mut d, input)
     │             ^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:101:19
+    ┌─ contract_recv_variants.fe:107:19
     │
-101 │         let key = u64::decode_payload(mut d, input)
+107 │         let key = u64::decode_payload(mut d, input)
     │                   ^^^^^^^^^^^^^^^^^^^ fn decode_payload<u64, Sol, D, I>
 
 note:
-    ┌─ contract_recv_variants.fe:101:19
+    ┌─ contract_recv_variants.fe:107:19
     │
-101 │         let key = u64::decode_payload(mut d, input)
+107 │         let key = u64::decode_payload(mut d, input)
     │                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:101:39
+    ┌─ contract_recv_variants.fe:107:39
     │
-101 │         let key = u64::decode_payload(mut d, input)
+107 │         let key = u64::decode_payload(mut d, input)
     │                                       ^^^^^ D
 
 note:
-    ┌─ contract_recv_variants.fe:101:43
+    ┌─ contract_recv_variants.fe:107:43
     │
-101 │         let key = u64::decode_payload(mut d, input)
+107 │         let key = u64::decode_payload(mut d, input)
     │                                           ^ D
 
 note:
-    ┌─ contract_recv_variants.fe:101:46
+    ┌─ contract_recv_variants.fe:107:46
     │
-101 │         let key = u64::decode_payload(mut d, input)
+107 │         let key = u64::decode_payload(mut d, input)
     │                                              ^^^^^ I
 
 note:
-    ┌─ contract_recv_variants.fe:102:9
+    ┌─ contract_recv_variants.fe:108:9
     │
-102 │         Self { key }
+108 │         Self { key }
     │         ^^^^^^^^^^^^ CustomQuery
 
 note:
-    ┌─ contract_recv_variants.fe:102:16
+    ┌─ contract_recv_variants.fe:108:16
     │
-102 │         Self { key }
+108 │         Self { key }
     │                ^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:125:9
+    ┌─ contract_recv_variants.fe:134:9
     │
-125 │         Deposit { amount } -> u64 uses (mut balance) {
+134 │         Deposit { amount } -> u64 uses (mut balance) {
     │         ^^^^^^^^^^^^^^^^^^ Deposit
 
 note:
-    ┌─ contract_recv_variants.fe:125:19
+    ┌─ contract_recv_variants.fe:134:19
     │
-125 │         Deposit { amount } -> u64 uses (mut balance) {
+134 │         Deposit { amount } -> u64 uses (mut balance) {
     │                   ^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:125:54
+    ┌─ contract_recv_variants.fe:134:54
     │
-125 │           Deposit { amount } -> u64 uses (mut balance) {
+134 │           Deposit { amount } -> u64 uses (mut balance) {
     │ ╭──────────────────────────────────────────────────────^
-126 │ │             balance += amount
-127 │ │             balance
-128 │ │         }
+135 │ │             balance += amount
+136 │ │             balance
+137 │ │         }
     │ ╰─────────^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:126:13
+    ┌─ contract_recv_variants.fe:135:13
     │
-126 │             balance += amount
+135 │             balance += amount
     │             ^^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:126:13
+    ┌─ contract_recv_variants.fe:135:13
     │
-126 │             balance += amount
+135 │             balance += amount
     │             ^^^^^^^^^^^^^^^^^ ()
 
 note:
-    ┌─ contract_recv_variants.fe:126:24
+    ┌─ contract_recv_variants.fe:135:24
     │
-126 │             balance += amount
+135 │             balance += amount
     │                        ^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:127:13
+    ┌─ contract_recv_variants.fe:136:13
     │
-127 │             balance
+136 │             balance
     │             ^^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:129:9
+    ┌─ contract_recv_variants.fe:138:9
     │
-129 │         Withdraw { amount } -> bool uses (mut balance) {
+138 │         Withdraw { amount } -> bool uses (mut balance) {
     │         ^^^^^^^^^^^^^^^^^^^ Withdraw
 
 note:
-    ┌─ contract_recv_variants.fe:129:20
+    ┌─ contract_recv_variants.fe:138:20
     │
-129 │         Withdraw { amount } -> bool uses (mut balance) {
+138 │         Withdraw { amount } -> bool uses (mut balance) {
     │                    ^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:129:56
+    ┌─ contract_recv_variants.fe:138:56
     │
-129 │           Withdraw { amount } -> bool uses (mut balance) {
+138 │           Withdraw { amount } -> bool uses (mut balance) {
     │ ╭────────────────────────────────────────────────────────^
-130 │ │             if amount > balance {
-131 │ │                 false
-132 │ │             } else {
+139 │ │             if amount > balance {
+140 │ │                 false
+141 │ │             } else {
     · │
-135 │ │             }
-136 │ │         }
+144 │ │             }
+145 │ │         }
     │ ╰─────────^ bool
 
 note:
-    ┌─ contract_recv_variants.fe:130:13
+    ┌─ contract_recv_variants.fe:139:13
     │
-130 │ ╭             if amount > balance {
-131 │ │                 false
-132 │ │             } else {
-133 │ │                 balance -= amount
-134 │ │                 true
-135 │ │             }
+139 │ ╭             if amount > balance {
+140 │ │                 false
+141 │ │             } else {
+142 │ │                 balance -= amount
+143 │ │                 true
+144 │ │             }
     │ ╰─────────────^ bool
 
 note:
-    ┌─ contract_recv_variants.fe:130:16
+    ┌─ contract_recv_variants.fe:139:16
     │
-130 │             if amount > balance {
+139 │             if amount > balance {
     │                ^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:130:16
+    ┌─ contract_recv_variants.fe:139:16
     │
-130 │             if amount > balance {
+139 │             if amount > balance {
     │                ^^^^^^^^^^^^^^^^ bool
 
 note:
-    ┌─ contract_recv_variants.fe:130:25
+    ┌─ contract_recv_variants.fe:139:25
     │
-130 │             if amount > balance {
+139 │             if amount > balance {
     │                         ^^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:130:33
+    ┌─ contract_recv_variants.fe:139:33
     │
-130 │               if amount > balance {
+139 │               if amount > balance {
     │ ╭─────────────────────────────────^
-131 │ │                 false
-132 │ │             } else {
+140 │ │                 false
+141 │ │             } else {
     │ ╰─────────────^ bool
 
 note:
-    ┌─ contract_recv_variants.fe:131:17
+    ┌─ contract_recv_variants.fe:140:17
     │
-131 │                 false
+140 │                 false
     │                 ^^^^^ bool
-
-note:
-    ┌─ contract_recv_variants.fe:132:20
-    │
-132 │               } else {
-    │ ╭────────────────────^
-133 │ │                 balance -= amount
-134 │ │                 true
-135 │ │             }
-    │ ╰─────────────^ bool
-
-note:
-    ┌─ contract_recv_variants.fe:133:17
-    │
-133 │                 balance -= amount
-    │                 ^^^^^^^ u64
-
-note:
-    ┌─ contract_recv_variants.fe:133:17
-    │
-133 │                 balance -= amount
-    │                 ^^^^^^^^^^^^^^^^^ ()
-
-note:
-    ┌─ contract_recv_variants.fe:133:28
-    │
-133 │                 balance -= amount
-    │                            ^^^^^^ u64
-
-note:
-    ┌─ contract_recv_variants.fe:134:17
-    │
-134 │                 true
-    │                 ^^^^ bool
-
-note:
-    ┌─ contract_recv_variants.fe:141:9
-    │
-141 │         Transfer { to, amount } -> bool uses (mut tokens) {
-    │         ^^^^^^^^^^^^^^^^^^^^^^^ Transfer
 
 note:
     ┌─ contract_recv_variants.fe:141:20
     │
-141 │         Transfer { to, amount } -> bool uses (mut tokens) {
-    │                    ^^ u64
-
-note:
-    ┌─ contract_recv_variants.fe:141:24
-    │
-141 │         Transfer { to, amount } -> bool uses (mut tokens) {
-    │                        ^^^^^^ u64
-
-note:
-    ┌─ contract_recv_variants.fe:141:59
-    │
-141 │           Transfer { to, amount } -> bool uses (mut tokens) {
-    │ ╭───────────────────────────────────────────────────────────^
-142 │ │             if amount > tokens {
-143 │ │                 false
-144 │ │             } else {
-    · │
-147 │ │             }
-148 │ │         }
-    │ ╰─────────^ bool
-
-note:
-    ┌─ contract_recv_variants.fe:142:13
-    │
-142 │ ╭             if amount > tokens {
-143 │ │                 false
-144 │ │             } else {
-145 │ │                 tokens -= amount
-146 │ │                 true
-147 │ │             }
+141 │               } else {
+    │ ╭────────────────────^
+142 │ │                 balance -= amount
+143 │ │                 true
+144 │ │             }
     │ ╰─────────────^ bool
 
 note:
-    ┌─ contract_recv_variants.fe:142:16
+    ┌─ contract_recv_variants.fe:142:17
     │
-142 │             if amount > tokens {
-    │                ^^^^^^ u64
+142 │                 balance -= amount
+    │                 ^^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:142:16
+    ┌─ contract_recv_variants.fe:142:17
     │
-142 │             if amount > tokens {
-    │                ^^^^^^^^^^^^^^^ bool
+142 │                 balance -= amount
+    │                 ^^^^^^^^^^^^^^^^^ ()
 
 note:
-    ┌─ contract_recv_variants.fe:142:25
+    ┌─ contract_recv_variants.fe:142:28
     │
-142 │             if amount > tokens {
-    │                         ^^^^^^ u64
-
-note:
-    ┌─ contract_recv_variants.fe:142:32
-    │
-142 │               if amount > tokens {
-    │ ╭────────────────────────────────^
-143 │ │                 false
-144 │ │             } else {
-    │ ╰─────────────^ bool
+142 │                 balance -= amount
+    │                            ^^^^^^ u64
 
 note:
     ┌─ contract_recv_variants.fe:143:17
     │
-143 │                 false
-    │                 ^^^^^ bool
-
-note:
-    ┌─ contract_recv_variants.fe:144:20
-    │
-144 │               } else {
-    │ ╭────────────────────^
-145 │ │                 tokens -= amount
-146 │ │                 true
-147 │ │             }
-    │ ╰─────────────^ bool
-
-note:
-    ┌─ contract_recv_variants.fe:145:17
-    │
-145 │                 tokens -= amount
-    │                 ^^^^^^ u64
-
-note:
-    ┌─ contract_recv_variants.fe:145:17
-    │
-145 │                 tokens -= amount
-    │                 ^^^^^^^^^^^^^^^^ ()
-
-note:
-    ┌─ contract_recv_variants.fe:145:27
-    │
-145 │                 tokens -= amount
-    │                           ^^^^^^ u64
-
-note:
-    ┌─ contract_recv_variants.fe:146:17
-    │
-146 │                 true
+143 │                 true
     │                 ^^^^ bool
 
 note:
-    ┌─ contract_recv_variants.fe:149:9
+    ┌─ contract_recv_variants.fe:150:9
     │
-149 │         Balance { addr } -> u64 uses (tokens) {
+150 │         Transfer { to, amount } -> bool uses (mut tokens) {
+    │         ^^^^^^^^^^^^^^^^^^^^^^^ Transfer
+
+note:
+    ┌─ contract_recv_variants.fe:150:20
+    │
+150 │         Transfer { to, amount } -> bool uses (mut tokens) {
+    │                    ^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:150:24
+    │
+150 │         Transfer { to, amount } -> bool uses (mut tokens) {
+    │                        ^^^^^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:150:59
+    │
+150 │           Transfer { to, amount } -> bool uses (mut tokens) {
+    │ ╭───────────────────────────────────────────────────────────^
+151 │ │             if amount > tokens {
+152 │ │                 false
+153 │ │             } else {
+    · │
+156 │ │             }
+157 │ │         }
+    │ ╰─────────^ bool
+
+note:
+    ┌─ contract_recv_variants.fe:151:13
+    │
+151 │ ╭             if amount > tokens {
+152 │ │                 false
+153 │ │             } else {
+154 │ │                 tokens -= amount
+155 │ │                 true
+156 │ │             }
+    │ ╰─────────────^ bool
+
+note:
+    ┌─ contract_recv_variants.fe:151:16
+    │
+151 │             if amount > tokens {
+    │                ^^^^^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:151:16
+    │
+151 │             if amount > tokens {
+    │                ^^^^^^^^^^^^^^^ bool
+
+note:
+    ┌─ contract_recv_variants.fe:151:25
+    │
+151 │             if amount > tokens {
+    │                         ^^^^^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:151:32
+    │
+151 │               if amount > tokens {
+    │ ╭────────────────────────────────^
+152 │ │                 false
+153 │ │             } else {
+    │ ╰─────────────^ bool
+
+note:
+    ┌─ contract_recv_variants.fe:152:17
+    │
+152 │                 false
+    │                 ^^^^^ bool
+
+note:
+    ┌─ contract_recv_variants.fe:153:20
+    │
+153 │               } else {
+    │ ╭────────────────────^
+154 │ │                 tokens -= amount
+155 │ │                 true
+156 │ │             }
+    │ ╰─────────────^ bool
+
+note:
+    ┌─ contract_recv_variants.fe:154:17
+    │
+154 │                 tokens -= amount
+    │                 ^^^^^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:154:17
+    │
+154 │                 tokens -= amount
+    │                 ^^^^^^^^^^^^^^^^ ()
+
+note:
+    ┌─ contract_recv_variants.fe:154:27
+    │
+154 │                 tokens -= amount
+    │                           ^^^^^^ u64
+
+note:
+    ┌─ contract_recv_variants.fe:155:17
+    │
+155 │                 true
+    │                 ^^^^ bool
+
+note:
+    ┌─ contract_recv_variants.fe:158:9
+    │
+158 │         Balance { addr } -> u64 uses (tokens) {
     │         ^^^^^^^^^^^^^^^^ Balance
 
 note:
-    ┌─ contract_recv_variants.fe:149:19
+    ┌─ contract_recv_variants.fe:158:19
     │
-149 │         Balance { addr } -> u64 uses (tokens) {
+158 │         Balance { addr } -> u64 uses (tokens) {
     │                   ^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:149:47
+    ┌─ contract_recv_variants.fe:158:47
     │
-149 │           Balance { addr } -> u64 uses (tokens) {
+158 │           Balance { addr } -> u64 uses (tokens) {
     │ ╭───────────────────────────────────────────────^
-150 │ │             tokens
-151 │ │         }
+159 │ │             tokens
+160 │ │         }
     │ ╰─────────^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:150:13
+    ┌─ contract_recv_variants.fe:159:13
     │
-150 │             tokens
+159 │             tokens
     │             ^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:156:9
+    ┌─ contract_recv_variants.fe:165:9
     │
-156 │         CustomQuery { key } -> u64 uses (balance, tokens) {
+165 │         CustomQuery { key } -> u64 uses (balance, tokens) {
     │         ^^^^^^^^^^^^^^^^^^^ CustomQuery
 
 note:
-    ┌─ contract_recv_variants.fe:156:23
+    ┌─ contract_recv_variants.fe:165:23
     │
-156 │         CustomQuery { key } -> u64 uses (balance, tokens) {
+165 │         CustomQuery { key } -> u64 uses (balance, tokens) {
     │                       ^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:156:59
+    ┌─ contract_recv_variants.fe:165:59
     │
-156 │           CustomQuery { key } -> u64 uses (balance, tokens) {
+165 │           CustomQuery { key } -> u64 uses (balance, tokens) {
     │ ╭───────────────────────────────────────────────────────────^
-157 │ │             if key == 0 {
-158 │ │                 balance
-159 │ │             } else {
-160 │ │                 tokens
-161 │ │             }
-162 │ │         }
+166 │ │             if key == 0 {
+167 │ │                 balance
+168 │ │             } else {
+169 │ │                 tokens
+170 │ │             }
+171 │ │         }
     │ ╰─────────^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:157:13
+    ┌─ contract_recv_variants.fe:166:13
     │
-157 │ ╭             if key == 0 {
-158 │ │                 balance
-159 │ │             } else {
-160 │ │                 tokens
-161 │ │             }
+166 │ ╭             if key == 0 {
+167 │ │                 balance
+168 │ │             } else {
+169 │ │                 tokens
+170 │ │             }
     │ ╰─────────────^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:157:16
+    ┌─ contract_recv_variants.fe:166:16
     │
-157 │             if key == 0 {
+166 │             if key == 0 {
     │                ^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:157:16
+    ┌─ contract_recv_variants.fe:166:16
     │
-157 │             if key == 0 {
+166 │             if key == 0 {
     │                ^^^^^^^^ bool
 
 note:
-    ┌─ contract_recv_variants.fe:157:23
+    ┌─ contract_recv_variants.fe:166:23
     │
-157 │             if key == 0 {
+166 │             if key == 0 {
     │                       ^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:157:25
+    ┌─ contract_recv_variants.fe:166:25
     │
-157 │               if key == 0 {
+166 │               if key == 0 {
     │ ╭─────────────────────────^
-158 │ │                 balance
-159 │ │             } else {
+167 │ │                 balance
+168 │ │             } else {
     │ ╰─────────────^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:158:17
+    ┌─ contract_recv_variants.fe:167:17
     │
-158 │                 balance
+167 │                 balance
     │                 ^^^^^^^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:159:20
+    ┌─ contract_recv_variants.fe:168:20
     │
-159 │               } else {
+168 │               } else {
     │ ╭────────────────────^
-160 │ │                 tokens
-161 │ │             }
+169 │ │                 tokens
+170 │ │             }
     │ ╰─────────────^ u64
 
 note:
-    ┌─ contract_recv_variants.fe:160:17
+    ┌─ contract_recv_variants.fe:169:17
     │
-160 │                 tokens
+169 │                 tokens
     │                 ^^^^^^ u64
