@@ -1326,8 +1326,9 @@ impl<'db> ImplTrait<'db> {
                         );
                     }
                     if install_full
-                        && let crate::core::generation::RequestEvalOutcome::Ok(Some(derived)) =
+                        && let crate::core::generation::RequestEvalOutcome::Ok(body) =
                             crate::core::generation::eval_derive_body(analysis_db, ingot, slot)
+                        && let Some(derived) = &body.items
                         && !derived.is_empty()
                     {
                         ctxt.lower_frozen_impl_trait_items(

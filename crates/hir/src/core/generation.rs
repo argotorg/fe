@@ -8,8 +8,8 @@
 use common::{
     file::File,
     generation::{
-        DerivePlanLevel, FrozenCode, FrozenDerivePlan, FrozenGenerationDiag, FrozenModulePlan,
-        QuoteProvenance, RequestKey, RequestKind,
+        DerivePlanLevel, FrozenCode, FrozenDeriveBody, FrozenDerivePlan, FrozenGenerationDiag,
+        FrozenModulePlan, QuoteProvenance, RequestKey, RequestKind,
     },
     ingot::{Ingot, Stage},
 };
@@ -437,7 +437,7 @@ pub fn eval_derive_body<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<'db, Option<FrozenCode>> {
+) -> RequestEvalOutcome<'db, FrozenDeriveBody> {
     if let Some(diag) = derive_request_pending(db, ingot, slot) {
         return RequestEvalOutcome::Err(vec![GenerationDiagEntry::from_frozen(diag.clone())]);
     }
@@ -466,8 +466,12 @@ pub fn eval_derive_body<'db>(
             }
             match provider.eval_hook(db, "derive", CodeKind::Item) {
                 Ok(derive_eval) => {
-                    let derive_items = (!derive_eval.code.is_empty()).then_some(derive_eval.code);
-                    RequestEvalOutcome::Ok(derive_items)
+                    let items = (!derive_eval.code.is_empty()).then_some(derive_eval.code);
+                    RequestEvalOutcome::Ok(FrozenDeriveBody {
+                        items,
+                        reflected_ingots: derive_eval.reflected_ingots,
+                        impl_ingots: derive_eval.impl_ingots,
+                    })
                 }
                 Err(diag) => RequestEvalOutcome::Err(vec![hook_diag(
                     &key,
@@ -650,11 +654,11 @@ pub(crate) fn derive_contributors<'db>(
     let RequestEvalOutcome::Ok(iface_plan) = eval_derive_interface(db, ingot, slot) else {
         return None;
     };
-    let RequestEvalOutcome::Ok(derive_items) = eval_derive_body(db, ingot, slot) else {
+    let RequestEvalOutcome::Ok(derive_body) = eval_derive_body(db, ingot, slot) else {
         return None;
     };
     let mut contributors = iface_plan.contributors.clone();
-    if let Some(code) = derive_items {
+    if let Some(code) = &derive_body.items {
         code.collect_contributors(&mut contributors);
     }
     Some(contributors)

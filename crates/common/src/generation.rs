@@ -416,6 +416,16 @@ pub struct FrozenDerivePlan {
     pub impl_ingots: Vec<Url>,
 }
 
+/// Frozen output and evidence of a `Derive::derive` hook evaluation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenDeriveBody {
+    pub items: Option<FrozenCode>,
+    /// Ordered, deduplicated ingot base URLs reflected during `derive` hook evaluation.
+    pub reflected_ingots: Vec<Url>,
+    /// Ordered, deduplicated ingot base URLs whose impls were witnessed by `implements<P>`.
+    pub impl_ingots: Vec<Url>,
+}
+
 /// Frozen, URL-keyed expansion plan for a single `[pub] mod name with (Provider)` request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrozenModulePlan {
