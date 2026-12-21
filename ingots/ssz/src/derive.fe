@@ -1,0 +1,242 @@
+use core::codec::{
+    ByteCursor, ByteSeq, ByteSink, write_le_u32,
+}
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{
+    BindMode, Code, Expr, Init, Item, Stmts, Where, append, construct, empty, init, with_type_pat,
+}
+use core::num::IntDowncast
+use core::reflect::{Reflect, field, field_count, field_ty}
+use core::result::Result
+use ingot::basic::{SszDecode, SszEncode, SszLayout}
+use ingot::error::{MAX_SSZ_OFFSET, SszError}
+
+/// Generic `Derive` provider for `SszLayout` on structs and tuples over
+/// `core::meta` & `core::reflect` (no arity cap, no `TypeDesc`).
+pub struct SszLayoutDerive {}
+impl Copy for SszLayoutDerive {}
+
+impl Derive<trait SszLayout> for SszLayoutDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszLayout }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = field_count(subject)
+        assert!(n > 0)
+        var is_fixed_expr: Code<Expr> = quote { true }
+        var head_size_expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            is_fixed_expr =
+                quote { (${is_fixed_expr}) && <${ft} as SszLayout>::IS_FIXED }
+            head_size_expr =
+                quote { (${head_size_expr}) + <${ft} as SszLayout>::HEAD_SIZE }
+            i += 1
+        }
+        quote {
+            const IS_FIXED: bool = ${is_fixed_expr}
+            const FIXED_SIZE: usize = if (${is_fixed_expr}) { ${head_size_expr} } else { 0 }
+            const HEAD_SIZE: usize = ${head_size_expr}
+        }
+    }
+}
+
+/// Generic `Derive` provider for `SszEncode` on structs and tuples.
+/// Kept crate-private until quoted method generic support enables runtime tests.
+pub(ingot) struct SszEncodeDerive {}
+impl Copy for SszEncodeDerive {}
+
+impl Derive<trait SszEncode> for SszEncodeDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszEncode }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = field_count(subject)
+        assert!(n > 0)
+        let len_method: Code<Item> = with_type_pat<Item>(subject, BindMode::Ref, |pat, scope| {
+            var body_stmts: Code<Stmts> = empty<Stmts>()
+            var i: usize = 0
+            while i < n {
+                let f = field(subject, i)
+                let ft = field_ty(f)
+                let fv = scope.field(f)
+                let stmt: Code<Stmts> = quote stmts {
+                    if !<${ft} as SszLayout>::IS_FIXED {
+                        total += <${ft} as SszEncode>::encoded_len(${fv})
+                    }
+                }
+                body_stmts = append<Stmts>(body_stmts, stmt)
+                i += 1
+            }
+            quote {
+                fn encoded_len(self) -> usize {
+                    let ${pat} = self
+                    var total: usize = Self::HEAD_SIZE
+                    ${body_stmts}
+                    total
+                }
+            }
+        })
+
+        let enc_method: Code<Item> = with_type_pat<Item>(subject, BindMode::Ref, |pat, scope| {
+            var head_stmts: Code<Stmts> = empty<Stmts>()
+            var tail_stmts: Code<Stmts> = empty<Stmts>()
+            var i: usize = 0
+            while i < n {
+                let f = field(subject, i)
+                let ft = field_ty(f)
+                let fv = scope.field(f)
+                let h_stmt: Code<Stmts> = quote stmts {
+                    if <${ft} as SszLayout>::IS_FIXED {
+                        s = match <${ft} as SszEncode>::encode_to(${fv}, s) {
+                            Result::Ok(next) => next,
+                            Result::Err(e) => return Result::Err(e),
+                        }
+                    } else {
+                        let off_u32: u32 = cur_offset.downcast_truncate()
+                        s = match write_le_u32(s, off_u32) {
+                            Result::Ok(next) => next,
+                            Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+                        }
+                        let flen = <${ft} as SszEncode>::encoded_len(${fv})
+                        if flen > MAX_SSZ_OFFSET - cur_offset {
+                            s.abort()
+                            return Result::Err(SszError::OffsetOverflow)
+                        }
+                        cur_offset += flen
+                    }
+                }
+                let t_stmt: Code<Stmts> = quote stmts {
+                    if !<${ft} as SszLayout>::IS_FIXED {
+                        s = match <${ft} as SszEncode>::encode_to(${fv}, s) {
+                            Result::Ok(next) => next,
+                            Result::Err(e) => return Result::Err(e),
+                        }
+                    }
+                }
+                head_stmts = append<Stmts>(head_stmts, h_stmt)
+                tail_stmts = append<Stmts>(tail_stmts, t_stmt)
+                i += 1
+            }
+            quote {
+                fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+                    if Self::HEAD_SIZE > MAX_SSZ_OFFSET {
+                        sink.abort()
+                        return Result::Err(SszError::OffsetOverflow)
+                    }
+                    let ${pat} = self
+                    var s = sink
+                    var cur_offset: usize = Self::HEAD_SIZE
+                    ${head_stmts}
+                    if !Self::IS_FIXED {
+                        ${tail_stmts}
+                    }
+                    Result::Ok(s)
+                }
+            }
+        })
+
+        append<Item>(len_method, enc_method)
+    }
+}
+
+/// Generic `Derive` provider for `SszDecode` on fixed-size containers (structs and tuples).
+/// Kept crate-private until quoted method generic support enables runtime tests.
+pub(ingot) struct SszFixedDecodeDerive {}
+impl Copy for SszFixedDecodeDerive {}
+
+impl Derive<trait SszDecode> for SszFixedDecodeDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        var preds: Code<Where> = empty<Where>()
+        let n = field_count(subject)
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: SszDecode }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = field_count(subject)
+        assert!(n > 0)
+        var inits: Code<Init> = empty<Init>()
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            let field_expr: Code<Expr> = quote {
+                {
+                    if <${ft} as SszLayout>::FIXED_SIZE == 0 {
+                        cur.abort()
+                        return Result::Err(SszError::ScopeWidthless)
+                    }
+                    let (slice, next_cur) = match cur.take_slice(<${ft} as SszLayout>::FIXED_SIZE) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+                    }
+                    cur = next_cur
+                    match <${ft} as SszDecode>::ssz_decode(slice) {
+                        Result::Ok(val) => val,
+                        Result::Err(e) => {
+                            cur.abort()
+                            return Result::Err(e)
+                        }
+                    }
+                }
+            }
+            inits = append<Init>(inits, init(field_expr))
+            i += 1
+        }
+        let ctor = construct(subject, inits)
+        quote {
+            fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+                if !Self::IS_FIXED || Self::FIXED_SIZE == 0 {
+                    cursor.abort()
+                    return Result::Err(SszError::ScopeWidthless)
+                }
+                if Self::FIXED_SIZE > MAX_SSZ_OFFSET {
+                    cursor.abort()
+                    return Result::Err(SszError::OffsetOverflow)
+                }
+                let scope = cursor.remaining()
+                if scope != Self::FIXED_SIZE {
+                    cursor.abort()
+                    return Result::Err(SszError::Scope {
+                        expected: Self::FIXED_SIZE,
+                        actual: scope,
+                    })
+                }
+                var cur = cursor
+                let value = ${ctor}
+                match cur.finish() {
+                    Result::Ok(()) => Result::Ok(value),
+                    Result::Err(e) => Result::Err(SszError::from_codec(e)),
+                }
+            }
+        }
+    }
+}

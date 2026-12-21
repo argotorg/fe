@@ -1,0 +1,398 @@
+use core::codec::CodecError
+use core::marker::Copy
+use core::ops::Eq
+
+/// Maximum encoded byte length for an SSZ composite (`2^32 - 1`).
+pub const MAX_SSZ_OFFSET: usize = 4294967295
+/// Width of an SSZ variable-field offset in bytes.
+pub const BYTES_PER_OFFSET: usize = 4
+
+/// Typed SSZ fault algebra matching `ssz-specs v0.2.0` `rejectionReason` categories.
+pub enum SszError {
+    // --- Wire / Framing faults ---
+    Scope { pub expected: usize, pub actual: usize },
+    ScopeTooSmall { pub expected: usize, pub actual: usize },
+    ScopeUndivided { pub scope: usize, pub width: usize },
+    ScopeWidthless,
+    Truncated,
+    OffsetOverflow,
+    FirstOffset { pub expected: usize, pub actual: usize },
+    OffsetUnordered { pub prev: usize, pub next: usize },
+    OffsetPastScope { pub offset: usize, pub scope: usize },
+    OffsetUnaligned { pub offset: usize },
+    OffsetBelowTable { pub offset: usize, pub table: usize },
+    OverLimit { pub limit: usize, pub actual: usize },
+    Count,
+    BufferOverflow,
+
+    // --- Scalar / Bitfield / Union faults ---
+    NotABit { pub value: u8 },
+    PaddingBits,
+    EmptyEncoding,
+    NoDelimiter,
+    TrailingZeros,
+    NoSelector,
+    UnknownSelector { pub selector: u8 },
+
+    // --- Type-declaration faults ---
+    ContainerEmpty,
+    VectorEmpty,
+    UintWidth { pub bits: usize },
+    UnionEmpty,
+    UnionSelectorRange { pub selector: u8 },
+    UnionSelectorRepeated { pub selector: u8 },
+    UnionIncompatible,
+    LayoutWidth,
+    LayoutTrailingGap,
+    LayoutTooWide { pub width: usize },
+    LayoutFieldCount { pub expected: usize, pub actual: usize },
+    LayoutNotBits,
+
+    // --- Proof / Path faults ---
+    NotAGindex { pub gindex: u64 },
+    RootHasNoBranch,
+    EmptyRequest,
+    RepeatedIndex { pub gindex: u64 },
+    NestedIndex { pub outer: u64, pub inner: u64 },
+    BranchLength { pub expected: usize, pub actual: usize },
+    LeafCount { pub expected: usize, pub actual: usize },
+    ProofLength { pub expected: usize, pub actual: usize },
+    ProofIncomplete,
+    MerkleLimit,
+    PathIntoMixin,
+    PathIntoPacked,
+    PathIntoGap,
+    PathPastSpine,
+    NoParts,
+    NoPartsMixin,
+    NoMixin,
+    NoChunkCount,
+    NotSteppable,
+    NoSuchField,
+    NoSuchOption,
+    NoSuchPosition,
+    NotAPosition,
+}
+
+impl Copy for SszError {}
+
+impl SszError {
+    /// Converts a platform-agnostic `CodecError` into the corresponding `SszError`.
+    pub const fn from_codec(_ err: CodecError) -> Self {
+        match err {
+            CodecError::Truncated => SszError::Truncated,
+            CodecError::TrailingBytes { pos, end } => SszError::Scope {
+                expected: pos,
+                actual: end,
+            },
+            CodecError::Underflow { written, expected } => SszError::Scope {
+                expected,
+                actual: written,
+            },
+            CodecError::BufferOverflow => SszError::BufferOverflow,
+            CodecError::OffsetOverflow => SszError::OffsetOverflow,
+            CodecError::FirstOffset { expected, actual } => {
+                SszError::FirstOffset { expected, actual }
+            }
+            CodecError::OffsetUnordered { prev, next } => SszError::OffsetUnordered { prev, next },
+            CodecError::OffsetPastScope { offset, scope } => {
+                SszError::OffsetPastScope { offset, scope }
+            }
+        }
+    }
+
+    /// Stable discriminant tag for each `ssz-specs v0.2.0` fault category.
+    pub const fn tag(self) -> u16 {
+        match self {
+            SszError::Scope { .. } => 1,
+            SszError::ScopeTooSmall { .. } => 2,
+            SszError::ScopeUndivided { .. } => 3,
+            SszError::ScopeWidthless => 4,
+            SszError::Truncated => 5,
+            SszError::OffsetOverflow => 6,
+            SszError::FirstOffset { .. } => 7,
+            SszError::OffsetUnordered { .. } => 8,
+            SszError::OffsetPastScope { .. } => 9,
+            SszError::OffsetUnaligned { .. } => 10,
+            SszError::OffsetBelowTable { .. } => 11,
+            SszError::OverLimit { .. } => 12,
+            SszError::BufferOverflow => 13,
+            SszError::Count => 15,
+            SszError::NotABit { .. } => 20,
+            SszError::PaddingBits => 21,
+            SszError::EmptyEncoding => 22,
+            SszError::NoDelimiter => 23,
+            SszError::TrailingZeros => 24,
+            SszError::NoSelector => 25,
+            SszError::UnknownSelector { .. } => 26,
+            SszError::ContainerEmpty => 40,
+            SszError::VectorEmpty => 41,
+            SszError::UintWidth { .. } => 42,
+            SszError::UnionEmpty => 43,
+            SszError::UnionSelectorRange { .. } => 44,
+            SszError::UnionSelectorRepeated { .. } => 45,
+            SszError::UnionIncompatible => 46,
+            SszError::LayoutWidth => 47,
+            SszError::LayoutTrailingGap => 48,
+            SszError::LayoutTooWide { .. } => 49,
+            SszError::LayoutFieldCount { .. } => 50,
+            SszError::LayoutNotBits => 51,
+            SszError::NotAGindex { .. } => 60,
+            SszError::RootHasNoBranch => 61,
+            SszError::EmptyRequest => 62,
+            SszError::RepeatedIndex { .. } => 63,
+            SszError::NestedIndex { .. } => 64,
+            SszError::BranchLength { .. } => 65,
+            SszError::LeafCount { .. } => 66,
+            SszError::ProofLength { .. } => 67,
+            SszError::ProofIncomplete => 68,
+            SszError::MerkleLimit => 69,
+            SszError::PathIntoMixin => 70,
+            SszError::PathIntoPacked => 71,
+            SszError::PathIntoGap => 72,
+            SszError::PathPastSpine => 73,
+            SszError::NoParts => 74,
+            SszError::NoPartsMixin => 75,
+            SszError::NoMixin => 76,
+            SszError::NoChunkCount => 77,
+            SszError::NotSteppable => 78,
+            SszError::NoSuchField => 79,
+            SszError::NoSuchOption => 80,
+            SszError::NoSuchPosition => 81,
+            SszError::NotAPosition => 82,
+        }
+    }
+
+    /// Compares fault categories only, ignoring payload fields.
+    pub const fn same_category(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    /// Exact uppercase `ssz-specs v0.2.0` `rejectionReason` string for each fault category.
+    pub const fn reason(self) -> String<24> {
+        match self {
+            SszError::Scope { .. } => "SCOPE",
+            SszError::ScopeTooSmall { .. } => "SCOPE_TOO_SMALL",
+            SszError::ScopeUndivided { .. } => "SCOPE_UNDIVIDED",
+            SszError::ScopeWidthless => "SCOPE_WIDTHLESS",
+            SszError::Truncated => "TRUNCATED",
+            SszError::OffsetOverflow => "OFFSET_OVERFLOW",
+            SszError::FirstOffset { .. } => "FIRST_OFFSET",
+            SszError::OffsetUnordered { .. } => "OFFSET_UNORDERED",
+            SszError::OffsetPastScope { .. } => "OFFSET_PAST_SCOPE",
+            SszError::OffsetUnaligned { .. } => "OFFSET_UNALIGNED",
+            SszError::OffsetBelowTable { .. } => "OFFSET_BELOW_TABLE",
+            SszError::OverLimit { .. } => "LIMIT",
+            SszError::Count => "COUNT",
+            SszError::BufferOverflow => "BUFFER_OVERFLOW",
+            SszError::NotABit { .. } => "NOT_A_BIT",
+            SszError::PaddingBits => "PADDING_BITS",
+            SszError::EmptyEncoding => "EMPTY_ENCODING",
+            SszError::NoDelimiter => "NO_DELIMITER",
+            SszError::TrailingZeros => "TRAILING_ZEROS",
+            SszError::NoSelector => "NO_SELECTOR",
+            SszError::UnknownSelector { .. } => "UNKNOWN_SELECTOR",
+            SszError::ContainerEmpty => "CONTAINER_EMPTY",
+            SszError::VectorEmpty => "VECTOR_EMPTY",
+            SszError::UintWidth { .. } => "UINT_WIDTH",
+            SszError::UnionEmpty => "UNION_EMPTY",
+            SszError::UnionSelectorRange { .. } => "UNION_SELECTOR_RANGE",
+            SszError::UnionSelectorRepeated { .. } => "UNION_SELECTOR_REPEATED",
+            SszError::UnionIncompatible => "UNION_INCOMPATIBLE",
+            SszError::LayoutWidth => "LAYOUT_WIDTH",
+            SszError::LayoutTrailingGap => "LAYOUT_TRAILING_GAP",
+            SszError::LayoutTooWide { .. } => "LAYOUT_TOO_WIDE",
+            SszError::LayoutFieldCount { .. } => "LAYOUT_FIELD_COUNT",
+            SszError::LayoutNotBits => "LAYOUT_NOT_BITS",
+            SszError::NotAGindex { .. } => "NOT_A_GINDEX",
+            SszError::RootHasNoBranch => "ROOT_HAS_NO_BRANCH",
+            SszError::EmptyRequest => "EMPTY_REQUEST",
+            SszError::RepeatedIndex { .. } => "REPEATED_INDEX",
+            SszError::NestedIndex { .. } => "NESTED_INDEX",
+            SszError::BranchLength { .. } => "BRANCH_LENGTH",
+            SszError::LeafCount { .. } => "LEAF_COUNT",
+            SszError::ProofLength { .. } => "PROOF_LENGTH",
+            SszError::ProofIncomplete => "PROOF_INCOMPLETE",
+            SszError::MerkleLimit => "MERKLE_LIMIT",
+            SszError::PathIntoMixin => "PATH_INTO_MIXIN",
+            SszError::PathIntoPacked => "PATH_INTO_PACKED",
+            SszError::PathIntoGap => "PATH_INTO_GAP",
+            SszError::PathPastSpine => "PATH_PAST_SPINE",
+            SszError::NoParts => "NO_PARTS",
+            SszError::NoPartsMixin => "NO_PARTS_MIXIN",
+            SszError::NoMixin => "NO_MIXIN",
+            SszError::NoChunkCount => "NO_CHUNK_COUNT",
+            SszError::NotSteppable => "NOT_STEPPABLE",
+            SszError::NoSuchField => "NO_SUCH_FIELD",
+            SszError::NoSuchOption => "NO_SUCH_OPTION",
+            SszError::NoSuchPosition => "NO_SUCH_POSITION",
+            SszError::NotAPosition => "NOT_A_POSITION",
+        }
+    }
+}
+
+/// Structural equality comparing both variant tag and payload fields.
+impl Eq for SszError {
+    const fn eq(self, _ other: Self) -> bool {
+        if self.tag() != other.tag() {
+            return false
+        }
+        match (self, other) {
+            (
+                SszError::Scope {
+                    expected: e1,
+                    actual: a1,
+                },
+                SszError::Scope {
+                    expected: e2,
+                    actual: a2,
+                },
+            ) => e1 == e2 && a1 == a2,
+            (
+                SszError::ScopeTooSmall {
+                    expected: e1,
+                    actual: a1,
+                },
+                SszError::ScopeTooSmall {
+                    expected: e2,
+                    actual: a2,
+                },
+            ) => e1 == e2 && a1 == a2,
+            (
+                SszError::ScopeUndivided {
+                    scope: s1,
+                    width: w1,
+                },
+                SszError::ScopeUndivided {
+                    scope: s2,
+                    width: w2,
+                },
+            ) => s1 == s2 && w1 == w2,
+            (
+                SszError::FirstOffset {
+                    expected: e1,
+                    actual: a1,
+                },
+                SszError::FirstOffset {
+                    expected: e2,
+                    actual: a2,
+                },
+            ) => e1 == e2 && a1 == a2,
+            (
+                SszError::OffsetUnordered { prev: p1, next: n1 },
+                SszError::OffsetUnordered { prev: p2, next: n2 },
+            ) => p1 == p2 && n1 == n2,
+            (
+                SszError::OffsetPastScope {
+                    offset: o1,
+                    scope: s1,
+                },
+                SszError::OffsetPastScope {
+                    offset: o2,
+                    scope: s2,
+                },
+            ) => o1 == o2 && s1 == s2,
+            (
+                SszError::OffsetUnaligned { offset: o1 },
+                SszError::OffsetUnaligned { offset: o2 },
+            ) => o1 == o2,
+            (
+                SszError::OffsetBelowTable {
+                    offset: o1,
+                    table: t1,
+                },
+                SszError::OffsetBelowTable {
+                    offset: o2,
+                    table: t2,
+                },
+            ) => o1 == o2 && t1 == t2,
+            (
+                SszError::OverLimit {
+                    limit: l1,
+                    actual: a1,
+                },
+                SszError::OverLimit {
+                    limit: l2,
+                    actual: a2,
+                },
+            ) => l1 == l2 && a1 == a2,
+            (SszError::NotABit { value: v1 }, SszError::NotABit { value: v2 }) => v1 == v2,
+            (
+                SszError::UnknownSelector { selector: s1 },
+                SszError::UnknownSelector { selector: s2 },
+            ) => s1 == s2,
+            (SszError::UintWidth { bits: b1 }, SszError::UintWidth { bits: b2 }) => b1 == b2,
+            (
+                SszError::UnionSelectorRange { selector: s1 },
+                SszError::UnionSelectorRange { selector: s2 },
+            ) => s1 == s2,
+            (
+                SszError::UnionSelectorRepeated { selector: s1 },
+                SszError::UnionSelectorRepeated { selector: s2 },
+            ) => s1 == s2,
+            (SszError::LayoutTooWide { width: w1 }, SszError::LayoutTooWide { width: w2 }) => {
+                w1 == w2
+            }
+            (
+                SszError::LayoutFieldCount {
+                    expected: e1,
+                    actual: a1,
+                },
+                SszError::LayoutFieldCount {
+                    expected: e2,
+                    actual: a2,
+                },
+            ) => e1 == e2 && a1 == a2,
+            (SszError::NotAGindex { gindex: g1 }, SszError::NotAGindex { gindex: g2 }) => g1 == g2,
+            (
+                SszError::RepeatedIndex { gindex: g1 },
+                SszError::RepeatedIndex { gindex: g2 },
+            ) => g1 == g2,
+            (
+                SszError::NestedIndex {
+                    outer: o1,
+                    inner: i1,
+                },
+                SszError::NestedIndex {
+                    outer: o2,
+                    inner: i2,
+                },
+            ) => o1 == o2 && i1 == i2,
+            (
+                SszError::BranchLength {
+                    expected: e1,
+                    actual: a1,
+                },
+                SszError::BranchLength {
+                    expected: e2,
+                    actual: a2,
+                },
+            ) => e1 == e2 && a1 == a2,
+            (
+                SszError::LeafCount {
+                    expected: e1,
+                    actual: a1,
+                },
+                SszError::LeafCount {
+                    expected: e2,
+                    actual: a2,
+                },
+            ) => e1 == e2 && a1 == a2,
+            (
+                SszError::ProofLength {
+                    expected: e1,
+                    actual: a1,
+                },
+                SszError::ProofLength {
+                    expected: e2,
+                    actual: a2,
+                },
+            ) => e1 == e2 && a1 == a2,
+            _ => true,
+        }
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
