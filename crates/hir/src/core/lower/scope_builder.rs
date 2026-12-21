@@ -1,6 +1,7 @@
 use super::LowerDiagnostic;
+use common::indexmap::IndexSet;
 use cranelift_entity::{EntityRef, PrimaryMap, entity_impl};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::{
     HirDb,
@@ -533,7 +534,7 @@ entity_impl!(NodeId);
 struct IntermediateScopeGraph<'db> {
     nodes: PrimaryMap<NodeId, (ScopeId<'db>, Scope<'db>)>,
     edges: FxHashMap<NodeId, Vec<(NodeId, EdgeKind<'db>)>>,
-    unresolved_uses: FxHashSet<Use<'db>>,
+    unresolved_uses: IndexSet<Use<'db>>,
 }
 
 impl<'db> IntermediateScopeGraph<'db> {
