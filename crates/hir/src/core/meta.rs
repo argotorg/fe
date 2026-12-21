@@ -2075,7 +2075,12 @@ impl<'db> ResolvedModuleProvider<'db> {
             collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")
                 .map_err(HookEvalDiag::from)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
-        let report = crate::analysis::semantic::ctfe::eval_generate_hook(db, owner, subst);
+        let report = crate::analysis::semantic::ctfe::eval_generate_hook(
+            db,
+            owner,
+            subst,
+            self.request_scope,
+        );
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
 }

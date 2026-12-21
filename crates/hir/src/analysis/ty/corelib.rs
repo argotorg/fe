@@ -339,6 +339,7 @@ pub(crate) enum ReflectIntrinsic {
     AttrArgValueInt,
     AttrArgValueBool,
     AttrArgValueStr,
+    Implements,
 }
 
 #[derive(Clone, Copy)]
@@ -539,6 +540,8 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(
             ReflectIntrinsic::AttrArgValueStr,
         ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_implements") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Implements))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {

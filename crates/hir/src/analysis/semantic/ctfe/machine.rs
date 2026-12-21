@@ -344,7 +344,13 @@ pub fn eval_derive_hook<'db>(
     subject_ty: TyId<'db>,
     request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    eval_meta_hook(db, owner, subst, Some((subject_ty, request_scope)))
+    eval_meta_hook(
+        db,
+        owner,
+        subst,
+        Some((subject_ty, request_scope)),
+        Some(request_scope),
+    )
 }
 
 /// Evaluates a `core::meta::Generate::generate` hook under `EvalProfile::Reflect`
@@ -354,8 +360,9 @@ pub fn eval_generate_hook<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
+    request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    eval_meta_hook(db, owner, subst, None)
+    eval_meta_hook(db, owner, subst, None, Some(request_scope))
 }
 
 fn eval_meta_hook<'db>(
@@ -363,6 +370,7 @@ fn eval_meta_hook<'db>(
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
     subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
+    request_scope: Option<crate::hir_def::scope_graph::ScopeId<'db>>,
 ) -> EvalReport<'db, SemConstId<'db>> {
     use crate::analysis::ty::trait_resolution::PredicateListId;
     use crate::analysis::ty::ty_check::EffectParamSite;
@@ -435,6 +443,7 @@ fn eval_meta_hook<'db>(
     let origin = SemOrigin::Body(owner);
     let mut machine = CtfeMachine::new(db, config);
     machine.derive_subject_delegation = subject_delegation;
+    machine.request_scope = request_scope;
     let outcome = match subject_delegation {
         Some((subject_ty, _)) => {
             let subject_arg = crate::analysis::semantic::consts::type_const(db, subject_ty);
@@ -619,6 +628,9 @@ struct CtfeMachine<'db, 'body> {
     /// Active cross-package `Derive` subject visibility delegation:
     /// `(subject_ty, request_site_scope)`. Strictly scoped to `subject_ty`.
     derive_subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
+    /// Request site scope for `Derive` or `Generate` hooks (determines the
+    /// authoritative ingot for `implements<P>` queries).
+    request_scope: Option<crate::hir_def::scope_graph::ScopeId<'db>>,
 }
 
 struct CtfeFrame<'db, 'body> {
@@ -1283,6 +1295,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             impl_ingots: Vec::new(),
             next_scope_id: 1,
             derive_subject_delegation: None,
+            request_scope: None,
         }
     }
 
@@ -3013,15 +3026,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ty: TyId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, TyId<'db>> {
-        let ty = normalize_ty(
-            self.db,
-            ty,
-            instance.key(self.db).owner(self.db).scope(),
-            instance
-                .key(self.db)
-                .instantiate_typed_body(self.db)
-                .assumptions(),
-        );
+        let scope = instance.key(self.db).owner(self.db).scope();
+        let assumptions = instance
+            .key(self.db)
+            .instantiate_typed_body(self.db)
+            .assumptions();
+        self.require_finished_type_in(scope, assumptions, ty, true, origin)
+    }
+
+    fn require_finished_type_in(
+        &mut self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+        ty: TyId<'db>,
+        allow_generic_derive_head: bool,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, TyId<'db>> {
+        let ty = normalize_ty(self.db, ty, scope, assumptions);
         if ty.has_invalid(self.db) {
             if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
                 if matches!(
@@ -3044,14 +3065,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             .into());
         }
-        // Strictness law (Fire Triangle soundness): block on any open or
-        // neutral type so reflection never returns an eager approximation.
-        // Exception: during a `Derive` expansion on a generic nominal subject
-        // (e.g. `impl<T> Tr for Wrap<T> with (P)`), the subject's own outer
-        // struct/enum/tuple head is finished even when its type arguments
-        // contain impl-header `TyParam`s.
-        let is_generic_derive_subject =
-            self.derive_subject_delegation
+        // Strictness law (Fire Triangle soundness): block or stop on any open
+        // or neutral type so reflection never returns an eager approximation.
+        // Exception: when `allow_generic_derive_head` is true during a `Derive`
+        // expansion on a generic nominal subject (e.g. `impl<T> Tr for Wrap<T>
+        // with (P)`), the subject's own outer struct/enum/tuple head is
+        // finished even when its type arguments contain impl-header `TyParam`s.
+        let is_generic_derive_subject = allow_generic_derive_head
+            && self
+                .derive_subject_delegation
                 .is_some_and(|(subject_ty, _)| {
                     let unwrapped_ty = ty.as_view(self.db).unwrap_or(ty);
                     let unwrapped_subject = subject_ty.as_view(self.db).unwrap_or(subject_ty);
@@ -3077,6 +3099,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 || ty.has_projection(self.db)
                 || !ty_is_fully_ground(self.db, ty))
         {
+            if !allow_generic_derive_head {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "`implements` requires a fully concrete type".to_string(),
+                }
+                .into());
+            }
             return Err(EvalStop::Blocked(BlockedInfo::new(
                 ConstDemandKind::Reflection,
                 ConstDependency::Type(ty),
@@ -3654,6 +3683,151 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 self.extract_attr_value_str(arg.value.as_ref(), result_ty, origin)
                     .map_err(Into::into)
+            }
+            ReflectIntrinsic::Implements => {
+                use crate::analysis::ty::trait_def::ImplementorOrigin;
+                use crate::analysis::ty::trait_resolution::{
+                    GoalSatisfiability, TraitSolveCx, is_goal_satisfiable,
+                };
+                use crate::analysis::ty::ty_def::family_goal;
+
+                let [ty_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let solve_scope = self
+                    .request_scope
+                    .unwrap_or_else(|| self.reflection_caller_scope(instance));
+                let empty_assumptions =
+                    crate::analysis::ty::trait_resolution::PredicateListId::empty_list(self.db);
+                let raw_ty = self.expect_type_const(ty_arg, origin)?;
+                let ty = self.require_finished_type_in(
+                    solve_scope,
+                    empty_assumptions,
+                    raw_ty,
+                    false,
+                    origin,
+                )?;
+                let Some(pred_ty) = instance
+                    .key(self.db)
+                    .subst(self.db)
+                    .mapping(self.db)
+                    .as_ref()
+                    .and_then(|m| m.values().first().copied())
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`implements` requires a concrete trait predicate argument".into(),
+                    }
+                    .into());
+                };
+                let pred_ty = self.require_finished_type_in(
+                    solve_scope,
+                    empty_assumptions,
+                    pred_ty,
+                    false,
+                    origin,
+                )?;
+                let applied = TyId::app(self.db, pred_ty, ty);
+                if applied.has_invalid(self.db) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "invalid trait predicate application in `implements` query".into(),
+                    }
+                    .into());
+                }
+                let Some(Ok(goal)) = family_goal(self.db, applied) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`implements` requires a concrete unary trait predicate".into(),
+                    }
+                    .into());
+                };
+                let goal = *goal;
+                let mut norm_args = Vec::with_capacity(goal.args(self.db).len());
+                for &arg in goal.args(self.db) {
+                    norm_args.push(self.require_finished_type_in(
+                        solve_scope,
+                        empty_assumptions,
+                        arg,
+                        false,
+                        origin,
+                    )?);
+                }
+                let mut norm_assoc = common::indexmap::IndexMap::with_capacity(
+                    goal.assoc_type_bindings(self.db).len(),
+                );
+                for (&binding, &bound_ty) in goal.assoc_type_bindings(self.db) {
+                    let norm_ty = self.require_finished_type_in(
+                        solve_scope,
+                        empty_assumptions,
+                        bound_ty,
+                        false,
+                        origin,
+                    )?;
+                    norm_assoc.insert(binding, norm_ty);
+                }
+                let goal = crate::analysis::ty::trait_def::TraitInstId::new(
+                    self.db,
+                    goal.def(self.db),
+                    norm_args,
+                    norm_assoc,
+                    goal.mode(self.db),
+                );
+                let trait_ingot = goal.def(self.db).ingot(self.db);
+                if !self.reflected_ingots.contains(&trait_ingot) {
+                    self.reflected_ingots.push(trait_ingot);
+                }
+                let solve_cx = TraitSolveCx::new(self.db, solve_scope);
+                let solve_ingot = solve_scope.ingot(self.db);
+                let solve_stage = solve_scope.top_mod(self.db).stage(self.db);
+                let solve_view = crate::hir_def::IngotView::new(self.db, solve_ingot, solve_stage);
+                match is_goal_satisfiable(self.db, solve_cx, goal) {
+                    GoalSatisfiability::Satisfied(solution) => {
+                        if solve_stage == common::ingot::Stage::InterfaceInput {
+                            self.check_no_unsettled_derive_requires(
+                                solve_view,
+                                goal,
+                                solution.value.implementor,
+                                origin,
+                            )?;
+                        }
+                        if let ImplementorOrigin::Hir(impl_trait) =
+                            solution.value.implementor.origin(self.db)
+                        {
+                            let impl_ingot = impl_trait.top_mod(self.db).ingot(self.db);
+                            if !self.impl_ingots.contains(&impl_ingot) {
+                                self.impl_ingots.push(impl_ingot);
+                            }
+                        }
+                        Ok(CtfeConstValue::bool(true))
+                    }
+                    GoalSatisfiability::UnSat(_) => {
+                        if !crate::core::meta_pending::collect_pending_mods(self.db, solve_view)
+                            .is_empty()
+                        {
+                            return Err(CtfeError::InvalidOperation {
+                                origin,
+                                message: "cannot decide negative `implements` query while generated modules are pending".into(),
+                            }
+                            .into());
+                        }
+                        Ok(CtfeConstValue::bool(false))
+                    }
+                    GoalSatisfiability::NeedsConfirmation { .. } => {
+                        Err(CtfeError::InvalidOperation {
+                            origin,
+                            message:
+                                "ambiguous or incomplete trait resolution in `implements` query"
+                                    .into(),
+                        }
+                        .into())
+                    }
+                    GoalSatisfiability::ContainsInvalid => Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "invalid trait goal in `implements` query".into(),
+                    }
+                    .into()),
+                }
             }
         }
     }
@@ -4816,6 +4990,76 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn check_no_unsettled_derive_requires(
+        &self,
+        solve_view: crate::hir_def::IngotView<'db>,
+        goal: crate::analysis::ty::trait_def::TraitInstId<'db>,
+        implementor: crate::analysis::ty::trait_def::ImplementorId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        use std::collections::VecDeque;
+
+        use rustc_hash::FxHashSet;
+
+        use crate::analysis::ty::trait_def::{ImplementorOrigin, impls_for_trait_def};
+        use crate::analysis::ty::trait_lower::lower_impl_trait_header;
+        use crate::hir_def::ItemKind;
+
+        let mut pending_derives = FxHashSet::default();
+        let mut pending_derive_traits = FxHashSet::default();
+        for top_mod in solve_view.module_tree_at(self.db).all_modules() {
+            for item in top_mod.scope_graph(self.db).items_dfs() {
+                if let ItemKind::ImplTrait(impl_trait) = item
+                    && impl_trait.derive_request_key(self.db).is_some()
+                {
+                    pending_derives.insert(impl_trait);
+                    if let Some(imp) = lower_impl_trait_header(self.db, impl_trait) {
+                        pending_derive_traits.insert(imp.trait_def(self.db));
+                    }
+                }
+            }
+        }
+        if pending_derives.is_empty() {
+            return Ok(());
+        }
+        let err = || {
+            CtfeError::InvalidOperation {
+            origin,
+            message: "cannot decide `implements` query while a matching derive request has unsettled `requires` bounds".into(),
+        }
+        };
+        if let ImplementorOrigin::Hir(impl_trait) = implementor.origin(self.db)
+            && pending_derives.contains(&impl_trait)
+        {
+            return Err(err());
+        }
+        let mut visited = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        for pred in implementor.constraints(self.db).list(self.db) {
+            queue.push_back(pred.def(self.db));
+        }
+        for super_trait in goal.def(self.db).super_traits(self.db) {
+            queue.push_back(super_trait.skip_binder().def(self.db));
+        }
+        while let Some(trait_def) = queue.pop_front() {
+            if !visited.insert(trait_def) {
+                continue;
+            }
+            if pending_derive_traits.contains(&trait_def) {
+                return Err(err());
+            }
+            for super_trait in trait_def.super_traits(self.db) {
+                queue.push_back(super_trait.skip_binder().def(self.db));
+            }
+            for imp in impls_for_trait_def(self.db, solve_view, trait_def) {
+                for pred in imp.constraints(self.db).list(self.db) {
+                    queue.push_back(pred.def(self.db));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_user_call_site(
         &self,
         origin: SemOrigin<'db>,
@@ -4825,17 +5069,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             top_mod.ingot(self.db).kind(self.db) == common::ingot::IngotKind::Core
                 && top_mod.name(self.db).data(self.db).as_str() == "meta"
         };
-        let span_in_body =
-            |body: crate::hir_def::Body<'db>,
-             site_origin: SemOrigin<'db>|
-             -> crate::span::DynLazySpan<'db> {
-                match site_origin {
-                    SemOrigin::Expr(expr) => expr.span(body).into(),
-                    SemOrigin::Stmt(stmt) => stmt.span(body).into(),
-                    SemOrigin::Pat(pat) => pat.span(body).into(),
-                    _ => body.span().into(),
-                }
-            };
+        let span_in_body = |body: crate::hir_def::Body<'db>,
+                            site_origin: SemOrigin<'db>|
+         -> crate::span::DynLazySpan<'db> {
+            match site_origin {
+                SemOrigin::Expr(expr) => expr.span(body).into(),
+                SemOrigin::Stmt(stmt) => stmt.span(body).into(),
+                SemOrigin::Pat(pat) => pat.span(body).into(),
+                _ => body.span().into(),
+            }
+        };
         for idx in (0..self.frames.len()).rev() {
             let frame = &self.frames[idx];
             let scope = frame.body.template_owner.scope();

@@ -200,6 +200,7 @@ extern {
     const fn __reflect_attr_arg_value_int(_ a: Attr, _ index: usize) -> u256
     const fn __reflect_attr_arg_value_bool(_ a: Attr, _ index: usize) -> bool
     const fn __reflect_attr_arg_value_str(_ a: Attr, _ index: usize) -> Code<Expr>
+    const fn __reflect_implements<P: * -> Constraint>(_ ty: Type) -> bool
 }
 
 impl Reflect for CompileTime {
@@ -541,4 +542,10 @@ pub fn attr_arg_value_bool(_ a: Attr, _ index: usize) -> bool uses (r: Reflect) 
 /// Returns the string literal value of the `index`-th argument of `a` as a `Code<Expr>` literal.
 pub fn attr_arg_value_str(_ a: Attr, _ index: usize) -> Code<Expr> uses (r: Reflect) {
     r.attr_arg_value_str(a, index)
+}
+
+/// Returns `true` when finished type `ty` unconditionally implements trait
+/// predicate `P` in the requesting ingot's trait environment.
+pub fn implements<P: * -> Constraint>(_ ty: Type) -> bool uses (Reflect) {
+    __reflect_implements<P>(ty)
 }

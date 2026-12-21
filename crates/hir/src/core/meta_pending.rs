@@ -89,7 +89,7 @@ fn mod_display_name(db: &dyn HirAnalysisDb, m: Mod<'_>) -> String {
 }
 
 #[salsa::tracked(returns(ref))]
-fn collect_pending_mods<'db>(
+pub(crate) fn collect_pending_mods<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
 ) -> Vec<Mod<'db>> {
