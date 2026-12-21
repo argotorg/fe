@@ -1986,6 +1986,7 @@ struct ActiveFrame<'db> {
     node: EqualityNode<'db>,
     lowlink: usize,
     min_pruned_anc: usize,
+    scc_start: usize,
 }
 
 fn expand_independent_equalities<'db>(
@@ -1996,7 +1997,7 @@ fn expand_independent_equalities<'db>(
 ) {
     let mut active_stack: Vec<ActiveFrame<'db>> = Vec::new();
     let mut active_index: FxHashMap<EqualityNode<'db>, usize> = FxHashMap::default();
-    let mut scc_stack: Vec<(EqualityNode<'db>, usize)> = Vec::new();
+    let mut scc_stack: Vec<EqualityNode<'db>> = Vec::new();
     let mut in_scc: FxHashMap<EqualityNode<'db>, (usize, usize)> = FxHashMap::default();
     // A None frame finishes the current node after all its children.
     let mut pending = vec![Some(root)];
@@ -2011,17 +2012,13 @@ fn expand_independent_equalities<'db>(
             }
             if frame.lowlink < depth {
                 if frame.min_pruned_anc == usize::MAX || frame.min_pruned_anc <= frame.lowlink {
-                    scc_stack.push((frame.node.clone(), depth));
+                    scc_stack.push(frame.node.clone());
                     in_scc.insert(frame.node, (frame.lowlink, frame.min_pruned_anc));
                 }
             } else {
-                let mut members = Vec::new();
-                while let Some((_, member_depth)) = scc_stack.last()
-                    && *member_depth >= depth
-                {
-                    let (member, _) = scc_stack.pop().unwrap();
-                    in_scc.remove(&member);
-                    members.push(member);
+                let members: Vec<_> = scc_stack.drain(frame.scc_start..).collect();
+                for member in &members {
+                    in_scc.remove(member);
                 }
                 if frame.min_pruned_anc == usize::MAX {
                     seen_self_independent_traits.insert(frame.node);
@@ -2087,6 +2084,7 @@ fn expand_independent_equalities<'db>(
             node,
             lowlink: depth,
             min_pruned_anc: usize::MAX,
+            scc_start: scc_stack.len(),
         });
         pending.push(None);
         for edge in trait_direct_expansion_edges(db, trait_) {

@@ -954,6 +954,38 @@ fn check<T: Root<X>, X>() {{
 }
 
 #[test]
+fn interleaved_exit_does_not_publish_unfinished_scc_in_both_orders() {
+    let left = "type Left: D<X>";
+    let right = "type Right: B<X>";
+    for (first, second) in [(left, right), (right, left)] {
+        assert_bounded_recursive_bounds(&format!(
+            r#"
+trait Marker {{}}
+trait Sub {{ type Elem: Marker }}
+trait Exit<X> {{ type Out: Sub<Elem = X> }}
+trait B<Z>: Sub<Elem = Z> {{ type Next: C<Z> }}
+trait D<X> {{ type Back: C<X> }}
+trait C<X> {{
+    type Next: B<(X, u8)>
+    type Extra: Exit<X>
+    type Loop: D<X>
+}}
+trait Hub<X> {{
+    {first}
+    {second}
+}}
+trait Root<X> {{ type Via: Hub<X> }}
+fn needs_marker<T: Marker>() {{}}
+fn check<T: Root<X>, X>() {{
+    needs_marker<X>()
+    needs_marker<(X, u8)>()
+}}
+"#
+        ));
+    }
+}
+
+#[test]
 fn recursive_clique_with_unrelated_self_bound_stays_bounded() {
     let count = assert_bounded_recursive_bounds(
         r#"
