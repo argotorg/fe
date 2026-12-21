@@ -2739,3 +2739,79 @@ static_assert(cross_probe::FOUND)
         "expected `FrozenModulePlan.impl_ingots` to record `{dep_url}`"
     );
 }
+
+#[test]
+fn sol_compat_derive_validates_indexed_and_payable_field_attrs() {
+    let abi_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("ingots/abi");
+    let cases = [
+        (
+            "dup_indexed",
+            "pub struct S {\n    #[indexed]\n    #[indexed]\n    pub a: u256,\n}",
+            "duplicate #[indexed] attribute",
+        ),
+        (
+            "indexed_list_arg",
+            "pub struct S {\n    #[indexed(1)]\n    pub a: u256,\n}",
+            "#[indexed] takes no arguments",
+        ),
+        (
+            "indexed_value_arg",
+            "pub struct S {\n    #[indexed = 1]\n    pub a: u256,\n}",
+            "#[indexed] takes no arguments",
+        ),
+        (
+            "too_many_indexed",
+            "pub struct S {\n    #[indexed]\n    pub a: u256,\n    #[indexed]\n    pub b: u256,\n    #[indexed]\n    pub c: u256,\n    #[indexed]\n    pub d: u256,\n}",
+            "at most 3 #[indexed] fields",
+        ),
+        (
+            "payable_field",
+            "pub struct S {\n    #[payable]\n    pub a: u256,\n}",
+            "#[payable] is not valid on fields",
+        ),
+    ];
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let temp_abi = temp.path().join("abi");
+    std::fs::create_dir_all(temp_abi.join("src")).unwrap();
+    std::fs::copy(abi_dir.join("fe.toml"), temp_abi.join("fe.toml")).unwrap();
+    for entry in std::fs::read_dir(abi_dir.join("src")).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_file() {
+            std::fs::copy(&path, temp_abi.join("src").join(entry.file_name())).unwrap();
+        }
+    }
+    for (name, struct_def, expected_msg) in cases {
+        let app_dir = temp.path().join(name);
+        std::fs::create_dir_all(app_dir.join("src")).unwrap();
+        std::fs::write(
+            app_dir.join("fe.toml"),
+            format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nabi = {{ path = \"../abi\" }}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            app_dir.join("src/lib.fe"),
+            format!(
+                "use abi::{{SolCompat, SolCompatDerive}}\n{struct_def}\nimpl SolCompat for S with (SolCompatDerive)\n"
+            ),
+        )
+        .unwrap();
+        let app_url = Url::from_directory_path(&app_dir).unwrap();
+        let mut db = DriverDataBase::default();
+        assert!(!fe_driver::init_ingot(&mut db, &app_url));
+        let gen_diags = ingot_gen_diags(&db, &app_url);
+        let formatted = db.format_complete_diagnostics(&gen_diags);
+        assert!(
+            formatted.contains(expected_msg),
+            "{name}: expected `{expected_msg}` in diagnostics, got:\n{formatted}"
+        );
+    }
+}

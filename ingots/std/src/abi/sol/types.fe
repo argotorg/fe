@@ -465,133 +465,41 @@ pub type Bytes31 = FixedBytes<31>
 /// Solidity ABI `bytes32`.
 pub type Bytes32 = FixedBytes<32>
 
-impl SolCompat for Bytes1 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes1"
+/// Canonical `bytesN` type-name carrier.
+///
+/// `SolCompat` projects the decimal `bytes{N}` name without a const-generic
+/// range predicate; valid Solidity widths (`1 <= N <= 32`) are enforced when
+/// encoding or decoding `FixedBytes<N>`.
+struct SolBytesName<const LEN: usize> {}
+
+impl<const LEN: usize> AsBytes for SolBytesName<LEN> {
+    const N: usize = 5 + decimal_digits(value: LEN)
+
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_byte(b'b')
+        out.push_byte(b'y')
+        out.push_byte(b't')
+        out.push_byte(b'e')
+        out.push_byte(b's')
+        var remaining = LEN
+        var divisor: usize = 1
+        while remaining >= 10 {
+            remaining /= 10
+            divisor *= 10
+        }
+        remaining = LEN
+        while divisor != 0 {
+            out.push_byte((48 + remaining / divisor).downcast_unchecked())
+            remaining %= divisor
+            divisor /= 10
+        }
+    }
 }
-impl SolCompat for Bytes2 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes2"
-}
-impl SolCompat for Bytes3 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes3"
-}
-impl SolCompat for Bytes4 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes4"
-}
-impl SolCompat for Bytes5 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes5"
-}
-impl SolCompat for Bytes6 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes6"
-}
-impl SolCompat for Bytes7 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes7"
-}
-impl SolCompat for Bytes8 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes8"
-}
-impl SolCompat for Bytes9 {
-    type S = String<6>
-    const SOL_TYPE: Self::S = "bytes9"
-}
-impl SolCompat for Bytes10 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes10"
-}
-impl SolCompat for Bytes11 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes11"
-}
-impl SolCompat for Bytes12 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes12"
-}
-impl SolCompat for Bytes13 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes13"
-}
-impl SolCompat for Bytes14 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes14"
-}
-impl SolCompat for Bytes15 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes15"
-}
-impl SolCompat for Bytes16 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes16"
-}
-impl SolCompat for Bytes17 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes17"
-}
-impl SolCompat for Bytes18 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes18"
-}
-impl SolCompat for Bytes19 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes19"
-}
-impl SolCompat for Bytes20 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes20"
-}
-impl SolCompat for Bytes21 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes21"
-}
-impl SolCompat for Bytes22 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes22"
-}
-impl SolCompat for Bytes23 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes23"
-}
-impl SolCompat for Bytes24 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes24"
-}
-impl SolCompat for Bytes25 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes25"
-}
-impl SolCompat for Bytes26 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes26"
-}
-impl SolCompat for Bytes27 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes27"
-}
-impl SolCompat for Bytes28 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes28"
-}
-impl SolCompat for Bytes29 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes29"
-}
-impl SolCompat for Bytes30 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes30"
-}
-impl SolCompat for Bytes31 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes31"
-}
-impl SolCompat for Bytes32 {
-    type S = String<7>
-    const SOL_TYPE: Self::S = "bytes32"
+
+impl<const N: usize> SolCompat for FixedBytes<N> {
+    type S = SolBytesName<N>
+    const SOL_TYPE: Self::S = SolBytesName<N> {}
 }
 
 impl TopicValue for u8 {
