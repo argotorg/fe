@@ -1,25 +1,459 @@
+use common::{compilation::Target, ingot::IngotKind};
+use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 
 use crate::{
     analysis::{
         HirAnalysisDb,
+        name_resolution::{PathRes, resolve_path, traits_in_scope::declared_super_traits},
         ty::{
             corelib::{resolve_core_trait, resolve_lib_type_path},
             normalize::normalize_ty,
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
             trait_lower::lower_impl_trait,
-            trait_resolution::{PredicateListId, Selection, TraitSolveCx, goal_holds},
+            trait_resolution::{
+                GoalSatisfiability, PredicateListId, Selection, TraitSolveCx, goal_holds,
+                is_goal_satisfiable,
+            },
             ty_check::EffectParamSite,
-            ty_def::{TyData, TyId},
+            ty_def::{PrimTy, TyBase, TyData, TyId},
         },
     },
-    core::semantic::param_env,
-    hir_def::{Const, Contract, Func, IdentId, ImplTrait, scope_graph::ScopeId},
+    core::{
+        hir_def::{HirIngot, ItemKind},
+        semantic::param_env,
+    },
+    hir_def::{Const, Contract, Func, IdentId, ImplTrait, PathId, Trait, scope_graph::ScopeId},
 };
 
 use super::{
     resolve_const_root_effect_ty, resolve_contract_root_effect_ty, resolve_func_root_effect_ty,
 };
+
+/// Canonical item specification in a built-in ingot (`core` or `std`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegisteredItemSpec {
+    pub ingot: IngotKind,
+    pub module_path: &'static [&'static str],
+    pub item_name: &'static str,
+}
+
+/// How a registered target root provider type is located.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RootProviderSource {
+    /// Direct type path in a canonical built-in ingot (e.g. `std::native::Host`).
+    Item(RegisteredItemSpec),
+    /// `core::contracts::Target::RootEffect` associated type on the named target
+    /// type (e.g. `std::evm::EvmTarget`).
+    ContractTargetAssoc(RegisteredItemSpec),
+}
+
+/// Data-driven specification mapping a compilation target to its root provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TargetRootSpec {
+    pub target: Target,
+    pub source: RootProviderSource,
+}
+
+/// Data-driven specification for a target root provider restricted from
+/// non-effect value, parameter, return, and field positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RestrictedRootProviderSpec {
+    pub item: RegisteredItemSpec,
+    /// When `Some(target)`, non-effect value/parameter positions remain allowed
+    /// on that target (preserving existing `mut Evm` contract capability handles
+    /// on `Target::Evm` while banning cross-target smuggling).
+    pub value_allowed_target: Option<Target>,
+    /// Whether this root provider is compile-time-only (`core::reflect::CompileTime`).
+    pub compile_time_only: bool,
+}
+
+/// Data-driven specification gating a primitive type on a target behind a
+/// sealed root capability trait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TargetGatedPrimSpec {
+    pub target: Target,
+    pub prim: PrimTy,
+    pub capability: RegisteredItemSpec,
+}
+
+/// Registered target root providers.
+///
+/// Centralized here so future extensions (such as user-selected roots or
+/// trust-gated external intrinsic providers) can extend the registry without
+/// rewriting effect lookup or anti-shadowing logic.
+pub const TARGET_ROOT_SPECS: &[TargetRootSpec] = &[
+    TargetRootSpec {
+        target: Target::Native,
+        source: RootProviderSource::Item(RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["native"],
+            item_name: "Host",
+        }),
+    },
+    TargetRootSpec {
+        target: Target::Wasm,
+        source: RootProviderSource::Item(RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["wasm"],
+            item_name: "Host",
+        }),
+    },
+    TargetRootSpec {
+        target: Target::Gpu,
+        source: RootProviderSource::Item(RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["gpu"],
+            item_name: "Host",
+        }),
+    },
+    TargetRootSpec {
+        target: Target::Evm,
+        source: RootProviderSource::ContractTargetAssoc(RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["evm"],
+            item_name: "EvmTarget",
+        }),
+    },
+];
+
+/// Registered compile-time root capability provider (`core::reflect::CompileTime`).
+pub const CONST_ROOT_SPEC: RegisteredItemSpec = RegisteredItemSpec {
+    ingot: IngotKind::Core,
+    module_path: &["reflect"],
+    item_name: "CompileTime",
+};
+
+/// Canonical `core::contracts::Target` trait used to project `RootEffect`.
+const CORE_CONTRACTS_TARGET_SPEC: RegisteredItemSpec = RegisteredItemSpec {
+    ingot: IngotKind::Core,
+    module_path: &["contracts"],
+    item_name: "Target",
+};
+
+/// Target root provider types restricted from non-effect value, parameter,
+/// return, and field positions.
+pub const RESTRICTED_ROOT_PROVIDER_SPECS: &[RestrictedRootProviderSpec] = &[
+    RestrictedRootProviderSpec {
+        item: RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["native"],
+            item_name: "Host",
+        },
+        value_allowed_target: None,
+        compile_time_only: false,
+    },
+    RestrictedRootProviderSpec {
+        item: RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["wasm"],
+            item_name: "Host",
+        },
+        value_allowed_target: None,
+        compile_time_only: false,
+    },
+    RestrictedRootProviderSpec {
+        item: RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["gpu"],
+            item_name: "Host",
+        },
+        value_allowed_target: None,
+        compile_time_only: false,
+    },
+    RestrictedRootProviderSpec {
+        item: RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["evm", "effects"],
+            item_name: "Evm",
+        },
+        value_allowed_target: Some(Target::Evm),
+        compile_time_only: false,
+    },
+    RestrictedRootProviderSpec {
+        item: CONST_ROOT_SPEC,
+        value_allowed_target: None,
+        compile_time_only: true,
+    },
+];
+
+/// Seal traits whose subtraits are root-only effect keys (cannot be shadowed
+/// via `with` and resolve directly against the outermost root frame).
+pub const ROOT_ONLY_SEAL_SPECS: &[RegisteredItemSpec] = &[RegisteredItemSpec {
+    ingot: IngotKind::Std,
+    module_path: &["root"],
+    item_name: "RootOnlySeal",
+}];
+
+/// Sealed root capability trait authorizing `u64` on targets that disable bare
+/// `u64` by default (such as `Target::Gpu`).
+pub const U64_ROOT_CAPABILITY_SPEC: RegisteredItemSpec = RegisteredItemSpec {
+    ingot: IngotKind::Std,
+    module_path: &["root"],
+    item_name: "U64",
+};
+
+/// Target-gated primitives that require a sealed root capability in scope.
+pub const TARGET_GATED_PRIM_SPECS: &[TargetGatedPrimSpec] = &[TargetGatedPrimSpec {
+    target: Target::Gpu,
+    prim: PrimTy::U64,
+    capability: U64_ROOT_CAPABILITY_SPEC,
+}];
+
+/// Returns the canonical root module scope of built-in ingot `kind`, immune to
+/// local `mod core` / `mod std` shadowing in `scope`.
+fn builtin_ingot_root_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    kind: IngotKind,
+) -> Option<ScopeId<'db>> {
+    let current_ingot = scope.ingot(db);
+    if current_ingot.kind(db) == kind {
+        return Some(current_ingot.root_mod(db).scope());
+    }
+    current_ingot
+        .resolved_external_ingots(db)
+        .iter()
+        .find(|(_, ext)| ext.kind(db) == kind)
+        .map(|(_, ext)| ext.root_mod(db).scope())
+}
+
+/// Resolves a registered built-in item directly from its canonical ingot root
+/// scope, bypassing lexical shadowing in user scopes.
+fn resolve_registered_item<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    spec: RegisteredItemSpec,
+) -> Option<PathRes<'db>> {
+    let root_scope = builtin_ingot_root_scope(db, scope, spec.ingot)?;
+    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
+    for segment in spec.module_path {
+        path = path.push_str(db, segment);
+    }
+    path = path.push_str(db, spec.item_name);
+    resolve_path(db, path, root_scope, PredicateListId::empty_list(db), false).ok()
+}
+
+/// Resolves a registered built-in type directly from its canonical ingot root.
+pub fn resolve_registered_item_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    spec: RegisteredItemSpec,
+) -> Option<TyId<'db>> {
+    match resolve_registered_item(db, scope, spec)? {
+        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
+        _ => None,
+    }
+}
+
+/// Resolves a registered built-in trait directly from its canonical ingot root.
+pub fn resolve_registered_item_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    spec: RegisteredItemSpec,
+) -> Option<Trait<'db>> {
+    match resolve_registered_item(db, scope, spec)? {
+        PathRes::Trait(trait_inst) => Some(trait_inst.def(db)),
+        _ => None,
+    }
+}
+
+/// Resolves the registered target root provider type for `target` directly from
+/// canonical built-in ingot roots.
+pub fn resolve_target_root_provider_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    target: Target,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    let spec = TARGET_ROOT_SPECS
+        .iter()
+        .find(|spec| spec.target == target)?;
+    match spec.source {
+        RootProviderSource::Item(item_spec) => resolve_registered_item_ty(db, scope, item_spec),
+        RootProviderSource::ContractTargetAssoc(target_spec) => {
+            let target_ty = resolve_registered_item_ty(db, scope, target_spec)?;
+            let target_trait =
+                resolve_registered_item_trait(db, scope, CORE_CONTRACTS_TARGET_SPEC)?;
+            let inst_target = TraitInstId::new_simple(db, target_trait, vec![target_ty]);
+            let root_ident = IdentId::new(db, "RootEffect".to_owned());
+            Some(normalize_ty(
+                db,
+                TyId::assoc_ty(db, inst_target.trait_ref(db), root_ident),
+                scope,
+                assumptions,
+            ))
+        }
+    }
+}
+
+fn matching_restricted_provider_spec<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<&'static RestrictedRootProviderSpec> {
+    let inner = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
+    let base = inner.base_ty(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return None;
+    };
+    let adt_ref = adt.adt_ref(db);
+    let scope = adt_ref.scope();
+    let ingot_kind = scope.ingot(db).kind(db);
+    if !is_builtin_ingot(ingot_kind) {
+        return None;
+    }
+    let name = adt_ref.name(db)?;
+    RESTRICTED_ROOT_PROVIDER_SPECS.iter().find(|spec| {
+        spec.item.ingot == ingot_kind
+            && spec.item.item_name == name.data(db)
+            && resolve_registered_item_ty(db, scope, spec.item)
+                .is_some_and(|resolved| resolved.base_ty(db) == base)
+    })
+}
+
+/// Returns `true` if `ty` is the registered compile-time root provider
+/// (`core::reflect::CompileTime`).
+pub fn is_compile_time_root_provider_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    matching_restricted_provider_spec(db, ty).is_some_and(|spec| spec.compile_time_only)
+}
+
+/// Returns `true` if `ty` is one of the registered target root provider types
+/// restricted from non-effect value, parameter, return, and field positions on
+/// the active compilation target.
+pub fn is_restricted_root_provider_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    let active_target = db.compilation_settings().target(db);
+    matching_restricted_provider_spec(db, ty).is_some_and(|spec| {
+        !spec.compile_time_only && spec.value_allowed_target != Some(active_target)
+    })
+}
+
+/// Returns `true` if `trait_def` matches `spec` by canonical ingot-root
+/// resolution.
+pub fn trait_matches_registered_spec<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+    spec: RegisteredItemSpec,
+) -> bool {
+    let scope = trait_def.scope();
+    if scope.ingot(db).kind(db) != spec.ingot {
+        return false;
+    }
+    let Some(name) = trait_def.name(db).to_opt() else {
+        return false;
+    };
+    name.data(db) == spec.item_name
+        && resolve_registered_item_trait(db, scope, spec) == Some(trait_def)
+}
+
+/// Returns `true` if `trait_def` is a root-only seal trait or has any
+/// registered root-only seal trait as a direct or transitive supertrait.
+#[salsa::tracked(returns(copy))]
+pub fn is_root_only_trait<'db>(db: &'db dyn HirAnalysisDb, trait_def: Trait<'db>) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![trait_def];
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        if ROOT_ONLY_SEAL_SPECS
+            .iter()
+            .any(|&spec| trait_matches_registered_spec(db, current, spec))
+        {
+            return true;
+        }
+        for super_trait in declared_super_traits(db, current) {
+            stack.push(super_trait);
+        }
+    }
+    false
+}
+
+/// Returns `true` if `ty` satisfies any registered root-only seal trait under
+/// `scope` and `assumptions`, resolving each seal trait directly from its
+/// canonical ingot root (immune to local `mod std` shadowing).
+pub fn ty_satisfies_root_only_seal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    for &spec in ROOT_ONLY_SEAL_SPECS {
+        let Some(seal_trait) = resolve_registered_item_trait(db, scope, spec) else {
+            continue;
+        };
+        let goal = TraitInstId::new_simple(db, seal_trait, vec![ty]);
+        if matches!(
+            is_goal_satisfiable(db, solve_cx, goal),
+            GoalSatisfiability::Satisfied(_)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `kind` is a built-in library ingot (`core` or `std`).
+pub fn is_builtin_ingot(kind: IngotKind) -> bool {
+    matches!(kind, IngotKind::Core | IngotKind::Std)
+}
+
+/// Returns `true` if `kind` is exempt from target primitive gating.
+pub fn ingot_exempt_from_target_prim_gate(kind: IngotKind) -> bool {
+    is_builtin_ingot(kind)
+}
+
+/// Returns the active gated-primitive specification for `prim` on the current
+/// compilation target, if any.
+pub fn active_gated_prim_spec(
+    db: &dyn HirAnalysisDb,
+    prim: PrimTy,
+) -> Option<&'static TargetGatedPrimSpec> {
+    let target = db.compilation_settings().target(db);
+    TARGET_GATED_PRIM_SPECS
+        .iter()
+        .find(|spec| spec.target == target && spec.prim == prim)
+}
+
+/// Returns `true` if `prim` is permitted in `scope` (unwrapping any number of
+/// nested `ItemKind::Body` scopes to find an enclosing `Func` carrying the
+/// required sealed root capability).
+pub fn scope_has_target_prim_capability<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    prim: PrimTy,
+) -> bool {
+    let Some(spec) = active_gated_prim_spec(db, prim) else {
+        return true;
+    };
+    if ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+        return true;
+    }
+    let mut item = match scope {
+        ScopeId::Item(item) => Some(item),
+        _ => scope.parent_item(db),
+    };
+    while let Some(ItemKind::Body(body)) = item {
+        item = body.scope().parent_item(db);
+    }
+    let Some(ItemKind::Func(func)) = item else {
+        return false;
+    };
+    crate::core::semantic::EffectEnvView::new(EffectParamSite::Func(func, None))
+        .requirements(db)
+        .into_iter()
+        .any(|req| match req.key {
+            crate::core::semantic::EffectRequirementKey::Trait(trait_inst) => {
+                trait_matches_registered_spec(db, trait_inst.def(db), spec.capability)
+            }
+            _ => false,
+        })
+}
+
+/// Returns `true` if bare `u64` is permitted in `scope`.
+pub fn scope_has_u64_capability<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> bool {
+    scope_has_target_prim_capability(db, scope, PrimTy::U64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]
 pub enum AddressSpace {

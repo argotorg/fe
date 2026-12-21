@@ -6,7 +6,7 @@ use crate::analysis::ty::trait_resolution::{
 use crate::analysis::ty::ty_check::EffectParamOwner;
 use crate::core::adt_lower::lower_adt;
 use crate::core::hir_def::{
-    GenericParamOwner, IdentId, ItemKind, PathId, TopLevelMod, Trait, TypeAlias,
+    GenericParamOwner, IdentId, ItemKind, TopLevelMod, Trait, TypeAlias,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use adt_def::{AdtDef, AdtRef};
@@ -20,7 +20,6 @@ use trait_resolution::constraint::super_trait_cycle;
 use ty_def::{BorrowKind, InvalidCause, TyData, TyId};
 use ty_lower::{collect_generic_params, lower_hir_ty, lower_type_alias};
 
-use crate::analysis::name_resolution::{PathRes, resolve_path};
 use crate::analysis::semantic::ConstUsePolicy;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
@@ -75,13 +74,13 @@ pub mod visitor;
 
 pub use msg_selector::MsgAnalysisPass;
 pub use provider::{
-    AddressSpace, ProviderKind, ProviderSemantics, RootProviderRegistration, RootProviderScope,
-    RootProviderSiteKind, provider_semantics, registered_root_providers,
+    AddressSpace, CONST_ROOT_SPEC, ProviderKind, ProviderSemantics, RootProviderRegistration,
+    RootProviderScope, RootProviderSiteKind, active_gated_prim_spec,
+    ingot_exempt_from_target_prim_gate, is_builtin_ingot, is_compile_time_root_provider_ty,
+    is_restricted_root_provider_ty, is_root_only_trait, provider_semantics,
+    registered_root_providers, resolve_registered_item_ty, resolve_target_root_provider_ty,
+    scope_has_target_prim_capability, scope_has_u64_capability, ty_satisfies_root_only_seal,
 };
-
-const EVM_TARGET_TY_PATH: &[&str] = &["std", "evm", "EvmTarget"];
-const NATIVE_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "native", "Host"];
-const WASM_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "wasm", "Host"];
 
 pub fn ty_is_borrow<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -803,14 +802,14 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
 
                         let trait_req =
                             instantiate_trait_self(db, schema.into_trait_inst(db), root_effect_ty);
-                        if matches!(
+                        if !matches!(
                             is_goal_satisfiable(
                                 db,
                                 TraitSolveCx::new(db, contract.scope())
                                     .with_assumptions(assumptions),
                                 trait_req
                             ),
-                            GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                            GoalSatisfiability::Satisfied(_)
                         ) {
                             diags.push(Box::new(BodyDiag::ContractRootEffectTraitNotImplemented {
                                 owner: EffectParamOwner::Contract(contract),
@@ -976,31 +975,18 @@ pub fn resolve_contract_root_effect_ty<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    let target_ty = resolve_ty_path(db, EVM_TARGET_TY_PATH, scope, assumptions)?;
-    let target_trait = corelib::resolve_core_trait(db, scope, &["contracts", "Target"])?;
-    let inst_target = trait_def::TraitInstId::new_simple(db, target_trait, vec![target_ty]);
-    let root_ident = IdentId::new(db, "RootEffect".to_owned());
-    Some(normalize::normalize_ty(
-        db,
-        TyId::assoc_ty(db, inst_target.trait_ref(db), root_ident),
-        scope,
-        assumptions,
-    ))
+    resolve_target_root_provider_ty(db, Target::Evm, scope, assumptions)
 }
 
-/// The type entries take their target capabilities from: `std::native::Host`
-/// for native `main` and tests, `std::wasm::Host` for WebAssembly exports and
-/// tests, else the contracts' root effect.
+/// The type entries take their target capabilities from, resolved via the
+/// data-driven target root provider registry (`std::native::Host`,
+/// `std::wasm::Host`, `std::gpu::Host`, or `std::evm::EvmTarget::RootEffect`).
 pub fn resolve_func_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    match db.compilation_settings().target(db) {
-        Target::Native => resolve_ty_path(db, NATIVE_ROOT_EFFECT_TY_PATH, scope, assumptions),
-        Target::Evm => resolve_contract_root_effect_ty(db, scope, assumptions),
-        Target::Wasm => resolve_ty_path(db, WASM_ROOT_EFFECT_TY_PATH, scope, assumptions),
-    }
+    resolve_target_root_provider_ty(db, db.compilation_settings().target(db), scope, assumptions)
 }
 
 /// The compile-time root capability provider supplied to `const ... uses (...)`
@@ -1010,27 +996,7 @@ pub fn resolve_const_root_effect_ty<'db>(
     scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    corelib::resolve_lib_type_path(db, scope, "core::reflect::CompileTime")
-}
-
-fn resolve_ty_path<'db>(
-    db: &'db dyn HirAnalysisDb,
-    segments: &[&str],
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    match resolve_path(
-        db,
-        PathId::from_segments(db, segments),
-        scope,
-        assumptions,
-        false,
-    )
-    .ok()?
-    {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
-        _ => None,
-    }
+    resolve_registered_item_ty(db, scope, CONST_ROOT_SPEC)
 }
 
 /// `inst`, an effect key, as the predicate `self_ty` provides. A key leaves

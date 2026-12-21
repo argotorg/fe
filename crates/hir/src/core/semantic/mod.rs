@@ -5480,6 +5480,23 @@ pub(crate) fn assoc_ty_value_diags<'db>(
     if let Some(diag) = ty.emit_diag(db, span.clone().into()) {
         return vec![diag];
     }
+    let normalized = normalize_ty(db, ty, scope, assumptions);
+    if !crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+        if normalized.contains_root_only_provider(db) {
+            return vec![
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: span.into(),
+                    ty: normalized,
+                    position: "an associated type",
+                }
+                .into(),
+            ];
+        }
+        if !crate::analysis::ty::scope_has_u64_capability(db, scope) && normalized.contains_u64(db)
+        {
+            return vec![TyLowerDiag::GpuU64RequiresCapability { span: span.into() }.into()];
+        }
+    }
     if !is_shape
         && let Some(decl) = decl
         && !decl.is_shape(db)
@@ -6401,6 +6418,8 @@ impl<'db> FieldView<'db> {
         }
 
         let ty = self.ty(db);
+        let normalized_ty =
+            normalize_ty(db, ty, self.parent.scope(), constraints_for(db, owner_item));
         let span = self.ty_span();
 
         if ty.is_const_ty(db) {
@@ -6428,17 +6447,34 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
-        let shape = ty.runtime_shape(db, constraints_for(db, owner_item));
+        let shape = normalized_ty.runtime_shape(db, constraints_for(db, owner_item));
         if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {
                     shape,
                     span: span.clone(),
-                    ty,
+                    ty: normalized_ty,
                     position: "a field",
                 }
                 .into(),
             );
+            return out;
+        }
+        if normalized_ty.contains_root_only_provider(db) {
+            out.push(
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: span.clone(),
+                    ty: normalized_ty,
+                    position: "a field",
+                }
+                .into(),
+            );
+            return out;
+        }
+        if !crate::analysis::ty::scope_has_u64_capability(db, self.parent.scope())
+            && normalized_ty.contains_u64(db)
+        {
+            out.push(TyLowerDiag::GpuU64RequiresCapability { span: span.clone() }.into());
             return out;
         }
         // An immutable contract field lives in code, where no storage

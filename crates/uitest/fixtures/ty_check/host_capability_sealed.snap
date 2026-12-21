@@ -14,6 +14,12 @@ error[2-0003]: `seal` is not visible
  7 │ pub struct Host { unsafe seal: Private }
    │                          ---- `seal` is defined here
 
+error[3-0101]: `Host` is a target root provider type
+   ┌─ host_capability_sealed.fe:14:15
+   │
+14 │ fn forge() -> Host {
+   │               ^^^^ a target root provider type cannot be a function return type
+
 error[6-0003]: trait bound is not satisfied
   ┌─ host_capability_sealed.fe:8:17
   │

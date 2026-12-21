@@ -1618,7 +1618,7 @@ fn build_sectioned_package<'db>(
     object_specs: Vec<ObjectSpec<'db>>,
 ) -> Result<RuntimePackage<'db>, LowerError> {
     let runtime_funcs: &[NativeRuntimeFunc] = match db.compilation_settings().target(db) {
-        Target::Evm => &[],
+        Target::Evm | Target::Gpu => &[],
         Target::Native => &NativeRuntimeFunc::ALL,
         Target::Wasm => &NativeRuntimeFunc::WASM,
     };

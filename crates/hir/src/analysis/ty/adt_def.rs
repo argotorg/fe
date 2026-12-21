@@ -288,19 +288,53 @@ impl RuntimeShape {
     }
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = runtime_shape_cycle_initial)]
 pub(crate) fn runtime_shape<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> RuntimeShape {
-    let mut scan = CompileTimeScan::default();
-    let outcome = scan.scan_compile_time_only(db, ty, assumptions);
-    // Exact cycles add no leaves, but a budget cutoff can hide one.
-    match outcome {
-        ScanOutcome::Found => RuntimeShape::CompileTimeOnly,
-        ScanOutcome::NotFound { .. } if scan.budget_exceeded => RuntimeShape::LimitExceeded,
-        ScanOutcome::NotFound { .. } => RuntimeShape::Representable,
+    match structural_search(db, ty, assumptions, Leaf::CompileTime) {
+        Search::Found => RuntimeShape::CompileTimeOnly,
+        Search::Unknown => RuntimeShape::LimitExceeded,
+        Search::Absent => RuntimeShape::Representable,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum Leaf {
+    #[default]
+    CompileTime,
+    Root,
+    GatedPrimitive,
+}
+
+impl Leaf {
+    fn matches<'db>(self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+        match self {
+            Self::CompileTime => ty.is_core_compile_time_root(db) ||
+                matches!(ty.base_ty(db).data(db), TyData::TyBase(TyBase::TypeVal(_))),
+            Self::Root => super::is_restricted_root_provider_ty(db, ty),
+            Self::GatedPrimitive => matches!(ty.base_ty(db).data(db),
+                TyData::TyBase(TyBase::Prim(prim)) if super::active_gated_prim_spec(db, *prim).is_some()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(super) enum Search { Found, Absent, Unknown }
+
+#[salsa::tracked(returns(copy), cycle_initial = structural_cycle)]
+pub(super) fn structural_search<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    assumptions: PredicateListId<'db>,
+    leaf: Leaf,
+) -> Search {
+    let mut scan = StructuralScan { leaf, ..Default::default() };
+    match scan.scan_type(db, ty, assumptions) {
+        ScanOutcome::Found => Search::Found,
+        ScanOutcome::NotFound { .. } if scan.budget_exceeded => Search::Unknown,
+        ScanOutcome::NotFound { .. } => Search::Absent,
     }
 }
 
@@ -319,13 +353,14 @@ enum ScanOutcome {
 // constructors can only propagate leaves from its held arguments. Check
 // the finite graph of field templates once, without expanding substitutions.
 // Projections, computed types and applied parameters need the full scan.
-fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> bool {
+fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>, leaf: Leaf) -> bool {
     let mut pending = vec![TyId::adt(db, root)];
     let mut seen = FxHashSet::default();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;
         }
+        if leaf.matches(db, ty) { return false; }
         let (base, args) = ty.decompose_ty_app(db);
         match base.data(db) {
             TyData::TyBase(TyBase::Adt(adt)) => {
@@ -350,7 +385,8 @@ fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>
 }
 
 #[derive(Default)]
-struct CompileTimeScan<'db> {
+struct StructuralScan<'db> {
+    leaf: Leaf,
     budget_exceeded: bool,
     structural: FxHashMap<AdtDef<'db>, bool>,
     total_expansions: usize,
@@ -362,8 +398,8 @@ struct CompileTimeScan<'db> {
     seen: FxHashSet<TyId<'db>>,
 }
 
-impl<'db> CompileTimeScan<'db> {
-    fn scan_compile_time_only(
+impl<'db> StructuralScan<'db> {
+    fn scan_type(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
@@ -401,15 +437,15 @@ impl<'db> CompileTimeScan<'db> {
         assumptions: PredicateListId<'db>,
     ) -> ScanOutcome {
         use ScanOutcome::*;
-        if ty.is_type_val(db).is_some() || ty.is_core_compile_time_root(db) {
+        if self.leaf.matches(db, ty) {
             return Found;
         }
         if let Some((_, target)) = ty.as_capability(db) {
-            return self.scan_compile_time_only(db, target, assumptions);
+            return self.scan_type(db, target, assumptions);
         }
         let mut truncated = false;
         let mut visit =
-            |scan: &mut Self, child| match scan.scan_compile_time_only(db, child, assumptions) {
+            |scan: &mut Self, child| match scan.scan_type(db, child, assumptions) {
                 Found => true,
                 NotFound {
                     truncated: child_truncated,
@@ -420,7 +456,7 @@ impl<'db> CompileTimeScan<'db> {
             };
         let (base, args) = ty.decompose_ty_app(db);
         let found = match base.data(db) {
-            TyData::TyBase(TyBase::TypeVal(_)) => true,
+            TyData::TyBase(TyBase::TypeVal(_)) => false,
             TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => args
                 .iter()
                 .any(|&arg| !arg.is_const_ty(db) && visit(self, arg)),
@@ -450,7 +486,7 @@ impl<'db> CompileTimeScan<'db> {
                     && *self
                         .structural
                         .entry(*adt)
-                        .or_insert_with(|| has_only_structural_fields(db, *adt))
+                        .or_insert_with(|| has_only_structural_fields(db, *adt, self.leaf))
                 {
                     return NotFound { truncated };
                 }
@@ -510,13 +546,14 @@ impl<'db> CompileTimeScan<'db> {
     }
 }
 
-fn runtime_shape_cycle_initial<'db>(
+fn structural_cycle<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: TyId<'db>,
     _: PredicateListId<'db>,
-) -> RuntimeShape {
-    RuntimeShape::LimitExceeded
+    _: Leaf,
+) -> Search {
+    Search::Unknown
 }
 
 impl<'db> AdtDef<'db> {
@@ -1137,9 +1174,9 @@ struct R<A, B, C, D> {
         );
         let (module, _) = db.top_mod(file);
         let root = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
-        let mut scan = CompileTimeScan::default();
+        let mut scan = StructuralScan::default();
         assert!(matches!(
-            scan.scan_compile_time_only(&db, root, PredicateListId::new(&db, vec![])),
+            scan.scan_type(&db, root, PredicateListId::new(&db, vec![])),
             ScanOutcome::NotFound { truncated: false }
         ));
         assert!(!scan.budget_exceeded);
