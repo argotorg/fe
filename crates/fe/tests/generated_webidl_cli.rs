@@ -30,11 +30,8 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 }
 
 fn run_fe(args: &[&str], expected_code: i32) -> String {
-    let mut cmd = Command::new("timeout");
-    cmd.arg("120")
-        .arg(env!("CARGO_BIN_EXE_fe"))
-        .args(args)
-        .env("NO_COLOR", "1");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fe"));
+    cmd.args(args).env("NO_COLOR", "1");
     let out = cmd.output().expect("run fe binary");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
