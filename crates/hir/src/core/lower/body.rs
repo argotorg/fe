@@ -63,6 +63,37 @@ impl<'db> Body<'db> {
         ctxt.build(None, expr, BodyKind::Anonymous)
     }
 
+    /// A body for a call expression written in type position (`Tree(u256, 3)`).
+    pub(super) fn lower_call_type(
+        f_ctxt: &mut FileLowerCtxt<'db>,
+        call_ty: &ast::CallType,
+    ) -> Self {
+        let id = f_ctxt.joined_id(TrackedItemVariant::NamelessBody);
+        let mut ctxt = BodyCtxt::new(f_ctxt, id);
+        let callee_path = call_ty
+            .callee()
+            .and_then(|callee| callee.path())
+            .map(|path| PathId::lower_ast(ctxt.f_ctxt, path));
+        let callee_origin = call_ty.callee().map_or_else(
+            || HirOrigin::Expanded(SyntaxNodePtr::new(call_ty.syntax())),
+            |callee| HirOrigin::Expanded(SyntaxNodePtr::new(callee.syntax())),
+        );
+        let callee = ctxt.push_expr(Expr::Path(callee_path.into()), callee_origin);
+        let args = call_ty
+            .args()
+            .map(|args| {
+                args.into_iter()
+                    .map(|arg| crate::core::hir_def::CallArg::lower_ast(&mut ctxt, arg))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let expr = ctxt.push_expr(
+            Expr::Call(callee, args),
+            HirOrigin::Expanded(SyntaxNodePtr::new(call_ty.syntax())),
+        );
+        ctxt.build(None, expr, BodyKind::Anonymous)
+    }
+
     /// A body that binds `params`, if it has any.
     pub(super) fn lower_ast_with_variant(
         f_ctxt: &mut FileLowerCtxt<'db>,
@@ -88,17 +119,30 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) conds: NodeStore<CondId, Partial<Cond>>,
     pub(super) pats: NodeStore<PatId, Partial<Pat<'db>>>,
     pub(super) source_map: BodySourceMap,
+    pub(super) expr_quote_origins: Vec<(ExprId, crate::hir_def::QuotedPathOrigin<'db>)>,
 }
 
 impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     pub(super) fn push_expr(&mut self, expr: Expr<'db>, origin: HirOrigin<ast::Expr>) -> ExprId {
+        let is_method_call = matches!(expr, Expr::MethodCall(..));
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Present(expr));
         self.source_map.expr_map.insert(expr_id, origin);
+        if is_method_call && let Some(origin) = self.f_ctxt.active_quote_origin() {
+            self.expr_quote_origins.push((expr_id, origin));
+        }
 
         expr_id
     }
 
     pub(super) fn push_invalid_expr(&mut self, origin: HirOrigin<ast::Expr>) -> ExprId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Absent);
         self.source_map.expr_map.insert(expr_id, origin);
 
@@ -120,6 +164,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn push_stmt(&mut self, stmt: Stmt<'db>, origin: HirOrigin<ast::Stmt>) -> StmtId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let stmt_id = self.stmts.push(Partial::Present(stmt));
         self.source_map.stmt_map.insert(stmt_id, origin);
 
@@ -127,6 +175,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn push_pat(&mut self, pat: Pat<'db>, origin: HirOrigin<ast::Pat>) -> PatId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let pat_id = self.pats.push(Partial::Present(pat));
         self.source_map.pat_map.insert(pat_id, origin);
         pat_id
@@ -244,6 +296,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             conds: NodeStore::new(),
             pats: NodeStore::new(),
             source_map: BodySourceMap::default(),
+            expr_quote_origins: Vec::new(),
         }
     }
 
@@ -253,7 +306,11 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         body_expr: ExprId,
         body_kind: BodyKind,
     ) -> Body<'db> {
-        let origin = ast.map_or(HirOrigin::None, HirOrigin::raw);
+        let origin = match (self.f_ctxt.generated_origin, ast) {
+            (Some(ptr), _) => HirOrigin::Expanded(ptr),
+            (None, Some(ast)) => HirOrigin::raw(ast),
+            (None, None) => HirOrigin::None,
+        };
         let body = Body::new(
             self.f_ctxt.db(),
             self.id,
@@ -266,6 +323,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             self.f_ctxt.top_mod(),
             self.f_ctxt.lazy_func(),
             self.source_map,
+            self.expr_quote_origins,
             origin,
         );
 

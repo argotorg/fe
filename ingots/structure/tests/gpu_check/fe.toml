@@ -1,0 +1,7 @@
+[ingot]
+name = "structure_tests_gpu_check"
+version = "0.1.0"
+target = "gpu"
+
+[dependencies]
+structure = { path = "../.." }

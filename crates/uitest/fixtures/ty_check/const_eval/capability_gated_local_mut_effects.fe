@@ -1,0 +1,179 @@
+use core::ops::Drop
+
+struct Counter {
+    value: u256,
+}
+
+trait Accum {
+    fn add(mut self, _ n: u256)
+    fn get(self) -> u256
+}
+
+struct Sum {
+    total: u256,
+}
+
+impl Accum for Sum {
+    fn add(mut self, _ n: u256) {
+        self.total += n
+    }
+
+    fn get(self) -> u256 {
+        self.total
+    }
+}
+
+fn bump_counter(_ n: u256) uses (c: mut Counter) {
+    c.value += n
+}
+
+fn read_counter() -> u256 uses (c: Counter) {
+    c.value
+}
+
+fn run_counter() -> u256 {
+    var c = Counter { value: 10 }
+    with (c) {
+        bump_counter(32)
+        read_counter()
+    }
+}
+
+const RUN_COUNTER: u256 = run_counter()
+
+const DIRECT_COUNTER: u256 = {
+    var c = Counter { value: 5 }
+    with (c) {
+        bump_counter(7)
+        read_counter()
+    }
+}
+
+fn accum_twice(_ a: u256, _ b: u256) -> u256 uses (acc: mut Accum) {
+    acc.add(a)
+    acc.add(b)
+    acc.get()
+}
+
+fn run_trait_accum() -> u256 {
+    var s = Sum { total: 1 }
+    with (Accum = s) {
+        accum_twice(20, 21)
+    }
+}
+
+const TRAIT_ACCUM: u256 = run_trait_accum()
+
+fn inner_step(_ d: u256) uses (c: mut Counter) {
+    c.value += d
+}
+
+fn outer_step(_ d: u256) -> u256 uses (c: mut Counter) {
+    inner_step(d)
+    inner_step(1)
+    read_counter()
+}
+
+const TRANSITIVE_COUNTER: u256 = {
+    var c = Counter { value: 30 }
+    with (c) {
+        outer_step(11)
+    }
+}
+
+struct Pair {
+    a: u256,
+    b: u256,
+}
+
+fn snapshot_and_bump() -> (u256, u256) uses (acc: mut u256) {
+    let before = acc
+    acc = acc + 5
+    (before, acc)
+}
+
+fn add_to_acc(_ x: u256) uses (acc: mut u256) {
+    acc = acc + x
+}
+
+fn mix_pair_and_array() -> u256 uses (acc: mut u256) {
+    let p = Pair { a: acc, b: acc + 1 }
+    let arr = [acc; 3]
+    acc = 99
+    p.a + p.b + arr[0] + arr[2] + acc
+}
+
+const SNAPSHOT_RESULT: (u256, u256) = {
+    var acc: u256 = 10
+    with (u256 = acc) {
+        snapshot_and_bump()
+    }
+}
+
+const ALIASED_VALUE_ARG: u256 = {
+    var acc: u256 = 10
+    with (u256 = acc) {
+        add_to_acc(acc)
+        acc
+    }
+}
+
+const MIXED_READS: u256 = {
+    var acc: u256 = 10
+    with (u256 = acc) {
+        mix_pair_and_array()
+    }
+}
+
+static_assert(
+    RUN_COUNTER == 42
+        && DIRECT_COUNTER == 12
+        && TRAIT_ACCUM == 42
+        && TRANSITIVE_COUNTER == 42
+        && SNAPSHOT_RESULT.0 == 10
+        && SNAPSHOT_RESULT.1 == 15
+        && ALIASED_VALUE_ARG == 20
+        && MIXED_READS == 140
+)
+
+const BAD_MISSING: u256 = {
+    bump_counter(1)
+    0
+}
+
+struct Token {
+    id: u256,
+}
+
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+fn drop_inside_mut() -> u256 uses (c: mut Counter) {
+    let t = Token { id: 1 }
+    c.value += t.id
+    c.value
+}
+
+const BAD_DROP: u256 = {
+    var c = Counter { value: 0 }
+    with (c) {
+        drop_inside_mut()
+    }
+}
+
+extern {
+    fn host_tick() -> u256
+}
+
+fn host_inside_mut() -> u256 uses (c: mut Counter) {
+    c.value += unsafe { host_tick() }
+    c.value
+}
+
+const BAD_EXTERN: u256 = {
+    var c = Counter { value: 0 }
+    with (c) {
+        host_inside_mut()
+    }
+}

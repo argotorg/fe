@@ -1,0 +1,22 @@
+fn id<T>(_ x: own T) -> T {
+    x
+}
+
+fn runtime_holds_type() -> u256 {
+    let t: Type = u256
+    let _u = id(t)
+    7
+}
+
+msg M {
+    #[selector = 0x01000001]
+    Check -> u256,
+}
+
+pub contract C {
+    recv M {
+        Check -> u256 {
+            runtime_holds_type()
+        }
+    }
+}

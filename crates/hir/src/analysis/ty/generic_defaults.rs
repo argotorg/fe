@@ -396,6 +396,36 @@ pub(crate) fn check_argument<'db>(
     Ok(arg)
 }
 
+fn check_argument_with_kind_unifier<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arg: TyId<'db>,
+    declared_kind: &Kind<'db>,
+    kind_map: &[(super::ty_def::KindParam<'db>, Kind<'db>)],
+    kind_unifier: &mut super::ty_def::KindUnifier<'db>,
+    expected: Option<TyId<'db>>,
+    evaluate: bool,
+) -> Result<TyId<'db>, ArgumentFailure<'db>> {
+    if let Some(cause) = arg.invalid_cause(db) {
+        return Err(ArgumentFailure::Forwarded(cause));
+    }
+    let arg = arg.check_argument_const(db, expected, evaluate)?;
+    // Only a formal declared directly as `shape` enables tuple-to-shape
+    // conversion; inferring `K = shape` through another argument must not.
+    let arg = tuple_as_shape(db, declared_kind, arg);
+    let expected_kind = declared_kind.subst_kind_params(kind_map);
+    if kind_unifier.unify(&expected_kind, arg.kind(db)).is_err() {
+        let resolved_expected = kind_unifier.resolve(&expected_kind);
+        return Err(ArgumentFailure::Local(InvalidCause::KindMismatch {
+            expected: Some(resolved_expected),
+            given: arg,
+        }));
+    }
+    if let Some(cause) = first_invalid_ty_cause(db, arg) {
+        return Err(ArgumentFailure::Forwarded(cause));
+    }
+    Ok(arg)
+}
+
 pub(crate) fn const_parameter_expectation<'db>(
     db: &'db dyn HirAnalysisDb,
     formal: TyId<'db>,
@@ -468,6 +498,36 @@ impl<'db> GenericParamTypeSet<'db> {
                 diagnostic_owner: None,
             });
         }
+        let mut kind_unifier = super::ty_def::KindUnifier::default();
+        let mut owner_kps = super::ty_lower::owner_kind_params(db, owner);
+        if let Some(parent_owner) = owner.parent(db) {
+            for kp in super::ty_lower::owner_kind_params(db, parent_owner) {
+                if !owner_kps.contains(&kp) {
+                    owner_kps.push(kp);
+                }
+            }
+        }
+        let kind_map: Vec<(super::ty_def::KindParam<'db>, Kind<'db>)> = owner_kps
+            .into_iter()
+            .map(|kp| (kp, kind_unifier.fresh_var()))
+            .collect();
+        if !kind_map.is_empty() {
+            for (&formal, &arg) in params.iter().zip(implicit.iter()) {
+                let expected_kind = formal.kind(db).subst_kind_params(&kind_map);
+                if kind_unifier.unify(&expected_kind, arg.kind(db)).is_err() {
+                    return Err(GenericArgError {
+                        index: 0,
+                        from_default: false,
+                        origin: ArgumentFailureOrigin::Application,
+                        cause: InvalidCause::KindMismatch {
+                            expected: Some(kind_unifier.resolve(&expected_kind)),
+                            given: arg,
+                        },
+                        diagnostic_owner: None,
+                    });
+                }
+            }
+        }
         let mut args = implicit.to_vec();
         let completion: Result<(), GenericArgError<'db>> = (|| {
             for (source_param_idx, &formal) in params.iter().skip(offset).enumerate() {
@@ -497,16 +557,43 @@ impl<'db> GenericParamTypeSet<'db> {
                 // Deferred metadata and omitted defaults stay unevaluated.
                 let evaluate = application.evaluates()
                     || (!from_default && !arg.preserves_const_arg_metadata(db));
-                let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
-                    |failure| GenericArgError {
-                        index: source_param_idx,
-                        from_default,
-                        origin: failure.origin(),
-                        cause: failure.into_cause(),
-                        diagnostic_owner: None,
-                    },
-                )?;
+                let arg = check_argument_with_kind_unifier(
+                    db,
+                    arg,
+                    formal.kind(db),
+                    &kind_map,
+                    &mut kind_unifier,
+                    expected,
+                    evaluate,
+                )
+                .map_err(|failure| GenericArgError {
+                    index: source_param_idx,
+                    from_default,
+                    origin: failure.origin(),
+                    cause: failure.into_cause(),
+                    diagnostic_owner: None,
+                })?;
                 args.push(arg);
+            }
+            if !kind_map.is_empty() && args.len() == params.len() {
+                for (_, kv) in &kind_map {
+                    if kind_unifier.resolve(kv).contains_kind_var() {
+                        let given = args
+                            .last()
+                            .copied()
+                            .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other));
+                        return Err(GenericArgError {
+                            index: args.len().saturating_sub(offset + 1),
+                            from_default: false,
+                            origin: ArgumentFailureOrigin::Application,
+                            cause: InvalidCause::KindMismatch {
+                                expected: Some(kind_unifier.resolve(kv)),
+                                given,
+                            },
+                            diagnostic_owner: None,
+                        });
+                    }
+                }
             }
             Ok(())
         })();

@@ -1,0 +1,217 @@
+//! Container laws (see `structure::container`), checked at `RPow<Pair, 3>`,
+//! `LPow<Pair, 3>`, `Bush<1>` and `Comp<Pair, Pair>` with small F17 data. The
+//! helpers are generic in the container, so each law is stated once.
+
+use core::Functor
+use structure::{F17, Field, Pair, Par1, Comp, RPow, LPow, Bush}
+use structure::{Container, Index, Shape, MapUnder, Sum}
+use structure::{iota, from_array, to_array, ramp, same, from_u64s}
+use structure::fft::mul_pair
+use structure::blocks::{comp_wrap}
+
+fn add3(_ x: own F17) -> F17 { x + F17::from_u64(3) }
+fn dbl(_ x: own F17) -> F17 { x + x }
+fn dbl_after_add3(_ x: own F17) -> F17 { dbl(add3(x)) }
+fn ident(_ x: own F17) -> F17 { x }
+fn index_to_f17(_ i: own usize) -> F17 {
+    let v: u64 = i.downcast().unwrap()
+    F17::from_u64(v)
+}
+
+// ---------------------------------------------------------------- map
+fn map_identity<S: * -> * + Container + Index, const N: usize>() -> bool {
+    let xs: [F17; N] = ramp<F17, N>()
+    let ys: [F17; N] = to_array<S, F17, N>(S::map(from_array<S, F17, N>(xs), ident))
+    same(xs, ys)
+}
+/// `map(x, h)[k] = h(x[k])` and `map(map(x, h1), h2) = map(x, h2 . h1)`.
+fn map_pointwise_and_composition<S: * -> * + Container + Index, const N: usize>() -> bool {
+    let xs: [F17; N] = ramp<F17, N>()
+    var want: [F17; N] = xs
+    for k in 0..N { want[k] = add3(xs[k]) }
+    let once: [F17; N] = to_array<S, F17, N>(S::map(from_array<S, F17, N>(xs), add3))
+    let twice: [F17; N] = to_array<S, F17, N>(S::map(S::map(from_array<S, F17, N>(xs), add3), dbl))
+    let fused: [F17; N] = to_array<S, F17, N>(S::map(from_array<S, F17, N>(xs), dbl_after_add3))
+    same(once, want) && same(twice, fused)
+}
+
+#[test]
+fn map_identity_rpow3() { assert(map_identity<RPow<Pair, 3>, 8>()) }
+#[test]
+fn map_identity_bush1() { assert(map_identity<Bush<1>, 4>()) }
+#[test]
+fn map_composition_rpow3() { assert(map_pointwise_and_composition<RPow<Pair, 3>, 8>()) }
+#[test]
+fn map_composition_bush1() { assert(map_pointwise_and_composition<Bush<1>, 4>()) }
+
+// ---------------------------------------------------------------- map_under
+fn pair_add3(_ p: own Pair<F17>) -> Pair<F17> { Pair::map(p, add3) }
+
+/// `map_under(x, h) = map(x, |fa| F::map(fa, h))` at one level, against the
+/// hand-written nested `map`; and `map` of the composition is `map_under`.
+#[test]
+fn map_under_law() {
+    let xs: [F17; 4] = ramp<F17, 4>()
+    let x1 = from_array<Comp<Pair, Pair>, F17, 4>(xs)
+    let x2 = from_array<Comp<Pair, Pair>, F17, 4>(xs)
+    let x3 = from_array<Comp<Pair, Pair>, F17, 4>(xs)
+    let a: [F17; 4] = to_array<Comp<Pair, Pair>, F17, 4>(comp_wrap<Pair, Pair, F17>(Pair::map_under<Pair>(x1.inner, add3)))
+    let b: [F17; 4] = to_array<Comp<Pair, Pair>, F17, 4>(comp_wrap<Pair, Pair, F17>(Pair::map(x2.inner, pair_add3)))
+    let c: [F17; 4] = to_array<Comp<Pair, Pair>, F17, 4>(<Comp<Pair, Pair> as Functor>::map(x3, add3))
+    assert(same(a, b))
+    assert(same(a, c))
+    assert(a[0].v == 4 && a[1].v == 5 && a[2].v == 6 && a[3].v == 7)
+}
+
+// ---------------------------------------------------------------- zip, repeat
+/// `zip(x, y)[k] = (x[k], y[k])` and `unzip(zip(x, y)) = (x, y)`.
+fn zip_laws<S: * -> * + Container + Index, const N: usize>() -> bool {
+    let xs: [F17; N] = ramp<F17, N>()
+    var ys: [F17; N] = xs
+    for k in 0..N {
+        let v: u64 = k.downcast().unwrap()
+        ys[k] = F17::from_u64(10 + 2 * v)
+    }
+    let z = S::zip(from_array<S, F17, N>(xs), from_array<S, F17, N>(ys))
+    let products: [F17; N] = to_array<S, F17, N>(S::map(z, mul_pair<F17>))
+    var want: [F17; N] = xs
+    for k in 0..N { want[k] = xs[k] * ys[k] }
+    let (a, b) = S::unzip(S::zip(from_array<S, F17, N>(xs), from_array<S, F17, N>(ys)))
+    same(products, want) && same(to_array<S, F17, N>(a), xs) && same(to_array<S, F17, N>(b), ys)
+}
+#[test]
+fn zip_unzip_rpow3() { assert(zip_laws<RPow<Pair, 3>, 8>()) }
+#[test]
+fn zip_unzip_bush1() { assert(zip_laws<Bush<1>, 4>()) }
+
+/// `repeat(a)[k] = a`.
+fn repeat_law<S: * -> * + Container + Index, const N: usize>() -> bool {
+    let a = F17::from_u64(7)
+    let got: [F17; N] = to_array<S, F17, N>(S::repeat(a))
+    var ok = true
+    for k in 0..N { if !(got[k] == a) { ok = false } }
+    ok
+}
+#[test]
+fn repeat_rpow3() { assert(repeat_law<RPow<Pair, 3>, 8>()) }
+#[test]
+fn repeat_bush1() { assert(repeat_law<Bush<1>, 4>()) }
+
+// ---------------------------------------------------------------- transpose
+fn pair_of_index(_ i: own usize) -> Pair<F17> {
+    let v: u64 = i.downcast().unwrap()
+    Pair { a: F17::from_u64(v + 1), b: F17::from_u64(v + 11) }
+}
+/// `at(at(transpose(x), j), i) = at(at(x, i), j)` with `x[i] = (i + 1, i + 11)`
+/// and `G = Pair`: the first component of the result is the array of first
+/// components, and the second the array of second components.
+fn transpose_law<S: * -> * + Container + Index, const N: usize>() -> bool {
+    let x: S<Pair<F17>> = S::map(iota<S>(), pair_of_index)
+    let y: Pair<S<F17>> = S::transpose<Pair, F17>(x)
+    let first: [F17; N] = to_array<S, F17, N>(y.a)
+    let second: [F17; N] = to_array<S, F17, N>(y.b)
+    var ok = true
+    for k in 0..N {
+        let v: u64 = k.downcast().unwrap()
+        if !(first[k] == F17::from_u64(v + 1)) { ok = false }
+        if !(second[k] == F17::from_u64(v + 11)) { ok = false }
+    }
+    ok
+}
+#[test]
+fn transpose_comp_pair_pair() { assert(transpose_law<Comp<Pair, Pair>, 4>()) }
+#[test]
+fn transpose_rpow3() { assert(transpose_law<RPow<Pair, 3>, 8>()) }
+#[test]
+fn transpose_bush1() { assert(transpose_law<Bush<1>, 4>()) }
+
+// ---------------------------------------------------------------- scan, iota, size, flat order
+/// `lscan<Sum>`: `y[k] = x[0] + ... + x[k - 1]` and `t = x[0] + ... + x[n - 1]`,
+/// against a running sum on the flat array.
+fn lscan_law<S: * -> * + Container + Index, const N: usize>() -> bool {
+    let xs: [F17; N] = ramp<F17, N>()
+    let (y, t) = S::lscan<Sum, F17>(from_array<S, F17, N>(xs))
+    let got: [F17; N] = to_array<S, F17, N>(y)
+    var acc = F17::zero()
+    var ok = true
+    for k in 0..N {
+        if !(got[k] == acc) { ok = false }
+        acc = acc + xs[k]
+    }
+    ok && t == acc
+}
+#[test]
+fn lscan_sum_rpow3() { assert(lscan_law<RPow<Pair, 3>, 8>()) }
+#[test]
+fn lscan_sum_bush1() { assert(lscan_law<Bush<1>, 4>()) }
+/// Literal values: the exclusive prefix sums of the ramp 1 .. n, and the total.
+fn lscan_values<S: * -> * + Container + Index, const N: usize>(_ want: [u64; N], _ total: u64) -> bool {
+    let (y, t) = S::lscan<Sum, F17>(from_array<S, F17, N>(ramp<F17, N>()))
+    let got: [F17; N] = to_array<S, F17, N>(y)
+    var ok = true
+    for k in 0..N { if !(got[k].v == want[k]) { ok = false } }
+    ok && t.v == total
+}
+/// Prefix sums of 1 .. 8 are 0 1 3 6 10 15 21 28 with total 36; modulo 17 they
+/// are 0 1 3 6 10 15 4 11 with total 2. For 1 .. 4: 0 1 3 6, total 10.
+#[test]
+fn lscan_sum_literal_rpow3() { assert(lscan_values<RPow<Pair, 3>, 8>([0, 1, 3, 6, 10, 15, 4, 11], 2)) }
+#[test]
+fn lscan_sum_literal_bush1() { assert(lscan_values<Bush<1>, 4>([0, 1, 3, 6], 10)) }
+
+fn iota_law<S: * -> * + Container + Index, const N: usize>() -> bool {
+    let got: [F17; N] = to_array<S, F17, N>(S::map(iota<S>(), index_to_f17))
+    var ok = true
+    for k in 0..N {
+        let v: u64 = k.downcast().unwrap()
+        if !(got[k].v == v) { ok = false }
+    }
+    ok
+}
+#[test]
+fn iota_rpow3() { assert(iota_law<RPow<Pair, 3>, 8>()) }
+#[test]
+fn iota_lpow3() { assert(iota_law<LPow<Pair, 3>, 8>()) }
+#[test]
+fn iota_bush1() { assert(iota_law<Bush<1>, 4>()) }
+
+fn size_of_shape<S: * -> * + Shape>() -> usize { S::SIZE }
+#[test]
+fn sizes() {
+    assert(size_of_shape<Par1>() == 1)
+    assert(size_of_shape<Pair>() == 2)
+    assert(size_of_shape<Comp<Pair, Pair>>() == 4)
+    assert(size_of_shape<RPow<Pair, 3>>() == 8)
+    assert(size_of_shape<LPow<Pair, 3>>() == 8)
+    assert(size_of_shape<Bush<1>>() == 4)
+    assert(size_of_shape<Bush<2>>() == 16)
+}
+
+/// Flat order is row-major with the outer container first.
+#[test]
+fn flat_order_is_row_major() {
+    let x: Comp<Pair, Pair, F17> = Comp { inner: Pair { a: Pair { a: F17::from_u64(1), b: F17::from_u64(2) }, b: Pair { a: F17::from_u64(3), b: F17::from_u64(4) } } }
+    let got: [F17; 4] = to_array<Comp<Pair, Pair>, F17, 4>(x)
+    assert(got[0].v == 1 && got[1].v == 2 && got[2].v == 3 && got[3].v == 4)
+}
+
+use structure::{RadixTree, Layer, stages}
+
+const fn stage_count<S: * -> * + RadixTree>() -> bool {
+    S::SIZE == 1 << S::STAGES
+}
+
+#[test]
+fn stage_count_law() {
+    assert(stage_count<Par1>())
+    assert(stage_count<Pair>())
+    assert(stage_count<LPow<Pair,4>>())
+    assert(stage_count<RPow<Pair,4>>())
+    assert(stage_count<Comp<Pair,Bush<2>>>())
+    assert(stage_count<Bush<4>>())
+    let layers: [Layer;16] = stages<Bush<4>>()
+    for i in 0..16 {
+        assert(layers[i].prefix == 1 << i)
+        assert(layers[i].suffix == 65536 >> i)
+    }
+}

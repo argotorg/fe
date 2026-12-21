@@ -1,0 +1,65 @@
+struct Leaf<T> {
+    val: T,
+}
+
+struct Node<L, R> {
+    left: L,
+    right: R,
+}
+
+trait Sum {
+    fn sum(self) -> u256
+}
+
+impl Sum for Leaf<u256> {
+    fn sum(self) -> u256 {
+        self.val
+    }
+}
+
+impl<L, R> Sum for Node<L, R>
+where
+    L: Sum,
+    R: Sum,
+{
+    fn sum(self) -> u256 {
+        self.left.sum() + self.right.sum()
+    }
+}
+
+fn tree(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        Leaf<t>
+    } else {
+        let sub = tree(t, n - 1)
+        Node<sub, sub>
+    }
+}
+
+fn sum_tree<T, const N: usize>(_ x: tree(T, N)) -> u256
+where
+    tree(T, N): Sum,
+{
+    x.sum()
+}
+
+fn bad_sum_bool() -> u256 {
+    sum_tree<bool, 1>(Node {
+        left: Leaf { val: true },
+        right: Leaf { val: false },
+    })
+}
+
+fn bad_eq<T, const N: usize, const M: usize>(_ x: tree(T, N)) -> tree(T, M) {
+    x
+}
+
+type Pick<const BIG: bool> = if BIG { u256 } else { u64 }
+
+fn pick_id<const BIG: bool>(_ x: Pick<BIG>) -> Pick<BIG> {
+    x
+}
+
+fn bad_pick() -> u64 {
+    pick_id<true>(1)
+}

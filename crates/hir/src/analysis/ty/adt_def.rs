@@ -83,7 +83,7 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
         return Pin::Pinned(space);
     }
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(PredicateListId::empty_list(db));
-    let may_apply = impls_for_trait_def(db, adt.ingot(db), pinned)
+    let may_apply = impls_for_trait_def(db, adt.ingot_view(db), pinned)
         .iter()
         .any(|implementor| {
             // A pin to another space is an error at the implementation.
@@ -229,7 +229,10 @@ fn holds<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, param: TyId<'db>) -> bo
         return true;
     }
     match ty.base_ty(db).data(db) {
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+        TyData::AssocTy(_)
+        | TyData::QualifiedTy(_)
+        | TyData::TypeEval(_)
+        | TyData::Invalid(super::ty_def::InvalidCause::DeferredTypeExpr) => true,
         TyData::TyBase(TyBase::Adt(adt)) => {
             let held = adt_field_params(db, *adt);
             ty.generic_args(db)
@@ -248,6 +251,293 @@ fn adt_field_params_cycle_initial<'db>(
     adt: AdtDef<'db>,
 ) -> Vec<bool> {
     vec![true; adt.params(db).len()]
+}
+
+/// Structural type predicate evaluated recursively across composite types and
+/// ADT fields (normalizing projected associated types in each ADT's scope).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StructuralTyPred {
+    CompileTimeOnly,
+    RootOnlyProvider,
+    U64,
+}
+
+impl StructuralTyPred {
+    fn matches_leaf<'db>(self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+        match self {
+            Self::CompileTimeOnly => {
+                ty.is_type_val(db).is_some()
+                    || ty.is_core_compile_time_root(db)
+                    || ty.is_core_meta_carrier(db)
+                    || matches!(ty.base_ty(db).data(db), TyData::TyBase(TyBase::TypeVal(_)))
+            }
+            Self::RootOnlyProvider => super::is_restricted_root_provider_ty(db, ty),
+            Self::U64 => matches!(
+                ty.base_ty(db).data(db),
+                TyData::TyBase(TyBase::Prim(PrimTy::U64))
+            ),
+        }
+    }
+}
+
+fn adt_assumptions<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> PredicateListId<'db> {
+    match adt.adt_ref(db) {
+        AdtRef::Struct(s) => crate::core::semantic::constraints_for(db, s.into()),
+        AdtRef::Enum(e) => crate::core::semantic::constraints_for(db, e.into()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WalkOutcome {
+    Found,
+    Absent {
+        /// Lowest index in `active` hit as a cycle during this subtree walk,
+        /// or `usize::MAX` if no active ancestor was hit.
+        min_cycle: usize,
+        /// True if this subtree walk hit `PROJECTION_DEPTH_LIMIT` or
+        /// `PROJECTION_WORK_LIMIT`.
+        truncated: bool,
+    },
+}
+
+impl WalkOutcome {
+    const CLEAN_ABSENT: Self = Self::Absent {
+        min_cycle: usize::MAX,
+        truncated: false,
+    };
+
+    const TRUNCATED_ABSENT: Self = Self::Absent {
+        min_cycle: usize::MAX,
+        truncated: true,
+    };
+}
+
+struct StructuralPredWalker<'db> {
+    db: &'db dyn HirAnalysisDb,
+    pred: StructuralTyPred,
+    active: Vec<TyId<'db>>,
+    /// Subtrees proved predicate-free without truncation and without depending
+    /// on any ancestor frame currently in `active`.
+    clean_false: rustc_hash::FxHashSet<TyId<'db>>,
+    work: usize,
+}
+
+impl<'db> StructuralPredWalker<'db> {
+    fn walk(&mut self, ty: TyId<'db>, depth: usize) -> WalkOutcome {
+        if self.clean_false.contains(&ty) {
+            return WalkOutcome::CLEAN_ABSENT;
+        }
+        if depth >= super::normalize::PROJECTION_DEPTH_LIMIT
+            || self.work >= super::normalize::PROJECTION_WORK_LIMIT
+        {
+            return WalkOutcome::TRUNCATED_ABSENT;
+        }
+        self.work += 1;
+        if self.pred.matches_leaf(self.db, ty) {
+            return WalkOutcome::Found;
+        }
+        if let Some((_, target)) = ty.as_capability(self.db) {
+            let outcome = self.walk(target, depth + 1);
+            if let WalkOutcome::Absent {
+                min_cycle,
+                truncated,
+            } = outcome
+                && !truncated
+                && min_cycle >= self.active.len()
+            {
+                self.clean_false.insert(ty);
+            }
+            return outcome;
+        }
+        let (base, args) = ty.decompose_ty_app(self.db);
+        match base.data(self.db) {
+            TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => {
+                let mut min_cycle = usize::MAX;
+                let mut truncated = false;
+                for &arg in args {
+                    if arg.is_const_ty(self.db) {
+                        continue;
+                    }
+                    match self.walk(arg, depth + 1) {
+                        WalkOutcome::Found => return WalkOutcome::Found,
+                        WalkOutcome::Absent {
+                            min_cycle: child_cycle,
+                            truncated: child_truncated,
+                        } => {
+                            min_cycle = min_cycle.min(child_cycle);
+                            truncated |= child_truncated;
+                        }
+                    }
+                }
+                if !truncated && min_cycle >= self.active.len() {
+                    self.clean_false.insert(ty);
+                }
+                WalkOutcome::Absent {
+                    min_cycle,
+                    truncated,
+                }
+            }
+            TyData::TyBase(TyBase::Closure(closure)) => {
+                let mut min_cycle = usize::MAX;
+                let mut truncated = false;
+                for &cap in closure.captures(self.db) {
+                    match self.walk(cap, depth + 1) {
+                        WalkOutcome::Found => return WalkOutcome::Found,
+                        WalkOutcome::Absent {
+                            min_cycle: child_cycle,
+                            truncated: child_truncated,
+                        } => {
+                            min_cycle = min_cycle.min(child_cycle);
+                            truncated |= child_truncated;
+                        }
+                    }
+                }
+                if !truncated && min_cycle >= self.active.len() {
+                    self.clean_false.insert(ty);
+                }
+                WalkOutcome::Absent {
+                    min_cycle,
+                    truncated,
+                }
+            }
+            TyData::TyBase(TyBase::Adt(adt)) => {
+                if let Some(pos) = self.active.iter().position(|&t| t == ty) {
+                    return WalkOutcome::Absent {
+                        min_cycle: pos,
+                        truncated: false,
+                    };
+                }
+                let held = adt_field_params(self.db, *adt);
+                let mut min_cycle = usize::MAX;
+                let mut truncated = false;
+                for (idx, &arg) in args.iter().enumerate() {
+                    if !held.get(idx).copied().unwrap_or(true) || arg.is_const_ty(self.db) {
+                        continue;
+                    }
+                    match self.walk(arg, depth + 1) {
+                        WalkOutcome::Found => return WalkOutcome::Found,
+                        WalkOutcome::Absent {
+                            min_cycle: child_cycle,
+                            truncated: child_truncated,
+                        } => {
+                            min_cycle = min_cycle.min(child_cycle);
+                            truncated |= child_truncated;
+                        }
+                    }
+                }
+                let my_pos = self.active.len();
+                self.active.push(ty);
+                let scope = adt.scope(self.db);
+                let assumptions = adt_assumptions(self.db, *adt);
+                let can_instantiate = !args.is_empty() && args.len() == adt.params(self.db).len();
+                let mut found = false;
+                'fields: for variant in adt.fields(self.db) {
+                    for field in variant.iter_types(self.db) {
+                        if self.work >= super::normalize::PROJECTION_WORK_LIMIT {
+                            truncated = true;
+                            break 'fields;
+                        }
+                        let raw = *field.skip_binder();
+                        let field_ty = if can_instantiate
+                            && !matches!(raw.data(self.db), TyData::TyParam(_))
+                            && (raw.has_projection(self.db) || raw.has_param(self.db))
+                        {
+                            field.instantiate(self.db, args)
+                        } else {
+                            raw
+                        };
+                        let normalized = if field_ty.has_projection(self.db) {
+                            super::normalize::normalize_ty(self.db, field_ty, scope, assumptions)
+                        } else {
+                            field_ty
+                        };
+                        match self.walk(normalized, depth + 1) {
+                            WalkOutcome::Found => {
+                                found = true;
+                                break 'fields;
+                            }
+                            WalkOutcome::Absent {
+                                min_cycle: child_cycle,
+                                truncated: child_truncated,
+                            } => {
+                                min_cycle = min_cycle.min(child_cycle);
+                                truncated |= child_truncated;
+                            }
+                        }
+                    }
+                }
+                self.active.pop();
+                if found {
+                    return WalkOutcome::Found;
+                }
+                if !truncated && min_cycle >= my_pos {
+                    self.clean_false.insert(ty);
+                    WalkOutcome::CLEAN_ABSENT
+                } else {
+                    WalkOutcome::Absent {
+                        min_cycle,
+                        truncated,
+                    }
+                }
+            }
+            _ => {
+                self.clean_false.insert(ty);
+                WalkOutcome::CLEAN_ABSENT
+            }
+        }
+    }
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = ty_contains_structural_pred_cycle_initial)]
+fn ty_contains_structural_pred<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    pred: StructuralTyPred,
+) -> bool {
+    let mut walker = StructuralPredWalker {
+        db,
+        pred,
+        active: Vec::new(),
+        clean_false: rustc_hash::FxHashSet::default(),
+        work: 0,
+    };
+    matches!(walker.walk(ty, 0), WalkOutcome::Found)
+}
+
+fn ty_contains_structural_pred_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: TyId<'db>,
+    _: StructuralTyPred,
+) -> bool {
+    false
+}
+
+/// Whether `ty` is or structurally holds a compile-time-only type (such as
+/// `Type`), which cannot appear in runtime data structures, ABI/storage
+/// layout, or runtime codegen.
+pub(crate) fn ty_contains_compile_time_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    ty_contains_structural_pred(db, ty, StructuralTyPred::CompileTimeOnly)
+}
+
+/// Whether `ty` is or structurally holds a restricted target root provider type
+/// (`std::{native,wasm,gpu}::Host`, or `std::evm::effects::Evm` on non-EVM
+/// targets), which cannot appear in non-effect value, parameter, return, or
+/// field positions.
+pub(crate) fn ty_contains_root_only_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    ty_contains_structural_pred(db, ty, StructuralTyPred::RootOnlyProvider)
+}
+
+/// Whether `ty` is or structurally holds `u64` (used for `Target::Gpu` bare
+/// `u64` gating).
+pub(crate) fn ty_contains_u64<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    ty_contains_structural_pred(db, ty, StructuralTyPred::U64)
 }
 
 impl<'db> AdtDef<'db> {
@@ -318,6 +608,13 @@ impl<'db> AdtDef<'db> {
         match self.adt_ref(db) {
             AdtRef::Enum(e) => e.top_mod(db).ingot(db),
             AdtRef::Struct(s) => s.top_mod(db).ingot(db),
+        }
+    }
+
+    pub(crate) fn ingot_view(self, db: &'db dyn HirAnalysisDb) -> crate::hir_def::IngotView<'db> {
+        match self.adt_ref(db) {
+            AdtRef::Enum(e) => e.top_mod(db).ingot_view(db),
+            AdtRef::Struct(s) => s.top_mod(db).ingot_view(db),
         }
     }
 

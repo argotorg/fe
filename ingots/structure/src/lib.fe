@@ -1,0 +1,32 @@
+//! Containers, scan and the number-theoretic transform.
+//!
+//! The library expresses "Generic Functional Parallel Algorithms: Scan and
+//! FFT" (ICFP 2017). Containers are representable functors built from `Par1`,
+//! `Pair`, `Prod`, and `Comp`; `RPow`, `LPow`, and `Bush` are computed from
+//! them by recursive type functions.
+
+pub use field::{self, Field, NttField, pow_size, pow_by, Exponent}
+#[cfg(target = "native")]
+pub use field64::{self, Fp, F17, BabyBear, pow, from_u64s}
+#[cfg(target = "wasm")]
+pub use field64::{self, Fp, F17, BabyBear, pow, from_u64s}
+#[cfg(target = "evm")]
+pub use field64::{self, Fp, F17, BabyBear, pow, from_u64s}
+pub use field32::{self, Fp16, Mont31, MulWide32, LimbMul32, WideningMul, mul_wide_u32, F17U32, BabyBear31, babybear_root}
+#[cfg(target = "native")]
+pub use field32::NativeMul32
+#[cfg(target = "wasm")]
+pub use field32::NativeMul32
+#[cfg(target = "evm")]
+pub use field32::NativeMul32
+pub use monoid::{self, Monoid, Sum, Product, Count}
+pub use blocks::{self, Par1, Pair, Prod, Comp, Ap}
+pub use shapes::{self, RPow, LPow, Bush}
+pub use container::{self, Shape, MapUnder, Zip, Repeat, Transpose, LScan, Container, Index}
+pub use fft::{self, CircuitFft, Fft, powers, inverse, negacyclic_mul}
+pub use circuit::{self, TraceStep, Wire}
+pub use flat::{self, iota, from_array, to_array, dft, negacyclic_direct, same, ramp, from_reps, check_shape, check_shape_expected}
+pub use schedule::{self, PairRecord, Schedule, fft_schedule, lower_schedule}
+pub use stage::{self, RadixTree, Layer, stages, phase, destinations}
+pub use exchange::{self}
+pub use byrepr::{self, ByRepr, NoOut}

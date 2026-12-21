@@ -1,0 +1,604 @@
+use super::marker::Copy
+use super::meta::{Code, Expr, Ident}
+use super::ops::Eq
+
+struct Private {}
+impl Copy for Private {}
+
+/// Internal seal preventing external types from implementing compile-time
+/// capability traits.
+pub(ingot) trait CtfeCapabilitySeal {}
+
+/// Sealed compile-time root capability provider supplied to `const ... uses (...)`
+/// items. Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct CompileTime {
+    unsafe seal: Private,
+}
+
+impl Copy for CompileTime {}
+impl CtfeCapabilitySeal for CompileTime {}
+
+/// A distinct field identity belonging to a record, tuple, or enum variant
+/// payload, retaining its owner provenance and field ordinal.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Field {
+    unsafe seal: Private,
+}
+
+impl Copy for Field {}
+
+/// A distinct variant identity belonging to an enum type, retaining its enum
+/// provenance and variant ordinal.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Variant {
+    unsafe seal: Private,
+}
+
+impl Copy for Variant {}
+
+/// A distinct normal attribute entry (`#[...]`) attached to a visible type,
+/// field, or enum variant, in declaration order (`///` doc comments excluded).
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Attr {
+    unsafe seal: Private,
+}
+
+impl Copy for Attr {}
+
+/// Classification of an attribute value (`#[a = v]`) or argument value
+/// (`#[a(k = v)]` / `#[a(v)]`). Expression arguments (`#[a(1 + 2)]`) are
+/// reported as `Opaque` without exposing raw source text.
+pub enum AttrValueKind {
+    None,
+    Ident,
+    Int,
+    Bool,
+    Str,
+    Opaque,
+}
+
+impl Copy for AttrValueKind {}
+
+impl AttrValueKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            AttrValueKind::None => 0,
+            AttrValueKind::Ident => 1,
+            AttrValueKind::Int => 2,
+            AttrValueKind::Bool => 3,
+            AttrValueKind::Str => 4,
+            AttrValueKind::Opaque => 5,
+        }
+    }
+}
+
+impl Eq for AttrValueKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Structural category of a finished compile-time `Type`.
+pub enum TypeKind {
+    Unit,
+    Bool,
+    Int,
+    String,
+    Tuple,
+    Array,
+    Struct,
+    Enum,
+    Contract,
+    Func,
+    Never,
+    Other,
+}
+
+impl Copy for TypeKind {}
+
+impl TypeKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            TypeKind::Unit => 0,
+            TypeKind::Bool => 1,
+            TypeKind::Int => 2,
+            TypeKind::String => 3,
+            TypeKind::Tuple => 4,
+            TypeKind::Array => 5,
+            TypeKind::Struct => 6,
+            TypeKind::Enum => 7,
+            TypeKind::Contract => 8,
+            TypeKind::Func => 9,
+            TypeKind::Never => 10,
+            TypeKind::Other => 11,
+        }
+    }
+}
+
+impl Eq for TypeKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Sealed compile-time reflection capability trait.
+pub trait Reflect: CtfeCapabilitySeal {
+    fn type_eq(self, _ a: Type, _ b: Type) -> bool
+    fn size_of(self, _ t: Type) -> usize
+    fn kind_of(self, _ t: Type) -> TypeKind
+    fn field_count(self, _ t: Type) -> usize
+    fn field(self, _ t: Type, _ index: usize) -> Field
+    fn field_index(self, _ f: Field) -> usize
+    fn field_name(self, _ f: Field) -> Ident
+    fn field_ty(self, _ f: Field) -> Type
+    fn variant_count(self, _ t: Type) -> usize
+    fn variant(self, _ t: Type, _ index: usize) -> Variant
+    fn variant_index(self, _ v: Variant) -> usize
+    fn variant_name(self, _ v: Variant) -> Ident
+    fn is_unit_variant(self, _ v: Variant) -> bool
+    fn is_tuple_variant(self, _ v: Variant) -> bool
+    fn is_record_variant(self, _ v: Variant) -> bool
+    fn variant_field_count(self, _ v: Variant) -> usize
+    fn variant_field(self, _ v: Variant, _ index: usize) -> Field
+    fn type_attr_count(self, _ t: Type) -> usize
+    fn type_attr(self, _ t: Type, _ index: usize) -> Attr
+    fn field_attr_count(self, _ f: Field) -> usize
+    fn field_attr(self, _ f: Field, _ index: usize) -> Attr
+    fn variant_attr_count(self, _ v: Variant) -> usize
+    fn variant_attr(self, _ v: Variant, _ index: usize) -> Attr
+    fn attr_name(self, _ a: Attr) -> Ident
+    fn attr_value_kind(self, _ a: Attr) -> AttrValueKind
+    fn attr_value_ident(self, _ a: Attr) -> Ident
+    fn attr_value_int(self, _ a: Attr) -> u256
+    fn attr_value_bool(self, _ a: Attr) -> bool
+    fn attr_value_str(self, _ a: Attr) -> Code<Expr>
+    fn attr_arg_count(self, _ a: Attr) -> usize
+    fn attr_arg_has_key(self, _ a: Attr, _ index: usize) -> bool
+    fn attr_arg_key(self, _ a: Attr, _ index: usize) -> Ident
+    fn attr_arg_value_kind(self, _ a: Attr, _ index: usize) -> AttrValueKind
+    fn attr_arg_value_ident(self, _ a: Attr, _ index: usize) -> Ident
+    fn attr_arg_value_int(self, _ a: Attr, _ index: usize) -> u256
+    fn attr_arg_value_bool(self, _ a: Attr, _ index: usize) -> bool
+    fn attr_arg_value_str(self, _ a: Attr, _ index: usize) -> Code<Expr>
+}
+
+extern {
+    const fn __reflect_type_eq(_ a: Type, _ b: Type) -> bool
+    const fn __reflect_size_of(_ t: Type) -> usize
+    const fn __reflect_kind_of(_ t: Type) -> TypeKind
+    const fn __reflect_field_count(_ t: Type) -> usize
+    const fn __reflect_field(_ t: Type, _ index: usize) -> Field
+    const fn __reflect_field_index(_ f: Field) -> usize
+    const fn __reflect_field_name(_ f: Field) -> Ident
+    const fn __reflect_field_ty(_ f: Field) -> Type
+    const fn __reflect_variant_count(_ t: Type) -> usize
+    const fn __reflect_variant(_ t: Type, _ index: usize) -> Variant
+    const fn __reflect_variant_index(_ v: Variant) -> usize
+    const fn __reflect_variant_name(_ v: Variant) -> Ident
+    const fn __reflect_is_unit_variant(_ v: Variant) -> bool
+    const fn __reflect_is_tuple_variant(_ v: Variant) -> bool
+    const fn __reflect_is_record_variant(_ v: Variant) -> bool
+    const fn __reflect_variant_field_count(_ v: Variant) -> usize
+    const fn __reflect_variant_field(_ v: Variant, _ index: usize) -> Field
+    const fn __reflect_type_attr_count(_ t: Type) -> usize
+    const fn __reflect_type_attr(_ t: Type, _ index: usize) -> Attr
+    const fn __reflect_field_attr_count(_ f: Field) -> usize
+    const fn __reflect_field_attr(_ f: Field, _ index: usize) -> Attr
+    const fn __reflect_variant_attr_count(_ v: Variant) -> usize
+    const fn __reflect_variant_attr(_ v: Variant, _ index: usize) -> Attr
+    const fn __reflect_attr_name(_ a: Attr) -> Ident
+    const fn __reflect_attr_value_kind(_ a: Attr) -> AttrValueKind
+    const fn __reflect_attr_value_ident(_ a: Attr) -> Ident
+    const fn __reflect_attr_value_int(_ a: Attr) -> u256
+    const fn __reflect_attr_value_bool(_ a: Attr) -> bool
+    const fn __reflect_attr_value_str(_ a: Attr) -> Code<Expr>
+    const fn __reflect_attr_arg_count(_ a: Attr) -> usize
+    const fn __reflect_attr_arg_has_key(_ a: Attr, _ index: usize) -> bool
+    const fn __reflect_attr_arg_key(_ a: Attr, _ index: usize) -> Ident
+    const fn __reflect_attr_arg_value_kind(_ a: Attr, _ index: usize) -> AttrValueKind
+    const fn __reflect_attr_arg_value_ident(_ a: Attr, _ index: usize) -> Ident
+    const fn __reflect_attr_arg_value_int(_ a: Attr, _ index: usize) -> u256
+    const fn __reflect_attr_arg_value_bool(_ a: Attr, _ index: usize) -> bool
+    const fn __reflect_attr_arg_value_str(_ a: Attr, _ index: usize) -> Code<Expr>
+    const fn __reflect_implements<P: * -> Constraint>(_ ty: Type) -> bool
+}
+
+impl Reflect for CompileTime {
+    fn type_eq(self, _ a: Type, _ b: Type) -> bool {
+        __reflect_type_eq(a, b)
+    }
+
+    fn size_of(self, _ t: Type) -> usize {
+        __reflect_size_of(t)
+    }
+
+    fn kind_of(self, _ t: Type) -> TypeKind {
+        __reflect_kind_of(t)
+    }
+
+    fn field_count(self, _ t: Type) -> usize {
+        __reflect_field_count(t)
+    }
+
+    fn field(self, _ t: Type, _ index: usize) -> Field {
+        __reflect_field(t, index)
+    }
+
+    fn field_index(self, _ f: Field) -> usize {
+        __reflect_field_index(f)
+    }
+
+    fn field_name(self, _ f: Field) -> Ident {
+        __reflect_field_name(f)
+    }
+
+    fn field_ty(self, _ f: Field) -> Type {
+        __reflect_field_ty(f)
+    }
+
+    fn variant_count(self, _ t: Type) -> usize {
+        __reflect_variant_count(t)
+    }
+
+    fn variant(self, _ t: Type, _ index: usize) -> Variant {
+        __reflect_variant(t, index)
+    }
+
+    fn variant_index(self, _ v: Variant) -> usize {
+        __reflect_variant_index(v)
+    }
+
+    fn variant_name(self, _ v: Variant) -> Ident {
+        __reflect_variant_name(v)
+    }
+
+    fn is_unit_variant(self, _ v: Variant) -> bool {
+        __reflect_is_unit_variant(v)
+    }
+
+    fn is_tuple_variant(self, _ v: Variant) -> bool {
+        __reflect_is_tuple_variant(v)
+    }
+
+    fn is_record_variant(self, _ v: Variant) -> bool {
+        __reflect_is_record_variant(v)
+    }
+
+    fn variant_field_count(self, _ v: Variant) -> usize {
+        __reflect_variant_field_count(v)
+    }
+
+    fn variant_field(self, _ v: Variant, _ index: usize) -> Field {
+        __reflect_variant_field(v, index)
+    }
+
+    fn type_attr_count(self, _ t: Type) -> usize {
+        __reflect_type_attr_count(t)
+    }
+
+    fn type_attr(self, _ t: Type, _ index: usize) -> Attr {
+        __reflect_type_attr(t, index)
+    }
+
+    fn field_attr_count(self, _ f: Field) -> usize {
+        __reflect_field_attr_count(f)
+    }
+
+    fn field_attr(self, _ f: Field, _ index: usize) -> Attr {
+        __reflect_field_attr(f, index)
+    }
+
+    fn variant_attr_count(self, _ v: Variant) -> usize {
+        __reflect_variant_attr_count(v)
+    }
+
+    fn variant_attr(self, _ v: Variant, _ index: usize) -> Attr {
+        __reflect_variant_attr(v, index)
+    }
+
+    fn attr_name(self, _ a: Attr) -> Ident {
+        __reflect_attr_name(a)
+    }
+
+    fn attr_value_kind(self, _ a: Attr) -> AttrValueKind {
+        __reflect_attr_value_kind(a)
+    }
+
+    fn attr_value_ident(self, _ a: Attr) -> Ident {
+        __reflect_attr_value_ident(a)
+    }
+
+    fn attr_value_int(self, _ a: Attr) -> u256 {
+        __reflect_attr_value_int(a)
+    }
+
+    fn attr_value_bool(self, _ a: Attr) -> bool {
+        __reflect_attr_value_bool(a)
+    }
+
+    fn attr_value_str(self, _ a: Attr) -> Code<Expr> {
+        __reflect_attr_value_str(a)
+    }
+
+    fn attr_arg_count(self, _ a: Attr) -> usize {
+        __reflect_attr_arg_count(a)
+    }
+
+    fn attr_arg_has_key(self, _ a: Attr, _ index: usize) -> bool {
+        __reflect_attr_arg_has_key(a, index)
+    }
+
+    fn attr_arg_key(self, _ a: Attr, _ index: usize) -> Ident {
+        __reflect_attr_arg_key(a, index)
+    }
+
+    fn attr_arg_value_kind(self, _ a: Attr, _ index: usize) -> AttrValueKind {
+        __reflect_attr_arg_value_kind(a, index)
+    }
+
+    fn attr_arg_value_ident(self, _ a: Attr, _ index: usize) -> Ident {
+        __reflect_attr_arg_value_ident(a, index)
+    }
+
+    fn attr_arg_value_int(self, _ a: Attr, _ index: usize) -> u256 {
+        __reflect_attr_arg_value_int(a, index)
+    }
+
+    fn attr_arg_value_bool(self, _ a: Attr, _ index: usize) -> bool {
+        __reflect_attr_arg_value_bool(a, index)
+    }
+
+    fn attr_arg_value_str(self, _ a: Attr, _ index: usize) -> Code<Expr> {
+        __reflect_attr_arg_value_str(a, index)
+    }
+}
+
+/// Returns `true` when two finished types are structurally equal.
+pub fn type_eq(_ a: Type, _ b: Type) -> bool uses (r: Reflect) {
+    r.type_eq(a, b)
+}
+
+/// Returns the memory size in bytes of a finished type.
+pub fn size_of(_ t: Type) -> usize uses (r: Reflect) {
+    r.size_of(t)
+}
+
+/// Returns the structural category of a finished type.
+pub fn kind_of(_ t: Type) -> TypeKind uses (r: Reflect) {
+    r.kind_of(t)
+}
+
+/// Returns the compile-time `Type` of the `index`-th visible field of a
+/// finished struct or tuple type.
+pub fn field_type(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    field_ty(field(t, index))
+}
+
+/// Returns the number of visible fields of a finished struct or tuple type.
+pub fn field_count(_ t: Type) -> usize uses (r: Reflect) {
+    r.field_count(t)
+}
+
+/// Returns a handle to the `index`-th visible field of a finished struct or tuple.
+pub fn field(_ t: Type, _ index: usize) -> Field uses (r: Reflect) {
+    r.field(t, index)
+}
+
+/// Returns the declaration ordinal of `f` in its owning struct, tuple, or variant.
+pub fn field_index(_ f: Field) -> usize uses (r: Reflect) {
+    r.field_index(f)
+}
+
+/// Returns the checked identifier spelling of a named field.
+pub fn field_name(_ f: Field) -> Ident uses (r: Reflect) {
+    r.field_name(f)
+}
+
+/// Returns the compile-time `Type` of `f`.
+pub fn field_ty(_ f: Field) -> Type uses (r: Reflect) {
+    r.field_ty(f)
+}
+
+/// Returns the number of variants of a finished enum type.
+pub fn variant_count(_ t: Type) -> usize uses (r: Reflect) {
+    r.variant_count(t)
+}
+
+/// Returns a handle to the `index`-th variant of a finished enum type.
+pub fn variant(_ t: Type, _ index: usize) -> Variant uses (r: Reflect) {
+    r.variant(t, index)
+}
+
+/// Returns the declaration ordinal of `v` in its owning enum.
+pub fn variant_index(_ v: Variant) -> usize uses (r: Reflect) {
+    r.variant_index(v)
+}
+
+/// Returns the checked identifier spelling of an enum variant.
+pub fn variant_name(_ v: Variant) -> Ident uses (r: Reflect) {
+    r.variant_name(v)
+}
+
+/// Returns `true` if `v` is a unit enum variant.
+pub fn is_unit_variant(_ v: Variant) -> bool uses (r: Reflect) {
+    r.is_unit_variant(v)
+}
+
+/// Returns `true` if `v` is a tuple enum variant.
+pub fn is_tuple_variant(_ v: Variant) -> bool uses (r: Reflect) {
+    r.is_tuple_variant(v)
+}
+
+/// Returns `true` if `v` is a record enum variant.
+pub fn is_record_variant(_ v: Variant) -> bool uses (r: Reflect) {
+    r.is_record_variant(v)
+}
+
+/// Returns the number of payload fields of an enum variant.
+pub fn variant_field_count(_ v: Variant) -> usize uses (r: Reflect) {
+    r.variant_field_count(v)
+}
+
+/// Returns a handle to the `index`-th payload field of an enum variant.
+pub fn variant_field(_ v: Variant, _ index: usize) -> Field uses (r: Reflect) {
+    r.variant_field(v, index)
+}
+
+/// Returns the number of normal attributes on a finished type (`0` for non-nominal types).
+pub fn type_attr_count(_ t: Type) -> usize uses (r: Reflect) {
+    r.type_attr_count(t)
+}
+
+/// Returns the `index`-th normal attribute on a finished type in declaration order.
+pub fn type_attr(_ t: Type, _ index: usize) -> Attr uses (r: Reflect) {
+    r.type_attr(t, index)
+}
+
+/// Returns the number of normal attributes on a visible field.
+pub fn field_attr_count(_ f: Field) -> usize uses (r: Reflect) {
+    r.field_attr_count(f)
+}
+
+/// Returns the `index`-th normal attribute on a visible field in declaration order.
+pub fn field_attr(_ f: Field, _ index: usize) -> Attr uses (r: Reflect) {
+    r.field_attr(f, index)
+}
+
+/// Returns the number of normal attributes on an enum variant.
+pub fn variant_attr_count(_ v: Variant) -> usize uses (r: Reflect) {
+    r.variant_attr_count(v)
+}
+
+/// Returns the `index`-th normal attribute on an enum variant in declaration order.
+pub fn variant_attr(_ v: Variant, _ index: usize) -> Attr uses (r: Reflect) {
+    r.variant_attr(v, index)
+}
+
+/// Returns the identifier name of attribute `a` (final segment for qualified paths).
+pub fn attr_name(_ a: Attr) -> Ident uses (r: Reflect) {
+    r.attr_name(a)
+}
+
+/// Returns the kind of the top-level value in `#[a = v]`, or `AttrValueKind::None`.
+pub fn attr_value_kind(_ a: Attr) -> AttrValueKind uses (r: Reflect) {
+    r.attr_value_kind(a)
+}
+
+/// Returns the identifier value of `#[a = ident]`.
+pub fn attr_value_ident(_ a: Attr) -> Ident uses (r: Reflect) {
+    r.attr_value_ident(a)
+}
+
+/// Returns the integer literal value of `#[a = 123]`.
+pub fn attr_value_int(_ a: Attr) -> u256 uses (r: Reflect) {
+    r.attr_value_int(a)
+}
+
+/// Returns the boolean literal value of `#[a = true]`.
+pub fn attr_value_bool(_ a: Attr) -> bool uses (r: Reflect) {
+    r.attr_value_bool(a)
+}
+
+/// Returns the string literal value of `#[a = "text"]` as a `Code<Expr>` literal.
+pub fn attr_value_str(_ a: Attr) -> Code<Expr> uses (r: Reflect) {
+    r.attr_value_str(a)
+}
+
+/// Returns the number of arguments inside `#[a(...)]`.
+pub fn attr_arg_count(_ a: Attr) -> usize uses (r: Reflect) {
+    r.attr_arg_count(a)
+}
+
+/// Returns `true` when the `index`-th argument of `a` carries a key identifier.
+pub fn attr_arg_has_key(_ a: Attr, _ index: usize) -> bool uses (r: Reflect) {
+    r.attr_arg_has_key(a, index)
+}
+
+/// Returns the key identifier of the `index`-th argument of `a`.
+pub fn attr_arg_key(_ a: Attr, _ index: usize) -> Ident uses (r: Reflect) {
+    r.attr_arg_key(a, index)
+}
+
+/// Returns the value kind of the `index`-th argument of `a`.
+pub fn attr_arg_value_kind(_ a: Attr, _ index: usize) -> AttrValueKind uses (r: Reflect) {
+    r.attr_arg_value_kind(a, index)
+}
+
+/// Returns the identifier value of the `index`-th argument of `a`.
+pub fn attr_arg_value_ident(_ a: Attr, _ index: usize) -> Ident uses (r: Reflect) {
+    r.attr_arg_value_ident(a, index)
+}
+
+/// Returns the integer literal value of the `index`-th argument of `a`.
+pub fn attr_arg_value_int(_ a: Attr, _ index: usize) -> u256 uses (r: Reflect) {
+    r.attr_arg_value_int(a, index)
+}
+
+/// Returns the boolean literal value of the `index`-th argument of `a`.
+pub fn attr_arg_value_bool(_ a: Attr, _ index: usize) -> bool uses (r: Reflect) {
+    r.attr_arg_value_bool(a, index)
+}
+
+/// Returns the string literal value of the `index`-th argument of `a` as a `Code<Expr>` literal.
+pub fn attr_arg_value_str(_ a: Attr, _ index: usize) -> Code<Expr> uses (r: Reflect) {
+    r.attr_arg_value_str(a, index)
+}
+
+/// Returns `true` when finished type `ty` unconditionally implements trait
+/// predicate `P` in the requesting ingot's trait environment.
+pub fn implements<P: * -> Constraint>(_ ty: Type) -> bool uses (Reflect) {
+    __reflect_implements<P>(ty)
+}
+
+/// Returns the number of remaining generic parameters (type or const) of `t`
+/// (`0` for a `*` type, `1` for a unary constructor `* -> *` or `const N -> *`,
+/// and so on). Refuses opaque formal type parameters.
+pub fn arity(_ t: Type) -> usize uses (Reflect) {
+    __reflect_arity(t)
+}
+
+/// Returns the `index`-th opaque formal type parameter identity of nominal
+/// constructor `t`. The returned `Type` supports identity comparison via
+/// `type_eq` only; inspecting its structure, layout, or proofs is refused.
+pub fn parameter(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    __reflect_parameter(t, index)
+}
+
+/// Returns the outermost constructor head of type application `t` (or `t` itself
+/// when unapplied). Refuses opaque formal type parameters.
+pub fn app_head(_ t: Type) -> Type uses (Reflect) {
+    __reflect_app_head(t)
+}
+
+/// Returns the number of arguments applied to `app_head(t)` in `t`. Refuses
+/// opaque formal type parameters.
+pub fn app_arg_count(_ t: Type) -> usize uses (Reflect) {
+    __reflect_app_arg_count(t)
+}
+
+/// Returns the `index`-th argument applied to `app_head(t)` in `t`. Refuses
+/// opaque formal type parameters.
+pub fn app_arg(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    __reflect_app_arg(t, index)
+}
+
+/// Decomposes a type application `t` into `(app_head(t), app_arg_count(t))`.
+pub fn decompose_app(_ t: Type) -> (Type, usize) uses (Reflect) {
+    (__reflect_app_head(t), __reflect_app_arg_count(t))
+}
+
+/// Returns `true` when `t` is a tuple or a struct whose declared fields are
+/// all accessible from the current reflection scope, without disclosing the
+/// count of any inaccessible fields. Refuses opaque formal type parameters.
+pub fn all_fields_visible(_ t: Type) -> bool uses (Reflect) {
+    __reflect_all_fields_visible(t)
+}
+
+extern {
+    const fn __reflect_arity(_ t: Type) -> usize
+    const fn __reflect_parameter(_ t: Type, _ index: usize) -> Type
+    const fn __reflect_app_head(_ t: Type) -> Type
+    const fn __reflect_app_arg_count(_ t: Type) -> usize
+    const fn __reflect_app_arg(_ t: Type, _ index: usize) -> Type
+    const fn __reflect_all_fields_visible(_ t: Type) -> bool
+}

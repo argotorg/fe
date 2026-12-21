@@ -75,6 +75,7 @@ pub fn lower_hir_kind_local<'db>(k: &HirKindBound) -> Kind<'db> {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Constraint => Kind::Constraint,
         HirKindBound::Shape => Kind::Shape,
+        HirKindBound::Param(_) => Kind::Any,
         HirKindBound::Abs(lhs, rhs) => {
             let lhs_k = match lhs {
                 Partial::Present(inner) => lower_hir_kind_local(inner),
@@ -130,7 +131,7 @@ use crate::analysis::ty::{
 };
 use crate::core::adt_lower::{lower_adt, lower_contract_fields};
 use common::indexmap::IndexMap;
-use common::ingot::{Ingot, IngotKind};
+use common::ingot::IngotKind;
 use indexmap::IndexSet;
 use salsa::SalsaValue;
 // Re-export from crate root for backwards compatibility
@@ -1034,6 +1035,14 @@ impl<'db> CallableDef<'db> {
             Self::Func(func) => func.top_mod(db).ingot(db),
             Self::VariantCtor(v) => v.enum_.top_mod(db).ingot(db),
             Self::StructCtor(s) => s.top_mod(db).ingot(db),
+        }
+    }
+
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> crate::hir_def::IngotView<'db> {
+        match self {
+            Self::Func(func) => func.top_mod(db).ingot_view(db),
+            Self::VariantCtor(v) => v.enum_.top_mod(db).ingot_view(db),
+            Self::StructCtor(s) => s.top_mod(db).ingot_view(db),
         }
     }
 
@@ -2362,12 +2371,72 @@ enum ContractResolutionSource {
     Unresolved,
 }
 
+fn const_effect_requirements_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<EffectRequirement<'db>> {
+    let assumptions = PredicateListId::empty_list(db);
+    const_
+        .effects(db)
+        .data(db)
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, effect)| {
+            let key_syntax = effect.key_ty.to_opt()?;
+            let binding_name = effect
+                .name
+                .or_else(|| key_syntax.as_path(db)?.ident(db).to_opt())
+                .unwrap_or_else(|| IdentId::new(db, "_effect".to_string()));
+            let key = match resolve_effect_key(db, key_syntax, const_.scope(), assumptions)
+                .into_requirement_key(db)
+            {
+                EffectRequirementKey::Trait(trait_inst) => EffectRequirementKey::Trait(
+                    canonicalize_effect_binding_trait_inst(db, trait_inst),
+                ),
+                key => key,
+            };
+            Some(EffectRequirement {
+                binding_name,
+                key,
+                is_mut: matches!(effect.mode, ModeMarker::Mut),
+                binding_site: EffectParamSite::Const(const_),
+                binding_idx: idx as u32,
+                binding_ty: key_syntax,
+            })
+        })
+        .collect()
+}
+
+fn const_provider_bindings_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<ProviderBinding<'db>> {
+    registered_root_providers(db, EffectParamSite::Const(const_))
+        .iter()
+        .cloned()
+        .map(|registration| {
+            let provider_ty = registration.provider_ty;
+            ProviderBinding {
+                provider_idx: registration.idx,
+                provider_ty,
+                is_mut: false,
+                source: ProviderSource::RootProvider {
+                    scope: RootProviderScope::Const(const_),
+                    registration,
+                },
+                semantics: provider_semantics(db, provider_ty),
+            }
+        })
+        .collect()
+}
+
 pub fn effect_requirements_for_site<'db>(
     db: &'db dyn HirAnalysisDb,
     site: EffectParamSite<'db>,
 ) -> Vec<EffectRequirement<'db>> {
     match site {
         EffectParamSite::Func(func, mode) => func.effect_requirements(db, mode).clone(),
+        EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_),
         EffectParamSite::Contract(contract) => contract.effect_requirements(db).clone(),
         EffectParamSite::ContractInit { contract } => contract.init_effect_requirements(db).clone(),
         EffectParamSite::ContractRecvArm {
@@ -2448,6 +2517,7 @@ fn provider_bindings_for_site_query<'db>(
     let site = site.site(db);
     match site {
         EffectParamSite::Func(func, mode) => func_provider_bindings_canonical(db, func, mode),
+        EffectParamSite::Const(const_) => const_provider_bindings_canonical(db, const_),
         EffectParamSite::Contract(contract)
         | EffectParamSite::ContractInit { contract }
         | EffectParamSite::ContractRecvArm { contract, .. } => {
@@ -2477,6 +2547,13 @@ fn effect_resolutions_for_site_query<'db>(
     let site = site.site(db);
     match site {
         EffectParamSite::Func(func, mode) => func_effect_resolutions_canonical(db, func, mode),
+        EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_)
+            .iter()
+            .map(|requirement| ResolvedEffectBinding {
+                requirement_idx: requirement.binding_idx,
+                provider_idx: 0,
+            })
+            .collect(),
         EffectParamSite::Contract(contract) => {
             contract_effect_resolutions_canonical(db, contract, site, contract.effects(db))
         }
@@ -2898,14 +2975,14 @@ pub(crate) fn get_variant_selector_info<'db>(
         };
     };
     let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    let scope_view = scope.ingot_view(db);
+    let search_views = [
+        Some(scope_view),
+        variant_ty.ingot_view(db).filter(|&view| view != scope_view),
     ];
 
-    let Some(impl_) = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
+    let Some(impl_) = search_views.into_iter().flatten().find_map(|view| {
+        impls_for_ty(db, view, canonical_ty)
             .iter()
             .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
             .copied()
@@ -3555,7 +3632,11 @@ impl<'db> WherePredicateView<'db> {
         use crate::hir_def::Partial;
         for b in &self.hir_pred(db).bounds {
             if let TypeBound::Kind(Partial::Present(kb)) = b {
-                return Some(lower_hir_kind_local(kb));
+                return Some(crate::analysis::ty::ty_lower::lower_kind_in_scope(
+                    db,
+                    self.clause.owner.scope(),
+                    kb,
+                ));
             }
         }
         None
@@ -3626,10 +3707,24 @@ impl<'db> WherePredicateView<'db> {
                     out.extend(bview.diags(db));
                 }
                 TypeBound::Kind(crate::hir_def::Partial::Present(kb)) => {
-                    let expected = lower_hir_kind_local(kb);
+                    let span = self.span().bounds().bound(i).kind_bound();
+                    if crate::analysis::ty::ty_lower::find_unbound_kind_param(
+                        db,
+                        self.clause.owner.scope(),
+                        kb,
+                    )
+                    .is_some()
+                    {
+                        out.push(TyLowerDiag::KindBoundNotAllowed(span.into()).into());
+                        continue;
+                    }
+                    let expected = crate::analysis::ty::ty_lower::lower_kind_in_scope(
+                        db,
+                        self.clause.owner.scope(),
+                        kb,
+                    );
                     let actual = subject.kind(db);
                     if !actual.does_match(&expected) {
-                        let span = self.span().bounds().bound(i).kind_bound();
                         out.push(
                             TyLowerDiag::InconsistentKindBound {
                                 span: span.into(),
@@ -3760,6 +3855,10 @@ impl<'db> Trait<'db> {
 
     pub fn ingot(self, db: &'db dyn HirDb) -> common::ingot::Ingot<'db> {
         self.top_mod(db).ingot(db)
+    }
+
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> crate::hir_def::IngotView<'db> {
+        self.top_mod(db).ingot_view(db)
     }
 
     /// Iterate associated types as contextual views.
@@ -3980,7 +4079,7 @@ impl<'db> AdtDef<'db> {
 #[salsa::tracked(cycle_initial = ingot_growing_cycles_cycle_initial)]
 pub fn ingot_growing_cycles<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> GrowingCycles<'db> {
     struct Edge<'db> {
         from: usize,
@@ -3989,8 +4088,8 @@ pub fn ingot_growing_cycles<'db>(
         member: Option<AdtCycleMember<'db>>,
     }
 
-    let adts: Vec<_> = ingot
-        .all_modules(db)
+    let adts: Vec<_> = view
+        .all_modules_at(db)
         .iter()
         .flat_map(|top_mod| top_mod.scope_graph(db).items_dfs())
         .filter_map(AdtRef::try_from_item)
@@ -4280,7 +4379,7 @@ pub fn ingot_growing_cycles<'db>(
 fn ingot_growing_cycles_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _: Ingot<'db>,
+    _: crate::hir_def::IngotView<'db>,
 ) -> GrowingCycles<'db> {
     GrowingCycles {
         cycles: IndexMap::default(),
@@ -4301,7 +4400,9 @@ pub struct GrowingCycles<'db> {
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    ingot_growing_cycles(db, adt.ingot(db)).adts.contains(&adt)
+    ingot_growing_cycles(db, adt.ingot_view(db))
+        .adts
+        .contains(&adt)
 }
 
 /// Calls `f` on `ty` and on each type a value of `ty` holds in place: not
@@ -4684,7 +4785,7 @@ impl<'db> ImplTrait<'db> {
 
         // Conflict check
         let trait_ = implementor.trait_(db);
-        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot(db), trait_.def(db)) {
+        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot_view(db), trait_.def(db)) {
             let cand_impl_trait = cand_view.hir_impl_trait(db);
             if cand_impl_trait == self {
                 continue;
@@ -4857,7 +4958,7 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         marker: Trait<'db>,
     ) -> impl Iterator<Item = ImplTrait<'db>> {
-        collect_trait_impls(db, marker.ingot(db))
+        collect_trait_impls(db, marker.ingot_view(db))
             .by_trait
             .get(&marker)
             .into_iter()
@@ -4956,7 +5057,8 @@ impl<'db> ImplTrait<'db> {
             | TyBase::Func(_)
             | TyBase::Closure(_)
             | TyBase::Shape(_)
-            | TyBase::TraitFamily(_) => false,
+            | TyBase::TraitFamily(_)
+            | TyBase::TypeVal(_) => false,
         })
     }
 
@@ -5409,6 +5511,23 @@ pub(crate) fn assoc_ty_value_diags<'db>(
     if let Some(diag) = ty.emit_diag(db, span.clone().into()) {
         return vec![diag];
     }
+    let normalized = normalize_ty(db, ty, scope, assumptions);
+    if !crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+        if normalized.contains_root_only_provider(db) {
+            return vec![
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: span.into(),
+                    ty: normalized,
+                    position: "an associated type",
+                }
+                .into(),
+            ];
+        }
+        if !crate::analysis::ty::scope_has_u64_capability(db, scope) && normalized.contains_u64(db)
+        {
+            return vec![TyLowerDiag::GpuU64RequiresCapability { span: span.into() }.into()];
+        }
+    }
     if !is_shape
         && let Some(decl) = decl
         && !decl.is_shape(db)
@@ -5603,7 +5722,8 @@ impl<'db> GenericParamOwner<'db> {
     }
 
     pub fn params(self, db: &'db dyn HirDb) -> impl Iterator<Item = GenericParamView<'db>> + 'db {
-        self.params_list(db)
+        let params_list = self.params_list(db);
+        params_list
             .data(db)
             .iter()
             .enumerate()
@@ -5611,6 +5731,7 @@ impl<'db> GenericParamOwner<'db> {
                 owner: self,
                 param,
                 idx,
+                ast_idx: params_list.ordinary_ast_idx(db, idx),
             })
     }
 }
@@ -5622,7 +5743,7 @@ impl<'db> GenericParamView<'db> {
     /// source span via `SpannedHirDb`, without requiring callers to manually
     /// cross-link list spans with indices.
     pub fn span(&self) -> crate::span::params::LazyGenericParamSpan<'db> {
-        self.owner.params_span().param(self.idx)
+        self.owner.params_span().param(self.ast_idx)
     }
 
     /// Lazy span atom for the parameter's name token.
@@ -5769,10 +5890,10 @@ impl<'db> TraitAssocTypeView<'db> {
     ///
     /// Associated `shape` declarations carry a synthetic `KindBound::Shape` with no AST bound
     /// list and are excluded so every emitted diagnostic has a source span.
-    pub(crate) fn kind_bounds(
+    pub(crate) fn raw_kind_bounds(
         self,
         db: &'db dyn HirDb,
-    ) -> impl Iterator<Item = (usize, Kind<'db>)> + 'db {
+    ) -> impl Iterator<Item = (usize, &'db crate::hir_def::KindBound)> + 'db {
         self.bounds_raw(db)
             .iter()
             .enumerate()
@@ -5780,7 +5901,7 @@ impl<'db> TraitAssocTypeView<'db> {
                 TypeBound::Kind(crate::hir_def::Partial::Present(kb))
                     if !matches!(kb, crate::hir_def::KindBound::Shape) =>
                 {
-                    Some((idx, lower_hir_kind_local(kb)))
+                    Some((idx, kb))
                 }
                 _ => None,
             })
@@ -6144,6 +6265,10 @@ impl<'db> FieldView<'db> {
         list.data(db)[self.idx].name.to_opt()
     }
 
+    pub fn vis(self, db: &dyn HirDb) -> Visibility {
+        self.parent.fields_list(db).data(db)[self.idx].vis
+    }
+
     /// Whether this is an `unsafe` field, whose value its type's safe
     /// methods trust.
     pub fn is_unsafe(self, db: &'db dyn HirDb) -> bool {
@@ -6287,6 +6412,8 @@ impl<'db> FieldView<'db> {
         }
 
         let ty = self.ty(db);
+        let normalized_ty =
+            normalize_ty(db, ty, self.parent.scope(), constraints_for(db, owner_item));
         let span = self.ty_span();
 
         if ty.is_const_ty(db) {
@@ -6312,6 +6439,37 @@ impl<'db> FieldView<'db> {
                 }
                 .into(),
             );
+            return out;
+        }
+        let is_core_meta_carrier_struct = matches!(self.parent, FieldParent::Struct(s)
+            if s.top_mod(db).ingot(db).kind(db) == common::ingot::IngotKind::Core
+                && s.top_mod(db).name(db).data(db) == "meta");
+        if normalized_ty.contains_compile_time_only(db) && !is_core_meta_carrier_struct {
+            out.push(
+                TyLowerDiag::CompileTimeOnlyType {
+                    span: span.clone(),
+                    ty: normalized_ty,
+                    position: "a field",
+                }
+                .into(),
+            );
+            return out;
+        }
+        if normalized_ty.contains_root_only_provider(db) {
+            out.push(
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: span.clone(),
+                    ty: normalized_ty,
+                    position: "a field",
+                }
+                .into(),
+            );
+            return out;
+        }
+        if !crate::analysis::ty::scope_has_u64_capability(db, self.parent.scope())
+            && normalized_ty.contains_u64(db)
+        {
+            out.push(TyLowerDiag::GpuU64RequiresCapability { span: span.clone() }.into());
             return out;
         }
         // An immutable contract field lives in code, where no storage

@@ -269,12 +269,16 @@ fn compare_generic_param_kind<'db>(
         .chain(impl_explicit.iter())
         .any(|param| param.const_ty_ty(db).is_some());
 
+    let kind_subst = super::ty_lower::solve_trait_kind_subst(db, trait_inst);
     let mut const_cmp_ctx = has_const_param.then(|| {
         let mut partial_subst = trait_inst_param_subst(db, trait_m, trait_inst);
         for (&trait_param, &impl_param) in trait_explicit.iter().zip(impl_explicit.iter()) {
             if trait_param.const_ty_ty(db).is_none()
                 && impl_param.const_ty_ty(db).is_none()
-                && trait_param.kind(db).does_match(impl_param.kind(db))
+                && trait_param
+                    .kind(db)
+                    .subst_kind_params(&kind_subst)
+                    .does_match(impl_param.kind(db))
             {
                 insert_param_mapping(db, &mut partial_subst, trait_param, impl_param);
             }
@@ -337,7 +341,8 @@ fn compare_generic_param_kind<'db>(
                 (None, None)
             };
 
-        let trait_slot = param_slot_kind(db, trait_m_param, expected_const_ty);
+        let trait_slot =
+            param_slot_kind(db, trait_m_param, expected_const_ty).subst_kind_params(&kind_subst);
         let impl_slot = param_slot_kind(db, impl_m_param, given_const_ty);
 
         if trait_slot.does_match(&impl_slot) {

@@ -7,10 +7,27 @@ use crate::core::hir_def::{
 
 impl<'db> GenericArgListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArgList) -> Self {
-        let args = ast
-            .into_iter()
-            .map(|arg| GenericArg::lower_ast(ctxt, arg))
-            .collect::<Vec<_>>();
+        use parser::ast::prelude::AstNode;
+        let mut args = Vec::new();
+        for arg in ast {
+            if let ast::GenericArgKind::Type(ref type_arg) = arg.kind()
+                && let Some(ty) = type_arg.ty()
+                && let ast::TypeKind::QuoteHole(hole) = ty.kind()
+                && hole.is_spread()
+                && let Some(common::generation::FrozenHoleValue::Code(code)) =
+                    ctxt.lookup_quote_hole(hole.syntax().text_range())
+            {
+                let mut expanded = Vec::new();
+                ctxt.lower_frozen_ty_list(&code, &mut expanded);
+                for t in expanded {
+                    args.push(GenericArg::Type(TypeGenericArg {
+                        ty: Partial::Present(t),
+                    }));
+                }
+                continue;
+            }
+            args.push(GenericArg::lower_ast(ctxt, arg));
+        }
         Self::new(ctxt.db(), args, true)
     }
 
@@ -25,11 +42,22 @@ impl<'db> GenericArgListId<'db> {
 
 impl<'db> GenericParamListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericParamList) -> Self {
-        let params = ast
-            .into_iter()
-            .map(|param| GenericParam::lower_ast(ctxt, param))
-            .collect::<Vec<_>>();
-        Self::new(ctxt.db(), params)
+        let mut params = Vec::new();
+        let mut kind_params = Vec::new();
+        for (ast_idx, param) in ast.into_iter().enumerate() {
+            match param.kind() {
+                ast::GenericParamKind::Kind(kind_param) => {
+                    kind_params.push(KindGenericParam {
+                        name: IdentId::lower_token_partial(ctxt, kind_param.name()),
+                        ast_idx,
+                    });
+                }
+                _ => {
+                    params.push(GenericParam::lower_ast(ctxt, param));
+                }
+            }
+        }
+        Self::new(ctxt.db(), params, kind_params)
     }
 
     pub(super) fn lower_ast_opt(
@@ -37,7 +65,7 @@ impl<'db> GenericParamListId<'db> {
         ast: Option<ast::GenericParamList>,
     ) -> Self {
         ast.map(|ast| Self::lower_ast(ctxt, ast))
-            .unwrap_or_else(|| Self::new(ctxt.db(), Vec::new()))
+            .unwrap_or_else(|| Self::new(ctxt.db(), Vec::new(), Vec::new()))
     }
 }
 
@@ -68,7 +96,7 @@ impl<'db> FuncParamListId<'db> {
         ast: ast::FuncParamList,
         is_extern: bool,
     ) -> Self {
-        let params: Vec<_> = ast.into_iter().collect();
+        let params: Vec<_> = ast.clone().into_iter().collect();
         let file = ctxt.top_mod().file(ctxt.db());
         for (idx, param) in params.iter().enumerate() {
             let Some(token) = param.variadic_token() else {
@@ -87,24 +115,38 @@ impl<'db> FuncParamListId<'db> {
                 primary_range: token.text_range(),
             });
         }
-        let params = params
-            .into_iter()
-            .enumerate()
-            .filter(|(_, param)| param.variadic_token().is_none())
-            .map(|(idx, param)| FuncParam::lower_ast(ctxt, param, idx))
-            .collect::<Vec<_>>();
-        Self::new(ctxt.db(), params)
+        use parser::ast::prelude::AstNode;
+
+        let mut lowered = Vec::new();
+        for child in ast.syntax().children() {
+            if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                    ctxt.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    ctxt.lower_frozen_params_into(&code, &mut lowered);
+                }
+            } else if let Some(param) = ast::FuncParam::cast(child)
+                && param.variadic_token().is_none()
+            {
+                let idx = lowered.len();
+                lowered.push(FuncParam::lower_ast(ctxt, param, idx));
+            }
+        }
+        Self::new(ctxt.db(), lowered)
     }
 }
 
 impl<'db> WhereClauseId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::WhereClause) -> Self {
+        use parser::ast::prelude::AstNode;
         let mut const_idx = 0;
-        let predicates: Vec<_> = ast
-            .iter()
-            .map(|pred| match pred.kind() {
+        let mut predicates = Vec::new();
+        for pred in ast {
+            match pred.kind() {
                 ast::WherePredicateKind::Type(pred) => {
-                    WhereClausePredicate::Type(WherePredicate::lower_ast(ctxt, pred))
+                    predicates.push(WhereClausePredicate::Type(WherePredicate::lower_ast(
+                        ctxt, pred,
+                    )));
                 }
                 ast::WherePredicateKind::Const(pred) => {
                     let body = Body::lower_ast_with_variant(
@@ -115,10 +157,21 @@ impl<'db> WhereClauseId<'db> {
                         BodyKind::Anonymous,
                     );
                     const_idx += 1;
-                    WhereClausePredicate::Const(body)
+                    predicates.push(WhereClausePredicate::Const(body));
                 }
-            })
-            .collect();
+                ast::WherePredicateKind::Hole(hole) => {
+                    if let Some(common::generation::FrozenHoleValue::Code(nested)) =
+                        ctxt.lookup_quote_hole(hole.syntax().text_range())
+                    {
+                        ctxt.lower_frozen_where_code(&nested, &mut predicates);
+                        const_idx = predicates
+                            .iter()
+                            .filter(|p| matches!(p, WhereClausePredicate::Const(_)))
+                            .count() as u32;
+                    }
+                }
+            }
+        }
         Self::new(ctxt.db(), predicates)
     }
 
@@ -168,6 +221,38 @@ impl<'db> GenericArg<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArg) -> Self {
         match ast.kind() {
             ast::GenericArgKind::Type(type_param) => {
+                use parser::ast::GenericArgsOwner;
+                if let Some(ty_ast) = type_param.ty()
+                    && let ast::TypeKind::Path(path_ty) = ty_ast.kind()
+                    && let Some(path_ast) = path_ty.path()
+                {
+                    let mut segs = path_ast.into_iter();
+                    if let (Some(first), None) = (segs.next(), segs.next())
+                        && first.generic_args().is_none()
+                        && let Some(ast::PathSegmentKind::Ident(ident)) = first.kind()
+                        && !ctxt.is_quote_capture_shadowed(
+                            ident.text(),
+                            super::generated::CaptureDomain::Type,
+                        )
+                        && ctxt
+                            .lookup_quote_capture(
+                                ident.text(),
+                                super::generated::CaptureDomain::Type,
+                            )
+                            .is_none()
+                        && let Some(common::generation::FrozenTy::Const(fc)) = ctxt
+                            .lookup_quote_capture(
+                                ident.text(),
+                                super::generated::CaptureDomain::Value,
+                            )
+                    {
+                        let body = ctxt.lower_frozen_const_body(&fc);
+                        return ConstGenericArg {
+                            value: Partial::Present(body),
+                        }
+                        .into();
+                    }
+                }
                 TypeGenericArg::lower_ast(ctxt, type_param).into()
             }
             ast::GenericArgKind::Const(const_param) => {
@@ -182,6 +267,9 @@ impl<'db> GenericArg<'db> {
                 TypeMode::Ref
             }),
             ast::GenericArgKind::Infer(_) => Self::Infer,
+            ast::GenericArgKind::Kind(kind_arg) => {
+                Self::Kind(KindBound::lower_ast_opt(ctxt, kind_arg.kind_bound()))
+            }
         }
     }
 }
@@ -235,12 +323,17 @@ impl<'db> GenericParam<'db> {
                 default_ty: None,
             }
             .into(),
+            ast::GenericParamKind::Kind(_) => unreachable!("kind params are lowered separately"),
         }
     }
 }
 
 impl<'db> FuncParam<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::FuncParam, idx: usize) -> Self {
+    pub(super) fn lower_ast(
+        ctxt: &mut FileLowerCtxt<'db>,
+        ast: ast::FuncParam,
+        idx: usize,
+    ) -> Self {
         let has_mut_token = ast.mut_token().is_some();
         let mut is_mut = has_mut_token || ast.var_token().is_some();
         let is_ref = ast.ref_token().is_some();
@@ -338,7 +431,7 @@ impl<'db> FuncParam<'db> {
 }
 
 impl<'db> WherePredicate<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::WherePredicate) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::WherePredicate) -> Self {
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
         let bounds = ast
             .bounds()
@@ -387,10 +480,11 @@ impl KindBound {
 
             Partial::Present(KindBound::Abs(lhs, rhs))
         } else if let Some(mono) = ast.mono() {
-            Partial::Present(if mono.is_constraint() {
-                KindBound::Constraint
-            } else {
-                KindBound::Mono
+            Partial::Present(match mono.ident() {
+                Some(tok) if tok.text() == "Constraint" => KindBound::Constraint,
+                Some(tok) if tok.text() == "shape" => KindBound::Shape,
+                Some(tok) => KindBound::Param(tok.text().to_string()),
+                None => KindBound::Mono,
             })
         } else {
             Partial::Absent

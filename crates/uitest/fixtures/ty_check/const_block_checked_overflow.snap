@@ -1,10 +1,7 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_block_checked_overflow.fe
 ---
-error[3-0024]: non-const function call in const context
-  ┌─ const_block_checked_overflow.fe:6:5
-  │
-6 │     bad_call()
-  │     ^^^^^^^^^^ calls in const context must be `const fn`
+

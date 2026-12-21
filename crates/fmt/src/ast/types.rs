@@ -559,10 +559,18 @@ impl ToDoc for ast::GenericParam {
             GenericParamKind::Const(const_param) => const_param.to_doc(ctx),
             GenericParamKind::Shape(shape_param) => {
                 let alloc = &ctx.alloc;
-                let name = shape_param
-                    .name()
-                    .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+                let name = super::items::declared_name_doc(
+                    ctx,
+                    shape_param.name(),
+                    shape_param.name_hole(),
+                );
                 alloc.text("shape ").append(name)
+            }
+            GenericParamKind::Kind(kind_param) => {
+                let alloc = &ctx.alloc;
+                let name =
+                    super::items::declared_name_doc(ctx, kind_param.name(), kind_param.name_hole());
+                alloc.text("kind ").append(name)
             }
         }
     }
@@ -572,9 +580,7 @@ impl ToDoc for ast::TypeGenericParam {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = super::items::declared_name_doc(ctx, self.name(), self.name_hole());
 
         let bounds = self.bounds().map_or_else(|| alloc.nil(), |b| b.to_doc(ctx));
 
@@ -591,9 +597,7 @@ impl ToDoc for ast::ConstGenericParam {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = super::items::declared_name_doc(ctx, self.name(), self.name_hole());
 
         let ty = self
             .ty()
@@ -608,12 +612,35 @@ impl ToDoc for ast::ConstGenericParam {
     }
 }
 
+/// A splice keeps its delimiters while its value uses ordinary expression
+/// formatting. Token traversal also retains comments between `$`, `{`, and
+/// the value, including line comments that require a following newline.
+pub(super) fn quote_hole_doc<'a>(
+    ctx: &'a RewriteContext<'a>,
+    syntax: &parser::SyntaxNode,
+) -> Doc<'a> {
+    token_doc(
+        ctx,
+        syntax,
+        ctx.config.indent_width as isize,
+        |node| ast::Expr::cast(node).map(|expr| TokenPiece::new(expr.to_doc(ctx))),
+        |_| None,
+    )
+}
+
+impl ToDoc for ast::QuoteHole {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        quote_hole_doc(ctx, self.syntax())
+    }
+}
+
 fn where_predicate_doc<'a>(
     predicate: ast::WhereClausePredicate,
     ctx: &'a RewriteContext<'a>,
 ) -> Doc<'a> {
     match predicate.kind() {
         ast::WherePredicateKind::Type(predicate) => predicate.to_doc(ctx),
+        ast::WherePredicateKind::Hole(hole) => hole.to_doc(ctx),
         ast::WherePredicateKind::Const(predicate) => match predicate.expr() {
             Some(expr) => expr.to_doc(ctx),
             None => ctx.alloc.nil(),
@@ -633,7 +660,7 @@ fn ends_with_braced_condition_and_comma(clause: &ast::WhereClause) -> bool {
         ast::WherePredicateKind::Const(predicate) => predicate
             .expr()
             .is_some_and(|expr| matches!(expr.kind(), ast::ExprKind::Block(_))),
-        ast::WherePredicateKind::Type(_) => false,
+        ast::WherePredicateKind::Type(_) | ast::WherePredicateKind::Hole(_) => false,
     };
     braced
         && std::iter::successors(last.syntax().next_sibling_or_token(), |element| {
@@ -982,10 +1009,39 @@ impl ToDoc for ast::Type {
             TypeKind::Mode(mode) => mode.to_doc(ctx),
             TypeKind::Ptr(ptr) => ptr.to_doc(ctx),
             TypeKind::Path(path) => path.to_doc(ctx),
+            TypeKind::Call(call) => call.to_doc(ctx),
+            TypeKind::Expr(expr) => expr.to_doc(ctx),
             TypeKind::TraitFamily(family) => family.to_doc(ctx),
             TypeKind::Tuple(tuple) => tuple.to_doc(ctx),
             TypeKind::Array(array) => array.to_doc(ctx),
             TypeKind::Never(never) => never.to_doc(ctx),
+            TypeKind::QuoteHole(hole) => quote_hole_doc(ctx, hole.syntax()),
+        }
+    }
+}
+
+impl ToDoc for ast::CallType {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        let alloc = &ctx.alloc;
+        let mut doc = match self.callee() {
+            Some(callee) => callee.to_doc(ctx),
+            None => alloc.nil(),
+        };
+        if let Some(args) = self.args() {
+            doc = doc.append(args.to_doc(ctx));
+        }
+        if let Some(generic_args) = self.generic_args() {
+            doc = doc.append(generic_args.to_doc(ctx));
+        }
+        doc
+    }
+}
+
+impl ToDoc for ast::ExprType {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        match self.expr() {
+            Some(expr) => expr.to_doc(ctx),
+            None => ctx.alloc.nil(),
         }
     }
 }
@@ -1129,7 +1185,9 @@ impl ToDoc for ast::PathSegment {
         let alloc = &ctx.alloc;
 
         if !has_comment_tokens(self.syntax()) {
-            let mut doc = if let Some(kind) = self.kind() {
+            let mut doc = if let Some(hole) = self.name_hole() {
+                hole.to_doc(ctx)
+            } else if let Some(kind) = self.kind() {
                 match kind {
                     ast::PathSegmentKind::QualifiedType(q) => q.to_doc(ctx),
                     _ => self
@@ -1153,6 +1211,9 @@ impl ToDoc for ast::PathSegment {
             self.syntax(),
             indent,
             |node| {
+                if let Some(hole) = ast::QuoteHole::cast(node.clone()) {
+                    return Some(TokenPiece::new(hole.to_doc(ctx)));
+                }
                 if let Some(qualified) = ast::QualifiedType::cast(node.clone()) {
                     return Some(TokenPiece::new(qualified.to_doc(ctx)));
                 }
@@ -1269,6 +1330,7 @@ impl ToDoc for ast::GenericArg {
             GenericArgKind::AssocType(assoc_arg) => assoc_arg.to_doc(ctx),
             GenericArgKind::Mode(mode) => ctx.alloc.text(if mode.is_mut() { "mut" } else { "ref" }),
             GenericArgKind::Infer(_) => ctx.alloc.text("_"),
+            GenericArgKind::Kind(kind_arg) => ctx.alloc.text(ctx.snippet_trimmed(&kind_arg)),
         }
     }
 }
@@ -1293,9 +1355,7 @@ impl ToDoc for ast::AssocTypeGenericArg {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        let Some(name) = self.name() else {
-            return alloc.nil();
-        };
+        let name = super::items::declared_name_doc(ctx, self.name(), self.name_hole());
         let Some(ty) = self.ty() else {
             return alloc.nil();
         };
@@ -1303,9 +1363,7 @@ impl ToDoc for ast::AssocTypeGenericArg {
         let args = self
             .generic_args()
             .map_or_else(|| alloc.nil(), |args| args.to_doc(ctx));
-        alloc
-            .text(ctx.token(&name))
-            .append(args)
+        name.append(args)
             .append(alloc.text(" = "))
             .append(ty.to_doc(ctx))
     }
@@ -1314,9 +1372,13 @@ impl ToDoc for ast::AssocTypeGenericArg {
 impl ToDoc for ast::TupleType {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         if !has_comment_tokens(self.syntax()) {
-            let mut items: Vec<_> = self.elem_tys().map(|ty| ty.to_doc(ctx)).collect();
-            if items.len() == 1 {
-                return singleton_tuple(ctx, "(", ")", items.pop().unwrap());
+            let mut elems = self.elem_tys();
+            // A spread alone already makes a tuple.
+            if let Some(elem) = elems.next()
+                && elems.next().is_none()
+                && !matches!(elem.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
+            {
+                return singleton_tuple(ctx, "(", ")", elem.to_doc(ctx));
             }
         }
 
@@ -1379,6 +1441,8 @@ impl ToDoc for ast::Expr {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         use parser::ast::ExprKind;
         match self.kind() {
+            ExprKind::QuoteHole(hole) => quote_hole_doc(ctx, hole.syntax()),
+            ExprKind::Quote(quote) => quote.to_doc(ctx),
             ExprKind::Lit(lit) => lit.to_doc(ctx),
             ExprKind::Block(block) => block.to_doc(ctx),
             ExprKind::Closure(closure) => closure.to_doc(ctx),

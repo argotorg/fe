@@ -37,62 +37,62 @@ impl super::Parse for PathSegmentScope {
     type Error = ParseError;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        match parser.current_kind() {
-            Some(SyntaxKind::Lt) if is_qualified_type(parser) => {
-                parser.parse(QualifiedTypeScope::default())
-            }
-            Some(kind) if is_path_segment(kind) => {
-                parser.bump();
-
-                if parser.current_kind_same_line() == Some(SyntaxKind::Lt) && is_lshift(parser) {
-                    if lshift_opens_generic_args(parser) {
-                        // Errors inside the arguments are reported as they are parsed.
-                        let _ = parser.parse(GenericArgListScope::new(self.is_expr));
-                    }
-                    return Ok(());
-                }
-
-                let is_turbofish = parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
-                    && parser.peek_two() == (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt));
-
-                if (is_turbofish
-                    || (parser.current_kind_same_line() == Some(SyntaxKind::Lt)
-                        && !is_lt_eq(parser)))
-                    && parser.probe(
-                        ProbeKind::GenericArgList {
-                            is_expr: self.is_expr,
-                            expr_path: self.expr_path,
-                        },
-                        |parser| {
-                            parser.bump_if(SyntaxKind::Colon2);
-                            parser.parses_without_error(GenericArgListScope::new(self.is_expr))
-                                && !(self.expr_path
-                                    && parser
-                                        .current_kind_same_line()
-                                        .is_some_and(cannot_follow_path_expr))
-                        },
-                    )
-                {
-                    if is_turbofish {
-                        parser.bump_trivias();
-                        parser.add_error(ParseError::Unexpected(
-                            "unexpected turbofish syntax `::<`; remove the double colons".into(),
-                            TextRange::at(parser.current_pos, TextSize::from(3)),
-                        ));
-                        parser.bump_expected(SyntaxKind::Colon2);
-                    }
-                    parser
-                        .parse(GenericArgListScope::new(self.is_expr))
-                        .expect("the probe suggests this will succeed");
-                }
-                Ok(())
-            }
-            _ => Err(ParseError::expected(
-                &[SyntaxKind::PathSegment],
-                None,
-                parser.end_of_prev_token,
-            )),
+        if parser.current_kind() == Some(SyntaxKind::Lt) && is_qualified_type(parser) {
+            return parser.parse(QualifiedTypeScope::default());
         }
+
+        let pos = parser.end_of_prev_token;
+        if !parser
+            .parse_name_hole()
+            .map_err(|_| ParseError::expected(&[SyntaxKind::PathSegment], None, pos))?
+        {
+            if !parser.current_kind().is_some_and(is_path_segment) {
+                return Err(ParseError::expected(&[SyntaxKind::PathSegment], None, pos));
+            }
+            parser.bump();
+        }
+
+        if parser.current_kind_same_line() == Some(SyntaxKind::Lt) && is_lshift(parser) {
+            if lshift_opens_generic_args(parser) {
+                // Errors inside the arguments are reported as they are parsed.
+                let _ = parser.parse(GenericArgListScope::new(self.is_expr));
+            }
+            return Ok(());
+        }
+
+        let is_turbofish = parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
+            && parser.peek_two() == (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt));
+
+        if (is_turbofish
+            || (parser.current_kind_same_line() == Some(SyntaxKind::Lt) && !is_lt_eq(parser)))
+            && parser.probe(
+                ProbeKind::GenericArgList {
+                    is_expr: self.is_expr,
+                    expr_path: self.expr_path,
+                },
+                |parser| {
+                    parser.bump_if(SyntaxKind::Colon2);
+                    parser.parses_without_error(GenericArgListScope::new(self.is_expr))
+                        && !(self.expr_path
+                            && parser
+                                .current_kind_same_line()
+                                .is_some_and(cannot_follow_path_expr))
+                },
+            )
+        {
+            if is_turbofish {
+                parser.bump_trivias();
+                parser.add_error(ParseError::Unexpected(
+                    "unexpected turbofish syntax `::<`; remove the double colons".into(),
+                    TextRange::at(parser.current_pos, TextSize::from(3)),
+                ));
+                parser.bump_expected(SyntaxKind::Colon2);
+            }
+            parser
+                .parse(GenericArgListScope::new(self.is_expr))
+                .expect("the probe suggests this will succeed");
+        }
+        Ok(())
     }
 }
 

@@ -1,0 +1,53 @@
+//! A pure postfix trace of a wire's ancestry. Each record produces one
+//! result, identified by its position in the trace. Source records refer to
+//! input addresses. Add and Sub consume the preceding two stack results
+//! in left-to-right order. Scale consumes one result and records its factor.
+//! The wire's position in the output shape gives its final address.
+
+use core::Copy
+
+pub enum TraceStep<K> {
+    Source(usize),
+    Scale(K),
+    Add,
+    Sub,
+}
+impl<K: Copy> Copy for TraceStep<K> {}
+
+/// Capacity C bounds the number of ancestry records for one wire.
+/// Shared ancestors may occur in more than one trace.
+pub struct Wire<K: Copy, const C: usize> {
+    steps: [TraceStep<K>; C],
+    len: usize,
+}
+impl<K: Copy, const C: usize> Copy for Wire<K, C> {}
+
+impl<K: Copy, const C: usize> Wire<K, C> {
+    pub fn source(_ address: usize) -> Self {
+        let step: TraceStep<K> = TraceStep::Source(address)
+        Wire { steps: [step; C], len: 0 }.push(step)
+    }
+
+    pub fn len(self) -> usize { self.len }
+
+    pub fn step(self, _ i: usize) -> TraceStep<K> {
+        assert(i < self.len)
+        self.steps[i]
+    }
+
+    pub(ingot) fn push(own self, _ step: TraceStep<K>) -> Self {
+        var wire = self
+        assert(wire.len < C)
+        wire.steps[wire.len] = step
+        wire.len = wire.len + 1
+        wire
+    }
+
+    pub(ingot) fn append(own self, _ other: own Self) -> Self {
+        var wire = self
+        assert(wire.len + other.len <= C)
+        for i in 0..other.len { wire.steps[wire.len + i] = other.steps[i] }
+        wire.len = wire.len + other.len
+        wire
+    }
+}

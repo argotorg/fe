@@ -205,6 +205,25 @@ pub enum TyLowerDiag<'db> {
         collection: TyId<'db>,
         position: &'static str,
     },
+    /// A compile-time-only type (such as `Type`) used in a runtime position.
+    CompileTimeOnlyType {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        position: &'static str,
+    },
+    /// A target root provider type (`std::{native,wasm,gpu}::Host` or
+    /// `std::evm::effects::Evm`) used in a non-effect value, parameter, return,
+    /// or field position.
+    RootEffectTypeInValuePosition {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        position: &'static str,
+    },
+    /// Bare `u64` type written on `Target::Gpu` without the `std::root::U64`
+    /// root capability.
+    GpuU64RequiresCapability {
+        span: DynLazySpan<'db>,
+    },
     InvalidTypeArgKind {
         span: DynLazySpan<'db>,
         expected: Option<Kind<'db>>,
@@ -309,10 +328,19 @@ pub enum TyLowerDiag<'db> {
         abort: ConstAbort<'db>,
     },
     ConstEvalNonConstCall(DynLazySpan<'db>),
+    ConstEvalCapabilityDenied {
+        span: DynLazySpan<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstEvalDivisionByZero(DynLazySpan<'db>),
     ConstEvalOutOfBounds(DynLazySpan<'db>),
     ConstEvalInvalidOperation {
         span: DynLazySpan<'db>,
+        message: String,
+    },
+    ConstEvalUserFail {
+        span: DynLazySpan<'db>,
+        site: Option<DynLazySpan<'db>>,
         message: String,
     },
     ConstEvalInvalidBorrow(DynLazySpan<'db>),
@@ -473,6 +501,9 @@ impl TyLowerDiag<'_> {
             Self::FamilyNonPlainConstParam { .. } => 98,
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
+            Self::CompileTimeOnlyType { .. } => 99,
+            Self::RootEffectTypeInValuePosition { .. } => 101,
+            Self::GpuU64RequiresCapability { .. } => 102,
             Self::InvalidTypeArgKind { .. } => 1,
             Self::RecursiveType { .. } => 2,
             Self::GrowingRecursiveType(_) => 57,
@@ -494,9 +525,11 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalAssertionFailed { .. } => 36,
             Self::ConstEvalAborted { .. } => 72,
             Self::ConstEvalNonConstCall(_) => 24,
+            Self::ConstEvalCapabilityDenied { .. } => 100,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
             Self::ConstEvalInvalidOperation { .. } => 52,
+            Self::ConstEvalUserFail { .. } => 101,
             Self::ConstEvalInvalidBorrow(_) => 53,
             Self::ConstEvalInvalidProviderUse(_) => 54,
             Self::ConstEvalVariantMismatch(_) => 55,
@@ -815,6 +848,17 @@ pub enum BodyDiag<'db> {
         first: DynLazySpan<'db>,
         key: PathId<'db>,
     },
+    /// A `with` expression tried to shadow or bind a root-only effect.
+    WithRootOnlyEffect {
+        primary: DynLazySpan<'db>,
+        key: Option<PathId<'db>>,
+        given: TyId<'db>,
+    },
+    /// Bare `u64` literal, cast, or operator used on `Target::Gpu` without the
+    /// `std::root::U64` root capability.
+    GpuU64RequiresCapability {
+        primary: DynLazySpan<'db>,
+    },
 
     ReturnedTypeMismatch {
         primary: DynLazySpan<'db>,
@@ -860,6 +904,12 @@ pub enum BodyDiag<'db> {
     /// arguments of this call, as `S<{N - 5}>` does at `N = 2`. `fault` is the
     /// evaluation failure, reported at the constant.
     CallReturnTypeConstFault {
+        call: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
+    /// A constant or compile-time type expression in a callee's parameter type
+    /// fails to evaluate for the generic arguments of this call.
+    CallParamTypeConstFault {
         call: DynLazySpan<'db>,
         fault: Box<TyDiagCollection<'db>>,
     },
@@ -1457,6 +1507,11 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
     },
+    ConstFnCapabilityDenied {
+        primary: DynLazySpan<'db>,
+        callee: CallableDef<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstFnEffectfulCall {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
@@ -1646,6 +1701,8 @@ impl<'db> BodyDiag<'db> {
             Self::WithEffectTraitUnsatisfied { .. } => 75,
             Self::WithEffectTypeUnsatisfied { .. } => 76,
             Self::DuplicateWithKey { .. } => 159,
+            Self::WithRootOnlyEffect { .. } => 166,
+            Self::GpuU64RequiresCapability { .. } => 167,
             Self::AmbiguousEffect { .. } => 40,
             Self::ReturnedTypeMismatch { .. } => 13,
             Self::TypeMustBeKnown(..) => 14,
@@ -1657,7 +1714,7 @@ impl<'db> BodyDiag<'db> {
             Self::RuntimeParameterInConst { .. } => 158,
             Self::ConstDependencyMustBeKnown { .. } => 90,
             Self::ConstEvaluationFailed { .. } => 89,
-            Self::CallReturnTypeConstFault { .. } => 96,
+            Self::CallReturnTypeConstFault { .. } | Self::CallParamTypeConstFault { .. } => 96,
             Self::FieldTypeConstFault { .. } => 163,
             Self::WhereConstPredicateFailed(..) => 91,
             Self::GenericConstPredicateUnsupported(..) => 92,
@@ -1766,6 +1823,7 @@ impl<'db> BodyDiag<'db> {
             Self::RecvFallbackReturnTypeNotAllowed { .. } => 80,
             Self::ConstFnEffectsNotAllowed(_) => 55,
             Self::ConstFnNonConstCall { .. } => 62,
+            Self::ConstFnCapabilityDenied { .. } => 165,
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,

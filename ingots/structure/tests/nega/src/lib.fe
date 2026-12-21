@@ -1,0 +1,24 @@
+//! `negacyclic_mul`: the product modulo `x^n + 1` over F17, against the
+//! schoolbook oracle and the values computed independently of Fe.
+
+use structure::{F17, Fft, Pair, RPow, LPow, Container, Index}
+use structure::{negacyclic_mul, negacyclic_direct, from_array, to_array, from_u64s, same}
+
+fn product<S: * -> * + Container + Fft, const N: usize>(_ a: [u64; N], _ b: [u64; N], _ want: [u64; N]) -> bool
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container + Index
+{
+    let fa: [F17; N] = from_u64s<F17, N>(a)
+    let fb: [F17; N] = from_u64s<F17, N>(b)
+    let c = negacyclic_mul<S, F17>(from_array<S, F17, N>(fa), from_array<S, F17, N>(fb))
+    let got: [F17; N] = to_array<<<S as Fft>::Out as Fft>::Out, F17, N>(c)
+    same(got, negacyclic_direct(fa, fb)) && same(got, from_u64s<F17, N>(want))
+}
+
+#[test]
+fn negacyclic_2() { assert(product<Pair, 2>([1, 2], [3, 4], [12, 10])) }
+#[test]
+fn negacyclic_4() { assert(product<RPow<Pair, 2>, 4>([1, 2, 3, 4], [5, 6, 7, 8], [12, 15, 2, 9])) }
+#[test]
+fn negacyclic_8() {
+    assert(product<LPow<Pair, 3>, 8>([1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1], [10, 9, 12, 0, 5, 8, 7, 0]))
+}

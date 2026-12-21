@@ -26,12 +26,9 @@ use crate::analysis::{
         unify::UnificationTable,
     },
 };
-use crate::{
-    Ingot,
-    hir_def::{
-        GenericArg, GenericParamOwner, HirIngot, IdentId, ImplTrait, ModeMarker, PathId,
-        TraitRefId as HirTraitRefId, TypeId, TypeKind, scope_graph::ScopeId,
-    },
+use crate::hir_def::{
+    GenericArg, GenericParamOwner, IdentId, ImplTrait, ModeMarker, PathId,
+    TraitRefId as HirTraitRefId, TypeId, TypeKind, scope_graph::ScopeId,
 };
 use common::indexmap::IndexSet;
 use constraint::collect_constraints;
@@ -223,14 +220,14 @@ pub enum Selection<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct TraitSolveCx<'db> {
-    origin_ingot: Ingot<'db>,
+    origin_view: crate::hir_def::IngotView<'db>,
     assumptions: PredicateListId<'db>,
 }
 
 impl<'db> TraitSolveCx<'db> {
     pub fn new(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Self {
         Self {
-            origin_ingot: scope.ingot(db),
+            origin_view: scope.ingot_view(db),
             assumptions: PredicateListId::empty_list(db),
         }
     }
@@ -246,8 +243,8 @@ impl<'db> TraitSolveCx<'db> {
         self.assumptions
     }
 
-    pub(crate) fn origin_ingot(self) -> Ingot<'db> {
-        self.origin_ingot
+    pub(crate) fn origin_view(self) -> crate::hir_def::IngotView<'db> {
+        self.origin_view
     }
 
     pub(crate) fn select_impl(
@@ -300,33 +297,41 @@ impl<'db> TraitSolveCx<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
         inst: TraitInstId<'db>,
-    ) -> (Ingot<'db>, Option<Ingot<'db>>) {
-        Self::search_ingots_for_trait_inst_with_origin(db, self.origin_ingot, inst)
+    ) -> (
+        crate::hir_def::IngotView<'db>,
+        Option<crate::hir_def::IngotView<'db>>,
+    ) {
+        Self::search_ingots_for_trait_inst_with_origin(db, self.origin_view, inst)
     }
 
     pub(crate) fn search_ingots_for_trait_inst_with_origin(
         db: &'db dyn HirAnalysisDb,
-        origin_ingot: Ingot<'db>,
+        origin_view: crate::hir_def::IngotView<'db>,
         inst: TraitInstId<'db>,
-    ) -> (Ingot<'db>, Option<Ingot<'db>>) {
-        let trait_ingot = inst.def(db).ingot(db);
+    ) -> (
+        crate::hir_def::IngotView<'db>,
+        Option<crate::hir_def::IngotView<'db>>,
+    ) {
+        let trait_view = inst.def(db).ingot_view(db);
         let self_ty = inst.self_ty(db);
-        let self_ingot = self_ty.ingot(db).or_else(|| {
+        let self_view = self_ty.ingot_view(db).or_else(|| {
             // For projection `Self` types that still don't yield an ingot (e.g. all-trait-param
             // args), fall back to other trait arguments as a best-effort proxy.
             match self_ty.data(db) {
-                TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
-                    inst.args(db).iter().skip(1).find_map(|ty| ty.ingot(db))
-                }
+                TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => inst
+                    .args(db)
+                    .iter()
+                    .skip(1)
+                    .find_map(|ty| ty.ingot_view(db)),
                 _ => None,
             }
         });
 
-        let primary = self_ingot.unwrap_or(origin_ingot);
-        if primary == trait_ingot {
+        let primary = self_view.unwrap_or(origin_view);
+        if primary == trait_view {
             (primary, None)
         } else {
-            (primary, Some(trait_ingot))
+            (primary, Some(trait_view))
         }
     }
 
@@ -335,24 +340,24 @@ impl<'db> TraitSolveCx<'db> {
         db: &'db dyn HirAnalysisDb,
         inst: TraitInstId<'db>,
     ) -> ScopeId<'db> {
-        Self::normalization_scope_for_trait_inst_with_origin(db, self.origin_ingot, inst)
+        Self::normalization_scope_for_trait_inst_with_origin(db, self.origin_view, inst)
     }
 
     pub(crate) fn normalization_scope_for_trait_inst_with_origin(
         db: &'db dyn HirAnalysisDb,
-        origin_ingot: Ingot<'db>,
+        origin_view: crate::hir_def::IngotView<'db>,
         inst: TraitInstId<'db>,
     ) -> ScopeId<'db> {
-        let norm_ingot = inst
+        let norm_view = inst
             .self_ty(db)
-            .ingot(db)
-            .or_else(|| inst.args(db).iter().find_map(|ty| ty.ingot(db)))
-            .unwrap_or(origin_ingot);
-        norm_ingot.root_mod(db).scope()
+            .ingot_view(db)
+            .or_else(|| inst.args(db).iter().find_map(|ty| ty.ingot_view(db)))
+            .unwrap_or(origin_view);
+        norm_view.root_mod_at(db).scope()
     }
 
     pub(crate) fn origin_scope(self, db: &'db dyn HirAnalysisDb) -> ScopeId<'db> {
-        self.origin_ingot.root_mod(db).scope()
+        self.origin_view.root_mod_at(db).scope()
     }
 }
 
@@ -392,20 +397,20 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
 )]
 fn is_query_satisfiable<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: Ingot<'db>,
+    origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<TraitSolverQuery<'db>>,
 ) -> GoalSatisfiability<'db> {
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
         return GoalSatisfiability::ContainsInvalid;
     };
 
-    solve(db, origin_ingot, query)
+    solve(db, origin_view, query)
 }
 
 fn is_query_satisfiable_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _origin_ingot: Ingot<'db>,
+    _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
 ) -> GoalSatisfiability<'db> {
     // A cycle can arise while collecting an impl whose constraints contain an associated-type
@@ -423,7 +428,7 @@ fn is_query_satisfiable_cycle_fn<'db>(
     cycle: &salsa::Cycle,
     last: &GoalSatisfiability<'db>,
     value: GoalSatisfiability<'db>,
-    _origin_ingot: Ingot<'db>,
+    _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
 ) -> GoalSatisfiability<'db> {
     if cycle.iteration() >= 8
@@ -445,7 +450,7 @@ fn is_query_satisfiable_cycle_fn<'db>(
 )]
 fn normalize_projection_step_query<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: Ingot<'db>,
+    origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
     if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
@@ -454,13 +459,13 @@ fn normalize_projection_step_query<'db>(
         };
     }
 
-    solve_normalize(db, origin_ingot, query)
+    solve_normalize(db, origin_view, query)
 }
 
 fn normalize_projection_step_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _origin_ingot: Ingot<'db>,
+    _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
     Solution {
@@ -473,7 +478,7 @@ fn normalize_projection_step_cycle_fn<'db>(
     cycle: &salsa::Cycle,
     last: &Solution<ProjectionStep<'db>>,
     value: Solution<ProjectionStep<'db>>,
-    _origin_ingot: Ingot<'db>,
+    _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
     if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
@@ -501,13 +506,13 @@ pub(crate) fn normalize_projection_step<'db>(
         trait_ref: assoc.trait_,
         name: assoc.name,
         mode: assoc.mode,
-        scope: scope.ingot(db).root_mod(db).scope(),
+        scope: scope.ingot_view(db).root_mod_at(db).scope(),
         assumptions,
         resolve_impls,
     };
     let canonicalized = Canonicalized::new(db, query);
     let sol =
-        normalize_projection_step_query(db, solve_cx.origin_ingot(), canonicalized.canonical());
+        normalize_projection_step_query(db, solve_cx.origin_view(), canonicalized.canonical());
     let mut table = UnificationTable::new(db);
     canonicalized.extract_solution(&mut table, sol)
 }
@@ -519,7 +524,7 @@ pub(crate) fn normalize_projection_step<'db>(
 )]
 fn query_has_solution<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: Ingot<'db>,
+    origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<TraitSolverQuery<'db>>,
     target: Canonical<TraitInstId<'db>>,
     relation: TargetSolutionMatch,
@@ -527,13 +532,13 @@ fn query_has_solution<'db>(
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
         return TargetSolutionStatus::NotFound;
     }
-    has_solution(db, origin_ingot, query, target, relation)
+    has_solution(db, origin_view, query, target, relation)
 }
 
 fn query_has_solution_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _origin_ingot: Ingot<'db>,
+    _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
     _target: Canonical<TraitInstId<'db>>,
     _relation: TargetSolutionMatch,
@@ -547,7 +552,7 @@ fn query_has_solution_cycle_fn<'db>(
     cycle: &salsa::Cycle,
     last: &TargetSolutionStatus,
     value: TargetSolutionStatus,
-    _origin_ingot: Ingot<'db>,
+    _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
     _target: Canonical<TraitInstId<'db>>,
     _relation: TargetSolutionMatch,
@@ -568,7 +573,7 @@ pub(crate) fn goal_query_has_solution<'db>(
     matches!(
         query_has_solution(
             db,
-            solve_cx.origin_ingot(),
+            solve_cx.origin_view(),
             query.canonical(),
             target,
             TargetSolutionMatch::Equal,
@@ -586,7 +591,7 @@ pub(crate) fn goal_query_has_no_distinct_solution<'db>(
     matches!(
         query_has_solution(
             db,
-            solve_cx.origin_ingot(),
+            solve_cx.origin_view(),
             query.canonical(),
             target,
             TargetSolutionMatch::NotEqual,
@@ -600,7 +605,7 @@ pub fn is_goal_query_satisfiable<'db>(
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
 ) -> GoalSatisfiability<'db> {
-    is_query_satisfiable(db, solve_cx.origin_ingot(), query.canonical()).clone()
+    is_query_satisfiable(db, solve_cx.origin_view(), query.canonical()).clone()
 }
 
 pub fn is_goal_satisfiable<'db>(
@@ -827,11 +832,12 @@ fn check_ty_wf_structural<'db>(
         | TyData::TyVar(_)
         | TyData::TyParam(_)
         | TyData::TyBase(_)
+        | TyData::TypeEval(_)
         | TyData::Never
         | TyData::Invalid(_) => {}
     }
 
-    if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_)) {
+    if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_) | TyData::TypeEval(_)) {
         let normalized = normalize_ty(
             db,
             ty,
@@ -992,6 +998,8 @@ fn check_sem_const_wf<'db>(
             }
             WellFormedness::WellFormed
         }
+        SemConstValue::Type(ty) => check_ty_wf_structural(db, solve_cx, *ty),
+        SemConstValue::Meta { ty, .. } => check_ty_wf_structural(db, solve_cx, *ty),
         SemConstValue::Unit | SemConstValue::Scalar { .. } => WellFormedness::WellFormed,
     }
 }

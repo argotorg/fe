@@ -1,7 +1,7 @@
 use parser::ast;
 
 use super::define_lazy_span_node;
-use crate::span::params::LazyTraitRefSpan;
+use crate::span::params::{LazyGenericArgListSpan, LazyTraitRefSpan};
 use crate::span::{item::LazyBodySpan, path::LazyPathSpan};
 
 define_lazy_span_node!(LazyTySpan);
@@ -49,7 +49,19 @@ impl<'db> LazyTySpan<'db> {
     pub fn into_trait_family_type(self) -> LazyTraitFamilyTypeSpan<'db> {
         LazyTraitFamilyTypeSpan(self.0)
     }
+
+    pub fn into_call_type(self) -> LazyCallTypeSpan<'db> {
+        LazyCallTypeSpan(self.0)
+    }
 }
+
+define_lazy_span_node!(
+    LazyCallTypeSpan,
+    ast::CallType,
+    @node {
+        (generic_args, generic_args, LazyGenericArgListSpan),
+    }
+);
 
 define_lazy_span_node!(
     LazyTraitFamilyTypeSpan,

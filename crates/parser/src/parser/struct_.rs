@@ -4,6 +4,7 @@ use super::{
     ErrProof, Parser, Recovery,
     attr::parse_attr_list,
     define_scope,
+    expr_atom::parse_declaration_list_element,
     func::FuncScope,
     item::parse_vis_restriction,
     param::{ItemBlock, parse_generic_params_opt, parse_where_clause_opt},
@@ -27,9 +28,7 @@ impl super::Parse for StructScope {
             SyntaxKind::LBrace,
         ]);
 
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Struct))? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::Struct)?;
 
         parser.expect_and_pop_recovery_stack()?;
         parse_generic_params_opt(parser)?;
@@ -66,7 +65,11 @@ impl super::Parse for RecordFieldDefListScope {
             true,
             SyntaxKind::RecordFieldDefList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(RecordFieldDefScope::new(true)),
+            |parser| {
+                parse_declaration_list_element(parser, |parser| {
+                    parser.parse(RecordFieldDefScope::new(true))
+                })
+            },
         )
     }
 }
@@ -109,7 +112,9 @@ impl super::Parse for RecordFieldDefScope {
         if matches!(
             parser.peek_n_non_trivia(2).as_slice(),
             [SyntaxKind::UnsafeKw, SyntaxKind::Ident]
-        ) {
+        ) || (parser.quote_scope_depth() > 0
+            && parser.peek_n_non_trivia(2) == [SyntaxKind::UnsafeKw, SyntaxKind::Dollar])
+        {
             if !self.allow_unsafe {
                 parser.error_msg_on_current_token(
                     "only struct and enum variant fields can be `unsafe`",
@@ -121,10 +126,12 @@ impl super::Parse for RecordFieldDefScope {
         // Optional `mut` marker for fields (e.g. `mut field: Type`)
         parser.bump_if(SyntaxKind::MutKw);
 
-        if parser.find(
-            SyntaxKind::Ident,
-            ExpectedKind::Name(SyntaxKind::RecordField),
-        )? {
+        if !parser.parse_name_hole()?
+            && parser.find(
+                SyntaxKind::Ident,
+                ExpectedKind::Name(SyntaxKind::RecordField),
+            )?
+        {
             parser.bump();
         }
 

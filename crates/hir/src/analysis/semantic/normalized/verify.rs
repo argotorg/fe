@@ -372,7 +372,11 @@ fn verify_expr<'db>(
             }
             let value_ty = capability_target_ty(db, value_ty);
             let result_ty = capability_target_ty(db, result_ty);
-            type_is_boundary_compatible(db, body, value_ty, result_ty)
+            let direct_quote_type_hole = result_ty.is_type_val(db)
+                == Some(crate::analysis::ty::ty_def::Kind::Star)
+                && value_ty.is_type_val(db).is_some()
+                && is_direct_quote_type_hole_value(db, body, result);
+            (direct_quote_type_hole || type_is_boundary_compatible(db, body, value_ty, result_ty))
                 .then_some(())
                 .ok_or(NormalizedBodyVerifyError::ExpressionType)
         }
@@ -551,7 +555,10 @@ fn verify_expr<'db>(
             }
             Ok(())
         }
-        NExpr::Forward { .. } | NExpr::CodeRegionRef { .. } => Ok(()),
+        NExpr::Forward { .. }
+        | NExpr::CodeRegionRef { .. }
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => Ok(()),
     }
 }
 
@@ -632,6 +639,101 @@ fn capability_target_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<
     ty.as_capability(db).map_or(ty, |(_, target)| target)
 }
 
+fn is_direct_quote_type_hole_value<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: &NormalizedBody<'db>,
+    target: NValueId,
+) -> bool {
+    let Some(hir_body) = body.template_owner.body(db) else {
+        return false;
+    };
+    let mut used_in_type_hole = false;
+    let mut used_elsewhere = false;
+
+    for block in &body.blocks {
+        for statement in &block.statements {
+            match &statement.kind {
+                NStatementKind::Define {
+                    expr: NExpr::ItemQuote { expression, holes },
+                    ..
+                } => {
+                    let hir_holes = match expression.data(db, hir_body) {
+                        crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote {
+                            holes,
+                            ..
+                        }) => Some(holes.as_slice()),
+                        _ => None,
+                    };
+                    for (idx, op) in holes.iter().enumerate() {
+                        if op.value == target {
+                            if hir_holes.and_then(|h| h.get(idx)).is_some_and(|(_, exp)| {
+                                matches!(exp, crate::core::meta::QuoteHoleExpect::Type)
+                            }) {
+                                used_in_type_hole = true;
+                            } else {
+                                used_elsewhere = true;
+                            }
+                        }
+                    }
+                }
+                NStatementKind::Define { expr, .. } => {
+                    expr.for_each_value_operand(|op| {
+                        if op.value == target {
+                            used_elsewhere = true;
+                        }
+                    });
+                }
+                NStatementKind::Store { value, .. } => {
+                    if value.value == target {
+                        used_elsewhere = true;
+                    }
+                }
+                NStatementKind::End { access }
+                | NStatementKind::Drop {
+                    target: NDropTarget::Value(access),
+                } => {
+                    if *access == target {
+                        used_elsewhere = true;
+                    }
+                }
+                NStatementKind::Drop {
+                    target: NDropTarget::Place(_),
+                } => {}
+                NStatementKind::CheckIndex { index, .. } => {
+                    if *index == NIndex::Value(target) {
+                        used_elsewhere = true;
+                    }
+                }
+            }
+        }
+        match &block.terminator.kind {
+            NTerminatorKind::Branch { cond, .. } => {
+                if cond.value == target {
+                    used_elsewhere = true;
+                }
+            }
+            NTerminatorKind::MatchEnum { value, .. }
+            | NTerminatorKind::Return(Some(value))
+            | NTerminatorKind::Yield { value, .. } => {
+                if value.value == target {
+                    used_elsewhere = true;
+                }
+            }
+            NTerminatorKind::Goto(_)
+            | NTerminatorKind::Fail(_)
+            | NTerminatorKind::Unreachable
+            | NTerminatorKind::Return(None) => {}
+        }
+        for succ in block.terminator.kind.successors() {
+            if succ.args.iter().any(|op| op.value == target) {
+                used_elsewhere = true;
+            }
+        }
+    }
+
+    used_in_type_hole && !used_elsewhere
+}
+
 fn type_is_boundary_compatible<'db>(
     db: &'db dyn HirAnalysisDb,
     body: &NormalizedBody<'db>,
@@ -639,6 +741,12 @@ fn type_is_boundary_compatible<'db>(
     expected: TyId<'db>,
 ) -> bool {
     if actual == expected {
+        return true;
+    }
+    if expected.is_type_val(db) == Some(crate::analysis::ty::ty_def::Kind::Star)
+        && actual.is_type_val(db).is_some()
+        && crate::core::meta::owner_has_core_reflect_effect(db, body.template_owner)
+    {
         return true;
     }
     if let Some((kind, actual)) = actual.as_capability(db)
@@ -998,7 +1106,9 @@ fn value_has_mutable_view_origin<'db>(
         | NExpr::IsEnumVariant { .. }
         | NExpr::Call { .. }
         | NExpr::CodeRegionOffset { .. }
-        | NExpr::CodeRegionLen { .. } => None,
+        | NExpr::CodeRegionLen { .. }
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => None,
     };
     source.is_some_and(|source| value_has_mutable_view_origin(db, body, source, visiting))
 }

@@ -357,6 +357,7 @@ impl KindBound {
             KindBound::Mono => "*".to_string(),
             KindBound::Constraint => "Constraint".to_string(),
             KindBound::Shape => "shape".to_string(),
+            KindBound::Param(name) => name.to_string(),
             KindBound::Abs(lhs, rhs) => {
                 let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs");
                 let rhs = unwrap_partial_ref(rhs, "KindBound::Abs rhs").pretty_print();
@@ -917,6 +918,18 @@ impl<'db> Expr<'db> {
                     format!("{{ {} }}", expr_ref.pretty_print(db, body, indent))
                 };
                 format!("with ({bindings_str}) {body_str}")
+            }
+
+            Expr::ItemQuote { holes, .. } => {
+                let holes_str = holes
+                    .iter()
+                    .map(|(h, _)| {
+                        unwrap_partial_ref(h.data(db, body), "ItemQuote::hole")
+                            .pretty_print(db, body, indent)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("quote {{ /* holes: {holes_str} */ }}")
             }
         }
     }

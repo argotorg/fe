@@ -1,0 +1,149 @@
+//! The number-theoretic transform, its inverse and the negative-wrap product.
+
+use core::Functor
+use ingot::blocks::{Par1, Pair, Comp, Ap}
+use ingot::circuit::{TraceStep, Wire}
+use ingot::container::{Container, Index, Shape, Zip, Repeat, Transpose, LScan}
+use ingot::field::{Field, NttField, pow_size}
+use ingot::monoid::Product
+
+pub trait Fft where Self: * -> * {
+    type Out: * -> * + Container + Index
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Self::Out<K> uses K::E
+}
+
+/// The same transform with labelled sources and field-valued coefficients.
+pub trait CircuitFft: Fft where Self: * -> * {
+    fn circuit<K: NttField, const C: usize>(self: own Self<Wire<K, C>>, _ w: K) -> Self::Out<Wire<K, C>> uses K::E
+}
+
+trait FftOps<K: Field, V> {
+    fn butterfly(_ a: own V, _ b: own V) -> Pair<V>
+    fn scale(_ value: own V, _ factor: K) -> V uses K::E
+}
+
+trait FftStep<S: * -> * + Fft, K: NttField, V> {
+    fn transform(_ x: own S<V>, _ w: K) -> Ap<S::Out, V> uses K::E
+}
+
+struct Values {}
+impl<K: Field> FftOps<K, K> for Values {
+    fn butterfly(_ a: own K, _ b: own K) -> Pair<K> { Pair { a: a + b, b: a - b } }
+    fn scale(_ value: own K, _ factor: K) -> K uses K::E { K::fmul(factor, value) }
+}
+impl<S: * -> * + Fft, K: NttField> FftStep<S, K, K> for Values {
+    fn transform(_ x: own S<K>, _ w: K) -> Ap<S::Out, K> uses K::E { S::fft(x, w) }
+}
+
+struct Wires {}
+impl<K: Field, const C: usize> FftOps<K, Wire<K, C>> for Wires {
+    fn butterfly(_ a: own Wire<K, C>, _ b: own Wire<K, C>) -> Pair<Wire<K, C>> {
+        Pair {
+            a: a.append(b).push(TraceStep::Add),
+            b: a.append(b).push(TraceStep::Sub),
+        }
+    }
+    fn scale(_ value: own Wire<K, C>, _ factor: K) -> Wire<K, C> uses K::E {
+        value.push(TraceStep::Scale(factor))
+    }
+}
+impl<S: * -> * + CircuitFft, K: NttField, const C: usize> FftStep<S, K, Wire<K, C>> for Wires {
+    fn transform(_ x: own S<Wire<K, C>>, _ w: K) -> Ap<S::Out, Wire<K, C>> uses K::E { S::circuit(x, w) }
+}
+
+pub fn mul_pair<K: Field>(_ p: own (K, K)) -> K uses K::E {
+    let (a, b) = p
+    K::fmul(a, b)
+}
+
+/// `[1, w, w^2, ...]` in the flat order of `S`.
+pub fn powers<S: * -> * + Container, K: Field>(_ w: own K) -> S<K> uses K::E {
+    let (ps, _) = S::lscan<Product, K>(S::repeat(w))
+    ps
+}
+/// `omegas[i][j] = w^(i * j)`.
+fn omegas<G: * -> * + Container, F: * -> * + Container, K: Field>(_ w: own K) -> G<F<K>> uses K::E {
+    G::map(powers<G, K>(w), powers<F, K>)
+}
+fn twiddle<K: Field, V, I: FftOps<K, V>>(_ p: own (K, V)) -> V uses K::E {
+    let (factor, value) = p
+    I::scale(value, factor)
+}
+fn twiddle_row<F: * -> * + Container, K: Field, V, I: FftOps<K, V>>(_ p: own (F<K>, F<V>)) -> F<V> uses K::E {
+    let (ws, xs) = p
+    F::map(F::zip(ws, xs), twiddle<K, V, I>)
+}
+
+fn fft_pair<K: Field, V, I: FftOps<K, V>>(_ x: own Pair<V>) -> Pair<V> {
+    I::butterfly(x.a, x.b)
+}
+
+fn fft_comp<G: * -> * + Fft + Container, F: * -> * + Fft + Container, K: NttField, V, I>(
+    _ x: own Comp<G, F, V>, _ w: K
+) -> Comp<F::Out, G::Out, V> uses K::E
+    where I: FftOps<K, V> + FftStep<G, K, V> + FftStep<F, K, V>
+{
+    let wg = pow_size(w, F::SIZE)
+    let wf = pow_size(w, G::SIZE)
+    let t = G::transpose<F, V>(x.inner)
+    let y = F::map(t, |gk: own G<V>| <I as FftStep<G, K, V>>::transform(gk, wg))
+    let z = F::transpose<G::Out, V>(y)
+    let tw = G::Out::map(G::Out::zip(omegas<G::Out, F, K>(w), z), twiddle_row<F, K, V, I>)
+    let u = G::Out::map(tw, |fk: own F<V>| <I as FftStep<F, K, V>>::transform(fk, wf))
+    Comp { inner: G::Out::transpose<F::Out, V>(u) }
+}
+
+impl Fft for Par1 {
+    type Out = Par1
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Par1<K> uses K::E { self }
+}
+impl Fft for Pair {
+    type Out = Pair
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Pair<K> uses K::E { fft_pair<K, K, Values>(self) }
+}
+impl<G: * -> * + Fft + Container, F: * -> * + Fft + Container> Fft for Comp<G, F> {
+    type Out = Comp<F::Out, G::Out>
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Comp<F::Out, G::Out, K> uses K::E {
+        fft_comp<G, F, K, K, Values>(self, w)
+    }
+}
+
+impl CircuitFft for Par1 {
+    fn circuit<K: NttField, const C: usize>(self: own Self<Wire<K, C>>, _ w: K) -> Par1<Wire<K, C>> uses K::E { self }
+}
+impl CircuitFft for Pair {
+    fn circuit<K: NttField, const C: usize>(self: own Self<Wire<K, C>>, _ w: K) -> Pair<Wire<K, C>> uses K::E {
+        fft_pair<K, Wire<K, C>, Wires>(self)
+    }
+}
+impl<G: * -> * + CircuitFft + Container, F: * -> * + CircuitFft + Container> CircuitFft for Comp<G, F> {
+    fn circuit<K: NttField, const C: usize>(self: own Self<Wire<K, C>>, _ w: K) -> Comp<F::Out, G::Out, Wire<K, C>> uses K::E {
+        fft_comp<G, F, K, Wire<K, C>, Wires>(self, w)
+    }
+}
+
+fn mul_all<S: * -> * + Container, K: Field>(_ x: own S<K>, _ ws: own S<K>) -> S<K> uses K::E {
+    S::map(S::zip(ws, x), mul_pair<K>)
+}
+fn scale<S: * -> * + Container, K: Field>(_ x: own S<K>, _ c: own K) -> S<K> uses K::E {
+    S::map(x, |v: own K| K::fmul(v, c))
+}
+
+pub fn inverse<S: * -> * + Fft + Shape, K: NttField>(_ xs: own Ap<<S as Fft>::Out, K>, _ w: own K) -> Ap<<<S as Fft>::Out as Fft>::Out, K> uses K::E
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container
+{
+    let ys = <S as Fft>::Out::fft<K>(xs, w.inv())
+    scale<<<S as Fft>::Out as Fft>::Out, K>(ys, K::from_size(S::SIZE).inv())
+}
+
+pub fn negacyclic_mul<S: * -> * + Fft + Container, K: NttField>(_ a: own S<K>, _ b: own S<K>) -> Ap<<<S as Fft>::Out as Fft>::Out, K> uses (K::E, K::NttE)
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container
+{
+    let psi = K::primitive_root(2 * S::SIZE)
+    let w = K::fmul(psi, psi)
+    let fa = S::fft<K>(mul_all<S, K>(a, powers<S, K>(psi)), w)
+    let fb = S::fft<K>(mul_all<S, K>(b, powers<S, K>(psi)), w)
+    let fc = mul_all<<S as Fft>::Out, K>(fa, fb)
+    let c = inverse<S, K>(fc, w)
+    mul_all<<<S as Fft>::Out as Fft>::Out, K>(c, powers<<<S as Fft>::Out as Fft>::Out, K>(psi.inv()))
+}

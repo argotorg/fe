@@ -9,6 +9,7 @@ pub enum PrimTy {
     Int(IntTy),
     Uint(UintTy),
     String,
+    Type,
 }
 
 impl PrimTy {
@@ -44,6 +45,7 @@ impl PrimTy {
             PrimTy::Uint(UintTy::U256) => "u256",
             PrimTy::Uint(UintTy::Usize) => "usize",
             PrimTy::String => "String",
+            PrimTy::Type => "Type",
         }
     }
 
@@ -65,6 +67,7 @@ impl PrimTy {
             PrimTy::Uint(UintTy::U256),
             PrimTy::Uint(UintTy::Usize),
             PrimTy::String,
+            PrimTy::Type,
         ]
     }
 }

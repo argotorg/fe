@@ -220,6 +220,94 @@ impl<'db> TyId<'db> {
         }
     }
 
+    /// Returns the built-in compile-time `Type` type (representing types of kind `*`).
+    pub fn type_ty(db: &'db dyn HirAnalysisDb) -> Self {
+        Self::new(
+            db,
+            TyData::TyBase(TyBase::TypeVal(TypeValKindId::new(db, Kind::Star))),
+        )
+    }
+
+    /// Returns the compile-time `Type<K>` type carrying types of kind `kind`.
+    /// Invalid (`Kind::Any`) kinds canonicalize to `Kind::Star`.
+    pub fn type_of_kind(db: &'db dyn HirAnalysisDb, kind: Kind<'db>) -> Self {
+        let kind = if kind == Kind::Any { Kind::Star } else { kind };
+        Self::new(
+            db,
+            TyData::TyBase(TyBase::TypeVal(TypeValKindId::new(db, kind))),
+        )
+    }
+
+    pub fn type_eval(db: &'db dyn HirAnalysisDb, data: TypeEvalData<'db>, kind: Kind<'db>) -> Self {
+        Self::type_eval_with_profile(db, data, kind, super::const_check::EvalProfile::PureType)
+    }
+
+    pub fn type_eval_with_profile(
+        db: &'db dyn HirAnalysisDb,
+        data: TypeEvalData<'db>,
+        kind: Kind<'db>,
+        profile: super::const_check::EvalProfile,
+    ) -> Self {
+        Self::new(
+            db,
+            TyData::TypeEval(TypeEvalId::new(db, data, kind, profile)),
+        )
+    }
+
+    /// Returns `true` if `self` structurally contains any neutral `TyData::TypeEval` node.
+    pub fn contains_type_eval(self, db: &'db dyn HirAnalysisDb) -> bool {
+        if !self.has_projection(db) {
+            return false;
+        }
+        struct Finder<'db> {
+            db: &'db dyn HirAnalysisDb,
+            found: bool,
+        }
+        impl<'db> super::visitor::TyVisitor<'db> for Finder<'db> {
+            fn db(&self) -> &'db dyn HirAnalysisDb {
+                self.db
+            }
+            fn visit_ty(&mut self, ty: TyId<'db>) {
+                if self.found || !ty.has_projection(self.db) {
+                    return;
+                }
+                if matches!(ty.data(self.db), TyData::TypeEval(_)) {
+                    self.found = true;
+                    return;
+                }
+                super::visitor::walk_ty(self, ty);
+            }
+        }
+        let mut finder = Finder { db, found: false };
+        super::visitor::TyVisitable::visit_with(&self, &mut finder);
+        finder.found
+    }
+
+    /// If `self` is a compile-time `Type` value type (e.g., `Type` for `*` or
+    /// `Type<* -> *>` for higher-kinded constructors), returns the kind of the
+    /// types it carries.
+    pub fn is_type_val(self, db: &'db dyn HirAnalysisDb) -> Option<Kind<'db>> {
+        match self.data(db) {
+            TyData::TyBase(TyBase::TypeVal(kind_id)) => Some(kind_id.kind(db).clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is or structurally contains a compile-time-only
+    /// type (such as `Type`), which cannot appear in runtime data structures,
+    /// ABI/storage layout, or runtime codegen.
+    pub fn contains_compile_time_only(self, db: &'db dyn HirAnalysisDb) -> bool {
+        super::adt_def::ty_contains_compile_time_only(db, self)
+    }
+
+    pub fn contains_root_only_provider(self, db: &'db dyn HirAnalysisDb) -> bool {
+        super::adt_def::ty_contains_root_only_provider(db, self)
+    }
+
+    pub fn contains_u64(self, db: &'db dyn HirAnalysisDb) -> bool {
+        super::adt_def::ty_contains_u64(db, self)
+    }
+
     /// Returns `true` if the type is a never type.
     pub fn is_never(self, db: &dyn HirAnalysisDb) -> bool {
         matches!(self.data(db), TyData::Never)
@@ -227,20 +315,25 @@ impl<'db> TyId<'db> {
 
     /// Returns an ingot associated with this type.
     pub fn ingot(self, db: &'db dyn HirAnalysisDb) -> Option<Ingot<'db>> {
-        fn ingot_from_non_projection<'db>(
+        self.ingot_view(db).map(|view| view.ingot(db))
+    }
+
+    /// Returns a stage-indexed ingot view associated with this type.
+    pub fn ingot_view(self, db: &'db dyn HirAnalysisDb) -> Option<crate::hir_def::IngotView<'db>> {
+        fn ingot_view_from_non_projection<'db>(
             db: &'db dyn HirAnalysisDb,
             mut ty: TyId<'db>,
-        ) -> Option<Ingot<'db>> {
+        ) -> Option<crate::hir_def::IngotView<'db>> {
             loop {
                 match ty.data(db) {
-                    TyData::TyBase(TyBase::Adt(adt)) => return adt.ingot(db).into(),
+                    TyData::TyBase(TyBase::Adt(adt)) => return adt.ingot_view(db).into(),
                     TyData::TyBase(TyBase::Contract(contract)) => {
-                        return contract.top_mod(db).ingot(db).into();
+                        return contract.top_mod(db).ingot_view(db).into();
                     }
-                    TyData::TyBase(TyBase::Func(def)) => return def.ingot(db).into(),
+                    TyData::TyBase(TyBase::Func(def)) => return def.ingot_view(db).into(),
                     TyData::TyBase(TyBase::Closure(_)) => return None,
                     TyData::TyBase(TyBase::TraitFamily(family)) => {
-                        return Some(family.trait_(db).ingot(db));
+                        return Some(family.trait_(db).ingot_view(db));
                     }
                     TyData::TyApp(lhs, _) => {
                         ty = *lhs;
@@ -251,11 +344,13 @@ impl<'db> TyId<'db> {
         }
 
         match self.data(db) {
-            TyData::TyBase(TyBase::Adt(adt)) => adt.ingot(db).into(),
-            TyData::TyBase(TyBase::Contract(contract)) => contract.top_mod(db).ingot(db).into(),
-            TyData::TyBase(TyBase::Func(def)) => def.ingot(db).into(),
+            TyData::TyBase(TyBase::Adt(adt)) => adt.ingot_view(db).into(),
+            TyData::TyBase(TyBase::Contract(contract)) => {
+                contract.top_mod(db).ingot_view(db).into()
+            }
+            TyData::TyBase(TyBase::Func(def)) => def.ingot_view(db).into(),
             TyData::TyBase(TyBase::Closure(_)) => None,
-            TyData::TyApp(lhs, _) => lhs.ingot(db),
+            TyData::TyApp(lhs, _) => lhs.ingot_view(db),
             // Projection types don't have a single defining ingot, but we still want an ingot
             // that can be used to search for relevant trait impls. Using an ingot that is
             // referenced by the underlying trait arguments generally yields the best results.
@@ -264,13 +359,13 @@ impl<'db> TyId<'db> {
                 .args(db)
                 .iter()
                 .copied()
-                .find_map(|arg| ingot_from_non_projection(db, arg)),
+                .find_map(|arg| ingot_view_from_non_projection(db, arg)),
             TyData::QualifiedTy(trait_inst) => trait_inst
                 .args(db)
                 .iter()
                 .copied()
-                .find_map(|arg| ingot_from_non_projection(db, arg)),
-            TyData::TyBase(TyBase::TraitFamily(family)) => Some(family.trait_(db).ingot(db)),
+                .find_map(|arg| ingot_view_from_non_projection(db, arg)),
+            TyData::TyBase(TyBase::TraitFamily(family)) => Some(family.trait_(db).ingot_view(db)),
             _ => None,
         }
     }
@@ -294,7 +389,8 @@ impl<'db> TyId<'db> {
             TyData::TyApp(..)
             | TyData::AssocTy(_)
             | TyData::QualifiedTy(_)
-            | TyData::ConstTy(_) => ty_flags(db, self),
+            | TyData::ConstTy(_)
+            | TyData::TypeEval(_) => ty_flags(db, self),
         }
     }
 
@@ -347,6 +443,7 @@ impl<'db> TyId<'db> {
             TyData::TyApp(_, _) => pretty_print_ty_app(db, self, mode),
             TyData::TyBase(base) => base.pretty_print(db),
             TyData::ConstTy(const_ty) => const_ty.pretty_print_with_mode(db, mode),
+            TyData::TypeEval(eval) => eval.pretty_print_with_mode(db, mode),
             TyData::Never => "!".to_string(),
             TyData::Invalid(cause) => format!("invalid({})", cause.pretty_print(db)),
         }
@@ -907,6 +1004,42 @@ impl<'db> TyId<'db> {
             .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
     }
 
+    /// Returns `true` if this type is the sealed compile-time root capability
+    /// type `core::reflect::CompileTime`.
+    pub fn is_core_compile_time_root(self, db: &'db dyn HirAnalysisDb) -> bool {
+        super::is_compile_time_root_provider_ty(db, self)
+    }
+
+    /// Returns `true` if this type is a canonical compile-time-only reflection
+    /// or code-generation carrier (`core::reflect::{Field, Variant}`,
+    /// `core::meta::{Ident, Code, ParamBinding, PatScope}`).
+    pub fn is_core_meta_carrier(self, db: &'db dyn HirAnalysisDb) -> bool {
+        let ty = self.as_capability(db).map_or(self, |(_, inner)| inner);
+        let base = ty.base_ty(db);
+        let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+            return false;
+        };
+        if !base
+            .ingot(db)
+            .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+        {
+            return false;
+        }
+        let adt_ref = adt.adt_ref(db);
+        let Some(name) = adt_ref.name(db) else {
+            return false;
+        };
+        let top_mod = adt_ref.scope().top_mod(db).name(db).data(db).as_str();
+        matches!(
+            (top_mod, name.data(db).as_str()),
+            ("reflect", "Field" | "Variant" | "Attr")
+                | (
+                    "meta",
+                    "Ident" | "Code" | "ParamBinding" | "PatScope" | "DiagSite"
+                )
+        )
+    }
+
     pub(crate) fn is_param(self, db: &dyn HirAnalysisDb) -> bool {
         matches!(self.base_ty(db).data(db), TyData::TyParam(_))
     }
@@ -1001,7 +1134,9 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.scope(db)),
             TyData::TyBase(TyBase::Contract(c)) => Some(c.scope()),
             TyData::TyBase(TyBase::Func(func)) => Some(func.scope()),
-            TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(..) | TyBase::Shape(_)) => None,
+            TyData::TyBase(
+                TyBase::Closure(_) | TyBase::Prim(..) | TyBase::Shape(_) | TyBase::TypeVal(_),
+            ) => None,
             TyData::ConstTy(const_ty) => match const_ty.data(db) {
                 ConstTyData::TyVar(..) => None,
                 ConstTyData::TyParam(ty_param, _) => Some(ty_param.scope(db)),
@@ -1012,7 +1147,7 @@ impl<'db> TyId<'db> {
                 ConstTyData::UnEvaluated { body, .. } => Some(body.scope()),
             },
 
-            TyData::Never | TyData::Invalid(_) | TyData::TyVar(_) => None,
+            TyData::Never | TyData::Invalid(_) | TyData::TyVar(_) | TyData::TypeEval(_) => None,
             TyData::TyApp(..) => unreachable!(),
         }
     }
@@ -1020,7 +1155,7 @@ impl<'db> TyId<'db> {
     /// Returns the span of the name of the type, at its definition site
     pub fn name_span(self, db: &'db dyn HirAnalysisDb) -> Option<DynLazySpan<'db>> {
         match self.base_ty(db).data(db) {
-            TyData::TyVar(_) => None,
+            TyData::TyVar(_) | TyData::TypeEval(_) => None,
             TyData::TyParam(param) => param.scope(db).name_span(db),
             TyData::AssocTy(assoc_ty) => assoc_ty.scope(db)?.name_span(db),
             TyData::QualifiedTy(trait_inst) => trait_inst.def(db).scope().name_span(db),
@@ -1029,7 +1164,9 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.name_span(db)),
             TyData::TyBase(TyBase::Contract(c)) => c.scope().name_span(db),
             TyData::TyBase(TyBase::Func(func)) => Some(func.name_span()),
-            TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(_) | TyBase::Shape(_)) => None,
+            TyData::TyBase(
+                TyBase::Closure(_) | TyBase::Prim(_) | TyBase::Shape(_) | TyBase::TypeVal(_),
+            ) => None,
 
             TyData::ConstTy(ty) => match ty.data(db) {
                 ConstTyData::TyParam(param, _) => param.scope(db).name_span(db),
@@ -1137,7 +1274,16 @@ impl<'db> TyId<'db> {
             });
 
         let applicable_kind = applicable_ty.kind;
-        if !applicable_kind.does_match(rhs.kind(db)) {
+        let kind_matches = if applicable_kind.has_kind_param() {
+            let mut unifier = KindUnifier::default();
+            let mut param_map = FxHashMap::default();
+            let inst_expected =
+                instantiate_kind_params_to_vars(&applicable_kind, &mut unifier, &mut param_map);
+            unifier.unify(&inst_expected, rhs.kind(db)).is_ok()
+        } else {
+            applicable_kind.does_match(rhs.kind(db))
+        };
+        if !kind_matches {
             return invalid(InvalidCause::KindMismatch {
                 expected: Some(applicable_kind),
                 given: rhs,
@@ -1232,6 +1378,22 @@ impl<'db> TyId<'db> {
                 }
             }
             (None, TyData::ConstTy(const_ty)) => {
+                if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
+                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
+                        db,
+                        crate::hir_def::Partial::Present(*body),
+                        capture.clone(),
+                        super::const_ty::ConstBodyLowering::Eager,
+                    );
+                    if !evaluated.has_invalid(db) {
+                        return Ok(evaluated);
+                    }
+                    if let Some(cause) = evaluated.invalid_cause(db)
+                        && !matches!(cause, InvalidCause::ConstTyMismatch { .. })
+                    {
+                        return Err(ArgumentFailure::Local(cause));
+                    }
+                }
                 Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
                     given: TyId::const_ty(db, *const_ty),
                 }))
@@ -1322,7 +1484,10 @@ impl<'db> TyId<'db> {
     }
 
     pub(crate) fn from_hir_prim_ty(db: &'db dyn HirAnalysisDb, hir_prim: HirPrimTy) -> Self {
-        Self::new(db, TyData::TyBase(hir_prim.into()))
+        if hir_prim == HirPrimTy::Type {
+            return Self::type_ty(db);
+        }
+        Self::new(db, TyData::TyBase(TyBase::from_hir_prim_ty(db, hir_prim)))
     }
 
     pub(crate) fn evaluate_const_ty(
@@ -1369,6 +1534,22 @@ impl<'db> TyId<'db> {
             }
 
             (None, TyData::ConstTy(const_ty)) => {
+                if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
+                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
+                        db,
+                        crate::hir_def::Partial::Present(*body),
+                        capture.clone(),
+                        super::const_ty::ConstBodyLowering::Eager,
+                    );
+                    if !evaluated.has_invalid(db) {
+                        return Ok(evaluated);
+                    }
+                    if let Some(cause) = evaluated.invalid_cause(db)
+                        && !matches!(cause, InvalidCause::ConstTyMismatch { .. })
+                    {
+                        return Err(ArgumentFailure::Local(cause));
+                    }
+                }
                 Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
                     given: TyId::const_ty(db, *const_ty),
                 }))
@@ -1381,7 +1562,12 @@ impl<'db> TyId<'db> {
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
         match self.kind(db) {
-            Kind::Star | Kind::Shape | Kind::Const | Kind::Constraint => None,
+            Kind::Star
+            | Kind::Shape
+            | Kind::Const
+            | Kind::Constraint
+            | Kind::Param(_)
+            | Kind::Var(_) => None,
             Kind::Abs(inner) => Some(ApplicableTyProp {
                 kind: inner.0.clone(),
                 const_ty: None,
@@ -1683,6 +1869,10 @@ pub enum TyData<'db> {
 
     ConstTy(ConstTyId<'db>),
 
+    /// A stuck (neutral) compile-time type evaluation, e.g., `tree(T, N)` when
+    /// `N` is an abstract generic parameter or inference variable.
+    TypeEval(TypeEvalId<'db>),
+
     /// A never(bottom) type.
     Never,
 
@@ -1690,6 +1880,74 @@ pub enum TyData<'db> {
     // This type can be unified with any other types.
     // NOTE: For type soundness check in this level, we don't consider trait satisfiability.
     Invalid(InvalidCause<'db>),
+}
+
+/// A stuck compile-time `Type -> Type` evaluation paired with its static kind
+/// and the capability profile requested by the enclosing item.
+#[salsa::interned]
+#[derive(Debug)]
+pub struct TypeEvalId<'db> {
+    pub data: TypeEvalData<'db>,
+    pub kind: Kind<'db>,
+    #[returns(copy)]
+    pub profile: super::const_check::EvalProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum TypeEvalData<'db> {
+    /// Canonical neutral call: `tree(T, N)` or `rpow<H>(N)`.
+    Call {
+        callee: CallableDef<'db>,
+        generic_args: Vec<TyId<'db>>,
+        args: Vec<TypeEvalArg<'db>>,
+    },
+    /// General neutral type expression: `if BIG { u256 } else { u64 }`.
+    Expr {
+        body: Body<'db>,
+        capture: ConstCaptureEnv<'db>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum TypeEvalArg<'db> {
+    Type(TyId<'db>),
+    Const(ConstTyId<'db>),
+}
+
+impl<'db> TypeEvalId<'db> {
+    pub fn pretty_print_with_mode(self, db: &'db dyn HirAnalysisDb, mode: TypePrintMode) -> String {
+        match self.data(db) {
+            TypeEvalData::Call {
+                callee,
+                generic_args,
+                args,
+            } => {
+                let name = callee
+                    .name(db)
+                    .map_or_else(|| "<fn>".to_string(), |n| n.data(db).to_string());
+                let generics = if generic_args.is_empty() {
+                    String::new()
+                } else {
+                    let g = generic_args
+                        .iter()
+                        .map(|ty| ty.pretty_print_with_mode(db, mode))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("<{g}>")
+                };
+                let arg_str = args
+                    .iter()
+                    .map(|arg| match arg {
+                        TypeEvalArg::Type(ty) => ty.pretty_print_with_mode(db, mode),
+                        TypeEvalArg::Const(c) => c.pretty_print_with_mode(db, mode),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{name}{generics}({arg_str})")
+            }
+            TypeEvalData::Expr { .. } => "<type expr>".to_string(),
+        }
+    }
 }
 
 /// A closure expression within the body that contains it, at the mode that
@@ -1860,6 +2118,10 @@ pub enum InvalidCause<'db> {
         given: TyId<'db>,
     },
 
+    /// Deferred placeholder for a `TypeKind::Expr` during structural scans
+    /// (e.g. `adt_field_params`), where `holds()` must stay conservative.
+    DeferredTypeExpr,
+
     /// Type alias parameter is not bound.
     /// NOTE: In our type system, type alias is a macro, so we can't perform
     /// partial application to type alias.
@@ -1904,6 +2166,12 @@ pub enum InvalidCause<'db> {
         expr: ExprId,
     },
 
+    ConstEvalCapabilityDenied {
+        body: Body<'db>,
+        expr: ExprId,
+        required: super::const_check::EvalProfile,
+    },
+
     ConstEvalDivisionByZero {
         body: Body<'db>,
         expr: ExprId,
@@ -1917,6 +2185,13 @@ pub enum InvalidCause<'db> {
     ConstEvalInvalidOperation {
         body: Body<'db>,
         expr: ExprId,
+        message: String,
+    },
+
+    ConstEvalUserFail {
+        body: Body<'db>,
+        expr: ExprId,
+        site: Option<crate::span::DynLazySpan<'db>>,
         message: String,
     },
 
@@ -2045,7 +2320,19 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalNonConstCall { body, expr } => Some((
                 *body,
                 *expr,
-                "non-const function call in const context".to_string(),
+                "unsupported call in const context".to_string(),
+            )),
+            InvalidCause::ConstEvalCapabilityDenied {
+                body,
+                expr,
+                required,
+            } => Some((
+                *body,
+                *expr,
+                format!(
+                    "reflection query requires `{}` capability profile",
+                    required.name()
+                ),
             )),
             InvalidCause::ConstEvalDivisionByZero { body, expr } => Some((
                 *body,
@@ -2066,6 +2353,12 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 format!("invalid operation in const context: {message}"),
             )),
+            InvalidCause::ConstEvalUserFail {
+                body,
+                expr,
+                message,
+                ..
+            } => Some((*body, *expr, message.clone())),
             InvalidCause::ConstEvalInvalidBorrow { body, expr } => {
                 Some((*body, *expr, "invalid borrow in const context".to_string()))
             }
@@ -2186,9 +2479,11 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalUnsupported { .. } => "ConstEvalUnsupported".into(),
             InvalidCause::ConstEvalAssertionFailed { .. } => "ConstEvalAssertionFailed".into(),
             InvalidCause::ConstEvalNonConstCall { .. } => "ConstEvalNonConstCall".into(),
+            InvalidCause::ConstEvalCapabilityDenied { .. } => "ConstEvalCapabilityDenied".into(),
             InvalidCause::ConstEvalDivisionByZero { .. } => "ConstEvalDivisionByZero".into(),
             InvalidCause::ConstEvalOutOfBounds { .. } => "ConstEvalOutOfBounds".into(),
             InvalidCause::ConstEvalInvalidOperation { .. } => "ConstEvalInvalidOperation".into(),
+            InvalidCause::ConstEvalUserFail { .. } => "ConstEvalUserFail".into(),
             InvalidCause::ConstEvalInvalidBorrow { .. } => "ConstEvalInvalidBorrow".into(),
             InvalidCause::ConstEvalInvalidProviderUse { .. } => {
                 "ConstEvalInvalidProviderUse".into()
@@ -2215,6 +2510,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
+            InvalidCause::DeferredTypeExpr => "DeferredTypeExpr".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::Family(fault) => fault.describe(db),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
@@ -2228,6 +2524,20 @@ fn string_capacity_from_const_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> Option
     };
     const_ty.integer_value(db)?.to_usize()
 }
+
+/// A rigid universal kind binder (`kind K`) identified by its declaring scope
+/// and ordinal within that scope's kind-parameter list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, salsa::SalsaValue)]
+pub struct KindParam<'db> {
+    pub scope: ScopeId<'db>,
+    pub idx: u16,
+    pub name: IdentId<'db>,
+}
+
+/// An inference kind variable created when instantiating a kind-polymorphic
+/// declaration (`kind K`) at a use site or during overlap/impl matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, salsa::SalsaValue)]
+pub struct KindVar(pub u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum Kind<'db> {
@@ -2260,6 +2570,12 @@ pub enum Kind<'db> {
     /// (e.g. `4` or `const N: usize`). Never matches `*`, `shape`, or any
     /// arrow kind, so type-only positions reject const values automatically.
     Const,
+
+    /// A rigid universal kind binder (`kind K`) in scope.
+    Param(Box<KindParam<'db>>),
+
+    /// An inference kind variable during application or unification.
+    Var(KindVar),
 }
 
 fn find_const_where_type_expected<'db>(
@@ -2290,6 +2606,8 @@ impl<'db> Kind<'db> {
             | (Self::Shape, Self::Shape)
             | (Self::Const, Self::Const)
             | (Self::Constraint, Self::Constraint) => true,
+            (Self::Param(a), Self::Param(b)) => a == b,
+            (Self::Var(a), Self::Var(b)) => a == b,
             (Self::Abs(a), Self::Abs(b)) => a.0.does_match(&b.0) && a.1.does_match(&b.1),
             (Self::ConstAbs(a), Self::ConstAbs(b)) => {
                 (a.0.is_none() || b.0.is_none() || a.0 == b.0) && a.1.does_match(&b.1)
@@ -2306,15 +2624,85 @@ impl<'db> Kind<'db> {
             Self::Constraint => true,
             Self::Abs(inner) => inner.1.yields_constraint(),
             Self::ConstAbs(inner) => inner.1.yields_constraint(),
-            Self::Star | Self::Any | Self::Shape | Self::Const => false,
+            Self::Star | Self::Any | Self::Shape | Self::Const | Self::Param(_) | Self::Var(_) => {
+                false
+            }
         }
     }
 
     fn contains_const_abs(&self) -> bool {
         match self {
-            Self::Star | Self::Constraint | Self::Any | Self::Shape | Self::Const => false,
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Param(_)
+            | Self::Var(_) => false,
             Self::Abs(inner) => inner.0.contains_const_abs() || inner.1.contains_const_abs(),
             Self::ConstAbs(_) => true,
+        }
+    }
+
+    pub(crate) fn has_kind_param(&self) -> bool {
+        match self {
+            Kind::Param(_) => true,
+            Kind::Abs(inner) => inner.0.has_kind_param() || inner.1.has_kind_param(),
+            Kind::ConstAbs(inner) => inner.1.has_kind_param(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn contains_kind_param(&self, target: KindParam<'db>) -> bool {
+        match self {
+            Self::Param(p) => **p == target,
+            Self::Abs(inner) => {
+                inner.0.contains_kind_param(target) || inner.1.contains_kind_param(target)
+            }
+            Self::ConstAbs(inner) => inner.1.contains_kind_param(target),
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Var(_) => false,
+        }
+    }
+
+    pub(crate) fn contains_kind_var(&self) -> bool {
+        match self {
+            Self::Var(_) => true,
+            Self::Abs(inner) => inner.0.contains_kind_var() || inner.1.contains_kind_var(),
+            Self::ConstAbs(inner) => inner.1.contains_kind_var(),
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Param(_) => false,
+        }
+    }
+
+    pub(crate) fn subst_kind_params(&self, map: &[(KindParam<'db>, Kind<'db>)]) -> Kind<'db> {
+        if map.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Param(p) => map
+                .iter()
+                .find(|(k, _)| k == p.as_ref())
+                .map_or_else(|| self.clone(), |(_, v)| v.clone()),
+            Self::Abs(inner) => Self::abs(
+                inner.0.subst_kind_params(map),
+                inner.1.subst_kind_params(map),
+            ),
+            Self::ConstAbs(inner) => Self::const_abs(inner.0, inner.1.subst_kind_params(map)),
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Var(_) => self.clone(),
         }
     }
 
@@ -2325,6 +2713,8 @@ impl<'db> Kind<'db> {
             Self::Shape => "shape".to_string(),
             Self::Const => "const".to_string(),
             Self::Any => "_".to_string(),
+            Self::Param(p) => p.name.data(db).to_string(),
+            Self::Var(v) => format!("?K{}", v.0),
             Self::Abs(inner) => {
                 let lhs = inner.0.pretty_print_const_arrow(db, true);
                 let rhs = inner.1.pretty_print_const_arrow(db, false);
@@ -2365,6 +2755,8 @@ impl<'db> Kind<'db> {
             Self::Any => "Any".to_string(),
             Self::Shape => "shape".to_string(),
             Self::Const => "const".to_string(),
+            Self::Param(p) => p.name.data(db).to_string(),
+            Self::Var(v) => format!("?K{}", v.0),
         }
     }
 
@@ -2389,6 +2781,134 @@ impl<'db> Kind<'db> {
             None => format!("{prefix}takes a const where a type is expected"),
         };
         Some(detail)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KindUnifyError {
+    Mismatch,
+    Cycle,
+}
+
+pub(crate) fn instantiate_kind_params_to_vars<'db>(
+    kind: &Kind<'db>,
+    unifier: &mut KindUnifier<'db>,
+    param_map: &mut FxHashMap<KindParam<'db>, Kind<'db>>,
+) -> Kind<'db> {
+    match kind {
+        Kind::Param(kp) => param_map
+            .entry(**kp)
+            .or_insert_with(|| unifier.fresh_var())
+            .clone(),
+        Kind::Abs(inner) => Kind::abs(
+            instantiate_kind_params_to_vars(&inner.0, unifier, param_map),
+            instantiate_kind_params_to_vars(&inner.1, unifier, param_map),
+        ),
+        Kind::ConstAbs(inner) => Kind::const_abs(
+            inner.0,
+            instantiate_kind_params_to_vars(&inner.1, unifier, param_map),
+        ),
+        _ => kind.clone(),
+    }
+}
+
+/// Structural kind unifier with occurs check and snapshot/rollback support.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KindUnifier<'db> {
+    bindings: Vec<Option<Kind<'db>>>,
+    trail: Vec<u32>,
+}
+
+impl<'db> KindUnifier<'db> {
+    pub(crate) fn snapshot(&self) -> (usize, usize) {
+        (self.bindings.len(), self.trail.len())
+    }
+
+    pub(crate) fn rollback_to(&mut self, (bindings_len, trail_len): (usize, usize)) {
+        while self.trail.len() > trail_len {
+            let idx = self.trail.pop().expect("trail pop") as usize;
+            if idx < self.bindings.len() {
+                self.bindings[idx] = None;
+            }
+        }
+        self.bindings.truncate(bindings_len);
+    }
+
+    pub(crate) fn fresh_var(&mut self) -> Kind<'db> {
+        let idx = self.bindings.len() as u32;
+        self.bindings.push(None);
+        Kind::Var(KindVar(idx))
+    }
+
+    pub(crate) fn resolve(&self, kind: &Kind<'db>) -> Kind<'db> {
+        match kind {
+            Kind::Var(v) => match self.bindings.get(v.0 as usize).and_then(|b| b.as_ref()) {
+                Some(bound) => self.resolve(bound),
+                None => Kind::Var(*v),
+            },
+            Kind::Abs(inner) => Kind::abs(self.resolve(&inner.0), self.resolve(&inner.1)),
+            Kind::ConstAbs(inner) => Kind::const_abs(inner.0, self.resolve(&inner.1)),
+            other => other.clone(),
+        }
+    }
+
+    fn occurs(&self, var: KindVar, kind: &Kind<'db>) -> bool {
+        match self.resolve(kind) {
+            Kind::Var(other) => other == var,
+            Kind::Abs(inner) => self.occurs(var, &inner.0) || self.occurs(var, &inner.1),
+            Kind::ConstAbs(inner) => self.occurs(var, &inner.1),
+            _ => false,
+        }
+    }
+
+    fn bind(&mut self, var: KindVar, value: Kind<'db>) -> Result<(), KindUnifyError> {
+        let value = self.resolve(&value);
+        if value == Kind::Var(var) {
+            return Ok(());
+        }
+        // Recovery markers (`Any`) and internal `Const` values are never solutions.
+        if matches!(value, Kind::Any) {
+            return Ok(());
+        }
+        if matches!(value, Kind::Const) {
+            return Err(KindUnifyError::Mismatch);
+        }
+        if self.occurs(var, &value) {
+            return Err(KindUnifyError::Cycle);
+        }
+        if let Some(slot) = self.bindings.get_mut(var.0 as usize) {
+            *slot = Some(value);
+            self.trail.push(var.0);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unify(&mut self, lhs: &Kind<'db>, rhs: &Kind<'db>) -> Result<(), KindUnifyError> {
+        let lhs = self.resolve(lhs);
+        let rhs = self.resolve(rhs);
+        match (lhs, rhs) {
+            (Kind::Any, _) | (_, Kind::Any) => Ok(()),
+            (Kind::Var(v), other) => self.bind(v, other),
+            (other, Kind::Var(v)) => self.bind(v, other),
+            (Kind::Star, Kind::Star)
+            | (Kind::Constraint, Kind::Constraint)
+            | (Kind::Shape, Kind::Shape)
+            | (Kind::Const, Kind::Const) => Ok(()),
+            (Kind::Param(a), Kind::Param(b)) if a == b => Ok(()),
+            (Kind::Abs(a), Kind::Abs(b)) => {
+                self.unify(&a.0, &b.0)?;
+                self.unify(&a.1, &b.1)
+            }
+            (Kind::ConstAbs(a), Kind::ConstAbs(b)) => {
+                // Invalid constant domains never unify to a valid solution.
+                match (a.0, b.0) {
+                    (Some(ta), Some(tb)) if ta == tb => self.unify(&a.1, &b.1),
+                    (None, _) | (_, None) => Err(KindUnifyError::Mismatch),
+                    _ => Err(KindUnifyError::Mismatch),
+                }
+            }
+            _ => Err(KindUnifyError::Mismatch),
+        }
     }
 }
 
@@ -2784,6 +3304,15 @@ pub enum TyBase<'db> {
     /// `TyApp` to the arguments written after the subject, to the values of
     /// the written associated bindings and then to the subject.
     TraitFamily(FamilyCon<'db>),
+    /// Compile-time `Type<K>` value type (bare `Type` is `Type<*>`).
+    TypeVal(TypeValKindId<'db>),
+}
+
+#[salsa::interned]
+#[derive(Debug, PartialOrd, Ord)]
+pub struct TypeValKindId<'db> {
+    #[returns(ref)]
+    pub kind: Kind<'db>,
 }
 
 /// The head of a trait family: the trait, how many arguments were written
@@ -3091,6 +3620,14 @@ impl<'db> TyBase<'db> {
             Self::Shape(ShapeCon::Params(_)) => "()".to_string(),
 
             Self::TraitFamily(family) => family.render(db, &family.display_name(db), &[]),
+            Self::TypeVal(kind_id) => {
+                let kind = kind_id.kind(db);
+                if *kind == Kind::Star {
+                    "Type".to_string()
+                } else {
+                    format!("Type<{}>", kind.pretty_print(db))
+                }
+            }
         }
     }
 
@@ -3109,8 +3646,8 @@ impl<'db> TyBase<'db> {
     }
 }
 
-impl From<HirPrimTy> for TyBase<'_> {
-    fn from(hir_prim: HirPrimTy) -> Self {
+impl<'db> TyBase<'db> {
+    pub(crate) fn from_hir_prim_ty(db: &'db dyn HirAnalysisDb, hir_prim: HirPrimTy) -> Self {
         match hir_prim {
             HirPrimTy::Bool => Self::Prim(PrimTy::Bool),
 
@@ -3135,6 +3672,7 @@ impl From<HirPrimTy> for TyBase<'_> {
             },
 
             HirPrimTy::String => Self::Prim(PrimTy::String),
+            HirPrimTy::Type => Self::TypeVal(TypeValKindId::new(db, Kind::Star)),
         }
     }
 }
@@ -3277,10 +3815,32 @@ impl<'db> HasKind<'db> for TyData<'db> {
                 .unwrap_or(Kind::Star),
             TyData::QualifiedTy(_) => Kind::Star,
             TyData::TyBase(base) => base.kind(db),
-            TyData::TyApp(abs, _) => match abs.kind(db) {
+            TyData::TyApp(abs, arg) => match abs.kind(db) {
                 // `TyId::app` method handles the kind mismatch, so we don't need to verify it again
                 // here.
-                Kind::Abs(inner) => inner.1.clone(),
+                Kind::Abs(inner) => {
+                    if inner.0.has_kind_param() && inner.1.has_kind_param() {
+                        let mut unifier = KindUnifier::default();
+                        let mut param_map = FxHashMap::default();
+                        let inst_expected =
+                            instantiate_kind_params_to_vars(&inner.0, &mut unifier, &mut param_map);
+                        if unifier.unify(&inst_expected, arg.kind(db)).is_ok() {
+                            let mut subst = Vec::new();
+                            for (kp, var_kind) in param_map {
+                                let resolved = unifier.resolve(&var_kind);
+                                if !resolved.contains_kind_var() {
+                                    subst.push((kp, resolved));
+                                } else if *arg.kind(db) == Kind::Any {
+                                    subst.push((kp, Kind::Any));
+                                }
+                            }
+                            if !subst.is_empty() {
+                                return inner.1.subst_kind_params(&subst);
+                            }
+                        }
+                    }
+                    inner.1.clone()
+                }
                 Kind::ConstAbs(inner) => inner.1.clone(),
                 _ => Kind::Any,
             },
@@ -3289,6 +3849,8 @@ impl<'db> HasKind<'db> for TyData<'db> {
                 ConstTyData::Invalid(_) => Kind::Any,
                 _ => Kind::Const,
             },
+
+            TyData::TypeEval(eval) => eval.kind(db).clone(),
 
             TyData::Never => Kind::Star,
 
@@ -3313,6 +3875,7 @@ impl<'db> HasKind<'db> for TyBase<'db> {
             TyBase::Closure(_) => Kind::Star,
             TyBase::Shape(con) => con.kind(),
             TyBase::TraitFamily(family) => family.kind(db),
+            TyBase::TypeVal(_) => Kind::Star,
         }
     }
 }
@@ -3655,7 +4218,10 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
 
     let mut collector = Collector {
         db,
-        flags: if matches!(ty.data(db), TyData::AssocTy(_) | TyData::QualifiedTy(_)) {
+        flags: if matches!(
+            ty.data(db),
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
+        ) {
             TyFlags::HAS_PROJECTION
         } else {
             TyFlags::empty()

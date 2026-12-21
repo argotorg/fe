@@ -1,0 +1,91 @@
+//! `primitive_root(n)` in both fields: `w^n = 1` and `w^(n/2) != 1` for
+//! n = 2, 4, 8, 16, and the values of the fixed choice `g^((p - 1) / n)` over
+//! F17 (computed independently of Fe).
+
+use structure::{
+    F17, BabyBear, BabyBear31, Field, NttField, pow_size,
+    MulWide32, LimbMul32, NativeMul32, WideningMul, babybear_root,
+}
+
+fn is_primitive<K: NttField>(_ n: usize) -> bool uses (K::E, K::NttE) {
+    let w = K::primitive_root(n)
+    pow_size(w, n) == K::one() && !(pow_size(w, n / 2) == K::one())
+}
+
+fn check_wide_pair(_ a: u32, _ b: u32) -> bool {
+    let (n_lo, n_hi) = NativeMul32::mul_wide(a, b)
+    let (l_lo, l_hi) = LimbMul32::mul_wide(a, b)
+    let wide: u64 = (a as u64) * (b as u64)
+    let want_lo: u32 = (wide & 0xffffffff).downcast_truncate()
+    let want_hi: u32 = (wide >> 32).downcast_truncate()
+    n_lo == l_lo && n_hi == l_hi && n_lo == want_lo && n_hi == want_hi
+}
+
+#[test]
+fn primitive_root_f17() {
+    assert(is_primitive<F17>(2))
+    assert(is_primitive<F17>(4))
+    assert(is_primitive<F17>(8))
+    assert(is_primitive<F17>(16))
+}
+#[test]
+fn primitive_root_babybear() {
+    assert(is_primitive<BabyBear>(2))
+    assert(is_primitive<BabyBear>(4))
+    assert(is_primitive<BabyBear>(8))
+    assert(is_primitive<BabyBear>(16))
+}
+#[test]
+fn primitive_root_f17_values() {
+    assert(F17::primitive_root(2).v == 16)
+    assert(F17::primitive_root(4).v == 13)
+    assert(F17::primitive_root(8).v == 9)
+    assert(F17::primitive_root(16).v == 3)
+}
+#[test]
+fn inverse_and_arithmetic_f17() {
+    let a = F17::from_u64(5)
+    assert(a * a.inv() == F17::one())
+    assert((a - a) == F17::zero())
+    assert(F17::from_u64(20).v == 3)
+}
+
+#[test]
+fn mul_wide32_differential_boundaries() {
+    let p: u32 = 2013265921
+    assert(check_wide_pair(0, 0))
+    assert(check_wide_pair(1, 1))
+    assert(check_wide_pair(1 << 16, 1 << 16))
+    assert(check_wide_pair(0xffffffff, 0xffffffff))
+    assert(check_wide_pair(p - 1, p - 1))
+    assert(check_wide_pair(1 << 31, 1 << 31))
+    assert(check_wide_pair(0x80000001, 0x80000003))
+    assert(check_wide_pair(0x12345678, 0x9abcdef0))
+    assert(check_wide_pair(0xffff0000, 0x0001ffff))
+    assert(check_wide_pair(0x7fffffff, 0x7fffffff))
+}
+
+#[test]
+fn primitive_root_babybear31() uses (WideningMul) {
+    assert(is_primitive<BabyBear31>(2))
+    assert(is_primitive<BabyBear31>(4))
+    assert(is_primitive<BabyBear31>(8))
+    assert(is_primitive<BabyBear31>(16))
+    assert(babybear_root<2>() as u64 == BabyBear::primitive_root(2).v)
+    assert(babybear_root<4>() as u64 == BabyBear::primitive_root(4).v)
+    assert(babybear_root<8>() as u64 == BabyBear::primitive_root(8).v)
+    assert(babybear_root<16>() as u64 == BabyBear::primitive_root(16).v)
+}
+
+#[test]
+fn babybear31_exchange_and_axioms() uses (WideningMul) {
+    let p: u32 = 2013265921
+    let a = BabyBear31::from_rep(1234567)
+    let b = BabyBear31::from_rep(p - 5)
+    assert(BabyBear31::to_rep(a) == 1234567)
+    assert(BabyBear31::to_rep(b) == p - 5)
+    assert(BabyBear31::to_rep(BabyBear31::from_rep(p + 17)) == 17)
+    assert(BabyBear31::fmul(a, a.inv()) == BabyBear31::one())
+    assert((a - a) == BabyBear31::zero())
+    assert(BabyBear31::to_rep(BabyBear31::fmul(a, b)) as u64 == (BabyBear::from_u64(1234567) * BabyBear::from_u64((p - 5) as u64)).v)
+}

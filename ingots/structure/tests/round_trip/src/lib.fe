@@ -1,0 +1,21 @@
+//! `inverse(fft(x, w), w) = x` for the ramp over F17.
+
+use structure::{F17, NttField, Fft, Pair, RPow, LPow, Bush, Container, Index, Shape}
+use structure::{inverse, from_array, to_array, ramp, same}
+
+fn round_trip<S: * -> * + Container + Fft + Shape, const N: usize>() -> bool
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container + Index
+{
+    let xs: [F17; N] = ramp<F17, N>()
+    let w = F17::primitive_root(N)
+    let back = inverse<S, F17>(<S as Fft>::fft<F17>(from_array<S, F17, N>(xs), w), w)
+    let ys: [F17; N] = to_array<<<S as Fft>::Out as Fft>::Out, F17, N>(back)
+    same(xs, ys)
+}
+
+#[test]
+fn round_trip_rpow3() { assert(round_trip<RPow<Pair, 3>, 8>()) }
+#[test]
+fn round_trip_lpow3() { assert(round_trip<LPow<Pair, 3>, 8>()) }
+#[test]
+fn round_trip_bush1() { assert(round_trip<Bush<1>, 4>()) }

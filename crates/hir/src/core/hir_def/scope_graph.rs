@@ -31,9 +31,13 @@ pub struct ScopeGraph<'db> {
     /// The scopes in the graph.
     pub scopes: IndexMap<ScopeId<'db>, Scope<'db>>,
     /// The all unresolved uses in the graph, this is used in name resolution.
-    pub unresolved_uses: FxHashSet<Use<'db>>,
+    pub unresolved_uses: IndexSet<Use<'db>>,
     /// The diagnostics reported while lowering the graph's items.
     pub lower_diagnostics: Vec<LowerDiagnostic>,
+    /// Generation-specific lowering errors (e.g., nested `with (Provider)` or
+    /// non-function items spliced into `extern { ... }`), keyed by the request
+    /// header range.
+    pub generation_errors: Vec<(parser::TextRange, String)>,
 }
 
 impl<'db> ScopeGraph<'db> {
@@ -241,9 +245,14 @@ impl<'db> ScopeId<'db> {
         false
     }
 
-    /// Return the `IngotDescription` containing the scope.
+    /// Return the `Ingot` containing the scope.
     pub fn ingot(self, db: &'db dyn HirDb) -> Ingot<'db> {
         self.top_mod(db).ingot(db)
+    }
+
+    /// Return the stage-indexed `IngotView` containing the scope.
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> super::IngotView<'db> {
+        self.top_mod(db).ingot_view(db)
     }
 
     /// Returns the `Scope` data for this scope.
@@ -368,7 +377,7 @@ impl<'db> ScopeId<'db> {
         }
     }
 
-    pub fn name_span(self, _db: &'db dyn HirDb) -> Option<DynLazySpan<'db>> {
+    pub fn name_span(self, db: &'db dyn HirDb) -> Option<DynLazySpan<'db>> {
         match self {
             ScopeId::Item(item) => item.name_span(),
 
@@ -384,7 +393,10 @@ impl<'db> ScopeId<'db> {
 
             ScopeId::GenericParam(parent, idx) => {
                 let parent_owner = GenericParamOwner::from_item_opt(parent)?;
-                let param_span = parent_owner.params_span().param(idx as usize);
+                let ast_idx = parent_owner
+                    .params_list(db)
+                    .ordinary_ast_idx(db, idx as usize);
+                let param_span = parent_owner.params_span().param(ast_idx);
                 Some(param_span.name().into())
             }
 
@@ -481,6 +493,7 @@ pub struct Scope<'db> {
     pub id: ScopeId<'db>,
     pub edges: IndexSet<ScopeEdge<'db>>,
     pub vis: Visibility,
+    pub quote_frame_id: Option<usize>,
 }
 
 impl<'db> Scope<'db> {
@@ -489,6 +502,7 @@ impl<'db> Scope<'db> {
             id: kind,
             edges: Default::default(),
             vis,
+            quote_frame_id: None,
         }
     }
 }

@@ -79,11 +79,50 @@ pub(crate) fn trait_ref_arg_diags<'db>(
         diags.extend(path_arg_diags(
             db,
             path,
-            span.path(),
+            span.clone().path(),
             scope,
             assumptions,
             &LoweringContext::new(),
         ));
+        if !super::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+            let allow_u64 = super::scope_has_u64_capability(db, scope);
+            for (arg, arg_span) in path_generic_args(db, path, span.path()) {
+                let hir_ty = match arg {
+                    GenericArg::Type(t) => t.ty.to_opt(),
+                    GenericArg::AssocType(a) => a.ty.to_opt(),
+                    _ => None,
+                };
+                let Some(hir_ty) = hir_ty else {
+                    continue;
+                };
+                let ty = super::normalize::normalize_ty(
+                    db,
+                    super::ty_lower::lower_hir_ty(db, hir_ty, scope, assumptions),
+                    scope,
+                    assumptions,
+                );
+                if ty.has_invalid(db) {
+                    continue;
+                }
+                if ty.contains_root_only_provider(db) {
+                    diags.push(
+                        TyLowerDiag::RootEffectTypeInValuePosition {
+                            span: arg_span.into(),
+                            ty,
+                            position: "a trait bound argument",
+                        }
+                        .into(),
+                    );
+                } else if !allow_u64 && ty.contains_u64(db) {
+                    diags.push(
+                        TyLowerDiag::GpuU64RequiresCapability {
+                            span: arg_span.into(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
         diags
     })
 }
@@ -307,7 +346,7 @@ pub(crate) fn path_arg_diags<'db>(
                         }
                     }
                 }
-                GenericArg::Const(_) => Vec::new(),
+                GenericArg::Const(_) | GenericArg::Kind(_) => Vec::new(),
                 GenericArg::Mode(_) => vec![TyLowerDiag::ModeArgNotShape(span.into()).into()],
                 GenericArg::Infer => vec![TyLowerDiag::InferArgOutsideCall(span.into()).into()],
             }
@@ -752,7 +791,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             let mut slot_idx = 0usize;
             for (arg, arg_span) in path_generic_args(db, path, path_span) {
                 match arg {
-                    GenericArg::Infer | GenericArg::Mode(_) => slot_idx += 1,
+                    GenericArg::Infer | GenericArg::Mode(_) | GenericArg::Kind(_) => slot_idx += 1,
                     GenericArg::Type(_) | GenericArg::Const(_) => {
                         let param = match params {
                             Some(params) => params
@@ -811,6 +850,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                     GenericArg::Infer => self
                         .diags
                         .push(TyLowerDiag::InferArgOutsideCall(arg_span.into()).into()),
+                    GenericArg::Kind(_) => {}
                 }
             }
         }
@@ -1750,6 +1790,15 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::ConstEvalNonConstCall { body, expr } => {
             TyLowerDiag::ConstEvalNonConstCall(expr.span(body).into()).into()
         }
+        InvalidCause::ConstEvalCapabilityDenied {
+            body,
+            expr,
+            required,
+        } => TyLowerDiag::ConstEvalCapabilityDenied {
+            span: expr.span(body).into(),
+            required,
+        }
+        .into(),
 
         InvalidCause::ConstEvalDivisionByZero { body, expr } => {
             TyLowerDiag::ConstEvalDivisionByZero(expr.span(body).into()).into()
@@ -1765,6 +1814,18 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             message,
         } => TyLowerDiag::ConstEvalInvalidOperation {
             span: expr.span(body).into(),
+            message,
+        }
+        .into(),
+
+        InvalidCause::ConstEvalUserFail {
+            body,
+            expr,
+            site,
+            message,
+        } => TyLowerDiag::ConstEvalUserFail {
+            span: expr.span(body).into(),
+            site,
             message,
         }
         .into(),
@@ -1832,6 +1893,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
 
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
+        InvalidCause::DeferredTypeExpr => return None,
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
 
