@@ -20,7 +20,6 @@ pub mod urlext;
 use compilation::CompilationSettings;
 use dependencies::DependencyGraph;
 use file::Workspace;
-use generation::GenerationInputs;
 use options::CompilerOptions;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,6 +48,70 @@ impl SalsaEventCounters {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SalsaQueryLog {
+    pub will_execute: Vec<salsa::DatabaseKeyIndex>,
+    pub did_validate_memoized_value: Vec<salsa::DatabaseKeyIndex>,
+}
+
+impl SalsaQueryLog {
+    pub fn record_event(&mut self, event: &salsa::Event) {
+        match event.kind {
+            salsa::EventKind::WillExecute { database_key } => {
+                self.will_execute.push(database_key);
+            }
+            salsa::EventKind::DidValidateMemoizedValue { database_key } => {
+                self.did_validate_memoized_value.push(database_key);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.will_execute.clear();
+        self.did_validate_memoized_value.clear();
+    }
+
+    pub fn will_execute_count(&self, db: &dyn salsa::Database, query_name: &str) -> usize {
+        self.will_execute
+            .iter()
+            .filter(|key| db.ingredient_debug_name(key.ingredient_index()) == query_name)
+            .count()
+    }
+
+    pub fn will_execute_count_for_key(
+        &self,
+        db: &dyn salsa::Database,
+        query_name: &str,
+        key_id: salsa::Id,
+    ) -> usize {
+        self.will_execute
+            .iter()
+            .filter(|key| {
+                key.key_index() == key_id
+                    && db.ingredient_debug_name(key.ingredient_index()) == query_name
+            })
+            .count()
+    }
+
+    pub fn did_validate_count(&self, db: &dyn salsa::Database, query_name: &str) -> usize {
+        self.did_validate_memoized_value
+            .iter()
+            .filter(|key| db.ingredient_debug_name(key.ingredient_index()) == query_name)
+            .count()
+    }
+
+    pub fn will_execute_names(&self, db: &dyn salsa::Database) -> Vec<String> {
+        self.will_execute
+            .iter()
+            .map(|key| {
+                db.ingredient_debug_name(key.ingredient_index())
+                    .into_owned()
+            })
+            .collect()
+    }
+}
+
 #[salsa::db]
 // Each database must implement InputDb explicitly with its own storage mechanism
 pub trait InputDb: salsa::Database {
@@ -56,7 +119,6 @@ pub trait InputDb: salsa::Database {
     fn dependency_graph(&self) -> DependencyGraph;
     fn compiler_options(&self) -> CompilerOptions;
     fn compilation_settings(&self) -> CompilationSettings;
-    fn generation_inputs(&self) -> GenerationInputs;
 }
 
 #[doc(hidden)]
@@ -84,11 +146,6 @@ macro_rules! impl_input_db {
                 self.settings
                     .clone()
                     .expect("Compilation settings not initialized")
-            }
-            fn generation_inputs(&self) -> $crate::generation::GenerationInputs {
-                self.generation
-                    .clone()
-                    .expect("Generation inputs not initialized")
             }
         }
     };
@@ -126,6 +183,18 @@ macro_rules! impl_db_default {
                 }))))
             }
 
+            /// A database that records per-query execution and validation events in `log`.
+            #[allow(dead_code)]
+            pub fn with_salsa_query_log(
+                log: std::sync::Arc<std::sync::Mutex<$crate::SalsaQueryLog>>,
+            ) -> Self {
+                Self::with_storage(salsa::Storage::new(Some(Box::new(move |event| {
+                    if let Ok(mut log) = log.lock() {
+                        log.record_event(&event);
+                    }
+                }))))
+            }
+
             fn with_storage(storage: salsa::Storage<Self>) -> Self {
                 let mut db = Self {
                     storage,
@@ -133,7 +202,6 @@ macro_rules! impl_db_default {
                     graph: None,
                     options: None,
                     settings: None,
-                    generation: None,
                 };
                 let index = $crate::file::Workspace::default(&db);
                 db.index = Some(index);
@@ -143,8 +211,6 @@ macro_rules! impl_db_default {
                 db.options = Some(options);
                 let settings = $crate::compilation::CompilationSettings::default(&db);
                 db.settings = Some(settings);
-                let generation = $crate::generation::GenerationInputs::default(&db);
-                db.generation = Some(generation);
                 $crate::stdlib::HasBuiltinCore::initialize_builtin_core(&mut db);
                 $crate::stdlib::HasBuiltinStd::initialize_builtin_std(&mut db);
                 db
@@ -165,7 +231,6 @@ macro_rules! define_input_db {
             graph: Option<$crate::dependencies::DependencyGraph>,
             options: Option<$crate::options::CompilerOptions>,
             settings: Option<$crate::compilation::CompilationSettings>,
-            generation: Option<$crate::generation::GenerationInputs>,
         }
 
         #[salsa::db]

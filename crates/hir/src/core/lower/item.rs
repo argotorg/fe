@@ -628,23 +628,38 @@ impl<'db> Mod<'db> {
         };
 
         let mut is_pending_generated = false;
-        if let Some(key) = &generate_request_key {
+        if generate_request_key.is_some() {
+            let slot = ctxt.next_module_request_slot();
             let db = ctxt.db();
-            let ingot_base = ctxt.top_mod().ingot(db).base(db);
-            let stage = db.generation_inputs().stage_for_ingot(db, ingot_base);
+            let analysis_db = db.as_analysis_db();
+            let stage = ctxt.top_mod().stage(db);
+            let ingot = ctxt.top_mod().ingot(db);
             match stage {
                 common::ingot::Stage::InterfaceInput => {
                     is_pending_generated = true;
                 }
-                common::ingot::Stage::ClosedInterface | common::ingot::Stage::Prepared => {
-                    if let Some(plan) = db.generation_inputs().module_plans(db).get(key).cloned() {
+                common::ingot::Stage::ClosedInterface => {
+                    if crate::core::generation::ingot_interface_ok(analysis_db, ingot)
+                        && let crate::core::generation::RequestEvalOutcome::Ok(plan) =
+                            crate::core::generation::eval_module_request(analysis_db, ingot, slot)
+                    {
                         let prev_origin = ctxt.generated_origin;
                         ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
                         ctxt.lower_frozen_module_items(&plan.items);
                         ctxt.generated_origin = prev_origin;
                     }
                 }
-                common::ingot::Stage::Diagnostics { .. } => {}
+                common::ingot::Stage::Prepared => {
+                    if crate::core::generation::ingot_generation_gate(analysis_db, ingot)
+                        && let crate::core::generation::RequestEvalOutcome::Ok(plan) =
+                            crate::core::generation::eval_module_request(analysis_db, ingot, slot)
+                    {
+                        let prev_origin = ctxt.generated_origin;
+                        ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
+                        ctxt.lower_frozen_module_items(&plan.items);
+                        ctxt.generated_origin = prev_origin;
+                    }
+                }
             }
         } else if let Some(items) = ast.items() {
             lower_module_items(ctxt, items);
@@ -1262,69 +1277,71 @@ impl<'db> ImplTrait<'db> {
                 ctxt.report_generation_error(
                     "nested derive request `impl ... with (...)` inside generated output is not supported",
                 );
-            } else {
+            } else if ctxt.top_mod().file(ctxt.db()).url(ctxt.db()).is_some() {
+                let slot = ctxt.next_derive_request_slot();
                 let db = ctxt.db();
-                let gen_inputs = db.generation_inputs();
-                let ingot_base = ctxt.top_mod().ingot(db).base(db);
-                let stage = gen_inputs.stage_for_ingot(db, ingot_base);
-                if matches!(
-                    stage,
-                    common::ingot::Stage::ClosedInterface | common::ingot::Stage::Prepared
-                ) && let Some(file_url) = ctxt.top_mod().file(db).url(db)
+                let analysis_db = db.as_analysis_db();
+                let stage = ctxt.top_mod().stage(db);
+                let ingot = ctxt.top_mod().ingot(db);
+                let install_iface = match stage {
+                    common::ingot::Stage::InterfaceInput => false,
+                    common::ingot::Stage::ClosedInterface => {
+                        crate::core::generation::ingot_interface_ok(analysis_db, ingot)
+                    }
+                    common::ingot::Stage::Prepared => {
+                        crate::core::generation::ingot_generation_gate(analysis_db, ingot)
+                    }
+                };
+                if install_iface
+                    && let crate::core::generation::RequestEvalOutcome::Ok(plan) =
+                        crate::core::generation::eval_derive_interface(analysis_db, ingot, slot)
                 {
                     let header_range = ast.syntax().text_range();
-                    let key = common::generation::RequestKey::new(
-                        file_url,
-                        header_range,
-                        common::generation::RequestKind::Derive,
-                    );
-                    if let Some(plan) = gen_inputs.derive_plans(db).get(&key).cloned() {
-                        let prev_origin = ctxt.generated_origin;
-                        let prev_header_range = ctxt.active_derive_header_range;
-                        ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
-                        ctxt.active_derive_header_range = Some(header_range);
+                    let prev_origin = ctxt.generated_origin;
+                    let prev_header_range = ctxt.active_derive_header_range;
+                    ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
+                    ctxt.active_derive_header_range = Some(header_range);
 
-                        // Wire `Derive::requires` predicates directly into `where_clause`.
-                        if let Some(req) = &plan.requires
-                            && !req.is_empty()
-                        {
-                            let mut preds = where_clause.predicates(db).to_vec();
-                            ctxt.lower_frozen_where_code(req, &mut preds);
-                            where_clause = WhereClauseId::new(db, preds);
-                        }
-
-                        let install_full = stage == common::ingot::Stage::Prepared
-                            && plan.level == common::generation::DerivePlanLevel::Full;
-                        let mut seen_funcs = rustc_hash::FxHashSet::default();
-                        if let Some(iface) = &plan.interface_items
-                            && !iface.is_empty()
-                        {
-                            ctxt.lower_frozen_impl_trait_items(
-                                iface,
-                                &mut types,
-                                &mut consts,
-                                &mut rows,
-                                &mut seen_funcs,
-                                install_full,
-                            );
-                        }
-                        if install_full
-                            && let Some(derived) = &plan.derive_items
-                            && !derived.is_empty()
-                        {
-                            ctxt.lower_frozen_impl_trait_items(
-                                derived,
-                                &mut types,
-                                &mut consts,
-                                &mut rows,
-                                &mut seen_funcs,
-                                false,
-                            );
-                        }
-
-                        ctxt.active_derive_header_range = prev_header_range;
-                        ctxt.generated_origin = prev_origin;
+                    // Wire `Derive::requires` predicates directly into `where_clause`.
+                    if let Some(req) = &plan.requires
+                        && !req.is_empty()
+                    {
+                        let mut preds = where_clause.predicates(db).to_vec();
+                        ctxt.lower_frozen_where_code(req, &mut preds);
+                        where_clause = WhereClauseId::new(db, preds);
                     }
+
+                    let install_full = stage == common::ingot::Stage::Prepared;
+                    let mut seen_funcs = rustc_hash::FxHashSet::default();
+                    if let Some(iface) = &plan.interface_items
+                        && !iface.is_empty()
+                    {
+                        ctxt.lower_frozen_impl_trait_items(
+                            iface,
+                            &mut types,
+                            &mut consts,
+                            &mut rows,
+                            &mut seen_funcs,
+                            install_full,
+                        );
+                    }
+                    if install_full
+                        && let crate::core::generation::RequestEvalOutcome::Ok(Some(derived)) =
+                            crate::core::generation::eval_derive_body(analysis_db, ingot, slot)
+                        && !derived.is_empty()
+                    {
+                        ctxt.lower_frozen_impl_trait_items(
+                            derived,
+                            &mut types,
+                            &mut consts,
+                            &mut rows,
+                            &mut seen_funcs,
+                            false,
+                        );
+                    }
+
+                    ctxt.active_derive_header_range = prev_header_range;
+                    ctxt.generated_origin = prev_origin;
                 }
             }
         }

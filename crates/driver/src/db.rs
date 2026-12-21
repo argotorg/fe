@@ -62,16 +62,6 @@ impl DriverDataBase {
         map_file_to_mod(self, input)
     }
 
-    /// Runs single-DB staged `Derive` preparation for a standalone file in place.
-    pub fn prepare_file(&mut self, input: File) -> Vec<CompleteDiagnostic> {
-        crate::generation::prepare_file(self, input)
-    }
-
-    /// Runs single-DB staged `Derive` preparation for the given ingots in place.
-    pub fn prepare_ingots(&mut self, ingots: &[url::Url]) -> Vec<CompleteDiagnostic> {
-        crate::generation::prepare_ingots(self, ingots)
-    }
-
     pub fn mir_diagnostics_for_top_mod<'db>(
         &'db self,
         top_mod: TopLevelMod<'db>,

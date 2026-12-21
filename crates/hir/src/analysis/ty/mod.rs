@@ -284,7 +284,7 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
 
         let mut diags = vec![];
         let mut cycle_participants = FxHashSet::<AdtDef<'db>>::default();
-        let growing = ingot_growing_cycles(db, top_mod.ingot(db));
+        let growing = ingot_growing_cycles(db, top_mod.ingot_view(db));
 
         for adt_ref in adts {
             diags.extend(adt_ref.diags(db).into_iter().map(|d| d.to_voucher()));

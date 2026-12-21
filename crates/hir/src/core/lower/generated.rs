@@ -17,7 +17,7 @@ use parser::{
 };
 use rustc_hash::FxHashSet;
 
-use super::{FileLowerCtxt, body::BodyCtxt, map_file_to_mod_impl, parse_file_impl};
+use super::{FileLowerCtxt, body::BodyCtxt, map_file_to_mod_at_stage_impl, parse_file_impl};
 use crate::{
     hir_def::{
         AssocConstDef, AssocRow, AssocTyDef, AuthoredScope, BindingMarker, Body, BodyKind, CallArg,
@@ -73,6 +73,52 @@ impl<'db> ActiveQuoteFrame<'db> {
 pub(crate) struct ActiveScopedBinding {
     pub(super) kind: ScopedBindingKind,
     pub(super) identity: usize,
+}
+
+/// Cached syntax subtree and enclosing producer ranges for a single `quote`
+/// expression, isolating quote lowering and freezing from edits elsewhere in
+/// the provider file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuoteTemplateInfo {
+    pub green: parser::GreenNode,
+    pub producer_module: Option<TextRange>,
+    pub producer_block: Option<TextRange>,
+}
+
+#[salsa::tracked]
+pub(crate) fn quote_template_info(
+    db: &dyn crate::HirDb,
+    file: common::file::File,
+    quote_range: TextRange,
+) -> Option<QuoteTemplateInfo> {
+    let root = parser::SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
+    let quote_expr = find_quote_at_range(&root, quote_range)?;
+    let mut producer_module = None;
+    let mut producer_block = None;
+    for ancestor in quote_expr.syntax().ancestors().skip(1) {
+        if producer_block.is_none() && ancestor.kind() == SyntaxKind::BlockExpr {
+            producer_block = Some(ancestor.text_range());
+        }
+        if producer_module.is_none() && ancestor.kind() == SyntaxKind::Mod {
+            producer_module = Some(ancestor.text_range());
+            break;
+        }
+    }
+    Some(QuoteTemplateInfo {
+        green: quote_expr.syntax().green().into_owned(),
+        producer_module,
+        producer_block,
+    })
+}
+
+#[salsa::tracked]
+fn decl_name_at_range(
+    db: &dyn crate::HirDb,
+    file: common::file::File,
+    range: TextRange,
+) -> Option<String> {
+    let root = parser::SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
+    find_decl_name_at_range(&root, range)
 }
 
 impl<'db> FileLowerCtxt<'db> {
@@ -360,6 +406,16 @@ impl<'db> FileLowerCtxt<'db> {
             .map(|b| b.identity)
     }
 
+    fn stage_for_file(&self, file: common::file::File) -> common::ingot::Stage {
+        let db = self.db();
+        let top_mod = self.top_mod();
+        if file.containing_ingot(db) == Some(top_mod.ingot(db)) {
+            top_mod.stage(db)
+        } else {
+            common::ingot::Stage::Prepared
+        }
+    }
+
     pub(super) fn open_quote_template(
         &mut self,
         quote_file: &url::Url,
@@ -371,9 +427,9 @@ impl<'db> FileLowerCtxt<'db> {
     ) -> Option<(ast::QuoteExpr, ActiveQuoteFrame<'db>)> {
         let db = self.db();
         let file = db.workspace().get(db, quote_file)?;
-        let quote_top_mod = map_file_to_mod_impl(db, file);
-        let root = parser::SyntaxNode::new_root(parse_file_impl(db, quote_top_mod).root.clone());
-        let quote_expr = find_quote_at_range(&root, quote_range)?;
+        let quote_top_mod = map_file_to_mod_at_stage_impl(db, file, self.stage_for_file(file));
+        let info = quote_template_info(db, file, quote_range).as_ref()?;
+        let quote_expr = ast::QuoteExpr::cast(parser::SyntaxNode::new_root(info.green.clone()))?;
         let hole_nodes = crate::core::meta::quote_holes(&quote_expr);
         if hole_nodes.len() != holes.len() {
             return None;
@@ -407,7 +463,7 @@ impl<'db> FileLowerCtxt<'db> {
     )> {
         let db = self.db();
         let file = db.workspace().get(db, request_file)?;
-        let top_mod = map_file_to_mod_impl(db, file);
+        let top_mod = map_file_to_mod_at_stage_impl(db, file, self.stage_for_file(file));
         let s_graph = top_mod.scope_graph(db);
         let request_mod = s_graph.items_dfs().find_map(|item| {
             let crate::hir_def::ItemKind::Mod(m) = item else {
@@ -449,10 +505,10 @@ impl<'db> FileLowerCtxt<'db> {
         match decl {
             FrozenDeclRef::Authored { file, range } => {
                 let file = db.workspace().get(db, file)?;
-                let top_mod = map_file_to_mod_impl(db, file);
-                let root = parser::SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
-                let name =
-                    find_decl_name_at_range(&root, *range).unwrap_or_else(|| "_".to_string());
+                let top_mod = map_file_to_mod_at_stage_impl(db, file, self.stage_for_file(file));
+                let name = decl_name_at_range(db, file, *range)
+                    .clone()
+                    .unwrap_or_else(|| "_".to_string());
                 Some((
                     AuthoredScope::item(db, top_mod, *range),
                     IdentId::new(db, name),
@@ -488,8 +544,7 @@ impl<'db> FileLowerCtxt<'db> {
         match decl {
             FrozenDeclRef::Authored { file, range } => {
                 let file = db.workspace().get(db, file)?;
-                let top_mod = map_file_to_mod_impl(db, file);
-                let root = parser::SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
+                let root = parser::SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
                 let node = find_node_at_range(&root, *range, SyntaxKind::Struct)?;
                 let struct_ast = ast::Struct::cast(node)?;
                 let is_tuple = struct_ast.fields().is_some_and(|fields| fields.is_tuple());
@@ -540,8 +595,7 @@ impl<'db> FileLowerCtxt<'db> {
         match decl {
             FrozenDeclRef::Authored { file, range } => {
                 let file = db.workspace().get(db, file)?;
-                let top_mod = map_file_to_mod_impl(db, file);
-                let root = parser::SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
+                let root = parser::SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
                 let node = find_node_at_range(&root, *range, SyntaxKind::Enum)?;
                 let enum_ast = ast::Enum::cast(node)?;
                 let variant = enum_ast.variants()?.into_iter().nth(variant_index)?;

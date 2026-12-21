@@ -188,7 +188,7 @@ pub fn adt_drop_impl<'db>(
     adt: AdtRef<'db>,
 ) -> Option<ImplementorId<'db>> {
     let drop = resolve_core_trait(db, adt.scope(), &["ops", "Drop"])?;
-    impls_for_trait_def(db, adt.scope().ingot(db), drop)
+    impls_for_trait_def(db, adt.scope().ingot_view(db), drop)
         .iter()
         .copied()
         .find(|implementor| {

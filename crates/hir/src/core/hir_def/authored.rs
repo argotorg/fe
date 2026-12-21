@@ -75,4 +75,8 @@ impl<'db> AuthoredScope<'db> {
     pub fn ingot(self, db: &'db dyn HirDb) -> Ingot<'db> {
         self.top_mod(db).ingot(db)
     }
+
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> super::IngotView<'db> {
+        self.top_mod(db).ingot_view(db)
+    }
 }

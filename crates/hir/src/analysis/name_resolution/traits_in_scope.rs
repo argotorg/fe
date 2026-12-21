@@ -99,7 +99,7 @@ pub(crate) fn available_traits_in_scope_impl<'db>(
     let mut traits = IndexSet::default();
     let scope = t_scope.scope(db);
 
-    let imports = &resolve_imports(db, scope.ingot(db)).1;
+    let imports = &resolve_imports(db, scope.ingot_view(db)).1;
     if let Some(named) = imports.named_resolved.get(&scope) {
         named
             .values()

@@ -164,8 +164,8 @@ fn is_scope_nameable_by_plain_path_impl<'db>(
 
     let target = NameResKind::Scope(scope);
     let directive = QueryDirective::new().disallow_external().disallow_lex();
-    let scope_ingot = scope.ingot(db);
-    let from_ingot = (from_scope.ingot(db) != scope_ingot).then_some(from_scope.ingot(db));
+    let scope_view = scope.ingot_view(db);
+    let from_view = (from_scope.ingot_view(db) != scope_view).then_some(from_scope.ingot_view(db));
     let resolves_here = |import_scope: ScopeId<'db>, ident| {
         resolve_query(
             db,
@@ -176,8 +176,8 @@ fn is_scope_nameable_by_plain_path_impl<'db>(
         .is_ok_and(|res| res.kind == target && res.is_visible(db, from_scope))
     };
 
-    for ingot in [Some(scope_ingot), from_ingot].into_iter().flatten() {
-        let imports = &resolve_imports(db, ingot).1;
+    for view in [Some(scope_view), from_view].into_iter().flatten() {
+        let imports = &resolve_imports(db, view).1;
 
         let named_scopes = imports
             .named_resolved

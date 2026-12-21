@@ -457,11 +457,6 @@ fn extract_single_file(
     db.workspace().touch(db, file_url.clone(), Some(content));
 
     let file = db.workspace().get(db, &file_url)?;
-    let gen_diags = db.prepare_file(file);
-    if !gen_diags.is_empty() {
-        eprintln!("Warning: File has generation errors, documentation may be incomplete");
-        db.emit_complete_diagnostics(&gen_diags);
-    }
     let top_mod = db.top_mod(file);
 
     let diags = db.run_on_top_mod(top_mod);
@@ -540,14 +535,6 @@ fn extract_workspace(
     for (member_name, ingot_url) in &member_entries {
         println!("  Extracting docs for '{member_name}'...");
 
-        let gen_diags = db.prepare_ingots(std::slice::from_ref(ingot_url));
-        if !gen_diags.is_empty() {
-            eprintln!(
-                "  Warning: '{member_name}' has generation errors, documentation may be incomplete"
-            );
-            db.emit_complete_diagnostics(&gen_diags);
-        }
-
         let Some(ingot) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
             eprintln!("  Warning: Could not find ingot for '{member_name}'");
             continue;
@@ -587,12 +574,6 @@ fn extract_ingot(
     let had_diagnostics = driver::init_ingot(db, &ingot_url);
     if had_diagnostics {
         eprintln!("Warning: Ingot initialization produced diagnostics");
-    }
-
-    let gen_diags = db.prepare_ingots(std::slice::from_ref(&ingot_url));
-    if !gen_diags.is_empty() {
-        eprintln!("Warning: Ingot has generation errors, documentation may be incomplete");
-        db.emit_complete_diagnostics(&gen_diags);
     }
 
     let ingot = db.workspace().containing_ingot(db, ingot_url)?;

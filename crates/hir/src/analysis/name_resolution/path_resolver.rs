@@ -2,9 +2,9 @@ use crate::core::hir_def::{GenericArg, TypeMode};
 use crate::hir_def::{CallableDef, Func};
 use crate::{
     core::hir_def::{
-        Const, Enum, EnumVariant, GenericArgListId, GenericParamOwner, HirIngot, IdentId, Impl,
-        ImplTrait, ItemKind, Partial, PathId, PathKind, Trait, TypeBound, TypeId, TypeKind,
-        VariantKind, scope_graph::ScopeId,
+        Const, Enum, EnumVariant, GenericArgListId, GenericParamOwner, IdentId, Impl, ImplTrait,
+        ItemKind, Partial, PathId, PathKind, Trait, TypeBound, TypeId, TypeKind, VariantKind,
+        scope_graph::ScopeId,
     },
     core::semantic::trait_self_predicate,
     span::{DynLazySpan, path::LazyPathSpan, types::LazyTySpan},
@@ -2841,10 +2841,10 @@ enum FindAssociatedTypeError {
 #[salsa::tracked]
 pub(crate) fn ingot_impl_const_map<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: common::ingot::Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> {
     let mut map: FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> = FxHashMap::default();
-    for &impl_ in ingot.all_impls(db) {
+    for &impl_ in view.all_impls_at(db) {
         if impl_.hir_consts(db).is_empty() {
             continue;
         }
@@ -2906,26 +2906,26 @@ fn select_inherent_const_candidate<'db>(
     // is `None` for `u256` etc., yet core/std may define `impl u256 { const X }`,
     // so a downstream `u256::X` must look into those dependency ingots. This
     // mirrors how the inherent-method table merges external ingots.
-    let scope_ingot = scope.ingot(db);
+    let scope_view = scope.ingot_view(db);
     // `IndexSet` dedupes while preserving the deliberate search order
     // (call-site ingot, then dependencies, then the receiver's own ingot).
-    let mut search_ingots: IndexSet<common::ingot::Ingot<'db>> = IndexSet::default();
-    search_ingots.insert(scope_ingot);
-    for (_, external) in scope_ingot.resolved_external_ingots(db) {
-        search_ingots.insert(*external);
+    let mut search_views: IndexSet<crate::hir_def::IngotView<'db>> = IndexSet::default();
+    search_views.insert(scope_view);
+    for (_, external) in scope_view.resolved_external_ingots_at(db) {
+        search_views.insert(*external);
     }
-    if let Some(recv_ingot) = receiver_ty.ingot(db) {
-        search_ingots.insert(recv_ingot);
+    if let Some(recv_view) = receiver_ty.ingot_view(db) {
+        search_views.insert(recv_view);
     }
 
     // Cheap name-indexed lookup first; the canonical receiver and solve
     // context are only built when there is at least one candidate.
-    let candidates: Vec<(common::ingot::Ingot<'db>, &Vec<Impl<'db>>)> = search_ingots
+    let candidates: Vec<(crate::hir_def::IngotView<'db>, &Vec<Impl<'db>>)> = search_views
         .into_iter()
-        .filter_map(|ingot| {
-            ingot_impl_const_map(db, ingot)
+        .filter_map(|view| {
+            ingot_impl_const_map(db, view)
                 .get(&(*receiver_base, name))
-                .map(|impls| (ingot, impls))
+                .map(|impls| (view, impls))
         })
         .collect();
     if candidates.is_empty() {
@@ -2934,9 +2934,9 @@ fn select_inherent_const_candidate<'db>(
 
     let canonical_receiver = Canonicalized::new(db, receiver_ty).canonical();
 
-    for (ingot, impls) in candidates {
+    for (view, impls) in candidates {
         let solve_cx =
-            TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
+            TraitSolveCx::new(db, view.root_mod_at(db).scope()).with_assumptions(assumptions);
         for &impl_ in impls {
             let Some(impl_ty) = impl_.admissible_inherent_impl_ty(db) else {
                 continue;
@@ -2994,24 +2994,24 @@ pub(crate) fn earliest_conflicting_inherent_const_impl<'db>(
     let TyData::TyBase(base) = self_ty.base_ty(db).data(db) else {
         return None;
     };
-    let own_ingot = impl_.top_mod(db).ingot(db);
+    let own_view = impl_.top_mod(db).ingot_view(db);
 
     // Search dependency ingots before the impl's own ingot, mirroring
     // `select_inherent_const_candidate`. This matters for primitives: core and
     // std are both allowed to `impl u256`, so a duplicate const across that
     // dependency edge must be detected. Dependencies come first so the conflict
     // is reported once, anchored at the dependency's definition.
-    let mut search_ingots: IndexSet<common::ingot::Ingot<'db>> = IndexSet::default();
-    for (_, ext) in own_ingot.resolved_external_ingots(db) {
-        search_ingots.insert(*ext);
+    let mut search_views: IndexSet<crate::hir_def::IngotView<'db>> = IndexSet::default();
+    for (_, ext) in own_view.resolved_external_ingots_at(db) {
+        search_views.insert(*ext);
     }
-    search_ingots.insert(own_ingot);
+    search_views.insert(own_view);
 
     // `ingot_impl_const_map` lists an impl once per matching const, so dedupe
     // while preserving the stable order used for anchoring.
     let mut ordered: IndexSet<Impl<'db>> = IndexSet::default();
-    for ingot in search_ingots {
-        if let Some(cands) = ingot_impl_const_map(db, ingot).get(&(*base, name)) {
+    for view in search_views {
+        if let Some(cands) = ingot_impl_const_map(db, view).get(&(*base, name)) {
             ordered.extend(cands.iter().copied());
         }
     }
@@ -3036,10 +3036,10 @@ pub(crate) fn shadowed_inherent_fn_for_const<'db>(
     name: IdentId<'db>,
 ) -> Option<DynLazySpan<'db>> {
     let self_ty = impl_.admissible_inherent_impl_ty(db)?;
-    let ingot = impl_.top_mod(db).ingot(db);
+    let view = impl_.top_mod(db).ingot_view(db);
     for cand in probe_method(
         db,
-        ingot,
+        view,
         MethodProbe {
             receiver: self_ty,
             assumptions: collect_constraints(db, impl_.into()).instantiate_identity(),
@@ -3264,10 +3264,12 @@ fn select_assoc_const_candidate<'db>(
     }
 
     let receiver = Canonicalized::new(db, receiver_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        receiver_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    let scope_view = scope.ingot_view(db);
+    let search_views = [
+        Some(scope_view),
+        receiver_ty
+            .ingot_view(db)
+            .filter(|&view| view != scope_view),
     ];
 
     let mut matches: IndexSet<TraitInstId<'db>> = IndexSet::default();
@@ -3276,13 +3278,10 @@ fn select_assoc_const_candidate<'db>(
     let mut enclosing: IndexSet<TraitInstId<'db>> = IndexSet::default();
     receiver.with_materialized(db, |cx| {
         let receiver_ty = cx.query();
-        for ingot in search_ingots.into_iter().flatten() {
-            for candidate in impls_for_ty_with_satisfied_constraints(
-                db,
-                ingot,
-                receiver.canonical(),
-                assumptions,
-            ) {
+        for view in search_views.into_iter().flatten() {
+            for candidate in
+                impls_for_ty_with_satisfied_constraints(db, view, receiver.canonical(), assumptions)
+            {
                 let declared = candidate.trait_(db);
                 if declared.def(db).const_(db, name).is_none() {
                     continue;
@@ -3468,7 +3467,7 @@ fn find_associated_type_in_mode<'db>(
             }));
     }
 
-    let scope_ingot = scope.ingot(db);
+    let scope_view = scope.ingot_view(db);
     let mut candidates = SmallVec::new();
     let mut enclosing: IndexSet<TraitInstId<'db>> = IndexSet::default();
 
@@ -3509,9 +3508,11 @@ fn find_associated_type_in_mode<'db>(
         }
     }
 
-    let search_ingots = [
-        Some(scope_ingot),
-        original_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    let search_views = [
+        Some(scope_view),
+        original_ty
+            .ingot_view(db)
+            .filter(|&view| view != scope_view),
     ];
 
     let is_param = matches!(original_ty.data(db), TyData::TyParam(_));
@@ -3551,10 +3552,10 @@ fn find_associated_type_in_mode<'db>(
         // Search both the call-site ingot and the receiver's ingot so local
         // traits on external types and external traits on local types are both visible.
         if search_impls {
-            for ingot in search_ingots.into_iter().flatten() {
+            for view in search_views.into_iter().flatten() {
                 for impl_ in impls_for_ty_with_satisfied_constraints_reporting(
                     db,
-                    ingot,
+                    view,
                     canonical_ty,
                     assumptions,
                     &report_blocked,

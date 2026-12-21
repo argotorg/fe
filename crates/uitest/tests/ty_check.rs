@@ -33,15 +33,8 @@ fn diagnostics(db: &mut DriverDataBase, path: &str, content: &str) -> String {
         Url::from_file_path(path).expect("path should be absolute"),
         Some(content.to_string()),
     );
-    let gen_diags = db.prepare_file(file);
     let top_mod = db.top_mod(file);
-    if gen_diags.is_empty() {
-        db.run_on_top_mod(top_mod).format_diags(db)
-    } else {
-        let mut all = gen_diags;
-        all.extend(db.run_on_top_mod(top_mod).finalize(db));
-        db.format_complete_diagnostics(&all)
-    }
+    db.run_on_top_mod(top_mod).format_diags(db)
 }
 
 /// The error headlines of a program checked as a standalone file, in order.

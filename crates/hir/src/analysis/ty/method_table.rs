@@ -1,5 +1,4 @@
-use crate::core::hir_def::{HirIngot, IdentId, Impl, scope_graph::ScopeId};
-use common::ingot::Ingot;
+use crate::core::hir_def::{IdentId, Impl, scope_graph::ScopeId};
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
@@ -101,33 +100,33 @@ impl<'db> TyFoldable<'db> for BoundInherentMethod<'db> {
 #[salsa::tracked(cycle_initial=collect_methods_cycle_initial)]
 pub(crate) fn collect_methods<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> MethodTable<'db> {
-    let mut collector = MethodCollector::new(db, ingot);
+    let mut collector = MethodCollector::new(db, view);
 
-    for (_, external) in ingot.resolved_external_ingots(db).iter() {
-        collector.collect_impls(external.all_impls(db));
+    for (_, external) in view.resolved_external_ingots_at(db).iter() {
+        collector.collect_impls(external.all_impls_at(db));
     }
-    collector.collect_impls(ingot.all_impls(db));
+    collector.collect_impls(view.all_impls_at(db));
     collector.finalize()
 }
 
 fn collect_methods_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _ingot: Ingot<'db>,
+    _view: crate::hir_def::IngotView<'db>,
 ) -> MethodTable<'db> {
     MethodTable::new()
 }
 
 pub(crate) fn probe_method<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     query: MethodProbe<'db>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
 ) -> Vec<ProbedMethod<'db>> {
-    probe_canonical_method(db, ingot, Canonical::new(db, query), scope, name)
+    probe_canonical_method(db, view, Canonical::new(db, query), scope, name)
         .iter()
         .map(|&(def, bound)| ProbedMethod { def, bound, query })
         .collect()
@@ -136,12 +135,12 @@ pub(crate) fn probe_method<'db>(
 #[salsa::tracked]
 fn probe_canonical_method<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     query: Canonical<MethodProbe<'db>>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
 ) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
-    let table = collect_methods(db, ingot);
+    let table = collect_methods(db, view);
     table.probe(db, query, scope, name)
 }
 
@@ -350,7 +349,7 @@ struct MethodCollector<'db> {
 }
 
 impl<'db> MethodCollector<'db> {
-    fn new(db: &'db dyn HirAnalysisDb, _ingot: Ingot<'db>) -> Self {
+    fn new(db: &'db dyn HirAnalysisDb, _view: crate::hir_def::IngotView<'db>) -> Self {
         Self {
             db,
             method_table: MethodTable::new(),
@@ -450,7 +449,7 @@ fn context<T: Output<Item = U>, U>(value: Pair<u256, T>) {}
             .map_or(receiver, |(_, inner)| inner);
         let candidates = probe_method(
             &db,
-            top_mod.ingot(&db),
+            top_mod.ingot_view(&db),
             MethodProbe {
                 receiver,
                 assumptions,
