@@ -584,18 +584,31 @@ impl<'db> FileLowerCtxt<'db> {
             FrozenDeclRef::Authored { file, range } => {
                 let file = db.workspace().get(db, file)?;
                 let root = parser::SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
-                let node = find_node_at_range(&root, *range, SyntaxKind::Struct)?;
-                let struct_ast = ast::Struct::cast(node)?;
-                let is_tuple = struct_ast.fields().is_some_and(|fields| fields.is_tuple());
-                let names = struct_ast
-                    .fields()
-                    .map(|rec| {
-                        rec.into_iter()
+                if let Some(node) = find_node_at_range(&root, *range, SyntaxKind::Struct) {
+                    let struct_ast = ast::Struct::cast(node)?;
+                    let is_tuple = struct_ast.fields().is_some_and(|fields| fields.is_tuple());
+                    let names = struct_ast
+                        .fields()
+                        .map(|rec| {
+                            rec.into_iter()
+                                .map(|f| f.name().map(|t| t.text().to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Some((is_tuple, names));
+                }
+                let node = find_node_at_range(&root, *range, SyntaxKind::MsgVariant)?;
+                let mv = ast::MsgVariant::cast(node)?;
+                let names = mv
+                    .params()
+                    .map(|params| {
+                        params
+                            .into_iter()
                             .map(|f| f.name().map(|t| t.text().to_string()))
                             .collect()
                     })
                     .unwrap_or_default();
-                Some((is_tuple, names))
+                Some((false, names))
             }
             FrozenDeclRef::Completed {
                 request_file,
@@ -1117,21 +1130,12 @@ impl<'db> FileLowerCtxt<'db> {
         seen_funcs: &mut FxHashSet<IdentId<'db>>,
         skip_bodyless_funcs: bool,
     ) {
-        if let Some(item_list) = quote_expr.item_list() {
-            for item in item_list {
-                self.lower_quoted_single_item(
-                    item,
-                    out_types,
-                    out_consts,
-                    out_rows,
-                    seen_funcs,
-                    skip_bodyless_funcs,
-                );
-            }
-            return;
-        }
-        if let Some(block) = quote_expr.block() {
-            for child in block.syntax().children() {
+        let container = quote_expr
+            .item_list()
+            .map(|list| list.syntax().clone())
+            .or_else(|| quote_expr.block().map(|block| block.syntax().clone()));
+        if let Some(container) = container {
+            for child in container.children() {
                 if let Some(item) = ast::Item::cast(child.clone()) {
                     self.lower_quoted_single_item(
                         item,
@@ -2187,6 +2191,66 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
+    pub(super) fn lower_frozen_uses_into(
+        &mut self,
+        code: &FrozenCode,
+        out: &mut Vec<crate::hir_def::EffectParam<'db>>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_uses_into(part, out);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_uses_into(body, out);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(uses_list) = quote_expr
+                    .syntax()
+                    .children()
+                    .find_map(ast::UsesParamList::cast)
+                {
+                    for child in uses_list.syntax().children() {
+                        if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                            if let Some(FrozenHoleValue::Code(nested)) =
+                                self.lookup_quote_hole(hole.syntax().text_range())
+                            {
+                                self.lower_frozen_uses_into(&nested, out);
+                            }
+                        } else if let Some(param) = ast::UsesParam::cast(child) {
+                            out.push(super::item::lower_uses_param(self, param));
+                        }
+                    }
+                }
+                self.quote_frames.pop();
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn lower_frozen_fields_into(
         &mut self,
         code: &FrozenCode,
@@ -2469,8 +2533,14 @@ fn find_decl_name_at_range(root: &parser::SyntaxNode, range: TextRange) -> Optio
             if let Some(t) = ast::Trait::cast(ancestor.clone()) {
                 return t.name().map(|t| t.text().to_string());
             }
-            if let Some(m) = ast::Mod::cast(ancestor) {
+            if let Some(m) = ast::Mod::cast(ancestor.clone()) {
                 return m.name().map(|t| t.text().to_string());
+            }
+            if let Some(mv) = ast::MsgVariant::cast(ancestor.clone()) {
+                return mv.name().map(|t| t.text().to_string());
+            }
+            if let Some(msg) = ast::Msg::cast(ancestor) {
+                return msg.name().map(|t| t.text().to_string());
             }
         }
     }

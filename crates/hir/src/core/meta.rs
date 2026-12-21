@@ -1627,6 +1627,24 @@ fn freeze_decl_ref<'db>(
         crate::hir_def::ItemKind::Struct(s) => match s.origin(db) {
             HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range(),
             HirOrigin::Expanded(ptr) => ptr.text_range(),
+            HirOrigin::Desugared(crate::span::DesugaredOrigin::Msg(msg_d)) => {
+                let Some(idx) = msg_d.variant_idx else {
+                    return Err("cannot freeze msg struct without variant index".into());
+                };
+                let root = parser::SyntaxNode::new_root(
+                    crate::core::lower::parse_file_impl(db, top_mod.file(db))
+                        .root
+                        .clone(),
+                );
+                let msg_node = msg_d.msg.syntax_node_ptr().to_node(&root);
+                let Some(variant_node) = parser::ast::Msg::cast(msg_node)
+                    .and_then(|m| m.variants())
+                    .and_then(|vs| vs.into_iter().nth(idx))
+                else {
+                    return Err("cannot freeze msg variant struct syntax range".into());
+                };
+                variant_node.syntax().text_range()
+            }
             _ => return Err("cannot freeze synthetic struct without syntax origin".into()),
         },
         crate::hir_def::ItemKind::Enum(e) => match e.origin(db) {
@@ -1642,6 +1660,9 @@ fn freeze_decl_ref<'db>(
         crate::hir_def::ItemKind::Mod(m) => match m.origin(db) {
             HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range(),
             HirOrigin::Expanded(ptr) => ptr.text_range(),
+            HirOrigin::Desugared(crate::span::DesugaredOrigin::Msg(msg_d)) => {
+                msg_d.msg.syntax_node_ptr().text_range()
+            }
             _ => return Err("cannot freeze synthetic module without syntax origin".into()),
         },
         _ => return Err("cannot freeze non-type declaration reference".into()),

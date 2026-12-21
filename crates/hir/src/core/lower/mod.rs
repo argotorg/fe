@@ -589,6 +589,19 @@ pub(crate) fn resolve_authored_scope<'db>(
                     ItemKind::Struct(s) => match s.origin(db) {
                         HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
                         HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+                        HirOrigin::Desugared(crate::span::DesugaredOrigin::Msg(msg_d)) => {
+                            msg_d.variant_idx.and_then(|idx| {
+                                let root = parser::SyntaxNode::new_root(
+                                    parse_file_impl(db, top_mod.file(db)).root.clone(),
+                                );
+                                let msg_node = msg_d.msg.syntax_node_ptr().to_node(&root);
+                                parser::ast::Msg::cast(msg_node)?
+                                    .variants()?
+                                    .into_iter()
+                                    .nth(idx)
+                                    .map(|v| v.syntax().text_range())
+                            })
+                        }
                         _ => None,
                     },
                     ItemKind::Enum(e) => match e.origin(db) {
@@ -604,6 +617,9 @@ pub(crate) fn resolve_authored_scope<'db>(
                     ItemKind::Mod(m) => match m.origin(db) {
                         HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
                         HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+                        HirOrigin::Desugared(crate::span::DesugaredOrigin::Msg(msg_d)) => {
+                            Some(msg_d.msg.syntax_node_ptr().text_range())
+                        }
                         _ => None,
                     },
                     ItemKind::ImplTrait(it) => match it.origin(db) {

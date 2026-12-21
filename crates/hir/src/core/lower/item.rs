@@ -852,30 +852,46 @@ pub(super) fn lower_uses_clause_opt<'db>(
     lower_uses_params(ctxt, list, param)
 }
 
+pub(super) fn lower_uses_param<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    p: ast::UsesParam,
+) -> crate::hir_def::EffectParam<'db> {
+    crate::hir_def::EffectParam {
+        name: p.name().map(|n| IdentId::lower_token(ctxt, n.syntax())),
+        key_ty: TypeId::lower_ast_partial(ctxt, p.ty()),
+        mode: if p.mut_token().is_some() {
+            ModeMarker::Mut
+        } else if p.maybe_mut_token().is_some() {
+            ModeMarker::MaybeMut
+        } else {
+            ModeMarker::None
+        },
+    }
+}
+
 /// Lowers the effects of a `uses` clause or row: a list or a single entry.
 fn lower_uses_params<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     list: Option<ast::UsesParamList>,
     param: Option<ast::UsesParam>,
 ) -> EffectParamListId<'db> {
-    use crate::hir_def::EffectParam;
-
-    let data: Vec<_> = list
-        .into_iter()
-        .flatten()
-        .chain(param)
-        .map(|p| EffectParam {
-            name: p.name().map(|n| IdentId::lower_token(ctxt, n.syntax())),
-            key_ty: TypeId::lower_ast_partial(ctxt, p.ty()),
-            mode: if p.mut_token().is_some() {
-                ModeMarker::Mut
-            } else if p.maybe_mut_token().is_some() {
-                ModeMarker::MaybeMut
-            } else {
-                ModeMarker::None
-            },
-        })
-        .collect();
+    let mut data = Vec::new();
+    if let Some(list) = list {
+        for child in list.syntax().children() {
+            if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                if let Some(common::generation::FrozenHoleValue::Code(nested)) =
+                    ctxt.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    ctxt.lower_frozen_uses_into(&nested, &mut data);
+                }
+            } else if let Some(p) = ast::UsesParam::cast(child) {
+                data.push(lower_uses_param(ctxt, p));
+            }
+        }
+    }
+    if let Some(p) = param {
+        data.push(lower_uses_param(ctxt, p));
+    }
     EffectParamListId::new(ctxt.db(), data)
 }
 
