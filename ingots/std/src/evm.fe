@@ -31,6 +31,7 @@ pub use packed::{self, *}
 pub use random::{self}
 pub use rlp::{self}
 pub use ssz::{self, *}
+pub use ssz_abi::{self}
 pub use token::{self, ReceiverCheck, TokenCall}
 pub use storage_bytes::{self, *}
 pub use storage_map::{StorageKey, StorageMap}
