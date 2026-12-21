@@ -1,0 +1,89 @@
+use core::abi::{Bytes, DynString}
+use core::codec::{ByteCursor, ByteSink, CodecError}
+use core::option::Option
+use core::result::Result
+use ingot::evm::ops::revert_empty
+
+/// Unwraps any pure codec or ABI `Result<E, T>` on EVM by reverting with empty
+/// return data on `Err`, matching Solidity ABI decoder revert semantics.
+#[inline(always)]
+pub fn unwrap_or_revert<E, T>(_ res: own Result<E, T>) -> T {
+    match res {
+        Result::Ok(v) => v,
+        Result::Err(_) => revert_empty(),
+    }
+}
+
+/// Copies a fixed byte array `[u8; N]` into an EVM `core::abi::Bytes` buffer.
+pub fn bytes_from_array<const N: usize>(_ data: [u8; N]) -> Bytes {
+    var out = Bytes::zeroed(N)
+    var i: usize = 0
+    while i < N {
+        out.span().set(i, data[i])
+        i += 1
+    }
+    out
+}
+
+/// Copies the first `len` bytes of `[u8; MAX]` into an EVM `core::abi::Bytes`
+/// buffer, reverting if `len > MAX`.
+pub fn bytes_from_bounded<const MAX: usize>(_ data: [u8; MAX], _ len: usize) -> Bytes {
+    if len > MAX {
+        revert_empty()
+    }
+    var out = Bytes::zeroed(len)
+    var i: usize = 0
+    while i < len {
+        out.span().set(i, data[i])
+        i += 1
+    }
+    out
+}
+
+/// Copies an EVM `core::abi::Bytes` buffer into a fixed `[u8; MAX]` array and
+/// returns `(array, len)`, reverting if `src.len() > MAX`.
+pub fn bounded_from_bytes<const MAX: usize>(_ src: ref Bytes) -> ([u8; MAX], usize) {
+    let len = src.len()
+    if len > MAX {
+        revert_empty()
+    }
+    let span = src.span()
+    var out: [u8; MAX] = [0; MAX]
+    var i: usize = 0
+    while i < len {
+        out[i] = match span.get(i) {
+            Option::Some(b) => b,
+            Option::None => revert_empty(),
+        }
+        i += 1
+    }
+    (out, len)
+}
+
+/// Copies a bounded UTF-8 byte buffer into an EVM `core::abi::DynString`,
+/// reverting if `len > MAX`.
+pub fn dyn_string_from_bounded<const MAX: usize>(_ data: [u8; MAX], _ len: usize) -> DynString {
+    if len > MAX {
+        revert_empty()
+    }
+    var out = DynString::zeroed(len)
+    var i: usize = 0
+    while i < len {
+        out.span().set(i, data[i])
+        i += 1
+    }
+    out
+}
+
+/// Opens a bounded `ByteCursor<[u8; MAX]>` over the copied prefix of `src`,
+/// reverting on capacity overflow or cursor framing error.
+pub fn cursor_from_bytes<const MAX: usize>(_ src: ref Bytes) -> ByteCursor<[u8; MAX]> {
+    let (buf, len) = bounded_from_bytes<MAX>(src)
+    unwrap_or_revert(ByteCursor::subrange(buf, 0, len))
+}
+
+/// Drains a `ByteSink` result, reverting with empty data on any codec error.
+#[inline(always)]
+pub fn finish_sink_or_revert<K: ByteSink>(_ sink: own K) -> K::Output {
+    unwrap_or_revert<CodecError, K::Output>(sink.finish())
+}
