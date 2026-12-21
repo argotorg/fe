@@ -1,0 +1,13 @@
+//! `fft` at `Bush<N>` over F17 (ramp input, `w = primitive_root(n)`): equal to
+//! direct evaluation and to the values computed independently of Fe.
+
+use structure::{F17, Bush, check_shape_expected}
+
+#[test]
+fn fft_bush0_f17() { assert(check_shape_expected<Bush<0>, F17, 2>([3, 16])) }
+#[test]
+fn fft_bush1_f17() { assert(check_shape_expected<Bush<1>, F17, 4>([10, 6, 15, 7])) }
+#[test]
+fn fft_bush2_f17() {
+    assert(check_shape_expected<Bush<2>, F17, 16>([0, 8, 2, 15, 7, 4, 6, 5, 9, 13, 12, 14, 11, 3, 16, 10]))
+}

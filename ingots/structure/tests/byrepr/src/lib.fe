@@ -1,0 +1,473 @@
+//! Representation-directed derivation (`ByRepr`) parity tests across
+//! `Duo`, `Twin`, `Mixed`, `Quad`, and `Oct`, including non-Copy linear moves,
+//! noncommutative affine `LScan`, cross-container `Fft` + `inverse`, 16-point
+//! `RPow<Duo, 4>` -> `LPow<Duo, 4>` scalar and labelled-wire `CircuitFft`,
+//! and `BabyBear31` over `WideningMul`.
+
+use core::{Copy, Functor}
+use structure::{
+    Ap, BabyBear31, ByRepr, CircuitFft, Comp, Container, F17, Fft, Field, Index,
+    LPow, LScan, MapUnder, Monoid, NttField, Pair, Par1, Prod, RPow, Repeat,
+    Shape, Sum, TraceStep, Transpose, WideningMul, Wire, Zip,
+    check_shape, dft, from_array, inverse, iota, ramp, same, to_array,
+}
+
+// ---------------------------------------------------------------- user containers
+
+pub struct Duo<A> {
+    pub a: A,
+    pub b: A,
+}
+
+impl Shape for Duo with (ByRepr)
+impl Index for Duo with (ByRepr)
+impl Functor for Duo with (ByRepr)
+impl MapUnder for Duo with (ByRepr)
+impl Zip for Duo with (ByRepr)
+impl Repeat for Duo with (ByRepr)
+impl Transpose for Duo with (ByRepr)
+impl LScan for Duo with (ByRepr)
+impl Container for Duo with (ByRepr)
+impl Fft for Duo with (ByRepr<Duo>)
+impl CircuitFft for Duo with (ByRepr<Duo>)
+
+pub struct CrossDuo<A> {
+    pub a: A,
+    pub b: A,
+}
+
+pub struct Twin<A> {
+    pub left: A,
+    pub right: A,
+}
+
+impl Shape for CrossDuo with (ByRepr)
+impl Index for CrossDuo with (ByRepr)
+impl Functor for CrossDuo with (ByRepr)
+impl MapUnder for CrossDuo with (ByRepr)
+impl Zip for CrossDuo with (ByRepr)
+impl Repeat for CrossDuo with (ByRepr)
+impl Transpose for CrossDuo with (ByRepr)
+impl LScan for CrossDuo with (ByRepr)
+impl Container for CrossDuo with (ByRepr)
+impl Fft for CrossDuo with (ByRepr<Twin>)
+
+impl Shape for Twin with (ByRepr)
+impl Index for Twin with (ByRepr)
+impl Functor for Twin with (ByRepr)
+impl MapUnder for Twin with (ByRepr)
+impl Zip for Twin with (ByRepr)
+impl Repeat for Twin with (ByRepr)
+impl Transpose for Twin with (ByRepr)
+impl LScan for Twin with (ByRepr)
+impl Container for Twin with (ByRepr)
+impl Fft for Twin with (ByRepr<CrossDuo>)
+
+pub struct Mixed<A> {
+    pub pair: Pair<A>,
+    pub extra: A,
+}
+
+impl Shape for Mixed with (ByRepr)
+impl Index for Mixed with (ByRepr)
+impl Functor for Mixed with (ByRepr)
+impl MapUnder for Mixed with (ByRepr)
+impl Zip for Mixed with (ByRepr)
+impl Repeat for Mixed with (ByRepr)
+impl Transpose for Mixed with (ByRepr)
+impl LScan for Mixed with (ByRepr)
+impl Container for Mixed with (ByRepr)
+
+pub struct Quad<A> {
+    pub first: Pair<A>,
+    pub second: Pair<A>,
+}
+
+impl Shape for Quad with (ByRepr)
+impl Index for Quad with (ByRepr)
+impl Functor for Quad with (ByRepr)
+impl MapUnder for Quad with (ByRepr)
+impl Zip for Quad with (ByRepr)
+impl Repeat for Quad with (ByRepr)
+impl Transpose for Quad with (ByRepr)
+impl LScan for Quad with (ByRepr)
+impl Container for Quad with (ByRepr)
+
+pub struct Oct<A> {
+    pub inner: Pair<Pair<Pair<A>>>,
+}
+
+impl Shape for Oct with (ByRepr)
+impl Index for Oct with (ByRepr)
+impl Functor for Oct with (ByRepr)
+impl MapUnder for Oct with (ByRepr)
+impl Zip for Oct with (ByRepr)
+impl Repeat for Oct with (ByRepr)
+impl Transpose for Oct with (ByRepr)
+impl LScan for Oct with (ByRepr)
+impl Container for Oct with (ByRepr)
+impl Fft for Oct with (ByRepr<Comp<Comp<Pair, Pair>, Pair>>)
+
+pub struct OctNominal<A> {
+    pub inner: Pair<Pair<Pair<A>>>,
+}
+
+pub struct OctOut<A> {
+    pub inner: Comp<Comp<Pair, Pair>, Pair, A>,
+}
+
+impl Shape for OctNominal with (ByRepr)
+impl Index for OctNominal with (ByRepr)
+impl Functor for OctNominal with (ByRepr)
+impl MapUnder for OctNominal with (ByRepr)
+impl Zip for OctNominal with (ByRepr)
+impl Repeat for OctNominal with (ByRepr)
+impl Transpose for OctNominal with (ByRepr)
+impl LScan for OctNominal with (ByRepr)
+impl Container for OctNominal with (ByRepr)
+impl Fft for OctNominal with (ByRepr<OctOut>)
+
+impl Shape for OctOut with (ByRepr)
+impl Index for OctOut with (ByRepr)
+impl Functor for OctOut with (ByRepr)
+impl MapUnder for OctOut with (ByRepr)
+impl Zip for OctOut with (ByRepr)
+impl Repeat for OctOut with (ByRepr)
+impl Transpose for OctOut with (ByRepr)
+impl LScan for OctOut with (ByRepr)
+impl Container for OctOut with (ByRepr)
+impl Fft for OctOut with (ByRepr<OctNominal>)
+
+// ---------------------------------------------------------------- non-Copy linear moves
+
+/// Intentionally does NOT implement `Copy`.
+struct Label {
+    tag: u32,
+}
+
+/// Distinct second non-Copy element type for `Zip<A, B>`.
+struct Stamp {
+    code: u64,
+}
+
+fn bump_label(_ x: own Label) -> Label {
+    Label { tag: x.tag + 10 }
+}
+
+fn combine_label_stamp(_ p: own (Label, Stamp)) -> Label {
+    let (l, s) = p
+    Label { tag: l.tag + (s.code & 0xffff).downcast_truncate() }
+}
+
+#[test]
+fn non_copy_moves_and_direct_index() {
+    let d = Duo { a: Label { tag: 1 }, b: Label { tag: 2 } }
+    assert(Duo::SIZE == 2)
+    assert(Duo::at(d, 0).tag == 1 && Duo::at(d, 1).tag == 2)
+    let dm = Duo::map(d, bump_label)
+    assert(dm.a.tag == 11 && dm.b.tag == 12)
+
+    let stamps = Duo { a: Stamp { code: 100 }, b: Stamp { code: 200 } }
+    let zipped = Duo::zip(dm, stamps)
+    let (da, db) = Duo::unzip(zipped)
+    assert(da.a.tag == 11 && da.b.tag == 12)
+    assert(db.a.code == 100 && db.b.code == 200)
+    let combined = Duo::map(Duo::zip(da, db), combine_label_stamp)
+    assert(combined.a.tag == 111 && combined.b.tag == 212)
+
+    let m = Mixed {
+        pair: Pair { a: Label { tag: 3 }, b: Label { tag: 4 } },
+        extra: Label { tag: 5 },
+    }
+    assert(Mixed::SIZE == 3)
+    assert(Mixed::at(m, 0).tag == 3 && Mixed::at(m, 1).tag == 4 && Mixed::at(m, 2).tag == 5)
+    let mm = Mixed::map(m, bump_label)
+    assert(mm.pair.a.tag == 13 && mm.pair.b.tag == 14 && mm.extra.tag == 15)
+
+    let q = Quad {
+        first: Pair { a: Label { tag: 1 }, b: Label { tag: 2 } },
+        second: Pair { a: Label { tag: 3 }, b: Label { tag: 4 } },
+    }
+    assert(Quad::SIZE == 4)
+    assert(
+        Quad::at(q, 0).tag == 1
+            && Quad::at(q, 1).tag == 2
+            && Quad::at(q, 2).tag == 3
+            && Quad::at(q, 3).tag == 4
+    )
+    let qt = Quad::transpose<Pair, Label>(Quad {
+        first: Pair {
+            a: Pair { a: Label { tag: 1 }, b: Label { tag: 11 } },
+            b: Pair { a: Label { tag: 2 }, b: Label { tag: 12 } },
+        },
+        second: Pair {
+            a: Pair { a: Label { tag: 3 }, b: Label { tag: 13 } },
+            b: Pair { a: Label { tag: 4 }, b: Label { tag: 14 } },
+        },
+    })
+    assert(qt.a.first.a.tag == 1 && qt.a.second.b.tag == 4)
+    assert(qt.b.first.a.tag == 11 && qt.b.second.b.tag == 14)
+}
+
+// ---------------------------------------------------------------- noncommutative affine LScan
+
+/// Affine map `x -> a * x + b` over `F17`. Composition `(a1, b1) o (a2, b2) = (a1 * a2, a1 * b2 + b1)`
+/// is associative and noncommutative, making scan order observable in prefixes and total.
+struct Affine {
+    a: F17,
+    b: F17,
+}
+impl Copy for Affine {}
+
+struct AffineCompose {}
+impl Monoid<Affine> for AffineCompose {
+    fn empty() -> Affine {
+        Affine { a: F17::one(), b: F17::zero() }
+    }
+    fn op(_ x: own Affine, _ y: own Affine) -> Affine {
+        Affine { a: x.a * y.a, b: x.a * y.b + x.b }
+    }
+}
+
+fn aff(_ a: u64, _ b: u64) -> Affine {
+    Affine { a: F17::from_u64(a), b: F17::from_u64(b) }
+}
+
+fn aff_eq(_ x: Affine, _ y: Affine) -> bool {
+    x.a == y.a && x.b == y.b
+}
+
+#[test]
+fn noncommutative_affine_lscan_order() {
+    let f0 = aff(2, 1)
+    let f1 = aff(3, 4)
+    let f2 = aff(5, 7)
+
+    // Verify noncommutativity: f0 o f1 = (6, 9), f1 o f0 = (6, 7).
+    assert(!aff_eq(AffineCompose::op(f0, f1), AffineCompose::op(f1, f0)))
+
+    let (dp, dt) = Duo::lscan<AffineCompose, Affine>(Duo { a: f0, b: f1 })
+    assert(aff_eq(dp.a, AffineCompose::empty()))
+    assert(aff_eq(dp.b, f0))
+    assert(aff_eq(dt, AffineCompose::op(f0, f1)))
+
+    let (mp, mt) = Mixed::lscan<AffineCompose, Affine>(Mixed {
+        pair: Pair { a: f0, b: f1 },
+        extra: f2,
+    })
+    assert(aff_eq(mp.pair.a, AffineCompose::empty()))
+    assert(aff_eq(mp.pair.b, f0))
+    assert(aff_eq(mp.extra, AffineCompose::op(f0, f1)))
+    assert(aff_eq(mt, AffineCompose::op(AffineCompose::op(f0, f1), f2)))
+}
+
+// ---------------------------------------------------------------- Duo / CrossDuo / Twin FFT
+
+#[test]
+fn duo_fft_and_sum_scan_literals() {
+    let x = Duo { a: F17::from_u64(3), b: F17::from_u64(5) }
+    let w = F17::from_u64(16) // -1 mod 17
+    let y = Duo::fft<F17>(x, w)
+    assert(y.a.v == 8 && y.b.v == 15)
+
+    let (sp, st) = Duo::lscan<Sum, F17>(Duo { a: F17::from_u64(3), b: F17::from_u64(5) })
+    assert(sp.a.v == 0 && sp.b.v == 3 && st.v == 8)
+}
+
+#[test]
+fn cross_container_fft_and_inverse() {
+    let x = CrossDuo { a: F17::from_u64(3), b: F17::from_u64(5) }
+    let w = F17::primitive_root(2)
+    let y: Twin<F17> = CrossDuo::fft<F17>(x, w)
+    assert(y.left.v == 8 && y.right.v == 15)
+
+    let back: CrossDuo<F17> = inverse<CrossDuo, F17>(y, w)
+    assert(back.a.v == 3 && back.b.v == 5)
+}
+
+// ---------------------------------------------------------------- 16-point RPow<Duo, 4>
+
+#[test]
+fn rpow4_duo_fft_and_lscan_f17() {
+    assert(check_shape<RPow<Duo, 4>, F17, 16>())
+
+    let xs: [F17; 16] = ramp<F17, 16>()
+    let (prefixes, total) = <RPow<Duo, 4> as LScan>::lscan<Sum, F17>(from_array<RPow<Duo, 4>, F17, 16>(xs))
+    let got: [F17; 16] = to_array<RPow<Duo, 4>, F17, 16>(prefixes)
+    var acc = F17::zero()
+    for k in 0..16 {
+        assert(got[k] == acc)
+        acc = acc + xs[k]
+    }
+    assert(total == acc)
+}
+
+#[test]
+fn rpow4_duo_fft_babybear31() uses (WideningMul) {
+    assert(check_shape<RPow<Duo, 4>, BabyBear31, 16>())
+}
+
+fn eval_wire<const N: usize, const C: usize>(_ w: Wire<F17, C>, _ inputs: [F17; N]) -> F17 {
+    var stack: [F17; C] = [F17::zero(); C]
+    var sp: usize = 0
+    for i in 0..w.len() {
+        match w.step(i) {
+            TraceStep::Source(addr) => {
+                stack[sp] = inputs[addr]
+                sp = sp + 1
+            }
+            TraceStep::Scale(factor) => {
+                stack[sp - 1] = factor * stack[sp - 1]
+            }
+            TraceStep::Add => {
+                let rhs = stack[sp - 1]
+                let lhs = stack[sp - 2]
+                stack[sp - 2] = lhs + rhs
+                sp = sp - 1
+            }
+            TraceStep::Sub => {
+                let rhs = stack[sp - 1]
+                let lhs = stack[sp - 2]
+                stack[sp - 2] = lhs - rhs
+                sp = sp - 1
+            }
+        }
+    }
+    assert(sp == 1)
+    stack[0]
+}
+
+fn make_source_wire(_ i: own usize) -> Wire<F17, 64> {
+    Wire::source(i)
+}
+
+fn to_array_wires<S: * -> * + Index, const N: usize, const C: usize>(_ x: own S<Wire<F17, C>>) -> [Wire<F17, C>; N] {
+    var out: [Wire<F17, C>; N] = [Wire::source(0); N]
+    for i in 0..N {
+        out[i] = S::at(x, i)
+    }
+    out
+}
+
+#[test]
+fn rpow4_duo_circuit_ramp_and_impulses() {
+    let w = F17::primitive_root(16)
+    let input_wires: Ap<RPow<Duo, 4>, Wire<F17, 64>> = <RPow<Duo, 4> as Functor>::map(
+        iota<RPow<Duo, 4>>(),
+        make_source_wire,
+    )
+    let circuit_out: Ap<LPow<Duo, 4>, Wire<F17, 64>> = <RPow<Duo, 4> as CircuitFft>::circuit<F17, 64>(input_wires, w)
+    let wires: [Wire<F17, 64>; 16] = to_array_wires<LPow<Duo, 4>, 16, 64>(circuit_out)
+
+    // 1. Ramp input
+    let ramp_in: [F17; 16] = ramp<F17, 16>()
+    let ramp_want: [F17; 16] = dft<F17, 16>(ramp_in, w)
+    for k in 0..16 {
+        assert(eval_wire<16, 64>(wires[k], ramp_in) == ramp_want[k])
+    }
+
+    // 2. All 16 input impulses
+    for impulse in 0..16 {
+        var vec: [F17; 16] = [F17::zero(); 16]
+        vec[impulse] = F17::one()
+        let want: [F17; 16] = dft<F17, 16>(vec, w)
+        for k in 0..16 {
+            assert(eval_wire<16, 64>(wires[k], vec) == want[k])
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Oct probes
+
+#[test]
+fn oct_direct_block_and_nominal_output() {
+    assert(Oct::SIZE == 8)
+    assert(OctNominal::SIZE == 8)
+    assert(OctOut::SIZE == 8)
+
+    let xs: [F17; 8] = ramp<F17, 8>()
+    let w = F17::primitive_root(8)
+    let want: [F17; 8] = dft<F17, 8>(xs, w)
+
+    // Direct block output: Comp<Comp<Pair, Pair>, Pair>
+    let oct_in = from_array<Oct, F17, 8>(xs)
+    let oct_out: Comp<Comp<Pair, Pair>, Pair, F17> = Oct::fft<F17>(oct_in, w)
+    let got_block: [F17; 8] = to_array<Comp<Comp<Pair, Pair>, Pair>, F17, 8>(oct_out)
+    assert(same(got_block, want))
+
+    // Nominal output + inverse round-trip
+    let nom_in = from_array<OctNominal, F17, 8>(xs)
+    let nom_out: OctOut<F17> = OctNominal::fft<F17>(nom_in, w)
+    for k in 0..8 {
+        assert(OctOut::at(nom_out, k) == want[k])
+    }
+
+    let back: OctNominal<F17> = inverse<OctNominal, F17>(nom_out, w)
+    let got_back: [F17; 8] = to_array<OctNominal, F17, 8>(back)
+    assert(same(got_back, xs))
+}
+
+// ---------------------------------------------------------------- sensitivity controls
+
+/// Handwritten swapped-order control: swapping the two positions turns
+/// `(3, 5)` under `w = -1` into `(2, 8)` (instead of `(8, 15)`) and scan
+/// into `((5, 0), 8)` (instead of `((0, 3), 8)`), and a reversed `Index`
+/// disagrees with `Duo::at`.
+struct SwappedDuo<A> {
+    pub a: A,
+    pub b: A,
+}
+
+impl Shape for SwappedDuo {
+    const SIZE: usize = 2
+}
+
+impl Index for SwappedDuo {
+    fn at<A>(self: Self<A>, _ i: usize) -> ref A {
+        if i == 0 { ref self.b } else { ref self.a }
+    }
+}
+
+#[test]
+fn sensitivity_controls_detect_swapped_order() {
+    let d = Duo { a: F17::from_u64(3), b: F17::from_u64(5) }
+    let s = SwappedDuo { a: F17::from_u64(3), b: F17::from_u64(5) }
+    assert(Duo::at(d, 0).v == 3 && Duo::at(d, 1).v == 5)
+    assert(SwappedDuo::at(s, 0).v == 5 && SwappedDuo::at(s, 1).v == 3)
+    assert(Duo::at(d, 0).v != SwappedDuo::at(s, 0).v)
+
+    let swapped_in = Pair { a: F17::from_u64(5), b: F17::from_u64(3) }
+    let swapped_fft = Pair::fft<F17>(swapped_in, F17::from_u64(16))
+    let swapped_out = Duo { a: swapped_fft.b, b: swapped_fft.a }
+    assert(swapped_out.a.v == 2 && swapped_out.b.v == 8)
+
+    let (sp, st) = Pair::lscan<Sum, F17>(Pair { a: F17::from_u64(5), b: F17::from_u64(3) })
+    let swapped_scan = Duo { a: sp.b, b: sp.a }
+    assert(swapped_scan.a.v == 5 && swapped_scan.b.v == 0 && st.v == 8)
+}
+
+// ---------------------------------------------------------------- destination default parity
+
+/// Destination trait with a default constant (`ID = 1`) overridden on `Pair` (`ID = 2`),
+/// verifying that derived impls leave destination defaults intact rather than inheriting
+/// the block's override.
+trait TaggedShape where Self: * -> * {
+    const ID: usize = 1
+    fn slots() -> usize
+}
+
+impl TaggedShape for Pair {
+    const ID: usize = 2
+    fn slots() -> usize { Pair::SIZE }
+}
+
+impl TaggedShape for Duo {
+    fn slots() -> usize { Duo::SIZE }
+}
+
+#[test]
+fn destination_default_id_stays_distinct_from_block() {
+    assert(Duo::ID == 1)
+    assert(Pair::ID == 2)
+    assert(Duo::slots() == Pair::slots())
+}

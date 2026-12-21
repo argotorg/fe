@@ -1,0 +1,745 @@
+//! Representation-directed derivation (`ByRepr`) for unary nominal containers.
+//!
+//! `ByRepr` folds a unary nonempty struct declaration `C<A>` into a canonical
+//! shape `R(C)` over `{Par1, Pair, Prod, Comp}` and recognized library blocks,
+//! then emits inline single-move conversions `(e_C, d_C)` and direct borrowed
+//! indexing for each container trait. There is no public `Represent` trait.
+
+use core::{Copy, Fn, Functor}
+use core::derive::Derive
+use core::meta::{
+    BindMode, Code, DiagSite, Expr, Field, Init, Item, Pat, PatScope, Ty, Where,
+    append, construct, empty, fail, init, with_type_pat,
+}
+use core::reflect::{
+    Reflect, TypeKind, all_fields_visible, app_arg, app_arg_count, app_head, arity,
+    field, field_count, field_ty, kind_of, parameter, type_eq,
+}
+use ingot::blocks::{Ap, Comp, Pair, Par1, Prod, comp_unwrap, comp_wrap}
+use ingot::circuit::Wire
+use ingot::container::{Container, Index, LScan, MapUnder, Repeat, Shape, Transpose, Zip}
+use ingot::fft::{CircuitFft, Fft}
+use ingot::field::NttField
+use ingot::monoid::Monoid
+
+/// Sentinel default for `ByRepr`'s output container parameter.
+/// `Fft` and `CircuitFft` reject `NoOut` so an output container is always chosen
+/// explicitly (`ByRepr<Out>`).
+pub struct NoOut<A> {
+    _unused: A,
+}
+
+/// Representation-directed derive provider for unary container types.
+///
+/// Operations that preserve the container shape (`Shape`, `Index`, `Functor`,
+/// `MapUnder`, `Zip`, `Repeat`, `Transpose`, `LScan`, `Container`) ignore `O`
+/// and may be written `with (ByRepr)`. `Fft` and `CircuitFft` require an
+/// explicit output container `with (ByRepr<Out>)`.
+pub struct ByRepr<O: * -> * = NoOut> {}
+
+// ---------------------------------------------------------------- recognized blocks
+
+fn is_recognized_block(_ t: Type) -> bool uses (Reflect) {
+    if type_eq(t, Par1) || type_eq(t, Pair) {
+        return true
+    }
+    let head = app_head(t)
+    let argc = app_arg_count(t)
+    if argc == 2 && (type_eq(head, Prod) || type_eq(head, Comp)) {
+        return is_recognized_block(app_arg(t, 0)) && is_recognized_block(app_arg(t, 1))
+    }
+    false
+}
+
+fn block_code(_ t: Type) -> Code<Ty> uses (Reflect) {
+    if type_eq(t, Par1) {
+        return quote type { Par1 }
+    }
+    if type_eq(t, Pair) {
+        return quote type { Pair }
+    }
+    let head = app_head(t)
+    let a0 = block_code(app_arg(t, 0))
+    let a1 = block_code(app_arg(t, 1))
+    if type_eq(head, Prod) {
+        return quote type { Prod<${a0}, ${a1}> }
+    }
+    quote type { Comp<${a0}, ${a1}> }
+}
+
+fn block_eq(_ a: Type, _ b: Type) -> bool uses (Reflect) {
+    if type_eq(a, b) {
+        return true
+    }
+    let ha = app_head(a)
+    let hb = app_head(b)
+    let na = app_arg_count(a)
+    let nb = app_arg_count(b)
+    if na != nb || !type_eq(ha, hb) {
+        return false
+    }
+    if na == 2 && (type_eq(ha, Prod) || type_eq(ha, Comp)) {
+        return block_eq(app_arg(a, 0), app_arg(b, 0))
+            && block_eq(app_arg(a, 1), app_arg(b, 1))
+    }
+    false
+}
+
+// ---------------------------------------------------------------- field fold
+
+fn split_recognized_app(_ ft: Type, _ subject: Type, _ anchor: Field) -> (Code<Ty>, Type) uses (Reflect) {
+    let head = app_head(ft)
+    let argc = app_arg_count(ft)
+    if type_eq(head, subject) {
+        fail(DiagSite::Field(anchor), "ByRepr does not support recursive container shapes")
+    }
+    if argc == 1 && (type_eq(head, Par1) || type_eq(head, Pair)) {
+        return (block_code(head), app_arg(ft, 0))
+    }
+    if argc == 3 && (type_eq(head, Prod) || type_eq(head, Comp)) {
+        let a0 = app_arg(ft, 0)
+        let a1 = app_arg(ft, 1)
+        if is_recognized_block(a0) && is_recognized_block(a1) {
+            let c0 = block_code(a0)
+            let c1 = block_code(a1)
+            if type_eq(head, Prod) {
+                return (quote type { Prod<${c0}, ${c1}> }, app_arg(ft, 2))
+            }
+            return (quote type { Comp<${c0}, ${c1}> }, app_arg(ft, 2))
+        }
+    }
+    fail(DiagSite::Field(anchor), "ByRepr encountered an unsupported container field shape")
+}
+
+fn field_repr_ty(_ ft: Type, _ param: Type, _ subject: Type, _ anchor: Field) -> Code<Ty> uses (Reflect) {
+    if type_eq(ft, param) {
+        return quote type { Par1 }
+    }
+    let (outer, inner) = split_recognized_app(ft, subject, anchor)
+    if type_eq(inner, param) {
+        return outer
+    }
+    let inner_repr = field_repr_ty(inner, param, subject, anchor)
+    quote type { Comp<${outer}, ${inner_repr}> }
+}
+
+fn field_is_identity(_ ft: Type, _ param: Type, _ subject: Type, _ anchor: Field) -> bool uses (Reflect) {
+    if type_eq(ft, param) {
+        return false
+    }
+    let (_, inner) = split_recognized_app(ft, subject, anchor)
+    type_eq(inner, param)
+}
+
+fn field_shape_eq(
+    _ a: Type,
+    _ b: Type,
+    _ param: Type,
+    _ subject: Type,
+    _ anchor_a: Field,
+    _ anchor_b: Field,
+) -> bool uses (Reflect) {
+    if type_eq(a, param) && type_eq(b, param) {
+        return true
+    }
+    if type_eq(a, param) || type_eq(b, param) {
+        return false
+    }
+    let ha = app_head(a)
+    let hb = app_head(b)
+    let na = app_arg_count(a)
+    let nb = app_arg_count(b)
+    if na != nb || !type_eq(ha, hb) {
+        return false
+    }
+    if na == 1 && (type_eq(ha, Par1) || type_eq(ha, Pair)) {
+        return field_shape_eq(app_arg(a, 0), app_arg(b, 0), param, subject, anchor_a, anchor_b)
+    }
+    if na == 3 && (type_eq(ha, Prod) || type_eq(ha, Comp)) {
+        return block_eq(app_arg(a, 0), app_arg(b, 0))
+            && block_eq(app_arg(a, 1), app_arg(b, 1))
+            && field_shape_eq(app_arg(a, 2), app_arg(b, 2), param, subject, anchor_a, anchor_b)
+    }
+    false
+}
+
+// Supports up to three nested recognized block layers per field; deeper shapes
+// fail with a located diagnostic on the offending field.
+fn field_encode(_ ft: Type, _ param: Type, _ subject: Type, _ anchor: Field, _ val: Code<Expr>) -> Code<Expr> uses (Reflect) {
+    if type_eq(ft, param) {
+        return quote { Par1 { a: ${val} } }
+    }
+    let (outer, inner) = split_recognized_app(ft, subject, anchor)
+    if type_eq(inner, param) {
+        return val
+    }
+    if field_is_identity(inner, param, subject, anchor) {
+        return quote { Comp { inner: ${val} } }
+    }
+    let (_, inner_inner) = split_recognized_app(inner, subject, anchor)
+    if field_is_identity(inner_inner, param, subject, anchor) {
+        return quote { Comp { inner: <${outer} as Functor>::map(${val}, comp_wrap) } }
+    }
+    fail(DiagSite::Field(anchor), "ByRepr supports up to three nested block layers per field")
+}
+
+// Mirrors `field_encode`: supports up to three nested recognized block layers
+// per field and fails with a located diagnostic on deeper shapes.
+fn field_decode(_ ft: Type, _ param: Type, _ subject: Type, _ anchor: Field, _ val: Code<Expr>) -> Code<Expr> uses (Reflect) {
+    if type_eq(ft, param) {
+        return quote { (${val}).a }
+    }
+    let (outer, inner) = split_recognized_app(ft, subject, anchor)
+    if type_eq(inner, param) {
+        return val
+    }
+    if field_is_identity(inner, param, subject, anchor) {
+        return quote { (${val}).inner }
+    }
+    let (_, inner_inner) = split_recognized_app(inner, subject, anchor)
+    if field_is_identity(inner_inner, param, subject, anchor) {
+        return quote { <${outer} as Functor>::map((${val}).inner, comp_unwrap) }
+    }
+    fail(DiagSite::Field(anchor), "ByRepr supports up to three nested block layers per field")
+}
+
+fn field_at(
+    _ ft: Type,
+    _ param: Type,
+    _ subject: Type,
+    _ anchor: Field,
+    _ val: Code<Expr>,
+    _ idx: Code<Expr>,
+) -> Code<Expr> uses (Reflect) {
+    if type_eq(ft, param) {
+        return quote { { ref ${val} } }
+    }
+    let (outer, inner) = split_recognized_app(ft, subject, anchor)
+    if type_eq(inner, param) {
+        return quote { { ref <${outer} as Index>::at(${val}, ${idx}) } }
+    }
+    let inner_repr = field_repr_ty(inner, param, subject, anchor)
+    let par1_ty: Type = Par1
+    let par1_a = field(par1_ty, 0)
+    with_type_pat<Expr>(par1_ty, BindMode::Own, |i_pat: Code<Pat>, i_scope: PatScope| {
+        let iv = i_scope.field(par1_a)
+        let outer_val = quote { <${outer} as Index>::at(${val}, (${iv}) / <${inner_repr} as Shape>::SIZE) }
+        let inner_idx = quote { (${iv}) % <${inner_repr} as Shape>::SIZE }
+        let inner_expr = field_at(inner, param, subject, anchor, outer_val, inner_idx)
+        quote {
+            match (Par1 { a: ${idx} }) {
+                ${i_pat} => ${inner_expr}
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------- struct fold
+
+fn validate_container(_ subject: Type) uses (Reflect) {
+    if is_recognized_block(subject) {
+        return
+    }
+    if arity(subject) != 1 {
+        fail(DiagSite::Type(subject), "ByRepr requires a unary container constructor")
+    }
+    if kind_of(subject) != TypeKind::Struct {
+        fail(DiagSite::Type(subject), "ByRepr requires a struct container")
+    }
+    if !all_fields_visible(subject) {
+        fail(DiagSite::Type(subject), "ByRepr requires all fields to be accessible")
+    }
+    if field_count(subject) == 0 {
+        fail(DiagSite::Type(subject), "ByRepr does not support empty containers")
+    }
+}
+
+fn is_two_direct_slots(_ subject: Type) -> bool uses (Reflect) {
+    if field_count(subject) != 2 {
+        return false
+    }
+    let param = parameter(subject, 0)
+    let f0 = field(subject, 0)
+    let f1 = field(subject, 1)
+    type_eq(field_ty(f0), param) && type_eq(field_ty(f1), param)
+}
+
+fn is_two_equal_nested(_ subject: Type) -> bool uses (Reflect) {
+    if field_count(subject) != 2 {
+        return false
+    }
+    let param = parameter(subject, 0)
+    let f0 = field(subject, 0)
+    let f1 = field(subject, 1)
+    let t0 = field_ty(f0)
+    let t1 = field_ty(f1)
+    if type_eq(t0, param) && type_eq(t1, param) {
+        return false
+    }
+    field_shape_eq(t0, t1, param, subject, f0, f1)
+}
+
+fn prod_repr_from(_ subject: Type, _ param: Type, _ idx: usize, _ count: usize) -> Code<Ty> uses (Reflect) {
+    let f = field(subject, idx)
+    let r = field_repr_ty(field_ty(f), param, subject, f)
+    if idx + 1 == count {
+        return r
+    }
+    let rest = prod_repr_from(subject, param, idx + 1, count)
+    quote type { Prod<${r}, ${rest}> }
+}
+
+fn repr_ty(_ subject: Type) -> Code<Ty> uses (Reflect) {
+    validate_container(subject)
+    if is_recognized_block(subject) {
+        return block_code(subject)
+    }
+    let param = parameter(subject, 0)
+    let fc = field_count(subject)
+    if fc == 1 {
+        let f0 = field(subject, 0)
+        return field_repr_ty(field_ty(f0), param, subject, f0)
+    }
+    if is_two_direct_slots(subject) {
+        return quote type { Pair }
+    }
+    if is_two_equal_nested(subject) {
+        let f0 = field(subject, 0)
+        let r0 = field_repr_ty(field_ty(f0), param, subject, f0)
+        return quote type { Comp<Pair, ${r0}> }
+    }
+    prod_repr_from(subject, param, 0, fc)
+}
+
+fn prod_encode_from(
+    _ subject: Type,
+    _ param: Type,
+    _ scope: PatScope,
+    _ idx: usize,
+    _ count: usize,
+) -> Code<Expr> uses (Reflect) {
+    let f = field(subject, idx)
+    let enc = field_encode(field_ty(f), param, subject, f, scope.field(f))
+    if idx + 1 == count {
+        return enc
+    }
+    let rest = prod_encode_from(subject, param, scope, idx + 1, count)
+    quote { Prod { left: ${enc}, right: ${rest} } }
+}
+
+fn encode_expr(_ subject: Type, _ val: Code<Expr>) -> Code<Expr> uses (Reflect) {
+    validate_container(subject)
+    if is_recognized_block(subject) {
+        return val
+    }
+    let param = parameter(subject, 0)
+    let fc = field_count(subject)
+    with_type_pat<Expr>(subject, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+        let body = if fc == 1 {
+            let f0 = field(subject, 0)
+            field_encode(field_ty(f0), param, subject, f0, scope.field(f0))
+        } else if is_two_direct_slots(subject) {
+            let f0 = field(subject, 0)
+            let f1 = field(subject, 1)
+            let e0 = scope.field(f0)
+            let e1 = scope.field(f1)
+            quote { Pair { a: ${e0}, b: ${e1} } }
+        } else if is_two_equal_nested(subject) {
+            let f0 = field(subject, 0)
+            let f1 = field(subject, 1)
+            let e0 = field_encode(field_ty(f0), param, subject, f0, scope.field(f0))
+            let e1 = field_encode(field_ty(f1), param, subject, f1, scope.field(f1))
+            quote { Comp { inner: Pair { a: ${e0}, b: ${e1} } } }
+        } else {
+            prod_encode_from(subject, param, scope, 0, fc)
+        }
+        quote {
+            match ${val} {
+                ${pat} => ${body}
+            }
+        }
+    })
+}
+
+fn prod_decode_inits(
+    _ subject: Type,
+    _ param: Type,
+    _ idx: usize,
+    _ count: usize,
+    _ val: Code<Expr>,
+) -> Code<Init> uses (Reflect) {
+    let f = field(subject, idx)
+    if idx + 1 == count {
+        return init(field_decode(field_ty(f), param, subject, f, val))
+    }
+    let head_init = init(field_decode(field_ty(f), param, subject, f, quote { (${val}).left }))
+    let tail_inits = prod_decode_inits(subject, param, idx + 1, count, quote { (${val}).right })
+    append<Init>(head_init, tail_inits)
+}
+
+fn decode_expr(_ subject: Type, _ val: Code<Expr>) -> Code<Expr> uses (Reflect) {
+    validate_container(subject)
+    if is_recognized_block(subject) {
+        return val
+    }
+    let param = parameter(subject, 0)
+    let fc = field_count(subject)
+    if fc == 1 {
+        let f0 = field(subject, 0)
+        let d0 = field_decode(field_ty(f0), param, subject, f0, val)
+        return construct(subject, init(d0))
+    }
+    if is_two_direct_slots(subject) {
+        let p0 = field(Pair, 0)
+        let p1 = field(Pair, 1)
+        return with_type_pat<Expr>(Pair, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            let inits = append<Init>(init(scope.field(p0)), init(scope.field(p1)))
+            let built = construct(subject, inits)
+            quote {
+                match ${val} {
+                    ${pat} => ${built}
+                }
+            }
+        })
+    }
+    if is_two_equal_nested(subject) {
+        let f0 = field(subject, 0)
+        let f1 = field(subject, 1)
+        let p0 = field(Pair, 0)
+        let p1 = field(Pair, 1)
+        return with_type_pat<Expr>(Pair, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            let d0 = field_decode(field_ty(f0), param, subject, f0, scope.field(p0))
+            let d1 = field_decode(field_ty(f1), param, subject, f1, scope.field(p1))
+            let inits = append<Init>(init(d0), init(d1))
+            let built = construct(subject, inits)
+            quote {
+                match (${val}).inner {
+                    ${pat} => ${built}
+                }
+            }
+        })
+    }
+    let par1_a = field(Par1, 0)
+    with_type_pat<Expr>(Par1, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+        let pv = scope.field(par1_a)
+        let inits = prod_decode_inits(subject, param, 0, fc, pv)
+        let built = construct(subject, inits)
+        quote {
+            match (Par1 { a: ${val} }) {
+                ${pat} => ${built}
+            }
+        }
+    })
+}
+
+fn index_body_from(
+    _ subject: Type,
+    _ param: Type,
+    _ scope: PatScope,
+    _ idx: usize,
+    _ count: usize,
+    _ i_expr: Code<Expr>,
+    _ offset: Code<Expr>,
+) -> Code<Expr> uses (Reflect) {
+    let f = field(subject, idx)
+    let ft = field_ty(f)
+    let local_i = quote { (${i_expr}) - (${offset}) }
+    let branch = field_at(ft, param, subject, f, scope.field(f), local_i)
+    if idx + 1 == count {
+        return branch
+    }
+    let f_repr = field_repr_ty(ft, param, subject, f)
+    let next_offset = quote { (${offset}) + <${f_repr} as Shape>::SIZE }
+    let rest = index_body_from(subject, param, scope, idx + 1, count, i_expr, next_offset)
+    quote {
+        if (${i_expr}) < (${next_offset}) {
+            ${branch}
+        } else {
+            ${rest}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Derive impls
+
+impl<O: * -> *> Derive<trait Shape> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let r = repr_ty(subject)
+        quote {
+            const SIZE: usize = <${r} as Shape>::SIZE
+        }
+    }
+}
+
+impl<O: * -> *> Derive<trait Index> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        validate_container(subject)
+        if is_recognized_block(subject) {
+            let r = block_code(subject)
+            return quote {
+                fn at<A>(self: Self<A>, _ i: usize) -> ref A {
+                    ref <${r} as Index>::at(self, i)
+                }
+            }
+        }
+        let param = parameter(subject, 0)
+        let fc = field_count(subject)
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |i_pat: Code<Pat>, i_scope: PatScope| {
+            let iv = i_scope.field(par1_a)
+            let body = with_type_pat<Expr>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                let expr = index_body_from(subject, param, scope, 0, fc, iv, quote { 0 })
+                quote {
+                    match self {
+                        ${pat} => ${expr}
+                    }
+                }
+            })
+            quote {
+                fn at<A>(self: Self<A>, _ i: usize) -> ref A {
+                    match (Par1 { a: i }) {
+                        ${i_pat} => ${body}
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl<O: * -> *> Derive<trait Functor> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let r = repr_ty(subject)
+        let enc = encode_expr(subject, quote { self })
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |m_pat: Code<Pat>, m_scope: PatScope| {
+            let dec = decode_expr(subject, m_scope.field(par1_a))
+            quote {
+                fn map<T, U, H: Fn(own T) -> U>(self: own Self<T>, _ func: H) -> Self<U> uses H::E {
+                    let __r = ${enc}
+                    match (Par1 { a: <${r} as Functor>::map(__r, func) }) {
+                        ${m_pat} => ${dec}
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl<O: * -> *> Derive<trait MapUnder> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let r = repr_ty(subject)
+        let enc = encode_expr(subject, quote { self })
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |m_pat: Code<Pat>, m_scope: PatScope| {
+            let dec = decode_expr(subject, m_scope.field(par1_a))
+            quote {
+                fn map_under<F: * -> * + Functor, T, U, H: Fn(own T) -> U>(
+                    self: own Self<F<T>>,
+                    _ h: H,
+                ) -> Self<F<U>> uses H::E {
+                    let __r = ${enc}
+                    match (Par1 { a: <${r} as MapUnder>::map_under<F, T, U, H>(__r, h) }) {
+                        ${m_pat} => ${dec}
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl<O: * -> *> Derive<trait Zip> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let r = repr_ty(subject)
+        let par1_ty: Type = Par1
+        let par1_a = field(par1_ty, 0)
+        let enc_a = encode_expr(subject, quote { self })
+        let zip_item = with_type_pat<Item>(par1_ty, BindMode::Own, |o_pat: Code<Pat>, o_scope: PatScope| {
+            let enc_b = encode_expr(subject, o_scope.field(par1_a))
+            with_type_pat<Item>(par1_ty, BindMode::Own, |z_pat: Code<Pat>, z_scope: PatScope| {
+                let dec_z = decode_expr(subject, z_scope.field(par1_a))
+                quote {
+                    fn zip<A, B>(self: own Self<A>, _ other: own Self<B>) -> Self<(A, B)> {
+                        let __ra = ${enc_a}
+                        let __rb = match (Par1 { a: other }) {
+                            ${o_pat} => ${enc_b}
+                        }
+                        match (Par1 { a: <${r} as Zip>::zip(__ra, __rb) }) {
+                            ${z_pat} => ${dec_z}
+                        }
+                    }
+                }
+            })
+        })
+        let enc_u = encode_expr(subject, quote { self })
+        let unzip_item = with_type_pat<Item>(par1_ty, BindMode::Own, |a_pat: Code<Pat>, a_scope: PatScope| {
+            let dec_a = decode_expr(subject, a_scope.field(par1_a))
+            with_type_pat<Item>(par1_ty, BindMode::Own, |b_pat: Code<Pat>, b_scope: PatScope| {
+                let dec_b = decode_expr(subject, b_scope.field(par1_a))
+                quote {
+                    fn unzip<A, B>(self: own Self<(A, B)>) -> (Self<A>, Self<B>) {
+                        let __r = ${enc_u}
+                        let (__ra, __rb) = <${r} as Zip>::unzip(__r)
+                        let __sa = match (Par1 { a: __ra }) {
+                            ${a_pat} => ${dec_a}
+                        }
+                        let __sb = match (Par1 { a: __rb }) {
+                            ${b_pat} => ${dec_b}
+                        }
+                        (__sa, __sb)
+                    }
+                }
+            })
+        })
+        append<Item>(zip_item, unzip_item)
+    }
+}
+
+impl<O: * -> *> Derive<trait Repeat> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let r = repr_ty(subject)
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |r_pat: Code<Pat>, r_scope: PatScope| {
+            let dec = decode_expr(subject, r_scope.field(par1_a))
+            quote {
+                fn repeat<A: Copy>(_ a: own A) -> Self<A> {
+                    match (Par1 { a: <${r} as Repeat>::repeat(a) }) {
+                        ${r_pat} => ${dec}
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl<O: * -> *> Derive<trait Transpose> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let r = repr_ty(subject)
+        let enc = encode_expr(subject, quote { self })
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |x_pat: Code<Pat>, x_scope: PatScope| {
+            let dec = decode_expr(subject, x_scope.field(par1_a))
+            quote {
+                fn transpose<G: * -> * + Zip, A>(self: own Self<G<A>>) -> G<Self<A>> {
+                    let __r = ${enc}
+                    let __t = <${r} as Transpose>::transpose<G, A>(__r)
+                    G::map(__t, |__x: own Ap<${r}, A>| match (Par1 { a: __x }) {
+                        ${x_pat} => ${dec}
+                    })
+                }
+            }
+        })
+    }
+}
+
+impl<O: * -> *> Derive<trait LScan> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let r = repr_ty(subject)
+        let enc = encode_expr(subject, quote { self })
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |p_pat: Code<Pat>, p_scope: PatScope| {
+            let dec = decode_expr(subject, p_scope.field(par1_a))
+            quote {
+                fn lscan<M: Monoid<A>, A: Copy>(self: own Self<A>) -> (Self<A>, A) uses M::E {
+                    let __r = ${enc}
+                    let (__p, __t) = <${r} as LScan>::lscan<M, A>(__r)
+                    let __sp = match (Par1 { a: __p }) {
+                        ${p_pat} => ${dec}
+                    }
+                    (__sp, __t)
+                }
+            }
+        })
+    }
+}
+
+impl<O: * -> *> Derive<trait Container> for ByRepr<O> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = repr_ty(subject)
+        empty<Item>()
+    }
+}
+
+impl<O: * -> *> Derive<trait Fft> for ByRepr<O> {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        if type_eq(O, NoOut) {
+            fail(DiagSite::Call, "ByRepr requires an explicit output container for Fft, e.g. ByRepr<Out>")
+        }
+        let r_c = repr_ty(subject)
+        let r_o = repr_ty(O)
+        quote {
+            where ${O}: Container + Index, ${r_c}: Fft<Out = ${r_o}>
+        }
+    }
+
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        if type_eq(O, NoOut) {
+            fail(DiagSite::Call, "ByRepr requires an explicit output container for Fft, e.g. ByRepr<Out>")
+        }
+        let _ = repr_ty(subject)
+        let _ = repr_ty(O)
+        quote {
+            type Out = ${O}
+        }
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        if type_eq(O, NoOut) {
+            fail(DiagSite::Call, "ByRepr requires an explicit output container for Fft, e.g. ByRepr<Out>")
+        }
+        let out_ty: Type = O
+        let r_c = repr_ty(subject)
+        let _ = repr_ty(out_ty)
+        let enc = encode_expr(subject, quote { self })
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |o_pat: Code<Pat>, o_scope: PatScope| {
+            let dec = decode_expr(out_ty, o_scope.field(par1_a))
+            quote {
+                type Out = ${O}
+                fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Self::Out<K> uses K::E {
+                    let __r = ${enc}
+                    match (Par1 { a: <${r_c} as Fft>::fft<K>(__r, w) }) {
+                        ${o_pat} => ${dec}
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl<O: * -> *> Derive<trait CircuitFft> for ByRepr<O> {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        if type_eq(O, NoOut) {
+            fail(DiagSite::Call, "ByRepr requires an explicit output container for CircuitFft, e.g. ByRepr<Out>")
+        }
+        let r_c = repr_ty(subject)
+        let r_o = repr_ty(O)
+        quote {
+            where ${O}: Container + Index, ${r_c}: CircuitFft + Fft<Out = ${r_o}>
+        }
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        if type_eq(O, NoOut) {
+            fail(DiagSite::Call, "ByRepr requires an explicit output container for CircuitFft, e.g. ByRepr<Out>")
+        }
+        let out_ty: Type = O
+        let r_c = repr_ty(subject)
+        let _ = repr_ty(out_ty)
+        let enc = encode_expr(subject, quote { self })
+        let par1_a = field(Par1, 0)
+        with_type_pat<Item>(Par1, BindMode::Own, |o_pat: Code<Pat>, o_scope: PatScope| {
+            let dec = decode_expr(out_ty, o_scope.field(par1_a))
+            quote {
+                fn circuit<K: NttField, const C: usize>(
+                    self: own Self<Wire<K, C>>,
+                    _ w: K,
+                ) -> Self::Out<Wire<K, C>> uses K::E {
+                    let __r = ${enc}
+                    match (Par1 { a: <${r_c} as CircuitFft>::circuit<K, C>(__r, w) }) {
+                        ${o_pat} => ${dec}
+                    }
+                }
+            }
+        })
+    }
+}

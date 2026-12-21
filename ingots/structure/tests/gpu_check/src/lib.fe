@@ -1,0 +1,52 @@
+//! Verifies that the pure-`u32` core of `structure` (`BabyBear31`, `Mont31`,
+//! `babybear_root`, `Fft`, `LScan`, `Prod`, and `ByRepr`) type-checks cleanly
+//! under `target = "gpu"` without requiring `std::root::U64`.
+
+use core::Functor
+use structure::{
+    BabyBear31, ByRepr, Comp, Container, Fft, Field, Index, LPow, LScan, MapUnder,
+    NttField, Pair, Par1, Prod, RPow, Repeat, Shape, Sum, Transpose, WideningMul,
+    Zip, babybear_root, from_array, to_array,
+}
+
+pub struct GpuDuo<A> {
+    pub a: A,
+    pub b: A,
+}
+
+impl Shape for GpuDuo with (ByRepr)
+impl Index for GpuDuo with (ByRepr)
+impl Functor for GpuDuo with (ByRepr)
+impl MapUnder for GpuDuo with (ByRepr)
+impl Zip for GpuDuo with (ByRepr)
+impl Repeat for GpuDuo with (ByRepr)
+impl Transpose for GpuDuo with (ByRepr)
+impl LScan for GpuDuo with (ByRepr)
+impl Container for GpuDuo with (ByRepr)
+impl Fft for GpuDuo with (ByRepr<GpuDuo>)
+
+pub struct GpuMixed<A> {
+    pub pair: Pair<A>,
+    pub extra: A,
+}
+
+impl Shape for GpuMixed with (ByRepr)
+impl Index for GpuMixed with (ByRepr)
+impl Functor for GpuMixed with (ByRepr)
+impl MapUnder for GpuMixed with (ByRepr)
+impl Zip for GpuMixed with (ByRepr)
+impl Repeat for GpuMixed with (ByRepr)
+impl Transpose for GpuMixed with (ByRepr)
+impl LScan for GpuMixed with (ByRepr)
+impl Container for GpuMixed with (ByRepr)
+
+pub fn gpu_babybear31_fft4(_ xs: [BabyBear31; 4]) -> [BabyBear31; 4] uses (WideningMul) {
+    let w = BabyBear31::from_rep(babybear_root<4>())
+    let inp = from_array<RPow<GpuDuo, 2>, BabyBear31, 4>(xs)
+    let out = <RPow<GpuDuo, 2> as Fft>::fft<BabyBear31>(inp, w)
+    to_array<LPow<GpuDuo, 2>, BabyBear31, 4>(out)
+}
+
+pub fn gpu_mixed_scan(_ x: own GpuMixed<BabyBear31>) -> (GpuMixed<BabyBear31>, BabyBear31) {
+    GpuMixed::lscan<Sum, BabyBear31>(x)
+}

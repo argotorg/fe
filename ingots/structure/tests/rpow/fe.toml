@@ -1,0 +1,6 @@
+[ingot]
+name = "structure_tests_rpow"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../.." }

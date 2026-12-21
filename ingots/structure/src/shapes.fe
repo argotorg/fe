@@ -1,0 +1,40 @@
+//! Shapes: containers computed from the building blocks by recursion on a size.
+//!
+//! - `RPow<H, N>`: `H` composed `N` times, outermost factor first.
+//!   `RPow<H, 0> = Par1`, `RPow<H, N> = Comp<H, RPow<H, N - 1>>`.
+//! - `LPow<H, N>`: the same with the innermost factor first.
+//!   `LPow<H, N> = Comp<LPow<H, N - 1>, H>`.
+//! - `Bush<N>`: `Bush<0> = Pair`, `Bush<N> = Comp<Bush<N - 1>, Bush<N - 1>>`.
+
+use ingot::blocks::{Par1, Pair, Comp}
+
+fn rpow_ty(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Par1
+    } else {
+        let prev = rpow_ty(h, n - 1)
+        Comp<h, prev>
+    }
+}
+
+fn lpow_ty(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Par1
+    } else {
+        let prev = lpow_ty(h, n - 1)
+        Comp<prev, h>
+    }
+}
+
+fn bush_ty(_ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Pair
+    } else {
+        let prev = bush_ty(n - 1)
+        Comp<prev, prev>
+    }
+}
+
+pub type RPow<H: * -> *, const N: usize> = rpow_ty(H, N)
+pub type LPow<H: * -> *, const N: usize> = lpow_ty(H, N)
+pub type Bush<const N: usize> = bush_ty(N)

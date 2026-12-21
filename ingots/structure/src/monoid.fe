@@ -1,0 +1,31 @@
+//! Monoids as marker types.
+//!
+//! `Monoid<A>` is an associative operation `op` on `A` with a two-sided
+//! identity `empty`. `uses E` lets `Product` carry `Field::E` while `Sum` and
+//! `Count` remain pure.
+
+use ingot::field::Field
+
+pub trait Monoid<A> {
+    uses E
+    fn empty() -> A
+    fn op(_ a: own A, _ b: own A) -> A uses E
+}
+
+pub struct Sum {}
+pub struct Product {}
+pub struct Count {}
+
+impl<K: Field> Monoid<K> for Sum {
+    fn empty() -> K { K::zero() }
+    fn op(_ a: own K, _ b: own K) -> K { a + b }
+}
+impl<K: Field> Monoid<K> for Product {
+    uses E = K::E
+    fn empty() -> K { K::one() }
+    fn op(_ a: own K, _ b: own K) -> K uses E { K::fmul(a, b) }
+}
+impl Monoid<usize> for Count {
+    fn empty() -> usize { 0 }
+    fn op(_ a: own usize, _ b: own usize) -> usize { a + b }
+}

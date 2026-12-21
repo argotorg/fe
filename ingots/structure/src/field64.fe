@@ -1,0 +1,250 @@
+//! 64-bit canonical prime field `Fp<P, G>` and `u64` helpers.
+//!
+//! Gated off `Target::Gpu` so the pure `u32` core compiles on `gpu` without
+//! requiring `std::root::U64`.
+
+#[cfg(target = "native")]
+mod imp {
+    use core::{Copy, Add, Sub, Mul, Eq}
+    use ingot::field::{Exponent, Field, NttField, pow_by}
+
+    impl Exponent for u64 {
+        fn is_zero(self) -> bool { self == 0 }
+        fn is_odd(self) -> bool { self % 2 == 1 }
+        fn halve(self) -> u64 { self / 2 }
+    }
+
+    /// `b^e` for a `u64` exponent.
+    pub fn pow<K: Field>(_ b: own K, _ e: u64) -> K uses K::E { pow_by(b, e) }
+
+    /// Integers modulo the prime `P`, with `G` a generator of the multiplicative
+    /// group, stored canonically in one `u64`.
+    pub struct Fp<const P: u64, const G: u64> where P >= 2, P <= 4294967296 { pub v: u64 }
+
+    impl<const P: u64, const G: u64> Copy for Fp<P, G> {}
+    impl<const P: u64, const G: u64> Eq for Fp<P, G> {
+        fn eq(self, _ other: Self) -> bool { self.v == other.v }
+    }
+    impl<const P: u64, const G: u64> Add for Fp<P, G> {
+        fn add(own self, _ other: own Self) -> Self { Fp { v: (self.v + other.v) % P } }
+    }
+    impl<const P: u64, const G: u64> Sub for Fp<P, G> {
+        fn sub(own self, _ other: own Self) -> Self { Fp { v: (self.v + P - other.v) % P } }
+    }
+    impl<const P: u64, const G: u64> Mul for Fp<P, G> {
+        fn mul(own self, _ other: own Self) -> Self { Fp { v: (self.v * other.v) % P } }
+    }
+
+    impl<const P: u64, const G: u64> Fp<P, G> {
+        pub fn from_u64(_ v: u64) -> Self { Fp { v: v % P } }
+    }
+
+    impl<const P: u64, const G: u64> Field for Fp<P, G> {
+        type Rep = u64
+        const MODULUS: u64 = P
+        fn zero() -> Self { Fp { v: 0 } }
+        fn one() -> Self { Fp { v: 1 } }
+        fn fmul(self, _ other: Self) -> Self { self * other }
+        fn from_rep(_ r: u64) -> Self { Fp { v: r % P } }
+        fn to_rep(self) -> u64 { self.v }
+        fn inv(self) -> Self { if P == 2 { self } else { pow(self, P - 2) } }
+    }
+
+    impl<const P: u64, const G: u64> NttField for Fp<P, G> {
+        const TWO_ADICITY: usize = two_adicity_u64(P)
+        fn primitive_root(_ n: usize) -> Self {
+            let m: u64 = n.downcast().unwrap()
+            assert((P - 1) % m == 0)
+            pow(Fp<P, G> { v: G }, (P - 1) / m)
+        }
+    }
+
+    const fn two_adicity_u64(_ p: u64) -> usize {
+        var k: usize = 0
+        var q: u64 = p - 1
+        while q % 2 == 0 {
+            q = q / 2
+            k = k + 1
+        }
+        k
+    }
+
+    /// The array `[a, b, ...]` read as canonical residues of a field whose
+    /// exchange type is `u64`.
+    pub fn from_u64s<K: Field<Rep = u64>, const N: usize>(_ a: own [u64; N]) -> [K; N] uses K::E {
+        var out: [K; N] = [K::zero(); N]
+        for i in 0..N { out[i] = K::from_rep(a[i]) }
+        out
+    }
+
+    /// Modulus 17, generator 3; 2-adicity 4, so transform sizes up to 16.
+    pub type F17 = Fp<17, 3>
+    /// Modulus 2^31 - 2^27 + 1, generator 31; 2-adicity 27.
+    pub type BabyBear = Fp<2013265921, 31>
+}
+#[cfg(target = "native")]
+pub use imp::{Fp, F17, BabyBear, pow, from_u64s}
+
+#[cfg(target = "wasm")]
+mod imp {
+    use core::{Copy, Add, Sub, Mul, Eq}
+    use ingot::field::{Exponent, Field, NttField, pow_by}
+
+    impl Exponent for u64 {
+        fn is_zero(self) -> bool { self == 0 }
+        fn is_odd(self) -> bool { self % 2 == 1 }
+        fn halve(self) -> u64 { self / 2 }
+    }
+
+    /// `b^e` for a `u64` exponent.
+    pub fn pow<K: Field>(_ b: own K, _ e: u64) -> K uses K::E { pow_by(b, e) }
+
+    /// Integers modulo the prime `P`, with `G` a generator of the multiplicative
+    /// group, stored canonically in one `u64`.
+    pub struct Fp<const P: u64, const G: u64> where P >= 2, P <= 4294967296 { pub v: u64 }
+
+    impl<const P: u64, const G: u64> Copy for Fp<P, G> {}
+    impl<const P: u64, const G: u64> Eq for Fp<P, G> {
+        fn eq(self, _ other: Self) -> bool { self.v == other.v }
+    }
+    impl<const P: u64, const G: u64> Add for Fp<P, G> {
+        fn add(own self, _ other: own Self) -> Self { Fp { v: (self.v + other.v) % P } }
+    }
+    impl<const P: u64, const G: u64> Sub for Fp<P, G> {
+        fn sub(own self, _ other: own Self) -> Self { Fp { v: (self.v + P - other.v) % P } }
+    }
+    impl<const P: u64, const G: u64> Mul for Fp<P, G> {
+        fn mul(own self, _ other: own Self) -> Self { Fp { v: (self.v * other.v) % P } }
+    }
+
+    impl<const P: u64, const G: u64> Fp<P, G> {
+        pub fn from_u64(_ v: u64) -> Self { Fp { v: v % P } }
+    }
+
+    impl<const P: u64, const G: u64> Field for Fp<P, G> {
+        type Rep = u64
+        const MODULUS: u64 = P
+        fn zero() -> Self { Fp { v: 0 } }
+        fn one() -> Self { Fp { v: 1 } }
+        fn fmul(self, _ other: Self) -> Self { self * other }
+        fn from_rep(_ r: u64) -> Self { Fp { v: r % P } }
+        fn to_rep(self) -> u64 { self.v }
+        fn inv(self) -> Self { if P == 2 { self } else { pow(self, P - 2) } }
+    }
+
+    impl<const P: u64, const G: u64> NttField for Fp<P, G> {
+        const TWO_ADICITY: usize = two_adicity_u64(P)
+        fn primitive_root(_ n: usize) -> Self {
+            let m: u64 = n.downcast().unwrap()
+            assert((P - 1) % m == 0)
+            pow(Fp<P, G> { v: G }, (P - 1) / m)
+        }
+    }
+
+    const fn two_adicity_u64(_ p: u64) -> usize {
+        var k: usize = 0
+        var q: u64 = p - 1
+        while q % 2 == 0 {
+            q = q / 2
+            k = k + 1
+        }
+        k
+    }
+
+    /// The array `[a, b, ...]` read as canonical residues of a field whose
+    /// exchange type is `u64`.
+    pub fn from_u64s<K: Field<Rep = u64>, const N: usize>(_ a: own [u64; N]) -> [K; N] uses K::E {
+        var out: [K; N] = [K::zero(); N]
+        for i in 0..N { out[i] = K::from_rep(a[i]) }
+        out
+    }
+
+    /// Modulus 17, generator 3; 2-adicity 4, so transform sizes up to 16.
+    pub type F17 = Fp<17, 3>
+    /// Modulus 2^31 - 2^27 + 1, generator 31; 2-adicity 27.
+    pub type BabyBear = Fp<2013265921, 31>
+}
+#[cfg(target = "wasm")]
+pub use imp::{Fp, F17, BabyBear, pow, from_u64s}
+
+#[cfg(target = "evm")]
+mod imp {
+    use core::{Copy, Add, Sub, Mul, Eq}
+    use ingot::field::{Exponent, Field, NttField, pow_by}
+
+    impl Exponent for u64 {
+        fn is_zero(self) -> bool { self == 0 }
+        fn is_odd(self) -> bool { self % 2 == 1 }
+        fn halve(self) -> u64 { self / 2 }
+    }
+
+    /// `b^e` for a `u64` exponent.
+    pub fn pow<K: Field>(_ b: own K, _ e: u64) -> K uses K::E { pow_by(b, e) }
+
+    /// Integers modulo the prime `P`, with `G` a generator of the multiplicative
+    /// group, stored canonically in one `u64`.
+    pub struct Fp<const P: u64, const G: u64> where P >= 2, P <= 4294967296 { pub v: u64 }
+
+    impl<const P: u64, const G: u64> Copy for Fp<P, G> {}
+    impl<const P: u64, const G: u64> Eq for Fp<P, G> {
+        fn eq(self, _ other: Self) -> bool { self.v == other.v }
+    }
+    impl<const P: u64, const G: u64> Add for Fp<P, G> {
+        fn add(own self, _ other: own Self) -> Self { Fp { v: (self.v + other.v) % P } }
+    }
+    impl<const P: u64, const G: u64> Sub for Fp<P, G> {
+        fn sub(own self, _ other: own Self) -> Self { Fp { v: (self.v + P - other.v) % P } }
+    }
+    impl<const P: u64, const G: u64> Mul for Fp<P, G> {
+        fn mul(own self, _ other: own Self) -> Self { Fp { v: (self.v * other.v) % P } }
+    }
+
+    impl<const P: u64, const G: u64> Fp<P, G> {
+        pub fn from_u64(_ v: u64) -> Self { Fp { v: v % P } }
+    }
+
+    impl<const P: u64, const G: u64> Field for Fp<P, G> {
+        type Rep = u64
+        const MODULUS: u64 = P
+        fn zero() -> Self { Fp { v: 0 } }
+        fn one() -> Self { Fp { v: 1 } }
+        fn fmul(self, _ other: Self) -> Self { self * other }
+        fn from_rep(_ r: u64) -> Self { Fp { v: r % P } }
+        fn to_rep(self) -> u64 { self.v }
+        fn inv(self) -> Self { if P == 2 { self } else { pow(self, P - 2) } }
+    }
+
+    impl<const P: u64, const G: u64> NttField for Fp<P, G> {
+        const TWO_ADICITY: usize = two_adicity_u64(P)
+        fn primitive_root(_ n: usize) -> Self {
+            let m: u64 = n.downcast().unwrap()
+            assert((P - 1) % m == 0)
+            pow(Fp<P, G> { v: G }, (P - 1) / m)
+        }
+    }
+
+    const fn two_adicity_u64(_ p: u64) -> usize {
+        var k: usize = 0
+        var q: u64 = p - 1
+        while q % 2 == 0 {
+            q = q / 2
+            k = k + 1
+        }
+        k
+    }
+
+    /// The array `[a, b, ...]` read as canonical residues of a field whose
+    /// exchange type is `u64`.
+    pub fn from_u64s<K: Field<Rep = u64>, const N: usize>(_ a: own [u64; N]) -> [K; N] uses K::E {
+        var out: [K; N] = [K::zero(); N]
+        for i in 0..N { out[i] = K::from_rep(a[i]) }
+        out
+    }
+
+    /// Modulus 17, generator 3; 2-adicity 4, so transform sizes up to 16.
+    pub type F17 = Fp<17, 3>
+    /// Modulus 2^31 - 2^27 + 1, generator 31; 2-adicity 27.
+    pub type BabyBear = Fp<2013265921, 31>
+}
+#[cfg(target = "evm")]
+pub use imp::{Fp, F17, BabyBear, pow, from_u64s}

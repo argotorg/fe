@@ -1,0 +1,36 @@
+//! `fft` over the field of modulus 2^31 - 2^27 + 1 at size 16: equal to direct
+//! evaluation.
+
+use structure::{
+    BabyBear, BabyBear31, Fft, NttField, Pair, RPow, LPow, Bush,
+    WideningMul, check_shape, from_array, to_array, ramp,
+}
+
+#[test]
+fn fft_babybear_rpow4() { assert(check_shape<RPow<Pair, 4>, BabyBear, 16>()) }
+#[test]
+fn fft_babybear_lpow4() { assert(check_shape<LPow<Pair, 4>, BabyBear, 16>()) }
+#[test]
+fn fft_babybear_bush2() { assert(check_shape<Bush<2>, BabyBear, 16>()) }
+
+#[test]
+fn fft_babybear31_rpow4() uses (WideningMul) { assert(check_shape<RPow<Pair, 4>, BabyBear31, 16>()) }
+#[test]
+fn fft_babybear31_lpow4() uses (WideningMul) { assert(check_shape<LPow<Pair, 4>, BabyBear31, 16>()) }
+#[test]
+fn fft_babybear31_bush2() uses (WideningMul) { assert(check_shape<Bush<2>, BabyBear31, 16>()) }
+
+#[test]
+fn fft_babybear31_matches_babybear() uses (WideningMul) {
+    let xs64: [BabyBear; 16] = ramp<BabyBear, 16>()
+    let xs32: [BabyBear31; 16] = ramp<BabyBear31, 16>()
+    let out64: [BabyBear; 16] = to_array<LPow<Pair, 4>, BabyBear, 16>(
+        <RPow<Pair, 4> as Fft>::fft<BabyBear>(from_array<RPow<Pair, 4>, BabyBear, 16>(xs64), BabyBear::primitive_root(16))
+    )
+    let out32: [BabyBear31; 16] = to_array<LPow<Pair, 4>, BabyBear31, 16>(
+        <RPow<Pair, 4> as Fft>::fft<BabyBear31>(from_array<RPow<Pair, 4>, BabyBear31, 16>(xs32), BabyBear31::primitive_root(16))
+    )
+    for k in 0..16 {
+        assert(BabyBear31::to_rep(out32[k]) as u64 == out64[k].v)
+    }
+}

@@ -1,0 +1,15 @@
+//! `fft` at `LPow<Pair, N>` over F17 (ramp input, `w = primitive_root(n)`):
+//! equal to direct evaluation and to the values computed independently of Fe.
+
+use structure::{F17, Pair, LPow, check_shape_expected}
+
+#[test]
+fn fft_lpow1_f17() { assert(check_shape_expected<LPow<Pair, 1>, F17, 2>([3, 16])) }
+#[test]
+fn fft_lpow2_f17() { assert(check_shape_expected<LPow<Pair, 2>, F17, 4>([10, 6, 15, 7])) }
+#[test]
+fn fft_lpow3_f17() { assert(check_shape_expected<LPow<Pair, 3>, F17, 8>([2, 1, 12, 3, 13, 6, 14, 8])) }
+#[test]
+fn fft_lpow4_f17() {
+    assert(check_shape_expected<LPow<Pair, 4>, F17, 16>([0, 8, 2, 15, 7, 4, 6, 5, 9, 13, 12, 14, 11, 3, 16, 10]))
+}

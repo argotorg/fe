@@ -1,0 +1,18 @@
+//! `fft` at `Pair` and `RPow<Pair, N>` over F17 (ramp input `x[i] = i + 1`,
+//! root `w = primitive_root(n) = 3^(16/n)`): equal to direct evaluation and to
+//! the values computed independently of Fe.
+
+use structure::{F17, Pair, RPow, check_shape_expected}
+
+#[test]
+fn fft_pair_f17() { assert(check_shape_expected<Pair, F17, 2>([3, 16])) }
+#[test]
+fn fft_rpow1_f17() { assert(check_shape_expected<RPow<Pair, 1>, F17, 2>([3, 16])) }
+#[test]
+fn fft_rpow2_f17() { assert(check_shape_expected<RPow<Pair, 2>, F17, 4>([10, 6, 15, 7])) }
+#[test]
+fn fft_rpow3_f17() { assert(check_shape_expected<RPow<Pair, 3>, F17, 8>([2, 1, 12, 3, 13, 6, 14, 8])) }
+#[test]
+fn fft_rpow4_f17() {
+    assert(check_shape_expected<RPow<Pair, 4>, F17, 16>([0, 8, 2, 15, 7, 4, 6, 5, 9, 13, 12, 14, 11, 3, 16, 10]))
+}
