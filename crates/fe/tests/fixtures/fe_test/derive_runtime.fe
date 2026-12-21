@@ -1,7 +1,7 @@
 use core::derive::Derive
 use core::meta::{
-    Arm, BindMode, Code, Expr, Init, Item, Pat, PatScope, Where, append, construct, empty, init,
-    with_type_pat, with_variant_pat,
+    Arm, BindMode, Code, Expr, Generate, Ident, Init, Item, Pat, PatScope, Where, append,
+    construct, empty, ident_of, init, with_type_pat, with_variant_pat,
 }
 use core::reflect::{
     Reflect, field, field_count, field_ty, variant, variant_count, variant_field,
@@ -313,4 +313,104 @@ fn own_pat_scope_non_copy_struct_and_enum() {
         right: NonCopyVal { n: 17 },
     }
     assert(c2.take_sum() == 30)
+}
+
+// --- 5. `mod name with (Provider)` runtime codegen ---
+pub struct CounterGen {}
+
+impl Generate for CounterGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let sname: Ident = ident_of([67, 111, 117, 110, 116, 101, 114]) // "Counter"
+        quote {
+            pub struct ${sname} {
+                pub base: u256,
+                pub step: u256,
+            }
+
+            impl ${sname} {
+                pub fn next(self) -> u256 {
+                    self.base + self.step
+                }
+            }
+        }
+    }
+}
+
+pub mod gen_counter with (CounterGen)
+
+#[test]
+fn generated_module_runtime() {
+    let c = gen_counter::Counter { base: 30, step: 12 }
+    assert(c.next() == 42)
+}
+
+// --- 6. Parameterized `Derive<trait ScaleBy<H>>` + quoted method-local generics runtime ---
+pub trait Factor {
+    const SCALE: u256
+}
+
+pub struct Scale2 {}
+impl Factor for Scale2 {
+    const SCALE: u256 = 2
+}
+
+pub struct Scale5 {}
+impl Factor for Scale5 {
+    const SCALE: u256 = 5
+}
+
+pub trait Offset {
+    fn offset(self) -> u256
+}
+
+pub struct Plus3 {}
+impl Offset for Plus3 {
+    fn offset(self) -> u256 {
+        3
+    }
+}
+
+pub trait ScaleBy<H: Factor> {
+    fn scaled<K: Offset>(self, _ k: K) -> u256
+}
+
+impl<H: Factor> ScaleBy<H> for u256 {
+    fn scaled<K: Offset>(self, _ k: K) -> u256 {
+        self * H::SCALE + k.offset()
+    }
+}
+
+pub struct ScaleByDerive {}
+impl<H: Factor> Derive<trait ScaleBy<H>> for ScaleByDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        let ft = field_ty(field(subject, 0))
+        quote { where ${ft}: ScaleBy<H> }
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            let f0 = scope.field(field(subject, 0))
+            quote {
+                fn scaled<K: Offset>(self, _ k: K) -> u256 {
+                    let ${pat} = self
+                    ScaleBy<H>::scaled(${f0}, k)
+                }
+            }
+        })
+    }
+}
+
+pub struct BoxedVal<T> {
+    pub inner: T,
+}
+
+impl<MyH: Factor, T> ScaleBy<MyH> for BoxedVal<T> with (ScaleByDerive)
+
+#[test]
+fn parameterized_derive_and_method_generics_runtime() {
+    let b: BoxedVal<u256> = BoxedVal { inner: 10 }
+    let r2: u256 = ScaleBy<Scale2>::scaled(b, Plus3 {})
+    let r5: u256 = ScaleBy<Scale5>::scaled(b, Plus3 {})
+    assert(r2 == 23)
+    assert(r5 == 53)
 }

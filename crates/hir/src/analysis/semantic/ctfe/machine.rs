@@ -345,13 +345,36 @@ pub fn eval_body_owner_const_with_args<'db>(
     execute_resolved_const_computation(db, key, args, CtfeConfig::default(), SemOrigin::Body(owner))
 }
 
+/// Evaluates a `core::derive::Derive` hook (`requires`, `interface`, or
+/// `derive`) under `EvalProfile::Reflect` with cross-package subject
+/// visibility delegation, returning both the outcome and reflection evidence.
 pub fn eval_derive_hook<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
     subject_ty: TyId<'db>,
     request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
-) -> EvalOutcome<'db, SemConstId<'db>> {
+) -> EvalReport<'db, SemConstId<'db>> {
+    eval_meta_hook(db, owner, subst, Some((subject_ty, request_scope)))
+}
+
+/// Evaluates a `core::meta::Generate::generate` hook under `EvalProfile::Reflect`
+/// (with no subject visibility delegation), returning both the outcome and
+/// reflection evidence.
+pub fn eval_generate_hook<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+) -> EvalReport<'db, SemConstId<'db>> {
+    eval_meta_hook(db, owner, subst, None)
+}
+
+fn eval_meta_hook<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+    subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
+) -> EvalReport<'db, SemConstId<'db>> {
     use crate::analysis::ty::trait_resolution::PredicateListId;
     use crate::analysis::ty::ty_check::EffectParamSite;
     use crate::analysis::ty::{AddressSpace, ProviderKind, ProviderSemantics};
@@ -422,13 +445,31 @@ pub fn eval_derive_hook<'db>(
     };
     let origin = SemOrigin::Body(owner);
     let mut machine = CtfeMachine::new(db, config);
-    machine.derive_subject_delegation = Some((subject_ty, request_scope));
-    let subject_arg = crate::analysis::semantic::consts::type_const(db, subject_ty);
-    match machine.load_sem_const(subject_arg, origin) {
-        Ok(arg) => machine
-            .eval_root_with_effects(SemanticInstance::new(db, key), vec![arg], effects, origin)
+    machine.derive_subject_delegation = subject_delegation;
+    let outcome = match subject_delegation {
+        Some((subject_ty, _)) => {
+            let subject_arg = crate::analysis::semantic::consts::type_const(db, subject_ty);
+            match machine.load_sem_const(subject_arg, origin) {
+                Ok(arg) => machine
+                    .eval_root_with_effects(
+                        SemanticInstance::new(db, key),
+                        vec![arg],
+                        effects,
+                        origin,
+                    )
+                    .into(),
+                Err(stop) => EvalOutcome::from(Err(stop)),
+            }
+        }
+        None => machine
+            .eval_root_with_effects(SemanticInstance::new(db, key), Vec::new(), effects, origin)
             .into(),
-        Err(stop) => EvalOutcome::from(Err(stop)),
+    };
+    EvalReport {
+        outcome,
+        evidence: EvalEvidence {
+            reflected_ingots: machine.reflected_ingots,
+        },
     }
 }
 
@@ -2290,12 +2331,69 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     materialized_holes.push(hole);
                 }
+                let mut captures = Vec::new();
+                let mut target_owner = self.frames[frame_idx]
+                    .body
+                    .owner
+                    .key(self.db)
+                    .owner(self.db);
+                while let BodyOwner::Closure { def, .. } = target_owner {
+                    let Some(parent) = BodyOwner::closure_parent(self.db, def) else {
+                        break;
+                    };
+                    target_owner = parent;
+                }
+                if let BodyOwner::Func(func, _) = target_owner {
+                    let mapping = self.frames[..=frame_idx]
+                        .iter()
+                        .rev()
+                        .find_map(|frame| {
+                            let key = frame.body.owner.key(self.db);
+                            (key.owner(self.db) == target_owner)
+                                .then(|| key.subst(self.db).mapping(self.db).as_ref())
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            self.frames[frame_idx]
+                                .body
+                                .owner
+                                .key(self.db)
+                                .subst(self.db)
+                                .mapping(self.db)
+                                .as_ref()
+                        });
+                    if let Some(mapping) = mapping {
+                        let full_params = crate::analysis::ty::ty_lower::collect_generic_params(
+                            self.db,
+                            func.into(),
+                        )
+                        .params(self.db);
+                        for (&param, &val) in full_params.iter().zip(mapping.values().iter()) {
+                            match param.data(self.db) {
+                                TyData::TyParam(tp) if !tp.is_effect_provider() => {
+                                    captures.push((tp.name, val));
+                                }
+                                TyData::ConstTy(ct) => {
+                                    if let crate::analysis::ty::const_ty::ConstTyData::TyParam(
+                                        cp,
+                                        _,
+                                    ) = ct.data(self.db)
+                                    {
+                                        captures.push((cp.name, val));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 let code = ItemCode::with_metadata(
                     kind,
                     CodeData::Quote {
                         body,
                         expr: expression,
                         holes: materialized_holes.into_boxed_slice(),
+                        captures: captures.into_boxed_slice(),
                     },
                     total_nodes,
                     open_scopes,

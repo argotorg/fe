@@ -640,6 +640,165 @@ pub fn resolve_ident_to_bucket<'db>(
 /// trait environment exists. Full path resolution is intentionally unsuitable
 /// there because const generic expressions can type-check operators through
 /// that same environment.
+/// Returns the nearest enclosing module scope (`Mod` or `TopMod`) of `scope`
+/// if `scope` lies inside a generated `mod name with (Provider)`.
+pub(crate) fn enclosing_generated_item_mod_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Option<ScopeId<'db>> {
+    let mut nearest_mod = None;
+    let mut cur = Some(scope);
+    while let Some(s) = cur {
+        if nearest_mod.is_none()
+            && matches!(s, ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_)))
+        {
+            nearest_mod = Some(s);
+        }
+        if let ScopeId::Item(ItemKind::Mod(m)) = s
+            && m.generate_request_key(db).is_some()
+        {
+            return nearest_mod;
+        }
+        cur = s.parent(db);
+    }
+    None
+}
+
+/// Returns the nearest lexically enclosing item scope in `scope` belonging to
+/// `frame_id` that declares a generic parameter named `ident` (type parameter,
+/// or const parameter when `accept_value` is `true`).
+pub(crate) fn enclosing_quote_frame_generic_param_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ident: IdentId<'db>,
+    frame_id: usize,
+    accept_value: bool,
+) -> Option<ScopeId<'db>> {
+    use crate::hir_def::{GenericParam, GenericParamOwner};
+    let mut cur = Some(scope);
+    while let Some(s) = cur {
+        if let ScopeId::Item(item) = s
+            && s.data(db).quote_frame_id == Some(frame_id)
+            && let Some(owner) = GenericParamOwner::from_item_opt(item)
+        {
+            for view in owner.params(db) {
+                let matches_domain = match view.param {
+                    GenericParam::Type(_) => true,
+                    GenericParam::Const(_) => accept_value,
+                };
+                if matches_domain && view.param.name().to_opt() == Some(ident) {
+                    return Some(s);
+                }
+            }
+        }
+        if matches!(s, ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))) {
+            break;
+        }
+        cur = s.parent(db);
+    }
+    None
+}
+
+/// Returns the nearest enclosing generated root module scope (`mod name with (...)`)
+/// containing `scope` (including `scope` itself if it is one).
+pub(crate) fn nearest_generated_root_mod<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Option<ScopeId<'db>> {
+    let mut cur = Some(scope);
+    while let Some(s) = cur {
+        if let ScopeId::Item(ItemKind::Mod(m)) = s
+            && m.generate_request_key(db).is_some()
+        {
+            return Some(s);
+        }
+        cur = s.parent(db);
+    }
+    None
+}
+
+/// Returns `true` if `candidate` is an enclosing module scope at or inside the
+/// nearest generated root module containing `current`.
+pub(crate) fn is_enclosing_generated_mod_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    candidate: ScopeId<'db>,
+    current: ScopeId<'db>,
+) -> bool {
+    if !matches!(candidate, ScopeId::Item(ItemKind::Mod(_))) {
+        return false;
+    }
+    let mut seen_candidate = false;
+    let mut cur = Some(current);
+    while let Some(s) = cur {
+        if s == candidate {
+            seen_candidate = true;
+        }
+        if let ScopeId::Item(ItemKind::Mod(m)) = s
+            && m.generate_request_key(db).is_some()
+        {
+            return seen_candidate;
+        }
+        cur = s.parent(db);
+    }
+    false
+}
+
+/// Returns `true` if a quoted path segment resolved inside a module belonging to
+/// the current generated root module must be blocked, either because it hits a
+/// sibling quotation fragment or because a `super` step escapes the generated
+/// root module into the consumer's enclosing module.
+fn is_blocked_quoted_mod_member<'db>(
+    db: &'db dyn HirAnalysisDb,
+    segment: PathId<'db>,
+    res: &NameRes<'db>,
+    origin: crate::hir_def::QuotedPathOrigin<'db>,
+    gen_root: ScopeId<'db>,
+) -> bool {
+    if res
+        .scope()
+        .and_then(|s| s.data(db).quote_frame_id)
+        .is_some_and(|fid| fid != origin.frame_id)
+    {
+        return true;
+    }
+    if segment.ident(db).to_opt().is_some_and(|id| id.is_super(db))
+        && res
+            .scope()
+            .is_some_and(|s| nearest_generated_root_mod(db, s) != Some(gen_root))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` if `res` refers to a generated item belonging to the same
+/// quotation fragment (`frame_id`).
+pub(crate) fn name_res_matches_quote_frame<'db>(
+    db: &'db dyn HirAnalysisDb,
+    res: &NameRes<'db>,
+    frame_id: usize,
+) -> bool {
+    res.scope()
+        .is_some_and(|s| s.data(db).quote_frame_id == Some(frame_id))
+}
+
+fn quote_head_matches_generated_mod<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ident: IdentId<'db>,
+    res: &NameRes<'db>,
+    frame_id: usize,
+    current_scope: ScopeId<'db>,
+) -> bool {
+    if name_res_matches_quote_frame(db, res, frame_id) {
+        return true;
+    }
+    let name = ident.data(db);
+    (name == "super" || name == "self")
+        && res
+            .scope()
+            .is_some_and(|s| is_enclosing_generated_mod_scope(db, s, current_scope))
+}
+
 pub(crate) fn resolve_type_path_definition<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
@@ -663,6 +822,28 @@ pub(crate) fn resolve_type_path_definition<'db>(
             if !segment.is_self_ty(db)
                 && let Some(origin) = segment.local_quote_origin(db)
             {
+                if let Some(ident) = segment.ident(db).to_opt()
+                    && let Some(param_scope) = enclosing_quote_frame_generic_param_scope(
+                        db,
+                        scope,
+                        ident,
+                        origin.frame_id,
+                        false,
+                    )
+                {
+                    return param_scope;
+                }
+                if let Some(gen_mod_scope) = enclosing_generated_item_mod_scope(db, scope)
+                    && let Some(ident) = segment.ident(db).to_opt()
+                {
+                    let local_dir = QueryDirective::for_scope(db, gen_mod_scope).disallow_lex();
+                    let local_q = EarlyNameQueryId::new(db, ident, gen_mod_scope, local_dir);
+                    if let Ok(res) = resolve_query(db, local_q).pick(NameDomain::TYPE)
+                        && quote_head_matches_generated_mod(db, ident, res, origin.frame_id, scope)
+                    {
+                        return gen_mod_scope;
+                    }
+                }
                 origin.producer.resolve(db)
             } else {
                 scope
@@ -673,6 +854,15 @@ pub(crate) fn resolve_type_path_definition<'db>(
             .pick(NameDomain::TYPE)
             .as_ref()
             .ok()?;
+        if let Some(p_scope) = parent_scope
+            && matches!(p_scope, ScopeId::Item(ItemKind::Mod(_)))
+            && let Some(origin) = segment.root_quote_origin(db)
+            && let Some(gen_root) = nearest_generated_root_mod(db, scope)
+            && nearest_generated_root_mod(db, p_scope) == Some(gen_root)
+            && is_blocked_quoted_mod_member(db, segment, resolved, origin, gen_root)
+        {
+            return None;
+        }
         if segment_idx + 1 == path.len(db) {
             return Some(resolved.kind);
         }
@@ -1022,9 +1212,19 @@ pub(crate) fn segment_visibility_error<'db>(
     {
         return None;
     }
-    let effective_from = path
-        .root_quote_origin(db)
-        .map_or(from_scope, |origin| origin.producer.resolve(db));
+    let effective_from = match path.root_quote_origin(db) {
+        Some(origin)
+            if reso.as_scope(db).is_some_and(|s| {
+                s.data(db).quote_frame_id == Some(origin.frame_id)
+                    || s.parent(db)
+                        .is_some_and(|p| p.data(db).quote_frame_id == Some(origin.frame_id))
+            }) =>
+        {
+            from_scope
+        }
+        Some(origin) => origin.producer.resolve(db),
+        None => from_scope,
+    };
     (!reso.is_visible_from(db, effective_from)).then(|| (path, reso.name_span(db)))
 }
 
@@ -1936,6 +2136,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         return Out::finish_name_res(db, res, path, cx);
     }
 
+
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -2068,17 +2269,104 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         && !path.is_self_ty(db)
         && let Some(origin) = path.local_quote_origin(db)
     {
-        origin.producer.resolve(db)
+        if let Some(ident) = path.ident(db).to_opt()
+            && let Some(param_scope) = enclosing_quote_frame_generic_param_scope(
+                db,
+                parent_scope,
+                ident,
+                origin.frame_id,
+                is_tail && resolve_tail_as_value,
+            )
+        {
+            param_scope
+        } else if let Some(gen_mod_scope) = enclosing_generated_item_mod_scope(db, parent_scope)
+            && let Some(ident) = path.ident(db).to_opt()
+        {
+            let local_dir = QueryDirective::for_scope(db, gen_mod_scope).disallow_lex();
+            let local_q = EarlyNameQueryId::new(db, ident, gen_mod_scope, local_dir);
+            let local_bucket = resolve_query(db, local_q);
+            let same_fragment_hit = if is_tail && resolve_tail_as_value {
+                local_bucket
+                    .pick(NameDomain::VALUE)
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|r| {
+                        quote_head_matches_generated_mod(
+                            db,
+                            ident,
+                            r,
+                            origin.frame_id,
+                            parent_scope,
+                        )
+                    })
+                    || local_bucket
+                        .pick(NameDomain::TYPE)
+                        .as_ref()
+                        .ok()
+                        .is_some_and(|r| {
+                            quote_head_matches_generated_mod(
+                                db,
+                                ident,
+                                r,
+                                origin.frame_id,
+                                parent_scope,
+                            )
+                        })
+            } else {
+                local_bucket
+                    .pick(NameDomain::TYPE)
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|r| {
+                        quote_head_matches_generated_mod(
+                            db,
+                            ident,
+                            r,
+                            origin.frame_id,
+                            parent_scope,
+                        )
+                    })
+            };
+            if same_fragment_hit {
+                gen_mod_scope
+            } else {
+                origin.producer.resolve(db)
+            }
+        } else {
+            origin.producer.resolve(db)
+        }
     } else {
         parent_scope
     };
+    let quoted_same_gen_root = match parent_res {
+        Some(PathRes::Mod(p_mod)) => path.root_quote_origin(db).and_then(|origin| {
+            let gen_root = nearest_generated_root_mod(db, scope)?;
+            (nearest_generated_root_mod(db, p_mod) == Some(gen_root)).then_some((origin, gen_root))
+        }),
+        _ => None,
+    };
+    let is_blocked = |r: &NameRes<'db>| {
+        quoted_same_gen_root.is_some_and(|(origin, gen_root)| {
+            is_blocked_quoted_mod_member(db, path, r, origin, gen_root)
+        })
+    };
     let bucket = resolve_query(db, make_query(db, path, query_scope));
-    let value = (is_tail && resolve_tail_as_value).then(|| bucket.pick(NameDomain::VALUE));
+    let value = (is_tail && resolve_tail_as_value).then(|| match bucket.pick(NameDomain::VALUE) {
+        Ok(r) if is_blocked(r) => Err(NameResolutionError::NotFound),
+        other => other.clone(),
+    });
     let res = if let Some(Ok(res)) = value {
         *decided_by_value = true;
-        res.clone()
+        res
     } else {
-        match pick_type_domain_from_bucket(parent_res, bucket, path) {
+        let type_res = match pick_type_domain_from_bucket(parent_res, bucket, path) {
+            Ok(r) if is_blocked(&r) => Err(PathResError::from_name_res_error(
+                NameResolutionError::NotFound,
+                path,
+            )),
+            other => other,
+        };
+        match type_res {
             // A value that can't be told apart is the error when no type has
             // the name: the name isn't missing.
             Err(PathResError {
@@ -2089,7 +2377,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             )) = value =>
             {
                 *decided_by_value = true;
-                return Err(PathResError::from_name_res_error(err.clone(), path));
+                return Err(PathResError::from_name_res_error(err, path));
             }
             res => res?,
         }

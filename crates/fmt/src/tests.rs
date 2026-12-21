@@ -126,3 +126,17 @@ fn test_impl_with_provider_formatting_idempotent() {
     );
     assert!(once.contains("with (WeighDerive)"));
 }
+
+#[test]
+fn test_mod_with_provider_formatting_idempotent() {
+    let source = "pub mod generated with (dep::MyGen<u256>)\nmod with {\n    pub fn keep() {}\n}\n";
+    let config = crate::Config::default();
+    let once = crate::format_str(source, &config).unwrap();
+    let twice = crate::format_str(&once, &config).unwrap();
+    assert_eq!(
+        once, twice,
+        "mod with provider formatting should be idempotent"
+    );
+    assert!(once.contains("pub mod generated with (dep::MyGen<u256>)"));
+    assert!(once.contains("mod with {"));
+}

@@ -59,8 +59,25 @@ pub struct Uses {}
 /// Complete statements to insert before a block's trailing value.
 pub struct Stmts {}
 
+mod seed {
+    pub trait Sealed {}
+    impl Sealed for ingot::meta::Item {}
+    impl Sealed for ingot::meta::Arm {}
+    impl Sealed for ingot::meta::Where {}
+    impl Sealed for ingot::meta::Init {}
+    impl Sealed for ingot::meta::TyList {}
+    impl Sealed for ingot::meta::Params {}
+    impl Sealed for ingot::meta::Fields {}
+    impl Sealed for ingot::meta::PatFields {}
+    impl Sealed for ingot::meta::Variants {}
+    impl Sealed for ingot::meta::MsgVariants {}
+    impl Sealed for ingot::meta::RecvArms {}
+    impl Sealed for ingot::meta::Uses {}
+    impl Sealed for ingot::meta::Stmts {}
+}
+
 /// The kinds of code that a fold starts from: `empty<K>()` and `append<K>` take only these.
-pub trait Seed {}
+pub trait Seed: seed::Sealed {}
 impl Seed for Item {}
 impl Seed for Arm {}
 impl Seed for Where {}
@@ -130,6 +147,25 @@ pub trait ParamResult: param_result::Sealed {}
 impl ParamResult for Item {}
 impl ParamResult for RecvArms {}
 
+mod pat_result {
+    pub trait Sealed {}
+    impl Sealed for ingot::meta::Expr {}
+    impl Sealed for ingot::meta::Arm {}
+    impl Sealed for ingot::meta::Stmts {}
+    impl Sealed for ingot::meta::Item {}
+    impl Sealed for ingot::meta::Pat {}
+    impl Sealed for ingot::meta::RecvArms {}
+}
+
+/// Code categories that can close a pattern scope (`with_type_pat` and `with_variant_pat`).
+pub trait PatResult: pat_result::Sealed {}
+impl PatResult for Expr {}
+impl PatResult for Arm {}
+impl PatResult for Stmts {}
+impl PatResult for Item {}
+impl PatResult for Pat {}
+impl PatResult for RecvArms {}
+
 /// Check the half-open byte interval for one Fe identifier.
 pub fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident {
     __meta_ident(bytes, start, end)
@@ -168,7 +204,8 @@ pub fn construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
 }
 
 /// Construct an enum variant (unit, tuple, or record) from `inits`.
-pub fn construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr> {
+/// Requires `Reflect` because it inspects the variant's structure and visibility.
+pub fn construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
     __meta_construct_variant(v, inits)
 }
 
@@ -226,7 +263,7 @@ pub fn bind_locals<const N: usize, F: Fn([ParamBinding; N]) -> Code<Stmts>>(
 /// Hygienically destructure a struct or tuple using `mode` (`BindMode::Ref` or
 /// `BindMode::Own`) and close the pattern scope around the returned code.
 /// Requires `Reflect` because it inspects `ty`'s structure and field visibility.
-pub fn with_type_pat<K, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
     _ ty: Type,
     _ mode: BindMode,
     _ body: F,
@@ -238,14 +275,20 @@ pub fn with_type_pat<K, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
 
 /// Hygienically destructure an enum variant using `mode` (`BindMode::Ref` or
 /// `BindMode::Own`) and close the pattern scope around the returned code.
-pub fn with_variant_pat<K, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+/// Requires `Reflect` because it inspects the variant's structure and visibility.
+pub fn with_variant_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
     _ v: Variant,
     _ mode: BindMode,
     _ body: F,
-) -> Code<K> uses F::E {
+) -> Code<K> uses (Reflect, F::E) {
     let pat = __meta_open_variant_pat(v, mode)
     let scope = PatScope { pat }
     __meta_close_pat_scope<K>(pat, body(pat, scope))
+}
+
+/// Compile-time module generator protocol for `[pub] mod name with (Provider)`.
+pub trait Generate {
+    fn generate() -> Code<Item> uses (Reflect)
 }
 
 extern {

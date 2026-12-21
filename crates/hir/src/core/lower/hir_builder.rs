@@ -356,7 +356,18 @@ where
         vis: Visibility,
         origin: HirOrigin<ast::Mod>,
     ) -> Mod<'db> {
-        let mod_ = Mod::new(self.db(), id, name, attributes, vis, self.top_mod(), origin);
+        let mod_ = Mod::new(
+            self.db(),
+            id,
+            name,
+            attributes,
+            vis,
+            None,
+            None,
+            false,
+            self.top_mod(),
+            origin,
+        );
         self.ctxt.leave_item_scope(mod_)
     }
 

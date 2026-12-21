@@ -241,11 +241,13 @@ pub(super) struct FileLowerCtxt<'db> {
     next_impl_trait_idx: u32,
     next_static_assert_idx: u32,
     diagnostics: Vec<LowerDiagnostic>,
+    generation_errors: Vec<(parser::TextRange, String)>,
     /// When lowering synthetic AST fragments produced by a `Derive` expansion,
     /// all lowered nodes record `HirOrigin::Expanded(ptr)` pointing to the
     /// authored request header in the real file.
     pub(super) generated_origin: Option<parser::ast::SyntaxNodePtr>,
     pub(super) quote_frames: Vec<generated::ActiveQuoteFrame<'db>>,
+    pub(super) quote_capture_paused: usize,
     pub(super) scoped_bindings: Vec<generated::ActiveScopedBinding>,
     pub(super) next_quote_id: usize,
     pub(super) active_derive_header_range: Option<parser::TextRange>,
@@ -259,8 +261,10 @@ impl<'db> FileLowerCtxt<'db> {
             next_impl_trait_idx: 0,
             next_static_assert_idx: 0,
             diagnostics: Vec::new(),
+            generation_errors: Vec::new(),
             generated_origin: None,
             quote_frames: Vec::new(),
+            quote_capture_paused: 0,
             scoped_bindings: Vec::new(),
             next_quote_id: 1,
             active_derive_header_range: None,
@@ -274,8 +278,10 @@ impl<'db> FileLowerCtxt<'db> {
             next_impl_trait_idx: 0,
             next_static_assert_idx: 0,
             diagnostics: Vec::new(),
+            generation_errors: Vec::new(),
             generated_origin: None,
             quote_frames: Vec::new(),
+            quote_capture_paused: 0,
             scoped_bindings: Vec::new(),
             next_quote_id: 1,
             active_derive_header_range: None,
@@ -293,11 +299,19 @@ impl<'db> FileLowerCtxt<'db> {
     }
 
     pub(super) fn build(self) -> ScopeGraph<'db> {
-        self.builder.build(self.diagnostics)
+        self.builder.build(self.diagnostics, self.generation_errors)
     }
 
     pub(super) fn report(&mut self, diagnostic: impl Into<LowerDiagnostic>) {
         self.diagnostics.push(diagnostic.into());
+    }
+
+    pub(super) fn report_generation_error(&mut self, message: impl Into<String>) {
+        let range = self
+            .generated_origin
+            .map(|ptr| ptr.text_range())
+            .unwrap_or_default();
+        self.generation_errors.push((range, message.into()));
     }
 
     pub(super) fn db(&self) -> &'db dyn HirDb {
@@ -456,7 +470,8 @@ impl<'db> FileLowerCtxt<'db> {
     where
         I: Into<ItemKind<'db>> + Copy,
     {
-        self.builder.leave_item_scope(item.into());
+        let frame_id = self.quote_frames.last().map(|f| f.frame_id);
+        self.builder.leave_item_scope(item.into(), frame_id);
         item
     }
 }
@@ -579,9 +594,13 @@ pub(crate) fn resolve_authored_scope<'db>(
         AuthoredLocator::Producer { module, block } => {
             if let Some(block_range) = block {
                 for item in top_mod.scope_graph(db).items_dfs() {
-                    if let ItemKind::Func(func) = item
-                        && let Some(body) = func.body(db)
-                    {
+                    let body = match item {
+                        ItemKind::Func(func) => func.body(db),
+                        ItemKind::Const(c) => c.body(db).to_opt(),
+                        ItemKind::Body(b) => Some(b),
+                        _ => None,
+                    };
+                    if let Some(body) = body {
                         for (expr_id, origin) in body.source_map(db).expr_map.node_to_source.iter()
                         {
                             let matches = match origin {

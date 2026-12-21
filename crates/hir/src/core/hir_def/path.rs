@@ -64,19 +64,6 @@ impl<'db> PathId<'db> {
         )
     }
 
-    pub fn with_quote_origin(self, db: &'db dyn HirDb, origin: QuotedPathOrigin<'db>) -> Self {
-        if let Some(parent) = self.parent(db) {
-            Self::intern(
-                db,
-                self.kind(db),
-                Some(parent.with_quote_origin(db, origin)),
-                self.local_quote_origin(db),
-            )
-        } else {
-            Self::intern(db, self.kind(db), None, Some(origin))
-        }
-    }
-
     pub fn root_quote_origin(self, db: &'db dyn HirDb) -> Option<QuotedPathOrigin<'db>> {
         if let Some(parent) = self.parent(db) {
             parent.root_quote_origin(db)

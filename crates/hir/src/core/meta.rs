@@ -202,6 +202,22 @@ pub fn is_core_ident_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
             .is_some_and(|name| name.data(db) == "Ident")
 }
 
+/// Returns `true` if `ty` is `core::reflect::Field`.
+pub fn is_core_field_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    let ty = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
+    let base = ty.base_ty(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return false;
+    };
+    base.ingot(db)
+        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+        && adt.adt_ref(db).scope().top_mod(db).name(db).data(db) == "reflect"
+        && adt
+            .adt_ref(db)
+            .name(db)
+            .is_some_and(|name| name.data(db) == "Field")
+}
+
 pub use common::generation::ScopedBindingKind;
 
 /// Binding mode for pattern-scope field destructuring (`with_type_pat` / `with_variant_pat`).
@@ -262,6 +278,7 @@ pub enum CodeData<'db> {
         body: Body<'db>,
         expr: ExprId,
         holes: Box<[SemConstId<'db>]>,
+        captures: Box<[(crate::hir_def::IdentId<'db>, TyId<'db>)]>,
     },
     StringLiteral(String),
     Construct {
@@ -441,14 +458,16 @@ impl<'db> PartialEq for ItemCode<'db> {
                         body: b1,
                         expr: e1,
                         holes: h1,
+                        captures: c1,
                     },
                     CodeData::Quote {
                         body: b2,
                         expr: e2,
                         holes: h2,
+                        captures: c2,
                     },
                 ) => {
-                    if b1 != b2 || e1 != e2 || h1 != h2 {
+                    if b1 != b2 || e1 != e2 || h1 != h2 || c1 != c2 {
                         return false;
                     }
                 }
@@ -558,10 +577,16 @@ impl<'db> Hash for ItemCode<'db> {
                         stack.push(init);
                     }
                 }
-                CodeData::Quote { body, expr, holes } => {
+                CodeData::Quote {
+                    body,
+                    expr,
+                    holes,
+                    captures,
+                } => {
                     body.hash(state);
                     expr.hash(state);
                     holes.hash(state);
+                    captures.hash(state);
                 }
                 CodeData::StringLiteral(s) => s.hash(state),
                 CodeData::ScopedBinding {
@@ -856,13 +881,77 @@ pub fn spread_expected_code_kind(node: &parser::SyntaxNode) -> CodeKind {
     }
 }
 
+/// Expected splice sort for a hole inside `quote { .. }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum QuoteHoleExpect {
+    /// A `${..xs}` spread hole expecting `Code<kind>`.
+    Spread(CodeKind),
+    /// Non-spread expression hole (`QuoteHoleExpr`): expects `Code<Expr>`,
+    /// `Ident`, `Type`, or primitive literal (`bool`, integer, string).
+    Expr,
+    /// Non-spread expression hole in statement position (`ExprStmt`, `BlockExpr`,
+    /// `QuoteStmtList`): expects `Code<Stmts>` or any `Expr` splice.
+    StmtOrExpr,
+    /// Non-spread hole in an item list (`QuoteItemList`, `ItemList`,
+    /// `ImplItemList`, `TraitItemList`, `ExternBlock`): expects `Code<Item>`.
+    Item,
+    /// Non-spread type hole (`QuoteHoleType`): expects `Code<Ty>`, `Type`, or `Ident`.
+    Type,
+    /// Non-spread pattern hole (`QuoteHolePat`): expects `Code<Pat>` or `Ident`.
+    Pat,
+    /// Non-spread match-arm hole (`QuoteHoleArm`): expects `Code<Arm>`.
+    Arm,
+    /// Field-access hole (`x.${field}`): expects `core::reflect::Field` or `Ident`.
+    FieldAccess,
+    /// Identifier hole (declaration name, method name, path segment, etc.):
+    /// expects `Ident`.
+    Ident,
+}
+
+fn single_hole_expect(node: &parser::SyntaxNode) -> QuoteHoleExpect {
+    let parent_kind = node.parent().map(|p| p.kind());
+    match node.kind() {
+        SyntaxKind::QuoteHoleExpr => match parent_kind {
+            Some(
+                SyntaxKind::QuoteItemList
+                | SyntaxKind::ItemList
+                | SyntaxKind::ImplItemList
+                | SyntaxKind::TraitItemList
+                | SyntaxKind::Extern
+                | SyntaxKind::ExternItemList,
+            ) => QuoteHoleExpect::Item,
+            Some(SyntaxKind::ExprStmt | SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
+                QuoteHoleExpect::StmtOrExpr
+            }
+            _ => QuoteHoleExpect::Expr,
+        },
+        SyntaxKind::QuoteHoleType => QuoteHoleExpect::Type,
+        SyntaxKind::QuoteHolePat => QuoteHoleExpect::Pat,
+        SyntaxKind::QuoteHoleArm => QuoteHoleExpect::Arm,
+        SyntaxKind::QuoteHole => match parent_kind {
+            Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
+            Some(
+                SyntaxKind::QuoteItemList
+                | SyntaxKind::ItemList
+                | SyntaxKind::ImplItemList
+                | SyntaxKind::TraitItemList
+                | SyntaxKind::Extern
+                | SyntaxKind::ExternItemList,
+            ) => QuoteHoleExpect::Item,
+            Some(SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => QuoteHoleExpect::StmtOrExpr,
+            _ => QuoteHoleExpect::Ident,
+        },
+        _ => QuoteHoleExpect::Expr,
+    }
+}
+
 /// A single splice hole discovered inside an `ast::QuoteExpr`.
 #[derive(Clone, Debug)]
 pub struct QuoteHoleNode {
     pub expr: ast::Expr,
     pub hole_range: parser::TextRange,
     pub is_spread: bool,
-    pub expected_spread_kind: Option<CodeKind>,
+    pub expected: QuoteHoleExpect,
     pub syntax_kind: SyntaxKind,
 }
 
@@ -878,7 +967,8 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
             SyntaxKind::QuoteExpr => continue,
             SyntaxKind::QuoteHoleExpr => {
                 let hole_range = node.text_range();
-                let expected = spread_expected_code_kind(&node);
+                let spread_kind = spread_expected_code_kind(&node);
+                let single_expect = single_hole_expect(&node);
                 if let Some(hole) = ast::QuoteHoleExpr::cast(node)
                     && let Some(expr) = hole.expr()
                 {
@@ -887,14 +977,19 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
                         expr,
                         hole_range,
                         is_spread,
-                        expected_spread_kind: is_spread.then_some(expected),
+                        expected: if is_spread {
+                            QuoteHoleExpect::Spread(spread_kind)
+                        } else {
+                            single_expect
+                        },
                         syntax_kind: SyntaxKind::QuoteHoleExpr,
                     });
                 }
             }
             SyntaxKind::QuoteHoleType => {
                 let hole_range = node.text_range();
-                let expected = spread_expected_code_kind(&node);
+                let spread_kind = spread_expected_code_kind(&node);
+                let single_expect = single_hole_expect(&node);
                 if let Some(hole) = ast::QuoteHoleType::cast(node)
                     && let Some(expr) = hole.expr()
                 {
@@ -903,7 +998,11 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
                         expr,
                         hole_range,
                         is_spread,
-                        expected_spread_kind: is_spread.then_some(expected),
+                        expected: if is_spread {
+                            QuoteHoleExpect::Spread(spread_kind)
+                        } else {
+                            single_expect
+                        },
                         syntax_kind: SyntaxKind::QuoteHoleType,
                     });
                 }
@@ -918,7 +1017,11 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
                         expr,
                         hole_range,
                         is_spread,
-                        expected_spread_kind: is_spread.then_some(CodeKind::Arm),
+                        expected: if is_spread {
+                            QuoteHoleExpect::Spread(CodeKind::Arm)
+                        } else {
+                            QuoteHoleExpect::Arm
+                        },
                         syntax_kind: SyntaxKind::QuoteHoleArm,
                     });
                 }
@@ -932,14 +1035,15 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
                         expr,
                         hole_range,
                         is_spread: false,
-                        expected_spread_kind: None,
+                        expected: QuoteHoleExpect::Pat,
                         syntax_kind: SyntaxKind::QuoteHolePat,
                     });
                 }
             }
             SyntaxKind::QuoteHole => {
                 let hole_range = node.text_range();
-                let expected = spread_expected_code_kind(&node);
+                let spread_kind = spread_expected_code_kind(&node);
+                let single_expect = single_hole_expect(&node);
                 if let Some(hole) = ast::QuoteHole::cast(node)
                     && let Some(expr) = hole.expr()
                 {
@@ -948,7 +1052,11 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
                         expr,
                         hole_range,
                         is_spread,
-                        expected_spread_kind: is_spread.then_some(expected),
+                        expected: if is_spread {
+                            QuoteHoleExpect::Spread(spread_kind)
+                        } else {
+                            single_expect
+                        },
                         syntax_kind: SyntaxKind::QuoteHole,
                     });
                 }
@@ -961,6 +1069,31 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
         }
     }
     holes
+}
+
+/// Collects all identifier token texts appearing inside `quote` outside splice
+/// hole expressions and nested quotations.
+fn collect_quote_ident_tokens(quote: &ast::QuoteExpr) -> rustc_hash::FxHashSet<String> {
+    let mut idents = rustc_hash::FxHashSet::default();
+    let mut stack: Vec<_> = quote.syntax().children_with_tokens().collect();
+    while let Some(elem) = stack.pop() {
+        match elem {
+            parser::NodeOrToken::Node(node) => match node.kind() {
+                SyntaxKind::QuoteExpr
+                | SyntaxKind::QuoteHoleExpr
+                | SyntaxKind::QuoteHoleType
+                | SyntaxKind::QuoteHoleArm
+                | SyntaxKind::QuoteHolePat
+                | SyntaxKind::QuoteHole => continue,
+                _ => stack.extend(node.children_with_tokens()),
+            },
+            parser::NodeOrToken::Token(tok) if tok.kind() == SyntaxKind::Ident => {
+                idents.insert(tok.text().to_string());
+            }
+            parser::NodeOrToken::Token(_) => {}
+        }
+    }
+    idents
 }
 
 /// Returns the candidate [`CodeKind`]s allowed for `quote` based on its parsed
@@ -1094,7 +1227,12 @@ fn freeze_item_code_inner<'db>(
             Ok(FrozenCode::InitList(vec![frozen_expr]))
         }
         CodeData::StringLiteral(text) => Ok(FrozenCode::StringLiteral(text.clone())),
-        CodeData::Quote { body, expr, holes } => {
+        CodeData::Quote {
+            body,
+            expr,
+            holes,
+            captures,
+        } => {
             let Some(quote_node) = find_quote_ast_node(db, *body, *expr) else {
                 return Err("could not locate source AST for `quote` expression".into());
             };
@@ -1102,6 +1240,14 @@ fn freeze_item_code_inner<'db>(
                 return Err("`quote` expression file has no URL".into());
             };
             let quote_range = quote_node.syntax().text_range();
+            let hole_nodes = quote_holes(&quote_node);
+            if hole_nodes.len() != holes.len() {
+                return Err(format!(
+                    "quote template hole count mismatch: template has {} holes, evaluated {}",
+                    hole_nodes.len(),
+                    holes.len()
+                ));
+            }
             let (producer_module, producer_block) =
                 find_producer_scope_ranges(db, *body, quote_node.syntax());
             let mut frozen_holes = Vec::with_capacity(holes.len());
@@ -1113,6 +1259,27 @@ fn freeze_item_code_inner<'db>(
                     active_scopes,
                 )?);
             }
+            let mentioned_idents = collect_quote_ident_tokens(&quote_node);
+            let mut frozen_captures = Vec::with_capacity(captures.len());
+            for &(ident, ty) in captures.iter() {
+                let name = ident.data(db);
+                if !mentioned_idents.contains(name.as_str()) {
+                    continue;
+                }
+                let frozen = match ty.data(db) {
+                    TyData::ConstTy(ct) => freeze_const_ty(db, *ct, header_params)
+                        .map(common::generation::FrozenTy::Const),
+                    _ => freeze_ty(db, ty, header_params),
+                };
+                match frozen {
+                    Ok(frozen_ty) => frozen_captures.push((name.to_string(), frozen_ty)),
+                    Err(err) => {
+                        return Err(format!(
+                            "cannot freeze captured generic parameter `{name}` in `quote`: {err}"
+                        ));
+                    }
+                }
+            }
             Ok(FrozenCode::Template {
                 kind,
                 quote_file,
@@ -1120,7 +1287,7 @@ fn freeze_item_code_inner<'db>(
                 producer_module,
                 producer_block,
                 holes: frozen_holes,
-                captures: Vec::new(),
+                captures: frozen_captures,
             })
         }
         CodeData::Construct { ty, inits } => {
@@ -1362,9 +1529,69 @@ fn freeze_decl_ref<'db>(
     scope: ScopeId<'db>,
 ) -> Result<common::generation::FrozenDeclRef, String> {
     use crate::span::HirOrigin;
-    use common::generation::FrozenDeclRef;
+    use common::generation::{FrozenDeclPathSegment, FrozenDeclRef};
     let item = scope.item();
     let top_mod = item.top_mod(db);
+
+    // Check whether this declaration (or an ancestor module) was generated by a
+    // completed `mod name with (Provider)` request. If so, record its canonical
+    // `(request_file, request_site, path)` so two requests of the same provider
+    // template never collide.
+    {
+        let mut chain: Vec<crate::hir_def::ItemKind<'db>> = Vec::new();
+        let mut cur = Some(scope);
+        let mut found_key = None;
+        while let Some(s) = cur {
+            if let ScopeId::Item(cur_item) = s {
+                if let crate::hir_def::ItemKind::Mod(m) = cur_item
+                    && let Some(key) = m.generate_request_key(db).clone()
+                {
+                    found_key = Some((key, s));
+                    break;
+                }
+                chain.push(cur_item);
+            }
+            cur = s.parent(db);
+        }
+        if let Some((key, mut parent_scope)) = found_key {
+            let s_graph = top_mod.scope_graph(db);
+            let mut path = Vec::with_capacity(chain.len());
+            for child_item in chain.into_iter().rev() {
+                let Some(name_ident) = child_item.name(db) else {
+                    return Err("cannot freeze unnamed generated declaration".into());
+                };
+                let name = name_ident.data(db).clone();
+                let mut ordinal = 0u32;
+                let mut matched = false;
+                for sibling in s_graph.child_items(parent_scope) {
+                    if sibling == child_item {
+                        matched = true;
+                        break;
+                    }
+                    if sibling.name(db).is_some_and(|n| n.data(db) == &name) {
+                        ordinal += 1;
+                    }
+                }
+                if !matched {
+                    return Err("cannot locate generated declaration in parent module".into());
+                }
+                path.push(FrozenDeclPathSegment {
+                    name: name.into(),
+                    ordinal,
+                });
+                parent_scope = ScopeId::from_item(child_item);
+            }
+            if !path.is_empty() {
+                let request_site = key.site();
+                return Ok(FrozenDeclRef::Completed {
+                    request_file: key.file,
+                    request_site,
+                    path,
+                });
+            }
+        }
+    }
+
     let Some(file) = top_mod.file(db).url(db) else {
         return Err("declaration file has no URL".into());
     };
@@ -1518,6 +1745,12 @@ pub fn freeze_ty<'db>(
         }
         _ => {
             let base = ty.base_ty(db);
+            if !matches!(base.data(db), TyData::TyBase(TyBase::Prim(_))) {
+                return Err(format!(
+                    "cannot freeze type `{}` in generated code",
+                    ty.pretty_print(db)
+                ));
+            }
             let raw_args = ty.generic_args(db);
             let mut frozen_args = Vec::with_capacity(raw_args.len());
             for &a in raw_args {
@@ -1615,16 +1848,111 @@ pub struct ResolvedDeriveProvider<'db> {
     pub target_ingot: common::ingot::Ingot<'db>,
 }
 
+/// Result of evaluating a `Derive` or `Generate` hook, pairing the frozen
+/// `Code<K>` output with the deduplicated ingot URLs reflected during evaluation.
+pub struct EvaluatedHook {
+    pub code: common::generation::FrozenCode,
+    pub reflected_ingots: Vec<url::Url>,
+}
+
+fn collect_hook_generic_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    hook_fn: crate::hir_def::Func<'db>,
+    provider_args: &[TyId<'db>],
+    protocol_label: &str,
+) -> Result<Vec<TyId<'db>>, String> {
+    let mut args = provider_args.to_vec();
+    let param_owner = crate::hir_def::GenericParamOwner::Func(hook_fn);
+    let full_params =
+        crate::analysis::ty::ty_lower::collect_generic_params(db, param_owner).params(db);
+    if args.len() < full_params.len() {
+        let compile_time_ty = crate::analysis::ty::resolve_const_root_effect_ty(
+            db,
+            hook_fn.scope(),
+            crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
+        );
+        let mut effect_idx = 0usize;
+        for &param in &full_params[args.len()..] {
+            let is_effect = matches!(param.data(db), TyData::TyParam(p) if p.is_effect_provider());
+            if is_effect {
+                if is_core_reflect_effect_param(db, hook_fn, effect_idx) {
+                    args.push(compile_time_ty.unwrap_or(param));
+                } else {
+                    return Err(format!(
+                        "`{protocol_label}` may only use the `core::reflect::Reflect` effect"
+                    ));
+                }
+                effect_idx += 1;
+            } else {
+                return Err(format!(
+                    "`{protocol_label}` cannot declare extra generic parameters"
+                ));
+            }
+        }
+    }
+    Ok(args)
+}
+
+fn finish_evaluated_hook<'db>(
+    db: &'db dyn HirAnalysisDb,
+    report: crate::analysis::semantic::ctfe::EvalReport<
+        'db,
+        crate::analysis::semantic::SemConstId<'db>,
+    >,
+    expected_kind: CodeKind,
+    header_params: &[TyId<'db>],
+    protocol_label: &str,
+) -> Result<EvaluatedHook, String> {
+    let mut reflected_ingots: Vec<url::Url> = report
+        .evidence
+        .reflected_ingots
+        .into_iter()
+        .map(|ingot| ingot.base(db).clone())
+        .collect();
+    reflected_ingots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    reflected_ingots.dedup();
+    match report.outcome {
+        crate::analysis::semantic::ctfe::EvalOutcome::Ready(val) => match val.value(db) {
+            SemConstValue::Meta {
+                value: MetaValue::Code(code),
+                ..
+            } => {
+                if code.kind() != expected_kind {
+                    return Err(format!(
+                        "`{protocol_label}` returned `Code<{:?}>`, expected `Code<{expected_kind:?}>`",
+                        code.kind()
+                    ));
+                }
+                let code = freeze_item_code(db, code, header_params)?;
+                Ok(EvaluatedHook {
+                    code,
+                    reflected_ingots,
+                })
+            }
+            _ => Err(format!(
+                "`{protocol_label}` did not evaluate to a `core::meta::Code` value"
+            )),
+        },
+        crate::analysis::semantic::ctfe::EvalOutcome::Blocked(_) => {
+            Err(format!("`{protocol_label}` evaluation is blocked"))
+        }
+        crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => Err(format!(
+            "`{protocol_label}` evaluation failed: {}",
+            format_eval_failure(&failure)
+        )),
+    }
+}
+
 impl<'db> ResolvedDeriveProvider<'db> {
     /// Evaluates a derive hook (`"requires"`, `"interface"`, or `"derive"`) under
     /// `EvalProfile::Reflect` with cross-package subject visibility delegation,
-    /// and freezes the resulting `Code<K>` into a [`common::generation::FrozenCode`].
+    /// returning the frozen [`common::generation::FrozenCode`] and reflected ingots.
     pub fn eval_hook(
         &self,
         db: &'db dyn HirAnalysisDb,
         hook_name: &str,
         expected_kind: CodeKind,
-    ) -> Result<common::generation::FrozenCode, String> {
+    ) -> Result<EvaluatedHook, String> {
         // Only evaluate hooks overridden by the provider impl; the default
         // methods on `core::derive::Derive` all return `empty<K>()`.
         let Some(hook_fn) = self
@@ -1632,76 +1960,57 @@ impl<'db> ResolvedDeriveProvider<'db> {
             .methods(db)
             .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == hook_name))
         else {
-            return Ok(common::generation::FrozenCode::Empty {
-                kind: expected_kind.to_frozen(),
+            return Ok(EvaluatedHook {
+                code: common::generation::FrozenCode::Empty {
+                    kind: expected_kind.to_frozen(),
+                },
+                reflected_ingots: Vec::new(),
             });
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
         crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)?;
-        let mut args = self.provider_args.clone();
-        let param_owner = crate::hir_def::GenericParamOwner::Func(hook_fn);
-        let full_params =
-            crate::analysis::ty::ty_lower::collect_generic_params(db, param_owner).params(db);
-        if args.len() < full_params.len() {
-            let compile_time_ty = crate::analysis::ty::resolve_const_root_effect_ty(
-                db,
-                hook_fn.scope(),
-                crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
-            );
-            let mut effect_slot = 0usize;
-            for &param in &full_params[args.len()..] {
-                let is_effect =
-                    matches!(param.data(db), TyData::TyParam(p) if p.is_effect_provider());
-                if is_effect {
-                    if is_core_reflect_effect_param(db, hook_fn, effect_slot) {
-                        args.push(compile_time_ty.unwrap_or(param));
-                    } else {
-                        return Err(format!(
-                            "`Derive::{hook_name}` may only use the `core::reflect::Reflect` effect"
-                        ));
-                    }
-                    effect_slot += 1;
-                } else {
-                    return Err(format!(
-                        "`Derive::{hook_name}` cannot declare extra generic parameters"
-                    ));
-                }
-            }
-        }
+        let label = format!("Derive::{hook_name}");
+        let args = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
-        let outcome = crate::analysis::semantic::ctfe::eval_derive_hook(
+        let report = crate::analysis::semantic::ctfe::eval_derive_hook(
             db,
             owner,
             subst,
             self.subject_ty,
             self.request_scope,
         );
-        match outcome {
-            crate::analysis::semantic::ctfe::EvalOutcome::Ready(val) => match val.value(db) {
-                SemConstValue::Meta {
-                    value: MetaValue::Code(code),
-                    ..
-                } => {
-                    if code.kind() != expected_kind {
-                        return Err(format!(
-                            "`Derive::{hook_name}` returned `Code<{:?}>`, expected `Code<{expected_kind:?}>`",
-                            code.kind()
-                        ));
-                    }
-                    freeze_item_code(db, code, &self.header_params)
-                }
-                _ => Err(format!(
-                    "`Derive::{hook_name}` did not evaluate to a `core::meta::Code` value"
-                )),
-            },
-            crate::analysis::semantic::ctfe::EvalOutcome::Blocked(_) => {
-                Err(format!("`Derive::{hook_name}` evaluation is blocked"))
-            }
-            crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => Err(format!(
-                "`Derive::{hook_name}` evaluation failed: {}",
-                format_eval_failure(&failure)
-            )),
-        }
+        finish_evaluated_hook(db, report, expected_kind, &self.header_params, &label)
+    }
+}
+
+/// Resolved `core::meta::Generate` provider for an authored
+/// `[pub] mod name with (Provider)` request.
+pub struct ResolvedModuleProvider<'db> {
+    pub generate_trait: crate::hir_def::Trait<'db>,
+    pub provider_impl: crate::hir_def::ImplTrait<'db>,
+    pub provider_args: Vec<TyId<'db>>,
+    pub request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    pub target_ingot: common::ingot::Ingot<'db>,
+}
+
+impl<'db> ResolvedModuleProvider<'db> {
+    /// Evaluates `Generate::generate()` under `EvalProfile::Reflect` and
+    /// freezes the resulting `Code<Item>` alongside its reflection evidence.
+    pub fn eval_generate(&self, db: &'db dyn HirAnalysisDb) -> Result<EvaluatedHook, String> {
+        let Some(hook_fn) = self.provider_impl.methods(db).find(|f| {
+            f.name(db)
+                .to_opt()
+                .is_some_and(|n| n.data(db) == "generate")
+        }) else {
+            return Err("`Generate` provider is missing `fn generate()`".into());
+        };
+        let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
+        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)?;
+        let args =
+            collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")?;
+        let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
+        let report = crate::analysis::semantic::ctfe::eval_generate_hook(db, owner, subst);
+        finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
 }
 
@@ -1826,6 +2135,29 @@ pub fn find_core_derive_trait<'db>(
     None
 }
 
+fn instantiate_provider_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementor: crate::analysis::ty::trait_def::ImplementorId<'db>,
+    goal: crate::analysis::ty::trait_def::TraitInstId<'db>,
+) -> Vec<TyId<'db>> {
+    use crate::analysis::ty::{fold::TyFolder, unify::UnificationTable};
+    let mut table = UnificationTable::new(db);
+    let instantiated = table.instantiate_with_fresh_vars(implementor);
+    for (&cand_arg, &goal_arg) in instantiated
+        .trait_(db)
+        .args(db)
+        .iter()
+        .zip(goal.args(db).iter())
+    {
+        let _ = table.unify(cand_arg, goal_arg);
+    }
+    instantiated
+        .params(db)
+        .iter()
+        .map(|&p| table.fold_ty(db, p))
+        .collect()
+}
+
 /// Resolves the `core::derive::Derive<trait Tr>` provider for an authored
 /// `impl ... with (Provider)` request.
 pub fn resolve_derive_provider<'db>(
@@ -1894,7 +2226,7 @@ pub fn resolve_derive_provider<'db>(
         GoalSatisfiability::Satisfied(solution) => {
             let implementor = solution.value.implementor;
             let provider_impl = implementor.hir_impl_trait(db);
-            let provider_args = implementor.params(db).to_vec();
+            let provider_args = instantiate_provider_args(db, implementor, goal);
             let trait_args = vec![provider_ty, family_ty];
             Ok(ResolvedDeriveProvider {
                 derive_trait,
@@ -1924,6 +2256,89 @@ pub fn resolve_derive_provider<'db>(
                 .to_opt()
                 .map(|n| n.data(db).as_str())
                 .unwrap_or("<trait>")
+        )),
+    }
+}
+
+/// Resolves `core::meta::Generate` directly from the builtin `core` ingot.
+pub fn find_core_generate_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+) -> Option<crate::hir_def::Trait<'db>> {
+    use crate::hir_def::{HirIngot, ItemKind};
+    let core_url = url::Url::parse(common::stdlib::BUILTIN_CORE_BASE_URL).ok()?;
+    let core_ingot = db.workspace().containing_ingot(db, core_url)?;
+    let tree = core_ingot.module_tree(db);
+    for top_mod in tree.all_modules() {
+        if top_mod.name(db).data(db) != "meta" {
+            continue;
+        }
+        for item in top_mod.scope_graph(db).items_dfs() {
+            if let ItemKind::Trait(t) = item
+                && t.name(db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(db) == "Generate")
+            {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the `core::meta::Generate` provider for an authored
+/// `[pub] mod name with (Provider)` request.
+pub fn resolve_module_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: crate::hir_def::Mod<'db>,
+) -> Result<ResolvedModuleProvider<'db>, String> {
+    use crate::analysis::ty::{
+        trait_def::TraitInstId,
+        trait_resolution::{
+            GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
+        },
+        ty_lower::lower_hir_ty,
+    };
+
+    let Some(provider_hir_ty) = mod_.generate_provider_ty(db) else {
+        return Err("`mod` does not have a `with (Provider)` generation clause".into());
+    };
+    let parent_scope = mod_.scope().parent(db).unwrap_or_else(|| mod_.scope());
+    let assumptions = PredicateListId::empty_list(db);
+    let provider_ty = lower_hir_ty(db, provider_hir_ty, parent_scope, assumptions);
+    if provider_ty.has_invalid(db) {
+        return Err("could not resolve module generator provider type".into());
+    }
+    let Some(generate_trait) = find_core_generate_trait(db) else {
+        return Err("`core::meta::Generate` trait not found".into());
+    };
+    let goal = TraitInstId::new(
+        db,
+        generate_trait,
+        vec![provider_ty],
+        common::indexmap::IndexMap::new(),
+        crate::hir_def::ModeMarker::None,
+    );
+    let solve_cx = TraitSolveCx::new(db, parent_scope).with_assumptions(assumptions);
+    match is_goal_satisfiable(db, solve_cx, goal) {
+        GoalSatisfiability::Satisfied(solution) => {
+            let implementor = solution.value.implementor;
+            let provider_impl = implementor.hir_impl_trait(db);
+            let provider_args = instantiate_provider_args(db, implementor, goal);
+            Ok(ResolvedModuleProvider {
+                generate_trait,
+                provider_impl,
+                provider_args,
+                request_scope: parent_scope,
+                target_ingot: mod_.top_mod(db).ingot(db),
+            })
+        }
+        GoalSatisfiability::NeedsConfirmation { .. } => Err(format!(
+            "ambiguous `Generate` provider `{}`",
+            provider_ty.pretty_print(db),
+        )),
+        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
+            "`{}` does not implement `core::meta::Generate`",
+            provider_ty.pretty_print(db),
         )),
     }
 }

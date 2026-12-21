@@ -656,6 +656,11 @@ pub struct Mod<'db> {
     pub(in crate::core) attributes: AttrListId<'db>,
     #[returns(copy)]
     pub vis: Visibility,
+    #[returns(copy)]
+    pub(in crate::core) generate_provider: Option<TypeId<'db>>,
+    pub generate_request_key: Option<common::generation::RequestKey>,
+    #[returns(copy)]
+    pub(crate) is_pending_generated: bool,
 
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
@@ -669,6 +674,17 @@ impl<'db> Mod<'db> {
 
     pub fn scope(self) -> ScopeId<'db> {
         ScopeId::from_item(self.into())
+    }
+
+    /// Returns the provider type for a `mod name with (Provider)` request.
+    pub fn generate_provider_ty(self, db: &'db dyn HirDb) -> Option<TypeId<'db>> {
+        self.generate_provider(db)
+    }
+
+    /// Returns whether this module is an unsettled `mod name with (Provider)`
+    /// request in `Stage::InterfaceInput`.
+    pub fn is_pending_mod(self, db: &'db dyn HirDb) -> bool {
+        self.is_pending_generated(db)
     }
 
     pub fn children_non_nested(

@@ -1,5 +1,5 @@
 use common::ingot::IngotKind;
-use parser::ast::{self};
+use parser::ast::{self, GenericArgsOwner};
 
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
@@ -33,6 +33,19 @@ impl<'db> TypeId<'db> {
             }
 
             ast::TypeKind::Path(ty) => {
+                if let Some(path_ast) = ty.path() {
+                    let mut segs = path_ast.clone().into_iter();
+                    if let (Some(first), None) = (segs.next(), segs.next())
+                        && first.generic_args().is_none()
+                        && let Some(ast::PathSegmentKind::Ident(ident)) = first.kind()
+                        && let Some(captured_ty) = ctxt.lookup_quote_capture(
+                            ident.text(),
+                            super::generated::CaptureDomain::Type,
+                        )
+                    {
+                        return ctxt.lower_frozen_ty(&captured_ty);
+                    }
+                }
                 let path = PathId::lower_ast_partial(ctxt, ty.path());
                 TypeKind::Path(path)
             }
@@ -102,9 +115,22 @@ impl<'db> TypeId<'db> {
 
 impl<'db> TupleTypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TupleType) -> Self {
+        use common::generation::FrozenHoleValue;
+        use parser::ast::prelude::AstNode;
+
         let mut elem_tys = Vec::new();
         for elem in ast {
-            elem_tys.push(Some(TypeId::lower_ast(ctxt, elem)).into());
+            if let ast::TypeKind::QuoteHole(hole) = elem.kind()
+                && hole.is_spread()
+            {
+                if let Some(FrozenHoleValue::Code(code)) =
+                    ctxt.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    ctxt.lower_frozen_ty_list_into(&code, &mut elem_tys);
+                }
+            } else {
+                elem_tys.push(Some(TypeId::lower_ast(ctxt, elem)).into());
+            }
         }
         TupleTypeId::new(ctxt.db(), elem_tys)
     }

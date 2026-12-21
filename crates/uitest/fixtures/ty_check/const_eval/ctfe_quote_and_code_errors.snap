@@ -15,9 +15,9 @@ error[3-0073]: invalid operation in const context
  50 │     let _ = ident_of([102, 110])
     │             ^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/meta.fe:140:5
+    ┌─ src/meta.fe:176:5
     │
-140 │     __meta_ident_of(bytes)
+176 │     __meta_ident_of(bytes)
     │     ---------------------- `fn` is not a valid Fe identifier
 
 error[3-0073]: invalid operation in const context
@@ -40,9 +40,9 @@ error[3-0073]: invalid operation in const context
  65 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:118:9
+    ┌─ src/meta.fe:135:9
     │
-118 │         __meta_pat_scope_field(self.pat, f)
+135 │         __meta_pat_scope_field(self.pat, f)
     │         ----------------------------------- field handle does not belong to this pattern scope
 
 error[3-0073]: invalid operation in const context
@@ -51,9 +51,9 @@ error[3-0073]: invalid operation in const context
 104 │     let _ = construct(vault::Secret, empty<Init>())
     │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/meta.fe:167:5
+    ┌─ src/meta.fe:203:5
     │
-167 │     __meta_construct(ty, inits)
+203 │     __meta_construct(ty, inits)
     │     --------------------------- cannot construct or destructure a struct with inaccessible fields
 
 error[3-0073]: invalid operation in const context
@@ -65,9 +65,9 @@ error[3-0073]: invalid operation in const context
 111 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:234:15
+    ┌─ src/meta.fe:271:15
     │
-234 │     let pat = __meta_open_type_pat(ty, mode)
+271 │     let pat = __meta_open_type_pat(ty, mode)
     │               ------------------------------ cannot construct or destructure a struct with inaccessible fields
 
 error[3-0073]: invalid operation in const context
@@ -79,9 +79,9 @@ error[3-0073]: invalid operation in const context
 118 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:234:15
+    ┌─ src/meta.fe:271:15
     │
-234 │     let pat = __meta_open_type_pat(ty, mode)
+271 │     let pat = __meta_open_type_pat(ty, mode)
     │               ------------------------------ cannot construct or destructure a struct with inaccessible fields
 
 error[3-0073]: invalid operation in const context
@@ -94,9 +94,9 @@ error[3-0073]: invalid operation in const context
 138 │ │         })
     │ ╰──────────^ while evaluating this
     │
-    ┌─ src/meta.fe:192:5
+    ┌─ src/meta.fe:229:5
     │
-192 │     __meta_close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
+229 │     __meta_close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
     │     ------------------------------------------------------------------------- scoped binding escaped its closing callback
 
 error[3-0073]: invalid operation in const context
@@ -109,9 +109,9 @@ error[3-0073]: invalid operation in const context
 151 │ │         })
     │ ╰──────────^ while evaluating this
     │
-    ┌─ src/meta.fe:182:5
+    ┌─ src/meta.fe:219:5
     │
-182 │     __meta_close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
+219 │     __meta_close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
     │     --------------------------------------------------------------------- scoped binding escaped its closing callback
 
 error[3-0073]: invalid operation in const context
@@ -124,9 +124,9 @@ error[3-0073]: invalid operation in const context
 164 │ │         })
     │ ╰──────────^ while evaluating this
     │
-    ┌─ src/meta.fe:236:5
+    ┌─ src/meta.fe:273:5
     │
-236 │     __meta_close_pat_scope<K>(pat, body(pat, scope))
+273 │     __meta_close_pat_scope<K>(pat, body(pat, scope))
     │     ------------------------------------------------ scoped binding escaped its closing callback
 
 error[3-0073]: invalid operation in const context
@@ -138,9 +138,9 @@ error[3-0073]: invalid operation in const context
 177 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:118:9
+    ┌─ src/meta.fe:135:9
     │
-118 │         __meta_pat_scope_field(self.pat, f)
+135 │         __meta_pat_scope_field(self.pat, f)
     │         ----------------------------------- field handle does not belong to this pattern scope
 
 error[3-0099]: `Code<Item>` is a compile-time-only type
@@ -203,6 +203,23 @@ error[3-0099]: `PatScope` is a compile-time-only type
 42 │     pub s: PatScope,
    │            ^^^^^^^^ a compile-time-only type cannot be a field
 
+error[6-0003]: trait bound is not satisfied
+    ┌─ ctfe_quote_and_code_errors.fe:194:27
+    │
+194 │ impl core::meta::Seed for Point {}
+    │                           ^^^^^ `Point` doesn't implement `Sealed`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ ctfe_quote_and_code_errors.fe:206:13
+    │
+206 │     let _ = with_type_pat<Init>(Point, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+    │             ^^^^^^^^^^^^^^^^^^^ `Init` doesn't implement `PatResult`
+    │
+    ┌─ src/meta.fe:266:25
+    │
+266 │ pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+    │                         --------- required by this bound on `with_type_pat`
+
 error[8-0000]: type mismatch
    ┌─ ctfe_quote_and_code_errors.fe:74:52
    │
@@ -239,6 +256,18 @@ error[8-0000]: type mismatch
 84 │         (${p}, ${f})
    │                  ^ expected `Code<Expr>`, but `Field` is given
 
+error[8-0000]: type mismatch
+    ┌─ ctfe_quote_and_code_errors.fe:214:39
+    │
+214 │     let a: Code<Expr> = quote { 1 + ${p} }
+    │                                       ^ expected `Code<Expr>`, but `Code<Pat>` is given
+
+error[8-0000]: type mismatch
+    ┌─ ctfe_quote_and_code_errors.fe:215:62
+    │
+215 │     let b: core::meta::Code<core::meta::Ty> = quote type { ${e} }
+    │                                                              ^ expected `Code<Ty>`, but `Code<Expr>` is given
+
 error[8-0036]: missing effect `Reflect` required by `field_count`
    ┌─ ctfe_quote_and_code_errors.fe:46:27
    │
@@ -268,3 +297,23 @@ error[8-0036]: missing effect `Reflect` required by `with_type_pat`
    │
    = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
    = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0036]: missing effect `Reflect` required by `construct_variant`
+    ┌─ ctfe_quote_and_code_errors.fe:198:13
+    │
+198 │     let _ = core::meta::construct_variant(v, empty<Init>())
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `construct_variant` requires effect `Reflect` to be in scope
+    │
+    = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
+    = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0036]: missing effect `Reflect` required by `with_variant_pat`
+    ┌─ ctfe_quote_and_code_errors.fe:199:5
+    │
+199 │ ╭     with_variant_pat<Expr>(v, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+200 │ │         quote { 0 }
+201 │ │     })
+    │ ╰──────^ `with_variant_pat` requires effect `Reflect` to be in scope
+    │
+    = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
+    = or provide it to a block of this function with `with (Reflect = value) { .. }`

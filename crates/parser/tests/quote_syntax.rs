@@ -167,3 +167,40 @@ fn f() {
         "derived impl with trailing body should report a parse error"
     );
 }
+
+#[test]
+fn mod_with_provider_parses_and_rejects_body_or_where() {
+    let ok_src = r#"
+pub mod generated with (MyGen)
+mod nested with (dep::Gen<u256>)
+mod with {
+    pub fn keep() {}
+}
+"#;
+    let root = parse_ok(ok_src);
+    let providers: Vec<_> = root
+        .descendants()
+        .filter_map(ast::WithProvider::cast)
+        .collect();
+    assert_eq!(providers.len(), 2);
+
+    let (_green, errors) = parse_source_file("mod bad with (MyGen) {}", RecoveryMode::Recover);
+    assert!(
+        !errors.is_empty(),
+        "generated mod with trailing body should report a parse error"
+    );
+
+    let (_green, errors) =
+        parse_source_file("mod bad with (MyGen) where T: Copy", RecoveryMode::Recover);
+    assert!(
+        !errors.is_empty(),
+        "generated mod with trailing where clause should report a parse error"
+    );
+
+    let (_green, errors) =
+        parse_source_file("mod bad where T: Copy with (MyGen)", RecoveryMode::Recover);
+    assert!(
+        !errors.is_empty(),
+        "generated mod with leading where clause should report a parse error"
+    );
+}

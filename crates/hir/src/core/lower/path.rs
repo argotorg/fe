@@ -13,10 +13,26 @@ impl<'db> PathId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Path) -> Self {
         let db = ctxt.db();
         let quote_origin = ctxt.active_quote_origin();
+        let segs: Vec<_> = ast.into_iter().collect();
+        // A path beginning with an `Ident` hole (or `super::...::${id}`) resolves
+        // at the destination module's ordinary use scope (SPEC §3.2).
+        let starts_with_destination_hole = segs
+            .iter()
+            .find(|seg| !matches!(seg.kind(), Some(ast::PathSegmentKind::Super(_))))
+            .is_some_and(|seg| seg.kind().is_none());
+        let effective_origin = if starts_with_destination_hole {
+            None
+        } else {
+            quote_origin
+        };
 
         let mut path: Option<Self> = None;
-        for seg in ast.into_iter() {
-            let seg_origin = if path.is_none() { quote_origin } else { None };
+        for seg in segs {
+            let seg_origin = if path.is_none() {
+                effective_origin
+            } else {
+                None
+            };
             match seg.kind() {
                 Some(ast::PathSegmentKind::QualifiedType(qualified)) => {
                     let type_ = TypeId::lower_ast_partial(ctxt, qualified.ty());
@@ -53,6 +69,20 @@ impl<'db> PathId<'db> {
                     }
                 }
                 Some(seg_kind) => {
+                    let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
+                    if path.is_none()
+                        && effective_origin.is_some()
+                        && let ast::PathSegmentKind::Ident(ident_tok) = &seg_kind
+                        && let Some(captured_ty) = ctxt.lookup_quote_capture(
+                            ident_tok.text(),
+                            super::generated::CaptureDomain::Type,
+                        )
+                        && let Some(bound) =
+                            ctxt.lower_frozen_ty_as_path_segment(&captured_ty, generic_args)
+                    {
+                        path = Some(bound);
+                        continue;
+                    }
                     let ident = match seg_kind {
                         ast::PathSegmentKind::Ingot(_) => Some(IdentId::make_ingot(db)),
                         ast::PathSegmentKind::Super(_) => Some(IdentId::make_super(db)),
@@ -67,7 +97,6 @@ impl<'db> PathId<'db> {
                     }
                     .into();
 
-                    let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
                     let kind = PathKind::Ident {
                         ident,
                         generic_args,
@@ -90,7 +119,10 @@ impl<'db> PathId<'db> {
                         ident: hole_ident.into(),
                         generic_args,
                     };
-                    path = Some(Self::new_quoted(db, kind, path, seg_origin));
+                    // A path segment coming from an `Ident` hole resolves at the
+                    // destination module's scope (SPEC §3.2).
+                    let hole_origin = if path.is_none() { None } else { seg_origin };
+                    path = Some(Self::new_quoted(db, kind, path, hole_origin));
                 }
             }
         }

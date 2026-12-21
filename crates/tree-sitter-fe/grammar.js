@@ -647,10 +647,15 @@ module.exports = grammar({
       optional($.visibility),
       'mod',
       field('name', $._quoted_name),
-      '{',
-      optional($.inner_attribute_list),
-      repeat(choice($._item, $._terminated_quote_splice)),
-      '}',
+      choice(
+        seq(field('generate_provider', $.with_provider), $._terminator),
+        seq(
+          '{',
+          optional($.inner_attribute_list),
+          repeat(choice($._item, $._terminated_quote_splice)),
+          '}',
+        ),
+      ),
     ),
 
     // Extern block

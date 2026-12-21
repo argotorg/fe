@@ -119,16 +119,21 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) conds: NodeStore<CondId, Partial<Cond>>,
     pub(super) pats: NodeStore<PatId, Partial<Pat<'db>>>,
     pub(super) source_map: BodySourceMap,
+    pub(super) expr_quote_origins: Vec<(ExprId, crate::hir_def::QuotedPathOrigin<'db>)>,
 }
 
 impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     pub(super) fn push_expr(&mut self, expr: Expr<'db>, origin: HirOrigin<ast::Expr>) -> ExprId {
+        let is_method_call = matches!(expr, Expr::MethodCall(..));
         let origin = self
             .f_ctxt
             .generated_origin
             .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Present(expr));
         self.source_map.expr_map.insert(expr_id, origin);
+        if is_method_call && let Some(origin) = self.f_ctxt.active_quote_origin() {
+            self.expr_quote_origins.push((expr_id, origin));
+        }
 
         expr_id
     }
@@ -291,6 +296,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             conds: NodeStore::new(),
             pats: NodeStore::new(),
             source_map: BodySourceMap::default(),
+            expr_quote_origins: Vec::new(),
         }
     }
 
@@ -317,6 +323,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             self.f_ctxt.top_mod(),
             self.f_ctxt.lazy_func(),
             self.source_map,
+            self.expr_quote_origins,
             origin,
         );
 
