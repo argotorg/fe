@@ -1457,7 +1457,7 @@ impl<'db> ParamDomainId<'db> {
     pub fn position_for(self, db: &'db dyn HirAnalysisDb, key: ParamKey<'db>) -> Option<usize> {
         let slot = self.schema(db).slot_for(db, key)?;
         let start = self.start(db);
-        (slot.0 >= start && slot.0 < start + self.len(db)).then_some(slot.0 - start)
+        (slot.0 >= start && slot.0 < start + self.len(db)).then(|| slot.0 - start)
     }
 }
 
@@ -2569,6 +2569,25 @@ mod m {
                 expected: usize_ty,
                 given: u8_ty,
             })
+        );
+    }
+
+    #[test]
+    fn explicit_only_domain_position_for_excluded_self_slot_returns_none() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("excluded_self_slot.fe".into(), "trait Foo<T, U> {}\n");
+        let (top_mod, _) = db.top_mod(file);
+        let trait_ = top_mod.all_traits(&db)[0];
+        let owner = GenericParamOwner::Trait(trait_);
+        let schema = ParamSchemaId::full(&db, owner);
+        let explicit_domain = ParamDomainId::range(&db, schema, 1, schema.keys(&db).len() - 1);
+        let self_key = schema.keys(&db)[0];
+        assert_eq!(explicit_domain.start(&db), 1);
+        assert_eq!(explicit_domain.position_for(&db, self_key), None);
+        let first_explicit_key = schema.keys(&db)[1];
+        assert_eq!(
+            explicit_domain.position_for(&db, first_explicit_key),
+            Some(0)
         );
     }
 }

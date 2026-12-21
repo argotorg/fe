@@ -699,8 +699,9 @@ impl<'db> Visitor<'db> for ClosedFamilyDefaultVisitor<'db> {
                 self.open = true;
                 return;
             };
+            let supplied = path.generic_args(self.db).data(self.db).len();
             self.cycle_visitor
-                .visit_owner(GenericParamOwner::Trait(target));
+                .visit_owner(GenericParamOwner::Trait(target), supplied);
             if self.cycle_visitor.cyclic {
                 self.open = true;
             }
@@ -722,7 +723,8 @@ impl<'db> Visitor<'db> for ClosedFamilyDefaultVisitor<'db> {
             resolve_type_path_definition(self.db, path, ctxt.scope())
             && let Some(owner) = cycle_check_owner(item)
         {
-            self.cycle_visitor.visit_owner(owner);
+            let supplied = path.generic_args(self.db).data(self.db).len();
+            self.cycle_visitor.visit_owner(owner, supplied);
             if self.cycle_visitor.cyclic {
                 self.open = true;
                 return;
@@ -744,13 +746,13 @@ fn cycle_check_owner<'db>(item: ItemKind<'db>) -> Option<GenericParamOwner<'db>>
 struct CycleVisitor<'db> {
     db: &'db dyn HirAnalysisDb,
     visiting_owners: FxHashSet<GenericParamOwner<'db>>,
-    acyclic_owners: FxHashSet<GenericParamOwner<'db>>,
+    acyclic_owners: FxHashSet<(GenericParamOwner<'db>, usize)>,
     cyclic: bool,
 }
 
 impl<'db> CycleVisitor<'db> {
-    fn visit_owner(&mut self, owner: GenericParamOwner<'db>) {
-        if self.cyclic || self.acyclic_owners.contains(&owner) {
+    fn visit_owner(&mut self, owner: GenericParamOwner<'db>, supplied_args: usize) {
+        if self.cyclic || self.acyclic_owners.contains(&(owner, supplied_args)) {
             return;
         }
         if !self.visiting_owners.insert(owner) {
@@ -772,9 +774,11 @@ impl<'db> CycleVisitor<'db> {
                     break;
                 }
             }
-            visit_default(self.db, owner, view.idx, self);
-            if self.cyclic {
-                break;
+            if view.idx >= supplied_args {
+                visit_default(self.db, owner, view.idx, self);
+                if self.cyclic {
+                    break;
+                }
             }
         }
         if !self.cyclic
@@ -788,7 +792,7 @@ impl<'db> CycleVisitor<'db> {
         }
         self.visiting_owners.remove(&owner);
         if !self.cyclic {
-            self.acyclic_owners.insert(owner);
+            self.acyclic_owners.insert((owner, supplied_args));
         }
     }
 }
@@ -807,7 +811,8 @@ impl<'db> Visitor<'db> for CycleVisitor<'db> {
                 self.cyclic = true;
                 return;
             };
-            self.visit_owner(GenericParamOwner::Trait(next));
+            let supplied = path.generic_args(self.db).data(self.db).len();
+            self.visit_owner(GenericParamOwner::Trait(next), supplied);
             if self.cyclic {
                 return;
             }
@@ -823,7 +828,8 @@ impl<'db> Visitor<'db> for CycleVisitor<'db> {
             resolve_type_path_definition(self.db, path, ctxt.scope())
             && let Some(owner) = cycle_check_owner(item)
         {
-            self.visit_owner(owner);
+            let supplied = path.generic_args(self.db).data(self.db).len();
+            self.visit_owner(owner, supplied);
             if self.cyclic {
                 return;
             }

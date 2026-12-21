@@ -4515,4 +4515,34 @@ type Use = App<trait Tr<3>, u8>
         diagnostic_codes("family_erased_formed_explicit_capture.fe", erased_formed),
         Vec::<String>::new()
     );
+
+    // Overridden default (Holder<u8, bool> supplies U) does not create a false
+    // cycle back to A, whereas omitting U (Holder<u8>) still keeps A's default open.
+    let overridden_ok = "\
+struct Fam<P: * -> Constraint> {}
+struct Holder<T, U = Fam<trait A>> {}
+trait A<T = Holder<u8, bool>> {}
+fn same(_ x: own Fam<trait A>) -> Fam<trait A<Holder<u8, bool>>> {
+    x
+}
+";
+    assert_eq!(
+        diagnostic_codes("family_overridden_default_no_cycle.fe", overridden_ok),
+        Vec::<String>::new()
+    );
+    let omitted_still_cyclic = "\
+struct Fam<P: * -> Constraint> {}
+struct Holder<T, U = Fam<trait A>> {}
+trait A<T = Holder<u8>> {}
+fn diff(_ x: own Fam<trait A>) -> Fam<trait A<Holder<u8>>> {
+    x
+}
+";
+    assert_eq!(
+        diagnostic_codes(
+            "family_omitted_default_still_cyclic.fe",
+            omitted_still_cyclic
+        ),
+        ["8-0000"]
+    );
 }
