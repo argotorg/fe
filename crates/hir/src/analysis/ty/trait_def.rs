@@ -11,13 +11,11 @@ use crate::{
         trait_resolution::{GoalSatisfiability, PredicateListId, Selection},
         ty_check::{BodyOwner, diag_depends_on_param_instantiation, infer_body},
     },
-    hir_def::{
-        Body, Contract, Func, GenericParamOwner, HirIngot, IdentId, ImplTrait, ModeMarker, Trait,
-    },
+    hir_def::{Body, Contract, Func, GenericParamOwner, IdentId, ImplTrait, ModeMarker, Trait},
 };
 use common::{
     indexmap::{IndexMap, IndexSet},
-    ingot::{Ingot, IngotKind},
+    ingot::IngotKind,
 };
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
@@ -40,10 +38,13 @@ use super::{
 };
 use crate::analysis::HirAnalysisDb;
 
-/// Returns [`TraitEnv`] for the given ingot.
+/// Returns [`TraitEnv`] for the given stage-indexed ingot view.
 #[salsa::tracked(cycle_initial=ingot_trait_env_cycle_initial)]
-pub(crate) fn ingot_trait_env<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> TraitEnv<'db> {
-    TraitEnv::collect(db, ingot)
+pub(crate) fn ingot_trait_env<'db>(
+    db: &'db dyn HirAnalysisDb,
+    view: crate::hir_def::IngotView<'db>,
+) -> TraitEnv<'db> {
+    TraitEnv::collect(db, view)
 }
 
 /// Returns all implementors for the given trait definition.
@@ -61,14 +62,14 @@ pub(crate) fn ingot_trait_env<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>
 #[salsa::tracked(cycle_initial = impls_for_trait_def_cycle_initial)]
 pub(crate) fn impls_for_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     trait_def: Trait<'db>,
 ) -> Vec<ImplementorId<'db>> {
-    let env = ingot_trait_env(db, ingot);
+    let env = ingot_trait_env(db, view);
     let mut out = env.impls_for_trait(db, trait_def);
 
     if is_std_evm_contract_trait_def(db, trait_def) {
-        out.extend(contract_virtual_impls(db, ingot).iter().copied());
+        out.extend(contract_virtual_impls(db, view).iter().copied());
     }
 
     out
@@ -77,7 +78,7 @@ pub(crate) fn impls_for_trait_def<'db>(
 fn impls_for_trait_def_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _ingot: Ingot<'db>,
+    _view: crate::hir_def::IngotView<'db>,
     _trait_def: Trait<'db>,
 ) -> Vec<ImplementorId<'db>> {
     Vec::new()
@@ -111,7 +112,7 @@ fn impl_self_ty_may_match<'db>(
 #[salsa::tracked]
 pub(crate) fn impls_for_trait_and_ty<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     trait_def: Trait<'db>,
     ty: Canonical<TyId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
@@ -119,7 +120,7 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
     let ty = ty.extract_identity(&mut table);
     impls_matching(
         db,
-        ingot,
+        view,
         &mut table,
         ty,
         ImplHeader::Trait(trait_def),
@@ -132,17 +133,12 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
 }
 
 /// Returns all implementors for the given trait inst, searching across a
-/// deterministic set of ingots.
-///
-/// This is used to avoid "pick an ingot" footguns where impl lookup depends on
-/// the caller's current module ingot and can miss impls that live in either:
-/// - the trait's ingot, or
-/// - the implementor type's ingot.
+/// deterministic set of stage-indexed ingot views.
 #[salsa::tracked(cycle_initial = impls_for_trait_in_ingots_cycle_initial)]
 pub(crate) fn impls_for_trait_in_ingots<'db>(
     db: &'db dyn HirAnalysisDb,
-    primary: Ingot<'db>,
-    secondary: Option<Ingot<'db>>,
+    primary: crate::hir_def::IngotView<'db>,
+    secondary: Option<crate::hir_def::IngotView<'db>>,
     trait_: Canonical<TraitInstId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
@@ -162,8 +158,8 @@ pub(crate) fn impls_for_trait_in_ingots<'db>(
 fn impls_for_trait_in_ingots_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _primary: Ingot<'db>,
-    _secondary: Option<Ingot<'db>>,
+    _primary: crate::hir_def::IngotView<'db>,
+    _secondary: Option<crate::hir_def::IngotView<'db>>,
     _trait_: Canonical<TraitInstId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     Vec::new()
@@ -185,16 +181,16 @@ fn is_std_evm_contract_trait_def<'db>(db: &'db dyn HirAnalysisDb, trait_def: Tra
 #[salsa::tracked]
 fn contract_virtual_impls<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> Vec<ImplementorId<'db>> {
-    let Some(contract_trait) = std_evm_contract_trait_def(db, ingot) else {
+    let Some(contract_trait) = std_evm_contract_trait_def(db, view) else {
         return Vec::new();
     };
 
     let init_args_ident = IdentId::new(db, "InitArgs".to_string());
 
     let mut out = Vec::new();
-    for top_mod in ingot.all_modules(db) {
+    for top_mod in view.all_modules_at(db) {
         for &contract in top_mod.all_contracts(db).iter() {
             let self_ty = TyId::contract(db, contract);
             let trait_inst = TraitInstId::new_simple(db, contract_trait, vec![self_ty]);
@@ -220,15 +216,15 @@ fn contract_virtual_impls<'db>(
 #[salsa::tracked(returns(copy))]
 fn std_evm_contract_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> Option<Trait<'db>> {
     use crate::analysis::name_resolution::resolve_path;
     use common::ingot::IngotKind;
 
-    let scope = ingot.root_mod(db).scope();
+    let scope = view.root_mod_at(db).scope();
     let assumptions = PredicateListId::empty_list(db);
 
-    let std_root = if ingot.kind(db) == IngotKind::Std {
+    let std_root = if view.ingot(db).kind(db) == IngotKind::Std {
         IdentId::make_ingot(db)
     } else {
         IdentId::new(db, "std".to_string())
@@ -260,14 +256,14 @@ pub enum ImplementorOrigin<'db> {
 fn ingot_trait_env_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> TraitEnv<'db> {
     // Return an empty trait environment when we detect a cycle
     TraitEnv {
         impls: FxHashMap::default(),
         impls_by_self: FxHashMap::default(),
         unindexed_self_impls: Vec::new(),
-        ingot,
+        view,
     }
 }
 
@@ -648,26 +644,27 @@ impl<'db> ResolvedMethodInstance<'db> {
 /// Returns all implementors for the given `ty` whose constraints are fully proven.
 pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     ty: Canonical<TyId<'db>>,
     assumptions: PredicateListId<'db>,
 ) -> Vec<ImplementorId<'db>> {
-    impls_for_ty_with_satisfied_constraints_reporting(db, ingot, ty, assumptions, || {})
+    impls_for_ty_with_satisfied_constraints_reporting(db, view, ty, assumptions, || {})
 }
 
 pub(crate) fn impls_for_ty_with_satisfied_constraints_reporting<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     ty: Canonical<TyId<'db>>,
     assumptions: PredicateListId<'db>,
     report_blocked: impl FnOnce(),
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
-    let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
+    let solve_cx =
+        TraitSolveCx::new(db, view.root_mod_at(db).scope()).with_assumptions(assumptions);
     impls_matching(
         db,
-        ingot,
+        view,
         &mut table,
         ty,
         ImplHeader::SelfTy,
@@ -692,12 +689,12 @@ enum ImplHeader<'db> {
     Trait(Trait<'db>),
 }
 
-/// The implementors in `ingot` whose header matches `ty` and `header`, and
+/// The implementors in `view` whose header matches `ty` and `header`, and
 /// that `applies` accepts, given each instantiated in `table`. Every impl
 /// lookup by header is this one: nothing is proved unless `applies` proves it.
 fn impls_matching<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     table: &mut UnificationTable<'db>,
     ty: TyId<'db>,
     header: ImplHeader<'db>,
@@ -715,7 +712,7 @@ fn impls_matching<'db>(
         ImplHeader::SelfTy => None,
         ImplHeader::Trait(trait_def) => Some(trait_def),
     };
-    let env = ingot_trait_env(db, ingot);
+    let env = ingot_trait_env(db, view);
     let mut raw_impls = match trait_def {
         Some(trait_def) => env.impls_for_trait(db, trait_def),
         None => env.impls_for_self_key(db, ty.base_ty(db)),
@@ -724,7 +721,7 @@ fn impls_matching<'db>(
     if ty.as_contract(db).is_some()
         && trait_def.is_none_or(|trait_def| is_std_evm_contract_trait_def(db, trait_def))
     {
-        raw_impls.extend(contract_virtual_impls(db, ingot).iter().copied());
+        raw_impls.extend(contract_virtual_impls(db, view).iter().copied());
     }
 
     raw_impls
@@ -758,14 +755,14 @@ fn header_unifies<'db>(
 #[salsa::tracked]
 pub(crate) fn impls_for_ty<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     ty: Canonical<TyId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
     impls_matching(
         db,
-        ingot,
+        view,
         &mut table,
         ty,
         ImplHeader::SelfTy,
@@ -882,21 +879,21 @@ pub(crate) struct TraitEnv<'db> {
     /// that must be considered for every receiver type.
     unindexed_self_impls: Vec<ImplTrait<'db>>,
 
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 }
 
 impl<'db> TraitEnv<'db> {
-    fn collect(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> Self {
+    fn collect(db: &'db dyn HirAnalysisDb, view: crate::hir_def::IngotView<'db>) -> Self {
         let mut impls: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>> = FxHashMap::default();
         let mut impls_by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>> =
             FxHashMap::default();
         let mut unindexed_self_impls = Vec::new();
 
-        for impl_map in ingot
-            .resolved_external_ingots(db)
+        for impl_map in view
+            .resolved_external_ingots_at(db)
             .iter()
             .map(|(_, external)| collect_trait_impls(db, *external))
-            .chain(std::iter::once(collect_trait_impls(db, ingot)))
+            .chain(std::iter::once(collect_trait_impls(db, view)))
         {
             // Raw collection is syntax-only. Candidate lookup performs semantic
             // lowering after this environment has been fully assembled.
@@ -919,7 +916,7 @@ impl<'db> TraitEnv<'db> {
             impls,
             impls_by_self,
             unindexed_self_impls,
-            ingot,
+            view,
         }
     }
 
@@ -1615,7 +1612,7 @@ impl<T> Foo for T where T: Marker {}
             })
             .expect("missing `Foo` trait");
 
-        let impls = impls_for_trait_def(&db, top_mod.ingot(&db), trait_);
+        let impls = impls_for_trait_def(&db, top_mod.ingot_view(&db), trait_);
         assert_eq!(impls.len(), 2);
     }
 

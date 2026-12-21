@@ -1,0 +1,144 @@
+//! DOM event and element focus bindings generated from `idl/dom_events.webidl`
+//! via capability-gated `Assets` and `webidl`.
+
+use core::asset::{Assets, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use webidl::{bind_all_pure, bind_all_wasm_externs}
+
+pub struct DomEventsBindings {}
+impl Generate for DomEventsBindings {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        bind_all_pure(open("idl/dom_events.webidl"))
+    }
+}
+
+pub struct DomEventsWasmHost {}
+impl Generate for DomEventsWasmHost {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        bind_all_wasm_externs(open("idl/dom_events.webidl"))
+    }
+}
+
+// Pure-Fe interface module (zero extern, zero unsafe)
+pub mod dom with (DomEventsBindings)
+
+// Separate flat `env` Wasm extern host import module
+pub mod dom_wasm with (DomEventsWasmHost)
+
+pub use dom::{Event, EventHost, EventTarget, EventTargetHost, HTMLElement, HTMLElementHost}
+
+/// Host-boundary Wasm adapter bridges with ingot-private handle custody.
+pub fn wasm_add_event_listener(_ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+    unsafe {
+        dom_wasm::webidl__event_target__add_event_listener(target.raw_slot(), kind, handler)
+    }
+}
+
+pub fn wasm_remove_event_listener(_ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+    unsafe {
+        dom_wasm::webidl__event_target__remove_event_listener(target.raw_slot(), kind, handler)
+    }
+}
+
+pub fn wasm_release_event_target(_ target: own EventTarget) {
+    unsafe {
+        dom_wasm::webidl__event_target__release(target.into_raw())
+    }
+}
+
+pub fn wasm_prevent_default(_ target: ref Event) {
+    unsafe {
+        dom_wasm::webidl__event__prevent_default(target.raw_slot())
+    }
+}
+
+pub fn wasm_release_event(_ target: own Event) {
+    unsafe {
+        dom_wasm::webidl__event__release(target.into_raw())
+    }
+}
+
+pub fn wasm_focus(_ target: ref HTMLElement, _ prevent_scroll: bool) {
+    unsafe {
+        dom_wasm::webidl__html_element__focus(target.raw_slot(), prevent_scroll)
+    }
+}
+
+pub fn wasm_release_html_element(_ target: own HTMLElement) {
+    unsafe {
+        dom_wasm::webidl__html_element__release(target.into_raw())
+    }
+}
+
+/// Unsafe host-boundary handle adoption and slot inspection helpers.
+pub unsafe fn adopt_event_target(_ slot: u32) -> EventTarget {
+    EventTarget::from_raw(slot)
+}
+
+pub unsafe fn adopt_event(_ slot: u32) -> Event {
+    Event::from_raw(slot)
+}
+
+pub unsafe fn adopt_html_element(_ slot: u32) -> HTMLElement {
+    HTMLElement::from_raw(slot)
+}
+
+pub unsafe fn peek_event_target_slot(_ target: ref EventTarget) -> u32 {
+    target.raw_slot()
+}
+
+pub unsafe fn take_event_target_slot(_ target: own EventTarget) -> u32 {
+    target.into_raw()
+}
+
+pub unsafe fn peek_event_slot(_ target: ref Event) -> u32 {
+    target.raw_slot()
+}
+
+pub unsafe fn take_event_slot(_ target: own Event) -> u32 {
+    target.into_raw()
+}
+
+pub unsafe fn peek_html_element_slot(_ target: ref HTMLElement) -> u32 {
+    target.raw_slot()
+}
+
+pub unsafe fn take_html_element_slot(_ target: own HTMLElement) -> u32 {
+    target.into_raw()
+}
+
+/// Target-neutral DOM workflow executing identically on Wasm and pure-Fe mock hosts.
+pub fn wire_and_focus(
+    _ target: own EventTarget,
+    _ ev: own Event,
+    _ elem: own HTMLElement,
+) -> u32 uses (t: mut EventTargetHost, e: mut EventHost, h: mut HTMLElementHost) {
+    t.add_event_listener(ref target, 1, 99)
+    e.prevent_default(ref ev)
+    h.focus(ref elem, true)
+    t.remove_event_listener(ref target, 1, 99)
+    t.release(target)
+    e.release(ev)
+    h.release(elem)
+    1
+}
+
+mod tests {
+    use super::{Event, EventTarget, HTMLElement}
+
+    #[test]
+    fn dom_handles_preserve_distinct_slots() {
+        let target = EventTarget::from_raw(10)
+        let ev = Event::from_raw(20)
+        let elem = HTMLElement::from_raw(30)
+        assert(target.raw_slot() == 10)
+        assert(ev.raw_slot() == 20)
+        assert(elem.raw_slot() == 30)
+        assert(target.into_raw() == 10)
+        assert(ev.into_raw() == 20)
+        assert(elem.into_raw() == 30)
+    }
+}

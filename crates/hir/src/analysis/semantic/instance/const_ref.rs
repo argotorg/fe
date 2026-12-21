@@ -44,8 +44,7 @@ use crate::{
         effect_resolutions_for_site,
     },
     hir_def::{
-        CallableDef, Const, Contract, Func, GenericParamOwner, HirIngot, IdentId,
-        scope_graph::ScopeId,
+        CallableDef, Const, Contract, Func, GenericParamOwner, IdentId, scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
@@ -1240,8 +1239,8 @@ fn semantic_callee_key_with_assumptions<'db>(
         // panic payload. Keep that ingot, not the module.
         impl_env
             .normalization_scope(db)
-            .ingot(db)
-            .root_mod(db)
+            .ingot_view(db)
+            .root_mod_at(db)
             .scope()
     } else if selected_impl {
         owner.scope()

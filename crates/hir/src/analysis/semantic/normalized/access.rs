@@ -126,7 +126,10 @@ impl<'db> NStatementKind<'db> {
                 NExpr::Binary { lhs, rhs, .. } => {
                     accesses.extend([lhs, rhs].map(|arg| OperationAccess::operand(db, body, *arg)));
                 }
-                NExpr::AggregateMake { fields, .. } | NExpr::EnumMake { fields, .. } => {
+                NExpr::AggregateMake { fields, .. }
+                | NExpr::EnumMake { fields, .. }
+                | NExpr::ConstructType { args: fields, .. }
+                | NExpr::ItemQuote { holes: fields, .. } => {
                     accesses.extend(
                         fields
                             .iter()

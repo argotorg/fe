@@ -1,0 +1,1537 @@
+//! Streaming Web IDL linker and Fe code generator for `core::meta::Generate`.
+//!
+//! Validates all declarations, partials, mixins, parameter lists, and
+//! cross-interface canonical import collisions (including mixins) without
+//! fixed-capacity AST arrays, then emits pure-Fe interface modules or flat
+//! `env` Wasm `extern` host import blocks.
+
+use core::meta::{Code, Item, Params, Ty, append, empty, ident_of}
+use core::option::Option
+
+use ingot::parser::{
+    DeclHeader, DeclKind, IdlType, IdlTypeKind, MemberHeader, parse_next_decl, parse_next_member,
+    parse_next_param,
+}
+use ingot::source::{
+    CH_UNDERSCORE, IdlSource, Span, canonical_import_eq, canonical_import_eq_release,
+    canonical_import_ident, fail_at, release_import_ident, snake_eq_lit, snake_eq_spans,
+    snake_ident, suffixed_ident,
+}
+
+fn spans_eq<S: IdlSource>(_ src: S, _ a: Span, _ b: Span) -> bool {
+    src.eq_range(a.start, a.end, b.start, b.end)
+}
+
+fn has_primary_interface<S: IdlSource>(_ src: S, _ name: Span) -> bool {
+    let total = src.byte_len()
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if matches_kind_interface(d.kind) && spans_eq(src, d.name, name) {
+                    return true
+                }
+                pos = d.next_pos
+            }
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+fn has_mixin<S: IdlSource>(_ src: S, _ name: Span) -> bool {
+    let total = src.byte_len()
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if matches_kind_mixin(d.kind) && spans_eq(src, d.name, name) {
+                    return true
+                }
+                pos = d.next_pos
+            }
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+fn matches_kind_interface(_ k: DeclKind) -> bool {
+    match k {
+        DeclKind::Interface => true,
+        _ => false,
+    }
+}
+
+fn matches_kind_partial(_ k: DeclKind) -> bool {
+    match k {
+        DeclKind::PartialInterface => true,
+        _ => false,
+    }
+}
+
+fn matches_kind_mixin(_ k: DeclKind) -> bool {
+    match k {
+        DeclKind::Mixin => true,
+        _ => false,
+    }
+}
+
+fn matches_kind_includes(_ k: DeclKind) -> bool {
+    match k {
+        DeclKind::Includes => true,
+        _ => false,
+    }
+}
+
+fn span_contains_underscore<S: IdlSource>(_ src: S, _ sp: Span) -> bool {
+    src.find_byte(sp.start, sp.end, CH_UNDERSCORE) < sp.end
+}
+
+fn validate_member_params<S: IdlSource>(_ src: S, _ m: MemberHeader) {
+    if m.is_attr {
+        return
+    }
+    var seen_starts: [usize; 8] = [0; 8]
+    var seen_ends: [usize; 8] = [0; 8]
+    var seen_count: usize = 0
+    var pos = m.params_start
+    var seen_opt = false
+    while true {
+        match parse_next_param(src, pos, m.params_end, seen_opt) {
+            Option::Some(p) => {
+                // Fast-path against cached parameter spans; fall back to rescan
+                // only when an operation has more than 8 parameters.
+                if seen_count < 8 {
+                    var i: usize = 0
+                    while i < seen_count {
+                        if snake_eq_spans(src, Span::new(seen_starts[i], seen_ends[i]), p.name) {
+                            fail_at(src, p.name.start, "duplicate parameter name")
+                        }
+                        i += 1
+                    }
+                    if seen_count < 8 {
+                        seen_starts[seen_count] = p.name.start
+                        seen_ends[seen_count] = p.name.end
+                    }
+                    seen_count += 1
+                } else {
+                    var qpos = m.params_start
+                    var qopt = false
+                    while qpos < pos {
+                        match parse_next_param(src, qpos, m.params_end, qopt) {
+                            Option::Some(prev) => {
+                                if snake_eq_spans(src, prev.name, p.name) {
+                                    fail_at(src, p.name.start, "duplicate parameter name")
+                                }
+                                qopt = prev.is_optional
+                                qpos = prev.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                seen_opt = p.is_optional
+                pos = p.next_pos
+            }
+            Option::None => return,
+        }
+    }
+}
+
+/// Checks `member_name` (at `member_start`) against every member in `body`
+/// occurring before `stop_before` (or the whole body if `stop_before == 0`).
+fn check_member_collision_in_body<S: IdlSource>(
+    _ src: S,
+    _ member_name: Span,
+    _ body_start: usize,
+    _ body_end: usize,
+    _ stop_before: usize,
+) {
+    var pos = body_start
+    while true {
+        match parse_next_member(src, pos, body_end) {
+            Option::Some(other) => {
+                if stop_before != 0 && other.name.start >= stop_before {
+                    return
+                }
+                if snake_eq_spans(src, member_name, other.name) {
+                    fail_at(src, member_name.start, "duplicate member name after snake_case normalization")
+                }
+                pos = other.next_pos
+            }
+            Option::None => return,
+        }
+    }
+}
+
+/// Checks every member in `[body_start, body_end)` against every member in
+/// `[other_start, other_end)`.
+fn check_body_vs_body_collisions<S: IdlSource>(
+    _ src: S,
+    _ body_start: usize,
+    _ body_end: usize,
+    _ other_start: usize,
+    _ other_end: usize,
+) {
+    var pos = body_start
+    while true {
+        match parse_next_member(src, pos, body_end) {
+            Option::Some(m) => {
+                check_member_collision_in_body(src, m.name, other_start, other_end, 0)
+                pos = m.next_pos
+            }
+            Option::None => return,
+        }
+    }
+}
+
+/// Validates every member in `[body_start, body_end)` belonging to `owner`
+/// against synthetic `release`, earlier members in the same body, and all
+/// earlier bodies attached to `owner` (primary, partials, included mixins).
+fn validate_body_for_owner<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ body_start: usize,
+    _ body_end: usize,
+    _ decl_order_limit: usize,
+) {
+    let total = src.byte_len()
+    var seen_starts: [usize; 32] = [0; 32]
+    var seen_ends: [usize; 32] = [0; 32]
+    var seen_count: usize = 0
+    var pos = body_start
+    while true {
+        match parse_next_member(src, pos, body_end) {
+            Option::Some(m) => {
+                if snake_eq_lit(src, m.name, "release") {
+                    fail_at(src, m.name.start, "member name collides with synthetic `release`")
+                }
+                validate_member_params(src, m)
+                if seen_count < 32 {
+                    var i: usize = 0
+                    while i < seen_count {
+                        if snake_eq_spans(src, Span::new(seen_starts[i], seen_ends[i]), m.name) {
+                            fail_at(
+                                src,
+                                m.name.start,
+                                "duplicate member name after snake_case normalization",
+                            )
+                        }
+                        i += 1
+                    }
+                    if seen_count < 32 {
+                        seen_starts[seen_count] = m.name.start
+                        seen_ends[seen_count] = m.name.end
+                    }
+                    seen_count += 1
+                } else {
+                    check_member_collision_in_body(src, m.name, body_start, body_end, m.name.start)
+                }
+                pos = m.next_pos
+            }
+            Option::None => break,
+        }
+    }
+
+    // Check against earlier partial/primary/mixin bodies for `owner` once per body.
+    var dpos: usize = 0
+    while dpos < decl_order_limit {
+        match parse_next_decl(src, dpos, total) {
+            Option::Some(d) => {
+                if dpos >= decl_order_limit {
+                    break
+                }
+                if (matches_kind_interface(d.kind) || matches_kind_partial(d.kind))
+                    && spans_eq(src, d.name, owner)
+                {
+                    check_body_vs_body_collisions(
+                        src,
+                        body_start,
+                        body_end,
+                        d.body_start,
+                        d.body_end,
+                    )
+                } else if matches_kind_includes(d.kind) && spans_eq(src, d.name, owner) {
+                    var mpos: usize = 0
+                    while true {
+                        match parse_next_decl(src, mpos, total) {
+                            Option::Some(md) => {
+                                if matches_kind_mixin(md.kind)
+                                    && spans_eq(src, md.name, d.mixin_name)
+                                {
+                                    check_body_vs_body_collisions(
+                                        src,
+                                        body_start,
+                                        body_end,
+                                        md.body_start,
+                                        md.body_end,
+                                    )
+                                }
+                                mpos = md.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                dpos = d.next_pos
+            }
+            Option::None => break,
+        }
+    }
+}
+
+/// Checks if any effective member of `owner2` (or `owner2`'s synthetic `release`
+/// import) has a colliding canonical import identifier with `(owner1, m1)`.
+fn check_cross_owner_member_collision<S: IdlSource>(
+    _ src: S,
+    _ owner1: Span,
+    _ m1: Span,
+    _ owner2: Span,
+) {
+    if canonical_import_eq_release(src, owner2, owner1, m1) {
+        fail_at(src, m1.start, "canonical Wasm import collision with synthetic `release`")
+    }
+    let total = src.byte_len()
+    var dpos: usize = 0
+    while true {
+        match parse_next_decl(src, dpos, total) {
+            Option::Some(d) => {
+                if (matches_kind_interface(d.kind) || matches_kind_partial(d.kind))
+                    && spans_eq(src, d.name, owner2)
+                {
+                    var mpos = d.body_start
+                    while true {
+                        match parse_next_member(src, mpos, d.body_end) {
+                            Option::Some(m2) => {
+                                if canonical_import_eq(src, owner1, m1, owner2, m2.name) {
+                                    fail_at(src, m1.start, "canonical Wasm import collision across interfaces")
+                                }
+                                mpos = m2.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                } else if matches_kind_includes(d.kind) && spans_eq(src, d.name, owner2) {
+                    var mxpos: usize = 0
+                    while true {
+                        match parse_next_decl(src, mxpos, total) {
+                            Option::Some(md) => {
+                                if matches_kind_mixin(md.kind)
+                                    && spans_eq(src, md.name, d.mixin_name)
+                                {
+                                    var mpos = md.body_start
+                                    while true {
+                                        match parse_next_member(src, mpos, md.body_end) {
+                                            Option::Some(m2) => {
+                                                if canonical_import_eq(
+                                                    src,
+                                                    owner1,
+                                                    m1,
+                                                    owner2,
+                                                    m2.name,
+                                                ) {
+                                                    fail_at(
+                                                        src,
+                                                        m1.start,
+                                                        "canonical Wasm import collision across interfaces",
+                                                    )
+                                                }
+                                                mpos = m2.next_pos
+                                            }
+                                            Option::None => break,
+                                        }
+                                    }
+                                }
+                                mxpos = md.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                dpos = d.next_pos
+            }
+            Option::None => return,
+        }
+    }
+}
+
+/// Checks if `release_owner`'s synthetic `release` import collides with any
+/// effective member of `other_owner` (including partials and included mixins).
+fn check_cross_owner_release_collision<S: IdlSource>(
+    _ src: S,
+    _ release_owner: Span,
+    _ other_owner: Span,
+) {
+    let total = src.byte_len()
+    var dpos: usize = 0
+    while true {
+        match parse_next_decl(src, dpos, total) {
+            Option::Some(d) => {
+                if (matches_kind_interface(d.kind) || matches_kind_partial(d.kind))
+                    && spans_eq(src, d.name, other_owner)
+                {
+                    var mpos = d.body_start
+                    while true {
+                        match parse_next_member(src, mpos, d.body_end) {
+                            Option::Some(m2) => {
+                                if canonical_import_eq_release(src, release_owner, other_owner, m2.name) {
+                                    fail_at(
+                                        src,
+                                        m2.name.start,
+                                        "canonical Wasm import collision with synthetic `release`",
+                                    )
+                                }
+                                mpos = m2.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                } else if matches_kind_includes(d.kind) && spans_eq(src, d.name, other_owner) {
+                    var mxpos: usize = 0
+                    while true {
+                        match parse_next_decl(src, mxpos, total) {
+                            Option::Some(md) => {
+                                if matches_kind_mixin(md.kind)
+                                    && spans_eq(src, md.name, d.mixin_name)
+                                {
+                                    var mpos = md.body_start
+                                    while true {
+                                        match parse_next_member(src, mpos, md.body_end) {
+                                            Option::Some(m2) => {
+                                                if canonical_import_eq_release(
+                                                    src,
+                                                    release_owner,
+                                                    other_owner,
+                                                    m2.name,
+                                                ) {
+                                                    fail_at(
+                                                        src,
+                                                        m2.name.start,
+                                                        "canonical Wasm import collision with synthetic `release`",
+                                                    )
+                                                }
+                                                mpos = m2.next_pos
+                                            }
+                                            Option::None => break,
+                                        }
+                                    }
+                                }
+                                mxpos = md.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                dpos = d.next_pos
+            }
+            Option::None => return,
+        }
+    }
+}
+
+/// Validates an entire Web IDL document: syntax, types, duplicates, dangling
+/// partials, missing mixins/targets, member collisions, and cross-interface
+/// canonical import collisions (including members from `includes` mixins).
+pub fn validate_document<S: IdlSource>(_ src: S) {
+    let _ = validate_document_ex(src)
+}
+
+/// Internal validation pass returning `true` when the document contains any
+/// `partial interface` or `includes` declaration.
+fn validate_document_ex<S: IdlSource>(_ src: S) -> bool {
+    let total = src.byte_len()
+    var pos: usize = 0
+    var has_extras = false
+    var any_interface_underscore = false
+    var seen_iface_starts: [usize; 64] = [0; 64]
+    var seen_iface_ends: [usize; 64] = [0; 64]
+    var seen_iface_count: usize = 0
+    var seen_mixin_starts: [usize; 32] = [0; 32]
+    var seen_mixin_ends: [usize; 32] = [0; 32]
+    var seen_mixin_count: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                // Check duplicate primary interface/mixin declarations and
+                // `snake_case` interface-name collisions, using an O(1) stack
+                // cache for the first 64 interfaces / 32 mixins and falling
+                // back to streaming rescan for larger documents.
+                if matches_kind_interface(d.kind) {
+                    if span_contains_underscore(src, d.name) {
+                        any_interface_underscore = true
+                    }
+                    if seen_iface_count < 64 {
+                        var i: usize = 0
+                        while i < seen_iface_count {
+                            let prev_span = Span::new(seen_iface_starts[i], seen_iface_ends[i])
+                            if spans_eq(src, d.name, prev_span) {
+                                fail_at(src, d.name.start, "duplicate `interface` declaration")
+                            }
+                            if snake_eq_spans(src, prev_span, d.name) {
+                                fail_at(
+                                    src,
+                                    d.name.start,
+                                    "interface name collides after snake_case normalization",
+                                )
+                            }
+                            i += 1
+                        }
+                        if seen_iface_count < 64 {
+                            seen_iface_starts[seen_iface_count] = d.name.start
+                            seen_iface_ends[seen_iface_count] = d.name.end
+                        }
+                        seen_iface_count += 1
+                    } else {
+                        var prev_pos: usize = 0
+                        while prev_pos < pos {
+                            match parse_next_decl(src, prev_pos, total) {
+                                Option::Some(prev) => {
+                                    if prev_pos >= pos {
+                                        break
+                                    }
+                                    if matches_kind_interface(prev.kind) {
+                                        if spans_eq(src, d.name, prev.name) {
+                                            fail_at(src, d.name.start, "duplicate `interface` declaration")
+                                        }
+                                        if snake_eq_spans(src, prev.name, d.name) {
+                                            fail_at(
+                                                src,
+                                                d.name.start,
+                                                "interface name collides after snake_case normalization",
+                                            )
+                                        }
+                                    }
+                                    prev_pos = prev.next_pos
+                                }
+                                Option::None => break,
+                            }
+                        }
+                    }
+                } else if matches_kind_mixin(d.kind) {
+                    if seen_mixin_count < 32 {
+                        var i: usize = 0
+                        while i < seen_mixin_count {
+                            let prev_span = Span::new(seen_mixin_starts[i], seen_mixin_ends[i])
+                            if spans_eq(src, d.name, prev_span) {
+                                fail_at(src, d.name.start, "duplicate `interface mixin` declaration")
+                            }
+                            i += 1
+                        }
+                        if seen_mixin_count < 32 {
+                            seen_mixin_starts[seen_mixin_count] = d.name.start
+                            seen_mixin_ends[seen_mixin_count] = d.name.end
+                        }
+                        seen_mixin_count += 1
+                    } else {
+                        var prev_pos: usize = 0
+                        while prev_pos < pos {
+                            match parse_next_decl(src, prev_pos, total) {
+                                Option::Some(prev) => {
+                                    if prev_pos >= pos {
+                                        break
+                                    }
+                                    if matches_kind_mixin(prev.kind)
+                                        && spans_eq(src, d.name, prev.name)
+                                    {
+                                        fail_at(src, d.name.start, "duplicate `interface mixin` declaration")
+                                    }
+                                    prev_pos = prev.next_pos
+                                }
+                                Option::None => break,
+                            }
+                        }
+                    }
+                }
+
+                // Validate dangling partials and includes targets/mixins.
+                if matches_kind_partial(d.kind) {
+                    has_extras = true
+                    if !has_primary_interface(src, d.name) {
+                        fail_at(src, d.name.start, "dangling `partial interface` with no primary declaration")
+                    }
+                }
+                if matches_kind_includes(d.kind) {
+                    has_extras = true
+                    if !has_primary_interface(src, d.name) {
+                        fail_at(src, d.name.start, "`includes` target interface is not declared")
+                    }
+                    if !has_mixin(src, d.mixin_name) {
+                        fail_at(src, d.mixin_name.start, "`includes` mixin is not declared")
+                    }
+                    // Validate mixin members against target owner's earlier members.
+                    var mxpos: usize = 0
+                    while true {
+                        match parse_next_decl(src, mxpos, total) {
+                            Option::Some(md) => {
+                                if matches_kind_mixin(md.kind)
+                                    && spans_eq(src, md.name, d.mixin_name)
+                                {
+                                    validate_body_for_owner(
+                                        src,
+                                        d.name,
+                                        md.body_start,
+                                        md.body_end,
+                                        pos,
+                                    )
+                                }
+                                mxpos = md.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                } else if matches_kind_interface(d.kind) || matches_kind_partial(d.kind) {
+                    // For a primary interface with no preceding partial/includes,
+                    // no earlier body can belong to `d.name` (duplicate primary
+                    // interface was already rejected above).
+                    let order_limit = if matches_kind_interface(d.kind) && !has_extras {
+                        0
+                    } else {
+                        pos
+                    }
+                    validate_body_for_owner(src, d.name, d.body_start, d.body_end, order_limit)
+                } else if matches_kind_mixin(d.kind) {
+                    // Still validate standalone mixin syntax and parameter rules.
+                    var mpos = d.body_start
+                    while true {
+                        match parse_next_member(src, mpos, d.body_end) {
+                            Option::Some(m) => {
+                                validate_member_params(src, m)
+                                mpos = m.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                pos = d.next_pos
+            }
+            Option::None => break,
+        }
+    }
+
+    if !any_interface_underscore {
+        return has_extras
+    }
+
+    // Cross-interface canonical import collision check (including mixins) when
+    // at least one interface name contains `_` (boundary collision possible).
+    var p1: usize = 0
+    while true {
+        match parse_next_decl(src, p1, total) {
+            Option::Some(d1) => {
+                if matches_kind_interface(d1.kind) {
+                    let o1_has_us = span_contains_underscore(src, d1.name)
+                    var p2 = d1.next_pos
+                    while true {
+                        match parse_next_decl(src, p2, total) {
+                            Option::Some(d2) => {
+                                if matches_kind_interface(d2.kind) {
+                                    if o1_has_us || span_contains_underscore(src, d2.name) {
+                                        // Check d1's synthetic `release` against every effective member of d2.
+                                        check_cross_owner_release_collision(src, d1.name, d2.name)
+                                        // Check all effective members of d1 against d2 (and d2's synthetic `release`).
+                                        var ep: usize = 0
+                                        while true {
+                                            match parse_next_decl(src, ep, total) {
+                                                Option::Some(ed) => {
+                                                    if (matches_kind_interface(ed.kind)
+                                                        || matches_kind_partial(ed.kind))
+                                                        && spans_eq(src, ed.name, d1.name)
+                                                    {
+                                                        var mp = ed.body_start
+                                                        while true {
+                                                            match parse_next_member(
+                                                                src,
+                                                                mp,
+                                                                ed.body_end,
+                                                            ) {
+                                                                Option::Some(m1) => {
+                                                                    check_cross_owner_member_collision(
+                                                                        src,
+                                                                        d1.name,
+                                                                        m1.name,
+                                                                        d2.name,
+                                                                    )
+                                                                    mp = m1.next_pos
+                                                                }
+                                                                Option::None => break,
+                                                            }
+                                                        }
+                                                    } else if matches_kind_includes(ed.kind)
+                                                        && spans_eq(src, ed.name, d1.name)
+                                                    {
+                                                        var mxp: usize = 0
+                                                        while true {
+                                                            match parse_next_decl(src, mxp, total) {
+                                                                Option::Some(md) => {
+                                                                    if matches_kind_mixin(md.kind)
+                                                                        && spans_eq(
+                                                                            src,
+                                                                            md.name,
+                                                                            ed.mixin_name,
+                                                                        )
+                                                                    {
+                                                                        var mp = md.body_start
+                                                                        while true {
+                                                                            match parse_next_member(
+                                                                                src,
+                                                                                mp,
+                                                                                md.body_end,
+                                                                            ) {
+                                                                                Option::Some(m1) => {
+                                                                                    check_cross_owner_member_collision(
+                                                                                        src,
+                                                                                        d1.name,
+                                                                                        m1.name,
+                                                                                        d2.name,
+                                                                                    )
+                                                                                    mp = m1.next_pos
+                                                                                }
+                                                                                Option::None => break,
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    mxp = md.next_pos
+                                                                }
+                                                                Option::None => break,
+                                                            }
+                                                        }
+                                                    }
+                                                    ep = ed.next_pos
+                                                }
+                                                Option::None => break,
+                                            }
+                                        }
+                                    }
+                                }
+                                p2 = d2.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                p1 = d1.next_pos
+            }
+            Option::None => break,
+        }
+    }
+    has_extras
+}
+
+fn map_simple_ty<S: IdlSource>(
+    _ src: S,
+    _ kind: IdlTypeKind,
+    _ span: Span,
+    _ is_result: bool,
+    _ abi_scalar: bool,
+    _ single_interface_mode: bool,
+    _ owner: Span,
+) -> Code<Ty> {
+    match kind {
+        IdlTypeKind::Undefined => quote type { () },
+        IdlTypeKind::Boolean => quote type { bool },
+        IdlTypeKind::Byte => quote type { i8 },
+        IdlTypeKind::Octet => quote type { u8 },
+        IdlTypeKind::Short => quote type { i16 },
+        IdlTypeKind::UnsignedShort => quote type { u16 },
+        IdlTypeKind::Long => quote type { i32 },
+        IdlTypeKind::UnsignedLong => quote type { u32 },
+        IdlTypeKind::LongLong => quote type { i64 },
+        IdlTypeKind::UnsignedLongLong => quote type { u64 },
+        IdlTypeKind::Named => {
+            if abi_scalar {
+                quote type { u32 }
+            } else {
+                let id = src.ident_from(span.start, span.end)
+                let same_mod = !single_interface_mode || spans_eq(src, span, owner)
+                if same_mod {
+                    if is_result {
+                        quote type { ${id} }
+                    } else {
+                        quote type { ref ${id} }
+                    }
+                } else if is_result {
+                    quote type { super::${id} }
+                } else {
+                    quote type { ref super::${id} }
+                }
+            }
+        }
+        IdlTypeKind::Promise => fail_at(src, span.start, "unexpected nested `Promise`"),
+    }
+}
+
+fn map_ty<S: IdlSource>(
+    _ src: S,
+    _ ty: IdlType,
+    _ is_result: bool,
+    _ abi_scalar: bool,
+    _ single_interface_mode: bool,
+    _ owner: Span,
+) -> Code<Ty> {
+    match ty.kind {
+        IdlTypeKind::Promise => {
+            if abi_scalar {
+                quote type { u32 }
+            } else {
+                let inner = map_simple_ty(
+                    src,
+                    ty.inner_kind,
+                    ty.inner_span,
+                    true,
+                    false,
+                    single_interface_mode,
+                    owner,
+                )
+                let pending_id = ident_of("Pending")
+                quote type { ${pending_id}<${inner}> }
+            }
+        }
+        _ => map_simple_ty(
+            src,
+            ty.kind,
+            ty.span,
+            is_result,
+            abi_scalar,
+            single_interface_mode,
+            owner,
+        ),
+    }
+}
+
+fn body_uses_promise<S: IdlSource>(_ src: S, _ body_start: usize, _ body_end: usize) -> bool {
+    var pos = body_start
+    while true {
+        match parse_next_member(src, pos, body_end) {
+            Option::Some(m) => {
+                match m.ret_ty.kind {
+                    IdlTypeKind::Promise => return true,
+                    _ => {}
+                }
+                pos = m.next_pos
+            }
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+fn owner_uses_promise<S: IdlSource>(_ src: S, _ owner: Span) -> bool {
+    let total = src.byte_len()
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if (matches_kind_interface(d.kind) || matches_kind_partial(d.kind))
+                    && spans_eq(src, d.name, owner)
+                    && body_uses_promise(src, d.body_start, d.body_end)
+                {
+                    return true
+                }
+                if matches_kind_includes(d.kind) && spans_eq(src, d.name, owner) {
+                    var mxp: usize = 0
+                    while true {
+                        match parse_next_decl(src, mxp, total) {
+                            Option::Some(md) => {
+                                if matches_kind_mixin(md.kind)
+                                    && spans_eq(src, md.name, d.mixin_name)
+                                    && body_uses_promise(src, md.body_start, md.body_end)
+                                {
+                                    return true
+                                }
+                                mxp = md.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                pos = d.next_pos
+            }
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+fn emit_pending_decl() -> Code<Item> {
+    quote {
+        pub struct Pending<T> {
+            ticket: u32,
+        }
+
+        impl<T> Pending<T> {
+            pub(ingot) fn from_raw(_ ticket: u32) -> Self {
+                Self { ticket }
+            }
+
+            pub(ingot) fn raw_ticket(ref self) -> u32 {
+                self.ticket
+            }
+
+            pub(ingot) fn into_raw(own self) -> u32 {
+                self.ticket
+            }
+        }
+    }
+}
+
+fn emit_pure_attr_method(
+    _ method_name: core::meta::Ident,
+    _ handle_name: core::meta::Ident,
+    _ attr_ty: Code<Ty>,
+) -> Code<Item> {
+    quote {
+        fn ${method_name}(ref self, _ target: ref ${handle_name}) -> ${attr_ty}
+    }
+}
+
+fn emit_pure_op_method(
+    _ method_name: core::meta::Ident,
+    _ handle_name: core::meta::Ident,
+    _ params: Code<Params>,
+    _ ret_ty: Code<Ty>,
+) -> Code<Item> {
+    quote {
+        fn ${method_name}(mut self, _ target: ref ${handle_name}, ${..params}) -> ${ret_ty}
+    }
+}
+
+fn emit_pure_methods_from_body<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ body_start: usize,
+    _ body_end: usize,
+    _ single_interface_mode: bool,
+) -> Code<Item> {
+    let handle_name = src.ident_from(owner.start, owner.end)
+    var methods: Code<Item> = empty<Item>()
+    var pos = body_start
+    while true {
+        match parse_next_member(src, pos, body_end) {
+            Option::Some(m) => {
+                let method_name = snake_ident(src, m.name)
+                if m.is_attr {
+                    let attr_ty = map_ty(src, m.ret_ty, false, false, single_interface_mode, owner)
+                    methods = append<Item>(
+                        methods,
+                        emit_pure_attr_method(method_name, handle_name, attr_ty),
+                    )
+                } else {
+                    var params: Code<Params> = empty<Params>()
+                    var ppos = m.params_start
+                    var seen_opt = false
+                    while true {
+                        match parse_next_param(src, ppos, m.params_end, seen_opt) {
+                            Option::Some(p) => {
+                                let pname = snake_ident(src, p.name)
+                                let pty = map_ty(
+                                    src,
+                                    p.ty,
+                                    false,
+                                    false,
+                                    single_interface_mode,
+                                    owner,
+                                )
+                                params = append<Params>(params, quote params { _ ${pname}: ${pty} })
+                                seen_opt = p.is_optional
+                                ppos = p.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                    let ret_ty = map_ty(src, m.ret_ty, true, false, single_interface_mode, owner)
+                    methods = append<Item>(
+                        methods,
+                        emit_pure_op_method(method_name, handle_name, params, ret_ty),
+                    )
+                }
+                pos = m.next_pos
+            }
+            Option::None => return methods,
+        }
+    }
+    methods
+}
+
+fn emit_pure_interface_items<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ single_interface_mode: bool,
+) -> Code<Item> {
+    let handle_name = src.ident_from(owner.start, owner.end)
+    let trait_name = suffixed_ident(src, owner, "Host")
+    let total = src.byte_len()
+    var methods: Code<Item> = empty<Item>()
+
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if (matches_kind_interface(d.kind) || matches_kind_partial(d.kind))
+                    && spans_eq(src, d.name, owner)
+                {
+                    methods = append<Item>(
+                        methods,
+                        emit_pure_methods_from_body(
+                            src,
+                            owner,
+                            d.body_start,
+                            d.body_end,
+                            single_interface_mode,
+                        ),
+                    )
+                } else if matches_kind_includes(d.kind) && spans_eq(src, d.name, owner) {
+                    var mxp: usize = 0
+                    while true {
+                        match parse_next_decl(src, mxp, total) {
+                            Option::Some(md) => {
+                                if matches_kind_mixin(md.kind)
+                                    && spans_eq(src, md.name, d.mixin_name)
+                                {
+                                    methods = append<Item>(
+                                        methods,
+                                        emit_pure_methods_from_body(
+                                            src,
+                                            owner,
+                                            md.body_start,
+                                            md.body_end,
+                                            single_interface_mode,
+                                        ),
+                                    )
+                                }
+                                mxp = md.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                pos = d.next_pos
+            }
+            Option::None => break,
+        }
+    }
+
+    methods = append<Item>(
+        methods,
+        quote {
+            fn release(mut self, _ target: own ${handle_name})
+        },
+    )
+
+    quote {
+        pub struct ${handle_name} {
+            slot: u32,
+        }
+
+        impl ${handle_name} {
+            pub(ingot) fn from_raw(_ slot: u32) -> Self {
+                Self { slot }
+            }
+
+            pub(ingot) fn raw_slot(ref self) -> u32 {
+                self.slot
+            }
+
+            pub(ingot) fn into_raw(own self) -> u32 {
+                self.slot
+            }
+        }
+
+        pub trait ${trait_name} {
+            ${methods}
+        }
+    }
+}
+
+fn emit_wasm_externs_from_body<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ body_start: usize,
+    _ body_end: usize,
+) -> Code<Item> {
+    var fns: Code<Item> = empty<Item>()
+    var pos = body_start
+    while true {
+        match parse_next_member(src, pos, body_end) {
+            Option::Some(m) => {
+                let import_name = canonical_import_ident(src, owner, m.name)
+                if m.is_attr {
+                    let attr_ty = map_ty(src, m.ret_ty, false, true, false, owner)
+                    fns = append<Item>(
+                        fns,
+                        quote {
+                            pub fn ${import_name}(_ target: u32) -> ${attr_ty}
+                        },
+                    )
+                } else {
+                    var params: Code<Params> = empty<Params>()
+                    var ppos = m.params_start
+                    var seen_opt = false
+                    while true {
+                        match parse_next_param(src, ppos, m.params_end, seen_opt) {
+                            Option::Some(p) => {
+                                let pname = snake_ident(src, p.name)
+                                let pty = map_ty(src, p.ty, false, true, false, owner)
+                                params = append<Params>(params, quote params { _ ${pname}: ${pty} })
+                                seen_opt = p.is_optional
+                                ppos = p.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                    let ret_ty = map_ty(src, m.ret_ty, true, true, false, owner)
+                    fns = append<Item>(
+                        fns,
+                        quote {
+                            pub fn ${import_name}(_ target: u32, ${..params}) -> ${ret_ty}
+                        },
+                    )
+                }
+                pos = m.next_pos
+            }
+            Option::None => return fns,
+        }
+    }
+    fns
+}
+
+fn emit_wasm_externs_for_owner<S: IdlSource>(_ src: S, _ owner: Span) -> Code<Item> {
+    let total = src.byte_len()
+    var fns: Code<Item> = empty<Item>()
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if (matches_kind_interface(d.kind) || matches_kind_partial(d.kind))
+                    && spans_eq(src, d.name, owner)
+                {
+                    fns = append<Item>(
+                        fns,
+                        emit_wasm_externs_from_body(src, owner, d.body_start, d.body_end),
+                    )
+                } else if matches_kind_includes(d.kind) && spans_eq(src, d.name, owner) {
+                    var mxp: usize = 0
+                    while true {
+                        match parse_next_decl(src, mxp, total) {
+                            Option::Some(md) => {
+                                if matches_kind_mixin(md.kind)
+                                    && spans_eq(src, md.name, d.mixin_name)
+                                {
+                                    fns = append<Item>(
+                                        fns,
+                                        emit_wasm_externs_from_body(
+                                            src,
+                                            owner,
+                                            md.body_start,
+                                            md.body_end,
+                                        ),
+                                    )
+                                }
+                                mxp = md.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                }
+                pos = d.next_pos
+            }
+            Option::None => break,
+        }
+    }
+    let rel_name = release_import_ident(src, owner)
+    append<Item>(
+        fns,
+        quote {
+            pub fn ${rel_name}(_ target: u32)
+        },
+    )
+}
+
+fn emit_and_validate_pure_methods_from_body<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ body_start: usize,
+    _ body_end: usize,
+) -> (Code<Item>, bool) {
+    let handle_name = src.ident_from(owner.start, owner.end)
+    var methods: Code<Item> = empty<Item>()
+    var uses_promise = false
+    var seen_m_starts: [usize; 32] = [0; 32]
+    var seen_m_ends: [usize; 32] = [0; 32]
+    var seen_m_last: [u8; 32] = [0; 32]
+    var seen_m_count: usize = 0
+    var pos = body_start
+    while true {
+        match parse_next_member(src, pos, body_end) {
+            Option::Some(m) => {
+                if snake_eq_lit(src, m.name, "release") {
+                    fail_at(src, m.name.start, "member name collides with synthetic `release`")
+                }
+                if seen_m_count < 32 {
+                    let mlb = src.byte_at(m.name.end - 1)
+                    let cur_mlast = if mlb >= 65 && mlb <= 90 { mlb + 32 } else { mlb }
+                    var i: usize = 0
+                    while i < seen_m_count {
+                        if seen_m_last[i] == cur_mlast
+                            && snake_eq_spans(
+                                src,
+                                Span::new(seen_m_starts[i], seen_m_ends[i]),
+                                m.name,
+                            )
+                        {
+                            fail_at(
+                                src,
+                                m.name.start,
+                                "duplicate member name after snake_case normalization",
+                            )
+                        }
+                        i += 1
+                    }
+                    if seen_m_count < 32 {
+                        seen_m_starts[seen_m_count] = m.name.start
+                        seen_m_ends[seen_m_count] = m.name.end
+                        seen_m_last[seen_m_count] = cur_mlast
+                    }
+                    seen_m_count += 1
+                } else {
+                    check_member_collision_in_body(src, m.name, body_start, body_end, m.name.start)
+                }
+
+                let method_name = snake_ident(src, m.name)
+                if m.is_attr {
+                    let attr_ty = map_ty(src, m.ret_ty, false, false, false, owner)
+                    methods = append<Item>(
+                        methods,
+                        emit_pure_attr_method(method_name, handle_name, attr_ty),
+                    )
+                } else {
+                    match m.ret_ty.kind {
+                        IdlTypeKind::Promise => {
+                            uses_promise = true
+                        }
+                        _ => {}
+                    }
+                    var params: Code<Params> = empty<Params>()
+                    var seen_p_starts: [usize; 8] = [0; 8]
+                    var seen_p_ends: [usize; 8] = [0; 8]
+                    var seen_p_last: [u8; 8] = [0; 8]
+                    var seen_p_count: usize = 0
+                    var ppos = m.params_start
+                    var seen_opt = false
+                    while true {
+                        match parse_next_param(src, ppos, m.params_end, seen_opt) {
+                            Option::Some(p) => {
+                                if seen_p_count < 8 {
+                                    let plb = src.byte_at(p.name.end - 1)
+                                    let cur_plast = if plb >= 65 && plb <= 90 { plb + 32 } else { plb }
+                                    var pi: usize = 0
+                                    while pi < seen_p_count {
+                                        if seen_p_last[pi] == cur_plast
+                                            && snake_eq_spans(
+                                                src,
+                                                Span::new(seen_p_starts[pi], seen_p_ends[pi]),
+                                                p.name,
+                                            )
+                                        {
+                                            fail_at(src, p.name.start, "duplicate parameter name")
+                                        }
+                                        pi += 1
+                                    }
+                                    if seen_p_count < 8 {
+                                        seen_p_starts[seen_p_count] = p.name.start
+                                        seen_p_ends[seen_p_count] = p.name.end
+                                        seen_p_last[seen_p_count] = cur_plast
+                                    }
+                                    seen_p_count += 1
+                                } else {
+                                    var qpos = m.params_start
+                                    var qopt = false
+                                    while qpos < ppos {
+                                        match parse_next_param(src, qpos, m.params_end, qopt) {
+                                            Option::Some(prev) => {
+                                                if snake_eq_spans(src, prev.name, p.name) {
+                                                    fail_at(
+                                                        src,
+                                                        p.name.start,
+                                                        "duplicate parameter name",
+                                                    )
+                                                }
+                                                qopt = prev.is_optional
+                                                qpos = prev.next_pos
+                                            }
+                                            Option::None => break,
+                                        }
+                                    }
+                                }
+                                let pname = snake_ident(src, p.name)
+                                let pty = map_ty(src, p.ty, false, false, false, owner)
+                                params = append<Params>(params, quote params { _ ${pname}: ${pty} })
+                                seen_opt = p.is_optional
+                                ppos = p.next_pos
+                            }
+                            Option::None => break,
+                        }
+                    }
+                    let ret_ty = map_ty(src, m.ret_ty, true, false, false, owner)
+                    methods = append<Item>(
+                        methods,
+                        emit_pure_op_method(method_name, handle_name, params, ret_ty),
+                    )
+                }
+                pos = m.next_pos
+            }
+            Option::None => return (methods, uses_promise),
+        }
+    }
+    (methods, uses_promise)
+}
+
+fn emit_pure_interface_items_direct<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ body_start: usize,
+    _ body_end: usize,
+) -> (Code<Item>, bool) {
+    let handle_name = src.ident_from(owner.start, owner.end)
+    let trait_name = suffixed_ident(src, owner, "Host")
+    let (raw_methods, uses_promise) =
+        emit_and_validate_pure_methods_from_body(src, owner, body_start, body_end)
+    let methods = append<Item>(
+        raw_methods,
+        quote {
+            fn release(mut self, _ target: own ${handle_name})
+        },
+    )
+
+    (
+        quote {
+            pub struct ${handle_name} {
+                slot: u32,
+            }
+
+            impl ${handle_name} {
+                pub(ingot) fn from_raw(_ slot: u32) -> Self {
+                    Self { slot }
+                }
+
+                pub(ingot) fn raw_slot(ref self) -> u32 {
+                    self.slot
+                }
+
+                pub(ingot) fn into_raw(own self) -> u32 {
+                    self.slot
+                }
+            }
+
+            pub trait ${trait_name} {
+                ${methods}
+            }
+        },
+        uses_promise,
+    )
+}
+
+fn emit_wasm_externs_for_owner_direct<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ body_start: usize,
+    _ body_end: usize,
+) -> Code<Item> {
+    let fns = emit_wasm_externs_from_body(src, owner, body_start, body_end)
+    let rel_name = release_import_ident(src, owner)
+    append<Item>(
+        fns,
+        quote {
+            pub fn ${rel_name}(_ target: u32)
+        },
+    )
+}
+
+/// Generates pure-Fe handle structs, `pub(ingot)` custody helpers, capability
+/// traits, and a single shared `Pending<T>` (when any operation returns
+/// `Promise<T>`) for every primary `interface` in `src`.
+pub fn bind_all_pure<S: IdlSource>(_ src: S) -> Code<Item> {
+    let total = src.byte_len()
+
+    // Single-pass fast path for documents composed solely of primary
+    // `interface` declarations without `_` in interface names. Falls back to
+    // the full multi-declaration validator/emitter on the first `partial`,
+    // `mixin`, `includes`, or underscore-containing interface name.
+    var seen_iface_starts: [usize; 64] = [0; 64]
+    var seen_iface_ends: [usize; 64] = [0; 64]
+    var seen_iface_last: [u8; 64] = [0; 64]
+    var seen_iface_count: usize = 0
+    var need_pending = false
+    var items: Code<Item> = empty<Item>()
+    var fallback = false
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if !matches_kind_interface(d.kind) || span_contains_underscore(src, d.name) {
+                    fallback = true
+                    break
+                }
+                if seen_iface_count < 64 {
+                    let lb = src.byte_at(d.name.end - 1)
+                    let cur_last = if lb >= 65 && lb <= 90 { lb + 32 } else { lb }
+                    var i: usize = 0
+                    while i < seen_iface_count {
+                        if seen_iface_last[i] == cur_last {
+                            let prev_span = Span::new(seen_iface_starts[i], seen_iface_ends[i])
+                            if spans_eq(src, d.name, prev_span) {
+                                fail_at(src, d.name.start, "duplicate `interface` declaration")
+                            }
+                            if snake_eq_spans(src, prev_span, d.name) {
+                                fail_at(
+                                    src,
+                                    d.name.start,
+                                    "interface name collides after snake_case normalization",
+                                )
+                            }
+                        }
+                        i += 1
+                    }
+                    if seen_iface_count < 64 {
+                        seen_iface_starts[seen_iface_count] = d.name.start
+                        seen_iface_ends[seen_iface_count] = d.name.end
+                        seen_iface_last[seen_iface_count] = cur_last
+                    }
+                    seen_iface_count += 1
+                } else {
+                    fallback = true
+                    break
+                }
+                let (iface_items, uses_p) =
+                    emit_pure_interface_items_direct(src, d.name, d.body_start, d.body_end)
+                if uses_p {
+                    need_pending = true
+                }
+                items = append<Item>(items, iface_items)
+                pos = d.next_pos
+            }
+            Option::None => break,
+        }
+    }
+
+    if !fallback {
+        return if need_pending {
+            append<Item>(emit_pending_decl(), items)
+        } else {
+            items
+        }
+    }
+
+    let _ = validate_document_ex(src)
+    need_pending = false
+    pos = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if matches_kind_interface(d.kind) && owner_uses_promise(src, d.name) {
+                    need_pending = true
+                    break
+                }
+                pos = d.next_pos
+            }
+            Option::None => break,
+        }
+    }
+
+    var out: Code<Item> = if need_pending {
+        emit_pending_decl()
+    } else {
+        empty<Item>()
+    }
+
+    pos = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if matches_kind_interface(d.kind) {
+                    out = append<Item>(out, emit_pure_interface_items(src, d.name, false))
+                }
+                pos = d.next_pos
+            }
+            Option::None => return out,
+        }
+    }
+    out
+}
+
+/// Generates one flat `env` Wasm `extern` block covering every primary
+/// `interface` in `src`.
+pub fn bind_all_wasm_externs<S: IdlSource>(_ src: S) -> Code<Item> {
+    let has_extras = validate_document_ex(src)
+    let total = src.byte_len()
+    var fns: Code<Item> = empty<Item>()
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if matches_kind_interface(d.kind) {
+                    let owner_fns = if has_extras {
+                        emit_wasm_externs_for_owner(src, d.name)
+                    } else {
+                        emit_wasm_externs_for_owner_direct(src, d.name, d.body_start, d.body_end)
+                    }
+                    fns = append<Item>(fns, owner_fns)
+                }
+                pos = d.next_pos
+            }
+            Option::None => break,
+        }
+    }
+    quote {
+        extern {
+            ${fns}
+        }
+    }
+}
+
+fn find_target_interface<S: IdlSource, const M: usize>(_ src: S, _ target_name: [u8; M]) -> Span {
+    let total = src.byte_len()
+    var pos: usize = 0
+    while true {
+        match parse_next_decl(src, pos, total) {
+            Option::Some(d) => {
+                if matches_kind_interface(d.kind) && src.eq_bytes(d.name.start, d.name.end, target_name) {
+                    return d.name
+                }
+                pos = d.next_pos
+            }
+            Option::None => fail_at(src, 0, "target interface not found in Web IDL document"),
+        }
+    }
+    Span::empty()
+}
+
+/// Generates pure-Fe handle and capability trait items for one named interface.
+pub fn bind_pure_interface<S: IdlSource, const M: usize>(
+    _ src: S,
+    _ target_name: [u8; M],
+) -> Code<Item> {
+    validate_document(src)
+    let owner = find_target_interface(src, target_name)
+    var out: Code<Item> = if owner_uses_promise(src, owner) {
+        emit_pending_decl()
+    } else {
+        empty<Item>()
+    }
+    append<Item>(out, emit_pure_interface_items(src, owner, true))
+}
+
+/// Generates flat `env` Wasm `extern` host imports for one named interface.
+pub fn bind_wasm_externs<S: IdlSource, const M: usize>(
+    _ src: S,
+    _ target_name: [u8; M],
+) -> Code<Item> {
+    validate_document(src)
+    let owner = find_target_interface(src, target_name)
+    let fns = emit_wasm_externs_for_owner(src, owner)
+    quote {
+        extern {
+            ${fns}
+        }
+    }
+}

@@ -1,0 +1,695 @@
+//! Format-agnostic byte source abstraction, span helpers, streaming snake_case
+//! normalization, and located compile-time diagnostics for Web IDL parsing.
+
+use core::asset::{Asset, byte_at, eq_bytes, eq_range, find_byte, ident_from, len, skip_ascii_ws}
+use core::codec::ByteSeq
+use core::marker::Copy
+use core::meta::{DiagSite, Ident, fail, ident}
+use core::num::IntDowncast
+
+pub const CH_TAB: u8 = 9
+pub const CH_LF: u8 = 10
+pub const CH_CR: u8 = 13
+pub const CH_SPACE: u8 = 32
+pub const CH_DQUOTE: u8 = 34
+pub const CH_LPAREN: u8 = 40
+pub const CH_RPAREN: u8 = 41
+pub const CH_STAR: u8 = 42
+pub const CH_PLUS: u8 = 43
+pub const CH_COMMA: u8 = 44
+pub const CH_MINUS: u8 = 45
+pub const CH_DOT: u8 = 46
+pub const CH_SLASH: u8 = 47
+pub const CH_ZERO: u8 = 48
+pub const CH_NINE: u8 = 57
+pub const CH_COLON: u8 = 58
+pub const CH_SEMI: u8 = 59
+pub const CH_LT: u8 = 60
+pub const CH_EQ: u8 = 61
+pub const CH_GT: u8 = 62
+pub const CH_QUESTION: u8 = 63
+pub const CH_UPPER_A: u8 = 65
+pub const CH_UPPER_Z: u8 = 90
+pub const CH_LBRACKET: u8 = 91
+pub const CH_BACKSLASH: u8 = 92
+pub const CH_RBRACKET: u8 = 93
+pub const CH_UNDERSCORE: u8 = 95
+pub const CH_LOWER_A: u8 = 97
+pub const CH_LOWER_Z: u8 = 122
+pub const CH_LBRACE: u8 = 123
+pub const CH_RBRACE: u8 = 125
+
+/// Half-open byte span `[start, end)` into an [`IdlSource`].
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Copy for Span {}
+
+impl Span {
+    pub fn empty() -> Self {
+        Self { start: 0, end: 0 }
+    }
+
+    pub fn new(_ start: usize, _ end: usize) -> Self {
+        Self { start, end }
+    }
+
+    pub fn len(self) -> usize {
+        if self.end >= self.start {
+            self.end - self.start
+        } else {
+            0
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+}
+
+/// Read-only byte sequence with slice-accelerated scanning for compile-time
+/// parsers. Implemented natively for [`Asset`] and generically for `[u8; N]`.
+pub trait IdlSource: ByteSeq + Copy {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident
+    fn scan_ident_end(self, _ start: usize, _ end: usize) -> usize
+    fn snake_ident_range(self, _ start: usize, _ end: usize) -> Ident
+}
+
+impl IdlSource for Asset {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize {
+        skip_ascii_ws(self, start, end)
+    }
+
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize {
+        find_byte(self, start, end, needle)
+    }
+
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool {
+        eq_bytes(self, start, end, lit)
+    }
+
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool {
+        eq_range(self, a_start, a_end, self, b_start, b_end)
+    }
+
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident {
+        ident_from(self, start, end)
+    }
+
+    fn scan_ident_end(self, _ start: usize, _ end: usize) -> usize {
+        var p = start
+        while p < end {
+            let b = byte_at(self, p)
+            if b >= 97 && b <= 122 {
+                p += 1
+            } else if b < 48 {
+                return p
+            } else if (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 {
+                p += 1
+            } else {
+                return p
+            }
+        }
+        p
+    }
+
+    fn snake_ident_range(self, _ start: usize, _ end: usize) -> Ident {
+        var i = start
+        while i < end {
+            let b = byte_at(self, i)
+            if b >= 65 && b <= 90 {
+                break
+            }
+            i += 1
+        }
+        if i == end {
+            return ident_from(self, start, end)
+        }
+        var buf: [u8; 128] = [0; 128]
+        var p: usize = 0
+        var j = start
+        while j < i {
+            buf[p] = byte_at(self, j)
+            p += 1
+            j += 1
+        }
+        var idx = i
+        while idx < end {
+            let b = byte_at(self, idx)
+            if b >= 65 && b <= 90 {
+                let lower = b + 32
+                if idx > start {
+                    let prev = byte_at(self, idx - 1)
+                    let prev_ld = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57)
+                    let next_lo = if idx + 1 < end {
+                        let nb = byte_at(self, idx + 1)
+                        nb >= 97 && nb <= 122
+                    } else {
+                        false
+                    }
+                    if prev != 95 && (prev_ld || ((prev >= 65 && prev <= 90) && next_lo)) {
+                        if p >= 128 {
+                            fail_at(self, start, "generated identifier exceeds 128-byte limit")
+                        }
+                        buf[p] = 95
+                        p += 1
+                    }
+                }
+                if p >= 128 {
+                    fail_at(self, start, "generated identifier exceeds 128-byte limit")
+                }
+                buf[p] = lower
+                p += 1
+            } else {
+                if p >= 128 {
+                    fail_at(self, start, "generated identifier exceeds 128-byte limit")
+                }
+                buf[p] = b
+                p += 1
+            }
+            idx += 1
+        }
+        ident(buf, 0, p)
+    }
+}
+
+impl<const L: usize> IdlSource for [u8; L] {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize {
+        var i: usize = start
+        while i < end {
+            let b = self[i]
+            if b != CH_SPACE && b != CH_TAB && b != CH_LF && b != CH_CR {
+                return i
+            }
+            i += 1
+        }
+        end
+    }
+
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize {
+        var i: usize = start
+        while i < end {
+            if self[i] == needle {
+                return i
+            }
+            i += 1
+        }
+        end
+    }
+
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool {
+        if end < start || end - start != N {
+            return false
+        }
+        var i: usize = 0
+        while i < N {
+            if self[start + i] != lit[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool {
+        if a_end < a_start || b_end < b_start || a_end - a_start != b_end - b_start {
+            return false
+        }
+        let n = a_end - a_start
+        var i: usize = 0
+        while i < n {
+            if self[a_start + i] != self[b_start + i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident {
+        ident(self, start, end)
+    }
+
+    fn scan_ident_end(self, _ start: usize, _ end: usize) -> usize {
+        var p = start
+        while p < end {
+            let b = self[p]
+            if b >= 97 && b <= 122 {
+                p += 1
+            } else if b < 48 {
+                return p
+            } else if (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 {
+                p += 1
+            } else {
+                return p
+            }
+        }
+        p
+    }
+
+    fn snake_ident_range(self, _ start: usize, _ end: usize) -> Ident {
+        var buf: [u8; 128] = [0; 128]
+        let len = write_snake(mut buf, 0, self, Span::new(start, end))
+        ident(buf, 0, len)
+    }
+}
+
+pub fn is_ascii_upper(_ b: u8) -> bool {
+    b >= CH_UPPER_A && b <= CH_UPPER_Z
+}
+
+pub fn is_ascii_lower(_ b: u8) -> bool {
+    b >= CH_LOWER_A && b <= CH_LOWER_Z
+}
+
+pub fn is_ascii_digit(_ b: u8) -> bool {
+    b >= CH_ZERO && b <= CH_NINE
+}
+
+pub fn is_ident_start(_ b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b) || b == CH_UNDERSCORE
+}
+
+pub fn is_ident_cont(_ b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+pub fn to_ascii_lower(_ b: u8) -> u8 {
+    if is_ascii_upper(b) {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn push_bytes<const CAP: usize, const N: usize>(
+    _ buf: mut [u8; CAP],
+    _ pos: usize,
+    _ lit: [u8; N],
+) -> usize {
+    var p = pos
+    var i: usize = 0
+    while i < N && p < CAP {
+        buf[p] = lit[i]
+        p += 1
+        i += 1
+    }
+    p
+}
+
+fn push_usize_decimal<const CAP: usize>(_ buf: mut [u8; CAP], _ pos: usize, _ val: usize) -> usize {
+    var digits: [u8; 20] = [0; 20]
+    var count: usize = 0
+    var n = val
+    if n == 0 {
+        digits[0] = CH_ZERO
+        count = 1
+    } else {
+        while n > 0 && count < 20 {
+            digits[count] = CH_ZERO + (n % 10).downcast_truncate()
+            n /= 10
+            count += 1
+        }
+    }
+    var p = pos
+    while count > 0 && p < CAP {
+        count -= 1
+        buf[p] = digits[count]
+        p += 1
+    }
+    p
+}
+
+/// Computes 1-based `(line, col)` for `offset` in `src` using `find_byte`.
+pub fn line_col<S: IdlSource>(_ src: S, _ offset: usize) -> (usize, usize) {
+    let total = src.byte_len()
+    let limit = if offset <= total { offset } else { total }
+    var line: usize = 1
+    var line_start: usize = 0
+    var pos: usize = 0
+    while pos < limit {
+        let nl = src.find_byte(pos, limit, CH_LF)
+        if nl < limit {
+            line += 1
+            line_start = nl + 1
+            pos = nl + 1
+        } else {
+            pos = limit
+        }
+    }
+    (line, (limit - line_start) + 1)
+}
+
+/// Aborts compile-time generation with a located `(line, col)` diagnostic via
+/// `core::meta::fail(DiagSite::Call, ...)`.
+pub fn fail_at<S: IdlSource, const M: usize>(_ src: S, _ offset: usize, _ text: [u8; M]) -> ! {
+    let (line, col) = line_col(src, offset)
+    var buf: [u8; 160] = [0; 160]
+    var p: usize = 0
+    p = push_bytes(mut buf, p, "webidl error at line ")
+    p = push_usize_decimal(mut buf, p, line)
+    p = push_bytes(mut buf, p, ", col ")
+    p = push_usize_decimal(mut buf, p, col)
+    p = push_bytes(mut buf, p, ": ")
+    let _ = push_bytes(mut buf, p, text)
+    fail(DiagSite::Call, buf)
+}
+
+/// Streaming next byte of `snake_case(src[span])`, avoiding temporary buffers.
+/// State is `(idx, pending_lower_byte)` where `pending_lower_byte != 0` emits
+/// the lowered uppercase character immediately after an inserted `_`.
+fn snake_next_byte<S: IdlSource>(
+    _ src: S,
+    _ span: Span,
+    _ idx: usize,
+    _ pending: u8,
+) -> (u8, usize, u8) {
+    if pending != 0 {
+        return (pending, idx, 0)
+    }
+    if idx >= span.end {
+        return (0, idx, 0)
+    }
+    let b = src.byte_at(idx)
+    if b >= CH_UPPER_A && b <= CH_UPPER_Z {
+        let lower = b + 32
+        let need_sep = if idx > span.start {
+            let prev = src.byte_at(idx - 1)
+            let prev_lower_or_digit =
+                (prev >= CH_LOWER_A && prev <= CH_LOWER_Z) || (prev >= CH_ZERO && prev <= CH_NINE)
+            let next_is_lower = if idx + 1 < span.end {
+                let nb = src.byte_at(idx + 1)
+                nb >= CH_LOWER_A && nb <= CH_LOWER_Z
+            } else {
+                false
+            }
+            prev != CH_UNDERSCORE
+                && (prev_lower_or_digit
+                    || ((prev >= CH_UPPER_A && prev <= CH_UPPER_Z) && next_is_lower))
+        } else {
+            false
+        }
+        if need_sep {
+            return (CH_UNDERSCORE, idx + 1, lower)
+        }
+        return (lower, idx + 1, 0)
+    }
+    (b, idx + 1, 0)
+}
+
+/// Compares `snake_case(src[a])` and `snake_case(src[b])` in O(1) stack space.
+pub fn snake_eq_spans<S: IdlSource>(_ src: S, _ a: Span, _ b: Span) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty()
+    }
+    // Fast-path reject on first and last bytes (snake_case preserves both
+    // endpoints up to ASCII lowercase).
+    let a_last = src.byte_at(a.end - 1)
+    let b_last = src.byte_at(b.end - 1)
+    let al_lo = if a_last >= CH_UPPER_A && a_last <= CH_UPPER_Z { a_last + 32 } else { a_last }
+    let bl_lo = if b_last >= CH_UPPER_A && b_last <= CH_UPPER_Z { b_last + 32 } else { b_last }
+    if al_lo != bl_lo {
+        return false
+    }
+    let a_first = src.byte_at(a.start)
+    let b_first = src.byte_at(b.start)
+    let af_lo = if a_first >= CH_UPPER_A && a_first <= CH_UPPER_Z { a_first + 32 } else { a_first }
+    let bf_lo = if b_first >= CH_UPPER_A && b_first <= CH_UPPER_Z { b_first + 32 } else { b_first }
+    if af_lo != bf_lo {
+        return false
+    }
+
+    var ai = a.start
+    var ap: u8 = 0
+    var bi = b.start
+    var bp: u8 = 0
+    while true {
+        let (ac, nai, nap) = snake_next_byte(src, a, ai, ap)
+        let (bc, nbi, nbp) = snake_next_byte(src, b, bi, bp)
+        if ac != bc {
+            return false
+        }
+        if ac == 0 {
+            return true
+        }
+        ai = nai
+        ap = nap
+        bi = nbi
+        bp = nbp
+    }
+    false
+}
+
+/// Compares `snake_case(src[span])` against an ASCII literal in O(1) stack space.
+pub fn snake_eq_lit<S: IdlSource, const N: usize>(_ src: S, _ span: Span, _ lit: [u8; N]) -> bool {
+    if span.is_empty() || N == 0 {
+        return span.is_empty() && N == 0
+    }
+    if span.end - span.start > N {
+        return false
+    }
+    let f = src.byte_at(span.start)
+    let f_lo = if f >= CH_UPPER_A && f <= CH_UPPER_Z { f + 32 } else { f }
+    if f_lo != lit[0] {
+        return false
+    }
+    var idx = span.start
+    var pending: u8 = 0
+    var j: usize = 0
+    while j < N {
+        let (ch, nidx, np) = snake_next_byte(src, span, idx, pending)
+        if ch != lit[j] {
+            return false
+        }
+        idx = nidx
+        pending = np
+        j += 1
+    }
+    let (tail, _, _) = snake_next_byte(src, span, idx, pending)
+    tail == 0
+}
+
+fn write_snake<S: IdlSource, const CAP: usize>(
+    _ buf: mut [u8; CAP],
+    _ pos: usize,
+    _ src: S,
+    _ span: Span,
+) -> usize {
+    var p = pos
+    var idx = span.start
+    while idx < span.end {
+        let b = src.byte_at(idx)
+        if b >= CH_UPPER_A && b <= CH_UPPER_Z {
+            let lower = b + 32
+            if idx > span.start {
+                let prev = src.byte_at(idx - 1)
+                let prev_lower_or_digit =
+                    (prev >= CH_LOWER_A && prev <= CH_LOWER_Z)
+                        || (prev >= CH_ZERO && prev <= CH_NINE)
+                let next_is_lower = if idx + 1 < span.end {
+                    let nb = src.byte_at(idx + 1)
+                    nb >= CH_LOWER_A && nb <= CH_LOWER_Z
+                } else {
+                    false
+                }
+                if prev != CH_UNDERSCORE
+                    && (prev_lower_or_digit
+                        || ((prev >= CH_UPPER_A && prev <= CH_UPPER_Z) && next_is_lower))
+                {
+                    if p >= CAP {
+                        fail_at(src, span.start, "generated identifier exceeds 128-byte limit")
+                    }
+                    buf[p] = CH_UNDERSCORE
+                    p += 1
+                }
+            }
+            if p >= CAP {
+                fail_at(src, span.start, "generated identifier exceeds 128-byte limit")
+            }
+            buf[p] = lower
+            p += 1
+        } else {
+            if p >= CAP {
+                fail_at(src, span.start, "generated identifier exceeds 128-byte limit")
+            }
+            buf[p] = b
+            p += 1
+        }
+        idx += 1
+    }
+    p
+}
+
+/// Builds a `snake_case` Fe identifier from `src[span]`.
+pub fn snake_ident<S: IdlSource>(_ src: S, _ span: Span) -> Ident {
+    src.snake_ident_range(span.start, span.end)
+}
+
+/// Builds `<src[span]><suffix>` (for example `GPUQueue` + `"Host"` -> `GPUQueueHost`).
+pub fn suffixed_ident<S: IdlSource, const N: usize>(_ src: S, _ span: Span, _ suffix: [u8; N]) -> Ident {
+    var buf: [u8; 128] = [0; 128]
+    var p: usize = 0
+    var i: usize = span.start
+    while i < span.end {
+        if p >= 128 {
+            fail_at(src, span.start, "generated identifier exceeds 128-byte limit")
+        }
+        buf[p] = src.byte_at(i)
+        p += 1
+        i += 1
+    }
+    if p + N > 128 {
+        fail_at(src, span.start, "generated identifier exceeds 128-byte limit")
+    }
+    p = push_bytes(mut buf, p, suffix)
+    ident(buf, 0, p)
+}
+
+/// Builds `webidl__<snake_owner>__<snake_member>`.
+pub fn canonical_import_ident<S: IdlSource>(_ src: S, _ owner: Span, _ member: Span) -> Ident {
+    var buf: [u8; 128] = [0; 128]
+    var p: usize = push_bytes(mut buf, 0, "webidl__")
+    p = write_snake(mut buf, p, src, owner)
+    if p + 2 > 128 {
+        fail_at(src, member.start, "generated import name exceeds 128-byte limit")
+    }
+    p = push_bytes(mut buf, p, "__")
+    p = write_snake(mut buf, p, src, member)
+    ident(buf, 0, p)
+}
+
+/// Builds `webidl__<snake_owner>__release`.
+pub fn release_import_ident<S: IdlSource>(_ src: S, _ owner: Span) -> Ident {
+    var buf: [u8; 128] = [0; 128]
+    var p: usize = push_bytes(mut buf, 0, "webidl__")
+    p = write_snake(mut buf, p, src, owner)
+    if p + 9 > 128 {
+        fail_at(src, owner.start, "generated import name exceeds 128-byte limit")
+    }
+    p = push_bytes(mut buf, p, "__release")
+    ident(buf, 0, p)
+}
+
+/// Streaming next byte of `snake(owner) + "__" + snake(member)` in O(1) stack.
+/// State is `(phase, idx, pending)`:
+/// - `phase == 0`: streaming `snake(owner)`
+/// - `phase == 1`: emitting the two `_` separator bytes (`idx` in `0..2`)
+/// - `phase == 2`: streaming `snake(member)`
+fn canonical_next_byte<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ member: Span,
+    _ phase: u8,
+    _ idx: usize,
+    _ pending: u8,
+) -> (u8, u8, usize, u8) {
+    if phase == 0 {
+        let (ch, nidx, np) = snake_next_byte(src, owner, idx, pending)
+        if ch != 0 {
+            return (ch, 0, nidx, np)
+        }
+        return (CH_UNDERSCORE, 1, 1, 0)
+    }
+    if phase == 1 {
+        if idx == 1 {
+            return (CH_UNDERSCORE, 2, member.start, 0)
+        }
+    }
+    let (ch, nidx, np) = snake_next_byte(src, member, idx, pending)
+    (ch, 2, nidx, np)
+}
+
+/// Streaming next byte of `snake(owner) + "__release"` in O(1) stack.
+fn canonical_release_next_byte<S: IdlSource>(
+    _ src: S,
+    _ owner: Span,
+    _ phase: u8,
+    _ idx: usize,
+    _ pending: u8,
+) -> (u8, u8, usize, u8) {
+    if phase == 0 {
+        let (ch, nidx, np) = snake_next_byte(src, owner, idx, pending)
+        if ch != 0 {
+            return (ch, 0, nidx, np)
+        }
+        return (CH_UNDERSCORE, 1, 1, 0)
+    }
+    let tail: [u8; 9] = "__release"
+    if idx < 9 {
+        return (tail[idx], 1, idx + 1, 0)
+    }
+    (0, 1, idx, 0)
+}
+
+/// Compares `webidl__<snake(o1)>__<snake(m1)>` against `webidl__<snake(o2)>__<snake(m2)>`
+/// in O(1) stack space without fixed-length truncation.
+pub fn canonical_import_eq<S: IdlSource>(
+    _ src: S,
+    _ o1: Span,
+    _ m1: Span,
+    _ o2: Span,
+    _ m2: Span,
+) -> bool {
+    var ph1: u8 = 0
+    var i1 = o1.start
+    var p1: u8 = 0
+    var ph2: u8 = 0
+    var i2 = o2.start
+    var p2: u8 = 0
+    while true {
+        let (c1, nph1, ni1, np1) = canonical_next_byte(src, o1, m1, ph1, i1, p1)
+        let (c2, nph2, ni2, np2) = canonical_next_byte(src, o2, m2, ph2, i2, p2)
+        if c1 != c2 {
+            return false
+        }
+        if c1 == 0 {
+            return true
+        }
+        ph1 = nph1
+        i1 = ni1
+        p1 = np1
+        ph2 = nph2
+        i2 = ni2
+        p2 = np2
+    }
+    false
+}
+
+/// Compares synthetic `webidl__<snake(release_owner)>__release` against
+/// `webidl__<snake(other_owner)>__<snake(other_member)>` in O(1) stack space.
+pub fn canonical_import_eq_release<S: IdlSource>(
+    _ src: S,
+    _ release_owner: Span,
+    _ other_owner: Span,
+    _ other_member: Span,
+) -> bool {
+    var ph1: u8 = 0
+    var i1 = release_owner.start
+    var p1: u8 = 0
+    var ph2: u8 = 0
+    var i2 = other_owner.start
+    var p2: u8 = 0
+    while true {
+        let (c1, nph1, ni1, np1) = canonical_release_next_byte(src, release_owner, ph1, i1, p1)
+        let (c2, nph2, ni2, np2) = canonical_next_byte(src, other_owner, other_member, ph2, i2, p2)
+        if c1 != c2 {
+            return false
+        }
+        if c1 == 0 {
+            return true
+        }
+        ph1 = nph1
+        i1 = ni1
+        p1 = np1
+        ph2 = nph2
+        i2 = ni2
+        p2 = np2
+    }
+    false
+}

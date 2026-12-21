@@ -918,6 +918,18 @@ impl<'db> Expr<'db> {
                 };
                 format!("with ({bindings_str}) {body_str}")
             }
+
+            Expr::ItemQuote { holes, .. } => {
+                let holes_str = holes
+                    .iter()
+                    .map(|(h, _)| {
+                        unwrap_partial_ref(h.data(db, body), "ItemQuote::hole")
+                            .pretty_print(db, body, indent)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("quote {{ /* holes: {holes_str} */ }}")
+            }
         }
     }
 }

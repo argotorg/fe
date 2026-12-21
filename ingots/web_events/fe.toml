@@ -1,0 +1,7 @@
+[ingot]
+name = "web_events"
+version = "0.1.0"
+assets = ["idl/dom_events.webidl"]
+
+[dependencies]
+webidl = { path = "../webidl" }

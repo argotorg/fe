@@ -287,6 +287,55 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
             {
                 self.normalize_trait_consts(ty)
             }
+            TyData::ConstTy(const_ty) if matches!(const_ty.data(db), ConstTyData::TyParam(..)) => {
+                let canon = crate::analysis::ty::ty_check::canonical_size_equality_const(
+                    db, self.scope, *const_ty,
+                );
+                TyId::const_ty(db, canon)
+            }
+            TyData::TypeEval(eval) => {
+                use crate::analysis::ty::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&ty| self.fold_ty(db, ty))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(ty) => TypeEvalArg::Type(self.fold_ty(db, *ty)),
+                                TypeEvalArg::Const(c) => {
+                                    let folded = self.fold_ty(db, TyId::const_ty(db, *c));
+                                    let c = match folded.data(db) {
+                                        TyData::ConstTy(c) => *c,
+                                        _ => ConstTyId::new(db, ConstTyData::Invalid(folded)),
+                                    };
+                                    TypeEvalArg::Const(c)
+                                }
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: self.fold_const_capture(db, capture),
+                    },
+                };
+                let folded_eval = TypeEvalId::new(db, data, kind, eval.profile(db));
+                if self.resolve_impls
+                    && let Some(reduced) =
+                        crate::analysis::ty::normalize::eval_type_eval(db, folded_eval)
+                {
+                    return self.fold_ty(db, reduced);
+                }
+                TyId::new(db, TyData::TypeEval(folded_eval))
+            }
             _ => ty.super_fold_with(db, self),
         }
     }
@@ -1675,7 +1724,7 @@ impl<'db> RootNormalizeStop<'db> {
 
 struct TraitResolutionContext<'db> {
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     prepared_queries: FxHashMap<Key<'db>, PreparedQuery<'db>>,
     target: Option<TargetAnswer<'db>>,
     type_depth_budget: TypeDepthBudget<'db>,
@@ -1690,7 +1739,7 @@ struct TraitResolutionContext<'db> {
 impl<'db> TraitResolutionContext<'db> {
     fn new(
         db: &'db dyn HirAnalysisDb,
-        origin_ingot: crate::Ingot<'db>,
+        origin_ingot: crate::hir_def::IngotView<'db>,
         root: SolverGoal<'db>,
         target: Option<TargetAnswer<'db>>,
     ) -> Self {
@@ -1711,7 +1760,7 @@ impl<'db> TraitResolutionContext<'db> {
 
     fn new_normalize(
         db: &'db dyn HirAnalysisDb,
-        origin_ingot: crate::Ingot<'db>,
+        origin_ingot: crate::hir_def::IngotView<'db>,
         root: SolverGoal<'db>,
         canonical_query: Canonical<NormalizeQuery<'db>>,
     ) -> Self {
@@ -1788,7 +1837,7 @@ impl<'db> TraitResolutionContext<'db> {
                 || ty.has_var(self.db)
                 || matches!(
                     ty.data(self.db),
-                    TyData::AssocTy(_) | TyData::QualifiedTy(_)
+                    TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
                 )
         })
     }
@@ -3814,7 +3863,7 @@ fn map_completion(completion: Completion<StopReason>) -> TraitSolveCompletion {
 
 pub(super) fn solve<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
 ) -> GoalSatisfiability<'db> {
     let mut root_table = PersistentUnificationTable::new(db);
@@ -3825,7 +3874,7 @@ pub(super) fn solve<'db>(
 
 fn solve_with_budget<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
     type_depth_budget: TypeDepthBudget<'db>,
     nested_depth: usize,
@@ -3912,7 +3961,7 @@ fn solve_with_budget<'db>(
 
 pub(super) fn solve_normalize<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
     let mut root_table = PersistentUnificationTable::new(db);
@@ -4047,7 +4096,7 @@ pub(super) fn solve_normalize<'db>(
 
 pub(super) fn has_solution<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
     target: Canonical<TraitInstId<'db>>,
     relation: TargetSolutionMatch,
@@ -4127,6 +4176,34 @@ pub(crate) fn ty_depth_impl<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> u
             let lhs_depth = ty_depth_impl(db, *lhs);
             let rhs_depth = ty_depth_impl(db, *rhs);
             std::cmp::max(lhs_depth, rhs_depth) + 1
+        }
+        TyData::TypeEval(eval) => {
+            let max_child = match eval.data(db) {
+                crate::analysis::ty::ty_def::TypeEvalData::Call {
+                    generic_args, args, ..
+                } => generic_args
+                    .iter()
+                    .copied()
+                    .chain(args.iter().map(|arg| match arg {
+                        crate::analysis::ty::ty_def::TypeEvalArg::Type(t) => *t,
+                        crate::analysis::ty::ty_def::TypeEvalArg::Const(c) => c.ty(db),
+                    }))
+                    .map(|arg| ty_depth_impl(db, arg))
+                    .max()
+                    .unwrap_or(0),
+                crate::analysis::ty::ty_def::TypeEvalData::Expr { capture, .. } => capture
+                    .complete(db)
+                    .map(|s| {
+                        s.values()
+                            .iter()
+                            .copied()
+                            .map(|arg| ty_depth_impl(db, arg))
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0),
+            };
+            max_child + 1
         }
     }
 }

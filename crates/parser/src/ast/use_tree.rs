@@ -56,6 +56,11 @@ ast_node! {
     SK::UsePathSegment,
 }
 impl UsePathSegment {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn kind(&self) -> Option<UsePathSegmentKind> {
         match self.syntax().first_child_or_token() {
             Some(node) => match node.kind() {
@@ -96,6 +101,11 @@ ast_node! {
     SK::UseTreeRename,
 }
 impl UseAlias {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     //// Returns `Some` if the alias is specified as an ident.
     pub fn ident(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)

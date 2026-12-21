@@ -53,7 +53,7 @@ fn contract_from_effect_site<'db>(
             Some(ItemKind::Contract(contract)) => Some(contract),
             _ => None,
         },
-        EffectParamSite::Closure(_) => None,
+        EffectParamSite::Const(_) | EffectParamSite::Closure(_) => None,
     }
 }
 
@@ -80,6 +80,13 @@ fn effect_key_path_at_site<'db>(
         } => contract
             .recv(db, recv_idx)?
             .arm(db, arm_idx)?
+            .effects(db)
+            .data(db)
+            .get(idx)?
+            .key_ty
+            .to_opt()?
+            .as_path(db),
+        EffectParamSite::Const(const_) => const_
             .effects(db)
             .data(db)
             .get(idx)?

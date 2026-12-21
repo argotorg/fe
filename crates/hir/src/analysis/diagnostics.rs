@@ -82,7 +82,9 @@ fn format_kind_mismatch<'db>(
 
 fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId<'db>) -> String {
     match ty.data(db) {
-        TyData::TyVar(_) | TyData::TyParam(_) => ty.pretty_print(db).to_string(),
+        TyData::TyVar(_) | TyData::TyParam(_) | TyData::TypeEval(_) => {
+            ty.pretty_print(db).to_string()
+        }
         TyData::AssocTy(assoc_ty) => {
             let self_ty = pretty_print_ty_for_mismatch(db, assoc_ty.trait_.self_ty(db));
             format!(
@@ -106,9 +108,11 @@ fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId
                 .scope()
                 .pretty_path(db)
                 .unwrap_or_else(|| ty.pretty_print(db).to_string()),
-            TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => {
-                ty.pretty_print(db).to_string()
-            }
+            TyBase::Prim(_)
+            | TyBase::Func(_)
+            | TyBase::Closure(_)
+            | TyBase::Shape(_)
+            | TyBase::TypeVal(_) => ty.pretty_print(db).to_string(),
             TyBase::TraitFamily(family) => family.render(db, &family_path(db, *family), &[]),
         },
         TyData::ConstTy(_) => ty.pretty_print(db).to_string(),
@@ -1341,11 +1345,13 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                     PathKind::Ident { ident, .. } => ident
                         .to_opt()
                         .map_or_else(|| segment.pretty_print(db), |id| id.data(db).to_owned()),
+                    PathKind::BoundItem { display, .. } => display.data(db).to_owned(),
                     PathKind::QualifiedType { type_, trait_ } => {
                         let ty = type_.pretty_print(db);
                         let trait_name = trait_.pretty_print(db);
                         format!("<{ty} as {trait_name}>")
                     }
+                    PathKind::TypeBase { type_ } => type_.pretty_print(db),
                 };
                 let mut labels = vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -1761,6 +1767,14 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 Severity::Error,
                 format!("`{}` is a `#[view]` type", ty.pretty_print(db)),
                 format!("a `#[view]` type cannot be {mode}"),
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::CompileTimeOnlyType { span, ty, position } => primary_diag(
+                Severity::Error,
+                format!("`{}` is a compile-time-only type", ty.pretty_print(db)),
+                format!("a compile-time-only type cannot be {position}"),
                 span.resolve(db),
                 error_code,
             ),
@@ -2950,11 +2964,34 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
 
             Self::ConstEvalNonConstCall(span) => primary_diag(
                 Severity::Error,
-                "non-const function call in const context",
-                "calls in const context must be `const fn`",
+                "unsupported call in const context",
+                "cannot be called in const context",
                 span.resolve(db),
                 error_code,
             ),
+
+            Self::ConstEvalCapabilityDenied { span, required } => {
+                let opt_in = match required {
+                    super::ty::const_check::EvalProfile::Assets => "uses (Assets)",
+                    super::ty::const_check::EvalProfile::ReflectAndAssets => {
+                        "uses (Reflect, Assets)"
+                    }
+                    _ => "uses (Reflect)",
+                };
+                primary_diag(
+                    Severity::Error,
+                    format!(
+                        "compile-time capability `{}` required",
+                        required.name()
+                    ),
+                    format!(
+                        "requires `{}` capability profile (opt in with `{opt_in}`)",
+                        required.name()
+                    ),
+                    span.resolve(db),
+                    error_code,
+                )
+            }
 
             Self::ConstEvalDivisionByZero(span) => primary_diag(
                 Severity::Error,
@@ -2979,6 +3016,44 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 span.resolve(db),
                 error_code,
             ),
+
+            Self::ConstEvalUserFail {
+                span,
+                site,
+                message,
+            } => {
+                if let Some(site_span) = site.as_ref().and_then(|s| s.resolve(db)) {
+                    let mut labels = vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: message.clone(),
+                        span: Some(site_span.clone()),
+                    }];
+                    if let Some(call_span) = span.resolve(db)
+                        && call_span != site_span
+                    {
+                        labels.push(SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "reported here".into(),
+                            span: Some(call_span),
+                        });
+                    }
+                    CompleteDiagnostic::new(
+                        Severity::Error,
+                        message.clone(),
+                        labels,
+                        vec![],
+                        error_code,
+                    )
+                } else {
+                    primary_diag(
+                        Severity::Error,
+                        message.clone(),
+                        message,
+                        span.resolve(db),
+                        error_code,
+                    )
+                }
+            }
 
             Self::ConstEvalInvalidBorrow(span) => primary_diag(
                 Severity::Error,
@@ -3479,7 +3554,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let effect = owner.effects(db).data(db).get(idx);
                 let is_labeled = effect.and_then(|e| e.name).is_some();
                 let is_contract_scoped_uses = match owner {
-                    EffectParamOwner::Contract(_) | EffectParamOwner::ImplTraitRow { .. } => false,
+                    EffectParamOwner::Const(_)
+                    | EffectParamOwner::Contract(_)
+                    | EffectParamOwner::ImplTraitRow { .. } => false,
                     EffectParamOwner::ContractInit { .. } => true,
                     EffectParamOwner::ContractRecvArm { .. } => true,
                     EffectParamOwner::Func(func) => matches!(
@@ -3556,6 +3633,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 root_ty,
             } => {
                 let root = root_ty.pretty_print(db);
+                let note = match owner {
+                    EffectParamOwner::Const(_) => format!(
+                        "a `const` item receives its effects from the compile-time root effect, `{root}`"
+                    ),
+                    _ => format!(
+                        "a test or `main` receives its effects from the target's root effect, `{root}`"
+                    ),
+                };
                 CompleteDiagnostic {
                     severity,
                     message: "unsupported entry effect".to_string(),
@@ -3567,9 +3652,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: owner.effect_param_ty_span(db, *idx).resolve(db),
                     }],
-                    notes: vec![format!(
-                        "a test or `main` receives its effects from the target's root effect, `{root}`"
-                    )],
+                    notes: vec![note],
                     error_code,
                 }
             }
@@ -4238,6 +4321,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 db,
                 fault,
                 "in the return type of this call",
+                call,
+                error_code,
+            ),
+
+            Self::CallParamTypeConstFault { call, fault } => revealed_const_fault(
+                db,
+                fault,
+                "in a parameter type of this call",
                 call,
                 error_code,
             ),
@@ -6200,7 +6291,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             BodyDiag::ConstFnEffectsNotAllowed(primary) => primary_diag(
                 severity,
                 "unsupported effects in a `const fn`",
-                "a `const fn` may only use immutable trait providers",
+                "a `const fn` may only use memory-backed effect providers",
                 primary.resolve(db),
                 error_code,
             ),
@@ -6211,11 +6302,52 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     .map_or("<unknown>", |n| n.data(db).as_str());
                 CompleteDiagnostic::new(
                     severity,
-                    "non-const call in `const fn`".to_string(),
+                    "unsupported call in `const fn`".to_string(),
                     vec![
                         SubDiagnostic::new(
                             LabelStyle::Primary,
-                            format!("`{name}` is not a `const fn`"),
+                            format!("`{name}` cannot be called in const context"),
+                            primary.resolve(db),
+                        ),
+                        SubDiagnostic::new(
+                            LabelStyle::Secondary,
+                            "callee defined here".to_string(),
+                            callee.name_span().resolve(db),
+                        ),
+                    ],
+                    vec![],
+                    error_code,
+                )
+            }
+
+            BodyDiag::ConstFnCapabilityDenied {
+                primary,
+                callee,
+                required,
+            } => {
+                let name = callee
+                    .name(db)
+                    .map_or("<unknown>", |n| n.data(db).as_str());
+                CompleteDiagnostic::new(
+                    severity,
+                    format!(
+                        "compile-time capability `{}` required",
+                        required.name()
+                    ),
+                    vec![
+                        SubDiagnostic::new(
+                            LabelStyle::Primary,
+                            format!(
+                                "`{name}` requires `{}` capability profile (opt in with `{}`)",
+                                required.name(),
+                                match required {
+                                    super::ty::const_check::EvalProfile::Assets => "uses (Assets)",
+                                    super::ty::const_check::EvalProfile::ReflectAndAssets => {
+                                        "uses (Reflect, Assets)"
+                                    }
+                                    _ => "uses (Reflect)",
+                                }
+                            ),
                             primary.resolve(db),
                         ),
                         SubDiagnostic::new(
@@ -6239,7 +6371,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     vec![
                         SubDiagnostic::new(
                             LabelStyle::Primary,
-                            format!("`{name}` needs effects other than immutable trait providers"),
+                            format!("`{name}` needs effects not supported in const context"),
                             primary.resolve(db),
                         ),
                         SubDiagnostic::new(

@@ -25,6 +25,27 @@ pub type SyntaxText = rowan::SyntaxText;
 pub type AstPtr<T> = rowan::ast::AstPtr<T>;
 pub type SyntaxNodePtr = rowan::ast::SyntaxNodePtr<FeLang>;
 
+/// A complete element of a declaration list in source order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DeclListElement<T> {
+    Element(T),
+    Spread(QuoteHole),
+}
+
+impl<T: rowan::ast::AstNode<Language = FeLang>> DeclListElement<T> {
+    pub fn cast(node: crate::SyntaxNode) -> Option<Self> {
+        use rowan::ast::AstNode;
+
+        if T::can_cast(node.kind()) {
+            T::cast(node).map(Self::Element)
+        } else {
+            QuoteHole::cast(node)
+                .filter(QuoteHole::is_spread)
+                .map(Self::Spread)
+        }
+    }
+}
+
 /// Child lookups that scan a node's green children and build a syntax node
 /// only for the one found, where `rowan::ast::support` builds one for every
 /// child it passes.

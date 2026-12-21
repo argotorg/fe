@@ -5,17 +5,20 @@ mod primitive;
 mod request;
 mod service;
 
+pub use crate::analysis::ty::const_check::EvalProfile;
 pub use canonicalize::canonicalize_semantic_consts;
 pub(crate) use canonicalize::{
     canonicalize_semantic_const_refs, canonicalize_semantic_consts_for_runtime,
 };
 pub use machine::{
     CtfeConfig, CtfeError, eval_body_owner_const, eval_body_owner_const_with_args,
-    eval_const_instance, eval_const_ref,
+    eval_body_owner_const_with_evidence, eval_body_owner_const_with_profile, eval_const_instance,
+    eval_const_instance_with_evidence, eval_const_instance_with_profile, eval_const_ref,
+    eval_derive_hook, eval_generate_hook, last_meta_hook_steps,
 };
 pub use outcome::{
-    BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome, FoldAttempt,
-    FoldMissReason,
+    BlockedInfo, ConstDemandKind, ConstDependency, EvalEvidence, EvalFailure, EvalOutcome,
+    EvalReport, FoldAttempt, FoldMissReason,
 };
 pub(crate) use primitive::{
     PrimitiveFault, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,

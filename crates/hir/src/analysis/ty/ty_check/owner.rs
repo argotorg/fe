@@ -44,6 +44,7 @@ pub enum BodyOwner<'db> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum EffectParamOwner<'db> {
     Func(Func<'db>),
+    Const(Const<'db>),
     Contract(Contract<'db>),
     ContractInit {
         contract: Contract<'db>,
@@ -66,6 +67,7 @@ impl<'db> EffectParamOwner<'db> {
     pub(crate) fn key_is_ill_formed(self, db: &'db dyn HirAnalysisDb, key_ty: TypeId<'db>) -> bool {
         let item = match self {
             Self::Func(func) => ItemKind::Func(func),
+            Self::Const(const_) => ItemKind::Const(const_),
             Self::Contract(contract)
             | Self::ContractInit { contract }
             | Self::ContractRecvArm { contract, .. } => ItemKind::Contract(contract),
@@ -77,6 +79,7 @@ impl<'db> EffectParamOwner<'db> {
     pub fn effects(self, db: &'db dyn HirAnalysisDb) -> EffectParamListId<'db> {
         match self {
             EffectParamOwner::Func(func) => func.effects(db),
+            EffectParamOwner::Const(const_) => const_.effects(db),
             EffectParamOwner::Contract(contract) => contract.effects(db),
             EffectParamOwner::ContractInit { contract } => contract.init(db).map_or_else(
                 || EffectParamListId::new(db, Vec::new()),
@@ -107,6 +110,7 @@ impl<'db> EffectParamOwner<'db> {
                 .effects()
                 .param_idx(func.effect_origin(db, idx))
                 .ty(),
+            EffectParamOwner::Const(const_) => const_.span().effects().param_idx(idx).ty(),
             EffectParamOwner::Contract(contract) => contract.span().effects().param_idx(idx).ty(),
             EffectParamOwner::ContractInit { contract } => {
                 contract.span().init_block().effects().param_idx(idx).ty()
@@ -192,7 +196,9 @@ impl<'db> BodyOwner<'db> {
     /// function's body at the mode `def` was defined at.
     pub fn closure_parent(db: &'db dyn HirAnalysisDb, def: ClosureDef<'db>) -> Option<Self> {
         let body = def.body;
-        if let Some(func) = body.containing_func(db) {
+        if let Some(func) = body.containing_func(db)
+            && func.body(db) == Some(body)
+        {
             return Some(Self::Func(func, def.mode));
         }
         match body.scope().parent_item(db)? {

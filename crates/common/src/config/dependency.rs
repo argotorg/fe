@@ -193,11 +193,11 @@ fn parse_dependency_path(
     Some(Utf8PathBuf::from(value))
 }
 
-fn has_root(value: &str) -> bool {
+pub(super) fn has_root(value: &str) -> bool {
     Utf8UnixPath::new(value).has_root() || Utf8WindowsPath::new(value).has_root()
 }
 
-fn has_url_scheme(value: &str) -> bool {
+pub(super) fn has_url_scheme(value: &str) -> bool {
     let Some((scheme, _)) = value.split_once(':') else {
         return false;
     };

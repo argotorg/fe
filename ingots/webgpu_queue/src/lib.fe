@@ -1,0 +1,197 @@
+//! WebGPU queue, command buffer, and buffer bindings generated from
+//! `idl/webgpu.webidl` via capability-gated `Assets` and `webidl`.
+
+use core::asset::{Assets, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use webidl::{bind_all_pure, bind_all_wasm_externs}
+
+pub struct WebGpuBindings {}
+impl Generate for WebGpuBindings {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        bind_all_pure(open("idl/webgpu.webidl"))
+    }
+}
+
+pub struct WebGpuWasmHost {}
+impl Generate for WebGpuWasmHost {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        bind_all_wasm_externs(open("idl/webgpu.webidl"))
+    }
+}
+
+// Pure-Fe interface module (zero extern, zero unsafe)
+pub mod webgpu with (WebGpuBindings)
+
+// Separate flat `env` Wasm extern host import module
+pub mod webgpu_wasm with (WebGpuWasmHost)
+
+pub use webgpu::{
+    GPUBuffer, GPUBufferHost, GPUCommandBuffer, GPUCommandBufferHost, GPUQueue, GPUQueueHost,
+    Pending,
+}
+
+/// Host-boundary Wasm adapter bridges with ingot-private handle custody.
+pub fn wasm_queue_submit(_ target: ref GPUQueue, _ command_buffer: ref GPUCommandBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_queue__submit(target.raw_slot(), command_buffer.raw_slot())
+    }
+}
+
+pub fn wasm_queue_release(_ target: own GPUQueue) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_queue__release(target.into_raw())
+    }
+}
+
+pub fn wasm_command_buffer_release(_ target: own GPUCommandBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_command_buffer__release(target.into_raw())
+    }
+}
+
+pub fn wasm_buffer_map_async(
+    _ target: ref GPUBuffer,
+    _ mode: u32,
+    _ offset: u64,
+    _ size: u64,
+) -> Pending<()> {
+    let ticket = unsafe {
+        webgpu_wasm::webidl__gpu_buffer__map_async(target.raw_slot(), mode, offset, size)
+    }
+    Pending<()>::from_raw(ticket)
+}
+
+pub fn wasm_buffer_unmap(_ target: ref GPUBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_buffer__unmap(target.raw_slot())
+    }
+}
+
+pub fn wasm_buffer_release(_ target: own GPUBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_buffer__release(target.into_raw())
+    }
+}
+
+/// Unsafe host-boundary handle adoption and slot inspection helpers.
+pub unsafe fn adopt_queue(_ slot: u32) -> GPUQueue {
+    GPUQueue::from_raw(slot)
+}
+
+pub unsafe fn adopt_command_buffer(_ slot: u32) -> GPUCommandBuffer {
+    GPUCommandBuffer::from_raw(slot)
+}
+
+pub unsafe fn adopt_buffer(_ slot: u32) -> GPUBuffer {
+    GPUBuffer::from_raw(slot)
+}
+
+pub unsafe fn adopt_pending(_ ticket: u32) -> Pending<()> {
+    Pending<()>::from_raw(ticket)
+}
+
+pub unsafe fn peek_queue_slot(_ target: ref GPUQueue) -> u32 {
+    target.raw_slot()
+}
+
+pub unsafe fn take_queue_slot(_ target: own GPUQueue) -> u32 {
+    target.into_raw()
+}
+
+pub unsafe fn peek_command_buffer_slot(_ target: ref GPUCommandBuffer) -> u32 {
+    target.raw_slot()
+}
+
+pub unsafe fn take_command_buffer_slot(_ target: own GPUCommandBuffer) -> u32 {
+    target.into_raw()
+}
+
+pub unsafe fn peek_buffer_slot(_ target: ref GPUBuffer) -> u32 {
+    target.raw_slot()
+}
+
+pub unsafe fn take_buffer_slot(_ target: own GPUBuffer) -> u32 {
+    target.into_raw()
+}
+
+// Serial request and completion state machine.
+pub const fn begin(_ ready: u32) -> u32 {
+    if ready == 0 || ready % 2 != 0 || ready >= 0xfffffffe {
+        0
+    } else {
+        ready + 1
+    }
+}
+
+pub struct Completion {
+    pub unmap: bool,
+    pub next: u32,
+}
+
+pub const fn complete(_ state: u32, _ ticket: u32, _ mapped: bool, _ accept: bool) -> Completion {
+    let owns = state >= 3 && state != 0xffffffff && state % 2 == 1 && state == ticket
+    let unmap = owns && mapped
+    Completion {
+        unmap,
+        next: if !owns {
+            state
+        } else if unmap && accept {
+            state + 1
+        } else {
+            0
+        },
+    }
+}
+
+/// Target-neutral client workflow executing identically on Wasm and pure-Fe mock hosts.
+pub fn issue_and_finish(
+    _ queue: ref GPUQueue,
+    _ command_buffer: own GPUCommandBuffer,
+    _ buffer: own GPUBuffer,
+    _ ready: u32,
+    _ bytes: u64,
+) -> u32 uses (q: mut GPUQueueHost, c: mut GPUCommandBufferHost, b: mut GPUBufferHost) {
+    let ticket = begin(ready)
+    if ticket == 0 {
+        c.release(command_buffer)
+        b.release(buffer)
+        return 0
+    }
+    q.submit(queue, ref command_buffer)
+    let pending = b.map_async(ref buffer, 1, 0, bytes)
+    let _ = pending.into_raw()
+    let done = complete(ticket, ticket, true, true)
+    if done.unmap {
+        b.unmap(ref buffer)
+    }
+    c.release(command_buffer)
+    b.release(buffer)
+    done.next
+}
+
+mod tests {
+    use super::{GPUBuffer, GPUCommandBuffer, GPUQueue, Pending, begin, complete}
+
+    #[test]
+    fn queue_and_buffer_handles_and_state_machine() {
+        let queue = GPUQueue::from_raw(1)
+        let cmd = GPUCommandBuffer::from_raw(3)
+        let buffer = GPUBuffer::from_raw(2)
+        let pending = Pending<()>::from_raw(7)
+        assert(queue.raw_slot() == 1)
+        assert(cmd.raw_slot() == 3)
+        assert(buffer.raw_slot() == 2)
+        assert(pending.raw_ticket() == 7)
+        let ticket = begin(2)
+        assert(ticket == 3)
+        let done = complete(ticket, ticket, true, true)
+        assert(done.unmap && done.next == 4)
+        assert(queue.into_raw() == 1)
+        assert(cmd.into_raw() == 3)
+        assert(buffer.into_raw() == 2)
+        assert(pending.into_raw() == 7)
+    }
+}
