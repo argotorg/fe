@@ -317,7 +317,8 @@ pub fn with_variant_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
 
 /// Compile-time module generator protocol for `[pub] mod name with (Provider)`.
 pub trait Generate {
-    fn generate() -> Code<Item> uses (Reflect)
+    uses E
+    fn generate() -> Code<Item> uses (Reflect, E)
 }
 
 extern {

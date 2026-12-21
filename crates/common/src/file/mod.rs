@@ -1,15 +1,27 @@
 pub mod workspace;
 
+use std::sync::Arc;
+
 use camino::Utf8PathBuf;
 use url::Url;
 pub use workspace::Workspace;
 
 use crate::{InputDb, ingot::Ingot};
 
+/// Maximum permitted byte size for a single compile-time manifest asset (1 MiB).
+pub const MAX_ASSET_BYTES: usize = 1_048_576;
+
 #[salsa::input(constructor = __new_impl)]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct File {
     pub text: String,
+}
+
+/// Salsa-tracked immutable byte array for a manifest-declared compile-time asset.
+#[salsa::input(constructor = __new_impl)]
+#[derive(Debug, PartialOrd, Ord)]
+pub struct AssetFile {
+    pub bytes: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1,9 +1,16 @@
+use std::sync::Arc;
+
 use camino::Utf8PathBuf;
 use radix_immutable::{StringPrefixView, StringTrie, Trie};
 use salsa::{Durability, Setter};
 use url::Url;
 
-use crate::{InputDb, file::File, indexmap::ArcIndexMap, stdlib::is_embedded_builtin};
+use crate::{
+    InputDb,
+    file::{AssetFile, File},
+    indexmap::ArcIndexMap,
+    stdlib::is_embedded_builtin,
+};
 
 #[derive(Debug)]
 pub enum InputIndexError {
@@ -22,12 +29,16 @@ pub struct Workspace {
     builtin_paths: ArcIndexMap<File, Url>,
     files: StringTrie<Url, File>,
     paths: ArcIndexMap<File, Url>,
+    assets: StringTrie<Url, AssetFile>,
+    asset_paths: ArcIndexMap<AssetFile, Url>,
 }
 
 #[salsa::tracked]
 impl Workspace {
     pub fn default(db: &dyn InputDb) -> Self {
         Workspace::builder(
+            Trie::new(),
+            ArcIndexMap::default(),
             Trie::new(),
             ArcIndexMap::default(),
             Trie::new(),
@@ -151,6 +162,56 @@ impl Workspace {
     /// Every file, the builtins first.
     pub fn all_files<'db>(&self, db: &'db dyn InputDb) -> impl Iterator<Item = (Url, File)> + 'db {
         self.builtin_files(db).iter().chain(self.files(db).iter())
+    }
+
+    pub fn set_asset(
+        &self,
+        db: &mut dyn InputDb,
+        url: Url,
+        asset: AssetFile,
+    ) -> Result<AssetFile, InputIndexError> {
+        if let Some(existing_url) = self.get_asset_path(db, asset)
+            && existing_url != url
+        {
+            return Err(InputIndexError::CannotReuseInput);
+        }
+
+        let assets = self.assets(db).insert(url.clone(), asset);
+        let mut asset_paths = self.asset_paths(db).clone();
+        asset_paths.insert(asset, url);
+        self.set_assets(db).to(assets);
+        self.set_asset_paths(db).to(asset_paths);
+        Ok(asset)
+    }
+
+    pub fn get_asset(&self, db: &dyn InputDb, url: &Url) -> Option<AssetFile> {
+        self.assets(db).get(url).copied()
+    }
+
+    pub fn get_asset_path(&self, db: &dyn InputDb, asset: AssetFile) -> Option<Url> {
+        self.asset_paths(db).get(&asset).cloned()
+    }
+
+    pub fn remove_asset(&self, db: &mut dyn InputDb, url: &Url) -> Option<AssetFile> {
+        let (assets, asset) = self.assets(db).remove(url);
+        let asset = asset?;
+        let mut asset_paths = self.asset_paths(db).clone();
+        asset_paths.remove(&asset);
+        self.set_assets(db).to(assets);
+        self.set_asset_paths(db).to(asset_paths);
+        Some(asset)
+    }
+
+    pub fn update_asset(&self, db: &mut dyn InputDb, url: Url, bytes: Arc<[u8]>) -> AssetFile {
+        if let Some(existing) = self.get_asset(db, &url) {
+            existing.set_bytes(db).to(bytes);
+            return existing;
+        }
+        let asset = AssetFile::builder(bytes)
+            .durability(Durability::LOW)
+            .new(db);
+        self.set_asset(db, url, asset)
+            .expect("Failed to register asset")
     }
 }
 

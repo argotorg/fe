@@ -39,8 +39,9 @@ use crate::{
             },
             const_ty::{ConstTyData, ConstTyId, ty_is_fully_ground},
             corelib::{
-                AbortIntrinsic, CtfeExternIntrinsic, MetaExternIntrinsic, NumericExternIntrinsic,
-                OverflowArithmetic, ReflectIntrinsic, concrete_usize, ctfe_extern_intrinsic_kind,
+                AbortIntrinsic, AssetIntrinsic, CtfeExternIntrinsic, MetaExternIntrinsic,
+                NumericExternIntrinsic, OverflowArithmetic, ReflectIntrinsic, concrete_usize,
+                ctfe_extern_intrinsic_kind,
             },
             evidence::EvidenceList,
             normalize::normalize_ty,
@@ -400,7 +401,7 @@ fn eval_meta_hook<'db>(
             .collect();
         let root_val = CtfeValue::Value(CtfeConstValue::struct_(compile_time_ty, fields));
         for (idx, _) in func.effects(db).data(db).iter().enumerate() {
-            if !crate::core::meta::is_core_reflect_effect_param(db, func, idx) {
+            if crate::core::meta::core_ctfe_root_effect_caps(db, func, idx).is_none() {
                 continue;
             }
             let idx = idx as u32;
@@ -423,6 +424,17 @@ fn eval_meta_hook<'db>(
         }
     }
 
+    let mut hook_caps = crate::analysis::ty::const_check::EvalCaps::REFLECT;
+    if let BodyOwner::Func(func, _) = owner
+        && func.has_effects(db)
+    {
+        for (idx, _) in func.effects(db).data(db).iter().enumerate() {
+            if let Some(caps) = crate::core::meta::core_ctfe_root_effect_caps(db, func, idx) {
+                hook_caps = hook_caps.merge(caps);
+            }
+        }
+    }
+
     let effect_subst = if providers.is_empty() {
         crate::analysis::semantic::EffectProviderSubst::empty(db)
     } else {
@@ -437,7 +449,7 @@ fn eval_meta_hook<'db>(
         EvidenceList::none(db),
     );
     let config = CtfeConfig {
-        profile: EvalProfile::Reflect,
+        profile: EvalProfile::from_caps(hook_caps),
         ..CtfeConfig::default()
     };
     let origin = SemOrigin::Body(owner);
@@ -463,6 +475,7 @@ fn eval_meta_hook<'db>(
             .eval_root_with_effects(SemanticInstance::new(db, key), Vec::new(), effects, origin)
             .into(),
     };
+    LAST_META_HOOK_STEPS.store(machine.steps, std::sync::atomic::Ordering::Relaxed);
     EvalReport {
         outcome,
         evidence: EvalEvidence {
@@ -470,6 +483,15 @@ fn eval_meta_hook<'db>(
             impl_ingots: machine.impl_ingots,
         },
     }
+}
+
+static LAST_META_HOOK_STEPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the CTFE step count recorded by the most recent `eval_derive_hook` or
+/// `eval_generate_hook` execution (diagnostic/benchmarking helper; not part of Salsa outputs).
+pub fn last_meta_hook_steps() -> usize {
+    LAST_META_HOOK_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(super) fn execute_resolved_const_computation<'db>(
@@ -631,6 +653,11 @@ struct CtfeMachine<'db, 'body> {
     /// Request site scope for `Derive` or `Generate` hooks (determines the
     /// authoritative ingot for `implements<P>` queries).
     request_scope: Option<crate::hir_def::scope_graph::ScopeId<'db>>,
+    /// Per-machine slice cache for opened Salsa `AssetFile` handles, populated
+    /// after registering the Salsa dependency via `file.bytes(self.db)`.
+    asset_cache: FxHashMap<common::file::AssetFile, std::sync::Arc<[u8]>>,
+    /// Cumulative bytes allocated into compile-time string literals from assets.
+    code_string_bytes: usize,
 }
 
 struct CtfeFrame<'db, 'body> {
@@ -720,6 +747,10 @@ enum CtfeConstKind<'db> {
         ty: TyId<'db>,
         value: crate::core::meta::MetaValue<'db>,
     },
+    Asset {
+        ty: TyId<'db>,
+        file: common::file::AssetFile,
+    },
 }
 
 #[derive(Clone)]
@@ -800,6 +831,31 @@ impl<'db> CtfeConstValue<'db> {
     fn meta(ty: TyId<'db>, value: crate::core::meta::MetaValue<'db>) -> Self {
         Self {
             kind: CtfeConstKind::Meta { ty, value },
+        }
+    }
+
+    fn asset(ty: TyId<'db>, file: common::file::AssetFile) -> Self {
+        Self {
+            kind: CtfeConstKind::Asset { ty, file },
+        }
+    }
+
+    fn contains_asset(&self) -> bool {
+        match &self.kind {
+            CtfeConstKind::Asset { .. } => true,
+            CtfeConstKind::Tuple { elems, .. } | CtfeConstKind::Array { elems, .. } => {
+                elems.iter().any(Self::contains_asset)
+            }
+            CtfeConstKind::Struct { fields, .. } | CtfeConstKind::Enum { fields, .. } => {
+                fields.iter().any(Self::contains_asset)
+            }
+            CtfeConstKind::Interned(_)
+            | CtfeConstKind::Unit
+            | CtfeConstKind::Type(_)
+            | CtfeConstKind::Bool(_)
+            | CtfeConstKind::Int { .. }
+            | CtfeConstKind::Bytes { .. }
+            | CtfeConstKind::Meta { .. } => false,
         }
     }
 
@@ -965,6 +1021,7 @@ impl<'db> CtfeConstValue<'db> {
                     value: value.clone(),
                 },
             ),
+            CtfeConstKind::Asset { ty, .. } => struct_const(db, *ty, Box::new([])),
         }
     }
 
@@ -973,7 +1030,7 @@ impl<'db> CtfeConstValue<'db> {
             CtfeConstKind::Interned(value) => sem_const_ty(db, value.value()),
             CtfeConstKind::Unit => TyId::unit(db),
             CtfeConstKind::Type(ty) => TyId::type_of_kind(db, ty.kind(db).clone()),
-            CtfeConstKind::Meta { ty, .. } => *ty,
+            CtfeConstKind::Meta { ty, .. } | CtfeConstKind::Asset { ty, .. } => *ty,
             CtfeConstKind::Bool(_) => TyId::bool(db),
             CtfeConstKind::Int { ty, .. }
             | CtfeConstKind::Bytes { ty, .. }
@@ -1296,6 +1353,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             next_scope_id: 1,
             derive_subject_delegation: None,
             request_scope: None,
+            asset_cache: FxHashMap::default(),
+            code_string_bytes: 0,
         }
     }
 
@@ -1371,6 +1430,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let CtfeValue::Value(value) = value else {
             return Err(CtfeError::InvalidBorrow { origin }.into());
         };
+        if value.contains_asset() {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "`core::asset::Asset` handle cannot escape compile-time evaluation".into(),
+            }
+            .into());
+        }
         let value = value.materialize(self.db);
         if sem_const_dependency(self.db, value).is_some() {
             return Err(EvalStop::Failed(EvalFailure::Invariant {
@@ -1486,7 +1552,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let frame_idx = self.frames.len();
         self.frames.push(CtfeFrame::new(body, frame_locals));
         let result = match self.eval_expr(frame_idx, result_ty, expr, origin) {
-            Ok(CtfeValue::Value(value)) => Ok(value.materialize(self.db)),
+            Ok(CtfeValue::Value(value)) => {
+                Self::reject_asset_escape(&value, origin)?;
+                Ok(value.materialize(self.db))
+            }
             Ok(CtfeValue::Ref(_)) => Err(CtfeError::InvalidBorrow { origin }.into()),
             Err(stop) => Err(stop),
         };
@@ -1531,6 +1600,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             )
             .and_then(|value| match value {
                 CtfeValue::Value(value) => {
+                    Self::reject_asset_escape(&value, origin)?;
                     let value = value.materialize(self.db);
                     if sem_const_dependency(self.db, value).is_some() {
                         Err(EvalStop::Failed(EvalFailure::Invariant {
@@ -1678,10 +1748,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     && site_const == const_
                 {
                     let ty = local_info.ty;
-                    if !self.config.profile.allows_reflection() {
+                    let required =
+                        requested_eval_profile_for_owner(self.db, BodyOwner::Const(const_));
+                    let granted = (!required.allows_reflection()
+                        || self.config.profile.allows_reflection())
+                        && (!required.allows_assets() || self.config.profile.allows_assets());
+                    if !granted || !self.config.profile.is_inspecting() {
                         return Err(CtfeError::CapabilityDenied {
                             origin,
-                            required: EvalProfile::Reflect,
+                            required: if required.is_inspecting() {
+                                required
+                            } else {
+                                EvalProfile::Reflect
+                            },
                         }
                         .into());
                     }
@@ -1961,22 +2040,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn run_frame(&mut self, frame_idx: usize) -> EvalResult<'db, CtfeValue<'db>> {
+        let body = self.frames[frame_idx].body;
         loop {
-            let block = self.frames[frame_idx].body.blocks[self.frames[frame_idx].current].clone();
-            for stmt in block.stmts {
+            let block = &body.blocks[self.frames[frame_idx].current];
+            for stmt in &block.stmts {
                 self.bump(stmt.origin)?;
-                self.exec_stmt(frame_idx, stmt)?;
+                self.exec_stmt(frame_idx, stmt.clone())?;
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
-            match block.terminator.kind {
+            match &block.terminator.kind {
                 STerminatorKind::Goto(bb) => self.frames[frame_idx].current = bb.index(),
                 STerminatorKind::Branch {
                     cond,
                     then_bb,
                     else_bb,
                 } => {
-                    let cond = self.load_value(frame_idx, cond, term_origin)?;
+                    let cond = self.load_value(frame_idx, *cond, term_origin)?;
                     let cond = self.expect_bool(cond, term_origin)?;
                     self.frames[frame_idx].current = if cond {
                         then_bb.index()
@@ -1990,7 +2070,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     default,
                     ..
                 } => {
-                    let value = self.load_value(frame_idx, value, term_origin)?;
+                    let value = self.load_value(frame_idx, *value, term_origin)?;
                     let tag = self.load_enum_variant(&value, term_origin)?;
                     self.frames[frame_idx].current = cases
                         .iter()
@@ -2011,13 +2091,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into());
                 }
                 STerminatorKind::Return(Some(value)) => {
-                    return Ok(self.read_operand(frame_idx, value, term_origin)?);
+                    return Ok(self.read_operand(frame_idx, *value, term_origin)?);
                 }
                 STerminatorKind::Return(None) => {
                     return Ok(CtfeValue::Value(CtfeConstValue::unit()));
                 }
                 STerminatorKind::Yield { value, resume } => {
-                    let value = self.read_operand(frame_idx, value, term_origin)?;
+                    let value = self.read_operand(frame_idx, *value, term_origin)?;
                     let frame = &mut self.frames[frame_idx];
                     frame.current = resume.index();
                     frame.suspended = true;
@@ -2252,6 +2332,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let mut open_scopes: Box<[u64]> = Box::new([]);
                 let mut materialized_holes = Vec::with_capacity(args.len());
                 for arg in args {
+                    if arg.contains_asset() {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "`core::asset::Asset` handle cannot be spliced into `quote`"
+                                .into(),
+                        }
+                        .into());
+                    }
                     let hole = arg.materialize(self.db);
                     total_nodes =
                         total_nodes.saturating_add(sem_const_code_node_count(self.db, hole));
@@ -2545,6 +2633,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             Some(CtfeExternIntrinsic::Reflect(kind)) => {
                 return self.eval_reflect_intrinsic(kind, instance, result_ty, args, origin);
+            }
+            Some(CtfeExternIntrinsic::Asset(kind)) => {
+                return self.eval_asset_intrinsic(kind, result_ty, args, origin);
             }
             Some(CtfeExternIntrinsic::Meta(kind)) => {
                 return self.eval_meta_extern_intrinsic(kind, instance, result_ty, args, origin);
@@ -3832,6 +3923,444 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn reject_asset_escape(
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        if value.contains_asset() {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "`core::asset::Asset` handle cannot escape compile-time evaluation".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn charge_scan_bytes(
+        &mut self,
+        bytes_touched: usize,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        let extra_steps = bytes_touched / 64;
+        if extra_steps > 0 {
+            self.steps = self.steps.saturating_add(extra_steps);
+            if self.steps > self.config.step_limit {
+                return Err(CtfeError::StepLimitExceeded { origin }.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn caller_asset_owner(&self) -> Option<BodyOwner<'db>> {
+        self.frames.iter().rev().find_map(|frame| {
+            let owner = frame.body.template_owner;
+            (owner.scope().ingot(self.db).kind(self.db) != common::ingot::IngotKind::Core)
+                .then_some(owner)
+        })
+    }
+
+    fn has_foreign_quote_contributor(
+        &self,
+        owner: BodyOwner<'db>,
+        caller_ingot: Ingot<'db>,
+    ) -> bool {
+        let mut cur = owner.scope().parent(self.db);
+        while let Some(scope) = cur {
+            if let crate::hir_def::scope_graph::ScopeId::Item(item) = scope {
+                match item {
+                    crate::hir_def::ItemKind::ImplTrait(impl_trait)
+                        if impl_trait.derive_request_key(self.db).is_some() =>
+                    {
+                        if impl_trait.top_mod(self.db).stage(self.db)
+                            == common::ingot::Stage::InterfaceInput
+                        {
+                            return true;
+                        }
+                        let Some(contributors) =
+                            crate::core::generation::derive_contributors(self.db, impl_trait)
+                        else {
+                            return true;
+                        };
+                        for contributor in &contributors {
+                            if self
+                                .db
+                                .workspace()
+                                .containing_ingot(self.db, contributor.quote_file.clone())
+                                != Some(caller_ingot)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    crate::hir_def::ItemKind::Mod(m)
+                        if m.generate_request_key(self.db).is_some() =>
+                    {
+                        if m.is_pending_mod(self.db) {
+                            return true;
+                        }
+                        let Some(contributors) =
+                            crate::core::generation::module_contributors(self.db, m)
+                        else {
+                            return true;
+                        };
+                        for contributor in &contributors {
+                            if self
+                                .db
+                                .workspace()
+                                .containing_ingot(self.db, contributor.quote_file.clone())
+                                != Some(caller_ingot)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cur = scope.parent(self.db);
+        }
+        false
+    }
+
+    fn verify_asset_call_stack(
+        &self,
+        caller_ingot: Ingot<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        for frame in &self.frames {
+            let owner = frame.body.template_owner;
+            let frame_ingot = owner.scope().ingot(self.db);
+            if frame_ingot.kind(self.db) == common::ingot::IngotKind::Core {
+                continue;
+            }
+            if frame_ingot != caller_ingot {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "asset access denied: foreign ingot frame on call stack cannot open the calling ingot's assets".into(),
+                }
+                .into());
+            }
+            if self.has_foreign_quote_contributor(owner, caller_ingot) {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "asset access denied: generated code contributed by a foreign ingot cannot open the consumer ingot's assets".into(),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn open_asset_for_ingot(
+        &mut self,
+        caller_ingot: Ingot<'db>,
+        path_bytes: &[u8],
+        result_ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        let path_str =
+            std::str::from_utf8(path_bytes).map_err(|_| CtfeError::InvalidOperation {
+                origin,
+                message: "asset path is not valid UTF-8".into(),
+            })?;
+        if common::config::parse_asset_path(path_str).is_none() {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!("invalid asset path `{path_str}`"),
+            }
+            .into());
+        }
+        let Some(config) = caller_ingot.config(self.db) else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!(
+                    "asset `{path_str}` cannot be opened because the calling ingot has no valid `fe.toml`"
+                ),
+            }
+            .into());
+        };
+        if !config.assets.iter().any(|entry| entry.as_str() == path_str) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!(
+                    "asset `{path_str}` is not declared in the calling ingot's `fe.toml` `assets` list"
+                ),
+            }
+            .into());
+        }
+        let Some(asset_url) = common::config::join_asset_url(caller_ingot.base(self.db), path_str)
+        else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!("failed to resolve URL for asset `{path_str}`"),
+            }
+            .into());
+        };
+        let Some(file) = self.db.workspace().get_asset(self.db, &asset_url) else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!("declared asset `{path_str}` is not loaded in workspace"),
+            }
+            .into());
+        };
+        let bytes = file.bytes(self.db).clone();
+        if bytes.len() > common::file::MAX_ASSET_BYTES {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!(
+                    "asset `{path_str}` exceeds maximum permitted size ({} bytes)",
+                    common::file::MAX_ASSET_BYTES
+                ),
+            }
+            .into());
+        }
+        self.asset_cache.insert(file, bytes);
+        Ok(CtfeConstValue::asset(result_ty, file))
+    }
+
+    fn expect_asset_file(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<common::file::AssetFile, CtfeError<'db>> {
+        match &value.kind {
+            CtfeConstKind::Asset { file, .. } => Ok(*file),
+            _ => Err(CtfeError::InvalidOperation {
+                origin,
+                message: "expected a `core::asset::Asset` handle".into(),
+            }),
+        }
+    }
+
+    fn asset_bytes(&mut self, file: common::file::AssetFile) -> std::sync::Arc<[u8]> {
+        if let Some(bytes) = self.asset_cache.get(&file) {
+            return bytes.clone();
+        }
+        let bytes = file.bytes(self.db).clone();
+        self.asset_cache.insert(file, bytes.clone());
+        bytes
+    }
+
+    fn eval_asset_intrinsic(
+        &mut self,
+        kind: AssetIntrinsic,
+        result_ty: TyId<'db>,
+        args: &[CtfeConstValue<'db>],
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        use crate::core::meta::{CodeData, CodeKind, IdentHandle, ItemCode, MetaValue};
+
+        match kind {
+            AssetIntrinsic::Open => {
+                if !self.config.profile.allows_assets() {
+                    return Err(CtfeError::CapabilityDenied {
+                        origin,
+                        required: EvalProfile::Assets,
+                    }
+                    .into());
+                }
+                let [path] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let path_bytes = self.expect_byte_array_const(path, origin)?;
+                let Some(caller_owner) = self.caller_asset_owner() else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "asset access requires a non-core calling ingot".into(),
+                    }
+                    .into());
+                };
+                let caller_ingot = caller_owner.scope().ingot(self.db);
+                self.verify_asset_call_stack(caller_ingot, origin)?;
+                self.open_asset_for_ingot(caller_ingot, &path_bytes, result_ty, origin)
+            }
+            AssetIntrinsic::Len => {
+                let [asset] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset, origin)?;
+                let bytes = self.asset_bytes(file);
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(bytes.len()),
+                ))
+            }
+            AssetIntrinsic::ByteAt => {
+                let [asset, index] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset, origin)?;
+                let index = self.expect_usize_const(index, origin)?;
+                let bytes = self.asset_bytes(file);
+                let Some(&byte) = bytes.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(byte)))
+            }
+            AssetIntrinsic::EqBytes => {
+                let [asset, start, end, needle] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset, origin)?;
+                let start = self.expect_usize_const(start, origin)?;
+                let end = self.expect_usize_const(end, origin)?;
+                let needle = self.expect_byte_array_const(needle, origin)?;
+                let bytes = self.asset_bytes(file);
+                if start > end || end > bytes.len() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let slice = &bytes[start..end];
+                if slice.len() == needle.len() {
+                    self.charge_scan_bytes(slice.len(), origin)?;
+                }
+                Ok(CtfeConstValue::bool(slice == needle.as_slice()))
+            }
+            AssetIntrinsic::EqRange | AssetIntrinsic::CmpRange => {
+                let [a, a_start, a_end, b, b_start, b_end] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let a_file = self.expect_asset_file(a, origin)?;
+                let a_start = self.expect_usize_const(a_start, origin)?;
+                let a_end = self.expect_usize_const(a_end, origin)?;
+                let b_file = self.expect_asset_file(b, origin)?;
+                let b_start = self.expect_usize_const(b_start, origin)?;
+                let b_end = self.expect_usize_const(b_end, origin)?;
+                let a_bytes = self.asset_bytes(a_file);
+                let b_bytes = self.asset_bytes(b_file);
+                if a_start > a_end
+                    || a_end > a_bytes.len()
+                    || b_start > b_end
+                    || b_end > b_bytes.len()
+                {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let lhs = &a_bytes[a_start..a_end];
+                let rhs = &b_bytes[b_start..b_end];
+                self.charge_scan_bytes(lhs.len().min(rhs.len()), origin)?;
+                if matches!(kind, AssetIntrinsic::EqRange) {
+                    Ok(CtfeConstValue::bool(lhs == rhs))
+                } else {
+                    let ord: i8 = match lhs.cmp(rhs) {
+                        std::cmp::Ordering::Less => -1,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    };
+                    Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(ord)))
+                }
+            }
+            AssetIntrinsic::FindByte => {
+                let [asset, start, end, needle] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset, origin)?;
+                let start = self.expect_usize_const(start, origin)?;
+                let end = self.expect_usize_const(end, origin)?;
+                let needle = u8::try_from(self.expect_usize_const(needle, origin)?)
+                    .map_err(|_| CtfeError::OutOfBounds { origin })?;
+                let bytes = self.asset_bytes(file);
+                if start > end || end > bytes.len() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let offset = bytes[start..end].iter().position(|&b| b == needle);
+                let touched = offset.map_or(end - start, |pos| pos + 1);
+                self.charge_scan_bytes(touched, origin)?;
+                let found = offset.map_or(end, |pos| start + pos);
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(found)))
+            }
+            AssetIntrinsic::SkipAsciiWs => {
+                let [asset, start, end] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset, origin)?;
+                let start = self.expect_usize_const(start, origin)?;
+                let end = self.expect_usize_const(end, origin)?;
+                let bytes = self.asset_bytes(file);
+                if start > end || end > bytes.len() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let offset = bytes[start..end]
+                    .iter()
+                    .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+                let touched = offset.map_or(end - start, |pos| pos + 1);
+                self.charge_scan_bytes(touched, origin)?;
+                let next = offset.map_or(end, |pos| start + pos);
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(next)))
+            }
+            AssetIntrinsic::IdentFrom => {
+                let [asset, start, end] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset, origin)?;
+                let start = self.expect_usize_const(start, origin)?;
+                let end = self.expect_usize_const(end, origin)?;
+                let bytes = self.asset_bytes(file);
+                if start > end || end > bytes.len() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                self.charge_scan_bytes(end - start, origin)?;
+                let text = std::str::from_utf8(&bytes[start..end]).map_err(|_| {
+                    CtfeError::InvalidOperation {
+                        origin,
+                        message: "identifier bytes are not valid UTF-8".into(),
+                    }
+                })?;
+                if !parser::lexer::is_identifier(text) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: format!("`{text}` is not a valid Fe identifier"),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: text.to_string(),
+                    }),
+                ))
+            }
+            AssetIntrinsic::StringLitFrom => {
+                const MAX_CODE_STRING_BYTES: usize = 4 * 1024 * 1024;
+                let [asset, start, end] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset, origin)?;
+                let start = self.expect_usize_const(start, origin)?;
+                let end = self.expect_usize_const(end, origin)?;
+                let bytes = self.asset_bytes(file);
+                if start > end || end > bytes.len() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let slice_len = end - start;
+                self.charge_scan_bytes(slice_len, origin)?;
+                let new_total = self.code_string_bytes.saturating_add(slice_len);
+                if new_total > MAX_CODE_STRING_BYTES {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: format!(
+                            "cumulative compile-time string literal size exceeds limit ({MAX_CODE_STRING_BYTES} bytes)"
+                        ),
+                    }
+                    .into());
+                }
+                self.code_string_bytes = new_total;
+                let text = std::str::from_utf8(&bytes[start..end]).map_err(|_| {
+                    CtfeError::InvalidOperation {
+                        origin,
+                        message: "string literal bytes are not valid UTF-8".into(),
+                    }
+                })?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Code(ItemCode::leaf(
+                        CodeKind::Expr,
+                        CodeData::StringLiteral(text.to_string()),
+                    )),
+                ))
+            }
+        }
+    }
+
     fn eval_meta_extern_intrinsic(
         &mut self,
         kind: MetaExternIntrinsic,
@@ -3904,6 +4433,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         origin,
                         message: "`fail` message bytes are not valid UTF-8".into(),
                     })?
+                    .trim_end_matches('\0')
                     .to_string();
                 let call_site = self.resolve_user_call_site(origin);
                 let site = self.resolve_diag_site(site_arg, call_site.clone(), origin)?;
@@ -4633,7 +5163,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 | CtfeConstKind::Type(_)
                 | CtfeConstKind::Bool(_)
                 | CtfeConstKind::Int { .. }
-                | CtfeConstKind::Bytes { .. } => {}
+                | CtfeConstKind::Bytes { .. }
+                | CtfeConstKind::Asset { .. } => {}
             }
         }
         false
@@ -6020,6 +6551,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 CompBinOp::GtEq => lhs >= rhs,
             }
         } else {
+            if lhs.contains_asset() || rhs.contains_asset() {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "cannot compare `core::asset::Asset` handles".into(),
+                });
+            }
             match op {
                 CompBinOp::Eq => {
                     sem_const_eq(self.db, lhs.materialize(self.db), rhs.materialize(self.db))
@@ -6156,6 +6693,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     let arg_ty = match arg.kind {
                         CtfeConstKind::Type(ty) => ty,
                         _ => {
+                            Self::reject_asset_escape(&arg, origin)?;
                             let sem_const = arg.materialize(self.db);
                             let verified =
                                 VerifiedConstValueId::from_complete_execution(self.db, sem_const)

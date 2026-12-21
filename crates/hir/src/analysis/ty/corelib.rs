@@ -365,6 +365,20 @@ pub(crate) enum MetaExternIntrinsic {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum AssetIntrinsic {
+    Open,
+    Len,
+    ByteAt,
+    EqBytes,
+    EqRange,
+    CmpRange,
+    FindByte,
+    SkipAsciiWs,
+    IdentFrom,
+    StringLitFrom,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum CtfeExternIntrinsic {
     SizeOf,
     StorageSlots,
@@ -378,6 +392,7 @@ pub(crate) enum CtfeExternIntrinsic {
     TrailingZeros,
     Abort(AbortIntrinsic),
     Reflect(ReflectIntrinsic),
+    Asset(AssetIntrinsic),
     Meta(MetaExternIntrinsic),
 }
 
@@ -436,6 +451,26 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Bitcast)
     } else if lib_func_matches(db, func, "core::reflect::__reflect_type_eq") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TypeEq))
+    } else if lib_func_matches(db, func, "core::asset::__asset_open") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::Open))
+    } else if lib_func_matches(db, func, "core::asset::__asset_len") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::Len))
+    } else if lib_func_matches(db, func, "core::asset::__asset_byte_at") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::ByteAt))
+    } else if lib_func_matches(db, func, "core::asset::__asset_eq_bytes") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::EqBytes))
+    } else if lib_func_matches(db, func, "core::asset::__asset_eq_range") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::EqRange))
+    } else if lib_func_matches(db, func, "core::asset::__asset_cmp_range") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::CmpRange))
+    } else if lib_func_matches(db, func, "core::asset::__asset_find_byte") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::FindByte))
+    } else if lib_func_matches(db, func, "core::asset::__asset_skip_ascii_ws") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::SkipAsciiWs))
+    } else if lib_func_matches(db, func, "core::asset::__asset_ident_from") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::IdentFrom))
+    } else if lib_func_matches(db, func, "core::asset::__asset_string_lit_from") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::StringLitFrom))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_size_of") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::SizeOf))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_of") {

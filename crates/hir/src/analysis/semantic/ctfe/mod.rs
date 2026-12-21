@@ -14,7 +14,7 @@ pub use machine::{
     CtfeConfig, CtfeError, eval_body_owner_const, eval_body_owner_const_with_args,
     eval_body_owner_const_with_evidence, eval_body_owner_const_with_profile, eval_const_instance,
     eval_const_instance_with_evidence, eval_const_instance_with_profile, eval_const_ref,
-    eval_derive_hook, eval_generate_hook,
+    eval_derive_hook, eval_generate_hook, last_meta_hook_steps,
 };
 pub use outcome::{
     BlockedInfo, ConstDemandKind, ConstDependency, EvalEvidence, EvalFailure, EvalOutcome,

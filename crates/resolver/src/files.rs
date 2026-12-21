@@ -1,8 +1,10 @@
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
+use common::file::MAX_ASSET_BYTES;
 use common::paths::{file_url_to_utf8_path, glob_pattern};
 use glob::glob;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{fmt, fs};
 use url::Url;
 
@@ -161,6 +163,96 @@ pub fn read_file_text(path: &Path) -> Result<String, io::Error> {
 
 pub fn path_exists(path: &Path) -> bool {
     fs::metadata(path).is_ok()
+}
+
+/// Errors encountered when loading a manifest-declared compile-time asset from disk.
+#[derive(Debug)]
+pub enum AssetReadError {
+    InvalidIngotRoot,
+    NotFound,
+    SymlinkRefused,
+    OutsideIngotRoot,
+    NotRegularFile,
+    TooLarge { size: usize, max: usize },
+    Io(io::Error),
+}
+
+impl fmt::Display for AssetReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidIngotRoot => write!(f, "ingot root URL is not a local filesystem path"),
+            Self::NotFound => write!(f, "asset file does not exist"),
+            Self::SymlinkRefused => write!(f, "symlinks are not permitted in asset paths"),
+            Self::OutsideIngotRoot => write!(f, "asset resolves outside the ingot root directory"),
+            Self::NotRegularFile => write!(f, "asset path is not a regular file"),
+            Self::TooLarge { size, max } => {
+                write!(f, "asset size ({size} bytes) exceeds limit ({max} bytes)")
+            }
+            Self::Io(err) => write!(f, "IO error reading asset: {err}"),
+        }
+    }
+}
+
+/// Reads a manifest-declared asset under `ingot_url`, refusing all symlinks,
+/// verifying canonical-prefix containment under the ingot root, and enforcing
+/// `MAX_ASSET_BYTES`.
+pub fn read_ingot_asset(ingot_url: &Url, rel_path: &Utf8Path) -> Result<Arc<[u8]>, AssetReadError> {
+    let ingot_root = file_url_to_utf8_path(ingot_url).ok_or(AssetReadError::InvalidIngotRoot)?;
+    let canon_root = fs::canonicalize(ingot_root.as_std_path()).map_err(AssetReadError::Io)?;
+
+    let mut cur = ingot_root.as_std_path().to_path_buf();
+    for segment in rel_path.as_str().split('/') {
+        cur.push(segment);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(AssetReadError::NotFound);
+            }
+            Err(err) => return Err(AssetReadError::Io(err)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AssetReadError::SymlinkRefused);
+        }
+    }
+
+    let final_meta = fs::symlink_metadata(&cur).map_err(AssetReadError::Io)?;
+    if final_meta.file_type().is_symlink() {
+        return Err(AssetReadError::SymlinkRefused);
+    }
+    if !final_meta.is_file() {
+        return Err(AssetReadError::NotRegularFile);
+    }
+    let meta_len = usize::try_from(final_meta.len()).unwrap_or(usize::MAX);
+    if meta_len > MAX_ASSET_BYTES {
+        return Err(AssetReadError::TooLarge {
+            size: meta_len,
+            max: MAX_ASSET_BYTES,
+        });
+    }
+
+    let canon_asset = fs::canonicalize(&cur).map_err(AssetReadError::Io)?;
+    if !canon_asset.starts_with(&canon_root) {
+        return Err(AssetReadError::OutsideIngotRoot);
+    }
+
+    let file = fs::File::open(&canon_asset).map_err(AssetReadError::Io)?;
+    let opened_meta = file.metadata().map_err(AssetReadError::Io)?;
+    if !opened_meta.is_file() {
+        return Err(AssetReadError::NotRegularFile);
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(file, (MAX_ASSET_BYTES as u64) + 1),
+        &mut bytes,
+    )
+    .map_err(AssetReadError::Io)?;
+    if bytes.len() > MAX_ASSET_BYTES {
+        return Err(AssetReadError::TooLarge {
+            size: bytes.len(),
+            max: MAX_ASSET_BYTES,
+        });
+    }
+    Ok(Arc::from(bytes))
 }
 
 pub fn find_fe_toml_paths(root: &Path) -> Result<Vec<PathBuf>, FilesResolutionError> {

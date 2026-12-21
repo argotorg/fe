@@ -13,6 +13,7 @@ pub use codec
 pub use string::{self, concat}
 pub use intrinsic::{contract_field_slot, size_of}
 pub use reflect
+pub use asset
 pub use meta
 pub use derive
 pub use hash

@@ -2,7 +2,9 @@ use salsa::SalsaValue;
 
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
-use crate::analysis::ty::corelib::{CtfeExternIntrinsic, ctfe_extern_intrinsic_kind};
+use crate::analysis::ty::corelib::{
+    AssetIntrinsic, CtfeExternIntrinsic, ctfe_extern_intrinsic_kind,
+};
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
 use crate::analysis::ty::effects::{EffectKeyKind, rows::RowExpansion};
 use crate::analysis::ty::trait_resolution::TraitSolveCx;
@@ -14,6 +16,39 @@ use crate::hir_def::{
 };
 use crate::semantic::{EffectEnvView, EffectRequirement, EffectRequirementKey};
 use crate::span::DynLazySpan;
+
+/// Orthogonal compile-time root capability flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub struct EvalCaps {
+    pub reflect: bool,
+    pub assets: bool,
+}
+
+impl EvalCaps {
+    pub const NONE: Self = Self {
+        reflect: false,
+        assets: false,
+    };
+    pub const REFLECT: Self = Self {
+        reflect: true,
+        assets: false,
+    };
+    pub const ASSETS: Self = Self {
+        reflect: false,
+        assets: true,
+    };
+    pub const REFLECT_AND_ASSETS: Self = Self {
+        reflect: true,
+        assets: true,
+    };
+
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            reflect: self.reflect || other.reflect,
+            assets: self.assets || other.assets,
+        }
+    }
+}
 
 /// Execution capability profile for compile-time evaluation.
 ///
@@ -30,34 +65,63 @@ pub enum EvalProfile {
     /// Compile-time reflection profile extending [`EvalProfile::PureType`] with
     /// strict queries over finished `Type` values (`core::reflect::*`).
     Reflect,
+    /// Compile-time manifest asset-opening profile (`core::asset::Assets`).
+    Assets,
+    /// Combined compile-time reflection and manifest asset-opening profile.
+    ReflectAndAssets,
 }
 
 impl EvalProfile {
-    /// Returns `true` when this profile grants compile-time reflection queries.
-    pub const fn allows_reflection(self) -> bool {
-        matches!(self, Self::Reflect)
+    pub const fn from_caps(caps: EvalCaps) -> Self {
+        match (caps.reflect, caps.assets) {
+            (false, false) => Self::PureType,
+            (true, false) => Self::Reflect,
+            (false, true) => Self::Assets,
+            (true, true) => Self::ReflectAndAssets,
+        }
     }
 
-    /// Returns `true` when this profile allows inspecting `Type` values, which
-    /// breaks `PureType` parametricity and requires gating on closed types.
+    pub const fn caps(self) -> EvalCaps {
+        match self {
+            Self::PureType => EvalCaps::NONE,
+            Self::Reflect => EvalCaps::REFLECT,
+            Self::Assets => EvalCaps::ASSETS,
+            Self::ReflectAndAssets => EvalCaps::REFLECT_AND_ASSETS,
+        }
+    }
+
+    /// Returns `true` when this profile grants compile-time reflection queries.
+    pub const fn allows_reflection(self) -> bool {
+        self.caps().reflect
+    }
+
+    /// Returns `true` when this profile grants compile-time manifest asset opening.
+    pub const fn allows_assets(self) -> bool {
+        self.caps().assets
+    }
+
+    /// Returns `true` when this profile allows inspecting `Type` values or
+    /// reading manifest assets, which breaks `PureType` parametricity and
+    /// requires gating on closed types.
     pub const fn is_inspecting(self) -> bool {
-        self.allows_reflection()
+        self.allows_reflection() || self.allows_assets()
     }
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::PureType => "PureType",
             Self::Reflect => "Reflect",
+            Self::Assets => "Assets",
+            Self::ReflectAndAssets => "Reflect+Assets",
         }
     }
 }
 
-/// Returns `true` when `const_` declares a valid, immutable `uses (...)` clause
-/// requesting `core::reflect::Reflect` or `core::reflect::CompileTime` from the
-/// compile-time root capability provider.
-fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::Const<'_>) -> bool {
+/// Resolves the orthogonal root capability flags requested by `const_`'s
+/// `uses (...)` clause.
+fn const_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::Const<'_>) -> EvalCaps {
     if !const_.has_effects(db) {
-        return false;
+        return EvalCaps::NONE;
     }
     let Some(root_ty) = crate::analysis::ty::provider::registered_root_providers(
         db,
@@ -65,28 +129,30 @@ fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::C
     )
     .first()
     .map(|registration| registration.provider_ty) else {
-        return false;
+        return EvalCaps::NONE;
     };
     let reflect_trait = crate::analysis::ty::corelib::resolve_core_trait(
         db,
         const_.scope(),
         &["reflect", "Reflect"],
     );
+    let assets_trait =
+        crate::analysis::ty::corelib::resolve_core_trait(db, const_.scope(), &["asset", "Assets"]);
     let requirements = EffectEnvView::new(EffectParamSite::Const(const_)).requirements(db);
     if requirements.len() != const_.effects(db).data(db).len() || requirements.is_empty() {
-        return false;
+        return EvalCaps::NONE;
     }
-    let mut requests_reflect = false;
+    let mut caps = EvalCaps::NONE;
     for req in &requirements {
         if req.is_mut {
-            return false;
+            return EvalCaps::NONE;
         }
         match req.key {
             EffectRequirementKey::Type(ty) => {
                 if ty != root_ty {
-                    return false;
+                    return EvalCaps::NONE;
                 }
-                requests_reflect = true;
+                caps = EvalCaps::REFLECT_AND_ASSETS;
             }
             EffectRequirementKey::Trait(trait_inst) => {
                 let goal = super::trait_def::TraitInstId::new(
@@ -103,16 +169,19 @@ fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::C
                     TraitSolveCx::new(db, const_.scope()),
                     goal,
                 ) {
-                    return false;
+                    return EvalCaps::NONE;
                 }
                 if reflect_trait.is_some_and(|reflect| trait_inst.def(db) == reflect) {
-                    requests_reflect = true;
+                    caps.reflect = true;
+                }
+                if assets_trait.is_some_and(|assets| trait_inst.def(db) == assets) {
+                    caps.assets = true;
                 }
             }
-            EffectRequirementKey::Row(_) | EffectRequirementKey::Other => return false,
+            EffectRequirementKey::Row(_) | EffectRequirementKey::Other => return EvalCaps::NONE,
         }
     }
-    requests_reflect
+    caps
 }
 
 /// Resolves the evaluation profile for the enclosing `const` item of `scope`
@@ -135,20 +204,12 @@ pub(crate) fn requested_eval_profile_for_scope(
                 if let Some(ItemKind::Const(const_)) = body.scope().parent_item(db)
                     && const_.body(db).to_opt() == Some(body)
                 {
-                    return if const_has_root_capabilities(db, const_) {
-                        EvalProfile::Reflect
-                    } else {
-                        EvalProfile::PureType
-                    };
+                    return EvalProfile::from_caps(const_root_capabilities(db, const_));
                 }
                 return EvalProfile::PureType;
             }
             ItemKind::Const(const_) => {
-                return if const_has_root_capabilities(db, const_) {
-                    EvalProfile::Reflect
-                } else {
-                    EvalProfile::PureType
-                };
+                return EvalProfile::from_caps(const_root_capabilities(db, const_));
             }
             _ => return EvalProfile::PureType,
         }
@@ -172,13 +233,7 @@ pub(crate) fn requested_eval_profile_for_owner(
     owner: BodyOwner<'_>,
 ) -> EvalProfile {
     match owner {
-        BodyOwner::Const(const_) => {
-            if const_has_root_capabilities(db, const_) {
-                EvalProfile::Reflect
-            } else {
-                EvalProfile::PureType
-            }
-        }
+        BodyOwner::Const(const_) => EvalProfile::from_caps(const_root_capabilities(db, const_)),
         BodyOwner::AnonConstBody { body, .. } => requested_eval_profile_for_body(db, body),
         _ => EvalProfile::PureType,
     }
@@ -232,6 +287,15 @@ impl EvalProfile {
                             }
                         }
                     }
+                    Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::Open)) => {
+                        if self.allows_assets() {
+                            CalleeAdmission::Executable
+                        } else {
+                            CalleeAdmission::CapabilityDenied {
+                                required: EvalProfile::Assets,
+                            }
+                        }
+                    }
                     Some(_) => CalleeAdmission::Executable,
                     None if func.is_const(db) => CalleeAdmission::SymbolicExtern,
                     None => CalleeAdmission::DisallowedExtern,
@@ -253,7 +317,7 @@ impl EvalProfile {
         key: SemanticInstanceKey<'db>,
     ) -> InstanceEffects<'db> {
         match self {
-            Self::PureType | Self::Reflect => {
+            Self::PureType | Self::Reflect | Self::Assets | Self::ReflectAndAssets => {
                 let requirements = match key.owner(db) {
                     BodyOwner::Func(func, mode) => const_fn_requirements(db, func, mode),
                     BodyOwner::Closure { def, .. } => {

@@ -475,6 +475,11 @@ pub enum IngotInitDiagnostics {
         dependency: SmolStr,
         error: String,
     },
+    AssetLoadError {
+        ingot_url: Url,
+        path: Utf8PathBuf,
+        reason: String,
+    },
 }
 
 fn format_metadata(name: &Option<SmolStr>, version: &Option<Version>) -> String {
@@ -701,6 +706,16 @@ impl std::fmt::Display for IngotInitDiagnostics {
                 write!(
                     f,
                     "Remote dependency '{dependency}' in {ingot_url} points outside the repository: {error}"
+                )
+            }
+            IngotInitDiagnostics::AssetLoadError {
+                ingot_url,
+                path,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Failed to load asset '{path}' in ingot {ingot_url}: {reason}"
                 )
             }
         }
