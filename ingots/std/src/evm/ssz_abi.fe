@@ -1,0 +1,56 @@
+/// Thin EVM compatibility adapter for pure SSZ byte encodings and SHA-256 precompile `0x02`.
+///
+/// Keeps `ingots/core` and standalone `ingots/ssz` completely free of EVM precompiles,
+/// `unsafe` pointer operations, and Solidity ABI `Bytes` allocations. `ingots/std` also
+/// stays independent of `ingots/ssz`; downstream EVM contracts importing both `std` and
+/// `ssz` wire precompile `0x02` into `SszHasher` with a 5-line adapter:
+///
+/// ```ignore
+/// pub struct Sha256Evm {}
+/// impl ssz::SszHasher for Sha256Evm {
+///     const CHUNK_BYTES: usize = 32
+///     fn hash_pair(_ l: [u8; 32], _ r: [u8; 32]) -> [u8; 32] { std::evm::ssz_abi::sha256_pair_evm(l, r) }
+///     fn zero_root(_ d: usize) -> [u8; 32] { <ssz::Sha256Soft as ssz::SszHasher>::zero_root(d) }
+/// }
+/// ```
+use core::abi::Bytes
+use core::codec::{decode_be_u256, u64_to_le_bytes, u256_to_be_bytes}
+use core::ptr
+use super::ops
+use super::ssz
+
+/// Hashes two 32-byte SSZ chunks via EVM SHA-256 precompile `0x02`.
+/// Checks `ok != 0 && returndatasize() >= 32` via `std::evm::ssz::hash_pair`
+/// and reverts on precompile failure or short return data.
+pub fn sha256_pair_evm(_ left: [u8; 32], _ right: [u8; 32]) -> [u8; 32] {
+    let l = decode_be_u256<32>(left)
+    let r = decode_be_u256<32>(right)
+    let digest = ssz::hash_pair(left: l, right: r)
+    u256_to_be_bytes(digest)
+}
+
+/// Wraps a bounded `[u8; N]` SSZ byte slice (`0..len`) into a Solidity ABI `Bytes` buffer.
+pub fn bytes_from_bounded<const N: usize>(_ data: [u8; N], _ len: usize) -> Bytes {
+    assert!(len <= N)
+    var out = Bytes::zeroed(len)
+    let base = out.span().ptr()
+    var i: usize = 0
+    while i < len {
+        unsafe {
+            ops::mstore8(addr: ptr::offset_bytes(base, i), value: data[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Wraps a fixed-length `[u8; N]` SSZ encoding into a Solidity ABI `Bytes` buffer.
+pub fn bytes_from_fixed<const N: usize>(_ data: [u8; N]) -> Bytes {
+    bytes_from_bounded<N>(data, N)
+}
+
+/// Deposit-contract compatibility shim: encodes `u64` via pure LE bytes and wraps
+/// the 8-byte payload into Solidity ABI `Bytes` for `DepositEvent` log emission.
+pub fn serialize_u64_abi(_ value: u64) -> Bytes {
+    bytes_from_fixed<8>(u64_to_le_bytes(value))
+}
