@@ -480,12 +480,14 @@ counts as unsafe code where it is used, as its `unsafe` blocks do, so it needs
 `allow_unsafe = true`. Only the embedded `core` and `std` are trusted without `allow_unsafe = true`,
 and a checked workspace member trusts same-workspace dependencies and
 dependencies reachable through `allow_unsafe = true` from itself, not an
-unrelated sibling's `allow_unsafe = true`. Only the embedded `core` and `std`
-and a checked workspace's unique registered `core` or `std` member may call
-non-`const` foreign functions without `unsafe` (`extern { const fn }`
-declarations are not currently treated as unsafe to call); a package that names
-itself `core` or `std` in its manifest is judged like any other dependency,
-unless registered as above.
+unrelated sibling's `allow_unsafe = true`.
+
+A non-`const` foreign function requires `unsafe` to call unless the embedded
+`core` or `std` or a checked workspace's unique registered `core` or `std`
+member declares it. The caller's package does not affect this rule. Naming a
+package `core` or `std` in its manifest alone does not grant this exemption.
+Foreign `const fn` declarations are safe to call by default. An explicit
+`unsafe` declaration always requires `unsafe` at the call site.
 
 ```fe
 unsafe impl<K: StorageKey + Copy, V> StateIndex for StorageMap<K, V> {
