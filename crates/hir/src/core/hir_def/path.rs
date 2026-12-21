@@ -1,13 +1,15 @@
-use super::{GenericArgListId, IdentId, TraitRefId, TypeId};
+use super::{AuthoredScope, GenericArgListId, IdentId, QuotedPathOrigin, TraitRefId, TypeId};
 use crate::{HirDb, hir_def::Partial};
 
-#[salsa::interned]
+#[salsa::interned(constructor = intern)]
 #[derive(Debug)]
 pub struct PathId<'db> {
     #[returns(copy)]
     pub kind: PathKind<'db>,
     #[returns(copy)]
     pub parent: Option<PathId<'db>>,
+    #[returns(copy)]
+    pub(crate) local_quote_origin: Option<QuotedPathOrigin<'db>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -16,13 +18,61 @@ pub enum PathKind<'db> {
         ident: Partial<IdentId<'db>>,
         generic_args: GenericArgListId<'db>,
     },
+    /// A direct declaration or header-parameter reference lowered from `FrozenTy` /
+    /// `FrozenDeclRef` (bypasses consumer-scope name lookup).
+    BoundItem {
+        item: AuthoredScope<'db>,
+        generic_args: GenericArgListId<'db>,
+        display: IdentId<'db>,
+    },
     QualifiedType {
         type_: TypeId<'db>,
         trait_: TraitRefId<'db>,
     },
+    /// A direct non-nominal type head lowered from a captured `FrozenTy`
+    /// (e.g. `[u8; 32]` in `H::CHUNK_BYTES`).
+    TypeBase { type_: TypeId<'db> },
 }
 
 impl<'db> PathId<'db> {
+    pub fn new(db: &'db dyn HirDb, kind: PathKind<'db>, parent: Option<Self>) -> Self {
+        Self::intern(db, kind, parent, None)
+    }
+
+    pub fn new_quoted(
+        db: &'db dyn HirDb,
+        kind: PathKind<'db>,
+        parent: Option<Self>,
+        origin: Option<QuotedPathOrigin<'db>>,
+    ) -> Self {
+        Self::intern(db, kind, parent, origin)
+    }
+
+    pub fn bound_item(
+        db: &'db dyn HirDb,
+        item: AuthoredScope<'db>,
+        generic_args: GenericArgListId<'db>,
+        display: IdentId<'db>,
+    ) -> Self {
+        Self::intern(
+            db,
+            PathKind::BoundItem {
+                item,
+                generic_args,
+                display,
+            },
+            None,
+            None,
+        )
+    }
+
+    pub fn root_quote_origin(self, db: &'db dyn HirDb) -> Option<QuotedPathOrigin<'db>> {
+        if let Some(parent) = self.parent(db) {
+            parent.root_quote_origin(db)
+        } else {
+            self.local_quote_origin(db)
+        }
+    }
     pub fn from_str(db: &'db dyn HirDb, s: &str) -> Self {
         Self::from_ident(db, IdentId::new(db, s.to_string()))
     }
@@ -85,7 +135,8 @@ impl<'db> PathId<'db> {
         } else {
             match self.kind(db) {
                 PathKind::Ident { ident, .. } => ident.to_opt(),
-                PathKind::QualifiedType { .. } => None,
+                PathKind::BoundItem { display, .. } => Some(display),
+                PathKind::QualifiedType { .. } | PathKind::TypeBase { .. } => None,
             }
         }
     }
@@ -140,7 +191,7 @@ impl<'db> PathId<'db> {
                 },
                 kind => kind,
             };
-            PathId::new(db, kind, None)
+            PathId::intern(db, kind, None, self.local_quote_origin(db))
         }
     }
 
@@ -199,14 +250,19 @@ impl<'db> PathId<'db> {
     pub fn ident(self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
         match self.kind(db) {
             PathKind::Ident { ident, .. } => ident,
-            PathKind::QualifiedType { .. } => Partial::Absent,
+            PathKind::BoundItem { display, .. } => Partial::Present(display),
+            PathKind::QualifiedType { .. } | PathKind::TypeBase { .. } => Partial::Absent,
         }
     }
 
     pub fn generic_args(self, db: &'db dyn HirDb) -> GenericArgListId<'db> {
         match self.kind(db) {
-            PathKind::Ident { generic_args, .. } => generic_args,
-            PathKind::QualifiedType { .. } => GenericArgListId::none(db),
+            PathKind::Ident { generic_args, .. } | PathKind::BoundItem { generic_args, .. } => {
+                generic_args
+            }
+            PathKind::QualifiedType { .. } | PathKind::TypeBase { .. } => {
+                GenericArgListId::none(db)
+            }
         }
     }
 
@@ -217,9 +273,14 @@ impl<'db> PathId<'db> {
                 ident,
                 generic_args: GenericArgListId::none(db),
             },
-            kind @ PathKind::QualifiedType { .. } => kind,
+            PathKind::BoundItem { item, display, .. } => PathKind::BoundItem {
+                item,
+                generic_args: GenericArgListId::none(db),
+                display,
+            },
+            kind @ (PathKind::QualifiedType { .. } | PathKind::TypeBase { .. }) => kind,
         };
-        PathId::new(db, kind, parent)
+        PathId::intern(db, kind, parent, self.local_quote_origin(db))
     }
 
     pub fn pretty_print(self, db: &dyn HirDb) -> String {
@@ -247,6 +308,13 @@ impl<'db> PathId<'db> {
                     generic_args.pretty_print(db)
                 )
             }
+            PathKind::BoundItem {
+                display,
+                generic_args,
+                ..
+            } => {
+                format!("{}{}", display.data(db), generic_args.pretty_print(db))
+            }
             PathKind::QualifiedType { type_, trait_ } => {
                 format!(
                     "<{} as {}>",
@@ -254,6 +322,7 @@ impl<'db> PathId<'db> {
                     trait_.pretty_print(db)
                 )
             }
+            PathKind::TypeBase { type_ } => type_.pretty_print(db),
         };
 
         if let Some(parent) = self.parent(db) {

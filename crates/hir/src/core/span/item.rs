@@ -622,6 +622,7 @@ define_lazy_span_node!(
     @node {
         (attributes, attr_list, LazyAttrListSpan),
         (ty, ty, LazyTySpan),
+        (effects, uses_clause, LazyUsesClauseSpan),
     }
 );
 impl<'db> LazyConstSpan<'db> {

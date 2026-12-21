@@ -1,0 +1,95 @@
+use core::reflect::{Reflect, TypeKind, kind_of, size_of, type_eq}
+
+struct Pair {
+    pub a: u256,
+    pub b: u8,
+}
+
+enum Signal {
+    Stop,
+    Wait,
+    Go,
+}
+
+struct Leaf<T> {
+    pub value: T,
+}
+
+struct Node<L, R> {
+    pub left: L,
+    pub right: R,
+}
+
+fn tree(_ t: Type, _ depth: usize) -> Type {
+    if depth == 0 {
+        Leaf<t>
+    } else {
+        let sub = tree(t, depth - 1)
+        Node<sub, sub>
+    }
+}
+
+fn inspect_size(_ t: Type) -> usize uses (Reflect) {
+    size_of(t)
+}
+
+fn same_type(_ a: Type, _ b: Type) -> bool uses (Reflect) {
+    type_eq(a, b)
+}
+
+fn via_named_cap(_ t: Type) -> TypeKind uses (r: Reflect) {
+    r.kind_of(t)
+}
+
+const EQ_SAME: bool uses (Reflect) = type_eq(u256, u256)
+const EQ_DIFF: bool uses (Reflect) = type_eq(u256, u64)
+const EQ_COMPUTED: bool uses (Reflect) = type_eq(tree(u256, 0), Leaf<u256>)
+const EQ_HELPER: bool uses (Reflect) = same_type(tree(u256, 1), Node<Leaf<u256>, Leaf<u256>>)
+const EQ_CONST_ARRAY: bool uses (Reflect) = type_eq([u8; 2 + 2], [u8; 4])
+const SIZE_U256: usize uses (Reflect) = size_of(u256)
+const SIZE_U8: usize uses (Reflect) = size_of(u8)
+const SIZE_PAIR: usize uses (Reflect) = inspect_size(Pair)
+
+const KIND_UNIT: TypeKind uses (Reflect) = kind_of(())
+const KIND_BOOL: TypeKind uses (Reflect) = kind_of(bool)
+const KIND_INT: TypeKind uses (Reflect) = kind_of(u256)
+const KIND_STR: TypeKind uses (Reflect) = kind_of(String<8>)
+const KIND_TUPLE: TypeKind uses (Reflect) = kind_of((u8, bool))
+const KIND_ARRAY: TypeKind uses (Reflect) = kind_of([u8; 4])
+const KIND_STRUCT: TypeKind uses (Reflect) = via_named_cap(Pair)
+const KIND_ENUM: TypeKind uses (Reflect) = kind_of(Signal)
+
+const CHECK_ALL: bool uses (Reflect) = {
+    core::assert(EQ_SAME)
+    core::assert(!EQ_DIFF)
+    core::assert(EQ_COMPUTED)
+    core::assert(EQ_HELPER)
+    core::assert(EQ_CONST_ARRAY)
+    core::assert(SIZE_U256 == 32)
+    core::assert(SIZE_U8 == 1)
+    core::assert(SIZE_PAIR > 0)
+    core::assert(KIND_UNIT == TypeKind::Unit)
+    core::assert(KIND_BOOL == TypeKind::Bool)
+    core::assert(KIND_INT == TypeKind::Int)
+    core::assert(KIND_STR == TypeKind::String)
+    core::assert(KIND_TUPLE == TypeKind::Tuple)
+    core::assert(KIND_ARRAY == TypeKind::Array)
+    core::assert(KIND_STRUCT == TypeKind::Struct)
+    core::assert(KIND_ENUM == TypeKind::Enum)
+    true
+}
+
+// Acyclic use of a reflection-computed const in an array length.
+pub struct SizedBuf {
+    pub buf: [u8; SIZE_U8],
+}
+
+// Runtime crossing of ordinary level-0 reflection results.
+pub fn runtime_read_reflect_consts() -> (bool, usize, TypeKind, SizedBuf) {
+    (
+        EQ_SAME && !EQ_DIFF && EQ_COMPUTED && CHECK_ALL,
+        SIZE_U256 + SIZE_PAIR,
+        KIND_STRUCT,
+        SizedBuf { buf: [7] },
+    )
+}

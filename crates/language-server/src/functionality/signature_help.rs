@@ -41,7 +41,7 @@ pub async fn handle_signature_help(
     let top_mod = map_file_to_mod(&backend.db, file);
 
     // Find the enclosing function call and get signature info
-    if let Some(sig_info) = find_signature_at_cursor(&backend.db, top_mod, cursor) {
+    if let Some(sig_info) = find_signature_at_cursor(&backend.db, file, top_mod, cursor) {
         Ok(Some(sig_info))
     } else {
         Ok(None)
@@ -51,6 +51,7 @@ pub async fn handle_signature_help(
 /// Find the signature help for a function call at the cursor position.
 fn find_signature_at_cursor<'db>(
     db: &'db DriverDataBase,
+    file: common::file::File,
     top_mod: TopLevelMod<'db>,
     cursor: TextSize,
 ) -> Option<SignatureHelp> {
@@ -64,7 +65,7 @@ fn find_signature_at_cursor<'db>(
         })?;
     let typed_body = typed_body_for_body(db, body)?;
     let source_map = body_source_map(db, body);
-    let root = SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
+    let root = SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
 
     // Find the call whose argument list holds the cursor and whose callee the
     // type checker resolved to a function. A call is lowered after its
@@ -290,7 +291,7 @@ pub contract Wallet {
         );
         let top_mod = map_file_to_mod(&db, file);
         let cursor = code.find(needle).unwrap() + needle.len();
-        let help = find_signature_at_cursor(&db, top_mod, (cursor as u32).into())?;
+        let help = find_signature_at_cursor(&db, file, top_mod, (cursor as u32).into())?;
         Some((help.signatures[0].label.clone(), help.active_parameter))
     }
 

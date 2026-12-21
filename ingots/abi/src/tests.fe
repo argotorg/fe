@@ -1,0 +1,782 @@
+use core::{AsBytes, keccak}
+use core::codec::{
+    ArraySink, BoundedSink, ByteCursor, ByteSink, CodecError, CountingSink, HeadScan, align_up,
+    write_be_u256, write_zeros,
+}
+use core::marker::Copy
+use core::ops::Eq
+use core::result::Result
+use ingot::bytes::{SolAddress, SolDynBytes, SolDynString, SolFixedBytes}
+use ingot::derive::{SolCompatDerive, SolDecodeDerive, SolEncodeDerive, SolLayoutDerive}
+use ingot::error::SolError
+use ingot::layout::{
+    MAX_SOL_OFFSET, SolCompat, SolDecode, SolEncode, SolLayout, decode_sol_canonical,
+    decode_sol_permissive, encode_sol_to,
+}
+
+fn assert_ok_eq<E, T: Eq>(_ res: own Result<E, T>, _ expected: T) {
+    match res {
+        Result::Ok(v) => assert!(v == expected),
+        Result::Err(_) => core::panic(),
+    }
+}
+
+fn assert_err_eq<E: Eq, T>(_ res: own Result<E, T>, _ expected: E) {
+    match res {
+        Result::Err(e) => assert!(e == expected),
+        Result::Ok(_) => core::panic(),
+    }
+}
+
+fn assert_counting_law<T: SolEncode + Copy>(_ val: T) {
+    let expected = val.encoded_len()
+    let actual = match encode_sol_to(val, CountingSink::new(65536)) {
+        Result::Ok(n) => n,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(actual == expected)
+}
+
+#[test]
+fn test_core_codec_additions_align_zeros_skip_headscan() {
+    // align_up
+    assert_ok_eq(align_up(0, 32), 0)
+    assert_ok_eq(align_up(1, 32), 32)
+    assert_ok_eq(align_up(32, 32), 32)
+    assert_ok_eq(align_up(33, 32), 64)
+    assert_ok_eq(align_up(5, 16), 16)
+    assert_err_eq(align_up(1, 0), CodecError::OffsetOverflow)
+
+    // write_zeros + ByteCursor::skip
+    let s0 = BoundedSink<40>::new()
+    let s1 = match s0.write_byte(0xaa) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    let s2 = match write_zeros(s1, 35) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    let s3 = match s2.write_byte(0xbb) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    let (buf, len) = match s3.finish() {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(len == 37 && buf[0] == 0xaa && buf[1] == 0 && buf[35] == 0 && buf[36] == 0xbb)
+
+    let cur = match ByteCursor::subrange(buf, 0, len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let cur1 = match cur.skip(36) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let (last_b, cur2) = match cur1.read_u8() {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(last_b == 0xbb)
+    match cur2.finish() {
+        Result::Ok(()) => {}
+        Result::Err(_) => core::panic(),
+    }
+
+    // HeadScan: valid monotonic offsets starting at head_size=64, scope=160
+    let hs0 = HeadScan::new(64, 160)
+    let hs1 = match hs0.step(64) {
+        Result::Ok(h) => h,
+        Result::Err(_) => core::panic(),
+    }
+    let hs2 = match hs1.step(96) {
+        Result::Ok(h) => h,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(hs2.count() == 2 && hs2.last_offset() == 96)
+    assert_ok_eq(hs2.finish(), 96)
+
+    // HeadScan faults: FirstOffset, OffsetUnordered, OffsetPastScope
+    assert_err_eq(
+        hs0.step(96),
+        CodecError::FirstOffset {
+            expected: 64,
+            actual: 96,
+        },
+    )
+    assert_err_eq(
+        hs2.step(64),
+        CodecError::OffsetUnordered {
+            prev: 96,
+            next: 64,
+        },
+    )
+    assert_err_eq(
+        hs2.step(200),
+        CodecError::OffsetPastScope {
+            offset: 200,
+            scope: 160,
+        },
+    )
+}
+
+#[test]
+fn test_scalars_canonicality_and_zero_arrays() {
+    // bool, u8..u256, i8..i256, SolAddress, SolFixedBytes<4>
+    assert_counting_law(true)
+    assert_counting_law<u8>(42)
+    assert_counting_law<i8>(-7)
+    assert_counting_law<i32>(-1000)
+    let addr = match SolAddress::from_u256(0x1234567890abcdef) {
+        Result::Ok(a) => a,
+        Result::Err(_) => core::panic(),
+    }
+    assert_counting_law(addr)
+    let fb4 = match SolFixedBytes<4>::new(0x01ffc9a7) {
+        Result::Ok(b) => b,
+        Result::Err(_) => core::panic(),
+    }
+    assert_counting_law(fb4)
+
+    // Roundtrip negative i8 (-1) -> 0xff..ff
+    let neg_one: i8 = -1
+    let neg_bytes = match encode_sol_to(neg_one, ArraySink<32>::new()) {
+        Result::Ok(b) => b,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(neg_bytes[0] == 0xff && neg_bytes[31] == 0xff)
+    assert_ok_eq(decode_sol_canonical<i8, [u8; 32]>(neg_bytes), neg_one)
+    assert_ok_eq(decode_sol_permissive<i8, [u8; 32]>(neg_bytes), neg_one)
+
+    // Dirty scalar words rejected by BOTH permissive and canonical:
+    // 1. bool = 2
+    var bad_bool: [u8; 32] = [0; 32]
+    bad_bool[31] = 2
+    assert_err_eq(
+        decode_sol_permissive<bool, [u8; 32]>(bad_bool),
+        SolError::InvalidBool { word: 2 },
+    )
+    assert_err_eq(
+        decode_sol_canonical<bool, [u8; 32]>(bad_bool),
+        SolError::InvalidBool { word: 2 },
+    )
+
+    // 2. dirty u8 = 0x100
+    var bad_u8: [u8; 32] = [0; 32]
+    bad_u8[30] = 1
+    assert_err_eq(
+        decode_sol_permissive<u8, [u8; 32]>(bad_u8),
+        SolError::NonCanonical { word: 0x100 },
+    )
+    assert_err_eq(
+        decode_sol_canonical<u8, [u8; 32]>(bad_u8),
+        SolError::NonCanonical { word: 0x100 },
+    )
+
+    // 3. dirty i8 (0x00..00ff has sign bit 1 but upper bits 0)
+    var bad_i8: [u8; 32] = [0; 32]
+    bad_i8[31] = 0xff
+    assert_err_eq(
+        decode_sol_permissive<i8, [u8; 32]>(bad_i8),
+        SolError::NonCanonical { word: 0xff },
+    )
+    assert_err_eq(
+        decode_sol_canonical<i8, [u8; 32]>(bad_i8),
+        SolError::NonCanonical { word: 0xff },
+    )
+
+    // 4. dirty SolFixedBytes<4> (non-zero low byte)
+    var bad_fb4: [u8; 32] = [0; 32]
+    bad_fb4[0] = 0x01
+    bad_fb4[31] = 0x01
+    match decode_sol_permissive<SolFixedBytes<4>, [u8; 32]>(bad_fb4) {
+        Result::Err(SolError::NonCanonical { word: _ }) => {}
+        _ => core::panic(),
+    }
+
+    // 5. dirty SolAddress (bit 160 set)
+    var bad_addr: [u8; 32] = [0; 32]
+    bad_addr[11] = 1
+    match decode_sol_permissive<SolAddress, [u8; 32]>(bad_addr) {
+        Result::Err(SolError::NonCanonical { word: _ }) => {}
+        _ => core::panic(),
+    }
+
+    // Trailing bytes on scalar: permissive accepts, canonical rejects
+    var u8_trailing: [u8; 36] = [0; 36]
+    u8_trailing[31] = 9
+    let nine: u8 = 9
+    assert_ok_eq(decode_sol_permissive<u8, [u8; 36]>(u8_trailing), nine)
+    assert_err_eq(
+        decode_sol_canonical<u8, [u8; 36]>(u8_trailing),
+        SolError::from_codec(CodecError::TrailingBytes { pos: 32, end: 36 }),
+    )
+
+    // Zero-length arrays `[u64; 0]` and `[SolDynBytes<8>; 0]` are fixed size 0
+    assert!(<[u64; 0] as SolLayout>::IS_FIXED && <[u64; 0] as SolLayout>::HEAD_SIZE == 0)
+    assert!(
+        <[SolDynBytes<8>; 0] as SolLayout>::IS_FIXED
+            && <[SolDynBytes<8>; 0] as SolLayout>::HEAD_SIZE == 0
+    )
+    let empty_arr: [u64; 0] = []
+    assert_counting_law(empty_arr)
+}
+
+pub struct EmptyStruct {}
+impl Copy for EmptyStruct {}
+impl SolLayout for EmptyStruct with (SolLayoutDerive)
+impl SolEncode for EmptyStruct with (SolEncodeDerive)
+impl SolDecode for EmptyStruct with (SolDecodeDerive)
+impl SolCompat for EmptyStruct with (SolCompatDerive)
+
+pub struct GenericBox<T> {
+    pub value: T,
+}
+impl<T: Copy> Copy for GenericBox<T> {}
+impl<T> SolLayout for GenericBox<T> with (SolLayoutDerive)
+impl<T> SolEncode for GenericBox<T> with (SolEncodeDerive)
+impl<T> SolDecode for GenericBox<T> with (SolDecodeDerive)
+impl<T> SolCompat for GenericBox<T> with (SolCompatDerive)
+
+pub struct DynamicEnvelope {
+    pub tag: u64,
+    pub payload: SolDynBytes<16>,
+    pub label: SolDynString<16>,
+}
+impl Copy for DynamicEnvelope {}
+impl SolLayout for DynamicEnvelope with (SolLayoutDerive)
+impl SolEncode for DynamicEnvelope with (SolEncodeDerive)
+impl SolDecode for DynamicEnvelope with (SolDecodeDerive)
+impl SolCompat for DynamicEnvelope with (SolCompatDerive)
+
+pub struct Wide20 {
+    pub f0: u8,
+    pub f1: u16,
+    pub f2: u32,
+    pub f3: u64,
+    pub f4: u128,
+    pub f5: u256,
+    pub f6: i8,
+    pub f7: i16,
+    pub f8: i32,
+    pub f9: i64,
+    pub f10: i128,
+    pub f11: i256,
+    pub f12: bool,
+    pub f13: SolAddress,
+    pub f14: SolFixedBytes<1>,
+    pub f15: SolFixedBytes<4>,
+    pub f16: SolFixedBytes<32>,
+    pub f17: SolDynBytes<8>,
+    pub f18: SolDynString<8>,
+    pub f19: usize,
+}
+impl Copy for Wide20 {}
+impl SolLayout for Wide20 with (SolLayoutDerive)
+impl SolEncode for Wide20 with (SolEncodeDerive)
+impl SolDecode for Wide20 with (SolDecodeDerive)
+impl SolCompat for Wide20 with (SolCompatDerive)
+
+#[test]
+fn test_derived_empty_generic_and_dynamic_policy_split() {
+    // EmptyStruct
+    assert!(EmptyStruct::IS_FIXED && EmptyStruct::HEAD_SIZE == 0 && EmptyStruct::FIXED_SIZE == 0)
+    assert_counting_law(EmptyStruct {})
+    let empty_buf: [u8; 0] = []
+    match decode_sol_canonical<EmptyStruct, [u8; 0]>(empty_buf) {
+        Result::Ok(_) => {}
+        Result::Err(_) => core::panic(),
+    }
+    let extra_buf: [u8; 4] = [0; 4]
+    match decode_sol_permissive<EmptyStruct, [u8; 4]>(extra_buf) {
+        Result::Ok(_) => {}
+        Result::Err(_) => core::panic(),
+    }
+    assert_err_eq(
+        decode_sol_canonical<EmptyStruct, [u8; 4]>(extra_buf),
+        SolError::from_codec(CodecError::TrailingBytes { pos: 0, end: 4 }),
+    )
+
+    // GenericBox<u64> (static) and GenericBox<SolDynBytes<8>> (dynamic) via Derive::requires
+    assert!(GenericBox<u64>::IS_FIXED && GenericBox<u64>::HEAD_SIZE == 32)
+    assert!(!GenericBox<SolDynBytes<8>>::IS_FIXED && GenericBox<SolDynBytes<8>>::HEAD_SIZE == 32)
+    let gb_static: GenericBox<u64> = GenericBox { value: 12345 }
+    assert_counting_law(gb_static)
+    let gb_buf = match encode_sol_to(gb_static, ArraySink<32>::new()) {
+        Result::Ok(b) => b,
+        Result::Err(_) => core::panic(),
+    }
+    let gb_rt = match decode_sol_canonical<GenericBox<u64>, [u8; 32]>(gb_buf) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(gb_rt.value == 12345)
+
+    var db_arr: [u8; 8] = [0; 8]
+    db_arr[0] = 0xde
+    db_arr[1] = 0xad
+    let db = match SolDynBytes<8>::from_parts(db_arr, 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let gb_dyn = GenericBox { value: db }
+    assert_counting_law(gb_dyn)
+    let (gb_dyn_buf, gb_dyn_len) = match encode_sol_to(gb_dyn, BoundedSink<128>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(gb_dyn_len == 96)
+    let gb_dyn_cur = match ByteCursor::subrange(gb_dyn_buf, 0, gb_dyn_len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let gb_dyn_rt = match GenericBox<SolDynBytes<8>>::decode_canonical(gb_dyn_cur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(gb_dyn_rt.value == db)
+
+    // DynamicEnvelope canonical roundtrip
+    var p_arr: [u8; 16] = [0; 16]
+    p_arr[0] = 0x01
+    p_arr[1] = 0x02
+    p_arr[2] = 0x03
+    let payload = match SolDynBytes<16>::from_parts(p_arr, 3) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    var s_arr: [u8; 16] = [0; 16]
+    s_arr[0] = b'h'
+    s_arr[1] = b'i'
+    let label = match SolDynString<16>::from_parts(s_arr, 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let env = DynamicEnvelope {
+        tag: 7,
+        payload,
+        label,
+    }
+    assert_counting_law(env)
+    let (env_buf, env_len) = match encode_sol_to(env, BoundedSink<256>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    // head = 96 (tag=32, off1=32, off2=32); tail1 = 64 (len+32); tail2 = 64 (len+32) => 224
+    assert!(env_len == 224)
+    let env_cur = match ByteCursor::subrange(env_buf, 0, env_len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let env_rt = match DynamicEnvelope::decode_canonical(env_cur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(env_rt.tag == 7 && env_rt.payload == payload && env_rt.label == label)
+
+    // Policy differential: gap + unaligned offset + dirty padding + trailing bytes
+    var perm_buf: [u8; 192] = [0; 192]
+    perm_buf[31] = 7
+    perm_buf[63] = 101
+    perm_buf[95] = 140
+    perm_buf[101 + 31] = 3
+    perm_buf[101 + 32] = 0x01
+    perm_buf[101 + 33] = 0x02
+    perm_buf[101 + 34] = 0x03
+    perm_buf[101 + 35] = 0xff
+    perm_buf[140 + 31] = 2
+    perm_buf[140 + 32] = b'h'
+    perm_buf[140 + 33] = b'i'
+    perm_buf[191] = 0x99
+
+    // decode_permissive ACCEPTS (matching solc / abi_tail.rs)
+    let env_perm = match decode_sol_permissive<DynamicEnvelope, [u8; 192]>(perm_buf) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(env_perm.tag == 7 && env_perm.payload == payload && env_perm.label == label)
+
+    // decode_canonical REJECTS with FirstOffset { expected: 96, actual: 101 }
+    assert_err_eq(
+        decode_sol_canonical<DynamicEnvelope, [u8; 192]>(perm_buf),
+        SolError::from_codec(CodecError::FirstOffset {
+            expected: 96,
+            actual: 101,
+        }),
+    )
+
+    // Dirty padding on canonical SolDynBytes rejected
+    var dirty_pad_env = env_buf
+    dirty_pad_env[96 + 32 + 3] = 0x01
+    let dirty_cur = match ByteCursor::subrange(dirty_pad_env, 0, env_len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    assert_err_eq(DynamicEnvelope::decode_canonical(dirty_cur), SolError::NonZeroPadding)
+}
+
+fn make_wide20() -> Wide20 {
+    let addr = match SolAddress::from_u256(0xabc) {
+        Result::Ok(a) => a,
+        Result::Err(_) => core::panic(),
+    }
+    let b1 = match SolFixedBytes<1>::new(0x55) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let b4 = match SolFixedBytes<4>::new(0x11223344) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let b32 = match SolFixedBytes<32>::new(0x99) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    var dyn_b_arr: [u8; 8] = [0; 8]
+    dyn_b_arr[0] = 0xfe
+    let dyn_b = match SolDynBytes<8>::from_parts(dyn_b_arr, 1) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    var dyn_s_arr: [u8; 8] = [0; 8]
+    dyn_s_arr[0] = b'o'
+    dyn_s_arr[1] = b'k'
+    let dyn_s = match SolDynString<8>::from_parts(dyn_s_arr, 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    Wide20 {
+        f0: 1,
+        f1: 2,
+        f2: 3,
+        f3: 4,
+        f4: 5,
+        f5: 6,
+        f6: -1,
+        f7: -2,
+        f8: -3,
+        f9: -4,
+        f10: -5,
+        f11: -6,
+        f12: true,
+        f13: addr,
+        f14: b1,
+        f15: b4,
+        f16: b32,
+        f17: dyn_b,
+        f18: dyn_s,
+        f19: 99,
+    }
+}
+
+#[test]
+fn test_wide20_layout_counting_and_sol_compat_keccak() {
+    // 20-field struct (>16 fields!) layout, CountingSink == encoded_len, and exact Solidity keccak signature
+    assert!(!Wide20::IS_FIXED && Wide20::HEAD_SIZE == 20 * 32)
+    let w = make_wide20()
+    assert!(w.encoded_len() == 768)
+    assert_counting_law(w)
+
+    // Flat PackedBytes SolCompat keccak matches Solidity's exact canonical 20-field tuple signature
+    let expected_sig = (
+        "(uint8,uint16,uint32,uint64,",
+        "uint128,uint256,int8,int16,",
+        "int32,int64,int128,int256,",
+        "bool,address,bytes1,bytes4,",
+        "bytes32,bytes,string,uint256)",
+    )
+    assert!(keccak(Wide20::SOL_TYPE) == keccak(expected_sig))
+}
+
+#[test]
+fn test_wide20_full_roundtrip() {
+    let w = make_wide20()
+    let (buf, len) = match encode_sol_to(w, BoundedSink<768>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(len == 768)
+    let cur = match ByteCursor::subrange(buf, 0, len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let rt = match Wide20::decode_canonical(cur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(
+        rt.f0 == 1
+            && rt.f6 == -1
+            && rt.f12 == true
+            && rt.f13 == w.f13
+            && rt.f15 == w.f15
+            && rt.f17 == w.f17
+            && rt.f18 == w.f18
+            && rt.f19 == 99
+    )
+}
+
+
+#[test]
+fn test_default_impls_and_dynamic_array_o1_canonical_decode() {
+    // Default impls enable [SolAddress; 2], [SolFixedBytes<4>; 2], [SolDynBytes<8>; 0/2], [SolDynString<8>; 2].
+    let a0 = match SolAddress::from_u256(0x11) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let a1 = match SolAddress::from_u256(0x22) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let addrs: [SolAddress; 2] = [a0, a1]
+    assert_counting_law(addrs)
+    let (abuf, alen) = match encode_sol_to(addrs, BoundedSink<64>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let acur = match ByteCursor::subrange(abuf, 0, alen) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let addrs_rt = match <[SolAddress; 2] as SolDecode>::decode_canonical(acur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(addrs_rt[0] == a0 && addrs_rt[1] == a1)
+
+    let empty_dyn: [SolDynBytes<8>; 0] = []
+    assert_counting_law(empty_dyn)
+    let (ebuf, elen) = match encode_sol_to(empty_dyn, BoundedSink<32>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(elen == 0)
+    let ecur = match ByteCursor::subrange(ebuf, 0, elen) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(match <[SolDynBytes<8>; 0] as SolDecode>::decode_canonical(ecur) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    })
+
+    var b0_arr: [u8; 8] = [0; 8]
+    b0_arr[0] = 0xaa
+    let b0 = match SolDynBytes<8>::from_parts(b0_arr, 1) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    var b1_arr: [u8; 8] = [0; 8]
+    b1_arr[0] = 0xbb
+    b1_arr[1] = 0xcc
+    let b1 = match SolDynBytes<8>::from_parts(b1_arr, 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let dyn_arr: [SolDynBytes<8>; 2] = [b0, b1]
+    assert_counting_law(dyn_arr)
+    let (dbuf, dlen) = match encode_sol_to(dyn_arr, BoundedSink<192>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(dlen == 192)
+    let dcur = match ByteCursor::subrange(dbuf, 0, dlen) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let dyn_rt = match <[SolDynBytes<8>; 2] as SolDecode>::decode_canonical(dcur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(dyn_rt[0] == b0 && dyn_rt[1] == b1)
+}
+
+#[test]
+fn test_usize_and_isize_target_width_bounds() {
+    // Roundtrip target-width extremes for usize and isize.
+    let u_max: usize = usize::max()
+    let (ubuf, ulen) = match encode_sol_to(u_max, BoundedSink<32>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let ucur = match ByteCursor::subrange(ubuf, 0, ulen) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let u_rt = match <usize as SolDecode>::decode_canonical(ucur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(u_rt == u_max)
+
+    let i_min: isize = isize::min()
+    let (ibuf, ilen) = match encode_sol_to(i_min, BoundedSink<32>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let icur = match ByteCursor::subrange(ibuf, 0, ilen) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let i_rt = match <isize as SolDecode>::decode_canonical(icur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(i_rt == i_min)
+
+    let i_max: isize = isize::max()
+    let (imax_buf, imax_len) = match encode_sol_to(i_max, BoundedSink<32>::new()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let imax_cur = match ByteCursor::subrange(imax_buf, 0, imax_len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let imax_rt = match <isize as SolDecode>::decode_canonical(imax_cur) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(imax_rt == i_max)
+
+    // On targets narrower than 256 bits (Native 64-bit, Wasm 32-bit), out-of-range
+    // usize and isize words (including missing sign extension) must fail.
+    if (usize::max() as u256) < u256::max() {
+        let too_big: u256 = (usize::max() as u256) + 1
+        let (bbuf, blen) = match encode_sol_to(too_big, BoundedSink<32>::new()) {
+            Result::Ok(v) => v,
+            Result::Err(_) => core::panic(),
+        }
+        let bcur = match ByteCursor::subrange(bbuf, 0, blen) {
+            Result::Ok(c) => c,
+            Result::Err(_) => core::panic(),
+        }
+        assert!(match <usize as SolDecode>::decode_canonical(bcur) {
+            Result::Err(SolError::NonCanonical { .. }) => true,
+            _ => false,
+        })
+
+        // isize::max() + 1 must fail.
+        let isize_max_u256: u256 = (usize::max() / 2) as u256
+        let i_over: u256 = isize_max_u256 + 1
+        let (obuf, olen) = match encode_sol_to(i_over, BoundedSink<32>::new()) {
+            Result::Ok(v) => v,
+            Result::Err(_) => core::panic(),
+        }
+        let ocur = match ByteCursor::subrange(obuf, 0, olen) {
+            Result::Ok(c) => c,
+            Result::Err(_) => core::panic(),
+        }
+        assert!(match <isize as SolDecode>::decode_canonical(ocur) {
+            Result::Err(SolError::NonCanonical { .. }) => true,
+            _ => false,
+        })
+
+        // isize::min() - 1 must fail.
+        let i_under: u256 = u256::max() - isize_max_u256 - 1
+        let (ubuf2, ulen2) = match encode_sol_to(i_under, BoundedSink<32>::new()) {
+            Result::Ok(v) => v,
+            Result::Err(_) => core::panic(),
+        }
+        let ucur2 = match ByteCursor::subrange(ubuf2, 0, ulen2) {
+            Result::Ok(c) => c,
+            Result::Err(_) => core::panic(),
+        }
+        assert!(match <isize as SolDecode>::decode_canonical(ucur2) {
+            Result::Err(SolError::NonCanonical { .. }) => true,
+            _ => false,
+        })
+
+        // Missing sign extension for a negative value (low bits all 1, upper bits 0) must fail.
+        let bad_sign: u256 = usize::max() as u256
+        let (sbuf, slen) = match encode_sol_to(bad_sign, BoundedSink<32>::new()) {
+            Result::Ok(v) => v,
+            Result::Err(_) => core::panic(),
+        }
+        let scur = match ByteCursor::subrange(sbuf, 0, slen) {
+            Result::Ok(c) => c,
+            Result::Err(_) => core::panic(),
+        }
+        assert!(match <isize as SolDecode>::decode_canonical(scur) {
+            Result::Err(SolError::NonCanonical { .. }) => true,
+            _ => false,
+        })
+    }
+}
+
+#[test]
+fn test_canonical_decode_rejects_offset_above_usize_max() {
+    // On Wasm32 (where usize::max() < MAX_SOL_OFFSET), an offset word such as
+    // (usize::max() as u256) + 33 would truncate to 32 if not checked against scope
+    // before downcast_truncate(). Verify both array and derived struct canonical decode
+    // reject such offsets with InvalidOffset, and also reject offsets past scope on all targets.
+    let bad_arr_off: u256 = if (usize::max() as u256) < MAX_SOL_OFFSET {
+        (usize::max() as u256) + 33
+    } else {
+        96
+    }
+    var arr_sink = BoundedSink<64>::new()
+    arr_sink = match write_be_u256(arr_sink, bad_arr_off) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    arr_sink = match write_be_u256(arr_sink, 0) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    let (arr_buf, arr_len) = match arr_sink.finish() {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let arr_cur = match ByteCursor::subrange(arr_buf, 0, arr_len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(match <[SolDynBytes<8>; 1] as SolDecode>::decode_canonical(arr_cur) {
+        Result::Err(SolError::InvalidOffset { .. }) => true,
+        _ => false,
+    })
+
+    // Same check for derived DynamicEnvelope (HEAD_SIZE = 96; field 1 is SolDynBytes<16>,
+    // field 2 is SolDynString<16>). On Wasm32, (usize::max() as u256) + 97 wraps to 96.
+    let bad_env_off: u256 = if (usize::max() as u256) < MAX_SOL_OFFSET {
+        (usize::max() as u256) + 97
+    } else {
+        192
+    }
+    var env_sink = BoundedSink<160>::new()
+    env_sink = match write_be_u256(env_sink, 7) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    env_sink = match write_be_u256(env_sink, bad_env_off) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    env_sink = match write_be_u256(env_sink, 128) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    env_sink = match write_be_u256(env_sink, 0) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    env_sink = match write_be_u256(env_sink, 0) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    let (env_buf, env_len) = match env_sink.finish() {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let env_cur = match ByteCursor::subrange(env_buf, 0, env_len) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(match DynamicEnvelope::decode_canonical(env_cur) {
+        Result::Err(SolError::InvalidOffset { .. }) => true,
+        _ => false,
+    })
+}

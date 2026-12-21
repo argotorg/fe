@@ -11,7 +11,6 @@ use visibility_checker::is_scope_nameable_by_plain_path;
 pub use visibility_checker::is_scope_visible_from;
 
 use crate::core::hir_def::TopLevelMod;
-use common::ingot::Ingot;
 pub use import_resolver::ResolvedImports;
 pub use items_in_scope::items_in_scope;
 pub use name_resolver::{
@@ -61,8 +60,8 @@ impl ModuleAnalysisPass for ImportAnalysisPass {
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
     ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
-        let ingot = top_mod.ingot(db);
-        resolve_imports(db, ingot)
+        let view = top_mod.ingot_view(db);
+        resolve_imports(db, view)
             .0
             .iter()
             .filter(|diag| diag.top_mod(db) == top_mod)
@@ -74,22 +73,23 @@ impl ModuleAnalysisPass for ImportAnalysisPass {
 #[salsa::tracked(cycle_initial=resolve_imports_cycle_initial)]
 pub fn resolve_imports<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> (Vec<ImportDiag<'db>>, ResolvedImports<'db>) {
-    let resolver = import_resolver::ImportResolver::new(db, ingot);
+    let resolver = import_resolver::ImportResolver::new(db, view);
     let (imports, diags) = resolver.resolve_imports();
     (diags, imports)
 }
 fn resolve_imports_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> (Vec<ImportDiag<'db>>, ResolvedImports<'db>) {
     // Log initial cycle value creation for debugging
     debug!(
-        "[CYCLE INITIAL] Creating initial value for resolve_imports cycle in ingot '{}' (kind={:?})",
-        ingot.base(db),
-        ingot.kind(db)
+        "[CYCLE INITIAL] Creating initial value for resolve_imports cycle in ingot '{}' (kind={:?}, stage={:?})",
+        view.ingot(db).base(db),
+        view.ingot(db).kind(db),
+        view.stage(db)
     );
 
     // Return empty results for the initial value in case of a cycle
