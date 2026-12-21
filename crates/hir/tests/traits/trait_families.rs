@@ -4573,4 +4573,35 @@ fn same(_ x: own Fam<trait A>) -> Fam<trait A<Holder>> {
         diagnostic_codes("family_reenter_supplied_no_cycle.fe", reenter_supplied_ok),
         Vec::<String>::new()
     );
+
+    // Nested trait traversal stops at the first open (Self-dependent) default.
+    let stop_at_open_self = "\
+struct Fam<P: * -> Constraint> {}
+trait B<X = Self, Y = Fam<trait A>> {}
+trait A<T = Fam<trait B>> {}
+fn same(_ x: own Fam<trait A>) -> Fam<trait A<Fam<trait B>>> {
+    x
+}
+";
+    assert_eq!(
+        diagnostic_codes("family_stop_at_open_self_default.fe", stop_at_open_self),
+        Vec::<String>::new()
+    );
+
+    // Supplying the Self-dependent slot makes the subsequent cyclic default reachable.
+    let explicit_reaches_later = "\
+struct Fam<P: * -> Constraint> {}
+trait B<X = Self, Y = Fam<trait A>> {}
+trait A<T = Fam<trait B<bool>>> {}
+fn diff(_ x: own Fam<trait A>) -> Fam<trait A<Fam<trait B<bool>>>> {
+    x
+}
+";
+    assert_eq!(
+        diagnostic_codes(
+            "family_explicit_reaches_later_default.fe",
+            explicit_reaches_later
+        ),
+        ["8-0000"]
+    );
 }

@@ -41,8 +41,8 @@ use crate::{
         },
     },
     hir_def::{
-        Body, Const, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId, Trait,
-        TypeId, TypeKind, scope_graph::ScopeId,
+        Body, Const, GenericParam, GenericParamOwner, GenericParamView, IdentId, ItemKind, Partial,
+        PathId, Trait, TypeId, TypeKind, scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
     span::{item::LazyBodySpan, path::LazyPathSpan, types::LazyTySpan},
@@ -743,6 +743,62 @@ fn cycle_check_owner<'db>(item: ItemKind<'db>) -> Option<GenericParamOwner<'db>>
     }
 }
 
+fn generic_param_has_default(param: &GenericParam<'_>) -> bool {
+    match param {
+        GenericParam::Type(param) => param.default_ty.is_some(),
+        GenericParam::Const(param) => param.default.is_some(),
+    }
+}
+
+fn trait_param_mentions_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    view: &GenericParamView<'db>,
+) -> bool {
+    struct SelfPathFinder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        found: bool,
+    }
+
+    impl<'db> Visitor<'db> for SelfPathFinder<'db> {
+        fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
+            if !self.found {
+                walk_type(self, ctxt, ty);
+            }
+        }
+
+        fn visit_path(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>,
+            path: PathId<'db>,
+        ) {
+            if self.found {
+                return;
+            }
+            let self_ident = IdentId::make_self_ty(self.db);
+            if path.ident(self.db).to_opt() == Some(self_ident)
+                || path.root_ident(self.db) == Some(self_ident)
+            {
+                self.found = true;
+                return;
+            }
+            walk_path(self, ctxt, path);
+        }
+    }
+
+    let mut finder = SelfPathFinder { db, found: false };
+    if let GenericParam::Const(param) = &view.param
+        && let Some(ty) = param.ty.to_opt()
+    {
+        let mut ctxt = VisitorCtxt::new(db, owner.scope(), view.span().into_const_param().ty());
+        finder.visit_ty(&mut ctxt, ty);
+    }
+    if !finder.found {
+        visit_default(db, owner, view.idx, &mut finder);
+    }
+    finder.found
+}
+
 struct CycleVisitor<'db> {
     db: &'db dyn HirAnalysisDb,
     visiting_owners: FxHashSet<(GenericParamOwner<'db>, usize)>,
@@ -761,7 +817,16 @@ impl<'db> CycleVisitor<'db> {
             return;
         }
         for view in owner.params(self.db) {
-            if has_forward_source_dependency(self.db, owner, view.idx) {
+            if matches!(owner, GenericParamOwner::Trait(_)) && view.idx >= supplied_args {
+                // Completion stops at the first open trait default, so nested
+                // trait-family cycle traversal must not walk past it.
+                if has_forward_source_dependency(self.db, owner, view.idx)
+                    || !generic_param_has_default(view.param)
+                    || trait_param_mentions_self(self.db, owner, &view)
+                {
+                    break;
+                }
+            } else if has_forward_source_dependency(self.db, owner, view.idx) {
                 continue;
             }
             if let GenericParam::Const(param) = view.param
