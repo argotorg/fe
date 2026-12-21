@@ -1,0 +1,7 @@
+[ingot]
+name = "webgpu_queue"
+version = "0.1.0"
+assets = ["idl/webgpu.webidl"]
+
+[dependencies]
+webidl = { path = "../webidl" }

@@ -1,0 +1,735 @@
+//! Minimal streaming pure-Fe JSON cursor over [`core::codec::ByteSeq`] and
+//! [`core::asset::Asset`], with located compile-time diagnostics via
+//! `core::meta::fail(DiagSite::Call, ...)`.
+
+use core::asset::{
+    Asset, eq_bytes, eq_range, find_byte, ident_from, skip_ascii_ws, string_lit_from,
+}
+use core::codec::ByteSeq
+use core::marker::Copy
+use core::meta::{Code, DiagSite, Expr, Ident, Item, append, empty, fail, ident, string_literal}
+use core::num::IntDowncast
+use core::option::Option
+
+const CH_TAB: u8 = 9
+const CH_LF: u8 = 10
+const CH_CR: u8 = 13
+const CH_SPACE: u8 = 32
+const CH_DQUOTE: u8 = 34
+const CH_COMMA: u8 = 44
+const CH_MINUS: u8 = 45
+const CH_DOT: u8 = 46
+const CH_ZERO: u8 = 48
+const CH_NINE: u8 = 57
+const CH_COLON: u8 = 58
+const CH_LBRACKET: u8 = 91
+const CH_BACKSLASH: u8 = 92
+const CH_RBRACKET: u8 = 93
+const CH_LBRACE: u8 = 123
+const CH_RBRACE: u8 = 125
+
+/// Half-open byte span `[start, end)` into a [`JsonSource`].
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Copy for Span {}
+
+impl Span {
+    pub fn new(_ start: usize, _ end: usize) -> Self {
+        Self { start, end }
+    }
+
+    pub fn len(self) -> usize {
+        if self.end >= self.start {
+            self.end - self.start
+        } else {
+            0
+        }
+    }
+}
+
+/// Byte source with slice-accelerated primitives for streaming JSON parsing.
+pub trait JsonSource: ByteSeq + Copy {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident
+    fn string_lit_from(self, _ start: usize, _ end: usize) -> Code<Expr>
+}
+
+impl JsonSource for Asset {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize {
+        skip_ascii_ws(self, start, end)
+    }
+
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize {
+        find_byte(self, start, end, needle)
+    }
+
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool {
+        eq_bytes(self, start, end, lit)
+    }
+
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool {
+        eq_range(self, a_start, a_end, self, b_start, b_end)
+    }
+
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident {
+        ident_from(self, start, end)
+    }
+
+    fn string_lit_from(self, _ start: usize, _ end: usize) -> Code<Expr> {
+        string_lit_from(self, start, end)
+    }
+}
+
+impl<const L: usize> JsonSource for [u8; L] {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize {
+        var i = start
+        while i < end {
+            let b = self[i]
+            if b != CH_SPACE && b != CH_TAB && b != CH_LF && b != CH_CR {
+                return i
+            }
+            i += 1
+        }
+        end
+    }
+
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize {
+        var i = start
+        while i < end {
+            if self[i] == needle {
+                return i
+            }
+            i += 1
+        }
+        end
+    }
+
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool {
+        if end < start || end - start != N {
+            return false
+        }
+        var i: usize = 0
+        while i < N {
+            if self[start + i] != lit[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool {
+        if a_end < a_start || b_end < b_start || a_end - a_start != b_end - b_start {
+            return false
+        }
+        let n = a_end - a_start
+        var i: usize = 0
+        while i < n {
+            if self[a_start + i] != self[b_start + i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident {
+        ident(self, start, end)
+    }
+
+    fn string_lit_from(self, _ start: usize, _ end: usize) -> Code<Expr> {
+        string_literal(self, start, end)
+    }
+}
+
+fn push_bytes<const CAP: usize, const N: usize>(
+    _ buf: mut [u8; CAP],
+    _ pos: usize,
+    _ lit: [u8; N],
+) -> usize {
+    var p = pos
+    var i: usize = 0
+    while i < N && p < CAP {
+        buf[p] = lit[i]
+        p += 1
+        i += 1
+    }
+    p
+}
+
+fn push_usize_decimal<const CAP: usize>(_ buf: mut [u8; CAP], _ pos: usize, _ val: usize) -> usize {
+    var digits: [u8; 20] = [0; 20]
+    var count: usize = 0
+    var n = val
+    if n == 0 {
+        digits[0] = CH_ZERO
+        count = 1
+    } else {
+        while n > 0 && count < 20 {
+            digits[count] = CH_ZERO + (n % 10).downcast_truncate()
+            n /= 10
+            count += 1
+        }
+    }
+    var p = pos
+    while count > 0 && p < CAP {
+        count -= 1
+        buf[p] = digits[count]
+        p += 1
+    }
+    p
+}
+
+pub fn line_col<S: JsonSource>(_ src: S, _ offset: usize) -> (usize, usize) {
+    let total = src.byte_len()
+    let limit = if offset <= total { offset } else { total }
+    var line: usize = 1
+    var line_start: usize = 0
+    var pos: usize = 0
+    while pos < limit {
+        let nl = src.find_byte(pos, limit, CH_LF)
+        if nl < limit {
+            line += 1
+            line_start = nl + 1
+            pos = nl + 1
+        } else {
+            pos = limit
+        }
+    }
+    (line, (limit - line_start) + 1)
+}
+
+pub fn fail_at<S: JsonSource, const M: usize>(_ src: S, _ offset: usize, _ text: [u8; M]) -> ! {
+    let (line, col) = line_col(src, offset)
+    var buf: [u8; 160] = [0; 160]
+    var p: usize = 0
+    p = push_bytes(mut buf, p, "json error at line ")
+    p = push_usize_decimal(mut buf, p, line)
+    p = push_bytes(mut buf, p, ", col ")
+    p = push_usize_decimal(mut buf, p, col)
+    p = push_bytes(mut buf, p, ": ")
+    let _ = push_bytes(mut buf, p, text)
+    fail(DiagSite::Call, buf)
+}
+
+/// Streaming cursor over a JSON byte sequence.
+pub struct JsonCursor<S: JsonSource> {
+    pub src: S,
+    pub pos: usize,
+    pub end: usize,
+}
+
+impl<S: JsonSource> Copy for JsonCursor<S> {}
+
+fn is_hex_digit(_ b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn is_json_delim(_ b: u8) -> bool {
+    b == CH_SPACE
+        || b == CH_TAB
+        || b == CH_LF
+        || b == CH_CR
+        || b == CH_COMMA
+        || b == CH_RBRACE
+        || b == CH_RBRACKET
+}
+
+/// Validates an RFC 8259 JSON number starting at `pos` and returns the byte
+/// offset immediately after the number.
+fn skip_json_number<S: JsonSource>(_ src: S, _ start: usize, _ end: usize) -> usize {
+    var p = start
+    if p < end && src.byte_at(p) == 45 {
+        // '-'
+        p += 1
+    }
+    if p >= end {
+        fail_at(src, start, "invalid JSON number")
+    }
+    let first_digit = src.byte_at(p)
+    if first_digit == 48 {
+        // '0': no leading zeros allowed (e.g. `01`)
+        p += 1
+    } else if first_digit >= 49 && first_digit <= 57 {
+        p += 1
+        while p < end {
+            let d = src.byte_at(p)
+            if d >= 48 && d <= 57 {
+                p += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        fail_at(src, start, "invalid JSON number")
+    }
+    if p < end && src.byte_at(p) == 46 {
+        // '.'
+        p += 1
+        if p >= end {
+            fail_at(src, p, "expected digit after decimal point in JSON number")
+        }
+        let fd = src.byte_at(p)
+        if fd < 48 || fd > 57 {
+            fail_at(src, p, "expected digit after decimal point in JSON number")
+        }
+        p += 1
+        while p < end {
+            let d = src.byte_at(p)
+            if d >= 48 && d <= 57 {
+                p += 1
+            } else {
+                break
+            }
+        }
+    }
+    if p < end {
+        let e = src.byte_at(p)
+        if e == 101 || e == 69 {
+            // 'e' or 'E'
+            p += 1
+            if p < end {
+                let sign = src.byte_at(p)
+                if sign == 43 || sign == 45 {
+                    p += 1
+                }
+            }
+            if p >= end {
+                fail_at(src, p, "expected digit in JSON number exponent")
+            }
+            let ed = src.byte_at(p)
+            if ed < 48 || ed > 57 {
+                fail_at(src, p, "expected digit in JSON number exponent")
+            }
+            p += 1
+            while p < end {
+                let d = src.byte_at(p)
+                if d >= 48 && d <= 57 {
+                    p += 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if p < end && !is_json_delim(src.byte_at(p)) {
+        fail_at(src, p, "unexpected trailing character in JSON number")
+    }
+    p
+}
+
+impl<S: JsonSource> JsonCursor<S> {
+    pub fn new(_ src: S) -> Self {
+        Self {
+            src,
+            pos: 0,
+            end: src.byte_len(),
+        }
+    }
+
+    pub fn skip_ws(self) -> Self {
+        Self {
+            src: self.src,
+            pos: self.src.skip_ws(self.pos, self.end),
+            end: self.end,
+        }
+    }
+
+    pub fn expect_byte<const M: usize>(self, _ expected: u8, _ text: [u8; M]) -> Self {
+        let c = self.skip_ws()
+        if c.pos >= c.end || c.src.byte_at(c.pos) != expected {
+            fail_at(c.src, c.pos, text)
+        }
+        Self {
+            src: c.src,
+            pos: c.pos + 1,
+            end: c.end,
+        }
+    }
+
+    /// Parses and validates an RFC 8259 JSON string literal, returning
+    /// `(content_span, next_cursor)`. Rejects unescaped control bytes
+    /// (`0x00..=0x1F`) and invalid escape sequences.
+    pub fn parse_string(self) -> (Span, Self) {
+        let c = self.skip_ws()
+        if c.pos >= c.end || c.src.byte_at(c.pos) != CH_DQUOTE {
+            fail_at(c.src, c.pos, "expected JSON string literal")
+        }
+        let content_start = c.pos + 1
+        var p = content_start
+        while p < c.end {
+            let b = c.src.byte_at(p)
+            if b == CH_DQUOTE {
+                return (
+                    Span::new(content_start, p),
+                    Self {
+                        src: c.src,
+                        pos: p + 1,
+                        end: c.end,
+                    },
+                )
+            }
+            if b < 32 {
+                fail_at(c.src, p, "unescaped control character in JSON string")
+            }
+            if b == CH_BACKSLASH {
+                p += 1
+                if p >= c.end {
+                    fail_at(c.src, c.pos, "unterminated escape sequence in JSON string")
+                }
+                let esc = c.src.byte_at(p)
+                if esc == CH_DQUOTE
+                    || esc == CH_BACKSLASH
+                    || esc == 47
+                    || esc == 98
+                    || esc == 102
+                    || esc == 110
+                    || esc == 114
+                    || esc == 116
+                {
+                    p += 1
+                } else if esc == 117 {
+                    // `\uXXXX`
+                    if p + 4 >= c.end {
+                        fail_at(c.src, p, "incomplete unicode escape in JSON string")
+                    }
+                    if !is_hex_digit(c.src.byte_at(p + 1))
+                        || !is_hex_digit(c.src.byte_at(p + 2))
+                        || !is_hex_digit(c.src.byte_at(p + 3))
+                        || !is_hex_digit(c.src.byte_at(p + 4))
+                    {
+                        fail_at(c.src, p, "invalid hex digit in JSON unicode escape")
+                    }
+                    p += 5
+                } else {
+                    fail_at(c.src, p, "invalid escape sequence in JSON string")
+                }
+            } else {
+                p += 1
+            }
+        }
+        fail_at(c.src, c.pos, "unterminated JSON string literal")
+    }
+
+    /// Skips and validates one complete RFC 8259 JSON value iteratively
+    /// (objects, arrays, strings, numbers, booleans, null) up to depth 64.
+    pub fn skip_value(self) -> Self {
+        var c = self.skip_ws()
+        var kinds: u64 = 0
+        var depth: u64 = 0
+        // 0 = expect value, 1 = expect object key string, 2 = expect `,` or closer
+        var state: u8 = 0
+        while true {
+            c = c.skip_ws()
+            if c.pos >= c.end {
+                fail_at(c.src, c.pos, "unexpected end of JSON input")
+            }
+            let b = c.src.byte_at(c.pos)
+            if state == 0 {
+                if b == CH_DQUOTE {
+                    let (_, next) = c.parse_string()
+                    c = next
+                    if depth == 0 {
+                        return c
+                    }
+                    state = 2
+                } else if b == CH_LBRACE {
+                    if depth >= 64 {
+                        fail_at(c.src, c.pos, "JSON nesting depth exceeds 64")
+                    }
+                    let bit: u64 = 1 << depth
+                    kinds = kinds | bit
+                    depth += 1
+                    c.pos += 1
+                    c = c.skip_ws()
+                    if c.pos < c.end && c.src.byte_at(c.pos) == CH_RBRACE {
+                        depth -= 1
+                        kinds = kinds ^ bit
+                        c.pos += 1
+                        if depth == 0 {
+                            return c
+                        }
+                        state = 2
+                    } else {
+                        state = 1
+                    }
+                } else if b == CH_LBRACKET {
+                    if depth >= 64 {
+                        fail_at(c.src, c.pos, "JSON nesting depth exceeds 64")
+                    }
+                    let bit: u64 = 1 << depth
+                    kinds = kinds & (0xffffffffffffffff ^ bit)
+                    depth += 1
+                    c.pos += 1
+                    c = c.skip_ws()
+                    if c.pos < c.end && c.src.byte_at(c.pos) == CH_RBRACKET {
+                        depth -= 1
+                        c.pos += 1
+                        if depth == 0 {
+                            return c
+                        }
+                        state = 2
+                    } else {
+                        state = 0
+                    }
+                } else if b == 116 {
+                    // `true`
+                    if c.pos + 4 > c.end || !c.src.eq_bytes(c.pos, c.pos + 4, "true") {
+                        fail_at(c.src, c.pos, "invalid JSON literal")
+                    }
+                    c.pos += 4
+                    if c.pos < c.end && !is_json_delim(c.src.byte_at(c.pos)) {
+                        fail_at(c.src, c.pos, "unexpected trailing character after JSON literal")
+                    }
+                    if depth == 0 {
+                        return c
+                    }
+                    state = 2
+                } else if b == 102 {
+                    // `false`
+                    if c.pos + 5 > c.end || !c.src.eq_bytes(c.pos, c.pos + 5, "false") {
+                        fail_at(c.src, c.pos, "invalid JSON literal")
+                    }
+                    c.pos += 5
+                    if c.pos < c.end && !is_json_delim(c.src.byte_at(c.pos)) {
+                        fail_at(c.src, c.pos, "unexpected trailing character after JSON literal")
+                    }
+                    if depth == 0 {
+                        return c
+                    }
+                    state = 2
+                } else if b == 110 {
+                    // `null`
+                    if c.pos + 4 > c.end || !c.src.eq_bytes(c.pos, c.pos + 4, "null") {
+                        fail_at(c.src, c.pos, "invalid JSON literal")
+                    }
+                    c.pos += 4
+                    if c.pos < c.end && !is_json_delim(c.src.byte_at(c.pos)) {
+                        fail_at(c.src, c.pos, "unexpected trailing character after JSON literal")
+                    }
+                    if depth == 0 {
+                        return c
+                    }
+                    state = 2
+                } else if b == 45 || (b >= 48 && b <= 57) {
+                    c.pos = skip_json_number(c.src, c.pos, c.end)
+                    if depth == 0 {
+                        return c
+                    }
+                    state = 2
+                } else {
+                    fail_at(c.src, c.pos, "expected JSON value")
+                }
+            } else if state == 1 {
+                let (_, after_key) = c.parse_string()
+                c = after_key.expect_byte(CH_COLON, "expected `:` after JSON key")
+                state = 0
+            } else {
+                let shift: u64 = depth - 1
+                let top_is_obj = ((kinds >> shift) & 1) == 1
+                if b == CH_COMMA {
+                    c.pos += 1
+                    state = if top_is_obj { 1 } else { 0 }
+                } else if top_is_obj && b == CH_RBRACE {
+                    depth -= 1
+                    let bit: u64 = 1 << depth
+                    kinds = kinds ^ bit
+                    c.pos += 1
+                    if depth == 0 {
+                        return c
+                    }
+                    state = 2
+                } else if !top_is_obj && b == CH_RBRACKET {
+                    depth -= 1
+                    c.pos += 1
+                    if depth == 0 {
+                        return c
+                    }
+                    state = 2
+                } else {
+                    fail_at(c.src, c.pos, "expected `,` or matching closing delimiter in JSON")
+                }
+            }
+        }
+        c
+    }
+
+    /// Counts elements in a JSON array starting at `[` and returns `(count, after_rbracket)`.
+    pub fn count_array_elems(self) -> (usize, Self) {
+        var c = self.expect_byte(CH_LBRACKET, "expected `[` for JSON array").skip_ws()
+        if c.pos < c.end && c.src.byte_at(c.pos) == CH_RBRACKET {
+            return (
+                0,
+                Self {
+                    src: c.src,
+                    pos: c.pos + 1,
+                    end: c.end,
+                },
+            )
+        }
+        var count: usize = 0
+        while true {
+            c = c.skip_value().skip_ws()
+            count += 1
+            if c.pos >= c.end {
+                fail_at(c.src, c.pos, "unterminated JSON array")
+            }
+            let b = c.src.byte_at(c.pos)
+            if b == CH_RBRACKET {
+                return (
+                    count,
+                    Self {
+                        src: c.src,
+                        pos: c.pos + 1,
+                        end: c.end,
+                    },
+                )
+            }
+            if b != CH_COMMA {
+                fail_at(c.src, c.pos, "expected `,` or `]` in JSON array")
+            }
+            c.pos += 1
+        }
+        (count, c)
+    }
+}
+
+/// Streams a standard ABI JSON array (`[{"type":"function","name":...,"inputs":[...],"outputs":[...]}, ...]`)
+/// and emits typed Fe items (`pub const fn <name>() -> (usize, usize)` plus `pub const ABI_FUNCTION_COUNT: usize`).
+pub fn generate_abi_summary<S: JsonSource>(_ src: S) -> Code<Item> {
+    var c = JsonCursor::new(src)
+        .expect_byte(CH_LBRACKET, "ABI JSON root must be an array")
+        .skip_ws()
+    var out: Code<Item> = empty<Item>()
+    var fn_count: usize = 0
+
+    if c.pos < c.end && c.src.byte_at(c.pos) == CH_RBRACKET {
+        c.pos += 1
+        c = c.skip_ws()
+        if c.pos != c.end {
+            fail_at(c.src, c.pos, "unexpected trailing content after JSON root")
+        }
+        return quote {
+            pub const ABI_FUNCTION_COUNT: usize = 0
+        }
+    }
+
+    while true {
+        c = c.expect_byte(CH_LBRACE, "expected ABI entry object `{`").skip_ws()
+        var is_function = false
+        var name_span = Span::new(0, 0)
+        var has_name = false
+        var input_count: usize = 0
+        var output_count: usize = 0
+
+        if c.pos < c.end && c.src.byte_at(c.pos) != CH_RBRACE {
+            while true {
+                let (key, after_key) = c.parse_string()
+                let after_colon = after_key.expect_byte(CH_COLON, "expected `:` after JSON key")
+                if src.eq_bytes(key.start, key.end, "type") {
+                    let (val, next) = after_colon.parse_string()
+                    if src.eq_bytes(val.start, val.end, "function") {
+                        is_function = true
+                    }
+                    c = next
+                } else if src.eq_bytes(key.start, key.end, "name") {
+                    let (val, next) = after_colon.parse_string()
+                    name_span = val
+                    has_name = true
+                    c = next
+                } else if src.eq_bytes(key.start, key.end, "inputs") {
+                    let (n, next) = after_colon.count_array_elems()
+                    input_count = n
+                    c = next
+                } else if src.eq_bytes(key.start, key.end, "outputs") {
+                    let (n, next) = after_colon.count_array_elems()
+                    output_count = n
+                    c = next
+                } else {
+                    c = after_colon.skip_value()
+                }
+                c = c.skip_ws()
+                if c.pos >= c.end {
+                    fail_at(c.src, c.pos, "unterminated ABI entry object")
+                }
+                let sep = c.src.byte_at(c.pos)
+                if sep == CH_RBRACE {
+                    c.pos += 1
+                    break
+                }
+                if sep != CH_COMMA {
+                    fail_at(c.src, c.pos, "expected `,` or `}` in ABI entry object")
+                }
+                c.pos += 1
+            }
+        } else {
+            c = c.expect_byte(CH_RBRACE, "expected `}` closing ABI entry")
+        }
+
+        if is_function && has_name {
+            let fn_id = src.ident_from(name_span.start, name_span.end)
+            out = append<Item>(
+                out,
+                quote {
+                    pub const fn ${fn_id}() -> (usize, usize) {
+                        (${input_count}, ${output_count})
+                    }
+                },
+            )
+            fn_count += 1
+        }
+
+        c = c.skip_ws()
+        if c.pos >= c.end {
+            fail_at(c.src, c.pos, "unterminated ABI JSON array")
+        }
+        let sep = c.src.byte_at(c.pos)
+        if sep == CH_RBRACKET {
+            c.pos += 1
+            c = c.skip_ws()
+            if c.pos != c.end {
+                fail_at(c.src, c.pos, "unexpected trailing content after JSON root")
+            }
+            break
+        }
+        if sep != CH_COMMA {
+            fail_at(c.src, c.pos, "expected `,` or `]` in ABI JSON array")
+        }
+        c.pos += 1
+    }
+
+    append<Item>(
+        out,
+        quote {
+            pub const ABI_FUNCTION_COUNT: usize = ${fn_count}
+        },
+    )
+}
+
+fn lit_bytes<const N: usize>(_ b: [u8; N]) -> [u8; N] {
+    b
+}
+
+pub struct AbiSmokeGen {}
+impl core::meta::Generate for AbiSmokeGen {
+    fn generate() -> Code<Item> uses (core::reflect::Reflect) {
+        let raw = lit_bytes("[{\"type\":\"function\",\"name\":\"transfer\",\"inputs\":[{\"name\":\"to\",\"type\":\"address\"},{\"name\":\"amount\",\"type\":\"uint256\"}],\"outputs\":[{\"name\":\"\",\"type\":\"bool\"}]}]")
+        generate_abi_summary(raw)
+    }
+}
+
+mod abi_smoke with (AbiSmokeGen)
+
+#[test]
+fn cursor_parses_strings_and_counts_arrays() {
+    assert(abi_smoke::ABI_FUNCTION_COUNT == 1)
+    let (ins, outs) = abi_smoke::transfer()
+    assert(ins == 2)
+    assert(outs == 1)
+}

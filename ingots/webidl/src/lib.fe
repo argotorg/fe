@@ -1,0 +1,85 @@
+//! Pure-Fe Web IDL parser, linker, and compile-time binding generator.
+//!
+//! Operates directly on manifest-declared [`core::asset::Asset`] handles or
+//! plain `[u8; N]` byte slices via [`IdlSource`] / [`core::codec::ByteSeq`],
+//! reporting located `(line, col)` diagnostics through `core::meta::fail`.
+
+pub use bind::{
+    bind_all_pure, bind_all_wasm_externs, bind_pure_interface, bind_wasm_externs,
+    validate_document,
+}
+pub use parser::{
+    DeclHeader, DeclKind, IdlType, IdlTypeKind, MemberHeader, ParamHeader, parse_next_decl,
+    parse_next_member, parse_next_param,
+}
+pub use source::{
+    IdlSource, Span, canonical_import_eq, canonical_import_eq_release, line_col, snake_eq_lit,
+    snake_eq_spans,
+}
+
+fn lit_bytes<const N: usize>(_ b: [u8; N]) -> [u8; N] {
+    b
+}
+
+pub struct SmokeGen {}
+impl core::meta::Generate for SmokeGen {
+    fn generate() -> core::meta::Code<core::meta::Item> uses (core::reflect::Reflect) {
+        let src = lit_bytes("interface Foo { readonly attribute unsigned long count; undefined reset(boolean hard); }; partial interface Foo { unsigned long long extra(); }; interface mixin Shared { readonly attribute boolean active; }; Foo includes Shared;")
+        bind_all_pure(src)
+    }
+}
+
+pub struct FastPathGen {}
+impl core::meta::Generate for FastPathGen {
+    fn generate() -> core::meta::Code<core::meta::Item> uses (core::reflect::Reflect) {
+        let src = lit_bytes("interface Bar { readonly attribute unsigned long count; undefined configure(optional unsigned long mode = 1 /* ) */); };")
+        bind_all_pure(src)
+    }
+}
+
+mod smoke with (SmokeGen)
+mod fast_smoke with (FastPathGen)
+
+#[test]
+fn parses_and_validates_inline_webidl_without_idlbuf() {
+    let f = smoke::Foo::from_raw(42)
+    let b = fast_smoke::Bar::from_raw(7)
+    assert(f.raw_slot() == 42)
+    assert(f.into_raw() == 42)
+    assert(b.raw_slot() == 7)
+    assert(b.into_raw() == 7)
+}
+
+#[test]
+fn canonical_import_streaming_handles_long_names_and_release() {
+    // Two 140-byte-plus normalized names differing only past byte 128 must not collide.
+    let long = lit_bytes("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa foo bar")
+    let o = Span::new(0, 132)
+    let m1 = Span::new(133, 136)
+    let m2 = Span::new(137, 140)
+    assert(!canonical_import_eq(long, o, m1, o, m2))
+    assert(canonical_import_eq(long, o, m1, o, m1))
+
+    // Synthetic release collision checks: `A_` + release == `A` + `_release`.
+    let rel = lit_bytes("A_ A _release A__B b__release")
+    assert(canonical_import_eq_release(rel, Span::new(0, 2), Span::new(3, 4), Span::new(5, 13)))
+    assert(canonical_import_eq_release(rel, Span::new(14, 18), Span::new(3, 4), Span::new(19, 29)))
+}
+
+#[test]
+fn snake_case_streaming_equivalence() {
+    let src = lit_bytes("mapAsync map_async GPUQueue gpu_queue bodyUsed body_used")
+    assert(snake_eq_spans(src, Span::new(0, 8), Span::new(9, 18)))
+    assert(snake_eq_spans(src, Span::new(19, 27), Span::new(28, 37)))
+    assert(snake_eq_spans(src, Span::new(38, 46), Span::new(47, 56)))
+    assert(snake_eq_lit(src, Span::new(0, 8), "map_async"))
+    assert(!snake_eq_lit(src, Span::new(0, 8), "release"))
+}
+
+#[test]
+fn line_col_tracks_newlines() {
+    let src = lit_bytes("line1\nline2\n  here")
+    let (l, c) = line_col(src, 14)
+    assert(l == 3)
+    assert(c == 3)
+}
