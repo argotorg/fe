@@ -1773,7 +1773,6 @@ impl<'db> PredicateListId<'db> {
 
         let mut worklist: Vec<TraitInstId<'db>> = self.list(db).to_vec();
 
-        let mut expanded_equality_traits = FxHashSet::default();
         while let Some(pred) = worklist.pop() {
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
@@ -1802,20 +1801,13 @@ impl<'db> PredicateListId<'db> {
             // associated-type equality binding (such as `type Out: Sub<Elem = X>`).
             // Recursive or pure-bound projection chains are resolved on demand
             // in the trait solver.
-            // Recursive siblings with the same trait arguments can all reach
-            // the same equality. Count the root expansion too, so none of its
-            // projections need to repeat it. Explicit bindings still apply below.
+            // Siblings can imply different equalities involving Self. Only
+            // cut off recursion along this subject's own projection path,
+            // even when each step changes the trait arguments.
             let subject = pred.self_ty(db);
-            let mut root_subject_ty = subject;
-            while let TyData::AssocTy(assoc) = root_subject_ty.data(db) {
-                root_subject_ty = assoc.trait_.self_ty(db);
-            }
-            let subject_is_assoc_ty = root_subject_ty != subject;
-            let non_self_args = pred.args(db)[1..].to_vec();
-            let first_expansion =
-                expanded_equality_traits.insert((root_subject_ty, hir_trait, non_self_args));
+            let subject_is_assoc_ty = matches!(subject.data(db), TyData::AssocTy(_));
             let reaches_assoc_binding = subject_is_assoc_ty
-                && first_expansion
+                && !assoc_ty_projection_contains_trait(db, subject, hir_trait)
                 && trait_reaches_assoc_type_binding(db, hir_trait);
             if subject_is_assoc_ty
                 && pred.assoc_type_bindings(db).is_empty()
@@ -1846,7 +1838,9 @@ impl<'db> PredicateListId<'db> {
                     if subject_is_assoc_ty
                         && !explicitly_bound
                         && bound.assoc_type_bindings(db).is_empty()
-                        && !trait_reaches_assoc_type_binding(db, bound.def(db))
+                        && (bound.def(db) == hir_trait
+                            || assoc_ty_projection_contains_trait(db, subject, bound.def(db))
+                            || !trait_reaches_assoc_type_binding(db, bound.def(db)))
                     {
                         continue;
                     }
@@ -1956,6 +1950,20 @@ fn trait_direct_expansion_edges<'db>(
         edges.extend(assoc_ty.assoc_type_bounds(db, trait_type));
     }
     edges
+}
+
+fn assoc_ty_projection_contains_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut ty: TyId<'db>,
+    target: crate::hir_def::Trait<'db>,
+) -> bool {
+    while let TyData::AssocTy(assoc_ty) = ty.data(db) {
+        if assoc_ty.trait_.def(db) == target {
+            return true;
+        }
+        ty = assoc_ty.trait_.self_ty(db);
+    }
+    false
 }
 
 // Reachability only decides which bounds are worth expanding. A return

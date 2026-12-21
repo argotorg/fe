@@ -704,10 +704,37 @@ fn check<T: A, U: R>() {
 }
 
 #[test]
+fn distinct_sibling_equalities_hold_in_both_declaration_orders() {
+    for (first, second) in [("Left", "Right"), ("Right", "Left")] {
+        let mut db = HirAnalysisTestDb::default();
+        let src = format!(
+            r#"
+trait Marker {{}}
+trait Sub {{ type Elem: Marker }}
+trait C {{
+    type Other
+    type Out: Sub<Elem = Self::Other>
+}}
+trait A {{
+    type {first}: C
+    type {second}: C
+}}
+fn needs_marker<T: Marker>() {{}}
+fn check<T: A>() {{
+    needs_marker<T::Left::Other>()
+    needs_marker<T::Right::Other>()
+}}
+"#
+        );
+        let file = db.new_stand_alone("distinct_siblings.fe".into(), &src);
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+}
+
+#[test]
 fn recursive_siblings_with_equality_keep_eager_bounds_bounded() {
-    let mut db = HirAnalysisTestDb::default();
-    let file = db.new_stand_alone(
-        "recursive_siblings.fe".into(),
+    assert_bounded_recursive_siblings(
         r#"
 trait Marker {}
 trait Sub { type Elem: Marker }
@@ -728,6 +755,32 @@ fn check<T: R<U>, U>() {
 }
 "#,
     );
+}
+
+#[test]
+fn recursive_siblings_with_changing_arguments_keep_eager_bounds_bounded() {
+    assert_bounded_recursive_siblings(
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait R<X> {
+    type A: R<(X, u8)>
+    type B: R<(X, u16)>
+    type C: R<(X, u32)>
+    type D: R<(X, u64)>
+    type Out: Sub<Elem = X>
+}
+fn needs_marker<T: Marker>() {}
+fn check<T: R<U>, U>() {
+    needs_marker<U>()
+}
+"#,
+    );
+}
+
+fn assert_bounded_recursive_siblings(src: &str) {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("recursive_siblings.fe".into(), src);
     let (top_mod, _) = db.top_mod(file);
     let check = top_mod
         .all_funcs(&db)
