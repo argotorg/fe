@@ -1,16 +1,22 @@
 use crate::core::hir_def::{
     GenericArgListId, IdentId, Partial, PathId, PathKind, TraitRefId, TypeId,
 };
-use parser::ast::{self, GenericArgsOwner};
+use common::generation::FrozenHoleValue;
+use parser::{
+    SyntaxKind,
+    ast::{self, GenericArgsOwner, prelude::AstNode},
+};
 
 use super::FileLowerCtxt;
 
 impl<'db> PathId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Path) -> Self {
         let db = ctxt.db();
+        let quote_origin = ctxt.active_quote_origin();
 
         let mut path: Option<Self> = None;
         for seg in ast.into_iter() {
+            let seg_origin = if path.is_none() { quote_origin } else { None };
             match seg.kind() {
                 Some(ast::PathSegmentKind::QualifiedType(qualified)) => {
                     let type_ = TypeId::lower_ast_partial(ctxt, qualified.ty());
@@ -18,16 +24,16 @@ impl<'db> PathId<'db> {
 
                     if let (Partial::Present(type_), Partial::Present(trait_)) = (type_, trait_) {
                         let kind = PathKind::QualifiedType { type_, trait_ };
-                        path = Some(Self::new(db, kind, path));
+                        path = Some(Self::new_quoted(db, kind, path, seg_origin));
                     } else {
-                        // If either type or trait names are missing, just make an empty path segment
-                        path = Some(Self::new(
+                        path = Some(Self::new_quoted(
                             db,
                             PathKind::Ident {
                                 ident: Partial::Absent,
                                 generic_args: GenericArgListId::none(db),
                             },
                             path,
+                            seg_origin,
                         ));
                     }
                 }
@@ -67,16 +73,24 @@ impl<'db> PathId<'db> {
                         generic_args,
                     };
 
-                    path = Some(Self::new(db, kind, path));
+                    path = Some(Self::new_quoted(db, kind, path, seg_origin));
                 }
                 None => {
-                    // Missing segment kind, create an Ident with absent ident
                     let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
+                    let hole_ident = seg
+                        .syntax()
+                        .children()
+                        .find(|n| n.kind() == SyntaxKind::QuoteHole)
+                        .and_then(|n| ctxt.lookup_quote_hole(n.text_range()))
+                        .and_then(|val| match val {
+                            FrozenHoleValue::Ident(id) => Some(IdentId::new(db, id.spelling)),
+                            _ => None,
+                        });
                     let kind = PathKind::Ident {
-                        ident: Partial::Absent,
+                        ident: hole_ident.into(),
                         generic_args,
                     };
-                    path = Some(Self::new(db, kind, path));
+                    path = Some(Self::new_quoted(db, kind, path, seg_origin));
                 }
             }
         }

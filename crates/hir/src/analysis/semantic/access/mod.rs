@@ -14,7 +14,7 @@ mod domain;
 mod place;
 mod refine;
 mod space;
-mod trust;
+pub(crate) mod trust;
 
 use std::{collections::VecDeque, fmt, iter};
 
@@ -500,11 +500,12 @@ fn collect_semantic_access_with_blocked<'db>(
         }
         if first_visit
             && let (Some(trust), Some(call)) = (&trust, &call)
-            && let Some(site) = trust.untrusted_site(db, owner)
-            && seen_untrusted.insert((owner.scope().ingot(db), call.clone()))
+            && let Some((untrusted_ingot, site)) = trust.untrusted_site(db, owner)
+            && seen_untrusted.insert((untrusted_ingot, call.clone()))
         {
             diags.push(Box::new(UntrustedUnsafeUse {
                 root: top_mod.ingot(db),
+                untrusted_ingot,
                 call: call.clone(),
                 user: owner,
                 site,

@@ -1,7 +1,6 @@
 use core::meta::{
-    Code, Expr, Ident, Init, Item, ParamBinding, Pat, PatScope, RecvArms, Stmts, Ty, bind_local,
-    bind_param, construct, empty, ident, ident_of, with_type_pat, with_type_pat_own,
-    with_variant_pat,
+    BindMode, Code, Expr, Ident, Init, Item, ParamBinding, Pat, PatScope, RecvArms, Stmts, Ty,
+    bind_local, bind_param, construct, empty, ident, ident_of, with_type_pat, with_variant_pat,
 }
 use core::reflect::{
     Field, Reflect, Variant, field, field_count, field_name, variant, variant_field,
@@ -61,7 +60,7 @@ const TUPLE_FIELD_NAME: bool uses (Reflect) = {
 // 6. Mismatched `PatScope::field` (passing a field of `Other` into `Point`'s pattern scope).
 const WRONG_SCOPE_FIELD: bool uses (Reflect) = {
     let other_field = field(Other, 0)
-    let _ = with_type_pat<Expr>(Point, |_pat: Code<Pat>, scope: PatScope| {
+    let _ = with_type_pat<Expr>(Point, BindMode::Ref, |_pat: Code<Pat>, scope: PatScope| {
         scope.field(other_field)
     })
     true
@@ -93,13 +92,13 @@ const CONSTRUCT_NO_REFLECT: bool = {
 }
 
 const TYPE_PAT_NO_REFLECT: bool = {
-    let _ = with_type_pat<Expr>(Point, |_pat: Code<Pat>, _scope: PatScope| {
+    let _ = with_type_pat<Expr>(Point, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
         quote { 0 }
     })
     true
 }
 
-// 10. Private fields block external `construct`, `with_type_pat`, and `with_type_pat_own`
+// 10. Private fields block external `construct` and `with_type_pat` (both `Ref` and `Own`)
 // without leaking the private field count.
 const CONSTRUCT_PRIVATE_STRUCT: bool uses (Reflect) = {
     let _ = construct(vault::Secret, empty<Init>())
@@ -107,14 +106,14 @@ const CONSTRUCT_PRIVATE_STRUCT: bool uses (Reflect) = {
 }
 
 const PAT_PRIVATE_STRUCT: bool uses (Reflect) = {
-    let _ = with_type_pat<Expr>(vault::Secret, |_pat: Code<Pat>, _scope: PatScope| {
+    let _ = with_type_pat<Expr>(vault::Secret, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
         quote { 0 }
     })
     true
 }
 
 const OWN_PAT_PRIVATE_STRUCT: bool uses (Reflect) = {
-    let _ = with_type_pat_own<Expr>(vault::Secret, |_pat: Code<Pat>, _scope: PatScope| {
+    let _ = with_type_pat<Expr>(vault::Secret, BindMode::Own, |_pat: Code<Pat>, _scope: PatScope| {
         quote { 0 }
     })
     true
@@ -159,7 +158,7 @@ const ESCAPED_PAT_SCOPE: bool uses (Reflect) = {
     var leaked: Code<Expr> = quote { 0 }
     let f0 = field(Point, 0)
     with (Code<Expr> = leaked) {
-        let _ = with_type_pat<Expr>(Point, |_pat: Code<Pat>, scope: PatScope| {
+        let _ = with_type_pat<Expr>(Point, BindMode::Ref, |_pat: Code<Pat>, scope: PatScope| {
             stash_expr(scope.field(f0))
             quote { 0 }
         })
@@ -173,7 +172,7 @@ const WRONG_VARIANT_SCOPE_FIELD: bool uses (Reflect) = {
     let v0 = variant(Flag, 0)
     let v1 = variant(Flag, 1)
     let vf = variant_field(v1, 0)
-    let _ = with_variant_pat<Expr>(v0, |_pat: Code<Pat>, scope: PatScope| {
+    let _ = with_variant_pat<Expr>(v0, BindMode::Ref, |_pat: Code<Pat>, scope: PatScope| {
         scope.field(vf)
     })
     true

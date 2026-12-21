@@ -612,10 +612,13 @@ fn lower_sol_compat_impl<'db>(
             builder.empty_generic_params(),
             where_clause,
             types,
-            false,
             vec![sol_type],
             vec![],
-            false,
+            crate::hir_def::ImplTraitFlags {
+                callable_output_conflicts: false,
+                is_unsafe: false,
+                derive_provider: None,
+            },
             builder.top_mod(),
             builder.origin(),
         )

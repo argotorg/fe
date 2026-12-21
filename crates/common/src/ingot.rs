@@ -14,6 +14,19 @@ use crate::{
     urlext::UrlExt,
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// Authored derive/module requests are visible as pending inputs only.
+    InterfaceInput,
+    /// Interface projections (`requires`, `interface`, module headers) are installed.
+    ClosedInterface,
+    /// Preparation failed; authored diagnostics are retained without publishing partial plans.
+    Diagnostics { headers_checked: bool },
+    /// Full generation plans are installed for ordinary HIR checking, MIR, and codegen.
+    #[default]
+    Prepared,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IngotKind {
     /// A standalone ingot is a dummy ingot when the compiler is invoked

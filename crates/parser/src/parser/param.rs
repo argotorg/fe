@@ -862,6 +862,9 @@ impl super::Parse for WhereClauseScope {
             if parser.bump_if(SyntaxKind::Comma) {
                 continue;
             }
+            if super::item::starts_with_provider(parser) {
+                break;
+            }
             let Some(kind) = parser.current_kind().filter(|kind| starts_predicate(*kind)) else {
                 break;
             };
@@ -870,15 +873,12 @@ impl super::Parse for WhereClauseScope {
             let newline = parser.current_kind() == Some(SyntaxKind::Newline);
             parser.set_newline_as_trivia(true);
             if newline {
-                if kind == SyntaxKind::TraitKw {
+                if kind == SyntaxKind::TraitKw || self.item_block == ItemBlock::Absent {
                     break;
                 }
                 // Inside a quotation with no trailing block, a newline ends the
                 // where clause before a following spliced item or member.
-                if (self.item_block != ItemBlock::Required && parser.quote_scope_depth() > 0)
-                    || (self.item_block == ItemBlock::Absent
-                        && parser.current_kind() == Some(SyntaxKind::Dollar))
-                {
+                if self.item_block != ItemBlock::Required && parser.quote_scope_depth() > 0 {
                     break;
                 }
                 parser.add_error(ParseError::expected(

@@ -612,6 +612,24 @@ impl ImplTrait {
     pub fn item_list(&self) -> Option<TraitItemList> {
         support::child(self.syntax())
     }
+
+    /// Returns the derive provider clause, if this is a bodyless derive request:
+    /// `with (Provider)` in `impl<T> Foo for Bar<T> with (Provider)`.
+    pub fn derive_provider(&self) -> Option<WithProvider> {
+        support::child(self.syntax())
+    }
+}
+
+ast_node! {
+    /// `with (Provider)` clause on an `impl ... with (Provider)` or `mod name with (Provider)` header.
+    pub struct WithProvider,
+    SK::WithProvider,
+}
+impl WithProvider {
+    /// Returns the provider path type inside `with (Provider)`.
+    pub fn provider(&self) -> Option<super::Type> {
+        support::child(self.syntax())
+    }
 }
 
 ast_node! {

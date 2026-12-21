@@ -4,9 +4,9 @@ expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage2_errors.fe
 ---
 error[3-0037]: recursive constant definition
-    ┌─ src/reflect.fe:178:9
+    ┌─ src/reflect.fe:129:9
     │
-178 │         __reflect_size_of(t)
+129 │         __reflect_size_of(t)
     │         ^^^^^^^^^^^^^^^^^^^^ this constant requires its own value
 
 error[3-0073]: index out of bounds in const context
@@ -15,65 +15,32 @@ error[3-0073]: index out of bounds in const context
  21 │ const OOB_PRIVATE: bool uses (Reflect) = type_eq(field_type(vault::Account, 2), bool)
     │                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:190:9
+    ┌─ src/reflect.fe:141:9
     │
-190 │         __reflect_field_type(t, index)
-    │         ------------------------------ index is outside the evaluated value
-
-error[3-0073]: invalid operation in const context
-    ┌─ ctfe_reflect_stage2_errors.fe:47:50
-    │
- 47 │ const TOO_MANY_FIELDS: TypeDesc uses (Reflect) = describe(TooManyFields)
-    │                                                  ^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
-    │
-    ┌─ src/reflect.fe:186:9
-    │
-186 │         __reflect_describe(t)
-    │         --------------------- reflected type exceeds MAX_FIELDS (16)
-
-error[3-0073]: invalid operation in const context
-    ┌─ ctfe_reflect_stage2_errors.fe:69:52
-    │
- 69 │ const TOO_MANY_VARIANTS: TypeDesc uses (Reflect) = describe(TooManyVariants)
-    │                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
-    │
-    ┌─ src/reflect.fe:186:9
-    │
-186 │         __reflect_describe(t)
-    │         --------------------- reflected enum exceeds MAX_VARIANTS (16)
-
-error[3-0073]: invalid operation in const context
-    ┌─ ctfe_reflect_stage2_errors.fe:75:49
-    │
- 75 │ const LONG_NAME_DESC: TypeDesc uses (Reflect) = describe(LongFieldName)
-    │                                                 ^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
-    │
-    ┌─ src/reflect.fe:186:9
-    │
-186 │         __reflect_describe(t)
-    │         --------------------- reflected name `a_very_long_field_name_exceeding_31_bytes` exceeds MAX_NAME_LEN (31)
+141 │         __reflect_field(t, index)
+    │         ------------------------- index is outside the evaluated value
 
 error[3-0073]: recursive constant definition
-    ┌─ ctfe_reflect_stage2_errors.fe:78:46
+    ┌─ ctfe_reflect_stage2_errors.fe:28:46
     │
- 78 │ const DESC_SELF_SIZE: usize uses (Reflect) = size_of(DescSelfRef)
+ 28 │ const DESC_SELF_SIZE: usize uses (Reflect) = size_of(DescSelfRef)
     │                                              ^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:178:9
+    ┌─ src/reflect.fe:129:9
     │
-178 │         __reflect_size_of(t)
+129 │         __reflect_size_of(t)
     │         -------------------- this constant requires its own value
 
 error[3-0073]: recursive constant definition
-    ┌─ ctfe_reflect_stage2_errors.fe:82:44
+    ┌─ ctfe_reflect_stage2_errors.fe:32:41
     │
- 82 │ const DESC_SELF: TypeDesc uses (Reflect) = describe(DescSelfRef)
-    │                                            ^^^^^^^^^^^^^^^^^^^^^ while evaluating this
+ 32 │ const DESC_SELF: usize uses (Reflect) = size_of(DescSelfRef)
+    │                                         ^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:186:9
+    ┌─ src/reflect.fe:129:9
     │
-186 │         __reflect_describe(t)
-    │         --------------------- this constant requires its own value
+129 │         __reflect_size_of(t)
+    │         -------------------- this constant requires its own value
 
 error[3-0099]: `Type` is a compile-time-only type
    ┌─ ctfe_reflect_stage2_errors.fe:12:20
@@ -87,11 +54,11 @@ error[3-0099]: `CompileTime` is a compile-time-only type
 15 │ const LEAK_CT: CompileTime uses (r: CompileTime) = r
    │                ^^^^^^^^^^^ a compile-time-only type cannot be the type of a `const`
 
-error[8-0036]: missing effect `Reflect` required by `describe`
-   ┌─ ctfe_reflect_stage2_errors.fe:24:28
+error[8-0036]: missing effect `Reflect` required by `field_count`
+   ┌─ ctfe_reflect_stage2_errors.fe:24:23
    │
-24 │ const BAD_DESC: TypeDesc = describe(vault::Account)
-   │                            ^^^^^^^^^^^^^^^^^^^^^^^^ `describe` requires effect `Reflect` to be in scope
+24 │ const BAD_FC: usize = field_count(vault::Account)
+   │                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `field_count` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
    = request it on this constant with `uses (Reflect)` before `=`

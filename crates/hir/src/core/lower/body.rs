@@ -123,6 +123,10 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
 
 impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     pub(super) fn push_expr(&mut self, expr: Expr<'db>, origin: HirOrigin<ast::Expr>) -> ExprId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Present(expr));
         self.source_map.expr_map.insert(expr_id, origin);
 
@@ -130,6 +134,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn push_invalid_expr(&mut self, origin: HirOrigin<ast::Expr>) -> ExprId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Absent);
         self.source_map.expr_map.insert(expr_id, origin);
 
@@ -151,6 +159,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn push_stmt(&mut self, stmt: Stmt<'db>, origin: HirOrigin<ast::Stmt>) -> StmtId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let stmt_id = self.stmts.push(Partial::Present(stmt));
         self.source_map.stmt_map.insert(stmt_id, origin);
 
@@ -158,6 +170,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn push_pat(&mut self, pat: Pat<'db>, origin: HirOrigin<ast::Pat>) -> PatId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let pat_id = self.pats.push(Partial::Present(pat));
         self.source_map.pat_map.insert(pat_id, origin);
         pat_id
@@ -284,7 +300,11 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         body_expr: ExprId,
         body_kind: BodyKind,
     ) -> Body<'db> {
-        let origin = ast.map_or(HirOrigin::None, HirOrigin::raw);
+        let origin = match (self.f_ctxt.generated_origin, ast) {
+            (Some(ptr), _) => HirOrigin::Expanded(ptr),
+            (None, Some(ast)) => HirOrigin::raw(ast),
+            (None, None) => HirOrigin::None,
+        };
         let body = Body::new(
             self.f_ctxt.db(),
             self.id,

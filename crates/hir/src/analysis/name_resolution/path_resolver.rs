@@ -499,7 +499,7 @@ impl<'db> PathResError<'db> {
                             PathKind::QualifiedType { trait_, .. } => {
                                 trait_.path(db).unwrap().ident(db).unwrap()
                             }
-                            PathKind::Ident { .. } | PathKind::Type(_) => ident,
+                            PathKind::Ident { .. } | PathKind::BoundItem { .. } | PathKind::Type(_) => ident,
                         };
                         let span = trait_span.name().into();
                         PathResDiag::ExpectedTrait(span, trait_ident, res.kind_name())
@@ -648,10 +648,27 @@ pub(crate) fn resolve_type_path_definition<'db>(
     let mut parent_scope = None;
     for segment_idx in 0..path.len(db) {
         let segment = path.segment(db, segment_idx)?;
+        if let PathKind::BoundItem { item, .. } = segment.kind(db) {
+            let target_scope = item.resolve(db);
+            if segment_idx + 1 == path.len(db) {
+                return Some(NameResKind::Scope(target_scope));
+            }
+            parent_scope = Some(target_scope);
+            continue;
+        }
         if !matches!(segment.kind(db), PathKind::Ident { .. }) {
             return None;
         }
-        let query = make_query(db, segment, parent_scope.unwrap_or(scope));
+        let query_scope = parent_scope.unwrap_or_else(|| {
+            if !segment.is_self_ty(db)
+                && let Some(origin) = segment.local_quote_origin(db)
+            {
+                origin.producer.resolve(db)
+            } else {
+                scope
+            }
+        });
+        let query = make_query(db, segment, query_scope);
         let resolved = resolve_query(db, query)
             .pick(NameDomain::TYPE)
             .as_ref()
@@ -999,10 +1016,16 @@ pub(crate) fn segment_visibility_error<'db>(
     assoc_trait_nameable: bool,
     from_scope: ScopeId<'db>,
 ) -> Option<(PathId<'db>, Option<DynLazySpan<'db>>)> {
-    if path.is_self_ty(db) || assoc_trait_nameable {
+    if path.is_self_ty(db)
+        || assoc_trait_nameable
+        || matches!(path.kind(db), PathKind::BoundItem { .. })
+    {
         return None;
     }
-    (!reso.is_visible_from(db, from_scope)).then(|| (path, reso.name_span(db)))
+    let effective_from = path
+        .root_quote_origin(db)
+        .map_or(from_scope, |origin| origin.producer.resolve(db));
+    (!reso.is_visible_from(db, effective_from)).then(|| (path, reso.name_span(db)))
 }
 
 /// Like [`resolve_path_with_minter`], and `observer` sees each segment's
@@ -1588,29 +1611,31 @@ fn find_segment_written_path<'db, R>(
                 walk,
                 visit,
             ),
-            PathKind::Ident { generic_args, .. } => generic_args
-                .data(db)
-                .iter()
-                .enumerate()
-                .find_map(|(idx, arg)| {
-                    let span = segment_span
-                        .clone()
-                        .map(|span| span.generic_args().arg(idx));
-                    let (ty, position, span) = match arg {
-                        GenericArg::Type(arg) => (
-                            arg.ty,
-                            TypePosition::GenericArg,
-                            span.map(|span| span.into_type_arg().ty()),
-                        ),
-                        GenericArg::AssocType(binding) if trait_path => (
-                            binding.ty,
-                            TypePosition::Type,
-                            span.map(|span| span.into_assoc_type_arg().ty()),
-                        ),
-                        _ => return None,
-                    };
-                    find_written_path(db, ty.to_opt()?, position, span, walk, visit)
-                }),
+            PathKind::Ident { generic_args, .. } | PathKind::BoundItem { generic_args, .. } => {
+                generic_args
+                    .data(db)
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, arg)| {
+                        let span = segment_span
+                            .clone()
+                            .map(|span| span.generic_args().arg(idx));
+                        let (ty, position, span) = match arg {
+                            GenericArg::Type(arg) => (
+                                arg.ty,
+                                TypePosition::GenericArg,
+                                span.map(|span| span.into_type_arg().ty()),
+                            ),
+                            GenericArg::AssocType(binding) if trait_path => (
+                                binding.ty,
+                                TypePosition::Type,
+                                span.map(|span| span.into_assoc_type_arg().ty()),
+                            ),
+                            _ => return None,
+                        };
+                        find_written_path(db, ty.to_opt()?, position, span, walk, visit)
+                    })
+            }
         }
     })
 }
@@ -1901,6 +1926,16 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         let ty = lower_hir_ty_with_minter(db, type_, scope, assumptions, lowering_cx);
         return Ok(Out::resolved(PathRes::Ty(ty)));
     }
+    if let PathKind::BoundItem { item, .. } = path.kind(db) {
+        let target_scope = item.resolve(db);
+        let res = NameRes::new_from_scope(
+            target_scope,
+            NameDomain::TYPE | NameDomain::VALUE,
+            super::name_resolver::NameDerivation::Def,
+        );
+        return Out::finish_name_res(db, res, path, cx);
+    }
+
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -2029,7 +2064,15 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         Some(PathRes::Const(..) | PathRes::Mod(_)) | None => {}
     };
 
-    let bucket = resolve_query(db, make_query(db, path, parent_scope));
+    let query_scope = if parent_res.is_none()
+        && !path.is_self_ty(db)
+        && let Some(origin) = path.local_quote_origin(db)
+    {
+        origin.producer.resolve(db)
+    } else {
+        parent_scope
+    };
+    let bucket = resolve_query(db, make_query(db, path, query_scope));
     let value = (is_tail && resolve_tail_as_value).then(|| bucket.pick(NameDomain::VALUE));
     let res = if let Some(Ok(res)) = value {
         *decided_by_value = true;

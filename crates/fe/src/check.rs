@@ -396,9 +396,24 @@ fn check_ingot_and_dependencies(
         return true;
     }
 
+    let gen_diags = db.prepare_ingots(std::slice::from_ref(ingot_url));
+    let Some(ingot) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
+        eprintln!("Error: Could not resolve ingot {ingot_url}");
+        return true;
+    };
     let diagnostics = CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen);
     let hir_has_errors = diagnostics.hir.has_errors(db);
     let mut has_errors = hir_has_errors;
+
+    if !gen_diags.is_empty() {
+        db.emit_complete_diagnostics(&gen_diags);
+        if gen_diags
+            .iter()
+            .any(|diag| diag.severity == common::diagnostics::Severity::Error)
+        {
+            has_errors = true;
+        }
+    }
 
     if !diagnostics.hir.is_empty() && (!reported || !hir_has_errors) {
         diagnostics.hir.emit(db);
@@ -470,9 +485,22 @@ fn check_single_file(
 
     // Try to get the file and check it for errors
     if let Some(file) = db.workspace().get(db, &file_url) {
+        let gen_diags = db.prepare_file(file);
         let top_mod = db.top_mod(file);
         let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &file_url);
         let mut has_errors = false;
+
+        if !gen_diags.is_empty() {
+            let gen_has_errors = gen_diags
+                .iter()
+                .any(|diag| diag.severity == common::diagnostics::Severity::Error);
+            if gen_has_errors {
+                eprintln!("errors in {file_url}");
+                eprintln!();
+                has_errors = true;
+            }
+            db.emit_complete_diagnostics(&gen_diags);
+        }
 
         if !diagnostics.hir.is_empty() {
             has_errors = diagnostics.hir.has_errors(db);

@@ -1,8 +1,7 @@
 use core::meta::{
-    Code, Expr, Fields, Ident, Init, Item, ParamBinding, Params, Pat, PatScope, RecvArms, Stmts,
-    Ty, TyList, append, bind_local, bind_locals, bind_param, construct, construct_variant, empty,
-    ident, ident_of, push_init, string_literal, with_type_pat, with_type_pat_own,
-    with_variant_pat, with_variant_pat_own,
+    BindMode, Code, Expr, Fields, Ident, Init, Item, ParamBinding, Params, Pat, PatScope, RecvArms,
+    Stmts, Ty, TyList, append, bind_local, bind_locals, bind_param, construct, construct_variant,
+    empty, ident, ident_of, init, string_literal, with_type_pat, with_variant_pat,
 }
 use core::reflect::{
     Reflect, field, field_count, field_index, field_name, field_ty, is_record_variant,
@@ -11,7 +10,9 @@ use core::reflect::{
 }
 
 mod vault {
-    use core::meta::{Code, Expr, Init, Pat, PatScope, construct, empty, push_init, with_type_pat_own}
+    use core::meta::{
+        BindMode, Code, Expr, Init, Pat, PatScope, append, construct, empty, init, with_type_pat,
+    }
     use core::reflect::{Reflect, field, field_count, field_index, field_ty, type_eq}
 
     pub struct Account {
@@ -27,13 +28,13 @@ mod vault {
         let f2 = field(Account, 2)
         core::assert(field_index(f1) == 1)
         core::assert(type_eq(field_ty(f1), u256))
-        // Inside `vault`, all fields of `Account` are visible, so `with_type_pat_own`
+        // Inside `vault`, all fields of `Account` are visible, so `with_type_pat(..., BindMode::Own)`
         // and `construct` succeed.
-        let _rebuilt: Code<Expr> = with_type_pat_own<Expr>(Account, |pat: Code<Pat>, scope: PatScope| {
+        let _rebuilt: Code<Expr> = with_type_pat<Expr>(Account, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
             let e0 = scope.field(f0)
             let e1 = scope.field(f1)
             let e2 = scope.field(f2)
-            let inits = push_init(push_init(push_init(empty<Init>(), e0), e1), e2)
+            let inits = append<Init>(append<Init>(append<Init>(empty<Init>(), init(e0)), init(e1)), init(e2))
             let built = construct(Account, inits)
             quote {
                 match acc {
@@ -143,10 +144,10 @@ fn build_reflect_and_destructure() -> bool uses (Reflect) {
     core::assert(type_eq(field_ty(tf1), u256))
 
     // Scoped struct/tuple destructuring via `with_type_pat` + `PatScope::field`.
-    let _tup_code: Code<Expr> = with_type_pat<Expr>((u8, u256), |pat: Code<Pat>, scope: PatScope| {
+    let _tup_code: Code<Expr> = with_type_pat<Expr>((u8, u256), BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
         let e0 = scope.field(field((u8, u256), 0))
         let e1 = scope.field(field((u8, u256), 1))
-        let inits = push_init(push_init(empty<Init>(), e0), e1)
+        let inits = append<Init>(init(e0), init(e1))
         let rebuilt = construct((u8, u256), inits)
         quote {
             match x {
@@ -176,10 +177,10 @@ fn build_reflect_and_destructure() -> bool uses (Reflect) {
     let vf1 = variant_field(v2, 1)
     let _vfn0: Ident = field_name(vf0)
 
-    let _var_code: Code<Expr> = with_variant_pat<Expr>(v2, |pat: Code<Pat>, scope: PatScope| {
+    let _var_code: Code<Expr> = with_variant_pat<Expr>(v2, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
         let a = scope.field(vf0)
         let b = scope.field(vf1)
-        let inits = push_init(push_init(empty<Init>(), a), b)
+        let inits = append<Init>(init(a), init(b))
         let rebuilt = construct_variant(v2, inits)
         quote {
             match ev {
@@ -192,11 +193,11 @@ fn build_reflect_and_destructure() -> bool uses (Reflect) {
     let p0 = field(Pair, 0)
     let p1 = field(Pair, 1)
     let _own_type_code: Code<Expr> =
-        with_type_pat_own<Expr>(Pair, |pat: Code<Pat>, scope: PatScope| {
+        with_type_pat<Expr>(Pair, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
             let a = scope.field(p0)
             let b = scope.field(p1)
-            let inits_a = push_init(empty<Init>(), a)
-            let inits_b = push_init(empty<Init>(), b)
+            let inits_a = init(a)
+            let inits_b = init(b)
             let merged_inits = append<Init>(inits_a, inits_b)
             let rebuilt = construct(Pair, merged_inits)
             quote {
@@ -206,7 +207,7 @@ fn build_reflect_and_destructure() -> bool uses (Reflect) {
             }
         })
     let _own_var_code: Code<Expr> =
-        with_variant_pat_own<Expr>(v2, |pat: Code<Pat>, scope: PatScope| {
+        with_variant_pat<Expr>(v2, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
             let a = scope.field(vf0)
             let b = scope.field(vf1)
             quote {
@@ -235,7 +236,7 @@ fn build_reflect_and_destructure() -> bool uses (Reflect) {
     let generic_spread: Code<Ty> = quote type { Foo<u8, ${..field_tys}> }
     let arr_len: usize = 4
     let nested_array: Code<Ty> = quote type { [${nested_tuple}; ${arr_len}] }
-    let call_args: Code<Init> = push_init(empty<Init>(), quote { 2 })
+    let call_args: Code<Init> = init(quote { 2 })
     let _call_spread: Code<Expr> = quote { foo(1, ${..call_args}) }
     let scalar_u256: u256 = 42
     let scalar_flag: bool = true

@@ -69,7 +69,24 @@ impl<'db> TypeId<'db> {
             ast::TypeKind::TraitFamily(family) => {
                 TypeKind::TraitFamily(TraitRefId::lower_ast_partial(ctxt, family.trait_ref()))
             }
-            ast::TypeKind::QuoteHole(_) => TypeKind::Path(Partial::Absent),
+            ast::TypeKind::QuoteHole(hole) => {
+                use common::generation::FrozenHoleValue;
+                use parser::ast::prelude::AstNode;
+                if let Some(val) = ctxt.lookup_quote_hole(hole.syntax().text_range()) {
+                    match val {
+                        FrozenHoleValue::Type(frozen_ty) => {
+                            return ctxt.lower_frozen_ty(&frozen_ty);
+                        }
+                        FrozenHoleValue::Code(code) => return ctxt.lower_frozen_ty_code(&code),
+                        FrozenHoleValue::Ident(ident) => {
+                            let path = PathId::from_str(ctxt.db(), &ident.spelling);
+                            return TypeId::new(ctxt.db(), TypeKind::Path(Partial::Present(path)));
+                        }
+                        _ => {}
+                    }
+                }
+                TypeKind::Path(Partial::Absent)
+            }
         };
 
         TypeId::new(ctxt.db(), kind)

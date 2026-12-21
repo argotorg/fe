@@ -474,6 +474,8 @@ pub enum SyntaxKind {
     TraitItemList,
     /// `impl Trait for Foo { .. }`
     ImplTrait,
+    /// `with (Provider)` generation/derivation request clause on an item header.
+    WithProvider,
     /// `const FOO: i32 = 1`
     Const,
     /// `static_assert(expr)`
@@ -875,6 +877,7 @@ impl SyntaxKind {
             SyntaxKind::TraitUsesItem => "`trait` effect row item",
             SyntaxKind::TraitShapeItem => "`trait` shape item",
             SyntaxKind::ImplTrait => "`impl` trait block",
+            SyntaxKind::WithProvider => "`with (Provider)` request clause",
             SyntaxKind::Const => "const definition",
             SyntaxKind::StaticAssert => "static assertion",
             SyntaxKind::Use => "`use` statement",

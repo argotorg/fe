@@ -449,10 +449,13 @@ where
             generic_params,
             where_clause,
             types,
-            false,
             consts,
             vec![],
-            false,
+            crate::hir_def::ImplTraitFlags {
+                callable_output_conflicts: false,
+                is_unsafe: false,
+                derive_provider: None,
+            },
             self.top_mod(),
             origin,
         )

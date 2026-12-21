@@ -38,7 +38,10 @@ impl<'db> Expr<'db> {
                 Self::ItemQuote { candidates, holes }
             }
 
-            ast::ExprKind::QuoteHole(_) => {
+            ast::ExprKind::QuoteHole(hole) => {
+                if let Some(val) = ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range()) {
+                    return ctxt.lower_frozen_hole_expr(&val);
+                }
                 return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
             }
 
@@ -169,6 +172,22 @@ impl<'db> Expr<'db> {
                     Some(FieldIndex::Ident(IdentId::lower_token(ctxt.f_ctxt, name))).into()
                 } else if let Some(num) = field.field_index() {
                     Some(FieldIndex::Index(IntegerId::lower_ast(ctxt.f_ctxt, num))).into()
+                } else if let Some(hole) = field
+                    .syntax()
+                    .children()
+                    .find(|n| n.kind() == parser::SyntaxKind::QuoteHole)
+                    .and_then(|n| ctxt.f_ctxt.lookup_quote_hole(n.text_range()))
+                {
+                    match hole {
+                        common::generation::FrozenHoleValue::Field(field_ref) => {
+                            Some(ctxt.f_ctxt.field_index_from_frozen_ref(&field_ref)).into()
+                        }
+                        common::generation::FrozenHoleValue::Ident(ident) => Some(
+                            FieldIndex::Ident(IdentId::new(ctxt.f_ctxt.db(), ident.spelling)),
+                        )
+                        .into(),
+                        _ => None.into(),
+                    }
                 } else {
                     None.into()
                 };
@@ -223,9 +242,9 @@ impl<'db> Expr<'db> {
                 let arm = match_
                     .arms()
                     .map(|arms| {
-                        arms.into_iter()
-                            .map(|arm| MatchArm::lower_ast(ctxt, arm))
-                            .collect()
+                        let mut out = Vec::new();
+                        ctxt.lower_match_arm_list(&arms, &mut out);
+                        out
                     })
                     .into();
 
@@ -291,10 +310,10 @@ impl<'db> Expr<'db> {
         leading: Vec<StmtId>,
     ) -> ExprId {
         ctxt.f_ctxt.enter_block_scope();
-        let stmts = leading
-            .into_iter()
-            .chain(block.stmts().map(|stmt| Stmt::push_to_body(ctxt, stmt)))
-            .collect();
+        let mut stmts = leading;
+        for stmt in block.stmts() {
+            ctxt.lower_stmt_or_splice(stmt, &mut stmts);
+        }
         let expr_id = ctxt.push_expr(Self::Block(stmts, kind), HirOrigin::raw(ast));
 
         for item in block.items() {
@@ -662,7 +681,7 @@ impl UnOp {
 }
 
 impl MatchArm {
-    fn lower_ast(ctxt: &mut BodyCtxt<'_, '_>, ast: ast::MatchArm) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut BodyCtxt<'_, '_>, ast: ast::MatchArm) -> Self {
         let pat = Pat::lower_ast_opt(ctxt, ast.pat());
         let body = Expr::push_to_body_opt(ctxt, ast.body());
         Self { pat, body }

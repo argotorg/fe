@@ -7,10 +7,27 @@ use crate::core::hir_def::{
 
 impl<'db> GenericArgListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArgList) -> Self {
-        let args = ast
-            .into_iter()
-            .map(|arg| GenericArg::lower_ast(ctxt, arg))
-            .collect::<Vec<_>>();
+        use parser::ast::prelude::AstNode;
+        let mut args = Vec::new();
+        for arg in ast {
+            if let ast::GenericArgKind::Type(ref type_arg) = arg.kind()
+                && let Some(ty) = type_arg.ty()
+                && let ast::TypeKind::QuoteHole(hole) = ty.kind()
+                && hole.is_spread()
+                && let Some(common::generation::FrozenHoleValue::Code(code)) =
+                    ctxt.lookup_quote_hole(hole.syntax().text_range())
+            {
+                let mut expanded = Vec::new();
+                ctxt.lower_frozen_ty_list(&code, &mut expanded);
+                for t in expanded {
+                    args.push(GenericArg::Type(TypeGenericArg {
+                        ty: Partial::Present(t),
+                    }));
+                }
+                continue;
+            }
+            args.push(GenericArg::lower_ast(ctxt, arg));
+        }
         Self::new(ctxt.db(), args, true)
     }
 
@@ -342,7 +359,7 @@ impl<'db> FuncParam<'db> {
 }
 
 impl<'db> WherePredicate<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::WherePredicate) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::WherePredicate) -> Self {
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
         let bounds = ast
             .bounds()

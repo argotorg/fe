@@ -621,9 +621,9 @@ impl<'db> Func<'db> {
         // first needed (`Func::body`).
         let eager_body = ast
             .body()
-            .filter(ast::BlockExpr::declares_items)
+            .filter(|body| ctxt.generated_origin.is_some() || body.declares_items())
             .map(|body| Body::lower_func_body(ctxt, &ast, body));
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
         let top_mod = ctxt.top_mod();
 
         let fn_ = Self::new(
@@ -755,7 +755,7 @@ fn lower_uses_params<'db>(
 }
 
 impl<'db> AssocRow<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitUsesItem) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitUsesItem) -> Self {
         validate_assoc_item_attrs(
             ctxt,
             ast.attr_list(),
@@ -998,7 +998,7 @@ impl<'db> AssocTyDecl<'db> {
 
     /// An associated shape, `shape Step`: an associated type of the
     /// `shape` kind.
-    fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
+    pub(super) fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
         AssocTyDecl {
             attributes: AttrListId::lower_ast_opt(ctxt, ast.attr_list()),
             name: IdentId::lower_token_partial(ctxt, ast.name()),
@@ -1017,9 +1017,16 @@ impl<'db> ImplTrait<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         // Lower generic params first so they are in scope for trait-ref/type and where-clause lowering.
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
-        let where_clause = WhereClauseId::lower_ast_opt(ctxt, ast.where_clause());
+        let mut where_clause = WhereClauseId::lower_ast_opt(ctxt, ast.where_clause());
         let mut trait_ref = TraitRefId::lower_ast_partial(ctxt, ast.trait_ref());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
+        let derive_provider = if ast.item_list().is_none() {
+            ast.derive_provider()
+                .and_then(|wp| wp.provider())
+                .map(|provider_ty| TypeId::lower_ast(ctxt, provider_ty))
+        } else {
+            None
+        };
         let origin = HirOrigin::raw(&ast);
 
         // The `-> R` of a callable trait's sugar,
@@ -1103,6 +1110,72 @@ impl<'db> ImplTrait<'db> {
             }
         }
 
+        if derive_provider.is_some() && ast.item_list().is_none() {
+            let db = ctxt.db();
+            let gen_inputs = db.generation_inputs();
+            let ingot_base = ctxt.top_mod().ingot(db).base(db);
+            let stage = gen_inputs.stage_for_ingot(db, ingot_base);
+            if matches!(
+                stage,
+                common::ingot::Stage::ClosedInterface | common::ingot::Stage::Prepared
+            ) && let Some(file_url) = ctxt.top_mod().file(db).url(db)
+            {
+                let header_range = ast.syntax().text_range();
+                let key = common::generation::RequestKey::new(
+                    file_url,
+                    header_range,
+                    common::generation::RequestKind::Derive,
+                );
+                if let Some(plan) = gen_inputs.derive_plans(db).get(&key).cloned() {
+                    let prev_origin = ctxt.generated_origin;
+                    let prev_header_range = ctxt.active_derive_header_range;
+                    ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
+                    ctxt.active_derive_header_range = Some(header_range);
+
+                    // Wire `Derive::requires` predicates directly into `where_clause`.
+                    if let Some(req) = &plan.requires
+                        && !req.is_empty()
+                    {
+                        let mut preds = where_clause.predicates(db).to_vec();
+                        ctxt.lower_frozen_where_code(req, &mut preds);
+                        where_clause = WhereClauseId::new(db, preds);
+                    }
+
+                    let install_full = stage == common::ingot::Stage::Prepared
+                        && plan.level == common::generation::DerivePlanLevel::Full;
+                    let mut seen_funcs = rustc_hash::FxHashSet::default();
+                    if let Some(iface) = &plan.interface_items
+                        && !iface.is_empty()
+                    {
+                        ctxt.lower_frozen_impl_trait_items(
+                            iface,
+                            &mut types,
+                            &mut consts,
+                            &mut rows,
+                            &mut seen_funcs,
+                            install_full,
+                        );
+                    }
+                    if install_full
+                        && let Some(derived) = &plan.derive_items
+                        && !derived.is_empty()
+                    {
+                        ctxt.lower_frozen_impl_trait_items(
+                            derived,
+                            &mut types,
+                            &mut consts,
+                            &mut rows,
+                            &mut seen_funcs,
+                            false,
+                        );
+                    }
+
+                    ctxt.active_derive_header_range = prev_header_range;
+                    ctxt.generated_origin = prev_origin;
+                }
+            }
+        }
+
         let callable_output_conflicts = callable_shape
             .is_some_and(|shape| shape.ret_ty().is_some())
             && out_types.iter().any(|output| {
@@ -1123,10 +1196,13 @@ impl<'db> ImplTrait<'db> {
             generic_params,
             where_clause,
             types,
-            callable_output_conflicts,
             consts,
             rows,
-            ast.unsafe_kw().is_some(),
+            crate::hir_def::ImplTraitFlags {
+                callable_output_conflicts,
+                is_unsafe: ast.unsafe_kw().is_some(),
+                derive_provider,
+            },
             ctxt.top_mod(),
             origin,
         );
@@ -1135,7 +1211,7 @@ impl<'db> ImplTrait<'db> {
 }
 
 impl<'db> AssocTyDef<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitTypeItem) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitTypeItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
@@ -1145,7 +1221,7 @@ impl<'db> AssocTyDef<'db> {
         }
     }
 
-    fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
+    pub(super) fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
@@ -1157,7 +1233,7 @@ impl<'db> AssocTyDef<'db> {
 }
 
 impl<'db> AssocConstDecl<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitConstItem) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitConstItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = IdentId::lower_token_partial(ctxt, ast.name());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
@@ -1174,7 +1250,7 @@ impl<'db> AssocConstDecl<'db> {
 }
 
 impl<'db> AssocConstDef<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitConstItem) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitConstItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let value = ast.value().map(|expr| Body::lower_ast(ctxt, expr)).into();
 

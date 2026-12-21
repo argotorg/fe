@@ -906,8 +906,38 @@ impl super::Parse for ImplScope {
 
         parse_type(parser, None)?;
 
-        parser.expect_and_pop_recovery_stack()?;
-        parse_where_clause_opt(parser, ItemBlock::Required)?;
+        let mut has_provider = is_impl_trait && starts_with_provider(parser);
+        if has_provider {
+            parser.parse(WithProviderScope::default())?;
+            parser.pop_recovery_stack();
+        } else {
+            parser.expect_and_pop_recovery_stack()?;
+        }
+        parse_where_clause_opt(
+            parser,
+            if has_provider {
+                ItemBlock::Absent
+            } else {
+                ItemBlock::Required
+            },
+        )?;
+
+        if is_impl_trait && !has_provider && starts_with_provider(parser) {
+            parser.parse(WithProviderScope::default())?;
+            has_provider = true;
+        }
+
+        if has_provider {
+            // Bodyless derive request: trailing `{ ... }` is a parse error.
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let has_trailing_brace = parser.current_kind() == Some(SyntaxKind::LBrace);
+            parser.set_newline_as_trivia(newline_as_trivia);
+            if has_trailing_brace {
+                parser.error("derived `impl` cannot have a body `{ ... }`");
+                parser.parse(ImplTraitItemListScope::default())?;
+            }
+            return Ok(());
+        }
 
         if parser.find_and_pop(
             SyntaxKind::LBrace,
@@ -918,6 +948,37 @@ impl super::Parse for ImplScope {
             } else {
                 parser.parse(ImplItemListScope::default())?;
             }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn starts_with_provider<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    let newline_as_trivia = parser.set_newline_as_trivia(true);
+    let is_with_lparen = parser.current_token().is_some_and(|t| t.text() == "with")
+        && matches!(
+            parser.peek_n_non_trivia(2).as_slice(),
+            [SyntaxKind::Ident, SyntaxKind::LParen]
+        );
+    parser.set_newline_as_trivia(newline_as_trivia);
+    is_with_lparen
+}
+
+define_scope! { WithProviderScope, WithProvider, (RParen) }
+impl super::Parse for WithProviderScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.bump_expected(SyntaxKind::Ident);
+        parser.bump_expected(SyntaxKind::LParen);
+        let newline_as_trivia = parser.set_newline_as_trivia(true);
+        let res = parse_type(parser, None);
+        parser.set_newline_as_trivia(newline_as_trivia);
+        res?;
+        if parser.current_kind() == Some(SyntaxKind::RParen) {
+            parser.bump();
+        } else {
+            parser.error("expected `)` after provider path");
         }
         Ok(())
     }
