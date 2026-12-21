@@ -1,0 +1,672 @@
+use core::codec::{BoundedSink}
+use core::marker::Copy
+use core::result::Result
+use ssz::basic::{SszDecode, SszEncode, SszLayout, decode_from}
+use ssz::collections::{
+    Bitlist, Bitvector, ByteList, ByteVector, List, ProgressiveBitlist, ProgressiveList, Vector,
+}
+use ssz::error::SszError
+use ssz::gindex::validate_multiproof_indices
+use ssz::hasher::{Chunk, Sha256Soft, Shake256_320, SszHash, hash_tree_root, shake256_to_40}
+use ssz::merkle::{
+    Mixin, TreeShape, hash_basic_list, hash_basic_progressive_list, hash_basic_vector,
+    hash_composite_list, hash_progressive_bytes, hash_progressive_container, hash_union,
+    merkleize_chunks,
+}
+
+fn assert_chunk40(_ actual: Chunk<Shake256_320>, _ expected: [u8; 40]) {
+    assert!(actual == Chunk<Shake256_320>::from_bytes(expected))
+}
+
+fn assert_bytes40(_ actual: [u8; 40], _ expected: [u8; 40]) {
+    assert!(Chunk<Shake256_320>::from_bytes(actual) == Chunk<Shake256_320>::from_bytes(expected))
+}
+
+#[test]
+fn test_eip8526_cases_a_through_g() {
+    // Case A: Vector(hash=shake256_320)[uint64, 6]([1, 2, 3, 4, 5, 6])
+    let a = Vector<u64, 6>::new([1, 2, 3, 4, 5, 6])
+    assert_chunk40(
+        hash_basic_vector<u64, Shake256_320, 6>(a),
+        [
+            0xe0, 0xba, 0x06, 0x1b, 0x2c, 0xfa, 0xbf, 0x11, 0x5e, 0x5d,
+            0xc6, 0x38, 0x5e, 0xf6, 0xcb, 0x07, 0xa7, 0x20, 0xbc, 0x9f,
+            0xd7, 0x39, 0x2b, 0x7f, 0x27, 0x78, 0x81, 0x83, 0xda, 0xcb,
+            0xd4, 0x9b, 0x9e, 0xa9, 0x45, 0x73, 0x68, 0xfe, 0x3a, 0xdf,
+        ],
+    )
+
+    // Case B: Vector(hash=shake256_320)[uint128, 5]([1, 2, 3, 4, 5])
+    let b = Vector<u128, 5>::new([1, 2, 3, 4, 5])
+    assert_chunk40(
+        hash_basic_vector<u128, Shake256_320, 5>(b),
+        [
+            0x4b, 0x8d, 0x49, 0xe8, 0xc3, 0x64, 0xfe, 0xc3, 0x4f, 0x88,
+            0x4a, 0x01, 0x8c, 0x18, 0x86, 0xfe, 0x97, 0xea, 0xac, 0x0f,
+            0xb6, 0x8f, 0x4c, 0x50, 0xdf, 0x9c, 0x88, 0xc8, 0x2d, 0x17,
+            0xdf, 0xb1, 0x2c, 0x08, 0xc9, 0x0e, 0xc5, 0x84, 0x1e, 0xbd,
+        ],
+    )
+
+    // Case C: Bitvector(hash=shake256_320)[577] with bits 0, 256, 320 set.
+    var c_bytes: [u8; 73] = [0; 73]
+    c_bytes[0] = 1
+    c_bytes[32] = 1
+    c_bytes[40] = 1
+    let c = match Bitvector<577>::from_bytes(c_bytes) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_chunk40(
+        hash_tree_root<Bitvector<577>, Shake256_320>(c),
+        [
+            0x1c, 0x5d, 0x47, 0xc0, 0xc5, 0xc8, 0x4c, 0xad, 0x68, 0xe8,
+            0x70, 0x16, 0xf8, 0x17, 0x62, 0xda, 0x0c, 0xac, 0x30, 0xc9,
+            0xef, 0x32, 0xc2, 0xf9, 0x68, 0xa4, 0xa8, 0x0e, 0xc5, 0x71,
+            0x9f, 0x88, 0x05, 0x96, 0x21, 0x42, 0x45, 0xd5, 0xc9, 0x19,
+        ],
+    )
+
+    // Case D([]): List(hash=shake256_320)[ByteVector[80], 4]([])
+    let d_empty = List<ByteVector<80>, 4>::empty()
+    assert_chunk40(
+        hash_composite_list<ByteVector<80>, Shake256_320, 4>(d_empty),
+        [
+            0x5a, 0xa4, 0x7a, 0x6c, 0xc1, 0x18, 0x19, 0x45, 0xfb, 0x9c,
+            0xce, 0xc0, 0x87, 0x82, 0x03, 0x0c, 0xbd, 0x1d, 0x85, 0x46,
+            0x9e, 0xdb, 0x63, 0x6c, 0xd2, 0xbb, 0xe1, 0x22, 0x28, 0x76,
+            0x92, 0x46, 0xad, 0x82, 0x7d, 0xd3, 0xbf, 0x02, 0x47, 0x49,
+        ],
+    )
+
+    // Case D([bytes(range(80))])
+    var r80: [u8; 80] = [0; 80]
+    var i: usize = 0
+    while i < 80 {
+        r80[i] = i.downcast_truncate()
+        i += 1
+    }
+    let bv80 = ByteVector<80>::new(r80)
+    let d_one = match List<ByteVector<80>, 4>::from_parts(
+        [bv80, ByteVector<80>::zero(), ByteVector<80>::zero(), ByteVector<80>::zero()],
+        1,
+    ) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_chunk40(
+        hash_composite_list<ByteVector<80>, Shake256_320, 4>(d_one),
+        [
+            0xe4, 0x69, 0xc6, 0x6c, 0x2c, 0x0d, 0xcc, 0x9c, 0xc8, 0x0c,
+            0x6b, 0x9a, 0x93, 0xdb, 0x9e, 0x4c, 0x22, 0x82, 0xff, 0x2f,
+            0xb3, 0xd6, 0xa3, 0x4b, 0x9a, 0x33, 0xa2, 0xc9, 0x6c, 0xa2,
+            0x17, 0x3b, 0xff, 0x0f, 0xbf, 0xad, 0xeb, 0x8b, 0x78, 0x8f,
+        ],
+    )
+
+    // Case E(x=1): single-field container -> merkleize_chunks([hash(1)], limit=1)
+    let e_root = match merkleize_chunks<Shake256_320, 1>(
+        TreeShape::Bounded { chunk_limit: 1 },
+        [hash_tree_root<u64, Shake256_320>(1)],
+        1,
+        Mixin<Shake256_320>::None,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    assert!(e_root == Chunk<Shake256_320>::from_le_u64(1))
+
+    // Case F([1, 2, 3, 4, 5, 6]): List(hash=shake256_320)[uint64, 9]
+    let f = match List<u64, 9>::from_parts([1, 2, 3, 4, 5, 6, 0, 0, 0], 6) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_chunk40(
+        hash_basic_list<u64, Shake256_320, 9>(f),
+        [
+            0x3d, 0x39, 0xc4, 0x4e, 0x3a, 0x67, 0x97, 0x4c, 0x80, 0x71,
+            0x15, 0x72, 0xac, 0x45, 0x7d, 0x9f, 0x7d, 0x53, 0x22, 0x65,
+            0xab, 0x54, 0x94, 0x36, 0x10, 0x51, 0x13, 0x03, 0x3d, 0x54,
+            0x1d, 0x9b, 0xf7, 0x6a, 0x1c, 0x3f, 0x66, 0x36, 0x09, 0x30,
+        ],
+    )
+
+    // Case G([1, 2, 3]): Vector(hash=shake256_320)[uint256, 3]
+    let g = Vector<u256, 3>::new([1, 2, 3])
+    assert_chunk40(
+        hash_basic_vector<u256, Shake256_320, 3>(g),
+        [
+            0xb9, 0xde, 0x43, 0xbe, 0x23, 0xea, 0x0b, 0x40, 0x56, 0x02,
+            0x61, 0x92, 0xfd, 0x00, 0xb0, 0x0f, 0x23, 0x99, 0x19, 0x3b,
+            0xcb, 0xf9, 0xc7, 0x2c, 0x2a, 0xec, 0x00, 0x6b, 0x80, 0xcb,
+            0xf7, 0xa2, 0x66, 0x01, 0x5f, 0xbb, 0x2c, 0x74, 0x18, 0x2f,
+        ],
+    )
+}
+
+#[test]
+fn test_eip8526_cases_h_through_l() {
+    // Case H([]): Bitlist(hash=shake256_320)[577]([])
+    let h_empty = Bitlist<577>::empty()
+    assert_chunk40(
+        hash_tree_root<Bitlist<577>, Shake256_320>(h_empty),
+        [
+            0x95, 0xf9, 0x50, 0x44, 0xf8, 0x5b, 0xd8, 0x66, 0xb2, 0xac,
+            0xad, 0x61, 0x85, 0x27, 0x50, 0xb5, 0xbf, 0xe3, 0x9f, 0xc2,
+            0x98, 0xcc, 0x93, 0x67, 0x18, 0x9d, 0xf2, 0x21, 0xe5, 0x4a,
+            0x13, 0xb7, 0x2e, 0xe5, 0x2b, 0x41, 0x2c, 0x40, 0x03, 0xc3,
+        ],
+    )
+
+    // Case H([k in [0, 256, 320] for k in range(577)])
+    var h_bytes: [u8; 73] = [0; 73]
+    h_bytes[0] = 1
+    h_bytes[32] = 1
+    h_bytes[40] = 1
+    let h_bits = match Bitlist<577>::from_parts(h_bytes, 577) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_chunk40(
+        hash_tree_root<Bitlist<577>, Shake256_320>(h_bits),
+        [
+            0x84, 0x0c, 0x79, 0xdc, 0x9e, 0xe4, 0xc2, 0xa9, 0x63, 0xc2,
+            0x4f, 0xe0, 0xdf, 0x99, 0x59, 0x59, 0x94, 0x87, 0xd6, 0x0d,
+            0x8a, 0x4f, 0x8c, 0x65, 0x34, 0xd5, 0xbe, 0xf8, 0xcf, 0x04,
+            0x01, 0x65, 0x04, 0x38, 0x60, 0x9c, 0x60, 0xd6, 0x74, 0x60,
+        ],
+    )
+
+    // Case I([]) and I([1, 2, 3, 4, 5, 6]): ProgressiveList(hash=shake256_320)[uint256]
+    let i_empty = ProgressiveList<u256, 6>::empty()
+    assert_chunk40(
+        hash_basic_progressive_list<u256, Shake256_320, 6>(i_empty),
+        [
+            0xe2, 0x37, 0x05, 0xe0, 0x03, 0xf4, 0x5d, 0x69, 0x5b, 0x63,
+            0xc3, 0xe8, 0x7a, 0xb8, 0xfd, 0xc8, 0x22, 0x6b, 0x49, 0x3e,
+            0x61, 0xc4, 0x2d, 0xf9, 0x23, 0xcc, 0x0f, 0x03, 0xb5, 0x53,
+            0xaa, 0xaf, 0xeb, 0x3e, 0x73, 0xf6, 0xee, 0xbb, 0xc3, 0x99,
+        ],
+    )
+    let i_six = match ProgressiveList<u256, 6>::from_parts([1, 2, 3, 4, 5, 6], 6) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_chunk40(
+        hash_basic_progressive_list<u256, Shake256_320, 6>(i_six),
+        [
+            0x50, 0x59, 0xcc, 0x77, 0xc3, 0xf7, 0xee, 0xb1, 0x5e, 0xe0,
+            0xa4, 0x23, 0x30, 0x82, 0xeb, 0xaf, 0xdf, 0xda, 0x9c, 0xf3,
+            0x41, 0x5f, 0x13, 0x5e, 0x7e, 0xd6, 0x00, 0x7c, 0x21, 0xaf,
+            0xe2, 0x13, 0x67, 0xca, 0x7d, 0xc7, 0x21, 0x9f, 0xd1, 0x12,
+        ],
+    )
+
+    // Case J([]) and J([k in [0, 256, 320] for k in range(321)]): ProgressiveBitlist
+    let j_empty = ProgressiveBitlist<321>::empty()
+    assert_chunk40(
+        hash_tree_root<ProgressiveBitlist<321>, Shake256_320>(j_empty),
+        [
+            0xe2, 0x37, 0x05, 0xe0, 0x03, 0xf4, 0x5d, 0x69, 0x5b, 0x63,
+            0xc3, 0xe8, 0x7a, 0xb8, 0xfd, 0xc8, 0x22, 0x6b, 0x49, 0x3e,
+            0x61, 0xc4, 0x2d, 0xf9, 0x23, 0xcc, 0x0f, 0x03, 0xb5, 0x53,
+            0xaa, 0xaf, 0xeb, 0x3e, 0x73, 0xf6, 0xee, 0xbb, 0xc3, 0x99,
+        ],
+    )
+    var j_bytes: [u8; 41] = [0; 41]
+    j_bytes[0] = 1
+    j_bytes[32] = 1
+    j_bytes[40] = 1
+    let j_bits = match ProgressiveBitlist<321>::from_parts(j_bytes, 321) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    assert_chunk40(
+        hash_tree_root<ProgressiveBitlist<321>, Shake256_320>(j_bits),
+        [
+            0x10, 0x8b, 0x35, 0xc6, 0x28, 0xbe, 0xb6, 0x8e, 0x3f, 0xc0,
+            0xf7, 0x12, 0xc8, 0x6a, 0x03, 0xcf, 0x65, 0x48, 0x00, 0xbe,
+            0xc2, 0x08, 0x7a, 0xc7, 0xfc, 0xbd, 0x74, 0x7f, 0xc7, 0x9d,
+            0xf2, 0xe1, 0x10, 0x88, 0x6c, 0xf0, 0x1a, 0xe9, 0x1c, 0xca,
+        ],
+    )
+
+    // Case Square(side=1, color=2): ProgressiveContainer(active_fields=[1, 0, 1]) -> mask = 0b101 = 5
+    let sq_root = match hash_progressive_container<Shake256_320, 3>(
+        [
+            hash_tree_root<u16, Shake256_320>(1),
+            Chunk<Shake256_320>::zero(),
+            hash_tree_root<u8, Shake256_320>(2),
+        ],
+        5,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    assert_chunk40(
+        sq_root,
+        [
+            0xcd, 0xc2, 0xe5, 0x19, 0x53, 0xba, 0x90, 0x9e, 0xea, 0x00,
+            0x32, 0x8a, 0x4d, 0x87, 0x07, 0x07, 0xb5, 0xc3, 0x40, 0x7e,
+            0xd3, 0x3d, 0xd0, 0xa5, 0x87, 0x59, 0xd0, 0xa4, 0x06, 0x66,
+            0x1e, 0x53, 0x79, 0xb4, 0x73, 0x8d, 0x67, 0xc4, 0x4e, 0xd4,
+        ],
+    )
+
+    // Case K(selector=0, None) and K(selector=1, uint64(1))
+    assert_chunk40(
+        hash_union<Shake256_320>(Chunk<Shake256_320>::zero(), 0),
+        [
+            0xe2, 0x37, 0x05, 0xe0, 0x03, 0xf4, 0x5d, 0x69, 0x5b, 0x63,
+            0xc3, 0xe8, 0x7a, 0xb8, 0xfd, 0xc8, 0x22, 0x6b, 0x49, 0x3e,
+            0x61, 0xc4, 0x2d, 0xf9, 0x23, 0xcc, 0x0f, 0x03, 0xb5, 0x53,
+            0xaa, 0xaf, 0xeb, 0x3e, 0x73, 0xf6, 0xee, 0xbb, 0xc3, 0x99,
+        ],
+    )
+    assert_chunk40(
+        hash_union<Shake256_320>(hash_tree_root<u64, Shake256_320>(1), 1),
+        [
+            0xb5, 0x16, 0xc8, 0xf3, 0x62, 0xfc, 0x2f, 0x81, 0x6a, 0x36,
+            0xb4, 0x0a, 0x83, 0x18, 0x4f, 0x67, 0x5a, 0xe3, 0x3b, 0x26,
+            0x1f, 0x60, 0x19, 0x9c, 0x5a, 0x04, 0xfa, 0xc7, 0xa8, 0x5b,
+            0x85, 0x8b, 0xe6, 0xf4, 0x5d, 0x22, 0xbf, 0xbb, 0x4b, 0x69,
+        ],
+    )
+
+    // Case L(selector=1, data=Square(side=1, color=2))
+    assert_chunk40(
+        hash_union<Shake256_320>(sq_root, 1),
+        [
+            0x3f, 0xd5, 0xb3, 0xd0, 0x01, 0x99, 0xcc, 0xfb, 0x8d, 0xfb,
+            0xc4, 0xab, 0x62, 0xcb, 0xf3, 0xe0, 0x2d, 0xc5, 0x72, 0x59,
+            0x67, 0x63, 0x72, 0xad, 0xec, 0x3b, 0x43, 0xe2, 0xc0, 0x07,
+            0xd1, 0xcc, 0xe9, 0x03, 0xd5, 0xab, 0x95, 0xbb, 0x68, 0x8c,
+        ],
+    )
+
+    // Basic uint64(1) under both Shake256_320 (40B) and Sha256Soft (32B).
+    let b40 = hash_tree_root<u64, Shake256_320>(1)
+    let b32 = hash_tree_root<u64, Sha256Soft>(1)
+    assert!(b40.bytes[0] == 1 && b40.bytes[39] == 0)
+    assert!(b32.bytes[0] == 1 && b32.bytes[31] == 0)
+}
+
+fn prog_container<const N: usize>(
+    _ chunks: [Chunk<Shake256_320>; N],
+    _ mask: u256,
+) -> Chunk<Shake256_320> {
+    match hash_progressive_container<Shake256_320, N>(chunks, mask) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+}
+
+fn eip8141_gas_root(_ execution: u64, _ state: u64) -> Chunk<Shake256_320> {
+    prog_container<2>(
+        [
+            hash_tree_root<u64, Shake256_320>(execution),
+            hash_tree_root<u64, Shake256_320>(state),
+        ],
+        3,
+    )
+}
+
+fn eip8141_log_root(
+    _ addr: ByteVector<20>,
+    _ topics: List<ByteVector<32>, 4>,
+    _ data: [u8; 3],
+    _ data_len: usize,
+) -> Chunk<Shake256_320> {
+    let addr_r = hash_tree_root<ByteVector<20>, Shake256_320>(addr)
+    let topics_r = hash_composite_list<ByteVector<32>, Shake256_320, 4>(topics)
+    let data_r = hash_progressive_bytes<Shake256_320, 3>(data, data_len)
+    match merkleize_chunks<Shake256_320, 3>(
+        TreeShape::Bounded { chunk_limit: 3 },
+        [addr_r, topics_r, data_r],
+        3,
+        Mixin<Shake256_320>::None,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+}
+
+#[test]
+fn test_eip8141_pinned_receipt_four_frames() {
+    // Pinned vector from EIPs#12845 `eip-8141-receipt-vectors.json` ("four-frames").
+    let empty_logs_root = match merkleize_chunks<Shake256_320, 1>(
+        TreeShape::Progressive,
+        [Chunk<Shake256_320>::zero()],
+        0,
+        Mixin<Shake256_320>::Word(Chunk<Shake256_320>::from_le_u64(0)),
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+
+    // Frame 0: status=1, gas=(0x1f40, 0), logs=[]
+    let fr0 = hash_union<Shake256_320>(
+        prog_container<3>(
+            [
+                hash_tree_root<u8, Shake256_320>(1),
+                eip8141_gas_root(0x1f40, 0),
+                empty_logs_root,
+            ],
+            7,
+        ),
+        1,
+    )
+
+    // Frame 1: status=1, gas=(0xa028, 0x7d00), logs=[log0, log1]
+    var t1_bytes: [u8; 32] = [0; 32]
+    t1_bytes[31] = 1
+    var t2_bytes: [u8; 32] = [0; 32]
+    t2_bytes[31] = 2
+    let t1 = ByteVector<32>::new(t1_bytes)
+    let t2 = ByteVector<32>::new(t2_bytes)
+    let log_addr = ByteVector<20>::new([0x22; 20])
+    let topics0 = match List<ByteVector<32>, 4>::from_parts(
+        [t1, t2, ByteVector<32>::zero(), ByteVector<32>::zero()],
+        2,
+    ) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    let topics1 = match List<ByteVector<32>, 4>::from_parts(
+        [t2, t1, ByteVector<32>::zero(), ByteVector<32>::zero()],
+        2,
+    ) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic(),
+    }
+    let log0 = eip8141_log_root(log_addr, topics0, [0x00, 0x80, 0xff], 3)
+    let log1 = eip8141_log_root(log_addr, topics1, [0x00, 0x80, 0xff], 3)
+    let logs_f1 = match merkleize_chunks<Shake256_320, 2>(
+        TreeShape::Progressive,
+        [log0, log1],
+        2,
+        Mixin<Shake256_320>::Word(Chunk<Shake256_320>::from_le_u64(2)),
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    let fr1 = hash_union<Shake256_320>(
+        prog_container<3>(
+            [
+                hash_tree_root<u8, Shake256_320>(1),
+                eip8141_gas_root(0xa028, 0x7d00),
+                logs_f1,
+            ],
+            7,
+        ),
+        1,
+    )
+
+    // Frame 2: status=0, gas=(0x7530, 0), logs=[]
+    let fr2 = hash_union<Shake256_320>(
+        prog_container<3>(
+            [
+                hash_tree_root<u8, Shake256_320>(0),
+                eip8141_gas_root(0x7530, 0),
+                empty_logs_root,
+            ],
+            7,
+        ),
+        1,
+    )
+
+    // Frame 3: status=2, gas=(0, 0), logs=[]
+    let fr3 = hash_union<Shake256_320>(
+        prog_container<3>(
+            [
+                hash_tree_root<u8, Shake256_320>(2),
+                eip8141_gas_root(0, 0),
+                empty_logs_root,
+            ],
+            7,
+        ),
+        1,
+    )
+
+    let frame_receipts_root = match merkleize_chunks<Shake256_320, 4>(
+        TreeShape::Progressive,
+        [fr0, fr1, fr2, fr3],
+        4,
+        Mixin<Shake256_320>::Word(Chunk<Shake256_320>::from_le_u64(4)),
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+
+    let payer = ByteVector<20>::new([0x11; 20])
+    let receipt_root = hash_union<Shake256_320>(
+        prog_container<3>(
+            [
+                hash_tree_root<u64, Shake256_320>(0x1d8a8),
+                hash_tree_root<ByteVector<20>, Shake256_320>(payer),
+                frame_receipts_root,
+            ],
+            7,
+        ),
+        1,
+    )
+
+    // Expected receiptRoot: 0x61924f6b2302cbf424a09ce078a822c48fd2dac7aee01acc8f5d36f1b61b3fde3a2ad2b69a0d4bf1
+    assert_chunk40(
+        receipt_root,
+        [
+            0x61, 0x92, 0x4f, 0x6b, 0x23, 0x02, 0xcb, 0xf4, 0x24, 0xa0,
+            0x9c, 0xe0, 0x78, 0xa8, 0x22, 0xc4, 0x8f, 0xd2, 0xda, 0xc7,
+            0xae, 0xe0, 0x1a, 0xcc, 0x8f, 0x5d, 0x36, 0xf1, 0xb6, 0x1b,
+            0x3f, 0xde, 0x3a, 0x2a, 0xd2, 0xb6, 0x9a, 0x0d, 0x4b, 0xf1,
+        ],
+    )
+}
+
+#[test]
+fn test_eip8141_pinned_tx_no_proofs() {
+    // Pinned vector from EIPs#12845 `eip-8141-transaction-hash-vectors.json` ("no-proofs").
+    let empty_prog_list = match merkleize_chunks<Shake256_320, 1>(
+        TreeShape::Progressive,
+        [Chunk<Shake256_320>::zero()],
+        0,
+        Mixin<Shake256_320>::Word(Chunk<Shake256_320>::from_le_u64(0)),
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+
+    let f0 = hash_union<Shake256_320>(
+        prog_container<6>(
+            [
+                hash_tree_root<u8, Shake256_320>(1),
+                hash_tree_root<u8, Shake256_320>(3),
+                hash_tree_root<ByteVector<20>, Shake256_320>(ByteVector<20>::new([0x11; 20])),
+                eip8141_gas_root(0x013880, 0),
+                hash_tree_root<u256, Shake256_320>(0),
+                hash_progressive_bytes<Shake256_320, 4>([0x12, 0x34, 0x56, 0x78], 4),
+            ],
+            0x3f,
+        ),
+        1,
+    )
+    let f1 = hash_union<Shake256_320>(
+        prog_container<6>(
+            [
+                hash_tree_root<u8, Shake256_320>(2),
+                hash_tree_root<u8, Shake256_320>(0),
+                hash_tree_root<ByteVector<20>, Shake256_320>(ByteVector<20>::new([0x33; 20])),
+                eip8141_gas_root(0x7530, 0),
+                hash_tree_root<u256, Shake256_320>(0x056bc75e2d63100000),
+                hash_progressive_bytes<Shake256_320, 3>([0x00, 0x80, 0xff], 3),
+            ],
+            0x3f,
+        ),
+        1,
+    )
+    let frames_root = match merkleize_chunks<Shake256_320, 2>(
+        TreeShape::Progressive,
+        [f0, f1],
+        2,
+        Mixin<Shake256_320>::Word(Chunk<Shake256_320>::from_le_u64(2)),
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+    let fees_root = prog_container<2>(
+        [
+            hash_tree_root<u256, Shake256_320>(0x0de0b6b3a7640000),
+            hash_tree_root<u256, Shake256_320>(0x3b9aca00),
+        ],
+        3,
+    )
+    let payload_root = hash_union<Shake256_320>(
+        prog_container<7>(
+            [
+                hash_tree_root<u256, Shake256_320>(1),
+                empty_prog_list,
+                hash_tree_root<u64, Shake256_320>(7),
+                hash_tree_root<ByteVector<20>, Shake256_320>(ByteVector<20>::new([0x11; 20])),
+                frames_root,
+                fees_root,
+                empty_prog_list,
+            ],
+            0x7f,
+        ),
+        1,
+    )
+
+    // Expected payload_root inside signingPreimage[1..41]:
+    assert_chunk40(
+        payload_root,
+        [
+            0x57, 0x36, 0xf3, 0xe5, 0x24, 0x59, 0x46, 0xa3, 0x61, 0xf2,
+            0x5c, 0x38, 0x27, 0x82, 0x6d, 0x68, 0x4a, 0xe9, 0x16, 0x95,
+            0xa5, 0x2c, 0x22, 0xdc, 0x9e, 0xbd, 0x91, 0x35, 0xb5, 0xb1,
+            0xbe, 0x54, 0x96, 0xba, 0x41, 0x26, 0xcf, 0xd1, 0xe2, 0xfc,
+        ],
+    )
+
+    // Assemble 81-byte signingPreimage = 0x81 || payload_root[40] || DOMAIN_FRAME_TX(06000008) || 0^36
+    var preimage: [u8; 81] = [0; 81]
+    preimage[0] = 0x81
+    var i: usize = 0
+    while i < 40 {
+        preimage[1 + i] = payload_root.bytes[i]
+        i += 1
+    }
+    preimage[41] = 0x06
+    preimage[42] = 0x00
+    preimage[43] = 0x00
+    preimage[44] = 0x08
+
+    let wide_sig_hash = shake256_to_40<81>(preimage)
+    // Expected wideSigHash = 0x6fba8f22f98ede6e85059663ded7be5b2128fbfdef5cc43e8d161508d3da28c0f5e32833dea7af07
+    assert_bytes40(
+        wide_sig_hash,
+        [
+            0x6f, 0xba, 0x8f, 0x22, 0xf9, 0x8e, 0xde, 0x6e, 0x85, 0x05,
+            0x96, 0x63, 0xde, 0xd7, 0xbe, 0x5b, 0x21, 0x28, 0xfb, 0xfd,
+            0xef, 0x5c, 0xc4, 0x3e, 0x8d, 0x16, 0x15, 0x08, 0xd3, 0xda,
+            0x28, 0xc0, 0xf5, 0xe3, 0x28, 0x33, 0xde, 0xa7, 0xaf, 0x07,
+        ],
+    )
+}
+
+#[test]
+fn test_ssz_v020_offset_and_scope_faults() {
+    // ScopeUndivided: 5 bytes for List<u32, 4> (width 4).
+    match decode_from<List<u32, 4>, [u8; 5]>([0; 5]) {
+        Result::Err(e) => {
+            let want = SszError::ScopeUndivided { scope: 5, width: 4 }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+
+    // OverLimit: 3 u32 items (12 bytes) for List<u32, 2>.
+    match decode_from<List<u32, 2>, [u8; 12]>([0; 12]) {
+        Result::Err(e) => {
+            let want = SszError::OverLimit { limit: 2, actual: 3 }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+
+    // Variable list ScopeTooSmall: 2 bytes for List<ByteList<4>, 4>.
+    match decode_from<List<ByteList<4>, 4>, [u8; 2]>([0; 2]) {
+        Result::Err(e) => {
+            let want = SszError::ScopeTooSmall {
+                expected: 4,
+                actual: 2,
+            }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+
+    // Variable list OffsetUnaligned: first offset = 5.
+    match decode_from<List<ByteList<4>, 4>, [u8; 8]>([5, 0, 0, 0, 0, 0, 0, 0]) {
+        Result::Err(e) => {
+            let want = SszError::OffsetUnaligned { offset: 5 }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+
+    // Variable list OffsetBelowTable: first offset = 0.
+    match decode_from<List<ByteList<4>, 4>, [u8; 4]>([0, 0, 0, 0]) {
+        Result::Err(e) => {
+            let want = SszError::OffsetBelowTable {
+                offset: 0,
+                table: 4,
+            }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+
+    // Variable list OffsetPastScope: first offset = 12 in 8-byte scope.
+    match decode_from<List<ByteList<4>, 4>, [u8; 8]>([12, 0, 0, 0, 0, 0, 0, 0]) {
+        Result::Err(e) => {
+            let want = SszError::OffsetPastScope {
+                offset: 12,
+                scope: 8,
+            }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+
+    // Variable list OffsetUnordered: first=8, second=4 in 8-byte scope.
+    match decode_from<List<ByteList<4>, 4>, [u8; 8]>([8, 0, 0, 0, 4, 0, 0, 0]) {
+        Result::Err(e) => {
+            let want = SszError::OffsetUnordered { prev: 8, next: 4 }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+
+    // Multiproof index validation faults: EmptyRequest, RepeatedIndex, LeafCount.
+    match validate_multiproof_indices<2>([4, 5], 0, 0) {
+        Result::Err(e) => assert!(e == SszError::EmptyRequest),
+        _ => panic(),
+    }
+    match validate_multiproof_indices<2>([4, 4], 2, 2) {
+        Result::Err(e) => {
+            let want = SszError::RepeatedIndex { gindex: 4 }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+    match validate_multiproof_indices<2>([4, 5], 2, 1) {
+        Result::Err(e) => {
+            let want = SszError::LeafCount {
+                expected: 2,
+                actual: 1,
+            }
+            assert!(e == want)
+        }
+        _ => panic(),
+    }
+}
