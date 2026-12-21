@@ -842,6 +842,85 @@ fn check<T: A>() {
 }
 
 #[test]
+fn cross_swap_preserves_marker_bounds_in_both_declaration_orders() {
+    let left = "type Left: C<X, Y>";
+    let right = "type Right: B<Y, X>";
+    for (first, second) in [(left, right), (right, left)] {
+        assert_bounded_recursive_bounds(&format!(
+            r#"
+trait Marker {{}}
+trait Sub {{ type Elem: Marker }}
+trait B<X, Y> {{
+    type Out: Sub<Elem = X>
+    type Next: C<Y, X>
+}}
+trait C<X, Y> {{
+    type Out: Sub<Elem = Y>
+    type Next: B<X, Y>
+}}
+trait Root<X, Y> {{
+    {first}
+    {second}
+}}
+fn needs_marker<T: Marker>() {{}}
+fn check<T: Root<X, Y>, X, Y>() {{
+    needs_marker<X>()
+    needs_marker<Y>()
+}}
+"#
+        ));
+    }
+}
+
+#[test]
+fn growing_cycle_preserves_marker_bounds_in_both_declaration_orders() {
+    let left = "type Left: C<X>";
+    let right = "type Right: B<X>";
+    for (first, second) in [(left, right), (right, left)] {
+        assert_bounded_recursive_bounds(&format!(
+            r#"
+trait Marker {{}}
+trait Sub {{ type Elem: Marker }}
+trait B<Z>: Sub<Elem = Z> {{ type Next: C<Z> }}
+trait C<X> {{ type Next: B<(X, u8)> }}
+trait Root<X> {{
+    {first}
+    {second}
+}}
+fn needs_marker<T: Marker>() {{}}
+fn check<T: Root<X>, X>() {{
+    needs_marker<X>()
+    needs_marker<(X, u8)>()
+}}
+"#
+        ));
+    }
+}
+
+#[test]
+fn recursive_clique_with_unrelated_self_bound_stays_bounded() {
+    let count = assert_bounded_recursive_bounds(
+        r#"
+trait Marker {}
+trait Tag<T> {}
+trait Sub { type Elem: Marker }
+trait Exit<X> {
+    type Other
+    type Extra: Tag<Self::Other>
+    type Out: Sub<Elem = X>
+}
+trait A<X> { type Step: B<X> + C<X> + D<X> + Exit<X> }
+trait B<X> { type Step: A<X> + C<X> + D<X> + Exit<X> }
+trait C<X> { type Step: A<X> + B<X> + D<X> + Exit<X> }
+trait D<X> { type Step: A<X> + B<X> + C<X> + Exit<X> }
+fn needs_marker<T: Marker>() {}
+fn check<T: A<U>, U>() { needs_marker<U>() }
+"#,
+    );
+    assert!(count <= 20, "eagerly collected {count} predicates");
+}
+
+#[test]
 fn recursive_clique_with_independent_exits_stays_bounded() {
     for extra in ["", " + Exit<X>"] {
         let src = format!(

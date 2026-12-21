@@ -1820,8 +1820,17 @@ impl<'db> PredicateListId<'db> {
                 && !*self_dependencies
                     .entry(hir_trait)
                     .or_insert_with(|| trait_equality_depends_on_self(db, hir_trait))
-                && !seen_self_independent_traits.insert((hir_trait, pred.args(db)[1..].to_vec()))
             {
+                expand_independent_equalities(
+                    db,
+                    (hir_trait, pred.args(db)[1..].to_vec()),
+                    &mut seen_self_independent_traits,
+                    |bound| {
+                        if all_predicates.insert(bound) {
+                            worklist.push(bound);
+                        }
+                    },
+                );
                 continue;
             }
             let formal_trait =
@@ -1866,12 +1875,8 @@ impl<'db> PredicateListId<'db> {
                     // would be a second candidate for every method of the impl.
                     // A bound still generic in an argument or a binding,
                     // `Reader: Read<T>`, is evidence no implementation gives.
-                    let concrete = |ty: &TyId<'db>| {
-                        !ty.has_invalid(db) && !ty.has_param(db) && !ty.has_projection(db)
-                    };
-                    let concrete = trait_inst.args(db).iter().all(concrete)
-                        && trait_inst.assoc_type_bindings(db).values().all(concrete);
-                    if concrete || step_introduces_recursive_assoc_projection(db, pred, trait_inst)
+                    if predicate_is_concrete(db, trait_inst)
+                        || step_introduces_recursive_assoc_projection(db, pred, trait_inst)
                     {
                         continue;
                     }
@@ -1961,6 +1966,146 @@ fn trait_direct_expansion_edges<'db>(
     edges
 }
 
+fn predicate_is_concrete<'db>(db: &'db dyn HirAnalysisDb, pred: TraitInstId<'db>) -> bool {
+    pred.args(db)
+        .iter()
+        .chain(pred.assoc_type_bindings(db).values())
+        .all(|ty| !ty.has_invalid(db) && !ty.has_param(db) && !ty.has_projection(db))
+}
+
+fn trait_reaches_assoc_type_binding<'db>(
+    db: &'db dyn HirAnalysisDb,
+    start: crate::hir_def::Trait<'db>,
+) -> bool {
+    trait_reaches_assoc_type_binding_avoiding(db, start, &FxHashSet::default())
+}
+
+type EqualityNode<'db> = (crate::hir_def::Trait<'db>, Vec<TyId<'db>>);
+
+fn expand_independent_equalities<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: EqualityNode<'db>,
+    seen_self_independent_traits: &mut FxHashSet<EqualityNode<'db>>,
+    mut emit: impl FnMut(TraitInstId<'db>),
+) {
+    let mut visited_this_root = FxHashSet::default();
+    let mut active_stack: Vec<EqualityNode<'db>> = Vec::new();
+    let mut active_set = FxHashSet::default();
+    let mut pruned_by_growing_cycle = false;
+    // A None frame finishes the current node after all its children.
+    let mut pending = vec![Some(root)];
+    while let Some(frame) = pending.pop() {
+        let Some(node) = frame else {
+            let finished = active_stack.pop().unwrap();
+            active_set.remove(&finished);
+            visited_this_root.insert(finished);
+            continue;
+        };
+        if seen_self_independent_traits.contains(&node)
+            || visited_this_root.contains(&node)
+            || active_set.contains(&node)
+        {
+            continue;
+        }
+        let (trait_, args) = &node;
+        if active_stack.iter().any(|(ancestor, old_args)| {
+            if ancestor != trait_ {
+                return false;
+            }
+            let mut subtys = FxHashSet::default();
+            for &arg in old_args {
+                collect_ty_subtys(db, arg, &mut subtys);
+            }
+            args.iter().any(|&arg| {
+                if subtys.contains(&arg) {
+                    return false;
+                }
+                if arg.has_param(db) || arg.has_projection(db) {
+                    return true;
+                }
+                // Concrete arguments can also grow by repeated wrapping.
+                let mut nested = FxHashSet::default();
+                collect_ty_subtys(db, arg, &mut nested);
+                old_args.iter().any(|old| nested.contains(old))
+            })
+        }) {
+            pruned_by_growing_cycle = true;
+            continue;
+        }
+
+        let formal_self = trait_.params(db)[0];
+        let mut formal_args = vec![formal_self];
+        formal_args.extend_from_slice(args);
+        pending.push(None);
+        for edge in trait_direct_expansion_edges(db, *trait_) {
+            let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
+            if edge.assoc_type_bindings(db).is_empty() && !reaches_binding {
+                continue;
+            }
+            let inst = Binder::bind((*trait_).into(), edge).instantiate(db, &formal_args);
+            if !inst.assoc_type_bindings(db).is_empty() {
+                emit_binding_consequences(db, inst, formal_self, &mut emit);
+            }
+            if reaches_binding {
+                pending.push(Some((inst.def(db), inst.args(db)[1..].to_vec())));
+            }
+        }
+        active_set.insert(node.clone());
+        active_stack.push(node);
+    }
+
+    // A back edge may depend on a later sibling. Publish the traversal as
+    // a unit so no member of a partially explored cycle looks complete.
+    if !pruned_by_growing_cycle {
+        seen_self_independent_traits.extend(visited_this_root);
+    }
+}
+
+// Keep projections of the synthetic receiver local until normalization
+// exposes a bound on an actual argument.
+fn emit_binding_consequences<'db>(
+    db: &'db dyn HirAnalysisDb,
+    binding: TraitInstId<'db>,
+    formal_self: TyId<'db>,
+    emit: &mut impl FnMut(TraitInstId<'db>),
+) {
+    let mut pending = vec![binding];
+    let mut visited = FxHashSet::default();
+    while let Some(inst) = pending.pop() {
+        if !visited.insert(inst) {
+            continue;
+        }
+        let owner = inst.def(db);
+        let evidence = PredicateListId::new(db, vec![inst]);
+        for edge in trait_direct_expansion_edges(db, owner) {
+            if let TyData::AssocTy(assoc) = edge.self_ty(db).data(db)
+                && !inst
+                    .assoc_type_bindings(db)
+                    .keys()
+                    .any(|key| key.name == assoc.name)
+            {
+                continue;
+            }
+            let bound = normalize_from_assumptions(
+                db,
+                Binder::bind(owner.into(), edge).instantiate(db, inst.args(db)),
+                owner.scope(),
+                evidence,
+            );
+            if predicate_is_concrete(db, bound)
+                || step_introduces_recursive_assoc_projection(db, inst, bound)
+            {
+                continue;
+            }
+            if !collect_predicate_subtys(db, bound).contains(&formal_self) {
+                emit(bound);
+            } else if !bound.assoc_type_bindings(db).is_empty() {
+                pending.push(bound);
+            }
+        }
+    }
+}
+
 // The receiver of each edge changes with Self. Only uses outside that
 // position can pass Self into an equality or a later trait argument.
 fn trait_equality_depends_on_self<'db>(
@@ -1975,6 +2120,10 @@ fn trait_equality_depends_on_self<'db>(
         }
         let mut subtys = FxHashSet::default();
         for edge in trait_direct_expansion_edges(db, trait_) {
+            let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
+            if edge.assoc_type_bindings(db).is_empty() && !reaches_binding {
+                continue;
+            }
             for &ty in edge.args(db)[1..]
                 .iter()
                 .chain(edge.assoc_type_bindings(db).values())
@@ -1984,7 +2133,9 @@ fn trait_equality_depends_on_self<'db>(
             if subtys.contains(&trait_.params(db)[0]) {
                 return true;
             }
-            stack.push(edge.def(db));
+            if reaches_binding {
+                stack.push(edge.def(db));
+            }
         }
     }
     false
