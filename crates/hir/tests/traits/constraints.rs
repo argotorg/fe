@@ -798,6 +798,73 @@ fn check<T: R<X, Y>, X, Y>() {
 }
 
 #[test]
+fn recursive_argument_swap_preserves_factored_marker_bounds() {
+    assert_bounded_recursive_bounds(
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait Bridge<X> { type Out: Sub<Elem = X> }
+trait R<X, Y> {
+    type Next: R<Y, X>
+    type Via: Bridge<X>
+}
+fn needs_marker<T: Marker>() {}
+fn check<T: R<X, Y>, X, Y>() {
+    needs_marker<X>()
+    needs_marker<Y>()
+}
+"#,
+    );
+}
+
+#[test]
+fn factored_sibling_equalities_keep_distinct_receivers() {
+    assert_bounded_recursive_bounds(
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait Bridge<X> { type Out: Sub<Elem = X> }
+trait C {
+    type Other
+    type Via: Bridge<Self::Other>
+}
+trait A {
+    type Left: C
+    type Right: C
+}
+fn needs_marker<T: Marker>() {}
+fn check<T: A>() {
+    needs_marker<T::Left::Other>()
+    needs_marker<T::Right::Other>()
+}
+"#,
+    );
+}
+
+#[test]
+fn recursive_clique_with_independent_exits_stays_bounded() {
+    for extra in ["", " + Exit<X>"] {
+        let src = format!(
+            r#"
+trait Marker {{}}
+trait Sub {{ type Elem: Marker }}
+trait Exit<X> {{ type Out: Sub<Elem = X> }}
+trait A<X> {{ type Step: B<X> + C<X> + D<X>{extra} }}
+trait B<X> {{ type Step: A<X> + C<X> + D<X>{extra} }}
+trait C<X> {{ type Step: A<X> + B<X> + D<X>{extra} }}
+trait D<X> {{ type Step: A<X> + B<X> + C<X> + Exit<X> }}
+fn needs_marker<T: Marker>() {{}}
+fn check<T: A<U>, U>() {{
+    needs_marker<U>()
+}}
+"#
+        );
+        let count = assert_bounded_recursive_bounds(&src);
+        assert!(count <= 20, "eagerly collected {count} predicates");
+    }
+}
+
+#[test]
 fn mutually_recursive_clique_with_root_equality_stays_bounded() {
     assert_bounded_recursive_bounds(
         r#"
@@ -818,7 +885,7 @@ fn check<T: A<U>, U>() {
     );
 }
 
-fn assert_bounded_recursive_bounds(src: &str) {
+fn assert_bounded_recursive_bounds(src: &str) -> usize {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone("recursive_siblings.fe".into(), src);
     let (top_mod, _) = db.top_mod(file);
@@ -835,6 +902,7 @@ fn assert_bounded_recursive_bounds(src: &str) {
     let count = param_env(&db, ItemKind::Func(check)).list(&db).len();
     assert!(count < 64, "eagerly collected {count} predicates");
     db.assert_no_diags(top_mod);
+    count
 }
 
 #[test]

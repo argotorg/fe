@@ -1773,6 +1773,9 @@ impl<'db> PredicateListId<'db> {
 
         let mut worklist: Vec<TraitInstId<'db>> = self.list(db).to_vec();
 
+        let mut seen_self_independent_traits = FxHashSet::default();
+        let mut self_dependencies = FxHashMap::default();
+
         while let Some(pred) = worklist.pop() {
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
@@ -1801,8 +1804,6 @@ impl<'db> PredicateListId<'db> {
             // associated-type equality binding (such as `type Out: Sub<Elem = X>`).
             // Recursive or pure-bound projection chains are resolved on demand
             // in the trait solver.
-            // A repeated trait can supply new direct equalities when its
-            // arguments change, but stop unbound descent on that path.
             let mut subject = pred.self_ty(db);
             let mut blocked_traits = FxHashSet::default();
             while let TyData::AssocTy(assoc_ty) = subject.data(db) {
@@ -1810,7 +1811,19 @@ impl<'db> PredicateListId<'db> {
                 subject = assoc_ty.trait_.self_ty(db);
             }
             let subject_is_assoc_ty = !blocked_traits.is_empty();
-            let repeated_trait = subject_is_assoc_ty && !blocked_traits.insert(hir_trait);
+            blocked_traits.insert(hir_trait);
+
+            // Only share deeper equality searches. Roots need their own depth-1
+            // bounds and explicit bindings can change the projected subject.
+            if subject_is_assoc_ty
+                && pred.assoc_type_bindings(db).is_empty()
+                && !*self_dependencies
+                    .entry(hir_trait)
+                    .or_insert_with(|| trait_equality_depends_on_self(db, hir_trait))
+                && !seen_self_independent_traits.insert((hir_trait, pred.args(db)[1..].to_vec()))
+            {
+                continue;
+            }
             let formal_trait =
                 TraitInstId::new_simple(db, hir_trait, hir_trait.params(db).to_vec());
             for trait_type in hir_trait.assoc_types(db) {
@@ -1831,8 +1844,7 @@ impl<'db> PredicateListId<'db> {
                     if subject_is_assoc_ty
                         && !explicitly_bound
                         && bound.assoc_type_bindings(db).is_empty()
-                        && (repeated_trait
-                            || blocked_traits.contains(&bound.def(db))
+                        && (blocked_traits.contains(&bound.def(db))
                             || !trait_reaches_assoc_type_binding_avoiding(
                                 db,
                                 bound.def(db),
@@ -1947,6 +1959,35 @@ fn trait_direct_expansion_edges<'db>(
         edges.extend(assoc_ty.assoc_type_bounds(db, trait_type));
     }
     edges
+}
+
+// The receiver of each edge changes with Self. Only uses outside that
+// position can pass Self into an equality or a later trait argument.
+fn trait_equality_depends_on_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: crate::hir_def::Trait<'db>,
+) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![trait_def];
+    while let Some(trait_) = stack.pop() {
+        if !visited.insert(trait_) {
+            continue;
+        }
+        let mut subtys = FxHashSet::default();
+        for edge in trait_direct_expansion_edges(db, trait_) {
+            for &ty in edge.args(db)[1..]
+                .iter()
+                .chain(edge.assoc_type_bindings(db).values())
+            {
+                collect_ty_subtys(db, ty, &mut subtys);
+            }
+            if subtys.contains(&trait_.params(db)[0]) {
+                return true;
+            }
+            stack.push(edge.def(db));
+        }
+    }
+    false
 }
 
 // An equality reachable only by returning to an ancestor cannot
