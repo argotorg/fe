@@ -4,13 +4,13 @@ expression: diags
 input_file: fixtures/ty_check/trait_family_default_needs_its_own_check.fe
 ---
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_family_default_needs_its_own_check.fe:15:18
+   ┌─ trait_family_default_needs_its_own_check.fe:12:18
    │
-15 │     let _x: Wrap<App<trait SelfLoop, u8>> = Wrap {}
+12 │     let _x: Wrap<App<trait SelfLoop, u8>> = Wrap {}
    │                  ^^^^^^^^^^^^^^^^^^^^^^^ `Arr<1>` doesn't implement `Never`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_family_default_needs_its_own_check.fe:18:11
+   ┌─ trait_family_default_needs_its_own_check.fe:15:11
    │
-18 │ fn f(_ x: App<trait SelfLoop, u8>) {}
+15 │ fn f(_ x: App<trait SelfLoop, u8>) {}
    │           ^^^^^^^^^^^^^^^^^^^^^^^ `Arr<1>` doesn't implement `Never`

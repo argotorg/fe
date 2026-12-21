@@ -58,6 +58,7 @@ fn copied_access(_ h: Holder<{
 
 fn inner_mismatch_hides_undefined(_ h: Holder<{
     let _: u8 = true
+    let _: u8 = false
     let _ = missing
     4
 }>) {}

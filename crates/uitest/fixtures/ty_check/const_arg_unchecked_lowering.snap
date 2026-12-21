@@ -10,9 +10,9 @@ error[2-0002]: `N` is not found
    │                                               ^ `N` is not found
 
 error[2-0002]: `MissingTy` is not found
-   ┌─ const_arg_unchecked_lowering.fe:65:12
+   ┌─ const_arg_unchecked_lowering.fe:66:12
    │
-65 │ const BAD: MissingTy = 4
+66 │ const BAD: MissingTy = 4
    │            ^^^^^^^^^ `MissingTy` is not found
 
 error[3-0011]: given type doesn't match the expected const type
@@ -21,15 +21,22 @@ error[3-0011]: given type doesn't match the expected const type
 59 │   fn inner_mismatch_hides_undefined(_ h: Holder<{
    │ ╭────────────────────────────────────────^
 60 │ │     let _: u8 = true
-61 │ │     let _ = missing
-62 │ │     4
-63 │ │ }>) {}
+61 │ │     let _: u8 = false
+62 │ │     let _ = missing
+63 │ │     4
+64 │ │ }>) {}
    │ ╰──^ expected `u8` type here, but `bool` is given
 
-error[8-0012]: undefined variable
-   ┌─ const_arg_unchecked_lowering.fe:61:13
+error[8-0000]: type mismatch
+   ┌─ const_arg_unchecked_lowering.fe:61:17
    │
-61 │     let _ = missing
+61 │     let _: u8 = false
+   │                 ^^^^^ expected `u8`, but `bool` is given
+
+error[8-0012]: undefined variable
+   ┌─ const_arg_unchecked_lowering.fe:62:13
+   │
+62 │     let _ = missing
    │             ^^^^^^^ undefined variable `missing`
 
 warning[8-0121]: `var` copies a `mut` access

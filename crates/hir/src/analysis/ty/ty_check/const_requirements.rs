@@ -1087,6 +1087,7 @@ fn anon_const_position_check<'db>(
             !matches!(cause, InvalidCause::ParseError)
                 && diag_from_invalid_cause(DynLazySpan::invalid(), &cause).is_none()
         });
+    let mut skipped_const_mismatch = false;
     let diags = diags
         .iter()
         .filter(|diag| {
@@ -1094,11 +1095,17 @@ fn anon_const_position_check<'db>(
                 return true;
             }
             if let Some((m_exp, m_giv)) = const_mismatch {
-                return !matches!(
-                    diag,
-                    FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, given: g, .. })
-                        if *e == m_exp && *g == m_giv
-                );
+                if !skipped_const_mismatch
+                    && matches!(
+                        diag,
+                        FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, given: g, .. })
+                            if *e == m_exp && *g == m_giv
+                    )
+                {
+                    skipped_const_mismatch = true;
+                    return false;
+                }
+                return true;
             }
             matches!(
                 diag,

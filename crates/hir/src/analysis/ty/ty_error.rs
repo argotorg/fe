@@ -1465,9 +1465,6 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                     invisible,
                     &span.clone().path(),
                 ));
-                for (arg, arg_span) in path_generic_args(self.db, path, span.clone().path()) {
-                    self.visit_generic_arg(&mut VisitorCtxt::new(self.db, scope, arg_span), arg);
-                }
             }
             // Written arguments that could be why the trait failed report their
             // own errors, as a bound's do, and what fails through them reports
