@@ -2431,6 +2431,205 @@ impl<'db> FileLowerCtxt<'db> {
             _ => {}
         }
     }
+
+    /// Lowers frozen `Code<Item>` trees spliced into a `trait` declaration body.
+    ///
+    /// Inspects both `QuoteItemList` and `BlockExpr` quote bodies so splice-only
+    /// wrappers (such as `quote { ${m} }`) are preserved, validates attributes
+    /// via the shared `lower_trait_decl_ast_item` helper, supports quoted
+    /// associated `type` and `const` declarations with defaults, and rejects
+    /// visibility modifiers on quoted trait members.
+    pub(super) fn lower_frozen_trait_decl_items(
+        &mut self,
+        code: &FrozenCode,
+        out_types: &mut Vec<crate::hir_def::AssocTyDecl<'db>>,
+        out_consts: &mut Vec<crate::hir_def::AssocConstDecl<'db>>,
+        out_rows: &mut Vec<AssocRow<'db>>,
+    ) {
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat { parts, .. } => {
+                for part in parts {
+                    self.lower_frozen_trait_decl_items(part, out_types, out_consts, out_rows);
+                }
+            }
+            FrozenCode::BindScoped { binder, body } => {
+                self.enter_scoped_binding(*binder);
+                self.lower_frozen_trait_decl_items(body, out_types, out_consts, out_rows);
+                self.leave_scoped_binding();
+            }
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                let Some((quote_expr, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) else {
+                    return;
+                };
+                self.quote_frames.push(frame);
+                if let Some(items) = quote_expr.item_list() {
+                    self.lower_quoted_trait_decl_children(
+                        items.syntax(),
+                        out_types,
+                        out_consts,
+                        out_rows,
+                    );
+                } else if let Some(block) = quote_expr.block() {
+                    self.lower_quoted_trait_decl_children(
+                        block.syntax(),
+                        out_types,
+                        out_consts,
+                        out_rows,
+                    );
+                }
+                self.quote_frames.pop();
+            }
+            _ => {
+                self.report_generation_error("unexpected code fragment inside a `trait` body");
+            }
+        }
+    }
+
+    fn lower_quoted_trait_decl_children(
+        &mut self,
+        parent: &parser::SyntaxNode,
+        out_types: &mut Vec<crate::hir_def::AssocTyDecl<'db>>,
+        out_consts: &mut Vec<crate::hir_def::AssocConstDecl<'db>>,
+        out_rows: &mut Vec<AssocRow<'db>>,
+    ) {
+        for child in parent.children() {
+            if let Some(trait_item) = ast::TraitItem::cast(child.clone()) {
+                super::item::lower_trait_decl_ast_item(
+                    self, trait_item, out_types, out_consts, out_rows,
+                );
+            } else if let Some(item) = ast::Item::cast(child.clone()) {
+                self.lower_quoted_trait_decl_item(item, out_types, out_consts, out_rows);
+            } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                if let Some(FrozenHoleValue::Code(nested)) =
+                    self.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    self.lower_frozen_trait_decl_items(&nested, out_types, out_consts, out_rows);
+                }
+            } else if let Some(hole) = ast::QuoteHoleExpr::cast(child.clone())
+                && let Some(FrozenHoleValue::Code(nested)) =
+                    self.lookup_quote_hole(hole.syntax().text_range())
+            {
+                self.lower_frozen_trait_decl_items(&nested, out_types, out_consts, out_rows);
+            } else if let Some(expr_stmt) = ast::ExprStmt::cast(child)
+                && let Some(expr) = expr_stmt.expr()
+                && let Some(hole) = ast::QuoteHoleExpr::cast(expr.syntax().clone())
+                && let Some(FrozenHoleValue::Code(nested)) =
+                    self.lookup_quote_hole(hole.syntax().text_range())
+            {
+                self.lower_frozen_trait_decl_items(&nested, out_types, out_consts, out_rows);
+            }
+        }
+    }
+
+    fn lower_quoted_trait_decl_item(
+        &mut self,
+        item: ast::Item,
+        out_types: &mut Vec<crate::hir_def::AssocTyDecl<'db>>,
+        out_consts: &mut Vec<crate::hir_def::AssocConstDecl<'db>>,
+        out_rows: &mut Vec<AssocRow<'db>>,
+    ) {
+        match item.kind() {
+            Some(ast::ItemKind::Func(fn_)) => {
+                if fn_.pub_kw().is_some() {
+                    self.report_generation_error(
+                        "visibility modifiers are not allowed on trait methods",
+                    );
+                    return;
+                }
+                super::item::validate_func_attrs(
+                    self,
+                    fn_.attr_list(),
+                    super::item::FuncKind::Associated,
+                    fn_.sig().name().map(|name| name.text().to_string()),
+                );
+                Func::lower_ast(self, fn_);
+            }
+            Some(ast::ItemKind::TypeAlias(alias)) => {
+                if alias.pub_kw().is_some() {
+                    self.report_generation_error(
+                        "visibility modifiers are not allowed on trait associated types",
+                    );
+                    return;
+                }
+                super::item::validate_assoc_item_attrs(
+                    self,
+                    alias.attr_list(),
+                    "type",
+                    alias.alias().map(|name| name.text().to_string()),
+                );
+                let attributes = crate::hir_def::AttrListId::lower_ast_opt(self, alias.attr_list());
+                let name = super::item::lower_declared_name(self, alias.alias(), alias.name_hole());
+                let default = TypeId::lower_ast_partial(self, alias.ty()).to_opt();
+                out_types.push(crate::hir_def::AssocTyDecl {
+                    attributes,
+                    name,
+                    bounds: vec![],
+                    default,
+                });
+            }
+            Some(ast::ItemKind::Const(const_ast)) => {
+                if const_ast.pub_kw().is_some() {
+                    self.report_generation_error(
+                        "visibility modifiers are not allowed on trait associated consts",
+                    );
+                    return;
+                }
+                super::item::validate_assoc_item_attrs(
+                    self,
+                    const_ast.attr_list(),
+                    "const",
+                    const_ast.name().map(|name| name.text().to_string()),
+                );
+                let attributes =
+                    crate::hir_def::AttrListId::lower_ast_opt(self, const_ast.attr_list());
+                let name =
+                    super::item::lower_declared_name(self, const_ast.name(), const_ast.name_hole());
+                let ty = TypeId::lower_ast_partial(self, const_ast.ty());
+                let default = const_ast
+                    .value()
+                    .map(|val| Partial::Present(Body::lower_ast(self, val)));
+                out_consts.push(crate::hir_def::AssocConstDecl {
+                    attributes,
+                    name,
+                    ty,
+                    default,
+                });
+            }
+            Some(_) => {
+                self.report_generation_error("only trait items are allowed inside a `trait` body");
+            }
+            None => {
+                for child in item.syntax().children() {
+                    if matches!(
+                        child.kind(),
+                        SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr
+                    ) && let Some(FrozenHoleValue::Code(nested)) =
+                        self.lookup_quote_hole(child.text_range())
+                    {
+                        self.lower_frozen_trait_decl_items(
+                            &nested, out_types, out_consts, out_rows,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn find_node_at_range(

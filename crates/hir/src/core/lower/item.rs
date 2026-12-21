@@ -85,7 +85,7 @@ pub enum FieldModifierErrorKind {
 }
 
 /// Lowers the items of a module whose `#![cfg(..)]` attributes hold.
-fn lower_declared_name<'db>(
+pub(super) fn lower_declared_name<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     token: Option<parser::SyntaxToken>,
     hole: Option<ast::QuoteHole>,
@@ -357,7 +357,7 @@ fn validate_unsupported_item_attrs<'db>(
 
 /// Validates the attributes of an associated const, type, shape or `uses`
 /// row, which `cfg` doesn't apply to.
-fn validate_assoc_item_attrs<'db>(
+pub(super) fn validate_assoc_item_attrs<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
     kind: &'static str,
@@ -1030,6 +1030,56 @@ impl<'db> Impl<'db> {
     }
 }
 
+pub(super) fn lower_trait_decl_ast_item<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    trait_item: ast::TraitItem,
+    out_types: &mut Vec<AssocTyDecl<'db>>,
+    out_consts: &mut Vec<AssocConstDecl<'db>>,
+    out_rows: &mut Vec<AssocRow<'db>>,
+) {
+    match trait_item.kind() {
+        ast::TraitItemKind::Func(func) => {
+            validate_func_attrs(
+                ctxt,
+                func.attr_list(),
+                FuncKind::Associated,
+                func.sig().name().map(|name| name.text().to_string()),
+            );
+            Func::lower_ast(ctxt, func);
+        }
+        ast::TraitItemKind::Type(t) => {
+            validate_assoc_item_attrs(
+                ctxt,
+                t.attr_list(),
+                "type",
+                t.name().map(|name| name.text().to_string()),
+            );
+            out_types.push(AssocTyDecl::lower_ast(ctxt, t));
+        }
+        ast::TraitItemKind::Const(c) => {
+            validate_assoc_item_attrs(
+                ctxt,
+                c.attr_list(),
+                "const",
+                c.name().map(|name| name.text().to_string()),
+            );
+            out_consts.push(AssocConstDecl::lower_ast(ctxt, c));
+        }
+        ast::TraitItemKind::Uses(row) => {
+            out_rows.push(AssocRow::lower_ast(ctxt, row));
+        }
+        ast::TraitItemKind::Shape(shape) => {
+            validate_assoc_item_attrs(
+                ctxt,
+                shape.attr_list(),
+                "shape",
+                shape.name().map(|name| name.text().to_string()),
+            );
+            out_types.push(AssocTyDecl::lower_shape_ast(ctxt, shape));
+        }
+    }
+}
+
 impl<'db> Trait<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Trait) -> Self {
         let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
@@ -1060,46 +1110,26 @@ impl<'db> Trait<'db> {
         let mut rows = vec![];
 
         if let Some(item_list) = ast.item_list() {
-            for impl_item in item_list {
-                match impl_item.kind() {
-                    ast::TraitItemKind::Func(func) => {
-                        validate_func_attrs(
-                            ctxt,
-                            func.attr_list(),
-                            FuncKind::Associated,
-                            func.sig().name().map(|name| name.text().to_string()),
+            for child in item_list.syntax().children() {
+                if let Some(impl_item) = ast::TraitItem::cast(child.clone()) {
+                    lower_trait_decl_ast_item(ctxt, impl_item, &mut types, &mut consts, &mut rows);
+                } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
+                    if let Some(common::generation::FrozenHoleValue::Code(code)) =
+                        ctxt.lookup_quote_hole(hole.syntax().text_range())
+                    {
+                        ctxt.lower_frozen_trait_decl_items(
+                            &code,
+                            &mut types,
+                            &mut consts,
+                            &mut rows,
                         );
-                        Func::lower_ast(ctxt, func);
                     }
-                    ast::TraitItemKind::Type(t) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            t.attr_list(),
-                            "type",
-                            t.name().map(|name| name.text().to_string()),
-                        );
-                        types.push(AssocTyDecl::lower_ast(ctxt, t));
-                    }
-                    ast::TraitItemKind::Const(c) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            c.attr_list(),
-                            "const",
-                            c.name().map(|name| name.text().to_string()),
-                        );
-                        consts.push(AssocConstDecl::lower_ast(ctxt, c));
-                    }
-                    ast::TraitItemKind::Uses(row) => rows.push(AssocRow::lower_ast(ctxt, row)),
-                    ast::TraitItemKind::Shape(shape) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            shape.attr_list(),
-                            "shape",
-                            shape.name().map(|name| name.text().to_string()),
-                        );
-                        types.push(AssocTyDecl::lower_shape_ast(ctxt, shape));
-                    }
-                };
+                } else if let Some(hole) = ast::QuoteHoleExpr::cast(child)
+                    && let Some(common::generation::FrozenHoleValue::Code(code)) =
+                        ctxt.lookup_quote_hole(hole.syntax().text_range())
+                {
+                    ctxt.lower_frozen_trait_decl_items(&code, &mut types, &mut consts, &mut rows);
+                }
             }
         }
 

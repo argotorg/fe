@@ -929,6 +929,10 @@ pub enum QuoteHoleExpect {
     /// Non-spread expression hole in statement position (`ExprStmt`, `BlockExpr`,
     /// `QuoteStmtList`): expects `Code<Stmts>` or any `Expr` splice.
     StmtOrExpr,
+    /// Non-spread hole directly inside an unmarked `quote { ... }` block:
+    /// expects `Code<Item>` when the quote is typed as `Code<Item>`,
+    /// `Code<Pat>`/`Ident` when typed as `Code<Pat>`, or `StmtOrExpr` otherwise.
+    BlockTopLevel,
     /// Non-spread hole in an item list (`QuoteItemList`, `ItemList`,
     /// `ImplItemList`, `TraitItemList`, `ExternBlock`): expects `Code<Item>`.
     Item,
@@ -945,40 +949,74 @@ pub enum QuoteHoleExpect {
     Ident,
 }
 
+fn is_top_level_quote_block_hole(node: &parser::SyntaxNode) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let block = match parent.kind() {
+        SyntaxKind::BlockExpr => parent,
+        SyntaxKind::ExprStmt => {
+            let Some(grandparent) = parent.parent() else {
+                return false;
+            };
+            if grandparent.kind() != SyntaxKind::BlockExpr {
+                return false;
+            }
+            grandparent
+        }
+        _ => return false,
+    };
+    block
+        .parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::QuoteExpr)
+}
+
 fn single_hole_expect(node: &parser::SyntaxNode) -> QuoteHoleExpect {
     let parent_kind = node.parent().map(|p| p.kind());
     match node.kind() {
-        SyntaxKind::QuoteHoleExpr => match parent_kind {
-            Some(
-                SyntaxKind::QuoteItemList
-                | SyntaxKind::ItemList
-                | SyntaxKind::ImplItemList
-                | SyntaxKind::TraitItemList
-                | SyntaxKind::Extern
-                | SyntaxKind::ExternItemList,
-            ) => QuoteHoleExpect::Item,
-            Some(SyntaxKind::ExprStmt | SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
-                QuoteHoleExpect::StmtOrExpr
+        SyntaxKind::QuoteHoleExpr => {
+            if is_top_level_quote_block_hole(node) {
+                return QuoteHoleExpect::BlockTopLevel;
             }
-            _ => QuoteHoleExpect::Expr,
-        },
+            match parent_kind {
+                Some(
+                    SyntaxKind::QuoteItemList
+                    | SyntaxKind::ItemList
+                    | SyntaxKind::ImplItemList
+                    | SyntaxKind::TraitItemList
+                    | SyntaxKind::Extern
+                    | SyntaxKind::ExternItemList,
+                ) => QuoteHoleExpect::Item,
+                Some(SyntaxKind::ExprStmt | SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
+                    QuoteHoleExpect::StmtOrExpr
+                }
+                _ => QuoteHoleExpect::Expr,
+            }
+        }
         SyntaxKind::QuoteHoleType => QuoteHoleExpect::Type,
         SyntaxKind::QuoteHolePat => QuoteHoleExpect::Pat,
         SyntaxKind::QuoteHoleArm => QuoteHoleExpect::Arm,
-        SyntaxKind::QuoteHole => match parent_kind {
-            Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
-            Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
-            Some(
-                SyntaxKind::QuoteItemList
-                | SyntaxKind::ItemList
-                | SyntaxKind::ImplItemList
-                | SyntaxKind::TraitItemList
-                | SyntaxKind::Extern
-                | SyntaxKind::ExternItemList,
-            ) => QuoteHoleExpect::Item,
-            Some(SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => QuoteHoleExpect::StmtOrExpr,
-            _ => QuoteHoleExpect::Ident,
-        },
+        SyntaxKind::QuoteHole => {
+            if is_top_level_quote_block_hole(node) {
+                return QuoteHoleExpect::BlockTopLevel;
+            }
+            match parent_kind {
+                Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
+                Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
+                Some(
+                    SyntaxKind::QuoteItemList
+                    | SyntaxKind::ItemList
+                    | SyntaxKind::ImplItemList
+                    | SyntaxKind::TraitItemList
+                    | SyntaxKind::Extern
+                    | SyntaxKind::ExternItemList,
+                ) => QuoteHoleExpect::Item,
+                Some(SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
+                    QuoteHoleExpect::StmtOrExpr
+                }
+                _ => QuoteHoleExpect::Ident,
+            }
+        }
         _ => QuoteHoleExpect::Expr,
     }
 }

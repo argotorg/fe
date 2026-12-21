@@ -2084,6 +2084,14 @@ impl<'db> TyChecker<'db> {
 
         let body = self.body();
         for &(hole_expr, hole_expect) in holes {
+            let hole_expect = match hole_expect {
+                QuoteHoleExpect::BlockTopLevel => match chosen_kind {
+                    CodeKind::Item => QuoteHoleExpect::Item,
+                    CodeKind::Pat => QuoteHoleExpect::Pat,
+                    _ => QuoteHoleExpect::StmtOrExpr,
+                },
+                other => other,
+            };
             match hole_expect {
                 QuoteHoleExpect::Spread(expected_spread_kind) => {
                     let expected_spread_ty =
@@ -2111,6 +2119,9 @@ impl<'db> TyChecker<'db> {
                     )
                     .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
                     self.check_expr(hole_expr, expected_ident_ty);
+                }
+                QuoteHoleExpect::BlockTopLevel => {
+                    unreachable!("BlockTopLevel is resolved before matching")
                 }
                 QuoteHoleExpect::Expr
                 | QuoteHoleExpect::StmtOrExpr
@@ -7263,7 +7274,7 @@ fn is_valid_single_splice_ty<'db>(
     };
     match expect {
         QuoteHoleExpect::Expr => is_expr_value(),
-        QuoteHoleExpect::StmtOrExpr => {
+        QuoteHoleExpect::StmtOrExpr | QuoteHoleExpect::BlockTopLevel => {
             code_kind_from_ty(db, inner) == Some(CodeKind::Stmts) || is_expr_value()
         }
         QuoteHoleExpect::Type => {
