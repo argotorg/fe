@@ -19,6 +19,13 @@ fn check_semantic_roundtrip(db: &mut DriverDataBase, fixture: &Fixture) {
     let file_url = Url::from_file_path(fixture.path())
         .unwrap_or_else(|_| panic!("fixture path should be absolute: {}", fixture.path()));
     let file = db.workspace().touch(db, file_url, Some(formatted));
+    let gen_diags = db.prepare_file(file);
+    assert!(
+        gen_diags.is_empty(),
+        "formatted output failed generation preparation for {}:\n{}",
+        fixture.path(),
+        db.format_complete_diagnostics(&gen_diags),
+    );
     let top_mod = db.top_mod(file);
 
     let diagnostics = db.run_on_top_mod(top_mod);

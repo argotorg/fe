@@ -93,3 +93,16 @@ fn test_quote_and_spread_formatting_idempotent() {
     assert!(once.contains("${..fields}"));
     assert!(once.contains("quote params"));
 }
+
+#[test]
+fn test_impl_with_provider_formatting_idempotent() {
+    let source = "impl<T> Weigh for Wrap<T> where T: Copy with (WeighDerive)\n";
+    let config = crate::Config::default();
+    let once = crate::format_str(source, &config).unwrap();
+    let twice = crate::format_str(&once, &config).unwrap();
+    assert_eq!(
+        once, twice,
+        "impl with provider formatting should be idempotent"
+    );
+    assert!(once.contains("with (WeighDerive)"));
+}

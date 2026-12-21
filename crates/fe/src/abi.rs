@@ -828,6 +828,7 @@ mod tests {
         let url = url::Url::from_file_path(&file_path).expect("file path to url");
         let mut db = DriverDataBase::default();
         let file = db.workspace().touch(&mut db, url, Some(code.to_string()));
+        let _ = db.prepare_file(file);
         let top_mod = db.top_mod(file);
         let contract = top_mod
             .all_contracts(&db)

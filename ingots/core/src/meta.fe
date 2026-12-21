@@ -95,6 +95,14 @@ impl ParamBinding {
     }
 }
 
+/// Binding mode for pattern-scope destructuring (`with_type_pat` and `with_variant_pat`).
+pub enum BindMode {
+    Ref,
+    Own,
+}
+
+impl Copy for BindMode {}
+
 /// Sealed lexically closed scope token for struct, tuple, or enum variant
 /// destructuring. Cannot escape its enclosing `with_type_pat` or
 /// `with_variant_pat` callback.
@@ -147,9 +155,10 @@ pub fn append<K: Seed>(_ a: Code<K>, _ b: Code<K>) -> Code<K> {
     __meta_append<K>(a, b)
 }
 
-/// Append one initializer expression to an ordered `Code<Init>` list.
-pub fn push_init(_ list: Code<Init>, _ expr: Code<Expr>) -> Code<Init> {
-    __meta_push_init(list, expr)
+/// Lift one initializer expression into a single-element `Code<Init>`.
+/// Compose with `empty<Init>()` and `append<Init>(a, b)`.
+pub fn init(_ expr: Code<Expr>) -> Code<Init> {
+    __meta_init(expr)
 }
 
 /// Construct a struct or tuple value in declaration order from `inits`.
@@ -214,49 +223,27 @@ pub fn bind_locals<const N: usize, F: Fn([ParamBinding; N]) -> Code<Stmts>>(
     result
 }
 
-/// Hygienically destructure a struct or tuple by `ref` and close the pattern scope
-/// around the returned code. Requires `Reflect` because it inspects `ty`'s structure
-/// and field visibility.
+/// Hygienically destructure a struct or tuple using `mode` (`BindMode::Ref` or
+/// `BindMode::Own`) and close the pattern scope around the returned code.
+/// Requires `Reflect` because it inspects `ty`'s structure and field visibility.
 pub fn with_type_pat<K, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
     _ ty: Type,
+    _ mode: BindMode,
     _ body: F,
 ) -> Code<K> uses (Reflect, F::E) {
-    let pat = __meta_open_type_pat(ty)
+    let pat = __meta_open_type_pat(ty, mode)
     let scope = PatScope { pat }
     __meta_close_pat_scope<K>(pat, body(pat, scope))
 }
 
-/// Hygienically destructure a struct or tuple by value (owning move) and close
-/// the pattern scope around the returned code. Requires `Reflect` because it
-/// inspects `ty`'s structure and field visibility.
-pub fn with_type_pat_own<K, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
-    _ ty: Type,
-    _ body: F,
-) -> Code<K> uses (Reflect, F::E) {
-    let pat = __meta_open_type_pat_own(ty)
-    let scope = PatScope { pat }
-    __meta_close_pat_scope<K>(pat, body(pat, scope))
-}
-
-/// Hygienically destructure an enum variant by `ref` and close the pattern scope
-/// around the returned code.
+/// Hygienically destructure an enum variant using `mode` (`BindMode::Ref` or
+/// `BindMode::Own`) and close the pattern scope around the returned code.
 pub fn with_variant_pat<K, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
     _ v: Variant,
+    _ mode: BindMode,
     _ body: F,
 ) -> Code<K> uses F::E {
-    let pat = __meta_open_variant_pat(v)
-    let scope = PatScope { pat }
-    __meta_close_pat_scope<K>(pat, body(pat, scope))
-}
-
-/// Hygienically destructure an enum variant by value (owning move) and close
-/// the pattern scope around the returned code, avoiding move conflicts on
-/// non-`Copy` payloads.
-pub fn with_variant_pat_own<K, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
-    _ v: Variant,
-    _ body: F,
-) -> Code<K> uses F::E {
-    let pat = __meta_open_variant_pat_own(v)
+    let pat = __meta_open_variant_pat(v, mode)
     let scope = PatScope { pat }
     __meta_close_pat_scope<K>(pat, body(pat, scope))
 }
@@ -267,17 +254,15 @@ extern {
     const fn __meta_string_literal<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Code<Expr>
     const fn __meta_empty<K: Seed>() -> Code<K>
     const fn __meta_append<K: Seed>(_ a: Code<K>, _ b: Code<K>) -> Code<K>
-    const fn __meta_push_init(_ list: Code<Init>, _ expr: Code<Expr>) -> Code<Init>
+    const fn __meta_init(_ expr: Code<Expr>) -> Code<Init>
     const fn __meta_construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr>
     const fn __meta_construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr>
     const fn __meta_open_recv_binding(_ label: Ident) -> Code<Pat>
     const fn __meta_open_local_binding(_ label: Ident) -> Code<Pat>
     const fn __meta_scoped_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
     const fn __meta_close_scoped_binding<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
-    const fn __meta_open_type_pat(_ ty: Type) -> Code<Pat>
-    const fn __meta_open_type_pat_own(_ ty: Type) -> Code<Pat>
-    const fn __meta_open_variant_pat(_ v: Variant) -> Code<Pat>
-    const fn __meta_open_variant_pat_own(_ v: Variant) -> Code<Pat>
+    const fn __meta_open_type_pat(_ ty: Type, _ mode: BindMode) -> Code<Pat>
+    const fn __meta_open_variant_pat(_ v: Variant, _ mode: BindMode) -> Code<Pat>
     const fn __meta_pat_scope_field(_ pat: Code<Pat>, _ f: Field) -> Code<Expr>
     const fn __meta_close_pat_scope<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
 }

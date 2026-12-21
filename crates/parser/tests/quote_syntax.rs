@@ -140,3 +140,30 @@ fn f() {
         .collect();
     assert_eq!(ty_holes.len(), 2);
 }
+
+#[test]
+fn derive_impl_with_provider_parses_and_rejects_body() {
+    let ok_src = r#"
+impl Tr for S with (MyDerive)
+impl<T> Tr for Box<T> where T: Copy with (dep::MyDerive<u256>)
+impl<T> Tr for Box<T> with (dep::MyDerive) where T: Copy
+fn f() {
+    with (x = 1) {
+        let _ = x
+    }
+}
+"#;
+    let root = parse_ok(ok_src);
+    let providers: Vec<_> = root
+        .descendants()
+        .filter_map(ast::WithProvider::cast)
+        .collect();
+    assert_eq!(providers.len(), 3);
+
+    let (_green, errors) =
+        parse_source_file("impl Tr for S with (MyDerive) {}", RecoveryMode::Recover);
+    assert!(
+        !errors.is_empty(),
+        "derived impl with trailing body should report a parse error"
+    );
+}

@@ -5,6 +5,7 @@ pub mod config;
 pub mod dependencies;
 pub mod diagnostics;
 pub mod file;
+pub mod generation;
 pub mod graph;
 pub mod indexmap;
 pub mod ingot;
@@ -19,6 +20,7 @@ pub mod urlext;
 use compilation::CompilationSettings;
 use dependencies::DependencyGraph;
 use file::Workspace;
+use generation::GenerationInputs;
 use options::CompilerOptions;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub trait InputDb: salsa::Database {
     fn dependency_graph(&self) -> DependencyGraph;
     fn compiler_options(&self) -> CompilerOptions;
     fn compilation_settings(&self) -> CompilationSettings;
+    fn generation_inputs(&self) -> GenerationInputs;
 }
 
 #[doc(hidden)]
@@ -81,6 +84,11 @@ macro_rules! impl_input_db {
                 self.settings
                     .clone()
                     .expect("Compilation settings not initialized")
+            }
+            fn generation_inputs(&self) -> $crate::generation::GenerationInputs {
+                self.generation
+                    .clone()
+                    .expect("Generation inputs not initialized")
             }
         }
     };
@@ -125,6 +133,7 @@ macro_rules! impl_db_default {
                     graph: None,
                     options: None,
                     settings: None,
+                    generation: None,
                 };
                 let index = $crate::file::Workspace::default(&db);
                 db.index = Some(index);
@@ -134,6 +143,8 @@ macro_rules! impl_db_default {
                 db.options = Some(options);
                 let settings = $crate::compilation::CompilationSettings::default(&db);
                 db.settings = Some(settings);
+                let generation = $crate::generation::GenerationInputs::default(&db);
+                db.generation = Some(generation);
                 $crate::stdlib::HasBuiltinCore::initialize_builtin_core(&mut db);
                 $crate::stdlib::HasBuiltinStd::initialize_builtin_std(&mut db);
                 db
@@ -154,6 +165,7 @@ macro_rules! define_input_db {
             graph: Option<$crate::dependencies::DependencyGraph>,
             options: Option<$crate::options::CompilerOptions>,
             settings: Option<$crate::compilation::CompilationSettings>,
+            generation: Option<$crate::generation::GenerationInputs>,
         }
 
         #[salsa::db]

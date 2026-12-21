@@ -588,8 +588,18 @@ module.exports = grammar({
       field('trait', $.trait_ref),
       'for',
       field('type', $._type),
-      optional($.where_clause),
-      field('body', $.trait_item_list),
+      choice(
+        seq(field('derive_provider', $.with_provider), optional($.where_clause), $._terminator),
+        seq($.where_clause, field('derive_provider', $.with_provider), $._terminator),
+        seq(optional($.where_clause), field('body', $.trait_item_list)),
+      ),
+    ),
+
+    with_provider: $ => seq(
+      'with',
+      '(',
+      field('provider', $._type),
+      ')',
     ),
 
     impl_item_list: $ => seq(

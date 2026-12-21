@@ -4653,7 +4653,7 @@ impl<'db> TyChecker<'db> {
         lowering_cx: &LoweringContext<'db>,
     ) -> Option<ExprProp<'db>> {
         use super::{TypeConstructArg, TypeConstructLowering};
-        use crate::hir_def::{GenericArg, GenericArgListId, PathKind};
+        use crate::hir_def::GenericArg;
 
         let generic_args = path.generic_args(self.db);
         if generic_args.data(self.db).is_empty() {
@@ -4689,14 +4689,7 @@ impl<'db> TyChecker<'db> {
             return None;
         }
 
-        let head_path = PathId::new(
-            self.db,
-            PathKind::Ident {
-                ident: path.ident(self.db),
-                generic_args: GenericArgListId::none(self.db),
-            },
-            path.parent(self.db),
-        );
+        let head_path = path.strip_generic_args(self.db);
         let head_res = self
             .resolve_path(
                 head_path,
@@ -6791,11 +6784,17 @@ fn resolve_ident_expr<'db>(
         }
     }
 
-    let body_scope = env.body().scope();
-    let directive = QueryDirective::for_scope(db, body_scope);
-    let query = EarlyNameQueryId::new(db, ident, body_scope, directive);
+    let lookup_scope = if !path.is_self_ty(db)
+        && let Some(origin) = path.local_quote_origin(db)
+    {
+        origin.producer.resolve(db)
+    } else {
+        env.body().scope()
+    };
+    let directive = QueryDirective::for_scope(db, lookup_scope);
+    let query = EarlyNameQueryId::new(db, ident, lookup_scope, directive);
     let bucket = resolve_query(db, query);
-    match resolve_bucket(bucket, env.scope()) {
+    match resolve_bucket(bucket, lookup_scope) {
         ResolvedPathInBody::Invalid => ResolvedPathInBody::NewBinding(ident),
         r => r,
     }

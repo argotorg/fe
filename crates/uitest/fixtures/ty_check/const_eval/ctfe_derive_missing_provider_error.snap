@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_derive_missing_provider_error.fe
+---
+error[6-0002]: not all trait methods are implemented
+  ┌─ ctfe_derive_missing_provider_error.fe:8:16
+  │
+8 │ impl Dummy for PublicC with (NotADerive)
+  │                ^^^^^^^ missing implementations: dummy
+
+error[8-0090]: `NotADerive` does not implement `core::derive::Derive` for trait `Dummy`
+  ┌─ ctfe_derive_missing_provider_error.fe:8:1
+  │
+8 │ impl Dummy for PublicC with (NotADerive)
+  │ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NotADerive` does not implement `core::derive::Derive` for trait `Dummy`

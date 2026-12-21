@@ -1436,6 +1436,14 @@ pub struct AssocConstDecl<'db> {
     pub default: Option<Partial<Body<'db>>>,
 }
 
+/// Compact flags and optional derive provider metadata for [`ImplTrait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ImplTraitFlags<'db> {
+    pub callable_output_conflicts: bool,
+    pub is_unsafe: bool,
+    pub derive_provider: Option<TypeId<'db>>,
+}
+
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct ImplTrait<'db> {
@@ -1453,17 +1461,12 @@ pub struct ImplTrait<'db> {
     #[returns(copy)]
     pub(in crate::core) where_clause: WhereClauseId<'db>,
     pub(crate) types: Vec<AssocTyDef<'db>>,
-    /// A written callable result has a second definition in the impl body.
-    #[tracked]
-    #[returns(copy)]
-    pub(crate) callable_output_conflicts: bool,
     pub(in crate::core) consts: Vec<AssocConstDef<'db>>,
     /// The effect rows: `uses E` in a trait, `uses E = ..` in an
     /// implementation.
     pub rows: Vec<AssocRow<'db>>,
-    /// `unsafe impl`, of an `unsafe trait`.
     #[returns(copy)]
-    pub is_unsafe: bool,
+    pub flags: ImplTraitFlags<'db>,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 
@@ -1473,6 +1476,33 @@ pub struct ImplTrait<'db> {
 impl<'db> ImplTrait<'db> {
     pub fn span(self) -> LazyImplTraitSpan<'db> {
         LazyImplTraitSpan::new(self)
+    }
+
+    pub(crate) fn callable_output_conflicts(self, db: &'db dyn HirDb) -> bool {
+        self.flags(db).callable_output_conflicts
+    }
+
+    pub fn is_unsafe(self, db: &'db dyn HirDb) -> bool {
+        self.flags(db).is_unsafe
+    }
+
+    pub fn derive_provider(self, db: &'db dyn HirDb) -> Option<TypeId<'db>> {
+        self.flags(db).derive_provider
+    }
+
+    /// Returns the canonical URL-keyed [`common::generation::RequestKey`] when
+    /// this `ImplTrait` is an authored `impl ... with (Provider)` derive request.
+    pub fn derive_request_key(self, db: &'db dyn HirDb) -> Option<common::generation::RequestKey> {
+        self.derive_provider(db)?;
+        let file = self.top_mod(db).file(db).url(db)?;
+        let HirOrigin::Raw(ptr) = self.origin(db) else {
+            return None;
+        };
+        Some(common::generation::RequestKey::new(
+            file,
+            ptr.syntax_node_ptr().text_range(),
+            common::generation::RequestKind::Derive,
+        ))
     }
 
     /// Returns the trait reference for this impl.

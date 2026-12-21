@@ -1652,6 +1652,19 @@ impl ToDoc for ast::ImplTrait {
             .append(trait_doc)
             .append(ty_doc);
 
+        if let Some(provider) = self.derive_provider() {
+            let provider_doc = provider.provider().map_or_else(
+                || alloc.text(" with ()"),
+                |ty| {
+                    alloc
+                        .text(" with (")
+                        .append(ty.to_doc(ctx))
+                        .append(alloc.text(")"))
+                },
+            );
+            return header.append(where_clause).append(provider_doc);
+        }
+
         let items_doc = self.item_list().map_or_else(
             || alloc.text(" {}"),
             |items| alloc.text(" ").append(items.to_doc(ctx)),

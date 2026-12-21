@@ -1836,7 +1836,7 @@ fn eval_int_expr<'db>(
         return Err(ConstIntError::NotIntExpr);
     };
     match data {
-        Expr::Block(stmts, _) => {
+        Expr::Block(stmts, crate::hir_def::BlockKind::Normal) => {
             let [stmt] = stmts.as_slice() else {
                 return Err(ConstIntError::NotIntExpr);
             };

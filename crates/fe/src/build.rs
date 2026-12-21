@@ -680,9 +680,16 @@ fn build_file(
         return true;
     };
 
+    let gen_diags = db.prepare_file(file);
     let top_mod = db.top_mod(file);
     let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &url);
     let mut has_errors = false;
+    if !gen_diags.is_empty() {
+        db.emit_complete_diagnostics(&gen_diags);
+        has_errors |= gen_diags
+            .iter()
+            .any(|diag| diag.severity == common::diagnostics::Severity::Error);
+    }
     if !diagnostics.hir.is_empty() {
         diagnostics.hir.emit(db);
         has_errors = diagnostics.hir.has_errors(db);
@@ -1127,8 +1134,19 @@ fn analyze_ingot_build_artifacts(
         return Err(());
     }
 
+    let gen_diags = db.prepare_ingots(std::slice::from_ref(ingot_url));
+    let Some(ingot) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
+        eprintln!("Error: Could not resolve ingot from directory");
+        return Err(());
+    };
     let diagnostics = CompilationDiagnostics::for_ingot(db, ingot);
     let mut has_errors = false;
+    if !gen_diags.is_empty() {
+        db.emit_complete_diagnostics(&gen_diags);
+        has_errors |= gen_diags
+            .iter()
+            .any(|diag| diag.severity == common::diagnostics::Severity::Error);
+    }
     if !diagnostics.hir.is_empty() {
         diagnostics.hir.emit(db);
         has_errors = diagnostics.hir.has_errors(db);
@@ -1325,8 +1343,19 @@ fn build_ingot_url(
         return BuildSummary { had_errors: true };
     }
 
+    let gen_diags = db.prepare_ingots(std::slice::from_ref(ingot_url));
+    let Some(ingot) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
+        eprintln!("Error: Could not resolve ingot from directory");
+        return BuildSummary { had_errors: true };
+    };
     let diagnostics = CompilationDiagnostics::for_ingot(db, ingot);
     let mut has_errors = false;
+    if !gen_diags.is_empty() {
+        db.emit_complete_diagnostics(&gen_diags);
+        has_errors |= gen_diags
+            .iter()
+            .any(|diag| diag.severity == common::diagnostics::Severity::Error);
+    }
     if !diagnostics.hir.is_empty() {
         diagnostics.hir.emit(db);
         has_errors = diagnostics.hir.has_errors(db);

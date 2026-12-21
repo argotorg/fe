@@ -326,6 +326,93 @@ pub fn eval_body_owner_const_with_args<'db>(
     execute_resolved_const_computation(db, key, args, CtfeConfig::default(), SemOrigin::Body(owner))
 }
 
+pub fn eval_derive_hook<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+    subject_ty: TyId<'db>,
+    request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+) -> EvalOutcome<'db, SemConstId<'db>> {
+    use crate::analysis::ty::trait_resolution::PredicateListId;
+    use crate::analysis::ty::ty_check::EffectParamSite;
+    use crate::analysis::ty::{AddressSpace, ProviderKind, ProviderSemantics};
+    use crate::core::semantic::{ProviderBinding, ProviderSource};
+
+    let mut providers = Vec::new();
+    let mut effects = Vec::new();
+    if let BodyOwner::Func(func, mode) = owner
+        && func.has_effects(db)
+        && let Some(compile_time_ty) = crate::analysis::ty::resolve_const_root_effect_ty(
+            db,
+            owner.scope(),
+            PredicateListId::empty_list(db),
+        )
+    {
+        let fields = compile_time_ty
+            .field_types(db)
+            .into_iter()
+            .map(|field_ty| {
+                if field_ty.is_struct(db) {
+                    CtfeConstValue::struct_(field_ty, Vec::new())
+                } else {
+                    CtfeConstValue::unit()
+                }
+            })
+            .collect();
+        let root_val = CtfeValue::Value(CtfeConstValue::struct_(compile_time_ty, fields));
+        for (idx, _) in func.effects(db).data(db).iter().enumerate() {
+            if !crate::core::meta::is_core_reflect_effect_param(db, func, idx) {
+                continue;
+            }
+            let idx = idx as u32;
+            providers.push(ProviderBinding {
+                provider_idx: idx,
+                provider_ty: compile_time_ty,
+                is_mut: false,
+                source: ProviderSource::UsesParam {
+                    site: EffectParamSite::Func(func, mode),
+                    requirement_idx: idx,
+                },
+                semantics: ProviderSemantics {
+                    provider_ty: compile_time_ty,
+                    kind: ProviderKind::Place,
+                    address_space: AddressSpace::Memory,
+                    target_ty: Some(compile_time_ty),
+                },
+            });
+            effects.push((idx, root_val.clone()));
+        }
+    }
+
+    let effect_subst = if providers.is_empty() {
+        crate::analysis::semantic::EffectProviderSubst::empty(db)
+    } else {
+        crate::analysis::semantic::EffectProviderSubst::new(db, providers, Vec::new())
+    };
+    let key = SemanticInstanceKey::of(
+        db,
+        owner,
+        subst,
+        effect_subst,
+        ImplEnv::empty(db, owner.scope()),
+        EvidenceList::none(db),
+    );
+    let config = CtfeConfig {
+        profile: EvalProfile::Reflect,
+        ..CtfeConfig::default()
+    };
+    let origin = SemOrigin::Body(owner);
+    let mut machine = CtfeMachine::new(db, config);
+    machine.derive_subject_delegation = Some((subject_ty, request_scope));
+    let subject_arg = crate::analysis::semantic::consts::type_const(db, subject_ty);
+    match machine.load_sem_const(subject_arg, origin) {
+        Ok(arg) => machine
+            .eval_root_with_effects(SemanticInstance::new(db, key), vec![arg], effects, origin)
+            .into(),
+        Err(stop) => EvalOutcome::from(Err(stop)),
+    }
+}
+
 pub(super) fn execute_resolved_const_computation<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
@@ -476,6 +563,9 @@ struct CtfeMachine<'db, 'body> {
     reflected_ingots: Vec<Ingot<'db>>,
     /// Monotonic counter for lexically closed compile-time bindings and pattern scopes.
     next_scope_id: u64,
+    /// Active cross-package `Derive` subject visibility delegation:
+    /// `(subject_ty, request_site_scope)`. Strictly scoped to `subject_ty`.
+    derive_subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
 }
 
 struct CtfeFrame<'db, 'body> {
@@ -1130,6 +1220,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             const_stack: Vec::new(),
             reflected_ingots: Vec::new(),
             next_scope_id: 1,
+            derive_subject_delegation: None,
         }
     }
 
@@ -1146,6 +1237,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         &mut self,
         instance: SemanticInstance<'db>,
         args: Vec<CtfeValue<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, SemConstId<'db>> {
+        self.eval_root_with_effects(instance, args, Vec::new(), origin)
+    }
+
+    fn eval_root_with_effects(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        args: Vec<CtfeValue<'db>>,
+        effects: Vec<(u32, CtfeValue<'db>)>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, SemConstId<'db>> {
         for arg in &args {
@@ -1190,7 +1291,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             self.frames.pop();
             CtfeValue::Value(result?)
         } else {
-            self.eval_instance(instance, args, Vec::new(), origin)?
+            self.eval_instance(instance, args, effects, origin)?
         };
         let CtfeValue::Value(value) = value else {
             return Err(CtfeError::InvalidBorrow { origin }.into());
@@ -1384,6 +1485,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         effects: Vec<(u32, CtfeValue<'db>)>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
+        let owner = instance.key(self.db).owner(self.db);
+        if let Err(message) =
+            crate::analysis::semantic::access::trust::check_ctfe_owner_trust(self.db, owner)
+        {
+            return Err(CtfeError::InvalidOperation { origin, message }.into());
+        }
         let body = self.const_evaluable_body(instance, origin)?;
         // Const-item frames are exempt from the limit: the const stack's
         // cycle check already bounds them (each const is evaluated at most
@@ -1733,6 +1840,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 if inference_met_lowering_cycle(self.db, infer_body(self.db, owner)) {
                     return Err(CtfeError::InvalidBody { origin }.into());
+                }
+                if let Some(message) = first_const_eval_invalid_op(self.db, owner, instance) {
+                    return Err(CtfeError::InvalidOperation { origin, message }.into());
                 }
                 // An instance that reaches the instance limits recurses
                 // without end, as evaluation past its own limit does.
@@ -2816,11 +2926,36 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         // Strictness law (Fire Triangle soundness): block on any open or
         // neutral type so reflection never returns an eager approximation.
-        if ty.has_var(self.db)
-            || ty.has_param(self.db)
-            || ty.contains_type_eval(self.db)
-            || ty.has_projection(self.db)
-            || !ty_is_fully_ground(self.db, ty)
+        // Exception: during a `Derive` expansion on a generic nominal subject
+        // (e.g. `impl<T> Tr for Wrap<T> with (P)`), the subject's own outer
+        // struct/enum/tuple head is finished even when its type arguments
+        // contain impl-header `TyParam`s.
+        let is_generic_derive_subject =
+            self.derive_subject_delegation
+                .is_some_and(|(subject_ty, _)| {
+                    let unwrapped_ty = ty.as_view(self.db).unwrap_or(ty);
+                    let unwrapped_subject = subject_ty.as_view(self.db).unwrap_or(subject_ty);
+                    !unwrapped_ty.has_var(self.db)
+                        && !unwrapped_ty.contains_type_eval(self.db)
+                        && !unwrapped_ty.has_projection(self.db)
+                        && !matches!(
+                            unwrapped_ty.base_ty(self.db).data(self.db),
+                            TyData::TyParam(_)
+                        )
+                        && crate::analysis::semantic::consts::const_identity_ty(
+                            self.db,
+                            unwrapped_ty,
+                        ) == crate::analysis::semantic::consts::const_identity_ty(
+                            self.db,
+                            unwrapped_subject,
+                        )
+                });
+        if !is_generic_derive_subject
+            && (ty.has_var(self.db)
+                || ty.has_param(self.db)
+                || ty.contains_type_eval(self.db)
+                || ty.has_projection(self.db)
+                || !ty_is_fully_ground(self.db, ty))
         {
             return Err(EvalStop::Blocked(BlockedInfo::new(
                 ConstDemandKind::Reflection,
@@ -2922,23 +3057,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     VariantIndex(tag),
                     Vec::new(),
                 ))
-            }
-            ReflectIntrinsic::Describe => {
-                let [arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let ty = self.expect_type_const(arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
-                self.eval_reflect_describe(instance, ty, result_ty, origin)
-            }
-            ReflectIntrinsic::FieldType => {
-                let [ty_arg, idx_arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
-                let index = self.expect_usize_const(idx_arg, origin)?;
-                self.eval_reflect_field_type(instance, ty, index, origin)
             }
             ReflectIntrinsic::FieldCount => {
                 let [ty_arg] = args else {
@@ -3137,8 +3255,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         use crate::core::meta::{
             CodeData, CodeKind, FieldOwner, IdentHandle, ItemCode, MAX_CODE_NODES, MetaValue,
-            PatBindMode, ScopedBindingKind, code_kind_from_ty, merge_open_scopes,
-            remove_open_scope,
+            ScopedBindingKind, code_kind_from_ty, merge_open_scopes, remove_open_scope,
         };
 
         match kind {
@@ -3260,16 +3377,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     )),
                 ))
             }
-            MetaExternIntrinsic::PushInit => {
-                let [list_arg, expr_arg] = args else {
+            MetaExternIntrinsic::Init => {
+                let [expr_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let list = self.expect_code_value(list_arg, origin)?;
                 let expr = self.expect_code_value(expr_arg, origin)?;
-                if list.kind() != CodeKind::Init || expr.kind() != CodeKind::Expr {
+                if expr.kind() != CodeKind::Expr {
                     return Err(CtfeError::InvalidOperation {
                         origin,
-                        message: "`push_init` expects `Code<Init>` and `Code<Expr>`".into(),
+                        message: "`init` expects `Code<Expr>`".into(),
                     }
                     .into());
                 }
@@ -3278,31 +3394,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::StepLimitExceeded { origin }.into());
                 }
                 let elem_scopes = expr.open_scopes().to_vec().into_boxed_slice();
-                let elem = ItemCode::with_metadata(
-                    CodeKind::Init,
-                    CodeData::InitElem(expr),
-                    elem_nodes,
-                    elem_scopes,
-                );
-                let combined = if matches!(list.data(), CodeData::Empty) {
-                    elem
-                } else {
-                    let node_count = list
-                        .node_count()
-                        .saturating_add(elem.node_count())
-                        .saturating_add(1);
-                    if node_count > MAX_CODE_NODES {
-                        return Err(CtfeError::StepLimitExceeded { origin }.into());
-                    }
-                    let open_scopes = merge_open_scopes(&[list.open_scopes(), elem.open_scopes()]);
-                    ItemCode::with_metadata(
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Code(ItemCode::with_metadata(
                         CodeKind::Init,
-                        CodeData::Append(list, elem),
-                        node_count,
-                        open_scopes,
-                    )
-                };
-                Ok(CtfeConstValue::meta(result_ty, MetaValue::Code(combined)))
+                        CodeData::InitElem(expr),
+                        elem_nodes,
+                        elem_scopes,
+                    )),
+                ))
             }
             MetaExternIntrinsic::Construct => {
                 if !self.config.profile.allows_reflection() {
@@ -3356,6 +3456,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 ))
             }
             MetaExternIntrinsic::ConstructVariant => {
+                if !self.config.profile.allows_reflection() {
+                    return Err(CtfeError::CapabilityDenied {
+                        origin,
+                        required: EvalProfile::Reflect,
+                    }
+                    .into());
+                }
                 let [var_arg, inits_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
@@ -3502,7 +3609,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     )),
                 ))
             }
-            MetaExternIntrinsic::OpenTypePat | MetaExternIntrinsic::OpenTypePatOwn => {
+            MetaExternIntrinsic::OpenTypePat => {
                 if !self.config.profile.allows_reflection() {
                     return Err(CtfeError::CapabilityDenied {
                         origin,
@@ -3510,20 +3617,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
-                let [ty_arg] = args else {
+                let [ty_arg, mode_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
+                let bind_mode = self.expect_bind_mode(mode_arg, origin)?;
                 let ty = self.require_finished_type(instance, ty, origin)?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 let _ = self.require_all_fields_visible(ty, caller_scope, origin)?;
                 let id = self.next_scope_id;
                 self.next_scope_id = self.next_scope_id.saturating_add(1);
-                let bind_mode = if matches!(kind, MetaExternIntrinsic::OpenTypePatOwn) {
-                    PatBindMode::Own
-                } else {
-                    PatBindMode::Ref
-                };
                 Ok(CtfeConstValue::meta(
                     result_ty,
                     MetaValue::Code(ItemCode::with_metadata(
@@ -3540,18 +3643,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     )),
                 ))
             }
-            MetaExternIntrinsic::OpenVariantPat | MetaExternIntrinsic::OpenVariantPatOwn => {
-                let [var_arg] = args else {
+            MetaExternIntrinsic::OpenVariantPat => {
+                if !self.config.profile.allows_reflection() {
+                    return Err(CtfeError::CapabilityDenied {
+                        origin,
+                        required: EvalProfile::Reflect,
+                    }
+                    .into());
+                }
+                let [var_arg, mode_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let variant = self.expect_variant_handle(var_arg, origin)?;
+                let bind_mode = self.expect_bind_mode(mode_arg, origin)?;
                 let id = self.next_scope_id;
                 self.next_scope_id = self.next_scope_id.saturating_add(1);
-                let bind_mode = if matches!(kind, MetaExternIntrinsic::OpenVariantPatOwn) {
-                    PatBindMode::Own
-                } else {
-                    PatBindMode::Ref
-                };
                 Ok(CtfeConstValue::meta(
                     result_ty,
                     MetaValue::Code(ItemCode::with_metadata(
@@ -3768,13 +3874,34 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn is_field_visible_for_ty(
+        &self,
+        queried_ty: TyId<'db>,
+        field_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    ) -> bool {
+        use crate::analysis::name_resolution::is_scope_visible_from;
+        if is_scope_visible_from(self.db, field_scope, caller_scope) {
+            return true;
+        }
+        if let Some((subject_ty, request_scope)) = self.derive_subject_delegation {
+            let queried = queried_ty.as_view(self.db).unwrap_or(queried_ty);
+            let subject = subject_ty.as_view(self.db).unwrap_or(subject_ty);
+            if crate::analysis::semantic::consts::const_identity_ty(self.db, queried)
+                == crate::analysis::semantic::consts::const_identity_ty(self.db, subject)
+            {
+                return is_scope_visible_from(self.db, field_scope, request_scope);
+            }
+        }
+        false
+    }
+
     fn require_all_fields_visible(
         &self,
         ty: TyId<'db>,
         caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<usize, CtfeError<'db>> {
-        use crate::analysis::name_resolution::is_scope_visible_from;
         use crate::analysis::ty::adt_def::AdtRef;
         use crate::hir_def::{FieldParent, scope_graph::ScopeId};
 
@@ -3783,7 +3910,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             let mut count = 0;
             for (idx, _) in FieldParent::Struct(struct_).fields(self.db).enumerate() {
                 let field_scope = ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
-                if !is_scope_visible_from(self.db, field_scope, caller_scope) {
+                if !self.is_field_visible_for_ty(ty, field_scope, caller_scope) {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message:
@@ -3896,7 +4023,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<Vec<crate::core::meta::FieldHandle<'db>>, CtfeError<'db>> {
-        use crate::analysis::name_resolution::is_scope_visible_from;
         use crate::analysis::ty::adt_def::AdtRef;
         use crate::core::meta::{FieldHandle, FieldOwner};
         use crate::hir_def::{FieldParent, scope_graph::ScopeId};
@@ -3911,7 +4037,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .enumerate()
             {
                 let field_scope = ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
-                if !is_scope_visible_from(self.db, field_scope, caller_scope) {
+                if !self.is_field_visible_for_ty(ty, field_scope, caller_scope) {
                     continue;
                 }
                 let name = field_view
@@ -4032,236 +4158,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         instance.key(self.db).owner(self.db).scope()
     }
 
-    fn fixed_string_const(
+    fn expect_bind_mode(
         &self,
-        ty: TyId<'db>,
-        text: &str,
+        value: &CtfeConstValue<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
-        const MAX_LEN: usize = 31;
-        let bytes = text.as_bytes();
-        if bytes.len() > MAX_LEN {
-            return Err(CtfeError::InvalidOperation {
+    ) -> Result<crate::core::meta::PatBindMode, CtfeError<'db>> {
+        match &value.kind {
+            CtfeConstKind::Enum {
+                variant: VariantIndex(0),
+                ..
+            } => Ok(crate::core::meta::PatBindMode::Ref),
+            CtfeConstKind::Enum {
+                variant: VariantIndex(1),
+                ..
+            } => Ok(crate::core::meta::PatBindMode::Own),
+            _ => Err(CtfeError::InvalidOperation {
                 origin,
-                message: format!("reflected name `{text}` exceeds MAX_NAME_LEN ({MAX_LEN})"),
-            });
+                message: "expected `core::meta::BindMode` value".into(),
+            }),
         }
-        let mut padded = vec![0u8; MAX_LEN - bytes.len()];
-        padded.extend_from_slice(bytes);
-        Ok(CtfeConstValue {
-            kind: CtfeConstKind::Bytes {
-                ty,
-                bytes: Rc::from(padded.as_slice()),
-            },
-        })
-    }
-
-    fn visible_fields_for_ty(
-        &self,
-        ty: TyId<'db>,
-        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
-    ) -> Vec<(String, TyId<'db>, bool)> {
-        use crate::analysis::name_resolution::is_scope_visible_from;
-        use crate::analysis::ty::adt_def::AdtRef;
-        use crate::hir_def::{FieldParent, Visibility, scope_graph::ScopeId};
-
-        let ty = ty.as_view(self.db).unwrap_or(ty);
-        if let Some(AdtRef::Struct(struct_)) = ty.adt_ref(self.db) {
-            let field_tys = ty.field_types(self.db);
-            let mut visible = Vec::new();
-            for (idx, (field_view, &field_ty)) in FieldParent::Struct(struct_)
-                .fields(self.db)
-                .zip(field_tys.iter())
-                .enumerate()
-            {
-                let field_scope = ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
-                if !is_scope_visible_from(self.db, field_scope, caller_scope) {
-                    continue;
-                }
-                let name = field_view
-                    .name(self.db)
-                    .map_or_else(String::new, |ident| ident.data(self.db).to_string());
-                let is_public = field_view.vis(self.db) == Visibility::Public;
-                visible.push((name, field_ty, is_public));
-            }
-            visible
-        } else if ty.is_tuple(self.db) {
-            ty.field_types(self.db)
-                .into_iter()
-                .map(|elem_ty| (String::new(), elem_ty, true))
-                .collect()
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn eval_reflect_field_type(
-        &self,
-        instance: SemanticInstance<'db>,
-        ty: TyId<'db>,
-        index: usize,
-        origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, CtfeConstValue<'db>> {
-        let caller_scope = self.reflection_caller_scope(instance);
-        let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
-        let Some((_, field_ty, _)) = visible_fields.get(index) else {
-            return Err(CtfeError::OutOfBounds { origin }.into());
-        };
-        Ok(CtfeConstValue {
-            kind: CtfeConstKind::Type(*field_ty),
-        })
-    }
-
-    fn eval_reflect_describe(
-        &self,
-        instance: SemanticInstance<'db>,
-        ty: TyId<'db>,
-        result_ty: TyId<'db>,
-        origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, CtfeConstValue<'db>> {
-        use crate::analysis::ty::adt_def::AdtRef;
-        const MAX_FIELDS: usize = 16;
-        const MAX_VARIANTS: usize = 16;
-
-        let caller_scope = self.reflection_caller_scope(instance);
-        let desc_field_tys = result_ty.field_types(self.db);
-        let [
-            name_ty,
-            kind_ty,
-            usize_ty,
-            _field_count_ty,
-            fields_arr_ty,
-            _variant_count_ty,
-            variants_arr_ty,
-        ] = desc_field_tys.as_slice()
-        else {
-            return Err(CtfeError::InvalidOperation {
-                origin,
-                message: "unexpected `TypeDesc` layout".into(),
-            }
-            .into());
-        };
-        let (_, fields_arr_args) = fields_arr_ty.decompose_ty_app(self.db);
-        let Some(&field_desc_ty) = fields_arr_args.first() else {
-            return Err(CtfeError::InvalidOperation {
-                origin,
-                message: "unexpected `TypeDesc.fields` layout".into(),
-            }
-            .into());
-        };
-        let (_, variants_arr_args) = variants_arr_ty.decompose_ty_app(self.db);
-        let Some(&variant_desc_ty) = variants_arr_args.first() else {
-            return Err(CtfeError::InvalidOperation {
-                origin,
-                message: "unexpected `TypeDesc.variants` layout".into(),
-            }
-            .into());
-        };
-
-        let type_name = match ty.adt_ref(self.db) {
-            Some(adt_ref) => adt_ref.name(self.db).map_or_else(
-                || ty.pretty_print(self.db).to_string(),
-                |n| n.data(self.db).to_string(),
-            ),
-            None => ty.pretty_print(self.db).to_string(),
-        };
-        let kind_tag = self.classify_type_kind(ty);
-        let size = self.reflect_type_size_bytes(ty, origin)?;
-
-        let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
-        if visible_fields.len() > MAX_FIELDS {
-            return Err(CtfeError::InvalidOperation {
-                origin,
-                message: format!("reflected type exceeds MAX_FIELDS ({MAX_FIELDS})"),
-            }
-            .into());
-        }
-        let field_count = visible_fields.len();
-        let mut field_elems = Vec::with_capacity(MAX_FIELDS);
-        for (visible_idx, (field_name, field_ty, is_public)) in
-            visible_fields.into_iter().enumerate()
-        {
-            let field_size = self.reflect_type_size_bytes(field_ty, origin)?;
-            let field_kind = self.classify_type_kind(field_ty);
-            field_elems.push(CtfeConstValue::struct_(
-                field_desc_ty,
-                vec![
-                    self.fixed_string_const(*name_ty, &field_name, origin)?,
-                    CtfeConstValue::int(self.db, *usize_ty, BigInt::from(visible_idx)),
-                    CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_size)),
-                    CtfeConstValue::enum_(*kind_ty, VariantIndex(field_kind), Vec::new()),
-                    CtfeConstValue::bool(is_public),
-                ],
-            ));
-        }
-        let empty_field_desc = CtfeConstValue::struct_(
-            field_desc_ty,
-            vec![
-                self.fixed_string_const(*name_ty, "", origin)?,
-                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
-                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
-                CtfeConstValue::enum_(*kind_ty, VariantIndex(0), Vec::new()),
-                CtfeConstValue::bool(false),
-            ],
-        );
-        while field_elems.len() < MAX_FIELDS {
-            field_elems.push(empty_field_desc.clone());
-        }
-
-        let mut variant_elems = Vec::with_capacity(MAX_VARIANTS);
-        let mut variant_count = 0usize;
-        if let Some(AdtRef::Enum(enum_)) = ty.adt_ref(self.db) {
-            let adt_def = ty.adt_def(self.db);
-            let variants: Vec<_> = enum_.variants(self.db).collect();
-            if variants.len() > MAX_VARIANTS {
-                return Err(CtfeError::InvalidOperation {
-                    origin,
-                    message: format!("reflected enum exceeds MAX_VARIANTS ({MAX_VARIANTS})"),
-                }
-                .into());
-            }
-            variant_count = variants.len();
-            for (v_idx, variant) in variants.into_iter().enumerate() {
-                let v_name = variant
-                    .name(self.db)
-                    .map_or_else(String::new, |ident| ident.data(self.db).to_string());
-                let v_field_count = adt_def
-                    .and_then(|adt| adt.fields(self.db).get(v_idx))
-                    .map_or(0, |fields| fields.iter_types(self.db).count());
-                variant_elems.push(CtfeConstValue::struct_(
-                    variant_desc_ty,
-                    vec![
-                        self.fixed_string_const(*name_ty, &v_name, origin)?,
-                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_idx)),
-                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_field_count)),
-                    ],
-                ));
-            }
-        }
-        let empty_variant_desc = CtfeConstValue::struct_(
-            variant_desc_ty,
-            vec![
-                self.fixed_string_const(*name_ty, "", origin)?,
-                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
-                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
-            ],
-        );
-        while variant_elems.len() < MAX_VARIANTS {
-            variant_elems.push(empty_variant_desc.clone());
-        }
-
-        Ok(CtfeConstValue::struct_(
-            result_ty,
-            vec![
-                self.fixed_string_const(*name_ty, &type_name, origin)?,
-                CtfeConstValue::enum_(*kind_ty, VariantIndex(kind_tag), Vec::new()),
-                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(size)),
-                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_count)),
-                CtfeConstValue::array(*fields_arr_ty, field_elems),
-                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(variant_count)),
-                CtfeConstValue::array(*variants_arr_ty, variant_elems),
-            ],
-        ))
     }
 
     fn classify_type_kind(&self, ty: TyId<'db>) -> u16 {
@@ -5285,6 +5200,44 @@ struct ResolvedPlace {
     frame: usize,
     root: SLocalId,
     path: Vec<CtfePathElem>,
+}
+
+fn first_const_eval_invalid_op<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    instance: SemanticInstance<'db>,
+) -> Option<String> {
+    use crate::analysis::ty::diagnostics::{FuncBodyDiag, TyDiagCollection, TyLowerDiag};
+    use crate::analysis::ty::ty_def::InvalidCause;
+    use crate::analysis::ty::ty_error::first_invalid_ty_cause;
+
+    for diag in &infer_body(db, owner).0 {
+        if let FuncBodyDiag::Ty(TyDiagCollection::Ty(TyLowerDiag::ConstEvalInvalidOperation {
+            message,
+            ..
+        })) = diag
+        {
+            return Some(message.clone());
+        }
+    }
+    let typed_body = instance.key(db).typed_body(db);
+    if let Some(body) = typed_body.body() {
+        for (expr_id, _) in body.exprs(db).iter() {
+            if let Some(InvalidCause::ConstEvalInvalidOperation { message, .. }) =
+                first_invalid_ty_cause(db, typed_body.expr_ty(db, expr_id))
+            {
+                return Some(message);
+            }
+        }
+        for (pat_id, _) in body.pats(db).iter() {
+            if let Some(InvalidCause::ConstEvalInvalidOperation { message, .. }) =
+                first_invalid_ty_cause(db, typed_body.pat_ty(db, pat_id))
+            {
+                return Some(message);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

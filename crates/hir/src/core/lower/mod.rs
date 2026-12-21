@@ -40,6 +40,7 @@ mod contract;
 mod error;
 mod event;
 mod expr;
+mod generated;
 mod hir_builder;
 mod item;
 mod msg;
@@ -240,6 +241,14 @@ pub(super) struct FileLowerCtxt<'db> {
     next_impl_trait_idx: u32,
     next_static_assert_idx: u32,
     diagnostics: Vec<LowerDiagnostic>,
+    /// When lowering synthetic AST fragments produced by a `Derive` expansion,
+    /// all lowered nodes record `HirOrigin::Expanded(ptr)` pointing to the
+    /// authored request header in the real file.
+    pub(super) generated_origin: Option<parser::ast::SyntaxNodePtr>,
+    pub(super) quote_frames: Vec<generated::ActiveQuoteFrame<'db>>,
+    pub(super) scoped_bindings: Vec<generated::ActiveScopedBinding>,
+    pub(super) next_quote_id: usize,
+    pub(super) active_derive_header_range: Option<parser::TextRange>,
 }
 
 impl<'db> FileLowerCtxt<'db> {
@@ -250,6 +259,11 @@ impl<'db> FileLowerCtxt<'db> {
             next_impl_trait_idx: 0,
             next_static_assert_idx: 0,
             diagnostics: Vec::new(),
+            generated_origin: None,
+            quote_frames: Vec::new(),
+            scoped_bindings: Vec::new(),
+            next_quote_id: 1,
+            active_derive_header_range: None,
         }
     }
 
@@ -260,6 +274,21 @@ impl<'db> FileLowerCtxt<'db> {
             next_impl_trait_idx: 0,
             next_static_assert_idx: 0,
             diagnostics: Vec::new(),
+            generated_origin: None,
+            quote_frames: Vec::new(),
+            scoped_bindings: Vec::new(),
+            next_quote_id: 1,
+            active_derive_header_range: None,
+        }
+    }
+
+    pub(super) fn origin_for<T: AstNode<Language = parser::FeLang>>(
+        &self,
+        ast: &T,
+    ) -> HirOrigin<T> {
+        match self.generated_origin {
+            Some(ptr) => HirOrigin::Expanded(ptr),
+            None => HirOrigin::raw(ast),
         }
     }
 
@@ -481,5 +510,108 @@ impl<'db> IntegerId<'db> {
         };
 
         Self::new(ctxt.db(), int)
+    }
+}
+
+/// Resolves a lazy [`crate::hir_def::AuthoredScope`] to its concrete [`ScopeId`].
+pub(crate) fn resolve_authored_scope<'db>(
+    db: &'db dyn HirDb,
+    authored: crate::hir_def::AuthoredScope<'db>,
+) -> crate::hir_def::scope_graph::ScopeId<'db> {
+    use crate::{
+        hir_def::{AuthoredLocator, ItemKind, scope_graph::ScopeId},
+        span::HirOrigin,
+    };
+
+    let top_mod = authored.top_mod(db);
+    match authored.locator(db) {
+        AuthoredLocator::Completed(item) => ScopeId::from_item(item),
+        AuthoredLocator::Item(range) => {
+            for item in top_mod.scope_graph(db).items_dfs() {
+                let item_range = match item {
+                    ItemKind::Struct(s) => match s.origin(db) {
+                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+                        _ => None,
+                    },
+                    ItemKind::Enum(e) => match e.origin(db) {
+                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+                        _ => None,
+                    },
+                    ItemKind::Trait(t) => match t.origin(db) {
+                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+                        _ => None,
+                    },
+                    ItemKind::Mod(m) => match m.origin(db) {
+                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+                        _ => None,
+                    },
+                    ItemKind::ImplTrait(it) => match it.origin(db) {
+                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if item_range == Some(range) {
+                    return ScopeId::from_item(item);
+                }
+            }
+            top_mod.scope()
+        }
+        AuthoredLocator::GenericParam { item: range, index } => {
+            for item in top_mod.scope_graph(db).items_dfs() {
+                if let ItemKind::ImplTrait(it) = item
+                    && match it.origin(db) {
+                        HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range() == range,
+                        HirOrigin::Expanded(ptr) => ptr.text_range() == range,
+                        _ => false,
+                    }
+                {
+                    return ScopeId::GenericParam(item, index);
+                }
+            }
+            top_mod.scope()
+        }
+        AuthoredLocator::Producer { module, block } => {
+            if let Some(block_range) = block {
+                for item in top_mod.scope_graph(db).items_dfs() {
+                    if let ItemKind::Func(func) = item
+                        && let Some(body) = func.body(db)
+                    {
+                        for (expr_id, origin) in body.source_map(db).expr_map.node_to_source.iter()
+                        {
+                            let matches = match origin {
+                                HirOrigin::Raw(ptr) => {
+                                    ptr.syntax_node_ptr().text_range() == block_range
+                                }
+                                HirOrigin::Expanded(ptr) => ptr.text_range() == block_range,
+                                _ => false,
+                            };
+                            if matches {
+                                return ScopeId::Block(body, expr_id);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(mod_range) = module {
+                for item in top_mod.scope_graph(db).items_dfs() {
+                    if let ItemKind::Mod(m) = item
+                        && match m.origin(db) {
+                            HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range() == mod_range,
+                            HirOrigin::Expanded(ptr) => ptr.text_range() == mod_range,
+                            _ => false,
+                        }
+                    {
+                        return m.scope();
+                    }
+                }
+            }
+            top_mod.scope()
+        }
     }
 }

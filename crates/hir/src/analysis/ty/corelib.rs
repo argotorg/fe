@@ -305,8 +305,6 @@ pub(crate) enum ReflectIntrinsic {
     TypeEq,
     SizeOf,
     KindOf,
-    Describe,
-    FieldType,
     FieldCount,
     Field,
     FieldIndex,
@@ -330,7 +328,7 @@ pub(crate) enum MetaExternIntrinsic {
     StringLiteral,
     Empty,
     Append,
-    PushInit,
+    Init,
     Construct,
     ConstructVariant,
     OpenRecvBinding,
@@ -338,9 +336,7 @@ pub(crate) enum MetaExternIntrinsic {
     ScopedBindingExpr,
     CloseScopedBinding,
     OpenTypePat,
-    OpenTypePatOwn,
     OpenVariantPat,
-    OpenVariantPatOwn,
     PatScopeField,
     ClosePatScope,
 }
@@ -421,10 +417,6 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::SizeOf))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_of") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindOf))
-    } else if lib_func_matches(db, func, "core::reflect::__reflect_describe") {
-        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Describe))
-    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_type") {
-        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldType))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_field_count") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldCount))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_field") {
@@ -473,8 +465,8 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Empty))
     } else if lib_func_matches(db, func, "core::meta::__meta_append") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Append))
-    } else if lib_func_matches(db, func, "core::meta::__meta_push_init") {
-        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::PushInit))
+    } else if lib_func_matches(db, func, "core::meta::__meta_init") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Init))
     } else if lib_func_matches(db, func, "core::meta::__meta_construct") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Construct))
     } else if lib_func_matches(db, func, "core::meta::__meta_construct_variant") {
@@ -499,17 +491,9 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         ))
     } else if lib_func_matches(db, func, "core::meta::__meta_open_type_pat") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::OpenTypePat))
-    } else if lib_func_matches(db, func, "core::meta::__meta_open_type_pat_own") {
-        Some(CtfeExternIntrinsic::Meta(
-            MetaExternIntrinsic::OpenTypePatOwn,
-        ))
     } else if lib_func_matches(db, func, "core::meta::__meta_open_variant_pat") {
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::OpenVariantPat,
-        ))
-    } else if lib_func_matches(db, func, "core::meta::__meta_open_variant_pat_own") {
-        Some(CtfeExternIntrinsic::Meta(
-            MetaExternIntrinsic::OpenVariantPatOwn,
         ))
     } else if lib_func_matches(db, func, "core::meta::__meta_pat_scope_field") {
         Some(CtfeExternIntrinsic::Meta(

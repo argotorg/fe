@@ -6387,7 +6387,10 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
-        if ty.contains_compile_time_only(db) {
+        let is_core_meta_carrier_struct = matches!(self.parent, FieldParent::Struct(s)
+            if s.top_mod(db).ingot(db).kind(db) == common::ingot::IngotKind::Core
+                && s.top_mod(db).name(db).data(db) == "meta");
+        if ty.contains_compile_time_only(db) && !is_core_meta_carrier_struct {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {
                     span: span.clone(),

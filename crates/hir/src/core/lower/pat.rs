@@ -71,7 +71,13 @@ impl<'db> Pat<'db> {
                 let rhs = Self::lower_ast_opt(ctxt, or.rhs());
                 Pat::Or(lhs, rhs)
             }
-            ast::PatKind::QuoteHole(_) => Pat::WildCard,
+            ast::PatKind::QuoteHole(hole) => {
+                use parser::ast::prelude::AstNode;
+                if let Some(val) = ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range()) {
+                    return ctxt.lower_frozen_pat_hole(&val);
+                }
+                Pat::WildCard
+            }
         };
 
         ctxt.push_pat(pat, HirOrigin::raw(&ast))

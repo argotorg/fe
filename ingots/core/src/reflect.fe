@@ -36,15 +36,6 @@ pub struct Variant {
 
 impl Copy for Variant {}
 
-/// Maximum byte length of inline reflected names (`String<31>`).
-pub const MAX_NAME_LEN: usize = 31
-
-/// Maximum number of visible fields carried in a `TypeDesc`.
-pub const MAX_FIELDS: usize = 16
-
-/// Maximum number of variants carried in a `TypeDesc`.
-pub const MAX_VARIANTS: usize = 16
-
 /// Structural category of a finished compile-time `Type`.
 pub enum TypeKind {
     Unit,
@@ -88,49 +79,11 @@ impl Eq for TypeKind {
     }
 }
 
-/// Ordinary level-0 descriptor for a single visible field of a reflected type.
-pub struct FieldDesc {
-    pub name: String<31>,
-    pub index: usize,
-    pub size: usize,
-    pub kind: TypeKind,
-    pub is_public: bool,
-}
-
-impl Copy for FieldDesc {}
-
-/// Ordinary level-0 descriptor for a single variant of a reflected enum.
-pub struct VariantDesc {
-    pub name: String<31>,
-    pub index: usize,
-    pub field_count: usize,
-}
-
-impl Copy for VariantDesc {}
-
-/// Ordinary level-0 structural descriptor returned by `describe(t)`.
-///
-/// Only fields visible to the calling module are populated in
-/// `fields[0..field_count]`.
-pub struct TypeDesc {
-    pub name: String<31>,
-    pub kind: TypeKind,
-    pub size: usize,
-    pub field_count: usize,
-    pub fields: [FieldDesc; 16],
-    pub variant_count: usize,
-    pub variants: [VariantDesc; 16],
-}
-
-impl Copy for TypeDesc {}
-
 /// Sealed compile-time reflection capability trait.
 pub trait Reflect: CtfeCapabilitySeal {
     fn type_eq(self, _ a: Type, _ b: Type) -> bool
     fn size_of(self, _ t: Type) -> usize
     fn kind_of(self, _ t: Type) -> TypeKind
-    fn describe(self, _ t: Type) -> TypeDesc
-    fn field_type(self, _ t: Type, _ index: usize) -> Type
     fn field_count(self, _ t: Type) -> usize
     fn field(self, _ t: Type, _ index: usize) -> Field
     fn field_index(self, _ f: Field) -> usize
@@ -151,8 +104,6 @@ extern {
     const fn __reflect_type_eq(_ a: Type, _ b: Type) -> bool
     const fn __reflect_size_of(_ t: Type) -> usize
     const fn __reflect_kind_of(_ t: Type) -> TypeKind
-    const fn __reflect_describe(_ t: Type) -> TypeDesc
-    const fn __reflect_field_type(_ t: Type, _ index: usize) -> Type
     const fn __reflect_field_count(_ t: Type) -> usize
     const fn __reflect_field(_ t: Type, _ index: usize) -> Field
     const fn __reflect_field_index(_ f: Field) -> usize
@@ -180,14 +131,6 @@ impl Reflect for CompileTime {
 
     fn kind_of(self, _ t: Type) -> TypeKind {
         __reflect_kind_of(t)
-    }
-
-    fn describe(self, _ t: Type) -> TypeDesc {
-        __reflect_describe(t)
-    }
-
-    fn field_type(self, _ t: Type, _ index: usize) -> Type {
-        __reflect_field_type(t, index)
     }
 
     fn field_count(self, _ t: Type) -> usize {
@@ -262,15 +205,10 @@ pub fn kind_of(_ t: Type) -> TypeKind uses (r: Reflect) {
     r.kind_of(t)
 }
 
-/// Returns a visibility-scoped level-0 descriptor for a finished type.
-pub fn describe(_ t: Type) -> TypeDesc uses (r: Reflect) {
-    r.describe(t)
-}
-
 /// Returns the compile-time `Type` of the `index`-th visible field of a
 /// finished struct or tuple type.
-pub fn field_type(_ t: Type, _ index: usize) -> Type uses (r: Reflect) {
-    r.field_type(t, index)
+pub fn field_type(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    field_ty(field(t, index))
 }
 
 /// Returns the number of visible fields of a finished struct or tuple type.
