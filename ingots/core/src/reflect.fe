@@ -549,3 +549,48 @@ pub fn attr_arg_value_str(_ a: Attr, _ index: usize) -> Code<Expr> uses (r: Refl
 pub fn implements<P: * -> Constraint>(_ ty: Type) -> bool uses (Reflect) {
     __reflect_implements<P>(ty)
 }
+
+/// Returns the number of remaining generic parameters (type or const) of `t`
+/// (`0` for a `*` type, `1` for a unary constructor `* -> *` or `const N -> *`,
+/// and so on). Refuses opaque formal type parameters.
+pub fn arity(_ t: Type) -> usize uses (Reflect) {
+    __reflect_arity(t)
+}
+
+/// Returns the `index`-th opaque formal type parameter identity of nominal
+/// constructor `t`. The returned `Type` supports identity comparison via
+/// `type_eq` only; inspecting its structure, layout, or proofs is refused.
+pub fn parameter(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    __reflect_parameter(t, index)
+}
+
+/// Returns the outermost constructor head of type application `t` (or `t` itself
+/// when unapplied). Refuses opaque formal type parameters.
+pub fn app_head(_ t: Type) -> Type uses (Reflect) {
+    __reflect_app_head(t)
+}
+
+/// Returns the number of arguments applied to `app_head(t)` in `t`. Refuses
+/// opaque formal type parameters.
+pub fn app_arg_count(_ t: Type) -> usize uses (Reflect) {
+    __reflect_app_arg_count(t)
+}
+
+/// Returns the `index`-th argument applied to `app_head(t)` in `t`. Refuses
+/// opaque formal type parameters.
+pub fn app_arg(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    __reflect_app_arg(t, index)
+}
+
+/// Decomposes a type application `t` into `(app_head(t), app_arg_count(t))`.
+pub fn decompose_app(_ t: Type) -> (Type, usize) uses (Reflect) {
+    (__reflect_app_head(t), __reflect_app_arg_count(t))
+}
+
+extern {
+    const fn __reflect_arity(_ t: Type) -> usize
+    const fn __reflect_parameter(_ t: Type, _ index: usize) -> Type
+    const fn __reflect_app_head(_ t: Type) -> Type
+    const fn __reflect_app_arg_count(_ t: Type) -> usize
+    const fn __reflect_app_arg(_ t: Type, _ index: usize) -> Type
+}

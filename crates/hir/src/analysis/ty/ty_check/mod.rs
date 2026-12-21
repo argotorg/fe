@@ -1749,6 +1749,11 @@ pub struct TyChecker<'db> {
     /// What the arithmetic operators written in the body do on overflow, by
     /// its arithmetic mode. They wrap in unchecked code.
     overflow: Overflow,
+    /// Set to the exact `ExprId` of a type-position quotation hole
+    /// (`quote { ... ${T} ... }`) while checking that direct hole expression,
+    /// allowing direct type paths to act as `Type` values without leaking into
+    /// nested subexpressions.
+    direct_type_quote_hole: Option<ExprId>,
 }
 
 pub(crate) struct TyCheckerSnapshot<'db> {
@@ -3661,6 +3666,7 @@ impl<'db> TyChecker<'db> {
             string_literal_spans: Vec::new(),
             deferred_literal_calls: Vec::new(),
             overflow: env.owner().scope().arithmetic_mode(db).into(),
+            direct_type_quote_hole: None,
             env,
         }
     }

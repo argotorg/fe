@@ -340,6 +340,11 @@ pub(crate) enum ReflectIntrinsic {
     AttrArgValueBool,
     AttrArgValueStr,
     Implements,
+    Arity,
+    Parameter,
+    AppHead,
+    AppArgCount,
+    AppArg,
 }
 
 #[derive(Clone, Copy)]
@@ -542,6 +547,16 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         ))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_implements") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Implements))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_arity") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Arity))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_parameter") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Parameter))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_head") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppHead))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArgCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArg))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {

@@ -2118,7 +2118,13 @@ impl<'db> TyChecker<'db> {
                 | QuoteHoleExpect::Pat
                 | QuoteHoleExpect::FieldAccess => {
                     let hole_expected = self.fresh_ty();
+                    let prev_type_hole = if matches!(hole_expect, QuoteHoleExpect::Type) {
+                        self.direct_type_quote_hole.replace(hole_expr)
+                    } else {
+                        self.direct_type_quote_hole.take()
+                    };
                     let hole_prop = self.check_expr(hole_expr, hole_expected);
+                    self.direct_type_quote_hole = prev_type_hole;
                     let hole_ty = self.table.instantiate_to_term(hole_prop.ty);
                     if !hole_ty.has_invalid(self.db)
                         && !is_valid_single_splice_ty(self.db, hole_ty, hole_expect)
@@ -5206,6 +5212,10 @@ impl<'db> TyChecker<'db> {
                         && let Some(expected_kind) = expected
                             .fold_with(self.db, &mut self.table)
                             .is_type_val(self.db)
+                            .or_else(|| {
+                                (self.direct_type_quote_hole == Some(expr))
+                                    .then_some(crate::analysis::ty::ty_def::Kind::Star)
+                            })
                     {
                         let candidate = if path.generic_args(self.db).data(self.db).is_empty()
                             && !ty.kind(self.db).does_match(&expected_kind)
@@ -5224,8 +5234,17 @@ impl<'db> TyChecker<'db> {
                             ));
                             return ExprProp::invalid(self.db);
                         }
+                        let in_reflect_context = self.direct_type_quote_hole == Some(expr)
+                            || crate::core::meta::owner_has_core_reflect_effect(
+                                self.db,
+                                self.env.owner(),
+                            );
                         let actual_ty = if candidate.has_invalid(self.db) {
                             TyId::type_of_kind(self.db, expected_kind)
+                        } else if in_reflect_context
+                            && expected_kind == crate::analysis::ty::ty_def::Kind::Star
+                        {
+                            TyId::type_ty(self.db)
                         } else {
                             TyId::type_of_kind(self.db, candidate.kind(self.db).clone())
                         };

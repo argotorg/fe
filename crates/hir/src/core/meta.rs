@@ -2215,6 +2215,56 @@ pub(crate) fn is_core_reflect_effect_param<'db>(
             .is_some_and(|name| name.data(db) == "Reflect")
 }
 
+/// Returns `true` if `owner` explicitly declares a `core::reflect::Reflect` effect
+/// (`uses (Reflect)` or `uses (r: Reflect)`).
+pub(crate) fn owner_has_core_reflect_effect<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: crate::analysis::ty::ty_check::BodyOwner<'db>,
+) -> bool {
+    use crate::analysis::name_resolution::{PathRes, resolve_path};
+    use crate::analysis::ty::trait_resolution::PredicateListId;
+    use crate::analysis::ty::ty_check::BodyOwner;
+    use crate::hir_def::{Partial, TypeKind};
+
+    match owner {
+        BodyOwner::Func(func, _) => (0..func.effects(db).data(db).len())
+            .any(|idx| is_core_reflect_effect_param(db, func, idx)),
+        BodyOwner::Const(const_) => const_.effects(db).data(db).iter().any(|effect| {
+            let Some(key_ty) = effect.key_ty.to_opt() else {
+                return false;
+            };
+            let TypeKind::Path(Partial::Present(path)) = key_ty.data(db) else {
+                return false;
+            };
+            let Ok(res) = resolve_path(
+                db,
+                *path,
+                const_.scope(),
+                PredicateListId::empty_list(db),
+                false,
+            ) else {
+                return false;
+            };
+            let scope = match res {
+                PathRes::Trait(trait_inst) => trait_inst.def(db).scope(),
+                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+                    let Some(adt_ref) = ty.adt_ref(db) else {
+                        return false;
+                    };
+                    adt_ref.scope()
+                }
+                _ => return false,
+            };
+            scope.ingot(db).kind(db) == IngotKind::Core
+                && scope.top_mod(db).name(db).data(db) == "reflect"
+                && scope
+                    .name(db)
+                    .is_some_and(|name| name.data(db) == "Reflect")
+        }),
+        _ => false,
+    }
+}
+
 /// Resolves `core::derive::Derive` directly from the builtin `core` ingot.
 pub fn find_core_derive_trait<'db>(
     db: &'db dyn HirAnalysisDb,
