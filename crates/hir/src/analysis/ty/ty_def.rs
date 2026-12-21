@@ -1039,8 +1039,11 @@ impl<'db> TyId<'db> {
         let top_mod = adt_ref.scope().top_mod(db).name(db).data(db).as_str();
         matches!(
             (top_mod, name.data(db).as_str()),
-            ("reflect", "Field" | "Variant")
-                | ("meta", "Ident" | "Code" | "ParamBinding" | "PatScope")
+            ("reflect", "Field" | "Variant" | "Attr")
+                | (
+                    "meta",
+                    "Ident" | "Code" | "ParamBinding" | "PatScope" | "DiagSite"
+                )
         )
     }
 
@@ -2178,6 +2181,13 @@ pub enum InvalidCause<'db> {
         message: String,
     },
 
+    ConstEvalUserFail {
+        body: Body<'db>,
+        expr: ExprId,
+        site: Option<crate::span::DynLazySpan<'db>>,
+        message: String,
+    },
+
     ConstEvalInvalidBorrow {
         body: Body<'db>,
         expr: ExprId,
@@ -2336,6 +2346,12 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 format!("invalid operation in const context: {message}"),
             )),
+            InvalidCause::ConstEvalUserFail {
+                body,
+                expr,
+                message,
+                ..
+            } => Some((*body, *expr, message.clone())),
             InvalidCause::ConstEvalInvalidBorrow { body, expr } => {
                 Some((*body, *expr, "invalid borrow in const context".to_string()))
             }
@@ -2460,6 +2476,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalDivisionByZero { .. } => "ConstEvalDivisionByZero".into(),
             InvalidCause::ConstEvalOutOfBounds { .. } => "ConstEvalOutOfBounds".into(),
             InvalidCause::ConstEvalInvalidOperation { .. } => "ConstEvalInvalidOperation".into(),
+            InvalidCause::ConstEvalUserFail { .. } => "ConstEvalUserFail".into(),
             InvalidCause::ConstEvalInvalidBorrow { .. } => "ConstEvalInvalidBorrow".into(),
             InvalidCause::ConstEvalInvalidProviderUse { .. } => {
                 "ConstEvalInvalidProviderUse".into()

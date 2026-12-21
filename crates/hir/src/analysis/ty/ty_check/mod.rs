@@ -1509,7 +1509,8 @@ fn const_body_ctfe_diags_with_context<'db>(
             InvalidCause::ConstEvalAborted { abort, .. } => abort.reason(db),
             InvalidCause::ConstEvalDivisionByZero { .. } => "divided by zero".into(),
             InvalidCause::ConstEvalOutOfBounds { .. } => "indexed out of bounds".into(),
-            InvalidCause::ConstEvalInvalidOperation { message, .. } => message.clone(),
+            InvalidCause::ConstEvalInvalidOperation { message, .. }
+            | InvalidCause::ConstEvalUserFail { message, .. } => message.clone(),
             InvalidCause::ConstEvalInvalidBorrow { .. } => "used an invalid borrow".into(),
             InvalidCause::ConstEvalInvalidProviderUse { .. } => {
                 "used an invalid effect provider".into()

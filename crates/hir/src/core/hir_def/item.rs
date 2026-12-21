@@ -1186,6 +1186,13 @@ impl<'db> Enum<'db> {
         self.span().variants().variant(idx)
     }
 
+    pub(crate) fn variant_attrs(self, db: &'db dyn HirDb, idx: usize) -> Option<AttrListId<'db>> {
+        self.variants_list(db)
+            .data(db)
+            .get(idx)
+            .map(|v| v.attributes)
+    }
+
     pub fn scope(self) -> ScopeId<'db> {
         ScopeId::from_item(self.into())
     }
@@ -1844,7 +1851,7 @@ impl<'db> FieldParent<'db> {
         }
     }
 
-    pub(in crate::core) fn fields_list(self, db: &'db dyn HirDb) -> FieldDefListId<'db> {
+    pub(crate) fn fields_list(self, db: &'db dyn HirDb) -> FieldDefListId<'db> {
         match self {
             FieldParent::Struct(struct_) => struct_.fields(db),
             FieldParent::Contract(contract) => contract.hir_fields(db),

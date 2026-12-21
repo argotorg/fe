@@ -412,6 +412,8 @@ pub struct FrozenDerivePlan {
     pub contributors: Vec<QuoteProvenance>,
     /// Ordered, deduplicated ingot base URLs reflected during hook evaluation.
     pub reflected_ingots: Vec<Url>,
+    /// Ordered, deduplicated ingot base URLs whose impls were witnessed by `implements<P>`.
+    pub impl_ingots: Vec<Url>,
 }
 
 /// Frozen, URL-keyed expansion plan for a single `[pub] mod name with (Provider)` request.
@@ -422,6 +424,8 @@ pub struct FrozenModulePlan {
     pub contributors: Vec<QuoteProvenance>,
     /// Ordered, deduplicated ingot base URLs reflected during hook evaluation.
     pub reflected_ingots: Vec<Url>,
+    /// Ordered, deduplicated ingot base URLs whose impls were witnessed by `implements<P>`.
+    pub impl_ingots: Vec<Url>,
 }
 
 /// Secondary label attached to a generation diagnostic (e.g. blocking

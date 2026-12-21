@@ -2073,6 +2073,13 @@ impl<'db> VariantView<'db> {
         };
 
         let enum_ = self.owner;
+        let is_core_meta_carrier_enum = enum_.top_mod(db).ingot(db).kind(db)
+            == common::ingot::IngotKind::Core
+            && enum_.top_mod(db).name(db).data(db) == "meta"
+            && enum_
+                .name(db)
+                .to_opt()
+                .is_some_and(|name| name.data(db) == "DiagSite");
         let var = EnumVariant::new(enum_, self.idx);
         let scope = var.scope();
         let assumptions = constraints_for(db, enum_.into());
@@ -2143,7 +2150,7 @@ impl<'db> VariantView<'db> {
                 );
                 continue;
             }
-            if ty.contains_compile_time_only(db) {
+            if ty.contains_compile_time_only(db) && !is_core_meta_carrier_enum {
                 out.push(
                     TyLowerDiag::CompileTimeOnlyType {
                         span: span.clone().into(),

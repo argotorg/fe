@@ -2177,3 +2177,193 @@ static_assert(m_where::with_where<Good>() == 7)
     );
 }
 
+#[test]
+fn attr_reflection_ident_eq_variant_vis_and_located_fail() {
+    // 1. Attribute reflection on Type, Field, Variant + doc-comment exclusion + ident_eq + non-nominal 0.
+    let attr_src = r#"
+use core::meta::{Code, Expr, Generate, Item, ident_eq, ident_of}
+use core::reflect::{
+    AttrValueKind, Reflect, attr_arg_count, attr_arg_has_key, attr_arg_key, attr_arg_value_bool,
+    attr_arg_value_ident, attr_arg_value_int, attr_arg_value_kind, attr_arg_value_str, attr_name,
+    attr_value_bool, attr_value_ident, attr_value_int, attr_value_kind, attr_value_str, field,
+    field_attr, field_attr_count, type_attr, type_attr_count, variant, variant_attr,
+    variant_attr_count,
+}
+
+/// Doc comment must be excluded from reflection.
+#[tag = "hello"]
+#[ver = 7]
+#[flag = true]
+#[mode = fast]
+#[opts(indexed, max = 100, label = "ok", active = false, fmt = raw, 1 + 2)]
+pub struct Annotated {
+    /// Field doc excluded.
+    #[marker]
+    pub id: u256,
+}
+
+pub enum Msg {
+    /// Variant doc excluded.
+    #[selector = 42]
+    Ping { pub x: u256 },
+}
+
+pub struct AttrCheckGen {}
+impl Generate for AttrCheckGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        // Non-nominal type returns 0 attributes.
+        core::assert(type_attr_count(u256) == 0)
+        core::assert(type_attr_count(Annotated) == 5)
+
+        let a0 = type_attr(Annotated, 0)
+        core::assert(ident_eq(attr_name(a0), ident_of([116, 97, 103])))
+        core::assert(attr_name(a0) == ident_of([116, 97, 103]))
+        core::assert(attr_value_kind(a0) == AttrValueKind::Str)
+        let tag_lit: Code<Expr> = attr_value_str(a0)
+
+        let a1 = type_attr(Annotated, 1)
+        core::assert(attr_value_kind(a1) == AttrValueKind::Int)
+        let ver: u256 = attr_value_int(a1)
+        core::assert(ver == 7)
+
+        let a2 = type_attr(Annotated, 2)
+        core::assert(attr_value_kind(a2) == AttrValueKind::Bool)
+        core::assert(attr_value_bool(a2))
+
+        let a3 = type_attr(Annotated, 3)
+        core::assert(attr_value_kind(a3) == AttrValueKind::Ident)
+        core::assert(attr_value_ident(a3) == ident_of([102, 97, 115, 116]))
+
+        let a4 = type_attr(Annotated, 4)
+        core::assert(attr_value_kind(a4) == AttrValueKind::None)
+        core::assert(attr_arg_count(a4) == 6)
+        core::assert(attr_arg_has_key(a4, 0))
+        core::assert(attr_arg_value_kind(a4, 0) == AttrValueKind::None)
+        core::assert(attr_arg_value_kind(a4, 1) == AttrValueKind::Int)
+        core::assert(attr_arg_value_int(a4, 1) == 100)
+        core::assert(attr_arg_value_kind(a4, 2) == AttrValueKind::Str)
+        let _lbl: Code<Expr> = attr_arg_value_str(a4, 2)
+        core::assert(attr_arg_value_kind(a4, 3) == AttrValueKind::Bool)
+        core::assert(!attr_arg_value_bool(a4, 3))
+        core::assert(attr_arg_value_kind(a4, 4) == AttrValueKind::Ident)
+        core::assert(attr_arg_value_ident(a4, 4) == ident_of([114, 97, 119]))
+        core::assert(!attr_arg_has_key(a4, 5))
+        core::assert(attr_arg_value_kind(a4, 5) == AttrValueKind::Opaque)
+        core::assert(attr_arg_key(a4, 1) == ident_of([109, 97, 120]))
+
+        let f0 = field(Annotated, 0)
+        core::assert(field_attr_count(f0) == 1)
+        let fa0 = field_attr(f0, 0)
+        core::assert(attr_name(fa0) == ident_of([109, 97, 114, 107, 101, 114]))
+
+        let v0 = variant(Msg, 0)
+        core::assert(variant_attr_count(v0) == 1)
+        let va0 = variant_attr(v0, 0)
+        core::assert(attr_value_int(va0) == 42)
+
+        quote {
+            pub const VER: u256 = ${ver}
+            pub fn tag_str() -> String<5> { ${tag_lit} }
+        }
+    }
+}
+
+pub mod attr_out with (AttrCheckGen)
+static_assert(attr_out::VER == 7)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///attr_reflection.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some(attr_src.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let hir_diags = db.run_on_top_mod(db.top_mod(file));
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags.format_diags(&db)
+    );
+    drop(hir_diags);
+
+    // 2. Located `DiagSite::Attr` failure in `Derive` with call-expression secondary label.
+    let fail_src = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Item, fail}
+use core::reflect::{Reflect, field, field_attr, field_attr_count}
+
+pub trait Check {}
+pub struct RejectAttr {}
+impl Derive<trait Check> for RejectAttr {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let f = field(subject, 0)
+        if field_attr_count(f) > 0 {
+            let a = field_attr(f, 0)
+            fail(DiagSite::Attr(a), [98, 97, 100, 32, 97, 116, 116, 114])
+        }
+        quote {}
+    }
+}
+
+pub struct Bad {
+    #[forbidden]
+    pub x: u256,
+}
+
+impl Check for Bad with (RejectAttr)
+"#;
+    let url2 = Url::parse("file:///located_fail.fe").unwrap();
+    let file2 = db
+        .workspace()
+        .touch(&mut db, url2, Some(fail_src.to_string()));
+    let gen_diags2 = file_gen_diags(&db, file2);
+    assert!(!gen_diags2.is_empty(), "expected located fail diagnostic");
+    let formatted = db.format_complete_diagnostics(&gen_diags2);
+    assert!(
+        formatted.contains("bad attr") && formatted.contains("#[forbidden]"),
+        "expected diagnostic anchored at `#[forbidden]` with message `bad attr`, got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("while expanding this derive request"),
+        "expected request-header secondary label, got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("reported here") && formatted.contains("fail(DiagSite::Attr(a)"),
+        "expected secondary label anchored at `fail(...)` call expression, got:\n{formatted}"
+    );
+
+    // 3. Enum record-variant field visibility filtering.
+    let var_vis_src = r#"
+use core::reflect::{Reflect, variant, variant_field_count}
+
+mod secret_mod {
+    pub enum Hidden {
+        Rec { pub visible: u256, private_f: u256 },
+    }
+}
+
+const VISIBLE_COUNT: usize uses (Reflect) = variant_field_count(variant(secret_mod::Hidden, 0))
+static_assert(VISIBLE_COUNT == 1)
+"#;
+    let url3 = Url::parse("file:///variant_field_vis.fe").unwrap();
+    let file3 = db
+        .workspace()
+        .touch(&mut db, url3, Some(var_vis_src.to_string()));
+    let gen_diags3 = file_gen_diags(&db, file3);
+    assert!(
+        gen_diags3.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags3)
+    );
+    let hir_diags3 = db.run_on_top_mod(db.top_mod(file3));
+    assert!(
+        !hir_diags3.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags3.format_diags(&db)
+    );
+}
+

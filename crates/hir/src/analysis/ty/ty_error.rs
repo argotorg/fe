@@ -1779,6 +1779,18 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
         .into(),
 
+        InvalidCause::ConstEvalUserFail {
+            body,
+            expr,
+            site,
+            message,
+        } => TyLowerDiag::ConstEvalUserFail {
+            span: expr.span(body).into(),
+            site,
+            message,
+        }
+        .into(),
+
         InvalidCause::ConstEvalInvalidBorrow { body, expr } => {
             TyLowerDiag::ConstEvalInvalidBorrow(expr.span(body).into()).into()
         }

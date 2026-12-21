@@ -262,6 +262,22 @@ pub struct FieldHandle<'db> {
     pub ty: TyId<'db>,
 }
 
+/// Owning declaration of a reflected [`AttrHandle`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum AttrOwner<'db> {
+    Type(TyId<'db>),
+    Field(FieldHandle<'db>),
+    Variant(VariantHandle<'db>),
+}
+
+/// Compile-time handle for a reflected normal attribute (`core::reflect::Attr`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct AttrHandle<'db> {
+    pub owner: AttrOwner<'db>,
+    /// 0-based index among `Attr::Normal` entries on `owner`.
+    pub index: usize,
+}
+
 /// Checked Fe identifier spelling (`core::meta::Ident`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct IdentHandle {
@@ -804,6 +820,7 @@ pub fn sem_const_open_scopes<'db>(db: &'db dyn HirAnalysisDb, val: SemConstId<'d
 pub enum MetaValue<'db> {
     Field(FieldHandle<'db>),
     Variant(VariantHandle<'db>),
+    Attr(AttrHandle<'db>),
     Ident(IdentHandle),
     Code(ItemCode<'db>),
 }
@@ -812,28 +829,48 @@ impl<'db> MetaValue<'db> {
     pub fn has_unclosed_scopes(&self) -> bool {
         match self {
             Self::Code(code) => code.has_unclosed_scopes(),
-            Self::Field(_) | Self::Variant(_) | Self::Ident(_) => false,
+            Self::Field(_) | Self::Variant(_) | Self::Attr(_) | Self::Ident(_) => false,
         }
     }
 
     pub fn semantic_eq(&self, db: &'db dyn HirAnalysisDb, other: &Self) -> bool {
         use crate::analysis::semantic::consts::const_identity_ty;
+        fn field_eq<'db>(
+            db: &'db dyn HirAnalysisDb,
+            a: &FieldHandle<'db>,
+            b: &FieldHandle<'db>,
+        ) -> bool {
+            a.index == b.index
+                && a.name == b.name
+                && const_identity_ty(db, a.ty) == const_identity_ty(db, b.ty)
+                && match (&a.owner, &b.owner) {
+                    (FieldOwner::Struct(ta), FieldOwner::Struct(tb))
+                    | (FieldOwner::Tuple(ta), FieldOwner::Tuple(tb)) => {
+                        const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
+                    }
+                    (FieldOwner::Variant(va), FieldOwner::Variant(vb)) => {
+                        va.index == vb.index
+                            && const_identity_ty(db, va.enum_ty)
+                                == const_identity_ty(db, vb.enum_ty)
+                    }
+                    _ => false,
+                }
+        }
         match (self, other) {
             (Self::Ident(a), Self::Ident(b)) => a.text == b.text,
             (Self::Variant(a), Self::Variant(b)) => {
                 a.index == b.index
                     && const_identity_ty(db, a.enum_ty) == const_identity_ty(db, b.enum_ty)
             }
-            (Self::Field(a), Self::Field(b)) => {
+            (Self::Field(a), Self::Field(b)) => field_eq(db, a, b),
+            (Self::Attr(a), Self::Attr(b)) => {
                 a.index == b.index
-                    && a.name == b.name
-                    && const_identity_ty(db, a.ty) == const_identity_ty(db, b.ty)
                     && match (&a.owner, &b.owner) {
-                        (FieldOwner::Struct(ta), FieldOwner::Struct(tb))
-                        | (FieldOwner::Tuple(ta), FieldOwner::Tuple(tb)) => {
+                        (AttrOwner::Type(ta), AttrOwner::Type(tb)) => {
                             const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
                         }
-                        (FieldOwner::Variant(va), FieldOwner::Variant(vb)) => {
+                        (AttrOwner::Field(fa), AttrOwner::Field(fb)) => field_eq(db, fa, fb),
+                        (AttrOwner::Variant(va), AttrOwner::Variant(vb)) => {
                             va.index == vb.index
                                 && const_identity_ty(db, va.enum_ty)
                                     == const_identity_ty(db, vb.enum_ty)
@@ -1482,6 +1519,7 @@ fn freeze_hole_value<'db>(
             MetaValue::Variant(_) => {
                 Err("cannot splice `Variant` handle directly into `quote`".into())
             }
+            MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`".into()),
         },
         SemConstValue::Type(ty) => Ok(FrozenHoleValue::Type(freeze_ty(db, *ty, header_params)?)),
         SemConstValue::Scalar { ty, value } => {
@@ -1839,10 +1877,29 @@ pub struct ResolvedDeriveProvider<'db> {
 }
 
 /// Result of evaluating a `Derive` or `Generate` hook, pairing the frozen
-/// `Code<K>` output with the deduplicated ingot URLs reflected during evaluation.
+/// `Code<K>` output with deduplicated reflection and trait-impl evidence.
 pub struct EvaluatedHook {
     pub code: common::generation::FrozenCode,
     pub reflected_ingots: Vec<url::Url>,
+    pub impl_ingots: Vec<url::Url>,
+}
+
+/// Structured diagnostic returned when a `Derive` or `Generate` hook fails.
+#[derive(Clone, Debug)]
+pub struct HookEvalDiag<'db> {
+    pub message: String,
+    pub primary_site: Option<crate::span::DynLazySpan<'db>>,
+    pub call_site: Option<crate::span::DynLazySpan<'db>>,
+}
+
+impl From<String> for HookEvalDiag<'_> {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            primary_site: None,
+            call_site: None,
+        }
+    }
 }
 
 fn collect_hook_generic_args<'db>(
@@ -1892,7 +1949,7 @@ fn finish_evaluated_hook<'db>(
     expected_kind: CodeKind,
     header_params: &[TyId<'db>],
     protocol_label: &str,
-) -> Result<EvaluatedHook, String> {
+) -> Result<EvaluatedHook, HookEvalDiag<'db>> {
     let mut reflected_ingots: Vec<url::Url> = report
         .evidence
         .reflected_ingots
@@ -1901,6 +1958,14 @@ fn finish_evaluated_hook<'db>(
         .collect();
     reflected_ingots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     reflected_ingots.dedup();
+    let mut impl_ingots: Vec<url::Url> = report
+        .evidence
+        .impl_ingots
+        .into_iter()
+        .map(|ingot| ingot.base(db).clone())
+        .collect();
+    impl_ingots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    impl_ingots.dedup();
     match report.outcome {
         crate::analysis::semantic::ctfe::EvalOutcome::Ready(val) => match val.value(db) {
             SemConstValue::Meta {
@@ -1911,38 +1976,39 @@ fn finish_evaluated_hook<'db>(
                     return Err(format!(
                         "`{protocol_label}` returned `Code<{:?}>`, expected `Code<{expected_kind:?}>`",
                         code.kind()
-                    ));
+                    )
+                    .into());
                 }
-                let code = freeze_item_code(db, code, header_params)?;
+                let code = freeze_item_code(db, code, header_params).map_err(HookEvalDiag::from)?;
                 Ok(EvaluatedHook {
                     code,
                     reflected_ingots,
+                    impl_ingots,
                 })
             }
-            _ => Err(format!(
-                "`{protocol_label}` did not evaluate to a `core::meta::Code` value"
-            )),
+            _ => Err(
+                format!("`{protocol_label}` did not evaluate to a `core::meta::Code` value").into(),
+            ),
         },
         crate::analysis::semantic::ctfe::EvalOutcome::Blocked(_) => {
-            Err(format!("`{protocol_label}` evaluation is blocked"))
+            Err(format!("`{protocol_label}` evaluation is blocked").into())
         }
-        crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => Err(format!(
-            "`{protocol_label}` evaluation failed: {}",
-            format_eval_failure(&failure)
-        )),
+        crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => {
+            Err(format_eval_failure_diag(db, &failure, protocol_label))
+        }
     }
 }
 
 impl<'db> ResolvedDeriveProvider<'db> {
     /// Evaluates a derive hook (`"requires"`, `"interface"`, or `"derive"`) under
     /// `EvalProfile::Reflect` with cross-package subject visibility delegation,
-    /// returning the frozen [`common::generation::FrozenCode`] and reflected ingots.
+    /// returning the frozen [`common::generation::FrozenCode`] and evidence.
     pub fn eval_hook(
         &self,
         db: &'db dyn HirAnalysisDb,
         hook_name: &str,
         expected_kind: CodeKind,
-    ) -> Result<EvaluatedHook, String> {
+    ) -> Result<EvaluatedHook, HookEvalDiag<'db>> {
         // Only evaluate hooks overridden by the provider impl; the default
         // methods on `core::derive::Derive` all return `empty<K>()`.
         let Some(hook_fn) = self
@@ -1955,12 +2021,15 @@ impl<'db> ResolvedDeriveProvider<'db> {
                     kind: expected_kind.to_frozen(),
                 },
                 reflected_ingots: Vec::new(),
+                impl_ingots: Vec::new(),
             });
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)?;
+        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)
+            .map_err(HookEvalDiag::from)?;
         let label = format!("Derive::{hook_name}");
-        let args = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
+        let args = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)
+            .map_err(HookEvalDiag::from)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_derive_hook(
             db,
@@ -1986,25 +2055,35 @@ pub struct ResolvedModuleProvider<'db> {
 impl<'db> ResolvedModuleProvider<'db> {
     /// Evaluates `Generate::generate()` under `EvalProfile::Reflect` and
     /// freezes the resulting `Code<Item>` alongside its reflection evidence.
-    pub fn eval_generate(&self, db: &'db dyn HirAnalysisDb) -> Result<EvaluatedHook, String> {
+    pub fn eval_generate(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<EvaluatedHook, HookEvalDiag<'db>> {
         let Some(hook_fn) = self.provider_impl.methods(db).find(|f| {
             f.name(db)
                 .to_opt()
                 .is_some_and(|n| n.data(db) == "generate")
         }) else {
-            return Err("`Generate` provider is missing `fn generate()`".into());
+            return Err("`Generate` provider is missing `fn generate()`"
+                .to_string()
+                .into());
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)?;
+        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)
+            .map_err(HookEvalDiag::from)?;
         let args =
-            collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")?;
+            collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")
+                .map_err(HookEvalDiag::from)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_generate_hook(db, owner, subst);
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
 }
 
-fn format_ctfe_error(err: &crate::analysis::semantic::ctfe::CtfeError<'_>) -> String {
+fn format_ctfe_error<'db>(
+    db: &'db dyn HirAnalysisDb,
+    err: &crate::analysis::semantic::ctfe::CtfeError<'db>,
+) -> String {
     use crate::analysis::semantic::ctfe::CtfeError;
     let mut current = err;
     while let CtfeError::CalleeError { source, .. } = current {
@@ -2018,8 +2097,9 @@ fn format_ctfe_error(err: &crate::analysis::semantic::ctfe::CtfeError<'_>) -> St
             format!("assertion failed: {msg}")
         }
         CtfeError::AssertionFailed { message: None, .. } => "assertion failed".to_string(),
-        CtfeError::Aborted { .. } => "evaluation aborted".to_string(),
+        CtfeError::Aborted { abort, .. } => abort.reason(db),
         CtfeError::InvalidOperation { message, .. } => message.clone(),
+        CtfeError::UserFail { message, .. } => message.clone(),
         CtfeError::InvalidBorrow { .. } => "invalid borrow during const evaluation".to_string(),
         CtfeError::InvalidProviderUse { .. } => {
             "invalid effect provider use during const evaluation".to_string()
@@ -2047,10 +2127,39 @@ fn format_ctfe_error(err: &crate::analysis::semantic::ctfe::CtfeError<'_>) -> St
     }
 }
 
-fn format_eval_failure(failure: &crate::analysis::semantic::ctfe::EvalFailure<'_>) -> String {
+fn format_eval_failure_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    failure: &crate::analysis::semantic::ctfe::EvalFailure<'db>,
+    protocol_label: &str,
+) -> HookEvalDiag<'db> {
+    use crate::analysis::semantic::ctfe::{CtfeError, EvalFailure};
     match failure {
-        crate::analysis::semantic::ctfe::EvalFailure::Ctfe(err) => format_ctfe_error(err),
-        crate::analysis::semantic::ctfe::EvalFailure::Invariant { message, .. } => message.clone(),
+        EvalFailure::Ctfe(err) => {
+            let mut current = err;
+            while let CtfeError::CalleeError { source, .. } = current {
+                current = source;
+            }
+            if let CtfeError::UserFail {
+                site,
+                message,
+                call_site,
+                ..
+            } = current
+            {
+                return HookEvalDiag {
+                    message: message.clone(),
+                    primary_site: site.clone(),
+                    call_site: call_site.clone(),
+                };
+            }
+            HookEvalDiag::from(format!(
+                "`{protocol_label}` evaluation failed: {}",
+                format_ctfe_error(db, err)
+            ))
+        }
+        EvalFailure::Invariant { message, .. } => {
+            HookEvalDiag::from(format!("`{protocol_label}` evaluation failed: {message}"))
+        }
     }
 }
 
