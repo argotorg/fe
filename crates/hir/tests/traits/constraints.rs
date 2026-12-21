@@ -734,7 +734,7 @@ fn check<T: A>() {{
 
 #[test]
 fn recursive_siblings_with_equality_keep_eager_bounds_bounded() {
-    assert_bounded_recursive_siblings(
+    assert_bounded_recursive_bounds(
         r#"
 trait Marker {}
 trait Sub { type Elem: Marker }
@@ -759,7 +759,7 @@ fn check<T: R<U>, U>() {
 
 #[test]
 fn recursive_siblings_with_changing_arguments_keep_eager_bounds_bounded() {
-    assert_bounded_recursive_siblings(
+    assert_bounded_recursive_bounds(
         r#"
 trait Marker {}
 trait Sub { type Elem: Marker }
@@ -778,7 +778,47 @@ fn check<T: R<U>, U>() {
     );
 }
 
-fn assert_bounded_recursive_siblings(src: &str) {
+#[test]
+fn recursive_argument_swap_preserves_both_marker_bounds() {
+    assert_bounded_recursive_bounds(
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait R<X, Y> {
+    type Next: R<Y, X>
+    type Out: Sub<Elem = X>
+}
+fn needs_marker<T: Marker>() {}
+fn check<T: R<X, Y>, X, Y>() {
+    needs_marker<X>()
+    needs_marker<Y>()
+}
+"#,
+    );
+}
+
+#[test]
+fn mutually_recursive_clique_with_root_equality_stays_bounded() {
+    assert_bounded_recursive_bounds(
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait A<X> {
+    type Next: B<X> + C<X> + D<X>
+    type Out: Sub<Elem = X>
+}
+trait B<X> { type Next: A<X> + C<X> + D<X> }
+trait C<X> { type Next: A<X> + B<X> + D<X> }
+trait D<X> { type Next: A<X> + B<X> + C<X> }
+fn needs_marker<T: Marker>() {}
+fn check<T: A<U>, U>() {
+    needs_marker<U>()
+}
+"#,
+    );
+}
+
+fn assert_bounded_recursive_bounds(src: &str) {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone("recursive_siblings.fe".into(), src);
     let (top_mod, _) = db.top_mod(file);

@@ -1801,20 +1801,16 @@ impl<'db> PredicateListId<'db> {
             // associated-type equality binding (such as `type Out: Sub<Elem = X>`).
             // Recursive or pure-bound projection chains are resolved on demand
             // in the trait solver.
-            // Siblings can imply different equalities involving Self. Only
-            // cut off recursion along this subject's own projection path,
-            // even when each step changes the trait arguments.
-            let subject = pred.self_ty(db);
-            let subject_is_assoc_ty = matches!(subject.data(db), TyData::AssocTy(_));
-            let reaches_assoc_binding = subject_is_assoc_ty
-                && !assoc_ty_projection_contains_trait(db, subject, hir_trait)
-                && trait_reaches_assoc_type_binding(db, hir_trait);
-            if subject_is_assoc_ty
-                && pred.assoc_type_bindings(db).is_empty()
-                && !reaches_assoc_binding
-            {
-                continue;
+            // A repeated trait can supply new direct equalities when its
+            // arguments change, but stop unbound descent on that path.
+            let mut subject = pred.self_ty(db);
+            let mut blocked_traits = FxHashSet::default();
+            while let TyData::AssocTy(assoc_ty) = subject.data(db) {
+                blocked_traits.insert(assoc_ty.trait_.def(db));
+                subject = assoc_ty.trait_.self_ty(db);
             }
+            let subject_is_assoc_ty = !blocked_traits.is_empty();
+            let repeated_trait = subject_is_assoc_ty && !blocked_traits.insert(hir_trait);
             let formal_trait =
                 TraitInstId::new_simple(db, hir_trait, hir_trait.params(db).to_vec());
             for trait_type in hir_trait.assoc_types(db) {
@@ -1826,9 +1822,6 @@ impl<'db> PredicateListId<'db> {
                     .assoc_type_bindings(db)
                     .keys()
                     .any(|binding| binding.name == assoc_ty_name);
-                if subject_is_assoc_ty && !explicitly_bound && !reaches_assoc_binding {
-                    continue;
-                }
 
                 // Keep the entire bound in declaration coordinates until every
                 // formal, including non-Self trait parameters, is instantiated.
@@ -1838,9 +1831,13 @@ impl<'db> PredicateListId<'db> {
                     if subject_is_assoc_ty
                         && !explicitly_bound
                         && bound.assoc_type_bindings(db).is_empty()
-                        && (bound.def(db) == hir_trait
-                            || assoc_ty_projection_contains_trait(db, subject, bound.def(db))
-                            || !trait_reaches_assoc_type_binding(db, bound.def(db)))
+                        && (repeated_trait
+                            || blocked_traits.contains(&bound.def(db))
+                            || !trait_reaches_assoc_type_binding_avoiding(
+                                db,
+                                bound.def(db),
+                                &blocked_traits,
+                            ))
                     {
                         continue;
                     }
@@ -1952,30 +1949,14 @@ fn trait_direct_expansion_edges<'db>(
     edges
 }
 
-fn assoc_ty_projection_contains_trait<'db>(
-    db: &'db dyn HirAnalysisDb,
-    mut ty: TyId<'db>,
-    target: crate::hir_def::Trait<'db>,
-) -> bool {
-    while let TyData::AssocTy(assoc_ty) = ty.data(db) {
-        if assoc_ty.trait_.def(db) == target {
-            return true;
-        }
-        ty = assoc_ty.trait_.self_ty(db);
-    }
-    false
-}
-
-// Reachability only decides which bounds are worth expanding. A return
-// path through a sibling says nothing about the current derivation.
-// step_introduces_recursive_assoc_projection checks repeated (trait, name)
-// pairs on the instantiated projection path before we enqueue each bound.
-#[salsa::tracked(returns(copy), cycle_initial = trait_reaches_binding_cycle_initial)]
-fn trait_reaches_assoc_type_binding<'db>(
+// An equality reachable only by returning to an ancestor cannot
+// justify expanding an unbound intermediate projection.
+fn trait_reaches_assoc_type_binding_avoiding<'db>(
     db: &'db dyn HirAnalysisDb,
     start: crate::hir_def::Trait<'db>,
+    blocked_traits: &FxHashSet<crate::hir_def::Trait<'db>>,
 ) -> bool {
-    let mut visited = FxHashSet::default();
+    let mut visited = blocked_traits.clone();
     let mut stack = vec![start];
     while let Some(trait_) = stack.pop() {
         if !visited.insert(trait_) {
@@ -1988,14 +1969,6 @@ fn trait_reaches_assoc_type_binding<'db>(
             stack.push(edge.def(db));
         }
     }
-    false
-}
-
-fn trait_reaches_binding_cycle_initial<'db>(
-    _db: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
-    _trait: crate::hir_def::Trait<'db>,
-) -> bool {
     false
 }
 
