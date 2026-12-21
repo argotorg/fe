@@ -48,12 +48,20 @@ impl<'db> Stmt<'db> {
 
             ast::StmtKind::While(while_) => {
                 let cond = Cond::push_to_body_opt(ctxt, while_.cond());
+                let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
+                if pushed_shadow {
+                    let shadows = super::FileLowerCtxt::collect_ast_cond_let_shadows(while_.cond());
+                    ctxt.f_ctxt.push_quote_capture_shadows(shadows);
+                }
                 let body = Expr::push_to_body_opt(
                     ctxt,
                     while_
                         .body()
                         .and_then(|body| ast::Expr::cast(body.syntax().clone())),
                 );
+                if pushed_shadow {
+                    ctxt.f_ctxt.pop_quote_capture_shadows();
+                }
 
                 (Stmt::While(cond, body), HirOrigin::raw(&ast))
             }

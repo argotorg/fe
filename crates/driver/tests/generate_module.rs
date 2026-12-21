@@ -2079,3 +2079,101 @@ pub mod m_ext with (BadExternAttr)
         "expected diagnostic for invalid attribute on quoted extern fn"
     );
 }
+
+#[test]
+fn where_hole_cond_let_and_type_param_const_shadow_regressions() {
+    let source = r#"
+use core::meta::{Code, Generate, Item, Where, ident_of}
+use core::reflect::Reflect
+
+pub struct Boxed<T> {
+    pub value: T,
+}
+
+pub enum Opt {
+    None,
+    Some(u256),
+}
+
+pub trait Mark {
+    fn tag() -> u256
+}
+
+pub struct Good {}
+impl Mark for Good {
+    fn tag() -> u256 { 7 }
+}
+
+pub struct QuoteLoweringGen<const N: usize> {}
+
+impl<const N: usize> Generate for QuoteLoweringGen<N> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let t = ident_of([84])
+        let w: Code<Where> = quote { where ${t}: Mark }
+        quote {
+            // Non-spread `where ${w}` splice must lower and enforce its predicate.
+            pub fn with_where<T>() -> u256 where ${w} {
+                T::tag()
+            }
+
+            // `if let` and `while let` bind `N`, shadowing captured `const N`.
+            pub fn cond_let_shadow(_ opt: Opt) -> u256 {
+                var acc: u256 = 0
+                if let Opt::Some(N) = opt && N > 0 {
+                    acc += N
+                }
+                var cur = opt
+                while let Opt::Some(N) = cur {
+                    acc += N
+                    cur = Opt::None
+                }
+                acc
+            }
+
+            // Type parameter `N` in `Boxed<N>` is not rewritten to captured `const N`.
+            pub struct Wrap<N> {
+                pub inner: Boxed<N>,
+            }
+        }
+    }
+}
+
+pub mod m_where with (QuoteLoweringGen<4>)
+static_assert(m_where::with_where<Good>() == 7)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///where_hole_positive.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let hir_diags = db.run_on_top_mod(db.top_mod(file));
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags.format_diags(&db)
+    );
+    drop(hir_diags);
+
+    // Negative check: calling `with_where<Bad>()` without `impl Mark for Bad` must fail.
+    let neg_source = format!(
+        "{source}\npub struct Bad {{}}\npub fn call_bad() -> u256 {{ m_where::with_where<Bad>() }}\n"
+    );
+    let neg_url = Url::parse("file:///where_hole_negative.fe").unwrap();
+    let neg_file = db.workspace().touch(&mut db, neg_url, Some(neg_source));
+    let neg_gen_diags = file_gen_diags(&db, neg_file);
+    assert!(
+        neg_gen_diags.is_empty(),
+        "unexpected gen diags on negative where test:\n{}",
+        db.format_complete_diagnostics(&neg_gen_diags)
+    );
+    let neg_hir_diags = db.run_on_top_mod(db.top_mod(neg_file));
+    assert!(
+        neg_hir_diags.has_errors(&db),
+        "expected missing trait bound error when calling `with_where<Bad>()`"
+    );
+}
+

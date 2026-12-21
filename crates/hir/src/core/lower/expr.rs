@@ -279,11 +279,19 @@ impl<'db> Expr<'db> {
 
             ast::ExprKind::If(if_) => {
                 let cond = Cond::push_to_body_opt(ctxt, if_.cond());
+                let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
+                if pushed_shadow {
+                    let shadows = super::FileLowerCtxt::collect_ast_cond_let_shadows(if_.cond());
+                    ctxt.f_ctxt.push_quote_capture_shadows(shadows);
+                }
                 let then = Expr::push_to_body_opt(
                     ctxt,
                     if_.then()
                         .and_then(|body| ast::Expr::cast(body.syntax().clone())),
                 );
+                if pushed_shadow {
+                    ctxt.f_ctxt.pop_quote_capture_shadows();
+                }
                 let else_ = if_.else_().map(|ast| Self::lower_ast(ctxt, ast));
                 Self::If(cond, then, else_)
             }
@@ -658,8 +666,20 @@ impl Cond {
                         | Some(ast::BinOp::Logical(ast::LogicalBinOp::Or(_)))
                 ) =>
             {
+                let is_and = matches!(
+                    bin.op(),
+                    Some(ast::BinOp::Logical(ast::LogicalBinOp::And(_)))
+                );
                 let lhs = Cond::push_to_body_opt(ctxt, bin.lhs());
+                let pushed_shadow = is_and && !ctxt.f_ctxt.quote_frames.is_empty();
+                if pushed_shadow {
+                    let shadows = super::FileLowerCtxt::collect_ast_cond_let_shadows(bin.lhs());
+                    ctxt.f_ctxt.push_quote_capture_shadows(shadows);
+                }
                 let rhs = Cond::push_to_body_opt(ctxt, bin.rhs());
+                if pushed_shadow {
+                    ctxt.f_ctxt.pop_quote_capture_shadows();
+                }
                 let op = LogicalBinOp::lower_ast(match bin.op().expect("parser guarantees op") {
                     ast::BinOp::Logical(op) => op,
                     _ => unreachable!(),

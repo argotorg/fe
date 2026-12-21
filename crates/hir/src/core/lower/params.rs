@@ -127,13 +127,16 @@ impl<'db> FuncParamListId<'db> {
 
 impl<'db> WhereClauseId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::WhereClause) -> Self {
+        use parser::ast::prelude::AstNode;
         let mut const_idx = 0;
-        let predicates: Vec<_> = ast
-            .iter()
-            .filter_map(|pred| match pred.kind() {
-                ast::WherePredicateKind::Type(pred) => Some(WhereClausePredicate::Type(
-                    WherePredicate::lower_ast(ctxt, pred),
-                )),
+        let mut predicates = Vec::new();
+        for pred in ast {
+            match pred.kind() {
+                ast::WherePredicateKind::Type(pred) => {
+                    predicates.push(WhereClausePredicate::Type(WherePredicate::lower_ast(
+                        ctxt, pred,
+                    )));
+                }
                 ast::WherePredicateKind::Const(pred) => {
                     let body = Body::lower_ast_with_variant(
                         ctxt,
@@ -143,11 +146,21 @@ impl<'db> WhereClauseId<'db> {
                         BodyKind::Anonymous,
                     );
                     const_idx += 1;
-                    Some(WhereClausePredicate::Const(body))
+                    predicates.push(WhereClausePredicate::Const(body));
                 }
-                ast::WherePredicateKind::Hole(_) => None,
-            })
-            .collect();
+                ast::WherePredicateKind::Hole(hole) => {
+                    if let Some(common::generation::FrozenHoleValue::Code(nested)) =
+                        ctxt.lookup_quote_hole(hole.syntax().text_range())
+                    {
+                        ctxt.lower_frozen_where_code(&nested, &mut predicates);
+                        const_idx = predicates
+                            .iter()
+                            .filter(|p| matches!(p, WhereClausePredicate::Const(_)))
+                            .count() as u32;
+                    }
+                }
+            }
+        }
         Self::new(ctxt.db(), predicates)
     }
 
@@ -206,6 +219,10 @@ impl<'db> GenericArg<'db> {
                     if let (Some(first), None) = (segs.next(), segs.next())
                         && first.generic_args().is_none()
                         && let Some(ast::PathSegmentKind::Ident(ident)) = first.kind()
+                        && !ctxt.is_quote_capture_shadowed(
+                            ident.text(),
+                            super::generated::CaptureDomain::Type,
+                        )
                         && ctxt
                             .lookup_quote_capture(
                                 ident.text(),

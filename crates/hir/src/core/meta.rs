@@ -930,6 +930,7 @@ fn single_hole_expect(node: &parser::SyntaxNode) -> QuoteHoleExpect {
         SyntaxKind::QuoteHoleArm => QuoteHoleExpect::Arm,
         SyntaxKind::QuoteHole => match parent_kind {
             Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
+            Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
             Some(
                 SyntaxKind::QuoteItemList
                 | SyntaxKind::ItemList

@@ -211,6 +211,45 @@ impl<'db> FileLowerCtxt<'db> {
         out
     }
 
+    pub(super) fn collect_ast_cond_let_shadows(
+        cond: Option<ast::Expr>,
+    ) -> Vec<(CaptureDomain, String)> {
+        let mut out = Vec::new();
+        if let Some(cond) = cond {
+            Self::collect_ast_cond_let_shadows_into(cond, &mut out);
+        }
+        out
+    }
+
+    fn collect_ast_cond_let_shadows_into(cond: ast::Expr, out: &mut Vec<(CaptureDomain, String)>) {
+        match cond.kind() {
+            ast::ExprKind::Let(let_expr) => {
+                if let Some(pat) = let_expr.pat() {
+                    Self::collect_ast_pat_binding_shadows_into(pat, out);
+                }
+            }
+            ast::ExprKind::Bin(bin)
+                if matches!(
+                    bin.op(),
+                    Some(ast::BinOp::Logical(ast::LogicalBinOp::And(_)))
+                ) =>
+            {
+                if let Some(lhs) = bin.lhs() {
+                    Self::collect_ast_cond_let_shadows_into(lhs, out);
+                }
+                if let Some(rhs) = bin.rhs() {
+                    Self::collect_ast_cond_let_shadows_into(rhs, out);
+                }
+            }
+            ast::ExprKind::Paren(paren) => {
+                if let Some(inner) = paren.expr() {
+                    Self::collect_ast_cond_let_shadows_into(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn collect_ast_pat_binding_shadows_into(pat: ast::Pat, out: &mut Vec<(CaptureDomain, String)>) {
         use parser::ast::GenericArgsOwner;
         match pat.kind() {
