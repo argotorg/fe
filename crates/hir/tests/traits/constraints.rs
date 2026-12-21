@@ -3,7 +3,8 @@ use std::path::Path;
 use common::diagnostics::{CompleteDiagnostic, cmp_complete_diagnostics};
 use dir_test::{Fixture, dir_test};
 use fe_hir::{
-    hir_def::TopLevelMod,
+    hir_def::{ItemKind, TopLevelMod},
+    semantic::param_env,
     test_db::{HirAnalysisTestDb, initialize_test_analysis_pass},
 };
 
@@ -699,6 +700,47 @@ fn check<T: A, U: R>() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone("multi_assoc_cycles.fe".into(), src);
     let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn recursive_siblings_with_equality_keep_eager_bounds_bounded() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "recursive_siblings.fe".into(),
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait R<X> {
+    type A0: R<X>
+    type A1: R<X>
+    type A2: R<X>
+    type A3: R<X>
+    type A4: R<X>
+    type A5: R<X>
+    type A6: R<X>
+    type A7: R<X>
+    type Out: Sub<Elem = X>
+}
+fn needs_marker<T: Marker>() {}
+fn check<T: R<U>, U>() {
+    needs_marker<U>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod
+        .all_funcs(&db)
+        .iter()
+        .copied()
+        .find(|func| {
+            func.name(&db)
+                .to_opt()
+                .is_some_and(|n| n.data(&db) == "check")
+        })
+        .unwrap();
+    let count = param_env(&db, ItemKind::Func(check)).list(&db).len();
+    assert!(count < 64, "eagerly collected {count} predicates");
     db.assert_no_diags(top_mod);
 }
 

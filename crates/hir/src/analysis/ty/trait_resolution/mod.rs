@@ -1773,6 +1773,7 @@ impl<'db> PredicateListId<'db> {
 
         let mut worklist: Vec<TraitInstId<'db>> = self.list(db).to_vec();
 
+        let mut expanded_equality_traits = FxHashSet::default();
         while let Some(pred) = worklist.pop() {
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
@@ -1801,9 +1802,21 @@ impl<'db> PredicateListId<'db> {
             // associated-type equality binding (such as `type Out: Sub<Elem = X>`).
             // Recursive or pure-bound projection chains are resolved on demand
             // in the trait solver.
-            let subject_is_assoc_ty = matches!(pred.self_ty(db).data(db), TyData::AssocTy(_));
-            let reaches_assoc_binding =
-                subject_is_assoc_ty && trait_reaches_assoc_type_binding(db, hir_trait);
+            // Recursive siblings with the same trait arguments can all reach
+            // the same equality. Count the root expansion too, so none of its
+            // projections need to repeat it. Explicit bindings still apply below.
+            let subject = pred.self_ty(db);
+            let mut root_subject_ty = subject;
+            while let TyData::AssocTy(assoc) = root_subject_ty.data(db) {
+                root_subject_ty = assoc.trait_.self_ty(db);
+            }
+            let subject_is_assoc_ty = root_subject_ty != subject;
+            let non_self_args = pred.args(db)[1..].to_vec();
+            let first_expansion =
+                expanded_equality_traits.insert((root_subject_ty, hir_trait, non_self_args));
+            let reaches_assoc_binding = subject_is_assoc_ty
+                && first_expansion
+                && trait_reaches_assoc_type_binding(db, hir_trait);
             if subject_is_assoc_ty
                 && pred.assoc_type_bindings(db).is_empty()
                 && !reaches_assoc_binding
