@@ -905,6 +905,36 @@ fn outer() -> mut u32 uses (counters: mut Counters<0>) {
 
     for (name, function, call, writes_back) in [
         (
+            "panic_in_nested_slide",
+            r#"fn inner() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    core::panic()
+}
+
+fn outer() -> mut u32 uses (x: mut u32) {
+    yield mut inner()
+}
+
+fn update(_ x: mut u32) { x = 1 }"#,
+            "with (mut counters[key]) { update(mut outer()) }",
+            false,
+        ),
+        (
+            "halt_in_nested_slide",
+            r#"fn inner() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)
+}
+
+fn outer() -> mut u32 uses (x: mut u32) {
+    yield mut inner()
+}
+
+fn update(_ x: mut u32) { x = 1 }"#,
+            "with (mut counters[key]) { update(mut outer()) }",
+            true,
+        ),
+        (
             "finish_during_resume",
             r#"fn finish(_ x: mut u32) -> ! {
     std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)

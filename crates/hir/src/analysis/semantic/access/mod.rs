@@ -667,19 +667,8 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                 ));
             }
         };
-        let blocks = instance
-            .is_projection(self.db)
-            .then(|| phase_reachable_blocks(body, true, phase));
-        let statements = body
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| {
-                blocks
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&NBlockId::new(*idx)))
-            })
-            .flat_map(|(_, block)| &block.statements);
+        let reach = phase_reach(self.db, body, instance.is_projection(self.db), phase);
+        let statements = reach.statements.iter().copied();
         let mut unwinds = Vec::new();
         if phase != HaltPhase::Unwind {
             for statement in statements.clone() {
@@ -710,7 +699,7 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                                 self.db,
                                 instance,
                                 body,
-                                access_reach(body, *result).statements,
+                                access_reach(self.db, body, *result).statements,
                             )
                         {
                             unwinds.push((projection, statement.origin));
@@ -746,14 +735,13 @@ impl<'db> RuntimeConstEvalCollector<'db> {
         // A successful halt in the slide also flushes holds inherited from
         // the ramp. Only follow resumes reached with that particular hold live.
         if phase == HaltPhase::Slide && instance.is_projection(self.db) {
-            let ramp = phase_reachable_blocks(body, true, HaltPhase::Entry);
+            let ramp = phase_reach(self.db, body, true, HaltPhase::Entry);
             generated_statement_callees(
                 self.db,
                 instance,
                 body,
                 drop_elaboration.as_ref(),
-                ramp.into_iter()
-                    .flat_map(|id| &body.blocks[id.index()].statements),
+                ramp.statements,
                 CalleeMode::ResumeHalt(&mut unwinds),
                 &mut generated,
             );
@@ -1214,19 +1202,63 @@ fn slide_may_write_back<'db>(
     db: &'db dyn HirAnalysisDb,
     projection: SemanticInstance<'db>,
 ) -> bool {
+    slide_may_return(db, projection) || slide_may_halt(db, projection)
+}
+
+fn slide_may_halt<'db>(db: &'db dyn HirAnalysisDb, projection: SemanticInstance<'db>) -> bool {
+    may_halt_successfully(db, projection, HaltPhase::Slide)
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = slide_return_cycle_initial)]
+fn slide_may_return<'db>(db: &'db dyn HirAnalysisDb, projection: SemanticInstance<'db>) -> bool {
     let Ok(artifacts) = normalize_runtime_semantic_body(db, projection) else {
         return true;
     };
-    let body = &artifacts.body;
-    phase_reachable_blocks(body, true, HaltPhase::Slide)
-        .into_iter()
-        .any(|block| {
-            matches!(
-                body.blocks[block.index()].terminator.kind,
-                NTerminatorKind::Return(_)
-            )
-        })
-        || may_halt_successfully(db, projection, HaltPhase::Slide)
+    phase_reach(db, &artifacts.body, true, HaltPhase::Slide).returns
+}
+
+fn slide_return_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: SemanticInstance<'db>,
+) -> bool {
+    false
+}
+
+fn defining_statement<'a, 'db>(
+    body: &'a NormalizedBody<'db>,
+    value: NValueId,
+) -> Option<&'a NStatement<'db>> {
+    let NValueDefinition::Statement { block, statement } = body.values[value.index()].definition
+    else {
+        return None;
+    };
+    Some(&body.blocks[block.index()].statements[statement as usize])
+}
+
+fn statement_may_complete<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: &NormalizedBody<'db>,
+    stmt: &NStatement<'db>,
+) -> bool {
+    match &stmt.kind {
+        NStatementKind::Define {
+            expr: NExpr::Call { callee, .. },
+            ..
+        } => semantic_may_return(db, SemanticInstance::new(db, callee.key)),
+        NStatementKind::End { access } => {
+            let Some(NStatementKind::Define {
+                expr: NExpr::Call { callee, .. },
+                ..
+            }) = defining_statement(body, *access).map(|def| &def.kind)
+            else {
+                return true;
+            };
+            let instance = SemanticInstance::new(db, callee.key);
+            !instance.is_projection(db) || slide_may_return(db, instance)
+        }
+        _ => true,
+    }
 }
 
 /// Borrow and projection holds last until End. Runtime normalization can
@@ -1238,7 +1270,7 @@ fn lane_access_may_write_back<'db>(
     value: NValueId,
     projection: Option<SemanticInstance<'db>>,
 ) -> bool {
-    let reach = access_reach(body, value);
+    let reach = access_reach(db, body, value);
     (reach.reaches_end && projection.is_none_or(|callee| slide_may_write_back(db, callee)))
         || statements_may_halt(db, caller, body, reach.statements)
 }
@@ -1251,15 +1283,20 @@ struct AccessReach<'a, 'db> {
 
 // Stop each path independently. An End on one branch does not rule out a
 // successful halt with the access still live on another.
-fn access_reach<'a, 'db>(body: &'a NormalizedBody<'db>, value: NValueId) -> AccessReach<'a, 'db> {
+fn access_reach<'a, 'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: &'a NormalizedBody<'db>,
+    value: NValueId,
+) -> AccessReach<'a, 'db> {
     let NValueDefinition::Statement { block, statement } = body.values[value.index()].definition
     else {
         unreachable!("lane access is defined by a statement")
     };
-    access_reach_from(body, value, vec![(block, statement as usize + 1)])
+    access_reach_from(db, body, value, vec![(block, statement as usize + 1)])
 }
 
 fn access_reach_from<'a, 'db>(
+    db: &'db dyn HirAnalysisDb,
     body: &'a NormalizedBody<'db>,
     value: NValueId,
     mut pending: Vec<(NBlockId, usize)>,
@@ -1279,6 +1316,9 @@ fn access_reach_from<'a, 'db>(
                 continue 'blocks;
             }
             statements.push(stmt);
+            if !statement_may_complete(db, body, stmt) {
+                continue 'blocks;
+            }
         }
         // A projection resumes only when its caller ends the access.
         if let NTerminatorKind::Yield { resume, .. } = &data.terminator.kind {
@@ -1360,7 +1400,7 @@ fn statements_may_halt<'a, 'db: 'a>(
         .any(|(key, _)| may_halt_successfully(db, SemanticInstance::new(db, key), HaltPhase::Entry))
         || slides
             .into_iter()
-            .any(|(callee, _)| may_halt_successfully(db, callee, HaltPhase::Slide))
+            .any(|(callee, _)| slide_may_halt(db, callee))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1411,30 +1451,25 @@ fn may_halt_successfully<'db>(
         return false;
     };
     let body = &artifacts.body;
-    let blocks = phase_reachable_blocks(body, instance.is_projection(db), phase);
-    statements_may_halt(
-        db,
-        instance,
-        body,
-        body.blocks
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| blocks.contains(&NBlockId::new(*idx)))
-            .flat_map(|(_, block)| &block.statements),
-    )
+    let reach = phase_reach(db, body, instance.is_projection(db), phase);
+    statements_may_halt(db, instance, body, reach.statements)
 }
 
-fn phase_reachable_blocks(
-    body: &NormalizedBody<'_>,
+struct PhaseReach<'a, 'db> {
+    statements: Vec<&'a NStatement<'db>>,
+    returns: bool,
+}
+
+fn phase_reach<'a, 'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: &'a NormalizedBody<'db>,
     is_projection: bool,
     phase: HaltPhase,
-) -> FxHashSet<NBlockId> {
-    if !is_projection {
-        return (0..body.blocks.len()).map(NBlockId::new).collect();
-    }
+) -> PhaseReach<'a, 'db> {
     // MIR enters the ramp at the call and dispatches to a yield's resume
     // block only at End. A shared block can be reachable in both phases.
     let mut pending = match phase {
+        _ if !is_projection => vec![body.entry],
         HaltPhase::Entry | HaltPhase::Unwind => vec![body.entry],
         HaltPhase::Slide => body
             .blocks
@@ -1446,15 +1481,29 @@ fn phase_reachable_blocks(
             .collect(),
     };
     let mut seen = FxHashSet::default();
-    while let Some(block) = pending.pop() {
-        if seen.insert(block) {
-            let term = &body.blocks[block.index()].terminator.kind;
-            if !matches!(term, NTerminatorKind::Yield { .. }) {
-                pending.extend(term.successors().into_iter().map(|succ| succ.block));
+    let mut reach = PhaseReach {
+        statements: Vec::new(),
+        returns: false,
+    };
+    'blocks: while let Some(block) = pending.pop() {
+        if !seen.insert(block) {
+            continue;
+        }
+        let data = &body.blocks[block.index()];
+        for stmt in &data.statements {
+            // The stopping statement can itself halt successfully.
+            reach.statements.push(stmt);
+            if !statement_may_complete(db, body, stmt) {
+                continue 'blocks;
             }
         }
+        let term = &data.terminator.kind;
+        reach.returns |= matches!(term, NTerminatorKind::Return(_));
+        if !matches!(term, NTerminatorKind::Yield { .. }) {
+            pending.extend(term.successors().into_iter().map(|succ| succ.block));
+        }
     }
-    seen
+    reach
 }
 
 fn halt_cycle_initial<'db>(
@@ -1637,17 +1686,10 @@ fn generated_statement_callees<'a, 'db: 'a>(
             let (access, def) = match &statement.kind {
                 NStatementKind::Define { result, .. } => (*result, statement),
                 NStatementKind::End { access } if !unwind => {
-                    let NValueDefinition::Statement {
-                        block,
-                        statement: index,
-                    } = body.values[access.index()].definition
-                    else {
+                    let Some(def) = defining_statement(body, *access) else {
                         continue;
                     };
-                    (
-                        *access,
-                        &body.blocks[block.index()].statements[index as usize],
-                    )
+                    (*access, def)
                 }
                 _ => continue,
             };
@@ -1658,7 +1700,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 if !unwind {
                     return true;
                 }
-                let resumes = access_reach(body, access).resumes;
+                let resumes = access_reach(db, body, access).resumes;
                 if !resume_halt || resumes.is_empty() {
                     return !resumes.is_empty();
                 }
@@ -1667,7 +1709,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     db,
                     instance,
                     body,
-                    access_reach_from(body, access, starts).statements,
+                    access_reach_from(db, body, access, starts).statements,
                 )
             };
             match expr {
