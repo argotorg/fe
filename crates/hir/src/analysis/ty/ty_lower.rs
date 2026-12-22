@@ -512,6 +512,20 @@ fn probe_type_expr_result<'db>(
         Partial::Present(Expr::Match(_, Partial::Present(arms))) => {
             return arms.iter().find_map(|arm| probe(arm.body));
         }
+        Partial::Present(Expr::Path(Partial::Present(path))) => {
+            let res = resolve_path(
+                db,
+                *path,
+                body.scope(),
+                super::const_ty::assumptions_for_body(db, body),
+                false,
+            )
+            .ok()?;
+            let (PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) = res else {
+                return None;
+            };
+            return Some(TyId::type_of_kind(db, ty.kind(db).clone()));
+        }
         Partial::Present(Expr::Call(callee, _)) => callee,
         _ => return None,
     };

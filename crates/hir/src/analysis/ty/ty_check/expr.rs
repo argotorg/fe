@@ -1710,7 +1710,11 @@ impl<'db> TyChecker<'db> {
                 let Some(name) = field.name(self.db) else {
                     continue;
                 };
-                self.push_diag(PathResDiag::Invisible(span, name, scope.name_span(self.db)));
+                self.push_diag(PathResDiag::Invisible(
+                    span,
+                    Some(name),
+                    scope.name_span(self.db),
+                ));
                 return false;
             }
         }
@@ -5597,21 +5601,14 @@ impl<'db> TyChecker<'db> {
         };
 
         match reso {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
-                let ty = if ty.contains_type_eval(self.db) {
-                    let normalized = self.normalize_ty(ty);
-                    if normalized.has_invalid(self.db) {
-                        if let Some(diag) =
-                            emit_invalid_ty_error(self.db, normalized, span.path().into())
-                        {
-                            self.push_diag(diag);
-                        }
-                        return ExprProp::invalid(self.db);
+            PathRes::Ty(original) | PathRes::TyAlias(_, original, _) => {
+                let ty = self.normalize_nominal_receiver(original);
+                if ty.has_invalid(self.db) && original.contains_type_eval(self.db) {
+                    if let Some(diag) = emit_invalid_ty_error(self.db, ty, span.path().into()) {
+                        self.push_diag(diag);
                     }
-                    normalized
-                } else {
-                    ty
-                };
+                    return ExprProp::invalid(self.db);
+                }
                 // Use the expected type to constrain the record's generic args
                 // before checking fields.
                 let snapshot = self.snapshot_state();
@@ -5797,7 +5794,7 @@ impl<'db> TyChecker<'db> {
                             // Check the visibility of the field.
                             let diag = PathResDiag::Invisible(
                                 expr.span(self.body()).into_field_expr().accessor().into(),
-                                label,
+                                Some(label),
                                 scope.name_span(self.db),
                             );
 
@@ -6928,7 +6925,7 @@ pub(super) fn body_diag_from_method_selection_err<'db>(
         }
 
         MethodSelectionError::InvisibleInherentMethod(func) => {
-            PathResDiag::Invisible(method.span, method.data, func.name_span().into()).into()
+            PathResDiag::Invisible(method.span, Some(method.data), func.name_span().into()).into()
         }
 
         MethodSelectionError::InvisibleTraitMethod(traits) => BodyDiag::InvisibleAmbiguousTrait {

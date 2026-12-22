@@ -419,19 +419,47 @@ where
 }
 
 trait BlanketMember {
+    fn tag() -> u32
     type Item
     const TAG: u32
 }
 
 impl<X> BlanketMember for X {
+    fn tag() -> u32 { 42 }
     type Item = u32
     const TAG: u32 = 42
 }
 
 fn neutral_blanket<T, const B: bool>() -> pick(T, B)::Item {
-    pick(T, B)::TAG
+    pick(T, B)::TAG + pick(T, B)::tag()
 }
 
 fn applied_blanket<T, const N: usize>() -> pick_ty(N)<T>::Item {
     pick_ty(N)<T>::TAG
+}
+
+fn bare_if() -> u32 {
+    (if true { Box } else { Box })::size()
+}
+
+fn bare_match() -> u32 {
+    (match false { true => Box, false => Pair, })::size()
+}
+
+fn record_pattern(_ x: own Box<u32>) -> u32 {
+    let Applied<u32, 1> { a } = x
+    a
+}
+
+struct Wrapped(u32)
+
+const fn wrapped_ty() -> Type {
+    Wrapped
+}
+
+type ComputedWrapped = wrapped_ty()
+
+fn tuple_pattern(_ x: own Wrapped) -> u32 {
+    let ComputedWrapped(a) = x
+    a
 }

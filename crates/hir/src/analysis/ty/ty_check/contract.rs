@@ -494,12 +494,9 @@ fn resolve_recv_path<'db>(
     requirements
         .formed_types
         .extend(lowering_cx.take_formed_types());
-    let invisible = invisible.and_then(|(segment, defined_at)| {
-        let ident = segment.ident(db).to_opt()?;
-        let span = path_span
-            .segment(segment.segment_index(db) - offset)
-            .ident();
-        Some(PathResDiag::Invisible(span.into(), ident, defined_at).into())
+    let invisible = invisible.map(|(segment, defined_at)| {
+        let span = path_span.segment(segment.segment_index(db) - offset);
+        PathResDiag::invisible_segment(db, segment, span, defined_at).into()
     });
     (res, requirements, invisible)
 }

@@ -885,6 +885,15 @@ impl<'db> TyChecker<'db> {
         self.finish_pat_check(pat, expected, semantic_ty, analysis)
     }
 
+    fn normalize_pattern_path(&mut self, res: PathRes<'db>) -> PathRes<'db> {
+        match res {
+            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+                PathRes::Ty(self.normalize_nominal_receiver(ty))
+            }
+            other => other,
+        }
+    }
+
     fn resolve_tuple_variant_pat(
         &mut self,
         pat: PatId,
@@ -900,7 +909,7 @@ impl<'db> TyChecker<'db> {
             BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
-            Ok(res) => match res {
+            Ok(res) => match self.normalize_pattern_path(res) {
                 PathRes::Ty(ty) if ty.as_tuple_struct(self.db).is_some() => {
                     TupleVariantResolution::TupleStruct(ty)
                 }
@@ -1053,17 +1062,18 @@ impl<'db> TyChecker<'db> {
         // The record the pattern names, with its type, or the diagnostic for
         // a path that names no record.
         let lowering_cx = self.operand_lowering_context();
-        let (actual, record_like) = match self.resolve_path(
-            *path,
-            true,
-            span.clone().path(),
-            span.clone().into(),
-            BodyPathSite::Pat(self.body(), pat),
-            &lowering_cx,
-        ) {
-            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _))
-                if RecordLike::from_ty(ty).is_record(self.db) =>
-            {
+        let (actual, record_like) = match self
+            .resolve_path(
+                *path,
+                true,
+                span.clone().path(),
+                span.clone().into(),
+                BodyPathSite::Pat(self.body(), pat),
+                &lowering_cx,
+            )
+            .map(|res| self.normalize_pattern_path(res))
+        {
+            Ok(PathRes::Ty(ty)) if RecordLike::from_ty(ty).is_record(self.db) => {
                 let (semantic_ty, record_ty) = self.equate_nominal_pat_ty(ty, expected, pat_span);
                 (semantic_ty, Some(RecordLike::Type(record_ty)))
             }

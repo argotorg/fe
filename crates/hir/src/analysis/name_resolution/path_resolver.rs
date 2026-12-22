@@ -529,7 +529,7 @@ impl<'db> PathResError<'db> {
                     }
                 }
                 MethodSelectionError::InvisibleInherentMethod(func) => {
-                    PathResDiag::Invisible(span, ident, func.name_span().into())
+                    PathResDiag::Invisible(span, Some(ident), func.name_span().into())
                 }
                 MethodSelectionError::InvisibleTraitMethod(traits) => {
                     PathResDiag::InvisibleAmbiguousTrait {

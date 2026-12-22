@@ -1222,24 +1222,27 @@ impl DiagnosticVoucher for PathResDiag<'_> {
             }
 
             Self::Invisible(prim_span, ident, span) => {
-                let ident = ident.data(db);
+                let subject = ident.map_or_else(
+                    || "computed type".to_owned(),
+                    |id| format!("`{}`", id.data(db)),
+                );
 
                 let mut sub_diagnostics = vec![SubDiagnostic {
                     style: LabelStyle::Primary,
-                    message: format!("`{ident}` is not visible"),
+                    message: format!("{subject} is not visible"),
                     span: prim_span.resolve(db),
                 }];
                 if let Some(span) = span {
                     sub_diagnostics.push(SubDiagnostic {
                         style: LabelStyle::Secondary,
-                        message: format!("`{ident}` is defined here"),
+                        message: format!("{subject} is defined here"),
                         span: span.resolve(db),
                     });
                 }
 
                 CompleteDiagnostic {
                     severity,
-                    message: format!("`{ident}` is not visible"),
+                    message: format!("{subject} is not visible"),
                     sub_diagnostics,
                     notes: vec![],
                     error_code,
