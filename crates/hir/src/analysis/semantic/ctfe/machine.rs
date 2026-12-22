@@ -2743,6 +2743,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         struct IngotCollector<'db, 'a> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
+            expanded_tys: FxHashSet<TyId<'db>>,
             visited: FxHashSet<TyId<'db>>,
             active_adts: FxHashSet<crate::analysis::ty::adt_def::AdtDef<'db>>,
         }
@@ -2754,19 +2755,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             fn visit_ty(&mut self, ty: TyId<'db>) {
                 #[cfg(test)]
                 REFLECTION_VISITS.set(REFLECTION_VISITS.get() + 1);
-                if !self.visited.insert(ty) {
-                    return;
+                if self.visited.insert(ty) {
+                    if let Some(ingot) = ty.ingot(self.db)
+                        && !self.ingots.contains(&ingot)
+                    {
+                        self.ingots.push(ingot);
+                    }
+                    // Visit existing arguments before guarding against recursive field types.
+                    walk_ty(self, ty);
                 }
-                if let Some(ingot) = ty.ingot(self.db)
-                    && !self.ingots.contains(&ingot)
-                {
-                    self.ingots.push(ingot);
+                // A previous visit may have skipped fields while the ADT was active.
+                if self.expanded_tys.contains(&ty) {
+                    return;
                 }
                 if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) {
                     let args = ty.generic_args(self.db);
                     // Recursive applications can grow their arguments indefinitely. Only block
                     // active definitions so siblings can normalize different associated types.
                     if args.len() == adt.params(self.db).len() && self.active_adts.insert(*adt) {
+                        self.expanded_tys.insert(ty);
                         let scope = adt.scope(self.db);
                         let empty = PredicateListId::empty_list(self.db);
                         for variant_fields in adt.fields(self.db) {
@@ -2783,12 +2790,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         self.active_adts.remove(adt);
                     }
                 }
-                walk_ty(self, ty);
             }
         }
         let mut collector = IngotCollector {
             db: self.db,
             ingots: &mut self.reflected_ingots,
+            expanded_tys: FxHashSet::default(),
             visited: FxHashSet::default(),
             active_adts: FxHashSet::default(),
         };
@@ -4873,9 +4880,7 @@ const K: TypeKind uses (Reflect) = kind_of(tree(u8, 20))
 
     #[test]
     fn reflect_records_sibling_projection_ingot_evidence() {
-        let mut db = HirAnalysisTestDb::default();
-        let file = db.new_stand_alone(
-            "reflect_projection_evidence.fe".into(),
+        assert_projection_ingot_evidence(
             r#"use core::reflect::{Reflect, TypeKind, kind_of}
 trait Trait { type Output }
 struct LocalA {}
@@ -4887,6 +4892,25 @@ struct Both { a: Wrapper<LocalA>, b: Wrapper<LocalB> }
 const K: TypeKind uses (Reflect) = kind_of(Both)
 "#,
         );
+    }
+
+    #[test]
+    fn reflect_records_nested_same_adt_projection_ingot_evidence() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct LocalB {}
+impl Trait for LocalB { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { pub inner: T, pub value: T::Output }
+impl Trait for Wrapper<LocalB> { type Output = u256 }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<Wrapper<LocalB>>)
+"#,
+        );
+    }
+
+    fn assert_projection_ingot_evidence(source: &str) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("reflect_projection_evidence.fe".into(), source);
         let (module, _) = db.top_mod(file);
         db.assert_no_diags(module);
         let const_ = module
@@ -4912,7 +4936,7 @@ const K: TypeKind uses (Reflect) = kind_of(Both)
                 .evidence
                 .reflected_ingots
                 .contains(&module.ingot(&db)),
-            "expected Both defining ingot in reflection evidence"
+            "expected local defining ingot in reflection evidence"
         );
         assert!(
             report
