@@ -445,6 +445,23 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
                 },
             ),
         },
+        // Unlike a braced const argument, a type expression has no separate
+        // position check to report inference failures suppressed by lowering.
+        ConstTyData::Invalid(ty) if matches!(ty.invalid_cause(db), Some(InvalidCause::Other)) => {
+            use super::ty_check::{BodyOwner, diags_allow_evaluation, infer_body};
+            let (diags, _) = infer_body(db, BodyOwner::AnonConstBody { body, expected });
+            if diags_allow_evaluation(db, diags) {
+                *ty
+            } else {
+                TyId::invalid(
+                    db,
+                    InvalidCause::ConstEvalUnsupported {
+                        body,
+                        expr: body.expr(db),
+                    },
+                )
+            }
+        }
         ConstTyData::Invalid(ty) => *ty,
         _ => build_stuck_type_eval(db, body, expected, capture),
     }
