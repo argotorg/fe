@@ -678,21 +678,45 @@ pub contract C uses (storage: mut RawStorage) {{
         Some("lane set forbidden"),
     );
 
-    for (name, function, writes_back) in [
+    for (name, function, call, writes_back) in [
+        (
+            "abort_arg",
+            "fn abort(_ x: mut u32) -> ! { core::panic() }",
+            "abort(mut counters[key])",
+            false,
+        ),
+        (
+            "finish_arg",
+            "fn finish(_ x: mut u32) -> ! { std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0) }",
+            "finish(mut counters[key])",
+            true,
+        ),
+        (
+            "take_mut",
+            "fn take_mut(_ x: mut u32) { x = 1 }",
+            "take_mut(mut counters[key])",
+            true,
+        ),
         (
             "abort",
             "fn abort() -> ! uses (x: mut u32) { core::panic() }",
+            "with (mut counters[key]) { abort() }",
             false,
         ),
-        ("update", "fn update() uses (x: mut u32) { x = 1 }", true),
+        (
+            "update",
+            "fn update() uses (x: mut u32) { x = 1 }",
+            "with (mut counters[key]) { update() }",
+            true,
+        ),
         (
             "finish",
             "fn finish() -> ! uses (x: mut u32) { std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0) }",
+            "with (mut counters[key]) { finish() }",
             true,
         ),
     ] {
         let path = dir.path().join(format!("lane_{name}.fe"));
-        let call = format!("{name}()");
         let source = format!(
             r#"{common_prefix}
 {function}
@@ -707,7 +731,7 @@ pub contract C uses (storage: mut RawStorage) {{
 
     recv M {{
         Apply {{ key }} uses (mut counters) {{
-            with (mut counters[key]) {{ {call} }}
+            {call}
         }}
     }}
 }}
@@ -718,7 +742,7 @@ pub contract C uses (storage: mut RawStorage) {{
         let stderr = String::from_utf8_lossy(&check.stderr);
         assert_eq!(check.status.success(), !writes_back, "{name}: {stderr}");
         if writes_back {
-            assert_structured_const_assert_diag(&stderr, &[&call], Some("lane set forbidden"));
+            assert_structured_const_assert_diag(&stderr, &[call], Some("lane set forbidden"));
         }
     }
 

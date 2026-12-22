@@ -48,7 +48,7 @@ use crate::{
             eval_const_ref, identity_semantic_instance_key,
             normalized::{
                 NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NPlaceBase, NRootKind,
-                NStatementId, NStatementKind, NValueDefinition, NormalizedBody,
+                NStatementId, NStatementKind, NValueDefinition, NValueId, NormalizedBody,
                 SemanticBodyAdmission, normalize_runtime_semantic_body, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
@@ -1140,13 +1140,62 @@ fn effect_is_erased<'db>(
     erased_effect_ty(db, callee, ty, true, &mut FxHashSet::default())
 }
 
-/// MIR releases the lane copy on normal return. A successful EVM halt
-/// also flushes held copies while unwinding, even through nested calls.
-fn effect_may_write_back<'db>(db: &'db dyn HirAnalysisDb, instance: SemanticInstance<'db>) -> bool {
-    if semantic_may_return(db, instance) {
-        return true;
+/// Borrow and projection holds last until End. Runtime normalization can
+/// remove every End, leaving only successful halts able to flush the copy.
+fn lane_access_may_write_back<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: &NormalizedBody<'db>,
+    value: NValueId,
+) -> bool {
+    let NValueDefinition::Statement { block, statement } = body.values[value.index()].definition
+    else {
+        unreachable!("lane access is defined by a statement")
+    };
+    let mut pending = vec![(block, statement as usize + 1)];
+    let mut seen = FxHashSet::default();
+    let mut calls = Vec::new();
+    while let Some((block, start)) = pending.pop() {
+        if !seen.insert(block) {
+            continue;
+        }
+        let data = &body.blocks[block.index()];
+        for stmt in &data.statements[start..] {
+            match &stmt.kind {
+                NStatementKind::End { access } if *access == value => return true,
+                NStatementKind::Define {
+                    expr: NExpr::Call { callee, .. },
+                    ..
+                } => calls.push(SemanticInstance::new(db, callee.key)),
+                _ => {}
+            }
+        }
+        pending.extend(
+            data.terminator
+                .kind
+                .successors()
+                .into_iter()
+                .map(|succ| (succ.block, 0)),
+        );
     }
-    let mut pending = vec![instance];
+    may_halt_successfully(db, calls)
+}
+
+fn effect_may_write_back<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: &NormalizedBody<'db>,
+    result: NValueId,
+    instance: SemanticInstance<'db>,
+) -> bool {
+    // Ordinary effects release on return. Projections keep the session open.
+    (semantic_may_return(db, instance)
+        && (!instance.is_projection(db) || lane_access_may_write_back(db, body, result)))
+        || may_halt_successfully(db, vec![instance])
+}
+
+fn may_halt_successfully<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut pending: Vec<SemanticInstance<'db>>,
+) -> bool {
     let mut seen = FxHashSet::default();
     while let Some(current) = pending.pop() {
         if !seen.insert(current) {
@@ -1344,8 +1393,14 @@ fn generated_body_callees<'db>(
                             && place_is_lane_entry(place);
                         if !dead {
                             let access = match kind {
-                                BorrowKind::Mut => LaneAccess::ReadWrite,
-                                BorrowKind::Ref => LaneAccess::Read,
+                                BorrowKind::Mut
+                                    if drop_elaboration.is_none()
+                                        || !place_is_lane_entry(place)
+                                        || lane_access_may_write_back(db, body, *result) =>
+                                {
+                                    LaneAccess::ReadWrite
+                                }
+                                BorrowKind::Mut | BorrowKind::Ref => LaneAccess::Read,
                             };
                             visit(place, access);
                         }
@@ -1370,6 +1425,8 @@ fn generated_body_callees<'db>(
                                     || !place_is_lane_entry(&arg.place)
                                     || effect_may_write_back(
                                         db,
+                                        body,
+                                        *result,
                                         SemanticInstance::new(db, callee.key),
                                     )) {
                                 LaneAccess::ReadWrite
