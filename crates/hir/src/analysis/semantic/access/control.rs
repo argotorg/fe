@@ -161,7 +161,7 @@ impl<'db> Uninhabited<'_, 'db> {
     }
 }
 
-fn executable_flow<'db>(
+pub(super) fn executable_flow<'db>(
     db: &'db dyn HirAnalysisDb,
     body: &NormalizedBody<'db>,
 ) -> (ExecutableControlFlow, bool) {

@@ -1211,9 +1211,14 @@ fn slide_may_halt<'db>(db: &'db dyn HirAnalysisDb, projection: SemanticInstance<
 
 #[salsa::tracked(returns(copy), cycle_initial = slide_return_cycle_initial)]
 fn slide_may_return<'db>(db: &'db dyn HirAnalysisDb, projection: SemanticInstance<'db>) -> bool {
-    let Ok(artifacts) = normalize_runtime_semantic_body(db, projection) else {
+    let Ok(mut artifacts) = normalize_semantic_body(db, projection) else {
         return true;
     };
+    // Runtime normalization queries executable flow, which can depend on this
+    // summary. Compute it inside the return fixpoint so traps and infeasible
+    // edges still exclude unreachable yields and returns.
+    let (flow, _) = control::executable_flow(db, &artifacts.body);
+    super::normalized::prune_to_executable_flow(&mut artifacts.body, &flow);
     phase_reach(db, &artifacts.body, true, HaltPhase::Slide).returns
 }
 
@@ -2022,5 +2027,47 @@ impl DiagnosticVoucher for ReachedConstEvalFailure<'_> {
                 GlobalErrorCode::new(DiagnosticPass::TypeDefinition, 73),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    #[test]
+    fn cold_executable_flow_for_recursive_projection() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "recursive_projection.fe".into(),
+            r#"fn projected() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    helper()
+}
+fn update(_ x: mut u32) { x = 1 }
+fn helper() uses (x: mut u32) {
+    update(mut projected())
+}"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let owner = BodyOwner::Func(find_func(&db, module, "projected"), None);
+        // Use the effect bindings from the recursive call, which can give
+        // projected a different query key from its identity instance.
+        let helper = BodyOwner::Func(find_func(&db, module, "helper"), None);
+        let helper = SemanticInstance::new(&db, identity_semantic_instance_key(&db, helper));
+        let callee = helper
+            .callees(&db)
+            .iter()
+            .find(|callee| callee.key.owner(&db) == owner)
+            .unwrap();
+        let projected = SemanticInstance::new(&db, callee.key);
+
+        // Query flow before diagnostics can populate the return summaries.
+        let flow = semantic_executable_control_flow(&db, projected).unwrap();
+        assert!(
+            flow.0
+                .iter()
+                .any(|block| matches!(block, ExecutableBlock::Diverges(_)))
+        );
     }
 }
