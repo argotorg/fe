@@ -6147,8 +6147,11 @@ impl<'db> TypedBody<'db> {
             let unlowerable_root = !sub_pats.contains(&pat) && self.pattern_root(pat).is_none();
             let out_of_range_int = match pat_data {
                 Partial::Present(Pat::Lit(Partial::Present(LitKind::Int(int)))) => {
-                    let pat_ty =
-                        crate::analysis::place::projectable_place_ty(db, self.pat_ty(db, pat));
+                    let pat_ty = crate::analysis::place::projectable_place_ty(
+                        db,
+                        body.scope(),
+                        self.pat_ty(db, pat),
+                    );
                     pat_ty.as_prim(db).is_some_and(|prim| {
                         prim.is_integral()
                             && !int_literal_fits_prim(target, prim, int.data(db), false)

@@ -5762,7 +5762,9 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
-        if let Some(resolved_field) = resolve_place_field(self.db, lhs_place_ty, *field) {
+        if let Some(resolved_field) =
+            resolve_place_field(self.db, self.env.scope(), lhs_place_ty, *field)
+        {
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
             // An access part of a product parameter is as writable as its
             // access.

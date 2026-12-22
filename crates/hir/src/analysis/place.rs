@@ -7,7 +7,7 @@ use crate::{
             ty_def::TyId,
         },
     },
-    hir_def::{BinOp, Body, Expr, ExprId, FieldIndex, Partial, UnOp},
+    hir_def::{BinOp, Body, Expr, ExprId, FieldIndex, Partial, UnOp, scope_graph::ScopeId},
 };
 use num_traits::ToPrimitive;
 use salsa::SalsaValue;
@@ -161,7 +161,7 @@ impl<'db> Place<'db> {
                     expr_ty,
                     is_entry,
                 )?;
-                let resolved = resolve_place_field(db, expr_ty(*base), field)?;
+                let resolved = resolve_place_field(db, body.scope(), expr_ty(*base), field)?;
                 if let Some(result_ty) = resolved.implicit_deref_ty {
                     place.push_projection(PlaceProjection::Deref { result_ty });
                 }
@@ -186,7 +186,7 @@ impl<'db> Place<'db> {
                         key_expr: *index,
                         result_ty,
                     }
-                } else if projectable_place_ty(db, expr_ty(*base)).is_array(db) {
+                } else if projectable_place_ty(db, body.scope(), expr_ty(*base)).is_array(db) {
                     PlaceProjection::Index {
                         index_expr: *index,
                         result_ty,
@@ -246,19 +246,23 @@ pub fn is_pointer_place_expr<'db>(
         Expr::Field(base, field) => {
             field
                 .to_opt()
-                .and_then(|field| resolve_place_field(db, expr_ty(*base), field))
+                .and_then(|field| resolve_place_field(db, body.scope(), expr_ty(*base), field))
                 .is_some_and(|resolved| resolved.implicit_deref_ty.is_some())
                 || is_pointer_place_expr(db, body, *base, expr_ty)
         }
         Expr::Bin(base, _, BinOp::Index) => {
-            projectable_place_ty(db, expr_ty(*base)).is_array(db)
+            projectable_place_ty(db, body.scope(), expr_ty(*base)).is_array(db)
                 && is_pointer_place_expr(db, body, *base, expr_ty)
         }
         _ => false,
     }
 }
 
-pub fn projectable_place_ty<'db>(db: &'db dyn HirAnalysisDb, mut ty: TyId<'db>) -> TyId<'db> {
+pub fn projectable_place_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    mut ty: TyId<'db>,
+) -> TyId<'db> {
     loop {
         if let Some((_, inner)) = ty.as_capability(db) {
             ty = inner;
@@ -269,6 +273,7 @@ pub fn projectable_place_ty<'db>(db: &'db dyn HirAnalysisDb, mut ty: TyId<'db>) 
             && let Some(evaluated) = crate::analysis::ty::normalize::eval_type_eval(
                 db,
                 *eval,
+                scope,
                 PredicateListId::empty_list(db),
             )
         {
@@ -282,10 +287,11 @@ pub fn projectable_place_ty<'db>(db: &'db dyn HirAnalysisDb, mut ty: TyId<'db>) 
 
 pub fn resolve_place_field<'db>(
     db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
     base_ty: TyId<'db>,
     field: FieldIndex<'db>,
 ) -> Option<ResolvedPlaceField<'db>> {
-    let base_ty = projectable_place_ty(db, base_ty);
+    let base_ty = projectable_place_ty(db, scope, base_ty);
     if let Some(index) = field_index(db, base_ty, field) {
         return Some(ResolvedPlaceField {
             base_ty,
@@ -294,7 +300,7 @@ pub fn resolve_place_field<'db>(
         });
     }
 
-    let pointee = projectable_place_ty(db, base_ty.as_ptr(db)?.0);
+    let pointee = projectable_place_ty(db, scope, base_ty.as_ptr(db)?.0);
     Some(ResolvedPlaceField {
         base_ty: pointee,
         implicit_deref_ty: Some(pointee),
