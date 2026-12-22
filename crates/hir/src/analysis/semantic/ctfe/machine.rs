@@ -2807,6 +2807,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: &'db dyn HirAnalysisDb,
             root: AdtDef<'db>,
             args: &'db [TyId<'db>],
+            steps: &mut usize,
+            limit: usize,
             memo: &mut FxHashMap<ProjectionKey<'db>, bool>,
         ) -> bool {
             use crate::analysis::ty::ty_def::Kind;
@@ -2828,19 +2830,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 (adt, constructors)
             }
 
-            struct References<'db> {
+            struct References<'db, 'a> {
+                steps: &'a mut usize,
+                limit: usize,
                 db: &'db dyn HirAnalysisDb,
                 may_project: bool,
                 pending: Vec<(AdtDef<'db>, &'db [TyId<'db>], usize)>,
                 depth: usize,
                 seen: FxHashSet<TyId<'db>>,
             }
-            impl<'db> TyVisitor<'db> for References<'db> {
+            impl<'db> TyVisitor<'db> for References<'db, '_> {
                 fn db(&self) -> &'db dyn HirAnalysisDb {
                     self.db
                 }
 
                 fn visit_ty(&mut self, ty: TyId<'db>) {
+                    if *self.steps >= self.limit {
+                        self.may_project = true;
+                        return;
+                    }
+                    *self.steps += 1;
                     if self.seen.insert(ty) {
                         // An applied parameter can hide an ADT with projected fields.
                         if matches!(ty.data(self.db), TyData::TyApp(..))
@@ -2867,6 +2876,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
 
             let mut refs = References {
+                steps,
+                limit,
                 db,
                 may_project: false,
                 pending: vec![(root, args, 0)],
@@ -2876,6 +2887,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             let mut visited = FxHashSet::default();
             let root = key(db, root, args);
             while let Some((adt, cur_args, depth)) = refs.pending.pop() {
+                if *refs.steps >= limit {
+                    return true;
+                }
+                *refs.steps += 1;
                 if cur_args.len() > adt.params(db).len() {
                     return true;
                 }
@@ -2957,9 +2972,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         impl IngotCollector<'_, '_> {
             fn charge_step(&mut self) -> bool {
                 *self.steps += 1;
-                if *self.steps > self.step_limit
-                    || self.active_ty_depths.len() >= MAX_REFLECT_EVIDENCE_DEPTH
-                {
+                if *self.steps > self.step_limit {
                     self.step_error = Some(CtfeError::StepLimitExceeded {
                         origin: self.origin,
                     });
@@ -3063,7 +3076,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     // Even within one epoch, a sibling field can project differently
                     // for the larger arguments and introduce another ingot.
                     && !active.is_empty()
-                    && !adt_may_project(self.db, *adt, args, &mut self.project_memo)
+                    && !adt_may_project(self.db, *adt, args, self.steps, self.step_limit, &mut self.project_memo)
                     && let Some(&(depth, _, _)) = active.iter().find(|(_, epoch, ancestor)| {
                         *epoch == projection_epoch
                             && args_embed(self.db, ancestor, args, &mut self.embed_memo)
@@ -3073,6 +3086,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return;
                 }
                 if !self.charge_step() {
+                    return;
+                }
+                // Distinct definitions do not indicate recursive growth.
+                if self
+                    .active_adt_insts
+                    .get(adt)
+                    .is_some_and(|path| path.len() >= MAX_REFLECT_EVIDENCE_DEPTH)
+                {
+                    self.step_error = Some(CtfeError::StepLimitExceeded {
+                        origin: self.origin,
+                    });
                     return;
                 }
                 self.active_adt_insts.entry(*adt).or_default().push((
@@ -5563,6 +5587,17 @@ impl<T> Trait for Container<T> { type Output = Wrapper<Container<Container<T>>> 
             ),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn reflect_long_finite_chain() {
+        use std::fmt::Write;
+        let mut source = String::from("use core::reflect::{Reflect, TypeKind, kind_of}\n");
+        for i in 0..299 {
+            writeln!(source, "struct W{i} {{ next: W{} }}", i + 1).unwrap();
+        }
+        source.push_str("struct W299 { value: core::Option<u8> }\nconst K: TypeKind uses (Reflect) = kind_of(W0)\n");
+        assert_projection_ingot_evidence(&source);
     }
 
     #[test]

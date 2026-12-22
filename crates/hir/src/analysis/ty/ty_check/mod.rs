@@ -946,6 +946,133 @@ pub(crate) fn effect_key_wf_diag<'db>(
     wf.diag(db, span.into(), true).map(FuncBodyDiag::Ty)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub(super) struct ConstEffects<'db> {
+    pub(super) diags: Vec<FuncBodyDiag<'db>>,
+    pub(super) reflects: bool,
+}
+
+// Resolve against the concrete root without assuming the effects being checked.
+#[salsa::tracked]
+pub(super) fn resolve_const_effects<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> ConstEffects<'db> {
+    let mut diags = Vec::new();
+    if !const_.has_effects(db) {
+        return ConstEffects {
+            diags,
+            reflects: false,
+        };
+    }
+    let effects = const_.effects(db);
+    let assumptions = PredicateListId::empty_list(db);
+    let reflect = super::corelib::resolve_core_trait(db, const_.scope(), &["reflect", "Reflect"]);
+    let mut valid = true;
+    let mut reflects = false;
+    let root_ty = registered_root_providers(db, EffectParamSite::Const(const_))
+        .first()
+        .map(|registration| registration.provider_ty);
+    for (idx, effect) in effects.data(db).iter().enumerate() {
+        if effect.mode == ModeMarker::MaybeMut {
+            diags.push(
+                BodyDiag::MaybeMutWithoutMode {
+                    primary: EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(db, idx)
+                        .into(),
+                }
+                .into(),
+            );
+        } else if effect.mode == ModeMarker::Mut {
+            diags.push(
+                BodyDiag::ConstItemMutableEffect(
+                    EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(db, idx)
+                        .into(),
+                )
+                .into(),
+            );
+        }
+        let Some(key_ty) = effect.key_ty.to_opt() else {
+            valid = false;
+            continue;
+        };
+        let key = resolve_effect_key(db, key_ty, const_.scope(), assumptions);
+        if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+            diags.push(
+                BodyDiag::AmbiguousEffectRow {
+                    owner: EffectParamOwner::Const(const_),
+                    key: key_ty,
+                    idx,
+                    candidates,
+                }
+                .into(),
+            );
+        } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+            valid = false;
+            for diag in invalid_effect_key_diags(
+                db,
+                EffectParamOwner::Const(const_),
+                idx,
+                key_ty,
+                const_.scope(),
+                assumptions,
+            ) {
+                diags.push(diag);
+            }
+        } else if EffectParamOwner::Const(const_).key_is_ill_formed(db, key_ty) {
+            valid = false; // Reported with the const's written types.
+        } else if let Some(diag) = effect_key_wf_diag(
+            db,
+            EffectParamOwner::Const(const_),
+            idx,
+            key_ty,
+            &key,
+            (
+                const_.scope(),
+                TraitSolveCx::new(db, const_.scope()).with_assumptions(assumptions),
+            ),
+            |diag| diags.push(diag),
+        ) {
+            diags.push(diag);
+        } else if let Some(root_ty) = root_ty {
+            let provided = match key {
+                ResolvedEffectKey::Trait(schema) => {
+                    let goal = instantiate_trait_self(db, schema.into_trait_inst(db), root_ty);
+                    reflects |= Some(goal.def(db)) == reflect;
+                    super::trait_resolution::goal_holds(
+                        db,
+                        TraitSolveCx::new(db, const_.scope()),
+                        goal,
+                    )
+                }
+                ResolvedEffectKey::Type(schema) => {
+                    let matches_root =
+                        normalize_ty(db, schema.carrier, const_.scope(), assumptions) == root_ty;
+                    reflects |= matches_root;
+                    matches_root
+                }
+                _ => false,
+            };
+            if !provided {
+                diags.push(
+                    BodyDiag::EntryEffectNotProvided {
+                        owner: EffectParamOwner::Const(const_),
+                        key: key_ty,
+                        idx,
+                        root_ty,
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    ConstEffects {
+        reflects: valid && diags.is_empty() && reflects,
+        diags,
+    }
+}
+
 fn check_effect_key_at<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: EffectParamOwner<'db>,
@@ -2073,114 +2200,15 @@ impl<'db> TyChecker<'db> {
             BodyOwner::Func(func, _) => {
                 self.check_free_func_effect_list(func, func.effects(self.db))
             }
-            BodyOwner::Const(const_) => {
-                self.check_const_effect_list(const_, const_.effects(self.db))
-            }
+            BodyOwner::Const(const_) => self
+                .diags
+                .extend_from_slice(&resolve_const_effects(self.db, const_).diags),
             BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
             owner @ BodyOwner::ContractInit { contract } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
             }
             owner @ BodyOwner::ContractRecvArm { contract, .. } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
-            }
-        }
-    }
-
-    fn check_const_effect_list(
-        &mut self,
-        const_: Const<'db>,
-        effects: crate::hir_def::EffectParamListId<'db>,
-    ) {
-        let root_ty = registered_root_providers(self.db, EffectParamSite::Const(const_))
-            .first()
-            .map(|registration| registration.provider_ty);
-        for (idx, effect) in effects.data(self.db).iter().enumerate() {
-            if effect.mode == ModeMarker::MaybeMut {
-                self.push_diag(BodyDiag::MaybeMutWithoutMode {
-                    primary: EffectParamOwner::Const(const_)
-                        .effect_param_ty_span(self.db, idx)
-                        .into(),
-                });
-            } else if effect.mode == ModeMarker::Mut {
-                self.push_diag(BodyDiag::ConstItemMutableEffect(
-                    EffectParamOwner::Const(const_)
-                        .effect_param_ty_span(self.db, idx)
-                        .into(),
-                ));
-            }
-            let Some(key_ty) = effect.key_ty.to_opt() else {
-                continue;
-            };
-            let key = resolve_effect_key(self.db, key_ty, const_.scope(), self.env.assumptions());
-            if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
-                self.push_diag(BodyDiag::AmbiguousEffectRow {
-                    owner: EffectParamOwner::Const(const_),
-                    key: key_ty,
-                    idx,
-                    candidates,
-                });
-            } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
-                for diag in invalid_effect_key_diags(
-                    self.db,
-                    EffectParamOwner::Const(const_),
-                    idx,
-                    key_ty,
-                    const_.scope(),
-                    self.env.assumptions(),
-                ) {
-                    self.push_diag(diag);
-                }
-            } else if EffectParamOwner::Const(const_).key_is_ill_formed(self.db, key_ty) {
-                // Reported with the const's written types.
-            } else if let Some(diag) = effect_key_wf_diag(
-                self.db,
-                EffectParamOwner::Const(const_),
-                idx,
-                key_ty,
-                &key,
-                (
-                    const_.scope(),
-                    TraitSolveCx::new(self.db, const_.scope())
-                        .with_assumptions(self.env.assumptions()),
-                ),
-                |diag| self.diags.push(diag),
-            ) {
-                self.push_diag(diag);
-            } else if let Some(root_ty) = root_ty {
-                let provided = match key {
-                    ResolvedEffectKey::Trait(schema) => !matches!(
-                        is_goal_satisfiable(
-                            self.db,
-                            TraitSolveCx::new(self.db, const_.scope()),
-                            instantiate_trait_self(
-                                self.db,
-                                schema.into_trait_inst(self.db),
-                                root_ty,
-                            ),
-                        ),
-                        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
-                    ),
-                    ResolvedEffectKey::Type(schema) => {
-                        normalize_ty(
-                            self.db,
-                            schema.carrier,
-                            const_.scope(),
-                            self.env.assumptions(),
-                        ) == root_ty
-                    }
-                    ResolvedEffectKey::Row(_) => false,
-                    ResolvedEffectKey::Invalid
-                    | ResolvedEffectKey::Other
-                    | ResolvedEffectKey::AmbiguousRow(_) => true,
-                };
-                if !provided {
-                    self.push_diag(BodyDiag::EntryEffectNotProvided {
-                        owner: EffectParamOwner::Const(const_),
-                        key: key_ty,
-                        idx,
-                        root_ty,
-                    });
-                }
             }
         }
     }

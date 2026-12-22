@@ -481,6 +481,8 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     fn register_const_effect_bindings(&mut self, const_: Const<'db>) {
+        // Bind written witnesses even during error recovery. Only resolve_const_effects
+        // decides whether the declaration grants evaluation capabilities.
         let site = EffectParamSite::Const(const_);
         for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
             if !matches!(

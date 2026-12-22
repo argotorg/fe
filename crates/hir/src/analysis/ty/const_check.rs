@@ -56,63 +56,7 @@ impl EvalProfile {
 /// requesting `core::reflect::Reflect` or `core::reflect::CompileTime` from the
 /// compile-time root capability provider.
 fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::Const<'_>) -> bool {
-    if !const_.has_effects(db) {
-        return false;
-    }
-    let Some(root_ty) = crate::analysis::ty::provider::registered_root_providers(
-        db,
-        EffectParamSite::Const(const_),
-    )
-    .first()
-    .map(|registration| registration.provider_ty) else {
-        return false;
-    };
-    let reflect_trait = crate::analysis::ty::corelib::resolve_core_trait(
-        db,
-        const_.scope(),
-        &["reflect", "Reflect"],
-    );
-    let requirements = EffectEnvView::new(EffectParamSite::Const(const_)).requirements(db);
-    if requirements.len() != const_.effects(db).data(db).len() || requirements.is_empty() {
-        return false;
-    }
-    let mut requests_reflect = false;
-    for req in &requirements {
-        if req.is_mut {
-            return false;
-        }
-        match req.key {
-            EffectRequirementKey::Type(ty) => {
-                if ty != root_ty {
-                    return false;
-                }
-                requests_reflect = true;
-            }
-            EffectRequirementKey::Trait(trait_inst) => {
-                let goal = super::trait_def::TraitInstId::new(
-                    db,
-                    trait_inst.def(db),
-                    std::iter::once(root_ty)
-                        .chain(trait_inst.args(db).iter().copied().skip(1))
-                        .collect::<Vec<_>>(),
-                    trait_inst.assoc_type_bindings(db).clone(),
-                    trait_inst.mode(db),
-                );
-                if !crate::analysis::ty::trait_resolution::goal_holds(
-                    db,
-                    TraitSolveCx::new(db, const_.scope()),
-                    goal,
-                ) {
-                    return false;
-                }
-                if reflect_trait.is_some_and(|reflect| trait_inst.def(db) == reflect) {
-                    requests_reflect = true;
-                }
-            }
-            EffectRequirementKey::Row(_) | EffectRequirementKey::Other => return false,
-        }
-    }
-    requests_reflect
+    super::ty_check::resolve_const_effects(db, const_).reflects
 }
 
 /// Resolves the evaluation profile for the enclosing `const` item of `scope`
@@ -770,6 +714,45 @@ mod tests {
         analysis::ty::effects::rows::{RowComponentRequirement, RowPath},
         test_db::{HirAnalysisTestDb, find_func},
     };
+
+    #[test]
+    fn const_effects_agree_with_profile() {
+        for (clause, valid) in [
+            ("Reflect, ct: CompileTime", true),
+            ("Reflect, bad: u8", false),
+            ("Reflect, ct: mut CompileTime", false),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let source = format!(
+                "use core::reflect::{{Reflect, CompileTime}}\nconst N: usize uses ({clause}) = 0\n"
+            );
+            let file = db.new_stand_alone("const_profile.fe".into(), &source);
+            let (module, _) = db.top_mod(file);
+            let item = module
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    ItemKind::Const(c) => Some(c),
+                    _ => None,
+                })
+                .unwrap();
+            let owner = BodyOwner::Const(item);
+            assert_eq!(
+                crate::analysis::ty::ty_check::check_const_body(&db, item)
+                    .0
+                    .is_empty(),
+                valid,
+                "{clause}"
+            );
+            assert_eq!(
+                requested_eval_profile_for_owner(&db, owner).allows_reflection(),
+                valid,
+                "{clause}"
+            );
+            if valid {
+                db.assert_no_diags(module);
+            }
+        }
+    }
 
     #[test]
     fn const_effects_distinguish_empty_failed_and_dependent_nested_rows() {
