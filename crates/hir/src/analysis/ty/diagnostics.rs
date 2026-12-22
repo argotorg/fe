@@ -86,6 +86,7 @@ pub enum TyLowerDiag<'db> {
     ModeArgNotShape(DynLazySpan<'db>),
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall(DynLazySpan<'db>),
+    KindArgOutsideType(DynLazySpan<'db>),
     /// An associated type binding as a generic argument of anything but a
     /// trait.
     AssocBindingNotOnTrait(DynLazySpan<'db>),
@@ -457,6 +458,7 @@ impl TyLowerDiag<'_> {
             Self::ModeOnProduct { .. } => 82,
             Self::ModeArgNotShape(_) => 83,
             Self::InferArgOutsideCall(_) => 94,
+            Self::KindArgOutsideType(_) => 100,
             Self::AssocBindingNotOnTrait(_) => 89,
             Self::ShapeWithoutMode(_) => 84,
             Self::ProductReceiver(_) => 74,

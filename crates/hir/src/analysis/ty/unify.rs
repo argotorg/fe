@@ -343,33 +343,25 @@ where
                             body: b2,
                             capture: cap2,
                         },
-                    ) if b1 == b2
-                        || expr_bodies_structurally_equal(
+                    ) => {
+                        let mut bindings = Bindings {
+                            captures: (cap1, cap2),
+                            locals: Vec::new(),
+                            constraints: Vec::new(),
+                        };
+                        if !expr_bodies_structurally_equal(
                             self.db,
                             *b1,
                             *b2,
                             TyId::type_of_kind(self.db, e1.kind(self.db).clone()),
-                        ) =>
-                    {
-                        if cap1 == cap2 {
-                            return Ok(());
-                        }
-                        let Some((s1, s2)) = cap1.complete(self.db).zip(cap2.complete(self.db))
-                        else {
-                            return Err(UnificationError::TypeMismatch);
-                        };
-                        if s1.domain() != s2.domain() {
+                            &mut bindings,
+                        ) {
                             return Err(UnificationError::TypeMismatch);
                         }
-                        let v1 = s1.values();
-                        let v2 = s2.values();
-                        if v1.len() != v2.len() {
-                            return Err(UnificationError::TypeMismatch);
-                        }
-                        for (&t1, &t2) in v1.iter().zip(v2.iter()) {
-                            self.unify_ty(t1, t2)?;
-                        }
-                        Ok(())
+                        bindings
+                            .constraints
+                            .into_iter()
+                            .try_for_each(|(x, y)| self.unify_ty(x, y))
                     }
                     _ => Err(UnificationError::TypeMismatch),
                 }
@@ -1130,6 +1122,15 @@ where
     }
 }
 
+struct Bindings<'a, 'db> {
+    captures: (&'a ConstCaptureEnv<'db>, &'a ConstCaptureEnv<'db>),
+    locals: Vec<(
+        super::ty_check::LocalBinding<'db>,
+        super::ty_check::LocalBinding<'db>,
+    )>,
+    constraints: Vec<(TyId<'db>, TyId<'db>)>,
+}
+
 /// Compares two inline type-expression bodies by resolved structure so two
 /// textually/semantically identical inline conditionals (e.g. `if B { u256 } else { u64 }`)
 /// in different source positions unify as the same neutral type.
@@ -1138,6 +1139,7 @@ fn expr_bodies_structurally_equal<'db>(
     b1: crate::hir_def::Body<'db>,
     b2: crate::hir_def::Body<'db>,
     expected: TyId<'db>,
+    bindings: &mut Bindings<'_, 'db>,
 ) -> bool {
     use crate::analysis::ty::ty_check::{BodyOwner, infer_body};
     use crate::hir_def::{Expr, ExprId, Partial, Stmt};
@@ -1145,9 +1147,11 @@ fn expr_bodies_structurally_equal<'db>(
     let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
     let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
 
+    // Compare references in the caller's environment, including nested generic arguments.
+    let typed1 = bindings.captures.0.specialize(db, typed1.clone());
+    let typed2 = bindings.captures.1.specialize(db, typed2.clone());
     use super::ty_check::{LocalBinding, TypedBody};
     use crate::analysis::name_resolution::{PathRes, resolve_path};
-    type Bindings<'db> = Vec<(LocalBinding<'db>, LocalBinding<'db>)>;
 
     fn fields_eq<K: Ord, V>(
         left: impl Iterator<Item = Option<(K, V)>>,
@@ -1181,7 +1185,7 @@ fn expr_bodies_structurally_equal<'db>(
         b1: crate::hir_def::Body<'db>,
         b2: crate::hir_def::Body<'db>,
         (typed1, typed2): (&TypedBody<'db>, &TypedBody<'db>),
-        bindings: &mut Bindings<'db>,
+        bindings: &mut Bindings<'_, 'db>,
         p1: crate::hir_def::PatId,
         p2: crate::hir_def::PatId,
     ) -> bool {
@@ -1222,7 +1226,7 @@ fn expr_bodies_structurally_equal<'db>(
                         {
                             return false;
                         }
-                        bindings.push((l, r));
+                        bindings.locals.push((l, r));
                         true
                     }
                     (None, None) => match (
@@ -1287,7 +1291,7 @@ fn expr_bodies_structurally_equal<'db>(
         b1: crate::hir_def::Body<'db>,
         b2: crate::hir_def::Body<'db>,
         typed: (&TypedBody<'db>, &TypedBody<'db>),
-        bindings: &mut Bindings<'db>,
+        bindings: &mut Bindings<'_, 'db>,
         c1: crate::hir_def::CondId,
         c2: crate::hir_def::CondId,
     ) -> bool {
@@ -1306,12 +1310,12 @@ fn expr_bodies_structurally_equal<'db>(
     }
 
     fn binding_eq<'db>(
-        bindings: &Bindings<'db>,
+        bindings: &Bindings<'_, 'db>,
         l: LocalBinding<'db>,
         r: LocalBinding<'db>,
     ) -> bool {
         // The innermost mapping involving either binding must pair both.
-        for &(left, right) in bindings.iter().rev() {
+        for &(left, right) in bindings.locals.iter().rev() {
             if l == left || r == right {
                 return l == left && r == right;
             }
@@ -1334,7 +1338,7 @@ fn expr_bodies_structurally_equal<'db>(
         b1: crate::hir_def::Body<'db>,
         b2: crate::hir_def::Body<'db>,
         (typed1, typed2): (&TypedBody<'db>, &TypedBody<'db>),
-        bindings: &mut Bindings<'db>,
+        bindings: &mut Bindings<'_, 'db>,
         e1: ExprId,
         e2: ExprId,
     ) -> bool {
@@ -1366,7 +1370,16 @@ fn expr_bodies_structurally_equal<'db>(
                             }
                             _ => t,
                         };
-                        norm(b1, t1) == norm(b2, t2)
+                        // TypedBody folding deliberately leaves TypeConst paths formal.
+                        bindings.constraints.push((
+                            bindings.captures.0.specialize(db, norm(b1, t1)),
+                            bindings.captures.1.specialize(db, norm(b2, t2)),
+                        ));
+                        true
+                    }
+                    (Some(ValuePathRef::TypeValue(t1)), Some(ValuePathRef::TypeValue(t2))) => {
+                        bindings.constraints.push((t1, t2));
+                        true
                     }
                     (r1 @ Some(_), r2) => r1 == r2,
                     _ => false,
@@ -1402,7 +1415,7 @@ fn expr_bodies_structurally_equal<'db>(
                 if k1 != k2 || s1.len() != s2.len() {
                     return false;
                 }
-                let start = bindings.len();
+                let start = bindings.locals.len();
                 let equal = s1.iter().zip(s2.iter()).all(|(&st1, &st2)| {
                     match (
                         b1.stmts(db).get(st1).and_then(|s| s.clone().to_opt()),
@@ -1425,7 +1438,7 @@ fn expr_bodies_structurally_equal<'db>(
                         _ => false,
                     }
                 });
-                bindings.truncate(start);
+                bindings.locals.truncate(start);
                 equal
             }
             (Expr::Tuple(t1), Expr::Tuple(t2)) => {
@@ -1444,18 +1457,33 @@ fn expr_bodies_structurally_equal<'db>(
                     && ty == typed2.expr_ty(db, e2)
                     && typed1.record_init_lowering(e1).is_some()
                     && typed1.record_init_lowering(e1) == typed2.record_init_lowering(e2)
-                    && fields_eq(
-                        xs.iter().map(|f| Some((f.label_eagerly(db, b1)?, f.expr))),
-                        ys.iter().map(|f| Some((f.label_eagerly(db, b2)?, f.expr))),
-                        |x, y| expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),
-                    )
+                    && xs.len() == ys.len()
+                    && if xs.iter().all(|f| {
+                        matches!(
+                            b1.exprs(db).get(f.expr),
+                            Some(Partial::Present(Expr::Lit(_)))
+                        )
+                    }) {
+                        // Matching literals cannot observe a change in evaluation order.
+                        fields_eq(
+                            xs.iter().map(|f| Some((f.label_eagerly(db, b1)?, f.expr))),
+                            ys.iter().map(|f| Some((f.label_eagerly(db, b2)?, f.expr))),
+                            |x, y| expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),
+                        )
+                    } else {
+                        xs.iter().zip(ys.iter()).all(|(x, y)| {
+                            x.label_eagerly(db, b1)
+                                .is_some_and(|label| Some(label) == y.label_eagerly(db, b2))
+                                && expr_eq(db, b1, b2, (typed1, typed2), bindings, x.expr, y.expr)
+                        })
+                    }
             }
             (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
                 expr_eq(db, b1, b2, (typed1, typed2), bindings, v1, v2)
                     && match (local_len(typed1, e1), local_len(typed2, e2)) {
                         (Some(l), Some(r)) => binding_eq(bindings, l, r),
                         (None, None) => l1.to_opt().zip(l2.to_opt()).is_some_and(|(a, b)| {
-                            expr_bodies_structurally_equal(db, a, b, TyId::usize(db))
+                            expr_bodies_structurally_equal(db, a, b, TyId::usize(db), bindings)
                         }),
                         _ => false,
                     }
@@ -1485,10 +1513,10 @@ fn expr_bodies_structurally_equal<'db>(
                 expr_eq(db, b1, b2, (typed1, typed2), bindings, sc1, sc2)
                     && arms1.len() == arms2.len()
                     && arms1.iter().zip(arms2.iter()).all(|(a1, a2)| {
-                        let start = bindings.len();
+                        let start = bindings.locals.len();
                         let equal = pat_eq(db, b1, b2, (typed1, typed2), bindings, a1.pat, a2.pat)
                             && expr_eq(db, b1, b2, (typed1, typed2), bindings, a1.body, a2.body);
-                        bindings.truncate(start);
+                        bindings.locals.truncate(start);
                         equal
                     })
             }
@@ -1500,8 +1528,8 @@ fn expr_bodies_structurally_equal<'db>(
         db,
         b1,
         b2,
-        (typed1, typed2),
-        &mut Vec::new(),
+        (&typed1, &typed2),
+        bindings,
         b1.expr(db),
         b2.expr(db),
     )

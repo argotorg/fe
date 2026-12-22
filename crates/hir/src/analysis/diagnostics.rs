@@ -1848,6 +1848,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::KindArgOutsideType(span) => primary_diag(
+                Severity::Error,
+                "kind arguments are only allowed on `Type`",
+                "use a kind argument in `Type<K>`",
+                span.resolve(db),
+                error_code,
+            ),
             Self::InferArgOutsideCall(span) => primary_diag(
                 Severity::Error,
                 "`_` is only allowed as a call's generic argument",

@@ -1713,6 +1713,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::ModeArgNotShape => TyLowerDiag::ModeArgNotShape(span).into(),
 
         InvalidCause::InferArgOutsideCall => TyLowerDiag::InferArgOutsideCall(span).into(),
+        InvalidCause::KindArgOutsideType => TyLowerDiag::KindArgOutsideType(span).into(),
 
         InvalidCause::AssocBindingNotOnTrait => TyLowerDiag::AssocBindingNotOnTrait(span).into(),
 

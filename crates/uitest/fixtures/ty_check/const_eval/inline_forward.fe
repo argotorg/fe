@@ -1,0 +1,5 @@
+fn inner<const B: bool>(_ x: own if B { u8 } else { u16 }) {}
+
+fn outer<const A: bool>(_ x: own if A { u8 } else { u16 }) {
+    inner<A>(x)
+}

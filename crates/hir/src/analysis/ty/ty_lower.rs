@@ -1409,7 +1409,7 @@ pub(crate) fn lower_generic_arg_list_reporting<'db>(
                 invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
             }
             // Kind arguments are only valid on `Type<K>`, handled in path resolution.
-            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::Other),
+            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::KindArgOutsideType),
         })
         .collect()
 }

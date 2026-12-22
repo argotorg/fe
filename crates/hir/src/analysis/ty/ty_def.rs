@@ -1987,6 +1987,7 @@ pub enum InvalidCause<'db> {
 
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall,
+    KindArgOutsideType,
 
     /// An associated type binding as a generic argument of anything but a
     /// trait.
@@ -2356,6 +2357,7 @@ impl InvalidCause<'_> {
             | InvalidCause::ModeNotType
             | InvalidCause::ModeArgNotShape
             | InvalidCause::InferArgOutsideCall
+            | InvalidCause::KindArgOutsideType
             | InvalidCause::AssocBindingNotOnTrait
             | InvalidCause::TooManyGenericArgs { .. }
             | InvalidCause::InvalidConstParamTy
