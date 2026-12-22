@@ -1150,6 +1150,32 @@ fn type_expr_bodies_structurally_equal<'db>(
     use crate::analysis::name_resolution::{PathRes, resolve_path};
     type Bindings<'db> = Vec<(LocalBinding<'db>, LocalBinding<'db>)>;
 
+    fn fields_eq<K: Ord, V>(
+        left: impl Iterator<Item = Option<(K, V)>>,
+        right: impl Iterator<Item = Option<(K, V)>>,
+        mut equal: impl FnMut(V, V) -> bool,
+    ) -> bool {
+        fn indexed<K: Ord, V>(
+            fields: impl Iterator<Item = Option<(K, V)>>,
+        ) -> Option<std::collections::BTreeMap<K, V>> {
+            let mut map = std::collections::BTreeMap::new();
+            for field in fields {
+                let (key, value) = field?;
+                if map.insert(key, value).is_some() {
+                    return None;
+                }
+            }
+            Some(map)
+        }
+        let (Some(left), Some(mut right)) = (indexed(left), indexed(right)) else {
+            return false;
+        };
+        left.len() == right.len()
+            && left
+                .into_iter()
+                .all(|(key, x)| right.remove(&key).is_some_and(|y| equal(x, y)))
+    }
+
     // PatIds only identify nodes within their own body.
     fn pat_eq<'db>(
         db: &'db dyn HirAnalysisDb,
@@ -1235,13 +1261,20 @@ fn type_expr_bodies_structurally_equal<'db>(
                 Some(Present(Pat::Record(Present(x), xs))),
                 Some(Present(Pat::Record(Present(y), ys))),
             ) => {
-                // Rest is a field whose pattern is Pat::Rest.
+                // Reserve the unnamed key for the rest pattern alone.
+                let key =
+                    |body, pat: crate::hir_def::PatId, label| match (pat.data(db, body), label) {
+                        (Present(Pat::Rest), None) => Some((None, pat)),
+                        (Present(Pat::Rest), _) => None,
+                        (_, Some(name)) => Some((Some(name), pat)),
+                        _ => None,
+                    };
                 same_constructor(*x, *y)
-                    && xs.len() == ys.len()
-                    && xs
-                        .iter()
-                        .zip(ys)
-                        .all(|(a, b)| a.label(db, b1) == b.label(db, b2) && child_eq(a.pat, b.pat))
+                    && fields_eq(
+                        xs.iter().map(|f| key(b1, f.pat, f.label(db, b1))),
+                        ys.iter().map(|f| key(b2, f.pat, f.label(db, b2))),
+                        child_eq,
+                    )
             }
             (Some(Present(Pat::Or(x, y))), Some(Present(Pat::Or(u, v)))) => {
                 child_eq(*x, *u) && child_eq(*y, *v)
@@ -1271,6 +1304,11 @@ fn type_expr_bodies_structurally_equal<'db>(
                 use crate::analysis::ty::ty_check::{ValuePathRef, canonical_size_equality_const};
                 match (typed1.expr_binding(e1), typed2.expr_binding(e2)) {
                     (Some(l), Some(r)) => return bindings.contains(&(l, r)),
+                    (None, None) => {}
+                    _ => return false,
+                }
+                match (typed1.expr_const_ref(e1), typed2.expr_const_ref(e2)) {
+                    (Some(x), Some(y)) => return x == y,
                     (None, None) => {}
                     _ => return false,
                 }
@@ -1334,6 +1372,21 @@ fn type_expr_bodies_structurally_equal<'db>(
                         .iter()
                         .zip(t2.iter())
                         .all(|(&x1, &x2)| expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2))
+            }
+            (
+                Expr::RecordInit(Partial::Present(_), xs),
+                Expr::RecordInit(Partial::Present(_), ys),
+            ) => {
+                let ty = typed1.expr_ty(db, e1);
+                !ty.has_invalid(db)
+                    && ty == typed2.expr_ty(db, e2)
+                    && typed1.record_init_lowering(e1).is_some()
+                    && typed1.record_init_lowering(e1) == typed2.record_init_lowering(e2)
+                    && fields_eq(
+                        xs.iter().map(|f| Some((f.label_eagerly(db, b1)?, f.expr))),
+                        ys.iter().map(|f| Some((f.label_eagerly(db, b2)?, f.expr))),
+                        |x, y| expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),
+                    )
             }
             (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
                 expr_eq(db, b1, b2, (typed1, typed2), bindings, v1, v2)

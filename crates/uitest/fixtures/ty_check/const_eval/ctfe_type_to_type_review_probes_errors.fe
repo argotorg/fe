@@ -234,3 +234,18 @@ fn different_field_pattern<const B: bool>(
 ) -> match (B, flags()) { (true, Flags { a: false, .. }) => u256, _ => u64 } {
     x
 }
+
+const FLAGS: Flags = Flags { a: true, b: false }
+const OTHER_FLAGS: Flags = Flags { a: false, b: false }
+
+fn different_record_const<const B: bool>(
+    _ x: own match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, OTHER_FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn different_inline_record<const B: bool>(
+    _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Flags { a: false, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}

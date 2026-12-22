@@ -240,3 +240,29 @@ fn same_record<const B: bool>(
 ) -> match (B, flags()) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
     x
 }
+
+const FLAGS: Flags = Flags { a: true, b: false }
+
+fn same_record_const<const B: bool>(
+    _ x: own match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn reordered_pattern<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: flag, b: _ }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, flags()) { (true, Flags { b: _, a: flag }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn same_inline_record<const B: bool>(
+    _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn reordered_inline_record<const B: bool>(
+    _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Flags { b: false, a: true }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}

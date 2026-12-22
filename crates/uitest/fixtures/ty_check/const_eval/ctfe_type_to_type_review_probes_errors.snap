@@ -111,6 +111,18 @@ error[8-0000]: type mismatch
 235 │     x
     │     ^ expected `<type expr>`, but `<type expr>` is given
 
+error[8-0000]: type mismatch
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:244:5
+    │
+244 │     x
+    │     ^ expected `<type expr>`, but `<type expr>` is given
+
+error[8-0000]: type mismatch
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:250:5
+    │
+250 │     x
+    │     ^ expected `<type expr>`, but `<type expr>` is given
+
 error[8-0093]: const requirement is not satisfied
    ┌─ ctfe_type_to_type_review_probes_errors.fe:80:5
    │
