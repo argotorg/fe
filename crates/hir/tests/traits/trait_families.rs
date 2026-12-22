@@ -4516,6 +4516,20 @@ type Use = App<trait Tr<3>, u8>
         Vec::<String>::new()
     );
 
+    // Missing T stops completion before U can refer back to A.
+    let unapplied_ok = "\
+struct Fam<P: * -> Constraint> {}
+struct Holder<T, U = Fam<trait A>> {}
+trait A<F: * -> * -> * = Holder> {}
+fn same(_ x: own Fam<trait A>) -> Fam<trait A<Holder>> {
+    x
+}
+";
+    assert_eq!(
+        diagnostic_codes("family_unapplied_adt_no_cycle.fe", unapplied_ok),
+        Vec::<String>::new()
+    );
+
     // Overridden default (Holder<u8, bool> supplies U) does not create a false
     // cycle back to A, whereas omitting U (Holder<u8>) still keeps A's default open.
     let overridden_ok = "\

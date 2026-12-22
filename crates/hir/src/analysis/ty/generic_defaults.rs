@@ -815,13 +815,16 @@ impl<'db> CycleVisitor<'db> {
             return;
         }
         for view in owner.params(self.db) {
+            // Like complete_args, stop before defaults beyond a missing required argument.
+            if view.idx >= supplied_args && !generic_param_has_default(view.param) {
+                break;
+            }
             if let GenericParamOwner::Trait(trait_) = owner
                 && view.idx >= supplied_args
             {
                 // Completion stops at the first open trait default, so nested
                 // trait-family cycle traversal must not walk past it.
                 if has_forward_source_dependency(self.db, owner, view.idx)
-                    || !generic_param_has_default(view.param)
                     || trait_param_mentions_self(self.db, owner, &view)
                     || trait_default_semantically_mentions_self(self.db, trait_, view.idx)
                 {
