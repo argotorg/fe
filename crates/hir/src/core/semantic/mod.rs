@@ -5557,12 +5557,20 @@ pub(crate) fn has_access_in_every_impl<'db>(
             let TyData::AssocTy(assoc) = term.data(db) else {
                 return false;
             };
-            let target = AssocTy {
-                mode: None,
-                ..*assoc
+            // Inherited shapes can introduce projections in the declaring
+            // trait's arguments. Compare those arguments without resolving
+            // the opaque shape itself or considering its mode.
+            let decl = assoc.trait_.def(db);
+            let normalize =
+                |trait_ref| normalize_from_assumptions(db, trait_ref, decl.scope(), assumptions);
+            let returns_target = |pred| {
+                returned_shapes(db, pred).into_iter().any(|returned| {
+                    returned.name == assoc.name
+                        && returned.trait_.def(db) == decl
+                        && normalize(returned.trait_) == normalize(assoc.trait_)
+                })
             };
-            let returns_target = |pred| returned_shapes(db, pred).contains(&target);
-            if trait_returns_shape(db, assoc.trait_.def(db), assoc.name)
+            if trait_returns_shape(db, decl, assoc.name)
                 || assumptions.list(db).iter().copied().any(returns_target)
             {
                 return true;
@@ -5578,7 +5586,9 @@ pub(crate) fn has_access_in_every_impl<'db>(
                 .list(db)
                 .iter()
                 .map(|&bound| {
-                    Binder::bind(owner.into(), bound).instantiate(db, receiver.trait_.args(db))
+                    let bound =
+                        Binder::bind(owner.into(), bound).instantiate(db, receiver.trait_.args(db));
+                    normalize_from_assumptions(db, bound, owner.scope(), assumptions)
                 })
                 .any(returns_target)
         }

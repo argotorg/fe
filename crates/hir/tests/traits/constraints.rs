@@ -1879,3 +1879,35 @@ impl<T: Outer> Returns for Wrap<T> {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn nested_projection_normalizes_inherited_shape_access() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "nested_shape.fe".into(),
+        r#"
+trait Base<X> {
+    type Other: Returns<X>
+    shape Step
+}
+trait Returns<X>: Base<X> {
+    fn at(self) -> Self::Step<ref>
+}
+trait Mid {
+    type Key
+    type Out: Returns<Self::Key>
+}
+trait Outer { type Inner: Mid<Key = u8> }
+struct Wrap<T: Outer> { value: T::Inner::Out }
+impl<T: Outer> Base<u8> for Wrap<T> {
+    type Other = T::Inner::Out
+    shape Step = T::Inner::Out::Step
+}
+impl<T: Outer> Returns<u8> for Wrap<T> {
+    fn at(self) -> Self::Step<ref> { self.value.at() }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
