@@ -285,7 +285,15 @@ impl<'db> TyId<'db> {
     /// type (such as `Type`), which cannot appear in runtime data structures,
     /// ABI/storage layout, or runtime codegen.
     pub fn contains_compile_time_only(self, db: &'db dyn HirAnalysisDb) -> bool {
-        super::adt_def::ty_contains_compile_time_only(db, self)
+        self.contains_compile_time_only_with(db, PredicateListId::empty_list(db))
+    }
+
+    pub fn contains_compile_time_only_with(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        super::adt_def::ty_contains_compile_time_only(db, self, assumptions)
     }
 
     /// Returns `true` if the type is a never type.

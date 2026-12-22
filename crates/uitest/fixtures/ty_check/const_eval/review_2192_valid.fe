@@ -1,0 +1,38 @@
+trait Allowed {}
+type Checked<U: Allowed> = (U, bool)
+fn checked(_ t: Type) -> Type { Checked<t> }
+fn good<T: Allowed>(_ x: own checked(T)) -> (T, bool) { x }
+
+extern {
+    fn host() -> usize
+}
+
+fn pick<const N: usize>() -> usize {
+    if false { unsafe { host() } } else { N }
+}
+
+fn f<const N: usize>(_ x: [u8; pick<N>()]) {}
+
+fn select<const N: usize>() -> usize {
+    let key: u8 = 1
+    match key {
+        1 => N,
+        _ => unsafe { host() },
+    }
+}
+
+fn selected<const N: usize>(_ x: [u8; select<N>()]) {}
+
+enum Choice {
+    First,
+    Second,
+}
+
+fn choose<const N: usize>() -> usize {
+    match Choice::First {
+        Choice::First => N,
+        Choice::Second => unsafe { host() },
+    }
+}
+
+fn chosen<const N: usize>(_ x: [u8; choose<N>()]) {}

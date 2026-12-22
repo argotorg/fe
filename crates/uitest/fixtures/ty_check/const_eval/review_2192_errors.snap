@@ -1,0 +1,66 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/review_2192_errors.fe
+---
+error[3-0002]: recursive type definition
+   ┌─ review_2192_errors.fe:58:8
+   │
+58 │ struct Recursive<T> {
+   │        ^^^^^^^^^ recursive type definition here
+59 │     next: Recursive<Wrap<T>>,
+   │           ------------------ recursion occurs here
+
+error[3-0024]: unsupported call in const context
+   ┌─ review_2192_errors.fe:41:24
+   │
+41 │     if true { unsafe { host() } } else { N }
+   │                        ^^^^^^ cannot be called in const context
+
+error[3-0024]: unsupported call in const context
+   ┌─ review_2192_errors.fe:50:57
+   │
+50 │ fn conditional<const N: usize, const B: bool>(_ x: [u8; uncertain<N, B>()]) {}
+   │                                                         ^^^^^^^^^^^^^^^^^ cannot be called in const context
+
+error[3-0052]: invalid operation in const context
+   ┌─ review_2192_errors.fe:33:33
+   │
+33 │ fn checked(_ t: Type) -> Type { Checked<t> }
+   │                                 ^^^^^^^^^^ invalid compile-time type application
+
+error[3-0099]: `Cell<Tag>` is a compile-time-only type
+   ┌─ review_2192_errors.fe:20:13
+   │
+20 │     direct: Cell<Tag>,
+   │             ^^^^^^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Cell<Y>` is a compile-time-only type
+   ┌─ review_2192_errors.fe:21:13
+   │
+21 │     nested: Cell<Y>,
+   │             ^^^^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Cell<T>` is a compile-time-only type
+   ┌─ review_2192_errors.fe:25:12
+   │
+25 │     value: Cell<T>,
+   │            ^^^^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Cell<Tag>` is a compile-time-only type
+   ┌─ review_2192_errors.fe:28:24
+   │
+28 │ fn reflect() -> Type { Cell<Tag> }
+   │                        ^^^^^^^^^ a compile-time-only type cannot be a `Type` value
+
+error[3-0099]: `Cell<Y>` is a compile-time-only type
+   ┌─ review_2192_errors.fe:29:23
+   │
+29 │ fn nested() -> Type { Cell<Y> }
+   │                       ^^^^^^^ a compile-time-only type cannot be a `Type` value
+
+error[3-0099]: `Cell<T>` is a compile-time-only type
+   ┌─ review_2192_errors.fe:52:45
+   │
+52 │ fn generic<T: Has<Item = Type>>() -> Type { Cell<T> }
+   │                                             ^^^^^^^ a compile-time-only type cannot be a `Type` value

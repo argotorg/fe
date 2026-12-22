@@ -1057,7 +1057,7 @@ fn emit_runtime_compile_time_only_diags<'db>(
     let mut reported_fallback = false;
     let mut check_ty =
         |ty: TyId<'db>, binding: Option<LocalBinding<'db>>, origin: SemOrigin<'db>| {
-            if !ty.contains_compile_time_only(db) {
+            if !ty.contains_compile_time_only_with(db, instance.assumptions(db)) {
                 return;
             }
             let span: DynLazySpan<'db> = match binding {

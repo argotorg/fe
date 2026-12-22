@@ -344,6 +344,93 @@ fn extract_whole_const_term<'db>(
 const TERM_WORK_LIMIT: usize = 256;
 const TERM_DEPTH_LIMIT: usize = 64;
 
+// Follow local copies back to a literal in this block. Stop at potential
+// mutations and leave unknown conditions to the conservative graph walk.
+fn known_successor<'db>(
+    db: &'db dyn HirAnalysisDb,
+    stmts: &[SStmt<'db>],
+    term: &STerminatorKind<'db>,
+) -> Option<usize> {
+    let mut local = match term {
+        STerminatorKind::Branch { cond, .. } => cond.value,
+        STerminatorKind::SwitchInt { value, .. } | STerminatorKind::MatchEnum { value, .. } => {
+            value.value
+        }
+        _ => return None,
+    };
+    for stmt in stmts.iter().rev() {
+        let expr = match &stmt.kind {
+            SStmtKind::Assign { dst, expr } if *dst == local => expr,
+            SStmtKind::Store { .. }
+            | SStmtKind::Assign {
+                expr: SExpr::Call { .. },
+                ..
+            } => return None,
+            _ => continue,
+        };
+        let value = match expr {
+            SExpr::Forward(op) | SExpr::UseValue(op) => {
+                local = op.value;
+                continue;
+            }
+            SExpr::Const(SConst::Value(v)) => v.value().value(db),
+            SExpr::Const(SConst::Description(v) | SConst::Evidence(v)) => v.value(db),
+            SExpr::EnumMake { variant, .. } => {
+                let STerminatorKind::MatchEnum { cases, default, .. } = term else {
+                    return None;
+                };
+                return cases
+                    .iter()
+                    .find(|(tag, _)| tag == variant)
+                    .map(|(_, bb)| *bb)
+                    .or(*default)
+                    .map(|bb| bb.index());
+            }
+            _ => return None,
+        };
+        return match (term, value) {
+            (
+                STerminatorKind::Branch {
+                    then_bb, else_bb, ..
+                },
+                SemConstValue::Scalar {
+                    value: SemConstScalar::Bool(b),
+                    ..
+                },
+            ) => Some(if *b { then_bb } else { else_bb }.index()),
+            (
+                STerminatorKind::SwitchInt {
+                    ty, cases, default, ..
+                },
+                SemConstValue::Scalar {
+                    value: SemConstScalar::Int { value },
+                    ..
+                },
+            ) => {
+                let (bits, signed) = int_ty_shape(db, *ty)?;
+                let n = normalize_int_to_shape(value.clone(), bits, signed);
+                let target = cases.iter().find(|(key, _)| {
+                    matches!(key.value(db), SemConstValue::Scalar {
+                        value: SemConstScalar::Int { value }, ..
+                    } if *value == n)
+                });
+                Some(target.map_or(*default, |(_, bb)| *bb).index())
+            }
+            (
+                STerminatorKind::MatchEnum { cases, default, .. },
+                SemConstValue::Enum { variant, .. },
+            ) => cases
+                .iter()
+                .find(|(tag, _)| tag == variant)
+                .map(|(_, bb)| *bb)
+                .or(*default)
+                .map(|bb| bb.index()),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Check reachable instances independently of the single-use term walk.
 /// A definite rejection survives blocked execution. Incomplete admission
 /// requires retaining the original computation.
@@ -453,6 +540,10 @@ fn admit_term_graph<'db>(
                         pending.push((child, origin, depth + 1));
                     }
                 }
+            }
+            if let Some(next) = known_successor(db, &block.stmts, &block.terminator.kind) {
+                blocks.push(next);
+                continue;
             }
             blocks.extend(
                 block

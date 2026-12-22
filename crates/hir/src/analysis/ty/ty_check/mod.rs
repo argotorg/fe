@@ -1999,7 +1999,7 @@ impl<'db> TyChecker<'db> {
                         assumptions,
                     );
                     let span: DynLazySpan<'db> = ty_span.into();
-                    if ty.contains_compile_time_only(self.db) {
+                    if ty.contains_compile_time_only_with(self.db, assumptions) {
                         self.push_diag(TyDiagCollection::from(TyLowerDiag::CompileTimeOnlyType {
                             span,
                             ty,

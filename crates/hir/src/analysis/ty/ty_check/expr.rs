@@ -4870,7 +4870,7 @@ impl<'db> TyChecker<'db> {
                             )
                         },
                     );
-                    if lowered.contains_compile_time_only(self.db) {
+                    if lowered.contains_compile_time_only_with(self.db, self.env.assumptions()) {
                         self.push_diag(TyDiagCollection::from(
                             crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
                                 span: path_expr_span.clone().into(),
@@ -5156,7 +5156,9 @@ impl<'db> TyChecker<'db> {
                         } else {
                             ty
                         };
-                        if candidate.contains_compile_time_only(self.db) {
+                        if candidate
+                            .contains_compile_time_only_with(self.db, self.env.assumptions())
+                        {
                             self.push_diag(TyDiagCollection::from(
                                 crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
                                     span: path_expr_span.clone().into(),

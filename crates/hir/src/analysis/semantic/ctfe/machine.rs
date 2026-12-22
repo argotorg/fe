@@ -42,6 +42,7 @@ use crate::{
             evidence::EvidenceList,
             normalize::normalize_ty,
             provider::AddressSpace,
+            trait_resolution::PredicateListId,
             ty_check::{
                 BodyOwner, EffectParamSite, LocalBinding, ParamSite, infer_body,
                 inference_met_lowering_cycle,
@@ -1118,6 +1119,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(value)
     }
 
+    // A Type operand may name a caller's parameter. Suspended projection
+    // sessions outlive their calls and cannot supply proofs to siblings.
+    fn active_assumptions(&self) -> PredicateListId<'db> {
+        self.frames
+            .iter()
+            .filter(|frame| !frame.suspended && !frame.finished)
+            .map(|frame| {
+                frame
+                    .body
+                    .owner
+                    .key(self.db)
+                    .instantiate_typed_body(self.db)
+                    .assumptions()
+            })
+            .reduce(|a, b| a.merge(self.db, b))
+            .unwrap_or_else(|| PredicateListId::empty_list(self.db))
+    }
+
     fn load_sem_const(
         &mut self,
         value: SemConstId<'db>,
@@ -1157,7 +1176,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )));
             }
-            if ty.contains_compile_time_only(self.db) {
+            if ty.contains_compile_time_only_with(self.db, self.active_assumptions()) {
                 return Err(CtfeError::InvalidOperation {
                     origin,
                     message: "compile-time-only type cannot be a `Type` value".into(),
@@ -3322,7 +3341,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 let key = instance.key(self.db);
                 let scope = key.owner(self.db).scope();
-                let assumptions = key.instantiate_typed_body(self.db).assumptions();
+                let assumptions = self.active_assumptions();
                 let acc = match base {
                     TypeConstructor::Base(ty) => {
                         use crate::analysis::ty::{
@@ -3437,7 +3456,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 array_ty
             }
         };
-        if ty.contains_compile_time_only(self.db) {
+        if ty.contains_compile_time_only_with(self.db, self.active_assumptions()) {
             return Err(CtfeError::InvalidOperation {
                 origin,
                 message: "compile-time-only type cannot be a `Type` value".into(),

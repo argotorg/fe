@@ -4,6 +4,7 @@ use crate::hir_def::{
 };
 use crate::span::DynLazySpan;
 use common::ingot::Ingot;
+use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 
 use super::{
@@ -260,59 +261,85 @@ fn adt_field_params_cycle_initial<'db>(
 pub(crate) fn ty_contains_compile_time_only<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    scan_compile_time_only(
+        db,
+        ty,
+        assumptions,
+        &mut Vec::new(),
+        &mut FxHashSet::default(),
+    )
+}
+
+fn scan_compile_time_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    assumptions: PredicateListId<'db>,
+    active: &mut Vec<AdtDef<'db>>,
+    seen: &mut FxHashSet<TyId<'db>>,
 ) -> bool {
     if ty.is_type_val(db).is_some() {
         return true;
     }
     if let Some((_, target)) = ty.as_capability(db) {
-        return ty_contains_compile_time_only(db, target);
+        return scan_compile_time_only(db, target, assumptions, active, seen);
     }
     let (base, args) = ty.decompose_ty_app(db);
     match base.data(db) {
         TyData::TyBase(TyBase::TypeVal(_)) => true,
-        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => args
-            .iter()
-            .any(|&arg| !arg.is_const_ty(db) && ty_contains_compile_time_only(db, arg)),
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => {
+            args.iter().any(|&arg| {
+                !arg.is_const_ty(db) && scan_compile_time_only(db, arg, assumptions, active, seen)
+            })
+        }
         TyData::TyBase(TyBase::Closure(closure)) => closure
             .captures(db)
             .iter()
-            .any(|&cap| ty_contains_compile_time_only(db, cap)),
+            .any(|&cap| scan_compile_time_only(db, cap, assumptions, active, seen)),
         TyData::TyBase(TyBase::Adt(adt)) => {
+            // Held arguments may also occur as instantiated fields. Visit each
+            // application once, including when it recurs along the active path.
+            if !seen.insert(ty) {
+                return false;
+            }
             let held = adt_field_params(db, *adt);
             if args.iter().enumerate().any(|(idx, &arg)| {
                 held.get(idx).copied().unwrap_or(true)
                     && !arg.is_const_ty(db)
-                    && ty_contains_compile_time_only(db, arg)
+                    && scan_compile_time_only(db, arg, assumptions, active, seen)
             }) {
                 return true;
             }
-            adt_def_contains_compile_time_only(db, *adt)
+            // A projection can revisit the same definition with different arguments.
+            // Bound growing recursion such as R<T> -> R<Wrap<T>> separately.
+            if args.len() != adt.params(db).len()
+                || active.iter().filter(|def| *def == adt).count() >= 64
+            {
+                return false;
+            }
+            active.push(*adt);
+            let found = adt
+                .fields(db)
+                .iter()
+                .flat_map(|v| v.iter_types(db))
+                .any(|field| {
+                    let field =
+                        normalize_ty(db, field.instantiate(db, args), adt.scope(db), assumptions);
+                    scan_compile_time_only(db, field, assumptions, active, seen)
+                });
+            active.pop();
+            found
         }
         _ => false,
     }
-}
-
-#[salsa::tracked(returns(copy), cycle_initial = adt_def_contains_compile_time_only_cycle_initial)]
-fn adt_def_contains_compile_time_only<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    adt.fields(db).iter().any(|variant| {
-        variant
-            .iter_types(db)
-            .any(|field| ty_contains_compile_time_only(db, *field.skip_binder()))
-    })
-}
-
-fn adt_def_contains_compile_time_only_cycle_initial<'db>(
-    _: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
-    _: AdtDef<'db>,
-) -> bool {
-    false
 }
 
 fn ty_contains_compile_time_only_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: TyId<'db>,
+    _: PredicateListId<'db>,
 ) -> bool {
     false
 }

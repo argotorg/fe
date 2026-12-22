@@ -121,7 +121,7 @@ pub fn lower_to_rmir<'db>(
         .chain(normalized_body.normalized.roots.iter().map(|root| root.ty))
         .chain(normalized_body.locals.iter().map(|local| local.ty))
     {
-        if ty.contains_compile_time_only(db) {
+        if ty.contains_compile_time_only_with(db, semantic.assumptions(db)) {
             return Err(LowerError::Unsupported(format!(
                 "compile-time-only type `{}` cannot be lowered to runtime code",
                 ty.pretty_print(db)

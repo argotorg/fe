@@ -6315,7 +6315,7 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
-        if ty.contains_compile_time_only(db) {
+        if ty.contains_compile_time_only_with(db, constraints_for(db, owner_item)) {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {
                     span: span.clone(),

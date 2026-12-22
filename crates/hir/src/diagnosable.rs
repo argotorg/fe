@@ -2214,7 +2214,7 @@ impl<'db> VariantView<'db> {
                 );
                 continue;
             }
-            if ty.contains_compile_time_only(db) {
+            if ty.contains_compile_time_only_with(db, assumptions) {
                 out.push(
                     TyLowerDiag::CompileTimeOnlyType {
                         span: span.clone().into(),
