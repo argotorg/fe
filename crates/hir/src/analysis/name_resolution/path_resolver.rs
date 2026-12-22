@@ -2728,7 +2728,8 @@ fn select_assoc_const_candidate<'db>(
                         cx.materialize(TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_name));
                     let formal_self = cx.materialize(formal_trait.self_ty(db));
                     let decl_scope = trait_.scope();
-                    let decl_assumptions = PredicateListId::empty_list(db);
+                    let decl_assumptions =
+                        collect_constraints(db, trait_.into()).instantiate_identity();
                     for bound in &decl.bounds {
                         if let TypeBound::Trait(trait_ref, _) = *bound
                             && let Ok(inst) = cx.lower_trait_ref(
@@ -3139,7 +3140,8 @@ fn find_associated_type_in_mode<'db>(
                     cx.materialize(TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_name));
                 let formal_self = cx.materialize(formal_trait.self_ty(db));
                 let decl_scope = trait_.scope();
-                let decl_assumptions = PredicateListId::empty_list(db);
+                let decl_assumptions =
+                    collect_constraints(db, trait_.into()).instantiate_identity();
                 for bound in &decl.bounds {
                     let TypeBound::Trait(trait_ref, _) = *bound else {
                         continue;

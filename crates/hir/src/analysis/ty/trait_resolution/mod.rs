@@ -1822,7 +1822,7 @@ impl<'db> PredicateListId<'db> {
             {
                 expand_independent_equalities(
                     db,
-                    (hir_trait, pred.args(db)[1..].to_vec()),
+                    pred,
                     &mut seen_self_independent_traits,
                     |bound| {
                         if all_predicates.insert(bound) {
@@ -1991,6 +1991,7 @@ type EqualityNode<'db> = (crate::hir_def::Trait<'db>, Vec<TyId<'db>>);
 
 struct ActiveFrame<'db> {
     node: EqualityNode<'db>,
+    incoming: Option<TraitInstId<'db>>,
     lowlink: usize,
     min_pruned_anc: usize,
     scc_start: usize,
@@ -1998,7 +1999,7 @@ struct ActiveFrame<'db> {
 
 fn expand_independent_equalities<'db>(
     db: &'db dyn HirAnalysisDb,
-    root: EqualityNode<'db>,
+    root: TraitInstId<'db>,
     seen_self_independent_traits: &mut FxHashSet<EqualityNode<'db>>,
     mut emit: impl FnMut(TraitInstId<'db>),
 ) {
@@ -2006,10 +2007,18 @@ fn expand_independent_equalities<'db>(
     let mut active_index: FxHashMap<EqualityNode<'db>, usize> = FxHashMap::default();
     let mut scc_stack: Vec<EqualityNode<'db>> = Vec::new();
     let mut in_scc: FxHashMap<EqualityNode<'db>, (usize, usize)> = FxHashMap::default();
+    // The caller already traversed the projections in the root subject.
+    let mut prefix = Vec::new();
+    let mut subject = root.self_ty(db);
+    while let TyData::AssocTy(assoc) = subject.data(db) {
+        prefix.push((assoc.trait_, assoc.name));
+        subject = assoc.trait_.self_ty(db);
+    }
+    let root = (root.def(db), root.args(db)[1..].to_vec());
     // A None frame finishes the current node after all its children.
-    let mut pending = vec![Some(root)];
+    let mut pending = vec![Some((root, None))];
     while let Some(frame) = pending.pop() {
-        let Some(node) = frame else {
+        let Some((node, incoming)) = frame else {
             let frame = active_stack.pop().unwrap();
             let depth = active_stack.len();
             active_index.remove(&frame.node);
@@ -2030,7 +2039,7 @@ fn expand_independent_equalities<'db>(
                 if frame.min_pruned_anc == usize::MAX {
                     seen_self_independent_traits.insert(frame.node);
                     seen_self_independent_traits.extend(members);
-                } else if frame.min_pruned_anc >= depth {
+                } else if depth > 0 && frame.min_pruned_anc >= depth {
                     seen_self_independent_traits.insert(frame.node);
                 }
             }
@@ -2054,11 +2063,7 @@ fn expand_independent_equalities<'db>(
         }
         let trait_ = node.0;
         let args = &node.1;
-        let pruned_at = active_stack.iter().position(|anc| {
-            let (ancestor, old_args) = &anc.node;
-            if *ancestor != trait_ {
-                return false;
-            }
+        let grows_from = |old_args: &[TyId<'db>]| {
             let mut subtys = FxHashSet::default();
             for &arg in old_args {
                 collect_ty_subtys(db, arg, &mut subtys);
@@ -2075,13 +2080,15 @@ fn expand_independent_equalities<'db>(
                 collect_ty_subtys(db, arg, &mut nested);
                 old_args.iter().any(|old| nested.contains(old))
             })
-        });
-        if let Some(anc_idx) = pruned_at
-            && let Some(parent) = active_stack.last_mut()
-        {
-            parent.min_pruned_anc = parent.min_pruned_anc.min(anc_idx);
-        }
-
+        };
+        let growth_ancestor = active_stack
+            .iter()
+            .position(|anc| anc.node.0 == trait_ && grows_from(&anc.node.1));
+        let growing_prefix: Vec<_> = prefix
+            .iter()
+            .filter(|(owner, _)| owner.def(db) == trait_ && grows_from(&owner.args(db)[1..]))
+            .map(|(_, name)| *name)
+            .collect();
         // The caller may pass this very trait's Self as a real argument.
         // Reserve an index outside the declaration for the local receiver.
         let TyData::TyParam(receiver) = trait_.params(db)[0].data(db) else {
@@ -2092,17 +2099,16 @@ fn expand_independent_equalities<'db>(
         let formal_self = TyId::new(db, TyData::TyParam(receiver));
         let mut formal_args = vec![formal_self];
         formal_args.extend_from_slice(args);
-        if pruned_at.is_none() {
-            let depth = active_stack.len();
-            active_index.insert(node.clone(), depth);
-            active_stack.push(ActiveFrame {
-                node,
-                lowlink: depth,
-                min_pruned_anc: usize::MAX,
-                scc_start: scc_stack.len(),
-            });
-            pending.push(None);
-        }
+        let depth = active_stack.len();
+        active_index.insert(node.clone(), depth);
+        active_stack.push(ActiveFrame {
+            node,
+            incoming,
+            lowlink: depth,
+            min_pruned_anc: usize::MAX,
+            scc_start: scc_stack.len(),
+        });
+        pending.push(None);
         for edge in trait_direct_expansion_edges(db, trait_) {
             let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
             if edge.assoc_type_bindings(db).is_empty() && !reaches_binding {
@@ -2112,10 +2118,31 @@ fn expand_independent_equalities<'db>(
             if !inst.assoc_type_bindings(db).is_empty() {
                 emit_binding_consequences(db, inst, formal_self, &mut emit);
             }
-            // Even a growing node contributes its own bindings before traversal stops.
-            if pruned_at.is_none() && reaches_binding {
-                pending.push(Some((inst.def(db), inst.args(db)[1..].to_vec())));
+            if !reaches_binding {
+                continue;
             }
+            // Compare declaration edges before substitution. Growth blocks only
+            // edges already taken on this path, leaving sibling projections open.
+            let repeated_prefix = matches!(edge.self_ty(db).data(db),
+                TyData::AssocTy(assoc) if growing_prefix.contains(&assoc.name));
+            let blocked_at = if repeated_prefix {
+                Some(0)
+            } else {
+                growth_ancestor.filter(|&ancestor| {
+                    active_stack[ancestor + 1..]
+                        .iter()
+                        .any(|frame| frame.incoming == Some(edge))
+                })
+            };
+            if let Some(ancestor) = blocked_at {
+                let current = active_stack.last_mut().unwrap();
+                current.min_pruned_anc = current.min_pruned_anc.min(ancestor);
+                continue;
+            }
+            pending.push(Some((
+                (inst.def(db), inst.args(db)[1..].to_vec()),
+                Some(edge),
+            )));
         }
     }
 }

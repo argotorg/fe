@@ -759,7 +759,7 @@ fn check<T: R<U>, U>() {
 
 #[test]
 fn recursive_siblings_with_changing_arguments_keep_eager_bounds_bounded() {
-    assert_bounded_recursive_bounds(
+    let count = recursive_bound_count(
         r#"
 trait Marker {}
 trait Sub { type Elem: Marker }
@@ -776,6 +776,9 @@ fn check<T: R<U>, U>() {
 }
 "#,
     );
+    // Four distinct edges yield 4 + 12 + 24 + 24 nonempty paths.
+    // Include the seven predicates present before those paths expand.
+    assert_eq!(count, 7 + 4 + 12 + 24 + 24);
 }
 
 #[test]
@@ -1053,6 +1056,12 @@ fn check<T: A<U>, U>() {
 }
 
 fn assert_bounded_recursive_bounds(src: &str) -> usize {
+    let count = recursive_bound_count(src);
+    assert!(count < 64, "eagerly collected {count} predicates");
+    count
+}
+
+fn recursive_bound_count(src: &str) -> usize {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone("recursive_siblings.fe".into(), src);
     let (top_mod, _) = db.top_mod(file);
@@ -1067,7 +1076,6 @@ fn assert_bounded_recursive_bounds(src: &str) -> usize {
         })
         .unwrap();
     let count = param_env(&db, ItemKind::Func(check)).list(&db).len();
-    assert!(count < 64, "eagerly collected {count} predicates");
     db.assert_no_diags(top_mod);
     count
 }
@@ -1583,13 +1591,16 @@ fn growing_recursive_node_emits_local_equalities() {
 trait Marker {}
 trait Sub { type Elem: Marker }
 trait R<X> {
-    type Next: R<(X, u8)>
+    type A: R<(X, u8)>
+    type C: R<(X, u16)>
     type Out: Sub<Elem = X>
 }
 trait Root<X> { type Via: R<X> }
 fn needs_marker<T: Marker>() {}
 fn check<U, T: Root<U>>() {
     needs_marker<(U, u8)>()
+    needs_marker<((U, u8), u16)>()
+    needs_marker<((U, u16), u8)>()
 }
 "#,
     );
@@ -1708,6 +1719,28 @@ trait Step { type Next: Step }
 trait Sub { type Elem }
 trait Root: Step { type Out: Sub<Elem = Self::Next::Next> }
 fn check<U, T: Root<Out = U>>(x: <U as Sub>::Elem) -> T::Next::Next { x }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn declaration_bounds_use_owner_constraints() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "declaration_bounds_use_owner_constraints.fe".into(),
+        r#"
+trait Id { type Item }
+trait Base {
+    type Elem
+    const VALUE: u256
+}
+trait Owner<X: Id> {
+    type Out: Base<Elem = X::Item>
+    fn get(x: Self::Out::Elem) -> X::Item { x }
+    fn value() -> u256 { Self::Out::VALUE }
+}
 "#,
     );
     let (top_mod, _) = db.top_mod(file);
