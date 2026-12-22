@@ -2784,15 +2784,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .all(|(&s, &l)| ty_embeds(db, s, l, memo))
         }
 
+        // Active ADT depth, projection epoch, and type arguments.
+        type ActiveAdtInst<'db> = (usize, usize, &'db [TyId<'db>]);
+
         struct IngotCollector<'db, 'a> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
             expanded_tys: FxHashSet<TyId<'db>>,
             active_ty_depths: FxHashMap<TyId<'db>, usize>,
-            active_adt_insts: FxHashMap<AdtDef<'db>, Vec<(usize, &'db [TyId<'db>])>>,
+            active_adt_insts: FxHashMap<AdtDef<'db>, Vec<ActiveAdtInst<'db>>>,
             embed_memo: EmbedMemo<'db>,
             min_blocked_depth: usize,
-            from_projection: bool,
+            projection_epoch: usize,
             steps: &'a mut usize,
             step_limit: usize,
             origin: SemOrigin<'db>,
@@ -2847,7 +2850,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
         impl<'db> IngotCollector<'db, '_> {
             fn expand(&mut self, ty: TyId<'db>) {
-                let from_projection = self.from_projection;
                 if let Some(ingot) = ty.ingot(self.db)
                     && !self.ingots.contains(&ingot)
                 {
@@ -2865,12 +2867,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if args.len() != adt.params(self.db).len() {
                     return;
                 }
-                // A projection can grow its arguments and still terminate.
-                // Only prune structural recursion such as R<T> -> R<[T; 1]>.
-                if !from_projection
-                    && let Some(active) = self.active_adt_insts.get(adt)
-                    && let Some(&(depth, _)) = active.iter().find(|(_, ancestor)| {
-                        args_embed(self.db, ancestor, args, &mut self.embed_memo)
+                // A projection can grow arguments and still terminate, even through
+                // intervening ADTs. Only compare ancestors since the last projection.
+                if let Some(active) = self.active_adt_insts.get(adt)
+                    && let Some(&(depth, _, _)) = active.iter().find(|(_, epoch, ancestor)| {
+                        *epoch == self.projection_epoch
+                            && args_embed(self.db, ancestor, args, &mut self.embed_memo)
                     })
                 {
                     self.min_blocked_depth = self.min_blocked_depth.min(depth);
@@ -2879,10 +2881,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if !self.charge_step() {
                     return;
                 }
-                self.active_adt_insts
-                    .entry(*adt)
-                    .or_default()
-                    .push((self.active_ty_depths.len() - 1, args));
+                self.active_adt_insts.entry(*adt).or_default().push((
+                    self.active_ty_depths.len() - 1,
+                    self.projection_epoch,
+                    args,
+                ));
                 let scope = adt.scope(self.db);
                 let empty = PredicateListId::empty_list(self.db);
                 'variants: for variant_fields in adt.fields(self.db) {
@@ -2893,9 +2896,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             scope,
                             empty,
                         );
-                        self.from_projection = field_ty.skip_binder().has_projection(self.db);
+                        let prev_epoch = self.projection_epoch;
+                        if field_ty.skip_binder().has_projection(self.db) {
+                            self.projection_epoch += 1;
+                        }
                         self.visit_ty(inst);
-                        self.from_projection = from_projection;
+                        self.projection_epoch = prev_epoch;
                         if self.step_error.is_some() {
                             break 'variants;
                         }
@@ -2912,7 +2918,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             active_adt_insts: FxHashMap::default(),
             embed_memo: FxHashMap::default(),
             min_blocked_depth: usize::MAX,
-            from_projection: false,
+            projection_epoch: 0,
             steps: &mut self.steps,
             step_limit: self.config.step_limit,
             origin,
@@ -5096,6 +5102,22 @@ impl Trait for A { type Output = Wrapper<B> }
 impl Trait for B { type Output = Wrapper<Container<A>> }
 impl Trait for Container<A> { type Output = core::Option<u256> }
 "#;
+
+    #[test]
+    fn reflect_records_growing_projection_through_intermediate_adt() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+struct Bridge<T: Trait> { pub inner: Wrapper<T> }
+impl Trait for A { type Output = Bridge<Container<A>> }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)
+"#,
+        );
+    }
 
     #[test]
     fn reflect_records_growing_projection_without_sibling() {
