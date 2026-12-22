@@ -1567,6 +1567,23 @@ fn use_arr<T: A>(_ x: [u8; T::Inner::N]) -> u256 {
 }
 
 #[test]
+fn assoc_const_on_higher_kinded_projection() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "assoc_const_on_higher_kinded_projection.fe".into(),
+        r#"
+trait HasTag where Self: * -> * { const K: u8 }
+trait Mid { type Out: * -> * + HasTag }
+trait Outer { type Inner: Mid }
+fn unapplied<T: Outer>() -> u8 { T::Inner::Out::K }
+fn applied<T: Outer>() -> u8 { T::Inner::Out<u8>::K }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
 fn assoc_const_uses_owner_arguments() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(

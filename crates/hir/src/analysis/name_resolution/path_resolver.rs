@@ -39,6 +39,7 @@ use crate::analysis::{
         generic_defaults::{DefaultApplication, visit_trait_default_types},
         method_table::{MethodProbe, probe_method},
         normalize::{normalize_from_assumptions, normalize_ty},
+        scratch::MaterializedCx,
         trait_def::{
             AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId,
             impls_for_ty_with_satisfied_constraints,
@@ -2130,7 +2131,17 @@ fn resolve_type_member<'db>(
             AssocConstSelection::Found(inst) => {
                 *decided_by_value = true;
                 reject_generic_args(db, path)?;
-                return Ok(PathRes::TraitConst(ty, inst, ident));
+                // Keep the projection as Self when its constructor owns the
+                // constant. Downstream checks substitute this receiver into inst.
+                let base_ty = ty.base_ty(db);
+                let receiver = if matches!(base_ty.data(db), TyData::AssocTy(_))
+                    && inst.self_ty(db) == base_ty
+                {
+                    base_ty
+                } else {
+                    ty
+                };
+                return Ok(PathRes::TraitConst(receiver, inst, ident));
             }
             AssocConstSelection::Ambiguous(traits) => {
                 *decided_by_value = true;
@@ -2684,8 +2695,9 @@ fn select_assoc_const_candidate<'db>(
     // In that case, rely on in-scope bounds (`assumptions`) to provide
     // candidates. The list is elaborated so constants inherited through
     // transitive super-trait bounds are visible.
+    let (base_ty, _) = receiver_ty.decompose_ty_app(db);
     let receiver_is_ty_param = matches!(
-        receiver_ty.base_ty(db).data(db),
+        base_ty.data(db),
         TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_)
     );
     if receiver_is_ty_param {
@@ -2693,8 +2705,9 @@ fn select_assoc_const_candidate<'db>(
         let mut matches: IndexSet<TraitInstId<'db>> = IndexSet::default();
         let receiver = Canonicalized::new(db, receiver_ty);
         receiver.with_materialized(db, |cx| {
-            let receiver = cx.query();
-            for &pred in assumptions.list(db) {
+            let match_bound = |cx: &mut MaterializedCx<'_, 'db, TyId<'db>>,
+                               pred: TraitInstId<'db>| {
+                let receiver = cx.query();
                 let snapshot = cx.snapshot();
                 // A `*`-kinded receiver needs a fully applied bound `Self`; a
                 // container-kinded one is compared as the bound states it.
@@ -2705,20 +2718,36 @@ fn select_assoc_const_candidate<'db>(
                 };
 
                 let pred = cx.materialize(pred);
-                if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok()
+                let candidate = if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok()
                     && let Some(pred) = cx.try_extract::<TraitInstId<'db>>(pred)
                     && pred.def(db).const_(db, name).is_some()
                 {
                     // Constants inherited through super-trait bounds are
                     // covered by the elaborated assumption list.
-                    let pred = normalize_from_assumptions(db, pred, scope, assumptions);
-                    matches.insert(pred);
-                }
+                    Some(normalize_from_assumptions(db, pred, scope, assumptions))
+                } else {
+                    None
+                };
 
                 cx.rollback_to(snapshot);
-            }
+                candidate
+            };
+            matches.extend(
+                assumptions
+                    .list(db)
+                    .iter()
+                    .filter_map(|&pred| match_bound(cx, pred)),
+            );
 
-            if let TyData::AssocTy(assoc_ty) = receiver_ty.data(db) {
+            // Applied projections must match the full receiver, just like explicit bounds.
+            let recover = |cx: &mut MaterializedCx<'_, 'db, TyId<'db>>, bound| {
+                if receiver_ty == base_ty {
+                    Some(bound)
+                } else {
+                    match_bound(cx, bound)
+                }
+            };
+            if let TyData::AssocTy(assoc_ty) = base_ty.data(db) {
                 let trait_ = assoc_ty.trait_.def(db);
                 let assoc_name = assoc_ty.name;
                 if let Some(decl) = trait_.assoc_ty(db, assoc_name) {
@@ -2750,7 +2779,7 @@ fn select_assoc_const_candidate<'db>(
                                 let bound_inst =
                                     normalize_from_assumptions(db, bound_inst, scope, assumptions);
                                 if bound_inst.def(db).const_(db, name).is_some() {
-                                    matches.insert(bound_inst);
+                                    matches.extend(recover(cx, bound_inst));
                                 }
                             }
                         }
@@ -2765,10 +2794,10 @@ fn select_assoc_const_candidate<'db>(
                                 .instantiate(db, assoc_ty.trait_.args(db));
                             let bound_inst =
                                 normalize_from_assumptions(db, bound_inst, scope, norm_assumptions);
-                            if bound_inst.self_ty(db) == receiver_ty
+                            if bound_inst.self_ty(db) == base_ty
                                 && bound_inst.def(db).const_(db, name).is_some()
                             {
-                                matches.insert(bound_inst);
+                                matches.extend(recover(cx, bound_inst));
                             }
                         }
                     }
