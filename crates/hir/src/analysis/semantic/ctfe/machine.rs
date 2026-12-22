@@ -2801,15 +2801,42 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .all(|(&s, &l)| ty_embeds(db, s, l, memo))
         }
 
+        type ProjectionKey<'db> = (AdtDef<'db>, Option<Vec<TyId<'db>>>);
+
         fn adt_may_project<'db>(
             db: &'db dyn HirAnalysisDb,
             root: AdtDef<'db>,
-            memo: &mut FxHashMap<AdtDef<'db>, bool>,
+            args: &'db [TyId<'db>],
+            memo: &mut FxHashMap<ProjectionKey<'db>, bool>,
         ) -> bool {
+            use crate::analysis::ty::ty_def::Kind;
+
+            // Only constructor arguments can change which ADT a field applies.
+            // Ordinary arguments can grow indefinitely along a recursive edge.
+            fn key<'db>(
+                db: &'db dyn HirAnalysisDb,
+                adt: AdtDef<'db>,
+                args: &[TyId<'db>],
+            ) -> ProjectionKey<'db> {
+                if args.len() != adt.params(db).len() {
+                    return (adt, None);
+                }
+                let constructors = adt
+                    .params(db)
+                    .iter()
+                    .zip(args)
+                    .filter_map(|(param, &arg)| {
+                        (!matches!(param.kind(db), Kind::Star)).then_some(arg)
+                    })
+                    .collect();
+                (adt, Some(constructors))
+            }
+
             struct References<'db> {
                 db: &'db dyn HirAnalysisDb,
                 may_project: bool,
-                pending: Vec<AdtDef<'db>>,
+                pending: Vec<(AdtDef<'db>, &'db [TyId<'db>], usize)>,
+                depth: usize,
                 seen: FxHashSet<TyId<'db>>,
             }
             impl<'db> TyVisitor<'db> for References<'db> {
@@ -2829,8 +2856,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             self.may_project = true;
                             return;
                         }
-                        if let TyData::TyBase(TyBase::Adt(adt)) = ty.data(self.db) {
-                            self.pending.push(*adt);
+                        let (head, args) = ty.decompose_ty_app(self.db);
+                        if let TyData::TyBase(TyBase::Adt(adt)) = head.data(self.db) {
+                            // Visit the application once, without its partial prefixes.
+                            self.pending.push((*adt, args, self.depth + 1));
+                            for &arg in args {
+                                self.visit_ty(arg);
+                            }
+                            return;
                         }
                         walk_ty(self, ty);
                     }
@@ -2840,25 +2873,39 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             let mut refs = References {
                 db,
                 may_project: false,
-                pending: vec![root],
+                pending: vec![(root, args, 0)],
+                depth: 0,
                 seen: FxHashSet::default(),
             };
             let mut visited = FxHashSet::default();
-            while let Some(adt) = refs.pending.pop() {
-                if !visited.insert(adt) {
+            let root = key(db, root, args);
+            while let Some((adt, cur_args, depth)) = refs.pending.pop() {
+                let current = key(db, adt, cur_args);
+                if visited.contains(&current) {
                     continue;
                 }
-                if let Some(&projects) = memo.get(&adt) {
+                if let Some(&projects) = memo.get(&current) {
                     if projects {
                         memo.insert(root, true);
                         return true;
                     }
                     continue;
                 }
+                // Partially applied constructors can themselves grow recursively.
+                if depth >= MAX_REFLECT_EVIDENCE_DEPTH {
+                    return true;
+                }
+                let fully_applied = current.1.is_some();
+                visited.insert(current);
+                refs.depth = depth;
                 for fields in adt.fields(db) {
                     for field in fields.iter_types(db) {
-                        let ty = field.skip_binder();
-                        refs.visit_ty(*ty);
+                        let ty = if fully_applied {
+                            field.instantiate(db, cur_args)
+                        } else {
+                            *field.skip_binder()
+                        };
+                        refs.visit_ty(ty);
                         if refs.may_project || ty.has_projection(db) {
                             memo.insert(root, true);
                             return true;
@@ -2901,7 +2948,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             expanded_tys: FxHashSet<TyId<'db>>,
             active_ty_depths: FxHashMap<TyId<'db>, usize>,
             active_adt_insts: FxHashMap<AdtDef<'db>, Vec<ActiveAdtInst<'db>>>,
-            project_memo: FxHashMap<AdtDef<'db>, bool>,
+            project_memo: FxHashMap<ProjectionKey<'db>, bool>,
             embed_memo: EmbedMemo<'db>,
             min_blocked_depth: usize,
             projection_epoch: usize,
@@ -3019,7 +3066,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     // Even within one epoch, a sibling field can project differently
                     // for the larger arguments and introduce another ingot.
                     && !active.is_empty()
-                    && !adt_may_project(self.db, *adt, &mut self.project_memo)
+                    && !adt_may_project(self.db, *adt, args, &mut self.project_memo)
                     && let Some(&(depth, _, _)) = active.iter().find(|(_, epoch, ancestor)| {
                         *epoch == projection_epoch
                             && args_embed(self.db, ancestor, args, &mut self.embed_memo)
@@ -5382,6 +5429,23 @@ struct R<T: Trait> {
 }
 const K: TypeKind uses (Reflect) = kind_of(R<A>)
 "#,
+        );
+    }
+
+    #[test]
+    fn reflect_allows_projection_free_hkt_growth() {
+        assert_reflection_budget(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+struct Phantom<T> {}
+struct Container<T> {}
+struct R<F: * -> *, T> {
+    next: *Phantom<R<F, Container<T>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Phantom, u8>)
+"#,
+            200,
+            true,
         );
     }
 
