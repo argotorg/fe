@@ -689,6 +689,32 @@ fn check_pair(_ x: own make_pair(u16)) -> Pair<u16, u8> { x }
     let excess = source.replace("Box<t>", "Box<t, u8>");
     let errors = error_headlines(&mut DriverDataBase::default(), path, &excess);
     assert!(!errors.is_empty());
+
+    let source = r#"
+struct Unit {}
+struct Pair<T, U = u8> { first: T, second: U }
+struct Arr<T, const L: usize> { values: [T; L] }
+const N: usize = 2
+fn make(_ t: Type, _ n: usize) -> Type { Arr<t, N> }
+"#;
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+    for (app, code) in [
+        ("Pair<t, 1>", "3-0013"),
+        ("Pair<t, N>", "3-0013"),
+        ("Pair<t, n>", "8-0000"),
+        ("Arr<t, bool>", "3-0012"),
+        ("Arr<t, true>", "3-0011"),
+        ("Unit<t>", "2-0011"),
+    ] {
+        let invalid = source.replace("Arr<t, N>", app);
+        let errors = error_headlines(&mut DriverDataBase::default(), path, &invalid);
+        assert_eq!(errors.len(), 1, "{app}: {errors:?}");
+        assert!(
+            errors[0].starts_with(&format!("error[{code}]")),
+            "{app}: {errors:?}"
+        );
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

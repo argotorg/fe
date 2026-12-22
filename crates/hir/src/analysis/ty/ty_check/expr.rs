@@ -4735,7 +4735,6 @@ impl<'db> TyChecker<'db> {
         &mut self,
         expr: ExprId,
         path: PathId<'db>,
-        expected: TyId<'db>,
         path_span: crate::span::path::LazyPathSpan<'db>,
         path_expr_span: crate::span::expr::LazyPathExprSpan<'db>,
     ) -> Option<ExprProp<'db>> {
@@ -4746,21 +4745,15 @@ impl<'db> TyChecker<'db> {
         if generic_args.data(self.db).is_empty() {
             return None;
         }
-        let expected_type_kind = expected
-            .fold_with(self.db, &mut self.table)
-            .is_type_val(self.db);
-        let has_local_arg = generic_args.data(self.db).iter().any(|arg| match arg {
-            GenericArg::Type(ty_arg) => ty_arg
-                .ty
-                .to_opt()
-                .and_then(|ty| ty.as_path(self.db))
-                .filter(|p| p.is_bare_ident(self.db))
-                .and_then(|p| p.as_ident(self.db))
-                .is_some_and(|ident| self.env.visible_binding(ident).is_some()),
-            GenericArg::Const(const_arg) => const_arg
-                .value
-                .to_opt()
-                .and_then(|body| {
+        let local_binding = |arg: &GenericArg<'db>| {
+            let ident = match arg {
+                GenericArg::Type(ty_arg) => ty_arg
+                    .ty
+                    .to_opt()
+                    .and_then(|ty| ty.as_path(self.db))
+                    .filter(|p| p.is_bare_ident(self.db))
+                    .and_then(|p| p.as_ident(self.db)),
+                GenericArg::Const(const_arg) => const_arg.value.to_opt().and_then(|body| {
                     let expr_id = body.expr(self.db);
                     match body.exprs(self.db).get(expr_id)?.clone().to_opt()? {
                         Expr::Path(Partial::Present(p)) if p.is_bare_ident(self.db) => {
@@ -4768,11 +4761,17 @@ impl<'db> TyChecker<'db> {
                         }
                         _ => None,
                     }
-                })
-                .is_some_and(|ident| self.env.visible_binding(ident).is_some()),
-            _ => false,
-        });
-        if expected_type_kind.is_none() && !has_local_arg {
+                }),
+                _ => None,
+            }?;
+            self.env.visible_binding(ident)
+        };
+        let bindings: Vec<_> = generic_args
+            .data(self.db)
+            .iter()
+            .map(local_binding)
+            .collect();
+        if bindings.iter().all(Option::is_none) {
             return None;
         }
 
@@ -4790,7 +4789,7 @@ impl<'db> TyChecker<'db> {
             .resolve_path(
                 head_path,
                 false,
-                path_span,
+                path_span.clone(),
                 path_expr_span.clone().into(),
                 BodyPathSite::Expr(self.body(), expr),
                 &lowering_cx,
@@ -4812,8 +4811,10 @@ impl<'db> TyChecker<'db> {
             _ => return None,
         };
         let mut args = Vec::with_capacity(generic_args.data(self.db).len());
-        let mut any_local = false;
-        for arg in generic_args.data(self.db) {
+        let operand_cx = self.operand_lowering_context();
+        for ((arg, arg_span), binding) in
+            crate::analysis::ty::ty_error::path_generic_args(self.db, path, path_span).zip(bindings)
+        {
             let (param_kind, expected_const_ty, next_kind) = match cur_kind {
                 crate::analysis::ty::ty_def::Kind::Abs(pair) => {
                     let (lhs, rhs) = *pair;
@@ -4825,111 +4826,82 @@ impl<'db> TyChecker<'db> {
                 }
                 _ => return None,
             };
-            match arg {
-                GenericArg::Type(ty_arg) => {
-                    if let Some(ident) = ty_arg
-                        .ty
-                        .to_opt()
-                        .and_then(|ty| ty.as_path(self.db))
-                        .filter(|p| p.is_bare_ident(self.db))
-                        .and_then(|p| p.as_ident(self.db))
-                        && let Some(binding) = self.env.visible_binding(ident)
-                    {
-                        let binding_ty = self
-                            .env
-                            .lookup_binding_ty(&binding)
-                            .fold_with(self.db, &mut self.table);
-                        if self.env.binding_is_capture(binding) {
-                            self.env.record_capture(binding, binding_ty);
-                        }
-                        let expected_arg_ty = if let Some(const_ty) = expected_const_ty {
-                            const_ty
-                        } else if let Some(ref k) = param_kind {
-                            TyId::type_of_kind(self.db, k.clone())
-                        } else {
-                            TyId::type_ty(self.db)
-                        };
-                        let _ = self.unify_ty(
-                            (expr, ExprProp::new(binding_ty, false)),
-                            binding_ty,
-                            expected_arg_ty,
-                        );
-                        cur_kind = next_kind;
-                        args.push(TypeConstructArg::Local(binding));
-                        any_local = true;
-                        continue;
-                    }
-                    let lowered = ty_arg.ty.to_opt().map_or_else(
-                        || TyId::invalid(self.db, InvalidCause::ParseError),
-                        |hir_ty| {
-                            crate::analysis::ty::ty_lower::lower_hir_ty(
-                                self.db,
-                                hir_ty,
-                                self.env.scope(),
-                                self.env.assumptions(),
-                            )
-                        },
-                    );
-                    let shape = lowered.runtime_shape(self.db, self.env.assumptions());
-                    if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
-                        self.push_diag(TyDiagCollection::from(
-                            crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
-                                shape,
-                                span: path_expr_span.clone().into(),
-                                ty: lowered,
-                                position: "a `Type` value",
-                            },
-                        ));
-                        return Some(ExprProp::invalid(self.db));
-                    }
-                    cur_kind = next_kind;
-                    args.push(TypeConstructArg::Static(lowered));
+            if let Some(binding) = binding {
+                let binding_ty = self
+                    .env
+                    .lookup_binding_ty(&binding)
+                    .fold_with(self.db, &mut self.table);
+                if self.env.binding_is_capture(binding) {
+                    self.env.record_capture(binding, binding_ty);
                 }
+                let expected_arg_ty = if let Some(const_ty) = expected_const_ty {
+                    const_ty
+                } else if let Some(ref k) = param_kind {
+                    TyId::type_of_kind(self.db, k.clone())
+                } else {
+                    TyId::type_ty(self.db)
+                };
+                let _ = self.unify_ty(
+                    (expr, ExprProp::new(binding_ty, false)),
+                    binding_ty,
+                    expected_arg_ty,
+                );
+                cur_kind = next_kind;
+                args.push(TypeConstructArg::Local(binding));
+                continue;
+            }
+            let lowered = match arg {
+                GenericArg::Type(ty_arg) => crate::analysis::ty::ty_lower::lower_type_arg(
+                    self.db,
+                    ty_arg.ty,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                    &operand_cx,
+                ),
                 GenericArg::Const(const_arg) => {
-                    if let Some(ident) = const_arg.value.to_opt().and_then(|body| {
-                        let expr_id = body.expr(self.db);
-                        match body.exprs(self.db).get(expr_id)?.clone().to_opt()? {
-                            Expr::Path(Partial::Present(p)) if p.is_bare_ident(self.db) => {
-                                p.as_ident(self.db)
-                            }
-                            _ => None,
-                        }
-                    }) && let Some(binding) = self.env.visible_binding(ident)
-                    {
-                        let binding_ty = self
-                            .env
-                            .lookup_binding_ty(&binding)
-                            .fold_with(self.db, &mut self.table);
-                        if self.env.binding_is_capture(binding) {
-                            self.env.record_capture(binding, binding_ty);
-                        }
-                        if let Some(expected_const_ty) = expected_const_ty {
-                            let _ = self.unify_ty(
-                                (expr, ExprProp::new(binding_ty, false)),
-                                binding_ty,
-                                expected_const_ty,
-                            );
-                        }
-                        cur_kind = next_kind;
-                        args.push(TypeConstructArg::Local(binding));
-                        any_local = true;
-                        continue;
-                    }
                     let const_ty = const_arg.value.to_opt().map_or_else(
                         || ConstTyId::invalid(self.db, InvalidCause::ParseError),
                         |body| ConstTyId::from_body(self.db, body, expected_const_ty, None),
                     );
-                    let lowered = TyId::const_ty(self.db, const_ty);
-                    cur_kind = next_kind;
-                    args.push(TypeConstructArg::Static(lowered));
+                    TyId::const_ty(self.db, const_ty)
                 }
                 _ => return None,
+            };
+            let lowered = lowered
+                .check_argument_const(self.db, expected_const_ty, true)
+                .unwrap_or_else(|failure| TyId::invalid(self.db, failure.into_cause()));
+            let cause = lowered.invalid_cause(self.db).or_else(|| {
+                let expected = param_kind?;
+                (!expected.does_match(lowered.kind(self.db))).then_some(
+                    InvalidCause::KindMismatch {
+                        expected: Some(expected),
+                        given: lowered,
+                    },
+                )
+            });
+            if let Some(cause) = cause {
+                let diag = diag_from_invalid_cause(arg_span.into(), &cause)?;
+                self.push_diag(diag);
+                return Some(ExprProp::invalid(self.db));
             }
+            if expected_const_ty.is_none() {
+                let shape = lowered.runtime_shape(self.db, self.env.assumptions());
+                if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+                    self.push_diag(TyDiagCollection::from(
+                        crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                            shape,
+                            span: path_expr_span.clone().into(),
+                            ty: lowered,
+                            position: "a `Type` value",
+                        },
+                    ));
+                    return Some(ExprProp::invalid(self.db));
+                }
+            }
+            cur_kind = next_kind;
+            args.push(TypeConstructArg::Static(lowered));
         }
 
-        if !any_local {
-            return None;
-        }
         // Alias instantiation fills defaults or rejects missing parameters.
         if let TypeConstructor::Alias(alias) = &base {
             let target = alias.alias_to(self.db).instantiate_identity();
@@ -4996,7 +4968,6 @@ impl<'db> TyChecker<'db> {
             && let Some(prop) = self.try_check_dynamic_type_app(
                 expr,
                 path,
-                expected,
                 path_span.clone(),
                 path_expr_span.clone(),
             )
