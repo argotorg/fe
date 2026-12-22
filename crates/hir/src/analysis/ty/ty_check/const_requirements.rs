@@ -1756,6 +1756,7 @@ pub(super) struct TypeRequirementFailure<'db> {
 pub(crate) fn instantiate_constructed_alias<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
+    enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
     args: &[TyId<'db>],
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
@@ -1763,16 +1764,39 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     if args.len() > alias.param_set.explicit_param_count(db) {
         return None;
     }
-    let (ty, args) = alias.instantiate(db, args, &LoweringContext::new(), |_| None);
-    let args = args?;
-    let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, &args);
+    use crate::analysis::ty::generic_defaults::DefaultApplication;
+
+    let owner = alias.alias.into();
+    let mut ty = alias.alias_to(db).instantiate_identity();
+    let mut forms = alias.formed_types(db).to_vec();
+    let mut bounds = collect_constraints(db, owner).instantiate_identity();
+    let lowering = LoweringContext::new();
+    let application = if let Some(enclosing) = enclosing {
+        // These templates still contain the alias's own parameters. The
+        // enclosing substitution must never see the caller's operands.
+        ty = substitute_complete(db, ty, enclosing).ok()?;
+        forms = substitute_complete(db, forms, enclosing).ok()?;
+        bounds = substitute_complete(db, bounds, enclosing).ok()?;
+        DefaultApplication::ConstructedAlias(enclosing)
+    } else {
+        DefaultApplication::StructuralMetadata(&lowering)
+    };
+    let args = alias
+        .param_set
+        .complete_args(db, &[], args, application)
+        .ok()?;
+    let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
+    let ty = substitute_complete(db, ty, &subst).ok()?;
+    let forms = substitute_complete(db, forms, &subst).ok()?;
+    let bounds = substitute_complete(db, bounds, &subst).ok()?;
+    let args = subst.values();
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     (check_goals_wf(db, cx, bounds.list(db)).is_wf()
         // Defaults can carry requirements even when the RHS erases them.
         && args
             .iter()
             .copied()
-            .chain(alias.instantiated_formed_types(db, &args))
+            .chain(forms)
             .all(|form| constructed_type_is_valid(db, form, scope, assumptions)))
     .then_some(ty)
 }
@@ -3061,4 +3085,34 @@ fn written_const_args<'db>(
         }
         _ => Vec::new(),
     }
+}
+
+#[test]
+fn recursive_call_preserves_swapped_alias_operand() {
+    let mut db = crate::test_db::HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "swap.fe".into(),
+        "fn swap<T, U>(_ t: Type, _ done: bool) -> Type {
+            type Pair<X, Y = (U, X)> = (T, X, Y)
+            if done { Pair<t> } else { swap<U, T>(U, true) }
+        }",
+    );
+    let (module, _) = db.top_mod(file);
+    let func = module.all_funcs(&db)[0];
+    let &[t, u] = collect_generic_params(&db, func.into()).params(&db) else {
+        panic!()
+    };
+    let alias = lower_type_alias(&db, module.all_type_aliases(&db)[0]);
+    let swapped = CompleteSubst::for_owner(&db, func.into(), vec![u, t]).unwrap();
+    // In the recursive call, the callee's T has already evaluated to U.
+    let actual = instantiate_constructed_alias(
+        &db,
+        alias,
+        Some(&swapped),
+        &[u],
+        func.scope(),
+        PredicateListId::empty_list(&db),
+    );
+    let default = TyId::tuple_with_elems(&db, &[t, u]);
+    assert_eq!(actual, Some(TyId::tuple_with_elems(&db, &[u, u, default])));
 }

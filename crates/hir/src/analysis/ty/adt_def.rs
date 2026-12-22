@@ -269,6 +269,8 @@ pub(crate) fn ty_contains_compile_time_only<'db>(
     )
 }
 
+const MAX_ADT_REENTRIES: usize = 512;
+const MAX_TOTAL_ADT_REENTRIES: usize = 4096;
 const MAX_ACTIVE_ADT_INSTANTIATIONS: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -279,6 +281,8 @@ enum ScanOutcome {
 
 #[derive(Default)]
 struct CompileTimeScan<'db> {
+    total_reentries: usize,
+    reentries: FxHashMap<AdtDef<'db>, usize>,
     active_tys: FxHashSet<TyId<'db>>,
     active_counts: FxHashMap<AdtDef<'db>, usize>,
     truncated_children: Vec<TyId<'db>>,
@@ -363,11 +367,21 @@ impl<'db> CompileTimeScan<'db> {
                 if args.len() > params.len() {
                     return NotFound { truncated };
                 }
-                // Bound growing projections such as R<T> -> R<Wrap<T>>.
+                // Nested ADTs get fresh local budgets but share the scan-wide limit.
                 let depth = self.active_counts.entry(*adt).or_default();
-                if *depth >= MAX_ACTIVE_ADT_INSTANTIATIONS {
-                    return NotFound { truncated: true };
-                }
+                let prev_reentries = if *depth == 0 {
+                    Some(self.reentries.insert(*adt, 0).unwrap_or(0))
+                } else {
+                    if *depth >= MAX_ACTIVE_ADT_INSTANTIATIONS
+                        || self.reentries.get(adt).copied().unwrap_or(0) >= MAX_ADT_REENTRIES
+                        || self.total_reentries >= MAX_TOTAL_ADT_REENTRIES
+                    {
+                        return NotFound { truncated: true };
+                    }
+                    *self.reentries.entry(*adt).or_default() += 1;
+                    self.total_reentries += 1;
+                    None
+                };
                 *depth += 1;
                 // Keep unapplied parameters symbolic while resolving known fields.
                 let partial;
@@ -391,6 +405,9 @@ impl<'db> CompileTimeScan<'db> {
                         visit(self, field)
                     });
                 *self.active_counts.get_mut(adt).unwrap() -= 1;
+                if let Some(prev_reentries) = prev_reentries {
+                    self.reentries.insert(*adt, prev_reentries);
+                }
                 found
             }
             _ => false,
@@ -741,4 +758,252 @@ fn instantiate_adt_field_shape_in_mode<'db>(
                     .expect("ADT field uses its declaration domain")
             },
         )
+}
+
+#[cfg(test)]
+mod compile_time_scan_tests {
+    use super::*;
+    use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn projected_siblings_reach_last_type_leaf() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut source = String::from(
+            r#"
+trait Project { type Out }
+struct S<T: Project> { value: <T as Project>::Out }
+struct Root { x: u8 }
+impl Project for Root { type Out = (
+"#,
+        );
+        for i in 0..129 {
+            source.push_str(&format!("S<Tag{i}>,"));
+        }
+        source.push_str(") }\n");
+        for i in 0..129 {
+            let out = if i == 128 { "Type" } else { "u8" };
+            source.push_str(&format!(
+                "struct Tag{i} {{ x: u8 }}\nimpl Project for Tag{i} {{ type Out = {out} }}\n"
+            ));
+        }
+        let file = db.new_stand_alone("projected.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let structs = module.all_structs(&db);
+        let [s, root] =
+            [structs[0], structs[1]].map(|item| TyId::adt(&db, AdtRef::Struct(item).as_adt(&db)));
+        assert!(TyId::app(&db, s, root).contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn wide_tuple_reaches_final_type_field() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut source = String::new();
+        for i in 0..260 {
+            source.push_str(&format!("struct A{i} {{ x: u8 }}\n"));
+        }
+        source.push_str("struct Last { x: Type }\n");
+        let file = db.new_stand_alone("wide.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let elems: Vec<_> = module
+            .all_structs(&db)
+            .iter()
+            .map(|&s| TyId::adt(&db, AdtRef::Struct(s).as_adt(&db)))
+            .collect();
+        assert_eq!(elems.len(), 261);
+        assert!(!TyId::tuple_with_elems(&db, &elems[..260]).contains_compile_time_only(&db));
+        assert!(TyId::tuple_with_elems(&db, &elems).contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn finite_growing_projection_chain_reaches_type() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "finite_projection.fe".into(),
+            r#"
+trait Project { type Out }
+struct S<T: Project> { value: <T as Project>::Out }
+struct Wrap<T> { inner: T }
+impl Project for u8 { type Out = S<Wrap<u8>> }
+impl Project for Wrap<u8> { type Out = S<Wrap<Wrap<u8>>> }
+impl Project for Wrap<Wrap<u8>> { type Out = S<Wrap<Wrap<Wrap<u8>>>> }
+impl Project for Wrap<Wrap<Wrap<u8>>> { type Out = S<Wrap<Wrap<Wrap<Wrap<u8>>>>> }
+impl Project for Wrap<Wrap<Wrap<Wrap<u8>>>> { type Out = S<Wrap<Wrap<Wrap<Wrap<Wrap<u8>>>>>> }
+impl Project for Wrap<Wrap<Wrap<Wrap<Wrap<u8>>>>> { type Out = S<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<u8>>>>>>> }
+impl Project for Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<u8>>>>>> { type Out = Type }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let s = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        assert!(TyId::app(&db, s, TyId::u8(&db)).contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn nested_recursive_adts_terminate() {
+        // Six nested ADTs can each keep 64 instantiations on the debug stack.
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut db = HirAnalysisTestDb::default();
+                let file = db.new_stand_alone(
+                    "nested.fe".into(),
+                    "struct A<T> { a: *[A<(T, bool)>; 0], b: *[B<T>; 0] }
+                     struct B<T> { a: *[B<(T, bool)>; 0], b: *[C<T>; 0] }
+                     struct C<T> { a: *[C<(T, bool)>; 0], b: *[D<T>; 0] }
+                     struct D<T> { a: *[D<(T, bool)>; 0], b: *[E<T>; 0] }
+                     struct E<T> { a: *[E<(T, bool)>; 0], b: *[F<T>; 0] }
+                     struct F<T> { a: *[F<(T, bool)>; 0], b: u8 }",
+                );
+                let (module, _) = db.top_mod(file);
+                let a = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+                assert!(!TyId::app(&db, a, TyId::u8(&db)).contains_compile_time_only(&db));
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn branching_recursive_fields_terminate() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "branch.fe".into(),
+            "struct R<T> { a: *[R<(T, bool)>; 0], b: *[R<(T, u8)>; 0] }",
+        );
+        let (module, _) = db.top_mod(file);
+        let r = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        assert!(!TyId::app(&db, r, TyId::u8(&db)).contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn branching_recursive_fields_with_rotating_arguments_terminate() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "rotating.fe".into(),
+            r#"
+struct Root { r: R<u16, u32, u64, u128> }
+struct R<A, B, C, D> {
+    a: *[R<B, C, D, (A, bool)>; 0],
+    b: *[R<B, C, D, (A, u8)>; 0],
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let root = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        let mut scan = CompileTimeScan::default();
+        assert!(matches!(
+            scan.scan_compile_time_only(&db, root, PredicateListId::new(&db, vec![])),
+            ScanOutcome::NotFound { truncated: true }
+        ));
+    }
+
+    #[test]
+    fn finds_compile_time_field_after_rotating_recursion() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "rotating.fe".into(),
+            r#"
+struct Root { r: R<u16, u32, u64, u128>, last: Last }
+struct Last { x: Type }
+struct R<A, B, C, D> {
+    a: *[R<B, C, D, (A, bool)>; 0],
+    b: *[R<B, C, D, (A, u8)>; 0],
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let root = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        assert!(root.contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn branching_mutually_recursive_fields_terminate() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "mutual.fe".into(),
+            r#"
+struct A<T> { a: *[B<(T, bool)>; 0], b: *[B<(T, u8)>; 0] }
+struct B<U> { next: *[A<U>; 0] }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let a = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        assert!(!TyId::app(&db, a, TyId::u8(&db)).contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn branching_recursion_preserves_other_adt_reentry() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "siblings.fe".into(),
+            r#"
+struct R<T> { a: *[R<(T, bool)>; 0], b: *[R<(T, u8)>; 0] }
+trait Project { type Out }
+impl Project for u8 { type Out = u8 }
+impl Project for bool { type Out = Type }
+struct S<T: Project> { value: <T as Project>::Out, next: *[S<bool>; 0] }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let structs = module.all_structs(&db);
+        let [r, s] = [structs[0], structs[1]].map(|item| {
+            let adt = TyId::adt(&db, AdtRef::Struct(item).as_adt(&db));
+            TyId::app(&db, adt, TyId::u8(&db))
+        });
+        assert!(TyId::tuple_with_elems(&db, &[r, s]).contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn branching_recursion_preserves_other_adt_reentry_inside_outer() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "outer.fe".into(),
+            r#"
+struct R<T> { a: *[R<(T, bool)>; 0], b: *[R<(T, u8)>; 0] }
+trait Project { type Out }
+impl Project for u8 { type Out = u8 }
+impl Project for bool { type Out = Type }
+struct S<T: Project> { value: <T as Project>::Out, next: *[S<bool>; 0] }
+struct Outer { r: R<u8>, s: S<u8> }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let outer = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[2]).as_adt(&db));
+        assert!(outer.contains_compile_time_only(&db));
+    }
+
+    #[test]
+    fn same_adt_siblings_preserve_recursive_projection() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut source = String::from(
+            r#"
+trait Project { type Out }
+impl Project for u8 { type Out = u8 }
+impl Project for bool { type Out = Type }
+struct S<T: Project, U: Project> { value: <T as Project>::Out, next: *[S<U, U>; 0] }
+"#,
+        );
+        for i in 0..130 {
+            source.push_str(&format!(
+                "struct Tag{i} {{ x: u8 }}\nimpl Project for Tag{i} {{ type Out = u8 }}\n"
+            ));
+        }
+        let file = db.new_stand_alone("same_adt.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let structs = module.all_structs(&db);
+        let s = TyId::adt(&db, AdtRef::Struct(structs[0]).as_adt(&db));
+        let partial = TyId::app(&db, s, TyId::u8(&db));
+        let mut elems: Vec<_> = structs[1..]
+            .iter()
+            .map(|&tag| {
+                TyId::app(
+                    &db,
+                    partial,
+                    TyId::adt(&db, AdtRef::Struct(tag).as_adt(&db)),
+                )
+            })
+            .collect();
+        assert!(!TyId::tuple_with_elems(&db, &elems).contains_compile_time_only(&db));
+        elems.push(TyId::app(&db, partial, TyId::bool(&db)));
+        assert!(TyId::tuple_with_elems(&db, &elems).contains_compile_time_only(&db));
+    }
 }

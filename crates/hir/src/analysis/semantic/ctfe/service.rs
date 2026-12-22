@@ -43,8 +43,8 @@ use super::{
         sem_const_dependency,
     },
     outcome::{
-        BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome, EvalResult,
-        EvalStop,
+        BlockedFrame, BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome,
+        EvalResult, EvalStop,
     },
     request::{
         ConstComputationId, ConstDesc, ConstEntry, ConstRepr, TermCallFrame, TermProvenance,
@@ -243,7 +243,7 @@ pub fn describe_const_computation<'db>(
     let mut cx = ForceContext::new(config);
     // Admission applies even when explicit inputs prevent whole-term extraction.
     let admission = match computation.entry(db) {
-        ConstEntry::Resolved(key) => admit_term_graph(db, key, &config).map(|ok| ok.then_some(key)),
+        ConstEntry::Resolved(key) => admit_term_graph(db, key, &config, &[]).map(|ok| ok.then_some(key)),
         ConstEntry::Associated(_) | ConstEntry::Inherent(_) => Ok(None),
     };
     let extracted = match admission {
@@ -309,10 +309,18 @@ pub fn describe_const_computation<'db>(
         }
         // Concrete execution takes precedence for closed faults and untaken branches.
         // A generic operand can block it before it reaches a rejected call.
-        EvalOutcome::Blocked(_) => match admission {
-            Err(error) => EvalOutcome::Failed(EvalFailure::Ctfe(error)),
-            Ok(_) => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
-        },
+        EvalOutcome::Blocked(info) => {
+            if let Err(error) = admission {
+                let Some(root) = info.frontier.last() else {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+                };
+                // Only the unexecuted suffix can still reach a rejected call.
+                if let Err(error) = admit_term_graph(db, root.key, &config, &info.frontier) {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+                }
+            }
+            EvalOutcome::Ready(ConstDesc::deferred(db, computation))
+        }
         EvalOutcome::Failed(failure) => EvalOutcome::Failed(failure),
     }
 }
@@ -438,6 +446,7 @@ fn admit_term_graph<'db>(
     db: &'db dyn HirAnalysisDb,
     root: SemanticInstanceKey<'db>,
     config: &CtfeConfig,
+    frontier: &[BlockedFrame<'db>],
 ) -> Result<bool, CtfeError<'db>> {
     let depth_limit = config.recursion_limit;
     let work_limit = config.step_limit.min(TERM_WORK_LIMIT);
@@ -445,11 +454,13 @@ fn admit_term_graph<'db>(
     if depth_limit == 0 || work_limit == 0 {
         return Ok(false);
     }
-    let mut pending = vec![(root, origin, 0)];
+    let mut pending = vec![(root, origin, 0, frontier)];
     let mut seen = FxHashSet::default();
-    seen.insert(root);
+    if frontier.is_empty() {
+        seen.insert(root);
+    }
     let mut admitted = true;
-    while let Some((key, origin, depth)) = pending.pop() {
+    while let Some((key, origin, depth, frontier)) = pending.pop() {
         let owner = key.owner(db);
         if let BodyOwner::Func(func, mode) = owner {
             match config.profile.admit_func(db, func, mode) {
@@ -500,10 +511,15 @@ fn admit_term_graph<'db>(
                 diagnostic,
             });
         }
-        let mut blocks = vec![0];
+        let (start, skip, mut nested) = match frontier.split_last() {
+            Some((frame, rest)) => (frame.block, frame.statement, rest),
+            None => (0, 0, &[][..]),
+        };
+        // A back edge must revisit the entire block, including its prefix.
+        let mut blocks = vec![(start, skip)];
         let mut visited = FxHashSet::default();
-        while let Some(index) = blocks.pop() {
-            if !visited.insert(index) {
+        while let Some((index, skip)) = blocks.pop() {
+            if skip == 0 && !visited.insert(index) {
                 continue;
             }
             let Some(block) = body.blocks.get(index) else {
@@ -512,7 +528,10 @@ fn admit_term_graph<'db>(
             // Expression IDs are local to a body. Report nested rejections
             // at the call in the root computation.
             let root_origin = |site| if key == root { site } else { origin };
-            for stmt in &block.stmts {
+            for stmt in block.stmts.iter().skip(skip) {
+                // Only the statement where execution stopped can resume a
+                // partially executed callee. Later calls start at entry.
+                let callee_frontier = std::mem::take(&mut nested);
                 if let SStmtKind::Assign { expr, .. } = &stmt.kind {
                     let (child, origin) = match expr {
                         SExpr::Call { callee, .. } => (callee.key, root_origin(stmt.origin)),
@@ -528,6 +547,13 @@ fn admit_term_graph<'db>(
                         }
                         _ => continue,
                     };
+                    if callee_frontier
+                        .last()
+                        .is_some_and(|frame| frame.key == child)
+                    {
+                        pending.push((child, origin, depth + 1, callee_frontier));
+                        continue;
+                    }
                     if seen.contains(&child) {
                         continue;
                     }
@@ -537,12 +563,12 @@ fn admit_term_graph<'db>(
                         admitted = false;
                     } else {
                         seen.insert(child);
-                        pending.push((child, origin, depth + 1));
+                        pending.push((child, origin, depth + 1, &[]));
                     }
                 }
             }
             if let Some(next) = known_successor(db, &block.stmts, &block.terminator.kind) {
-                blocks.push(next);
+                blocks.push((next, 0));
                 continue;
             }
             blocks.extend(
@@ -551,7 +577,7 @@ fn admit_term_graph<'db>(
                     .kind
                     .successors()
                     .into_iter()
-                    .map(|b| b.index()),
+                    .map(|b| (b.index(), 0)),
             );
         }
     }

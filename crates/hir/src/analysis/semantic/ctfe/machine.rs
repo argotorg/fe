@@ -56,7 +56,7 @@ use crate::{
 };
 
 use super::{
-    outcome::{EvalResult, EvalStop, FoldAttempt, FoldMissReason},
+    outcome::{BlockedFrame, EvalResult, EvalStop, FoldAttempt, FoldMissReason},
     request::VerifiedConstValueId,
     service::force_const_term_value_with_steps,
 };
@@ -427,6 +427,7 @@ struct CtfeFrame<'db, 'body> {
     body: &'body SemanticBody<'db>,
     locals: Vec<CtfeSlot<'db>>,
     current: usize,
+    statement: usize,
     /// A projection frame that yielded and waits for its caller to end the
     /// session; `current` is the slide's first block.
     suspended: bool,
@@ -443,6 +444,7 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
             body,
             locals,
             current: 0,
+            statement: 0,
             suspended: false,
             finished: false,
             sessions: FxHashMap::default(),
@@ -1126,12 +1128,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .iter()
             .filter(|frame| !frame.suspended && !frame.finished)
             .map(|frame| {
-                frame
-                    .body
-                    .owner
-                    .key(self.db)
-                    .instantiate_typed_body(self.db)
+                let key = frame.body.owner.key(self.db);
+                key.instantiate_typed_body(self.db)
                     .assumptions()
+                    .merge(self.db, key.impl_env(self.db).assumptions(self.db))
             })
             .reduce(|a, b| a.merge(self.db, b))
             .unwrap_or_else(|| PredicateListId::empty_list(self.db))
@@ -1470,7 +1470,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let frame_idx = self.frames.len();
         self.frames.push(CtfeFrame::new(body, locals));
-        let result = self.run_frame(frame_idx).and_then(|value| {
+        let mut result = self.run_frame(frame_idx).and_then(|value| {
             // A projection's frame outlives the call: its caller's `end`
             // runs the slide, and the yield may name the frame's locals.
             if self.frames[frame_idx].suspended {
@@ -1504,6 +1504,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Ok(value)
             }
         });
+        if let Err(EvalStop::Blocked(info)) = &mut result {
+            let frame = &self.frames[frame_idx];
+            info.frontier.push(BlockedFrame {
+                key: instance.key(self.db),
+                block: frame.current,
+                statement: frame.statement,
+            });
+        }
         if !(result.is_ok() && self.frames[frame_idx].suspended) {
             self.frames.truncate(frame_idx);
         }
@@ -1657,9 +1665,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     fn run_frame(&mut self, frame_idx: usize) -> EvalResult<'db, CtfeValue<'db>> {
         loop {
             let block = self.frames[frame_idx].body.blocks[self.frames[frame_idx].current].clone();
+            self.frames[frame_idx].statement = 0;
             for stmt in block.stmts {
                 self.bump(stmt.origin)?;
                 self.exec_stmt(frame_idx, stmt)?;
+                self.frames[frame_idx].statement += 1;
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
@@ -3370,6 +3380,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     TypeConstructor::Alias(alias) => instantiate_constructed_alias(
                         self.db,
                         &alias,
+                        key.subst(self.db).mapping(self.db).as_ref(),
                         &operands,
                         scope,
                         assumptions,

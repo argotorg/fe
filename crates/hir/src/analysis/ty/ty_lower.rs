@@ -1319,6 +1319,10 @@ impl<'db> TyAlias<'db> {
         Binder::bind(self.alias.into(), self.template.rhs(db))
     }
 
+    pub(crate) fn formed_types(&self, db: &'db dyn HirAnalysisDb) -> &'db [TyId<'db>] {
+        self.template.formed_types(db)
+    }
+
     pub(crate) fn instantiated_formed_types(
         &self,
         db: &'db dyn HirAnalysisDb,

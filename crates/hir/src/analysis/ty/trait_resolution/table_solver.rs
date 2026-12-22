@@ -329,8 +329,11 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
                 };
                 let folded_eval = TypeEvalId::new(db, data, kind);
                 if self.resolve_impls
-                    && let Some(reduced) =
-                        crate::analysis::ty::normalize::eval_type_eval(db, folded_eval)
+                    && let Some(reduced) = crate::analysis::ty::normalize::eval_type_eval(
+                        db,
+                        folded_eval,
+                        self.assumptions,
+                    )
                 {
                     return self.fold_ty(db, reduced);
                 }

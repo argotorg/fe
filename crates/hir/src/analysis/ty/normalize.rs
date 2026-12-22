@@ -585,7 +585,7 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                 };
                 let folded_eval = TypeEvalId::new(db, data, kind);
                 if self.resolve_impls
-                    && let Some(reduced) = eval_type_eval(db, folded_eval)
+                    && let Some(reduced) = eval_type_eval(db, folded_eval, self.assumptions)
                 {
                     if let Some(state) = &mut self.state {
                         state.work += 1;
@@ -955,6 +955,7 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
 pub(crate) fn eval_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     eval: super::ty_def::TypeEvalId<'db>,
+    assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
     use super::const_ty::{UnevaluatedConstPolicy, invalid_cause_from_eval_failure};
     use super::ty_check::BodyOwner;
@@ -1021,7 +1022,7 @@ pub(crate) fn eval_type_eval<'db>(
                 owner,
                 subst,
                 EffectProviderSubst::empty(db),
-                ImplEnv::empty(db, func.scope()),
+                ImplEnv::new(db, func.scope(), assumptions, vec![]),
                 EvidenceList::none(db),
             );
             let expected_ty = TyId::type_of_kind(db, eval.kind(db).clone());
@@ -1081,6 +1082,7 @@ fn eval_type_eval_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: super::ty_def::TypeEvalId<'db>,
+    _: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
     Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
 }

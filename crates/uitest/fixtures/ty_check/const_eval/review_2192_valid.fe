@@ -60,3 +60,40 @@ fn infer_leaf<T, const N: usize>(_ a: [u8; N], _ x: own wrap<T, N>()) {}
 fn infer_after_length(_ a: [u8; 0], _ x: own Leaf<u8>) {
     infer_leaf(a, x)
 }
+
+struct R<T> {
+    a: *[R<(T, bool)>; 0],
+    b: *[R<(T, u8)>; 0],
+}
+
+fn computed<const N: usize>() -> usize {
+    let one: usize = 1
+    if one == 1 { N } else { unsafe { host() } }
+}
+
+fn deferred<const N: usize>(_ x: [u8; computed<N>()]) {}
+fn specialized(_ x: [u8; 3]) { deferred<3>(x) }
+
+fn make<T>(_ t: Type) -> Type {
+    type A<U> = (T, U)
+    A<t>
+}
+
+fn make_default<T>(_ t: Type) -> Type {
+    type A<U, V = T> = (V, U)
+    A<t>
+}
+
+fn local_alias(_ x: own make<u32>(u8)) -> (u32, u8) { x }
+fn local_default(_ x: own make_default<u32>(u8)) -> (u32, u8) { x }
+
+struct Restricted<T: Allowed> {
+    value: T,
+}
+
+fn build(_ t: Type, _ b: bool) -> Type {
+    if b { Restricted<t> } else { u8 }
+}
+
+type Out<T: Allowed, const B: bool> = build(T, B)
+fn bounded<T: Allowed>(_ x: own Out<T, true>) -> Restricted<T> { x }
