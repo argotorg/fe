@@ -838,6 +838,14 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                             idx,
                         }) as _);
                     }
+                    ResolvedEffectKey::AmbiguousRow(candidates) => {
+                        diags.push(Box::new(BodyDiag::AmbiguousEffectRow {
+                            owner: EffectParamOwner::Contract(contract),
+                            key: key_ty,
+                            idx,
+                            candidates,
+                        }) as _);
+                    }
                     ResolvedEffectKey::Invalid | ResolvedEffectKey::Other => {
                         diags.extend(
                             ty_check::invalid_effect_key_diags(

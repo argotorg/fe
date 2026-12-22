@@ -39,7 +39,7 @@ use crate::analysis::{
         corelib::resolve_lib_type_path,
         drop_glue::implements_drop,
         effects::{
-            EffectKeyKind,
+            EffectForwarder, EffectKeyKind,
             elaborate::{build_pattern_from_requirement_decl, seed_forwarder_from_requirement},
             model::EffectRequirementDecl,
             rows::{RowComponent, RowComponentRequirement, expand_rows},
@@ -1915,6 +1915,7 @@ impl<'db> TyChecker<'db> {
     fn seed_func_effect_witnesses(&mut self, func: Func<'db>, mode: Option<BorrowKind>) {
         let assumptions = self.env.base_assumptions();
         let site = EffectParamSite::Func(func, mode);
+        let mut forwarders: Vec<EffectForwarder<'db, ProvidedEffect<'db>>> = Vec::new();
 
         for binding in func.effect_requirements(self.db, mode) {
             if !matches!(
@@ -1942,15 +1943,11 @@ impl<'db> TyChecker<'db> {
                 && let Some(forwarder) =
                     seed_forwarder_from_requirement(self, &req, provided, func.scope(), assumptions)
             {
-                self.env.effect_env_mut().insert_forwarder(
-                    self.db,
-                    forwarder,
-                    func.scope(),
-                    assumptions,
-                );
+                forwarders.push(forwarder);
             }
         }
 
+        let declared_len = forwarders.len();
         for component in self.env.row_components().to_vec() {
             let local_binding = LocalBinding::effect_param(&component);
             let provided = ProvidedEffect {
@@ -1963,13 +1960,26 @@ impl<'db> TyChecker<'db> {
                 && let Some(forwarder) =
                     seed_forwarder_from_requirement(self, &req, provided, func.scope(), assumptions)
             {
-                self.env.effect_env_mut().insert_forwarder(
-                    self.db,
-                    forwarder,
-                    func.scope(),
-                    assumptions,
-                );
+                if let Some(existing) = forwarders[declared_len..]
+                    .iter_mut()
+                    .find(|existing| existing.key == forwarder.key)
+                {
+                    if !existing.provider.is_mut && forwarder.provider.is_mut {
+                        *existing = forwarder;
+                    }
+                } else {
+                    forwarders.push(forwarder);
+                }
             }
+        }
+
+        for forwarder in forwarders {
+            self.env.effect_env_mut().insert_forwarder(
+                self.db,
+                forwarder,
+                func.scope(),
+                assumptions,
+            );
         }
     }
 

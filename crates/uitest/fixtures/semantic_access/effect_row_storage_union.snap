@@ -1,0 +1,34 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/effect_row_storage_union.fe
+---
+error[16-0001]: access conflict in `fn distinct_storage_bindings_alias`
+   ┌─ effect_row_storage_union.fe:87:17
+   │
+86 │             with (T1 = mut *p, T2 = mut *p) {
+   │                        ------       ------ `b` is provided here
+   │                        │
+   │                        `a` is provided here
+87 │                 alias_traits()
+   │                 ^^^^^^^^^^^^^^ the effects `a` and `b` of `alias_traits` reach one place, and `a` is `mut`
+
+error[16-0001]: access conflict in `fn partial_storage_alias`
+    ┌─ effect_row_storage_union.fe:105:17
+    │
+104 │             with (Counter = mut *p, u256 = mut (*p).n) {
+    │                             ------         ---------- `n` is provided here
+    │                             │
+    │                             `c` is provided here
+105 │                 both_mut()
+    │                 ^^^^^^^^^^ the effects `c` and `n` of `both_mut` reach one place, and both are `mut`
+
+error[16-0001]: access conflict in `fn distinct_storage_pointers_alias`
+    ┌─ effect_row_storage_union.fe:128:17
+    │
+127 │             with (mut *p1, mut *p2) {
+    │                   -------  ------- `o` is provided here
+    │                   │
+    │                   `c` is provided here
+128 │                 two_types()
+    │                 ^^^^^^^^^^^ the effects `c` and `o` of `two_types` reach one place, and both are `mut`

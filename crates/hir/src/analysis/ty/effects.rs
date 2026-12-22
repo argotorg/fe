@@ -11,7 +11,10 @@ use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::normalize::normalize_from_assumptions;
 use crate::analysis::ty::subst::substitute_complete;
 use crate::analysis::ty::trait_def::TraitInstId;
-use crate::analysis::ty::trait_resolution::{PredicateListId, constraint::resolve_assoc_item_path};
+use crate::analysis::ty::trait_resolution::{
+    PredicateListId,
+    constraint::{AssocItemPathRes, resolve_assoc_item_path},
+};
 use crate::analysis::ty::ty_check::Callable;
 use crate::analysis::ty::ty_def::TyId;
 use crate::analysis::ty::ty_lower::{
@@ -51,6 +54,7 @@ pub(crate) enum ResolvedEffectKey<'db> {
     Type(TypeKeySchema<'db>),
     Trait(TraitKeySchema<'db>),
     Row(rows::RowKey<'db>),
+    AmbiguousRow(Vec<TraitInstId<'db>>),
     Invalid,
     Other,
 }
@@ -74,7 +78,9 @@ impl<'db> ResolvedEffectKey<'db> {
         match self {
             Self::Type(schema) => (EffectKeyKind::Type, Some(schema.carrier), None),
             Self::Trait(schema) => (EffectKeyKind::Trait, None, Some(schema.into_trait_inst(db))),
-            Self::Row(_) | Self::Invalid | Self::Other => (EffectKeyKind::Other, None, None),
+            Self::Row(_) | Self::AmbiguousRow(_) | Self::Invalid | Self::Other => {
+                (EffectKeyKind::Other, None, None)
+            }
         }
     }
 
@@ -87,7 +93,7 @@ impl<'db> ResolvedEffectKey<'db> {
             Self::Type(schema) => EffectRequirementKey::Type(schema.carrier),
             Self::Trait(schema) => EffectRequirementKey::Trait(schema.into_trait_inst(db)),
             Self::Row(row) => EffectRequirementKey::Row(row),
-            Self::Invalid | Self::Other => EffectRequirementKey::Other,
+            Self::AmbiguousRow(_) | Self::Invalid | Self::Other => EffectRequirementKey::Other,
         }
     }
 }
@@ -198,16 +204,22 @@ pub(crate) fn lower_effect_key_schema<'db>(
             let schema = TraitKeySchema::from_canonical_trait_binding(db, trait_inst);
             ResolvedEffectKey::Trait(schema)
         }
-        _ => resolve_assoc_item_path(db, key_path, scope, assumptions, |trait_def, name| {
-            trait_def
-                .rows(db)
-                .iter()
-                .position(|row| row.name.to_opt() == Some(name))
-        })
-        // A row is its trait instance's, whatever the bound says of the
-        // instance's associated types.
-        .map_or(ResolvedEffectKey::Other, |(inst, row)| {
-            ResolvedEffectKey::Row(rows::RowKey {
+        _ => match resolve_assoc_item_path(
+            db,
+            key_path,
+            scope,
+            assumptions,
+            lowering_cx,
+            |trait_def, name| {
+                trait_def
+                    .rows(db)
+                    .iter()
+                    .position(|row| row.name.to_opt() == Some(name))
+            },
+        ) {
+            // A row is its trait instance's, whatever the bound says of the
+            // instance's associated types.
+            AssocItemPathRes::Found(inst, row) => ResolvedEffectKey::Row(rows::RowKey {
                 inst: TraitInstId::new(
                     db,
                     inst.def(db),
@@ -216,8 +228,10 @@ pub(crate) fn lower_effect_key_schema<'db>(
                     ModeMarker::None,
                 ),
                 row: row as u16,
-            })
-        }),
+            }),
+            AssocItemPathRes::Ambiguous(candidates) => ResolvedEffectKey::AmbiguousRow(candidates),
+            AssocItemPathRes::NotFound => ResolvedEffectKey::Other,
+        },
     }
 }
 

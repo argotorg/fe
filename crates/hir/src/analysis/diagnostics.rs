@@ -3522,6 +3522,50 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
 
+            Self::AmbiguousEffectRow {
+                owner,
+                key,
+                idx,
+                candidates,
+            } => {
+                let key_str = key.pretty_print(db);
+                let span = owner.effect_param_ty_span(db, *idx).resolve(db);
+                let key_path = key.as_path(db);
+                let row_name = key_path
+                    .and_then(|path| path.ident(db).to_opt())
+                    .map_or("E", |ident| ident.data(db));
+                let target_name = key_path.and_then(|path| path.parent(db)).map(|parent| {
+                    let text = parent.pretty_print(db);
+                    text.strip_suffix("::").unwrap_or(&text).to_string()
+                });
+                let notes = candidates
+                    .iter()
+                    .map(|inst| {
+                        let self_name = target_name
+                            .clone()
+                            .unwrap_or_else(|| inst.self_ty(db).pretty_print(db).to_string());
+                        format!(
+                            "help: qualify the row as `<{} as {}>::{}`",
+                            self_name,
+                            inst.pretty_print(db, false),
+                            row_name
+                        )
+                    })
+                    .collect();
+
+                CompleteDiagnostic {
+                    severity,
+                    message: "ambiguous effect row".to_string(),
+                    sub_diagnostics: vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: format!("multiple bounds define the effect row `{key_str}`"),
+                        span,
+                    }],
+                    notes,
+                    error_code,
+                }
+            }
+
             Self::ContractRootEffectTraitNotImplemented {
                 owner,
                 idx,
