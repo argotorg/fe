@@ -318,6 +318,11 @@ pub enum Command {
         backend: Option<BuildBackend>,
         #[command(flatten)]
         optimize: OptimizeArgs,
+        /// Expected executions per deployment for EVM gas and code size decisions.
+        /// Use 0 to favor size or max to favor runtime gas. Defaults to -O 2
+        /// when supplied without an optimization level on a source build.
+        #[arg(long, value_name = "RUNS|max")]
+        optimize_runs: Option<codegen::RunsTarget>,
         /// Output directory for artifacts.
         #[arg(long)]
         out_dir: Option<Utf8PathBuf>,
@@ -852,6 +857,7 @@ pub fn run(opts: &Options) {
             contract,
             backend,
             optimize,
+            optimize_runs,
             out_dir,
             profile,
             emit,
@@ -882,6 +888,7 @@ pub fn run(opts: &Options) {
                     metadata_path,
                     contract.as_deref(),
                     optimize.as_deref(),
+                    *optimize_runs,
                     &emit,
                     out_dir.as_ref(),
                     profile,
@@ -889,20 +896,21 @@ pub fn run(opts: &Options) {
                 );
                 return;
             }
-            let opt_level = match effective_opt_level(optimize.as_deref()) {
-                Ok(level) => level,
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    std::process::exit(1);
-                }
-            };
+            let optimization =
+                match build::optimization_settings(backend, optimize.as_deref(), *optimize_runs) {
+                    Ok(level) => level,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                };
             build(
                 path,
                 ingot.as_deref(),
                 *standalone,
                 contract.as_deref(),
                 backend,
-                opt_level,
+                optimization,
                 &emit,
                 NativeLink {
                     paths: link,
