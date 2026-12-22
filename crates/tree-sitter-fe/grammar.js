@@ -1086,7 +1086,11 @@ module.exports = grammar({
 
     paren_type_root: $ => seq('(', $._type, ')'),
 
-    call_type: $ => seq($.path_type, $.call_arg_list, optional($.generic_arg_list)),
+    call_type: $ => seq(
+      choice($.path_type, $.qualified_path_type),
+      $.call_arg_list,
+      optional($.generic_arg_list),
+    ),
 
     record_expression: $ => prec.dynamic(-1, prec(-1, seq(
       field('type', choice($.path, $.scoped_path)),
@@ -1520,7 +1524,7 @@ module.exports = grammar({
       // Match path_type precedence so ((a, b), _) can still reduce as a pattern.
       prec(PREC.PATH + 5, $.path),
       $.scoped_path,
-      $.qualified_path_type,
+      prec.left($.qualified_path_type),
     ),
 
     path_tuple_pattern: $ => prec(2, seq(

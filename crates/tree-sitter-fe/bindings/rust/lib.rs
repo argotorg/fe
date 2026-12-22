@@ -22,6 +22,25 @@ mod tests {
     }
 
     #[test]
+    fn trait_qualified_call_types() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        for source in [
+            "fn f(_ x: <S as Make>::choose(0)) {}",
+            "fn g() { (<S as Make>::choose(0))::new() }",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let parsed = root.to_sexp();
+            assert!(!root.has_error(), "{source}: {parsed}");
+            assert!(
+                parsed.contains("(call_type (qualified_path_type "),
+                "{source}: {parsed}"
+            );
+        }
+    }
+
+    #[test]
     fn callable_family_arguments_in_expression_paths() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();
