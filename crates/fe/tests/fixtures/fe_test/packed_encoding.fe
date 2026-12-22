@@ -7,9 +7,10 @@
 //   cast keccak <bytes>                                 # digests
 // The fixture is not its own oracle.
 
-use std::evm::crypto
+use std::evm::{CallData, Evm, ReturnData, crypto}
+use std::abi::sol::decode_bytes_view
 use std::evm::packed::{EncodePacked, Packed, encode_packed, keccak_packed}
-use std::abi::{Bytes4, FixedBytes, bytes_from_words_prefix}
+use std::abi::{Bytes4, BytesView, FixedBytes, bytes_from_words_prefix}
 
 // A view excludes spare capacity, survives unaligned appends and growth,
 // and the terminal ownership transfer keeps the exact payload.
@@ -197,10 +198,72 @@ fn fifty_bytes() -> Bytes {
 #[test]
 fn test_dynamic_bytes_between_scalars() {
     assert!(keccak_packed((0xaa as u8, fifty_bytes(), 0xbbcc as u16)) == DYN_BYTES_DIGEST)
-    // A view packs identically to the owning Bytes.
-    assert!(keccak_packed((0xaa as u8, fifty_bytes(), 0xbbcc as u16)) == DYN_BYTES_DIGEST)
     // Zero-length case.
     assert!(keccak_packed((0xaa as u8, Bytes::empty(), 0xbbcc as u16)) == DYN_EMPTY_DIGEST)
+}
+
+msg PackedViewMsg {
+    #[selector = 0x01]
+    Check { payload: Bytes } -> u256,
+}
+
+pub contract PackedViewReceiver {
+    recv PackedViewMsg {
+        Check { ref payload } -> u256 {
+            let bytes = decode_bytes_view(CallData::with_base(4))
+            assert!(bytes.start() + 4 == payload.start())
+            let empty = bytes.slice(offset: bytes.len(), len: 0)
+            assert!(
+                keccak_packed((0xaa as u8, empty, 0xbbcc as u16)) == DYN_EMPTY_DIGEST,
+            )
+
+            let blank = empty.pack_into(Packed::with_capacity(bytes: 0))
+            assert!(blank.len() == 0)
+
+            // Start unaligned, span a word boundary, and grow a nonempty builder.
+            let middle = bytes.slice(offset: 1, len: 33)
+            let framed = encode_packed((0xaa as u8, middle, 0xbbcc as u16))
+            // 0xaa ++ bytes 0x01..=0x21 ++ 0xbbcc
+            assert!(
+                framed.keccak256()
+                    == 0xcfe8a52da654264ec1312d05a8a96e893859b7dc76cd4b93a8d8f60c0db32a29,
+            )
+
+            var builder = Packed::with_capacity(bytes: 1)
+            builder.u8(0xaa)
+            let packed = middle.pack_into(builder)
+            assert!(packed.len() == 34)
+            assert!(packed.span().byte_at(0) == 0xaa)
+            assert!(packed.span().byte_at(1) == 1)
+            assert!(packed.span().byte_at(33) == 33)
+            // A view of a view uses offsets relative to its parent.
+            let nested = BytesView::new(input: bytes, start: 1, len: 33)
+            assert!(packed.keccak256() == keccak_packed((0xaa as u8, nested)))
+
+            keccak_packed((0xaa as u8, bytes, 0xbbcc as u16))
+        }
+    }
+}
+
+#[test]
+fn test_dynamic_bytes_view_between_scalars() uses (evm: mut Evm) {
+    let receiver = evm.create2<PackedViewReceiver>(value: Wei::zero(), args: (), salt: 0)
+    assert!(receiver.word() != 0)
+    let result: u256 = evm
+        .call(
+            addr: receiver,
+            gas: 1000000,
+            value: Wei::zero(),
+            message: PackedViewMsg::Check { payload: fifty_bytes() },
+        )
+    assert!(result == DYN_BYTES_DIGEST)
+
+    let returned = BytesView::new(input: ReturnData::new(), start: 0, len: 32)
+    var builder = Packed::new()
+    builder.append_view(returned)
+    assert!(builder.keccak256() == keccak_packed(result))
+    let empty = BytesView::new(input: ReturnData::with_base(33), start: 0, len: 0)
+    assert!(encode_packed(empty).len() == 0)
 }
 
 // abi.encodePacked(uint8(0x11), WETH, MIXED_U256)

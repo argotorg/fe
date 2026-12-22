@@ -3,8 +3,9 @@
 ///
 /// Values are concatenated big-endian with no padding and no length
 /// prefixes: a `u16` contributes exactly 2 bytes, an `Address` exactly
-/// 20, dynamic `Bytes` exactly `len()` payload bytes. This is the
-/// encoding behind CREATE2 salts (`keccak256(token0 ++ token1)`),
+/// 20. Owned `Bytes` and borrowed `BytesView` both contribute exactly
+/// `len()` payload bytes. This is the encoding behind CREATE2 salts
+/// (`keccak256(token0 ++ token1)`),
 /// EIP-712 / EIP-191 digests
 /// (`keccak256(0x19 ++ 0x01 ++ domain_separator ++ struct_hash)`), and
 /// most ad-hoc byte blobs a contract needs to hash.
@@ -43,6 +44,8 @@
 ///   values and Solidity's `bytes`).
 /// - No decoding counterpart: packed encoding is not self-describing,
 ///   and Solidity has none either.
+use core::Copy
+use core::abi::{ByteInput, ByteSource, BytesView}
 use core::abi::{Bytes, ptr_offset, store_word}
 use core::num::{IntDowncast, to_be}
 use core::ptr::{self, MemSpan}
@@ -247,6 +250,21 @@ impl Packed {
     /// Append a read-only memory span.
     pub fn append_span(mut self, _ source: MemSpan) {
         self.append_raw(source: source.ptr(), len: source.len() as u256)
+    }
+
+    /// Append exactly the bytes in a view. The source is read now, so
+    /// append a returndata view before the next external call.
+    pub fn append_view<I: ByteInput + Copy>(mut self, _ source: BytesView<I>) {
+        let len = source.len()
+        if len == 0 { return }
+        self.reserve(len as u256)
+        let start = self.buffer.len()
+        // reserve makes the entire destination writable, even after growth.
+        unsafe {
+            let dest = ptr::offset_bytes(self.buffer.ptr(), start)
+            source.copy_to_memory(dest, src_offset: 0, len: len as u256)
+            self.buffer.set_len(start + len)
+        }
     }
 
     /// Bytes written so far.
@@ -652,6 +670,30 @@ impl EncodePacked for Bytes {
         check_room(width: source.len() as u256, room)
         ptr::copy(dest, source)
         source.len() as u256
+    }
+}
+
+// Like Bytes, a view contributes only its payload. Copy through the view
+// so slices keep their own start, including views of other views.
+impl<I: ByteInput + Copy> EncodePacked for BytesView<I> {
+    #[inline(always)]
+    fn packed_width(self) -> u256 {
+        self.len() as u256
+    }
+
+    fn pack_into(own self, var _ p: own Packed) -> Packed {
+        p.append_view(self)
+        p
+    }
+
+    #[inline(always)]
+    unsafe fn write_packed(own self, _ dest: *u8, room: u256) -> u256 {
+        let width = self.len() as u256
+        check_room(width, room)
+        if width != 0 {
+            self.copy_to_memory(dest, src_offset: 0, len: width)
+        }
+        width
     }
 }
 
