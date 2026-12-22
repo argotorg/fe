@@ -525,12 +525,37 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
             super::const_ty::assumptions_for_body(db, body),
             &cx,
         );
-        if let Ok(args) = params.complete_args(
+        use super::{canonical::Canonicalized, unify::UnificationTable};
+        use crate::analysis::name_resolution::method_selection::MethodCandidate;
+
+        // Only inherit the receiver bindings. Complete the method's own
+        // arguments from the written path and its defaults below.
+        let resolved: &[TyId<'db>] = match res {
+            PathRes::Func(ty) => ty.generic_args(db),
+            PathRes::TraitMethod(inst, _) => inst.args(db),
+            PathRes::Method(_, MethodCandidate::InherentMethod(cand)) => cand
+                .extract(&mut UnificationTable::new(db))
+                .func_ty
+                .generic_args(db),
+            PathRes::Method(
+                receiver,
+                MethodCandidate::TraitMethod(cand) | MethodCandidate::NeedsConfirmation(cand),
+            ) => Canonicalized::new(db, receiver)
+                .extract_solution(&mut UnificationTable::new(db), cand.inst)
+                .args(db),
+            _ => &[],
+        };
+        let parent = resolved
+            .get(..offset)
+            .unwrap_or_else(|| &params.params(db)[..offset]);
+        // complete_args uses the parent for defaults but returns only
+        // explicit arguments. The return binder needs the full schema.
+        if let Ok(explicit) = params.complete_args(
             db,
-            &params.params(db)[..offset],
+            parent,
             &written,
             DefaultApplication::StructuralMetadata(&cx),
-        ) && let Ok(subst) = CompleteSubst::for_owner(db, owner, args)
+        ) && let Ok(subst) = CompleteSubst::for_owner(db, owner, [parent, &explicit].concat())
             && let Ok(ret_ty) = Binder::bind(owner, ret_ty).instantiate_subst(db, &subst)
             && ret_ty.is_type_val(db).is_some()
         {

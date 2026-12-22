@@ -730,3 +730,52 @@ impl Marker for Loop {}
     let errors = error_headlines(&mut DriverDataBase::default(), path, source);
     assert!(!errors.is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resolved_type_constant_runtime_boundary() {
+    let source = r#"
+fn one(_ t: Type) -> u256 { 1 }
+const ONE: u256 = one(u8)
+
+#[test]
+fn check() { let _ = ONE }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/constant_runtime.fe");
+    let check = |content: &str| {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::from_file_path(path).unwrap(),
+            Some(content.to_string()),
+        );
+        let module = db.top_mod(file);
+        let hir = db.run_on_top_mod(module);
+        assert!(!hir.has_errors(&db), "{}", hir.format_diags(&db));
+        db.format_complete_diagnostics(&db.mir_diagnostics_for_top_mod(module))
+    };
+    let valid = check(source);
+    assert!(valid.is_empty(), "{valid}");
+    let direct = check(&source.replace("let _ = ONE", "let _ = one(u8)"));
+    assert!(
+        direct.contains("`Type` is a compile-time-only type"),
+        "{direct}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resolved_type_inherent_return_kind() {
+    let source = r#"
+struct Factory<T> {}
+impl<T> Factory<T> {
+    fn id(_ x: own T) -> T { x }
+}
+struct Wrapper<T> { value: T }
+type Out = Factory<Type<* -> *>>::id(Wrapper)<u8>
+fn check(_ x: own Out) -> Wrapper<u8> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/inherent_kind.fe");
+    let errors = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(errors.is_empty(), "{errors:?}");
+}

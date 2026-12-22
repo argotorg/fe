@@ -556,11 +556,14 @@ fn collect_semantic_access_with_blocked<'db>(
                         calls.chain(loops).chain(generated).collect()
                     }
                 };
-                pending.extend(
-                    callees.into_iter().map(|(key, call)| {
-                        (SemanticInstance::new(db, key), Some(call), is_runtime)
-                    }),
-                );
+                pending.extend(callees.into_iter().map(|(key, call)| {
+                    let callee_runtime = is_runtime
+                        && !matches!(
+                            key.owner(db),
+                            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
+                        );
+                    (SemanticInstance::new(db, key), Some(call), callee_runtime)
+                }));
             }
             SemanticAccessCheckResult::Blocked(body) => {
                 if first_visit {
