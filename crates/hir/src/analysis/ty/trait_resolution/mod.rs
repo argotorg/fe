@@ -1919,16 +1919,24 @@ impl<'db> PredicateWorklist<'db> {
         let mut next = Some(parent);
         while let Some(idx) = next {
             let anc = self.predicates[idx];
-            // Keep the implied predicate, but stop expanding on strict growth.
-            if anc.def(db) == inst.def(db)
-                && anc.args(db) != inst.args(db)
-                && anc
+            if anc.def(db) == inst.def(db) {
+                let args_embed = anc
                     .args(db)
                     .iter()
                     .zip(inst.args(db))
-                    .all(|(&a, &b)| ty_embeds(db, a, b, &mut self.embed_memo))
-            {
-                return;
+                    .all(|(&a, &b)| ty_embeds(db, a, b, &mut self.embed_memo));
+                // A new binding alone adds information without growing an existing type.
+                let mut strict_growth = anc.args(db) != inst.args(db);
+                let bindings_embed = anc.assoc_type_bindings(db).iter().all(|(key, &a)| {
+                    inst.assoc_type_bindings(db).get(key).is_some_and(|&b| {
+                        strict_growth |= a != b;
+                        ty_embeds(db, a, b, &mut self.embed_memo)
+                    })
+                });
+                // Keep the implied predicate, but stop expanding on strict growth.
+                if args_embed && bindings_embed && strict_growth {
+                    return;
+                }
             }
             next = self.parents[idx];
         }

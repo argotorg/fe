@@ -2006,3 +2006,43 @@ fn check<T: R<Out = Wrap<T>>>() { need<Wrap<T>>() }
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn growing_binding_with_unchanged_receiver() {
+    // Debug builds need more than the default test thread stack for this projection.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(check_growing_binding)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_growing_binding() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "growing_binding.fe".into(),
+        r#"
+struct Wrap<T> { value: T }
+
+trait R {
+    type Tag
+    type Out: R<Out = Self, Tag = Wrap<Self::Tag>>
+}
+
+fn check<T: R<Out = T, Tag = u8>>() {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    let env = param_env(&db, ItemKind::Func(check));
+    assert_eq!(env.list(&db).len(), 2);
+    assert!(
+        env.list(&db)
+            .iter()
+            .any(|pred| pred.pretty_print(&db, true) == "T: R<Out = T, Tag = Wrap<u8>>"),
+        "{}",
+        env.pretty_print(&db)
+    );
+    db.assert_no_diags(top_mod);
+}
