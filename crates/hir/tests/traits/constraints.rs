@@ -1838,3 +1838,44 @@ fn check<T: A<Out = Wrap<U>>, U>() {}
 "#,
     );
 }
+
+#[test]
+fn explicit_projection_bound_inherits_supertrait_equality() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "explicit_projection.fe".into(),
+        r#"
+trait Base { type Elem }
+trait R: Base<Elem = Self::Next::Next> { type Next: R }
+trait Outer { type Inner }
+fn f<T: Outer>(x: <T::Inner as Base>::Elem) -> T::Inner::Next::Next where T::Inner: R { x }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn nested_projection_forwards_inherited_shape_access() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "nested_shape.fe".into(),
+        r#"
+trait Base { shape Step }
+trait Returns: Base {
+    fn at(self) -> Self::Step<ref>
+}
+trait Mid { type Out: Returns }
+trait Outer { type Inner: Mid }
+struct Wrap<T: Outer> { value: T::Inner::Out }
+impl<T: Outer> Base for Wrap<T> {
+    shape Step = T::Inner::Out::Step
+}
+impl<T: Outer> Returns for Wrap<T> {
+    fn at(self) -> Self::Step<ref> { self.value.at() }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}

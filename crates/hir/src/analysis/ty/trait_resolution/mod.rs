@@ -2440,15 +2440,13 @@ fn filter_recursive_projections<'db>(
     if inst.args(db).iter().any(|&ty| recursive(ty)) {
         return None;
     }
-    // Supertrait-only lookup never follows associated type bounds, so keep
-    // inherited equalities for on-demand normalization. Projected receivers
-    // can recover equalities from their declaration. For other receivers keep
-    // finite transfers, but a return path can turn each new binding into the
-    // next receiver, bypassing the existing-subtype check above.
+    // Supertrait-only lookup never follows associated type bounds. During
+    // full expansion, even a projected receiver may have an explicit bound
+    // absent from its declaration. Keep finite transfers unless a return path
+    // can turn each new binding into the next receiver.
     if matches!(expansion, Expansion::SupertraitsOnly)
         || matches!(inst.self_ty(db).data(db), TyData::TyParam(_))
-        || (!matches!(inst.self_ty(db).data(db), TyData::AssocTy(_))
-            && !expansion_reaches_trait(db, inst.def(db), pred.def(db)))
+        || !expansion_reaches_trait(db, inst.def(db), pred.def(db))
     {
         return Some(inst);
     }
