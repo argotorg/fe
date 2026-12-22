@@ -1982,6 +1982,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     | NExpr::PointerCast { .. }
                     | NExpr::ScalarCast { .. }
                     | NExpr::ArrayRepeat { .. }
+                    | NExpr::ConstructType { .. }
                     | NExpr::AggregateMake { .. }
                     | NExpr::EnumMake { .. }
                     | NExpr::GetEnumTag { .. }
