@@ -77,6 +77,8 @@ module.exports = grammar({
     // `Fn(..)` callable shape vs a path in a where-clause bound
     [$.fn_shape, $.path_segment],
     [$.fn_shape, $._path, $.path_segment],
+    // Parenthesized Constraint can begin a kind or a type path.
+    [$._kind_expression, $.path_segment],
     // `Step<ref> = ..` vs a generic type argument `Step<T>`, until the `=`
     [$.assoc_type_generic_arg, $._path, $.path_segment],
     // recv arm pattern
@@ -677,7 +679,10 @@ module.exports = grammar({
       '>',
     ),
 
+    kind_generic_arg: $ => $.kind_bound,
+
     _generic_arg: $ => choice(
+      $.kind_generic_arg,
       $.assoc_type_generic_arg,
       $.mode_generic_arg,
       $.infer_generic_arg,

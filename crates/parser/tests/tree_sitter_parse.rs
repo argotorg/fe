@@ -975,3 +975,42 @@ fn tree_sitter_agrees_on_computed_type_receivers() {
         );
     }
 }
+
+#[test]
+fn tree_sitter_parses_kind_and_conditional_arguments() {
+    let mut parser = new_parser();
+    for source in [
+        "fn f(_ h: Type<* -> *>) {}",
+        "fn f(_ h: Type<*>) {}",
+        "fn f(_ h: Type<(* -> *) -> * -> *>) {}",
+        "fn f(_ h: Option<*u8>) {}",
+        "type WrappedCond = Leaf<if BIG { u256 } else { u64 }>",
+        "type WrappedMatch = Leaf<match X { 0 => u8, _ => u16 }>",
+        "type Nested = Outer<Leaf<match X { 0 => u8, _ => u16 }>>",
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        assert_eq!(
+            root.to_sexp().contains("kind_generic_arg"),
+            source.contains("Type<"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_keeps_comparisons_before_control_flow_bodies() {
+    let mut parser = new_parser();
+    for source in [
+        "fn f() { if a < b { } }",
+        "fn f() { match a < b { _ => 0 } }",
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let sexp = root.to_sexp();
+        assert!(!root.has_error(), "{source}: {sexp}");
+        assert!(sexp.contains("binary_expression"), "{source}: {sexp}");
+        assert!(!sexp.contains("generic_arg_list"), "{source}: {sexp}");
+    }
+}
