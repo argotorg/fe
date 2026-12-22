@@ -2744,7 +2744,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
             visited: FxHashSet<TyId<'db>>,
-            expanded: FxHashSet<crate::analysis::ty::adt_def::AdtDef<'db>>,
+            active_adts: FxHashSet<crate::analysis::ty::adt_def::AdtDef<'db>>,
         }
         impl<'db> TyVisitor<'db> for IngotCollector<'db, '_> {
             fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -2764,9 +2764,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) {
                     let args = ty.generic_args(self.db);
-                    // walk_ty visits every argument. Expand the field template only once,
-                    // since recursive applications can grow their arguments indefinitely.
-                    if args.len() == adt.params(self.db).len() && self.expanded.insert(*adt) {
+                    // Recursive applications can grow their arguments indefinitely. Only block
+                    // active definitions so siblings can normalize different associated types.
+                    if args.len() == adt.params(self.db).len() && self.active_adts.insert(*adt) {
                         let scope = adt.scope(self.db);
                         let empty = PredicateListId::empty_list(self.db);
                         for variant_fields in adt.fields(self.db) {
@@ -2780,6 +2780,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                 self.visit_ty(inst);
                             }
                         }
+                        self.active_adts.remove(adt);
                     }
                 }
                 walk_ty(self, ty);
@@ -2789,7 +2790,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: self.db,
             ingots: &mut self.reflected_ingots,
             visited: FxHashSet::default(),
-            expanded: FxHashSet::default(),
+            active_adts: FxHashSet::default(),
         };
         ty.visit_with(&mut collector);
     }
@@ -4867,6 +4868,59 @@ const K: TypeKind uses (Reflect) = kind_of(tree(u8, 20))
                 .reflected_ingots
                 .contains(&module.ingot(&db)),
             "expected defining ingot to be recorded in reflection evidence"
+        );
+    }
+
+    #[test]
+    fn reflect_records_sibling_projection_ingot_evidence() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "reflect_projection_evidence.fe".into(),
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct LocalA {}
+struct LocalB {}
+impl Trait for LocalA { type Output = u256 }
+impl Trait for LocalB { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct Both { a: Wrapper<LocalA>, b: Wrapper<LocalB> }
+const K: TypeKind uses (Reflect) = kind_of(Both)
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let const_ = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected K const item");
+        let report = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(const_),
+            GenericSubst::none(&db),
+            EvalProfile::Reflect,
+        );
+        assert!(
+            matches!(report.outcome, EvalOutcome::Ready(_)),
+            "expected Ready outcome, got {:?}",
+            report.outcome
+        );
+        assert!(
+            report
+                .evidence
+                .reflected_ingots
+                .contains(&module.ingot(&db)),
+            "expected Both defining ingot in reflection evidence"
+        );
+        assert!(
+            report
+                .evidence
+                .reflected_ingots
+                .iter()
+                .any(|ingot| ingot.kind(&db) == common::ingot::IngotKind::Core),
+            "expected LocalB::Output defining ingot (core) in reflection evidence"
         );
     }
 
