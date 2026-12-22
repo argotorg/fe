@@ -2801,6 +2801,64 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .all(|(&s, &l)| ty_embeds(db, s, l, memo))
         }
 
+        fn adt_may_project<'db>(
+            db: &'db dyn HirAnalysisDb,
+            root: AdtDef<'db>,
+            memo: &mut FxHashMap<AdtDef<'db>, bool>,
+        ) -> bool {
+            struct References<'db> {
+                db: &'db dyn HirAnalysisDb,
+                pending: Vec<AdtDef<'db>>,
+                seen: FxHashSet<TyId<'db>>,
+            }
+            impl<'db> TyVisitor<'db> for References<'db> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+
+                fn visit_ty(&mut self, ty: TyId<'db>) {
+                    if self.seen.insert(ty) {
+                        if let TyData::TyBase(TyBase::Adt(adt)) = ty.data(self.db) {
+                            self.pending.push(*adt);
+                        }
+                        walk_ty(self, ty);
+                    }
+                }
+            }
+
+            let mut refs = References {
+                db,
+                pending: vec![root],
+                seen: FxHashSet::default(),
+            };
+            let mut visited = FxHashSet::default();
+            while let Some(adt) = refs.pending.pop() {
+                if !visited.insert(adt) {
+                    continue;
+                }
+                if let Some(&projects) = memo.get(&adt) {
+                    if projects {
+                        memo.insert(root, true);
+                        return true;
+                    }
+                    continue;
+                }
+                for fields in adt.fields(db) {
+                    for field in fields.iter_types(db) {
+                        let ty = field.skip_binder();
+                        if ty.has_projection(db) {
+                            memo.insert(root, true);
+                            return true;
+                        }
+                        refs.visit_ty(*ty);
+                    }
+                }
+            }
+            // A cycle is only known to be projection-free after the whole search.
+            memo.extend(visited.into_iter().map(|adt| (adt, false)));
+            false
+        }
+
         // Active ADT depth, projection epoch, and type arguments.
         type ActiveAdtInst<'db> = (usize, usize, &'db [TyId<'db>]);
 
@@ -2831,6 +2889,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             expanded_tys: FxHashSet<TyId<'db>>,
             active_ty_depths: FxHashMap<TyId<'db>, usize>,
             active_adt_insts: FxHashMap<AdtDef<'db>, Vec<ActiveAdtInst<'db>>>,
+            project_memo: FxHashMap<AdtDef<'db>, bool>,
             embed_memo: EmbedMemo<'db>,
             min_blocked_depth: usize,
             projection_epoch: usize,
@@ -2945,6 +3004,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // A projection can grow arguments and still terminate, even through
                 // intervening ADTs. Only compare ancestors since the last projection.
                 if let Some(active) = self.active_adt_insts.get(adt)
+                    // Even within one epoch, a sibling field can project differently
+                    // for the larger arguments and introduce another ingot.
+                    && !active.is_empty()
+                    && !adt_may_project(self.db, *adt, &mut self.project_memo)
                     && let Some(&(depth, _, _)) = active.iter().find(|(_, epoch, ancestor)| {
                         *epoch == projection_epoch
                             && args_embed(self.db, ancestor, args, &mut self.embed_memo)
@@ -2978,6 +3041,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             expanded_tys: FxHashSet::default(),
             active_ty_depths: FxHashMap::default(),
             active_adt_insts: FxHashMap::default(),
+            project_memo: FxHashMap::default(),
             embed_memo: FxHashMap::default(),
             min_blocked_depth: usize::MAX,
             projection_epoch: 0,
@@ -5286,6 +5350,47 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
         assert!(
             matches!(error, CtfeError::StepLimitExceeded { .. }),
             "{error:?}"
+        );
+    }
+
+    #[test]
+    fn reflect_records_nested_projection_after_finite_structural_growth() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct R<T: Trait> {
+    next: *Phantom<R<Container<A>>>,
+    value: Wrapper<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_limits_structural_growth_with_projected_sibling() {
+        assert_reflection_budget(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl<T> Trait for Container<T> { type Output = core::Option<u256> }
+struct R<T: Trait> {
+    next: *Phantom<R<Container<T>>>,
+    value: T::Output,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<A>)
+"#,
+            1_000_000,
+            false,
         );
     }
 
