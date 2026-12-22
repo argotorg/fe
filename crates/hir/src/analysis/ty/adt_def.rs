@@ -4,7 +4,7 @@ use crate::hir_def::{
 };
 use crate::span::DynLazySpan;
 use common::ingot::Ingot;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 
 use super::{
@@ -263,75 +263,139 @@ pub(crate) fn ty_contains_compile_time_only<'db>(
     ty: TyId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> bool {
-    scan_compile_time_only(
-        db,
-        ty,
-        assumptions,
-        &mut Vec::new(),
-        &mut FxHashSet::default(),
+    matches!(
+        CompileTimeScan::default().scan_compile_time_only(db, ty, assumptions),
+        ScanOutcome::Found
     )
 }
 
-fn scan_compile_time_only<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
-    assumptions: PredicateListId<'db>,
-    active: &mut Vec<AdtDef<'db>>,
-    seen: &mut FxHashSet<TyId<'db>>,
-) -> bool {
-    if ty.is_type_val(db).is_some() {
-        return true;
-    }
-    if let Some((_, target)) = ty.as_capability(db) {
-        return scan_compile_time_only(db, target, assumptions, active, seen);
-    }
-    let (base, args) = ty.decompose_ty_app(db);
-    match base.data(db) {
-        TyData::TyBase(TyBase::TypeVal(_)) => true,
-        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => {
-            args.iter().any(|&arg| {
-                !arg.is_const_ty(db) && scan_compile_time_only(db, arg, assumptions, active, seen)
-            })
+const MAX_ACTIVE_ADT_INSTANTIATIONS: usize = 64;
+
+#[derive(Clone, Copy)]
+enum ScanOutcome {
+    Found,
+    NotFound { truncated: bool },
+}
+
+#[derive(Default)]
+struct CompileTimeScan<'db> {
+    active_tys: FxHashSet<TyId<'db>>,
+    active_counts: FxHashMap<AdtDef<'db>, usize>,
+    truncated_children: Vec<TyId<'db>>,
+    seen: FxHashSet<TyId<'db>>,
+}
+
+impl<'db> CompileTimeScan<'db> {
+    fn scan_compile_time_only(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> ScanOutcome {
+        use ScanOutcome::*;
+        if self.seen.contains(&ty) {
+            return NotFound { truncated: false };
         }
-        TyData::TyBase(TyBase::Closure(closure)) => closure
-            .captures(db)
-            .iter()
-            .any(|&cap| scan_compile_time_only(db, cap, assumptions, active, seen)),
-        TyData::TyBase(TyBase::Adt(adt)) => {
-            // Held arguments may also occur as instantiated fields. Visit each
-            // application once, including when it recurs along the active path.
-            if !seen.insert(ty) {
-                return false;
+        if self.truncated_children.contains(&ty) || !self.active_tys.insert(ty) {
+            return NotFound { truncated: true };
+        }
+        // A held argument can recur inside an instantiated field with no
+        // more depth available. Avoid doubling work at every recursive step,
+        // but discard these incomplete results before returning to the caller.
+        let start = self.truncated_children.len();
+        let outcome = self.scan_children(db, ty, assumptions);
+        self.truncated_children.truncate(start);
+        self.active_tys.remove(&ty);
+        // A shorter path may finish a scan that hit a cycle or depth limit.
+        match outcome {
+            NotFound { truncated: false } => {
+                self.seen.insert(ty);
             }
-            let held = adt_field_params(db, *adt);
-            if args.iter().enumerate().any(|(idx, &arg)| {
-                held.get(idx).copied().unwrap_or(true)
-                    && !arg.is_const_ty(db)
-                    && scan_compile_time_only(db, arg, assumptions, active, seen)
-            }) {
-                return true;
-            }
-            // A projection can revisit the same definition with different arguments.
-            // Bound growing recursion such as R<T> -> R<Wrap<T>> separately.
-            if args.len() != adt.params(db).len()
-                || active.iter().filter(|def| *def == adt).count() >= 64
-            {
-                return false;
-            }
-            active.push(*adt);
-            let found = adt
-                .fields(db)
+            NotFound { truncated: true } => self.truncated_children.push(ty),
+            Found => {}
+        }
+        outcome
+    }
+
+    fn scan_children(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> ScanOutcome {
+        use ScanOutcome::*;
+        if ty.is_type_val(db).is_some() {
+            return Found;
+        }
+        if let Some((_, target)) = ty.as_capability(db) {
+            return self.scan_compile_time_only(db, target, assumptions);
+        }
+        let mut truncated = false;
+        let mut visit =
+            |scan: &mut Self, child| match scan.scan_compile_time_only(db, child, assumptions) {
+                Found => true,
+                NotFound {
+                    truncated: child_truncated,
+                } => {
+                    truncated |= child_truncated;
+                    false
+                }
+            };
+        let (base, args) = ty.decompose_ty_app(db);
+        let found = match base.data(db) {
+            TyData::TyBase(TyBase::TypeVal(_)) => true,
+            TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => args
                 .iter()
-                .flat_map(|v| v.iter_types(db))
-                .any(|field| {
-                    let field =
-                        normalize_ty(db, field.instantiate(db, args), adt.scope(db), assumptions);
-                    scan_compile_time_only(db, field, assumptions, active, seen)
-                });
-            active.pop();
-            found
-        }
-        _ => false,
+                .any(|&arg| !arg.is_const_ty(db) && visit(self, arg)),
+            TyData::TyBase(TyBase::Closure(closure)) => {
+                closure.captures(db).iter().any(|&cap| visit(self, cap))
+            }
+            TyData::TyBase(TyBase::Adt(adt)) => {
+                let held = adt_field_params(db, *adt);
+                if args.iter().enumerate().any(|(idx, &arg)| {
+                    held.get(idx).copied().unwrap_or(true)
+                        && !arg.is_const_ty(db)
+                        && visit(self, arg)
+                }) {
+                    return Found;
+                }
+                let params = adt.params(db);
+                if args.len() > params.len() {
+                    return NotFound { truncated };
+                }
+                // Bound growing projections such as R<T> -> R<Wrap<T>>.
+                let depth = self.active_counts.entry(*adt).or_default();
+                if *depth >= MAX_ACTIVE_ADT_INSTANTIATIONS {
+                    return NotFound { truncated: true };
+                }
+                *depth += 1;
+                // Keep unapplied parameters symbolic while resolving known fields.
+                let partial;
+                let subst = if args.len() == params.len() {
+                    args
+                } else {
+                    partial = [args, &params[args.len()..]].concat();
+                    &partial
+                };
+                let found = adt
+                    .fields(db)
+                    .iter()
+                    .flat_map(|v| v.iter_types(db))
+                    .any(|field| {
+                        let field = normalize_ty(
+                            db,
+                            field.instantiate(db, subst),
+                            adt.scope(db),
+                            assumptions,
+                        );
+                        visit(self, field)
+                    });
+                *self.active_counts.get_mut(adt).unwrap() -= 1;
+                found
+            }
+            _ => false,
+        };
+        if found { Found } else { NotFound { truncated } }
     }
 }
 

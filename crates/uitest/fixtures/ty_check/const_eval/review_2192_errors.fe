@@ -58,3 +58,26 @@ struct Wrap<T> {
 struct Recursive<T> {
     next: Recursive<Wrap<T>>,
 }
+
+struct Next<T> {}
+impl<T: Has> Has for Next<T> {
+    type Item = Cell<T>
+}
+
+type N1 = Next<Tag>
+type Eight<T> = Next<Next<Next<Next<Next<Next<Next<Next<T>>>>>>>>
+type N64 = Eight<Eight<Eight<Eight<Eight<Eight<Eight<Eight<Tag>>>>>>>>
+
+// The first path exhausts the field scan depth before reaching Cell<Tag>.
+fn reflect_shared_tree() -> Type { (Cell<N64>, Cell<N1>) }
+
+struct Pair<A: Has, B> {
+    first: A::Item,
+    second: B,
+}
+
+fn reflect_partial() -> Type<* -> *> { Pair<Tag> }
+
+// Reflect the tuple as one type so both paths share the same scan.
+type SharedTree = (Cell<N64>, Cell<N1>)
+fn reflect_alias() -> Type { SharedTree }
