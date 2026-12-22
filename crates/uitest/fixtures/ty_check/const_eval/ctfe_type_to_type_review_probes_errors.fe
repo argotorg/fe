@@ -196,3 +196,41 @@ fn different_const<const B: bool>(
 ) -> match B { second::FLAG => u256, _ => u64 } {
     x
 }
+
+enum Payload {
+    Left(bool),
+    Right(bool)
+}
+
+struct Flags {
+    a: bool,
+    b: bool
+}
+
+const fn flags() -> Flags {
+    Flags { a: true, b: false }
+}
+
+fn different_payload<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(true)) => u256, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Left(false)) => u256, _ => u64 } {
+    x
+}
+
+fn different_constructor<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(_)) => u256, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Right(_)) => u256, _ => u64 } {
+    x
+}
+
+fn different_field<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: true, .. }) => u256, _ => u64 }
+) -> match (B, flags()) { (true, Flags { b: true, .. }) => u256, _ => u64 } {
+    x
+}
+
+fn different_field_pattern<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: true, .. }) => u256, _ => u64 }
+) -> match (B, flags()) { (true, Flags { a: false, .. }) => u256, _ => u64 } {
+    x
+}

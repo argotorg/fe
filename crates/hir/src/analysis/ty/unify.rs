@@ -1161,6 +1161,23 @@ fn type_expr_bodies_structurally_equal<'db>(
         p2: crate::hir_def::PatId,
     ) -> bool {
         use crate::hir_def::{Partial::Present, Pat};
+        let same_constructor = |x, y| {
+            typed1.pat_ty(db, p1) == typed2.pat_ty(db, p2)
+                && match (
+                    resolve_path(db, x, b1.scope(), typed1.assumptions(), true),
+                    resolve_path(db, y, b2.scope(), typed2.assumptions(), true),
+                ) {
+                    (Ok(PathRes::EnumVariant(a)), Ok(PathRes::EnumVariant(b))) => {
+                        a.variant == b.variant
+                    }
+                    (
+                        Ok(PathRes::Ty(a) | PathRes::TyAlias(_, a, _)),
+                        Ok(PathRes::Ty(b) | PathRes::TyAlias(_, b, _)),
+                    ) => a == b,
+                    _ => false,
+                }
+        };
+        let mut child_eq = |x, y| pat_eq(db, b1, b2, (typed1, typed2), bindings, x, y);
         match (b1.pats(db).get(p1), b2.pats(db).get(p2)) {
             (Some(Present(Pat::WildCard)), Some(Present(Pat::WildCard)))
             | (Some(Present(Pat::Rest)), Some(Present(Pat::Rest))) => true,
@@ -1204,15 +1221,30 @@ fn type_expr_bodies_structurally_equal<'db>(
                 }
             }
             (Some(Present(Pat::Tuple(xs))), Some(Present(Pat::Tuple(ys)))) => {
-                xs.len() == ys.len()
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| child_eq(x, y))
+            }
+            (
+                Some(Present(Pat::PathTuple(Present(x), xs))),
+                Some(Present(Pat::PathTuple(Present(y), ys))),
+            ) => {
+                same_constructor(*x, *y)
+                    && xs.len() == ys.len()
+                    && xs.iter().zip(ys).all(|(&x, &y)| child_eq(x, y))
+            }
+            (
+                Some(Present(Pat::Record(Present(x), xs))),
+                Some(Present(Pat::Record(Present(y), ys))),
+            ) => {
+                // Rest is a field whose pattern is Pat::Rest.
+                same_constructor(*x, *y)
+                    && xs.len() == ys.len()
                     && xs
                         .iter()
                         .zip(ys)
-                        .all(|(&x, &y)| pat_eq(db, b1, b2, (typed1, typed2), bindings, x, y))
+                        .all(|(a, b)| a.label(db, b1) == b.label(db, b2) && child_eq(a.pat, b.pat))
             }
             (Some(Present(Pat::Or(x, y))), Some(Present(Pat::Or(u, v)))) => {
-                pat_eq(db, b1, b2, (typed1, typed2), bindings, *x, *u)
-                    && pat_eq(db, b1, b2, (typed1, typed2), bindings, *y, *v)
+                child_eq(*x, *u) && child_eq(*y, *v)
             }
             _ => false,
         }
