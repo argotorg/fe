@@ -55,6 +55,7 @@ module.exports = grammar({
   ],
 
   conflicts: $ => [
+    [$._expression, $.paren_type_root],
     [$._expression, $._condition_atom_no_let, $._path],
     [$._expression, $._condition_atom_no_let, $._path, $.path_segment],
     [$.where_clause],
@@ -1046,6 +1047,7 @@ module.exports = grammar({
       // Computed call path root: rpow(Pair, 3)::fft, rpow(Pair, 1)<u256>::make
       prec(1, seq(
         field('path', $._path),
+        optional(field('callee_type_arguments', $.generic_arg_list)),
         field('arguments', $.call_arg_list),
         optional(field('type_arguments', $.generic_arg_list)),
         '::',
@@ -1053,11 +1055,15 @@ module.exports = grammar({
       )),
       // Parenthesized computed type root: (if cond { A } else { B })::new
       prec(1, seq(
-        field('path', $.paren_expression),
+        field('path', $.paren_type_root),
         '::',
         field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
       )),
     ),
+
+    paren_type_root: $ => seq('(', choice($._type, $.if_expression, $.match_expression, $.call_type), ')'),
+
+    call_type: $ => seq($.path_type, $.call_arg_list, optional($.generic_arg_list)),
 
     record_expression: $ => prec.dynamic(-1, seq(
       field('type', $.path),

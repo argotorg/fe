@@ -943,3 +943,27 @@ fn tree_sitter_agrees_on_record_initializers_in_conditions() {
     }
     assert_eq!(failures, 0, "\n{}", rows.join("\n"));
 }
+
+#[test]
+fn tree_sitter_agrees_on_computed_type_receivers() {
+    let mut parser = new_parser();
+    for (expr, valid) in [
+        ("lift<Choice>()::First", true),
+        ("lift<Choice>()<u256>::make()", true),
+        ("(lift<Choice>())::First", true),
+        ("(if cond { A } else { B })::make()", true),
+        ("(match x { _ => A })::make()", true),
+        ("(x + 1)::make()", false),
+        ("(42)::make()", false),
+    ] {
+        let source = format!("fn f() {{ {expr} }}");
+        let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), valid, "compiler: {source}: {errors:?}");
+        let errors = parse_errors(&mut parser, &source);
+        assert_eq!(
+            errors.is_empty(),
+            valid,
+            "tree-sitter: {source}: {errors:?}"
+        );
+    }
+}
