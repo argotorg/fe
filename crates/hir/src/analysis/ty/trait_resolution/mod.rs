@@ -1895,6 +1895,7 @@ impl<'db> PredicateListId<'db> {
 struct PredicateWorklist<'db> {
     predicates: IndexSet<TraitInstId<'db>>,
     parents: Vec<Option<usize>>,
+    embed_depth: Vec<u8>,
     pending: Vec<usize>,
     embed_memo: FxHashMap<(TyId<'db>, TyId<'db>), bool>,
 }
@@ -1904,6 +1905,7 @@ impl<'db> PredicateWorklist<'db> {
         let predicates: IndexSet<_> = roots.iter().copied().collect();
         Self {
             parents: vec![None; predicates.len()],
+            embed_depth: vec![0; predicates.len()],
             pending: (0..predicates.len()).collect(),
             predicates,
             embed_memo: FxHashMap::default(),
@@ -1916,77 +1918,89 @@ impl<'db> PredicateWorklist<'db> {
             return;
         }
         self.parents.push(Some(parent));
+        let mut depth = 0u8;
         let mut next = Some(parent);
         while let Some(idx) = next {
+            next = self.parents[idx];
             let anc = self.predicates[idx];
-            if anc.def(db) == inst.def(db) {
-                let args_embed = anc
-                    .args(db)
-                    .iter()
-                    .zip(inst.args(db))
-                    .all(|(&a, &b)| ty_embeds(db, a, b, &mut self.embed_memo));
-                // Keep the implied predicate even if growth stops expansion.
-                if anc.args(db) != inst.args(db) && args_embed {
-                    return;
-                }
-                // A new binding alone adds information without growing an existing type.
-                let mut binding_grew = false;
-                let bindings_embed = anc.assoc_type_bindings(db).iter().all(|(key, &a)| {
+            if anc.def(db) != inst.def(db) {
+                continue;
+            }
+            let grows = if anc.args(db) != inst.args(db) {
+                args_embed(db, anc.args(db), inst.args(db), &mut self.embed_memo)
+            } else {
+                // Adding a binding alone does not grow an existing type.
+                let mut changed = false;
+                let embeds = anc.assoc_type_bindings(db).iter().all(|(key, &a)| {
                     inst.assoc_type_bindings(db).get(key).is_some_and(|&b| {
-                        binding_grew |= a != b;
+                        changed |= a != b;
                         ty_embeds(db, a, b, &mut self.embed_memo)
                     })
                 });
-                if anc.args(db) == inst.args(db) && bindings_embed && binding_grew {
-                    return;
-                }
+                embeds && changed
+            };
+            if grows {
+                depth = depth.max(self.embed_depth[idx].saturating_add(1));
             }
-            next = self.parents[idx];
         }
-        self.pending.push(derived);
+        self.embed_depth.push(depth);
+        // Expand one growth step for finite projection transitions. Keep the
+        // second implied predicate without expanding it further.
+        if depth < 2 {
+            self.pending.push(derived);
+        }
     }
 }
 
-// Only applications allow diving into children. Compare projection arguments
-// under matching heads so T does not embed into T::Inner.
+fn args_embed<'db>(
+    db: &'db dyn HirAnalysisDb,
+    small: &[TyId<'db>],
+    large: &[TyId<'db>],
+    memo: &mut FxHashMap<(TyId<'db>, TyId<'db>), bool>,
+) -> bool {
+    small.len() == large.len()
+        && small
+            .iter()
+            .zip(large)
+            .all(|(&a, &b)| ty_embeds(db, a, b, memo))
+}
+
 fn ty_embeds<'db>(
     db: &'db dyn HirAnalysisDb,
     small: TyId<'db>,
     large: TyId<'db>,
     memo: &mut FxHashMap<(TyId<'db>, TyId<'db>), bool>,
 ) -> bool {
-    if small == large {
-        return true;
-    }
     if let Some(&result) = memo.get(&(small, large)) {
         return result;
     }
-    let result = match (small.data(db), large.data(db)) {
-        (small_data, TyData::TyApp(l, r)) => {
-            ty_embeds(db, small, *l, memo)
-                || ty_embeds(db, small, *r, memo)
-                || matches!(small_data, TyData::TyApp(a, b) if ty_embeds(db, *a, *l, memo) && ty_embeds(db, *b, *r, memo))
-        }
-        (s, l) => {
-            let (s, l) = match (s, l) {
-                (TyData::AssocTy(s), TyData::AssocTy(l))
-                    if s.name == l.name && s.mode == l.mode =>
-                {
-                    (s.trait_, l.trait_)
-                }
-                (TyData::QualifiedTy(s), TyData::QualifiedTy(l)) => {
-                    (s.trait_ref(db), l.trait_ref(db))
-                }
-                _ => return false,
-            };
-            s.def(db) == l.def(db)
-                && s.args(db).len() == l.args(db).len()
-                && s.args(db)
+    let result = small == large
+        || match (small.data(db), large.data(db)) {
+            (s, TyData::TyApp(l, r)) => {
+                ty_embeds(db, small, *l, memo)
+                    || ty_embeds(db, small, *r, memo)
+                    || matches!(s, TyData::TyApp(a, b) if ty_embeds(db, *a, *l, memo) && ty_embeds(db, *b, *r, memo))
+            }
+            (s, TyData::AssocTy(l)) => {
+                l.trait_
+                    .args(db)
                     .iter()
-                    .zip(l.args(db))
-                    .all(|(&a, &b)| ty_embeds(db, a, b, memo))
-        }
-    };
+                    .any(|&b| ty_embeds(db, small, b, memo))
+                    || matches!(s, TyData::AssocTy(s) if s.name == l.name && s.mode == l.mode
+                    && s.trait_.def(db) == l.trait_.def(db)
+                    && args_embed(db, s.trait_.args(db), l.trait_.args(db), memo))
+            }
+            (s, TyData::QualifiedTy(l)) => {
+                let large_ref = l.trait_ref(db);
+                large_ref
+                    .args(db)
+                    .iter()
+                    .any(|&b| ty_embeds(db, small, b, memo))
+                    || matches!(s, TyData::QualifiedTy(s) if s.trait_ref(db).def(db) == large_ref.def(db)
+                    && args_embed(db, s.trait_ref(db).args(db), large_ref.args(db), memo))
+            }
+            _ => false,
+        };
     memo.insert((small, large), result);
     result
 }

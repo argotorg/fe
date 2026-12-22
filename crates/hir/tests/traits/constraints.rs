@@ -3,6 +3,7 @@ use std::path::Path;
 use common::diagnostics::{CompleteDiagnostic, cmp_complete_diagnostics};
 use dir_test::{Fixture, dir_test};
 use fe_hir::{
+    analysis::ty::ty_def::TyData,
     hir_def::{ItemKind, TopLevelMod},
     semantic::param_env,
     test_db::{HirAnalysisTestDb, initialize_test_analysis_pass},
@@ -1921,7 +1922,8 @@ trait R { type Out: R<Out = Wrap<Self>> }
 fn check<T: R<Out = Wrap<U>>, U>() {}
 "#,
     );
-    assert_eq!(count, 3);
+    // The receiver alternates between T and U under successive Wrap layers.
+    assert_eq!(count, 5);
 }
 
 #[test]
@@ -1952,7 +1954,7 @@ fn check<T: Sup<U>, U>() {}
     );
     let (top_mod, _) = db.top_mod(file);
     let check = top_mod.all_funcs(&db)[0];
-    assert_eq!(param_env(&db, ItemKind::Func(check)).list(&db).len(), 2);
+    assert_eq!(param_env(&db, ItemKind::Func(check)).list(&db).len(), 3);
     assert!(
         diagnostics_for(&db, top_mod)
             .iter()
@@ -2036,7 +2038,7 @@ fn check<T: R<Out = T, Tag = u8>>() {}
     let (top_mod, _) = db.top_mod(file);
     let check = top_mod.all_funcs(&db)[0];
     let env = param_env(&db, ItemKind::Func(check));
-    assert_eq!(env.list(&db).len(), 2);
+    assert_eq!(env.list(&db).len(), 3);
     assert!(
         env.list(&db)
             .iter()
@@ -2075,7 +2077,8 @@ fn check<T: R<X, Out = T, Tag = <T as F<X>>::Item>, X>() {}
         bounds,
         [
             "T: R<X, Out = T, Tag = T::Item>",
-            "T: R<Wrap<X>, Out = T, Tag = T::Item>"
+            "T: R<Wrap<X>, Out = T, Tag = T::Item>",
+            "T: R<Wrap<Wrap<X>>, Out = T, Tag = T::Item>"
         ]
     );
     db.assert_no_diags(top_mod);
@@ -2124,8 +2127,54 @@ fn check<T: R<Out = T, Grow = u8, Tag = <T as F<u8>>::Item>>() {}
         bounds,
         [
             "T: R<Out = T, Grow = u8, Tag = T::Item>",
-            "T: R<Out = T, Grow = Wrap<u8>, Tag = T::Item>"
+            "T: R<Out = T, Grow = Wrap<u8>, Tag = T::Item>",
+            "T: R<Out = T, Grow = Wrap<Wrap<u8>>, Tag = T::Item>"
         ]
+    );
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn growing_projection_binding_with_equal_arguments() {
+    recursive_bound_count(
+        r#"
+trait F<X> { type Item }
+trait R: F<Self::Tag> {
+    type Tag
+    type Out: R<Out = Self, Tag = <Self as F<Self::Tag>>::Item>
+}
+fn check<T: R<Out = T, Tag = u8>>() {}
+"#,
+    );
+}
+
+#[test]
+fn finite_projection_transition_preserves_marker() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "finite_projection.fe".into(),
+        r#"
+struct Wrap<X> { value: X }
+trait F<X> { type Item }
+trait Mark<X> {}
+trait R<X>: Mark<X> + F<Wrap<u8>> {
+    type Out: R<<Self as F<Wrap<u8>>>::Item, Out = Self>
+}
+fn check<T: F<u8> + R<<T as F<u8>>::Item, Out = T>>() {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    let env = param_env(&db, ItemKind::Func(check));
+    // Both projections print as T::Item. Check the underlying F argument too.
+    assert!(
+        env.list(&db).iter().any(|pred| {
+            pred.pretty_print(&db, true) == "T: Mark<T::Item>"
+                && matches!(pred.args(&db)[1].data(&db), TyData::AssocTy(item)
+                    if item.trait_.args(&db)[1].pretty_print(&db) == "Wrap<u8>")
+        }),
+        "{}",
+        env.pretty_print(&db)
     );
     db.assert_no_diags(top_mod);
 }
