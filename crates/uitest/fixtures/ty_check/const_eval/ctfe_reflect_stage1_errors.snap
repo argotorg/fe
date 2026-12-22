@@ -3,12 +3,6 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage1_errors.fe
 ---
-error[3-0023]: the expression cannot be evaluated at compile time
-   ┌─ ctfe_reflect_stage1_errors.fe:21:28
-   │
-21 │ pub fn bad_array() -> [u8; size_of(u8)] {
-   │                            ^^^^^^^^^^^ unsupported in const evaluation
-
 error[3-0037]: recursive constant definition
     ┌─ src/reflect.fe:131:9
     │
@@ -85,6 +79,15 @@ error[8-0036]: missing effect `Reflect` required by `type_eq`
    │
 17 │     type_eq(t, u256)
    │     ^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
+   │
+   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0036]: missing effect `Reflect` required by `size_of`
+   ┌─ ctfe_reflect_stage1_errors.fe:21:28
+   │
+21 │ pub fn bad_array() -> [u8; size_of(u8)] {
+   │                            ^^^^^^^^^^^ `size_of` requires effect `Reflect` to be in scope
    │
    = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
    = or provide it to a block of this function with `with (Reflect = value) { .. }`
