@@ -469,6 +469,9 @@ fn admit_term_graph<'db>(
                 CalleeAdmission::DisallowedExtern => {
                     return Err(CtfeError::NonConstCall { origin });
                 }
+                CalleeAdmission::CapabilityDenied { required } => {
+                    return Err(CtfeError::CapabilityDenied { origin, required });
+                }
                 CalleeAdmission::UnsupportedEffects => {
                     return Err(CtfeError::NotConstEvaluable { origin });
                 }
