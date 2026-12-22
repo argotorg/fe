@@ -358,3 +358,19 @@ mod wasm {
         assert_eq!(normalize_newlines(fixture.content()), cst.to_string());
     }
 }
+
+#[test]
+fn deeply_parenthesized_kind_and_pointer_arguments() {
+    for (arg, expected) in [("(((((((*)))))))", true), ("(((((((*u8)))))))", false)] {
+        let source = format!("type Example = Wrapper<{arg}>");
+        let (green, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let root = SyntaxNode::new_root(green);
+        assert_eq!(
+            root.descendants()
+                .any(|node| node.kind() == SyntaxKind::KindGenericArg),
+            expected,
+            "{source}"
+        );
+    }
+}

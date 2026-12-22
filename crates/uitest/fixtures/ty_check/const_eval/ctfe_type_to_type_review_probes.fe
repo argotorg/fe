@@ -175,3 +175,13 @@ fn use_deferred_sum() -> u256 {
     let v: u256 = 5
     check_sum(Leaf { value: v }, z)
 }
+
+fn deep(_ t: Type<(((((((*)))))))>) -> Type {
+    t
+}
+
+fn same_match<const B: bool>(
+    _ x: own match (B, true) { (true, _) => u256, _ => u64 }
+) -> match (B, true) { (true, _) => u256, _ => u64 } {
+    x
+}

@@ -579,16 +579,15 @@ impl super::Parse for GenericArgScope {
             parser.current_kind(),
             Some(SyntaxKind::Star | SyntaxKind::LParen)
         ) && {
-            let tokens = parser.peek_n_non_trivia(8);
-            let mut iter = tokens.iter().skip_while(|&&k| k == SyntaxKind::LParen);
-            matches!(iter.next(), Some(&SyntaxKind::Star))
+            let mut iter = parser
+                .remaining_kinds()
+                .filter(|&kind| !parser.is_trivia(kind))
+                .skip_while(|&kind| kind == SyntaxKind::LParen);
+            iter.next() == Some(SyntaxKind::Star)
                 && matches!(
                     iter.next(),
                     Some(
-                        &SyntaxKind::Arrow
-                            | &SyntaxKind::Gt
-                            | &SyntaxKind::Comma
-                            | &SyntaxKind::RParen
+                        SyntaxKind::Arrow | SyntaxKind::Gt | SyntaxKind::Comma | SyntaxKind::RParen
                     )
                 )
         };
