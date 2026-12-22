@@ -6,7 +6,7 @@
 
 use crate::core::hir_def::{HirIngot, IdentId, ImplTrait, scope_graph::ScopeId};
 use crate::core::semantic::param_env;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 
 use super::{
@@ -57,6 +57,38 @@ pub(crate) fn normalize_ty_preserving_validity<'db>(
     } else {
         normalized
     }
+}
+
+/// Whether `projection` is defined by itself under `assumptions`, as `Out` is
+/// by `Out = (Out, u8)`: no type is one of its own parts. A shape named
+/// without a mode is one if it is at either mode.
+pub(crate) fn defined_by_itself<'db>(
+    db: &'db dyn HirAnalysisDb,
+    projection: TyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    let modes: &[Option<ShapeMode>] = match projection.data(db) {
+        TyData::AssocTy(assoc) if assoc.mode.is_none() && assoc.is_shape(db) => {
+            &[Some(ShapeMode::Ref), Some(ShapeMode::Mut)]
+        }
+        _ => &[None],
+    };
+    modes.iter().any(|mode| {
+        let projection = mode.map_or(projection, |mode| projection.with_shape_mode(db, mode));
+        let query = ProjectionQuery::new(
+            db,
+            projection,
+            scope.ingot(db).root_mod(db).scope(),
+            assumptions,
+            true,
+            true,
+        );
+        matches!(
+            normalize_projection(db, query),
+            NormalizedProjection::SelfDefined(_)
+        )
+    })
 }
 
 /// Apply declared associated equalities without implementation selection.
@@ -126,16 +158,29 @@ struct ProjectionState<'db> {
     /// Total tree nodes of non-cached projections resolved for this query,
     /// which may not exceed [`PROJECTION_WORK_LIMIT`].
     work: usize,
-    /// The projections whose equality assumptions are currently being unfolded,
+    /// The projections being unfolded and whether each comes from an impl,
     /// which stay as they are so an equality cycle like `A: Tr<Out = B::Out>,
     /// B: Tr<Out = A::Out>` stays unresolved.
-    fixed: Vec<TyId<'db>>,
+    fixed: Vec<(TyId<'db>, bool)>,
     /// Smallest index in `fixed` hit in the current frame, or `usize::MAX`.
     min_fixed_hit: usize,
+    /// Whether the path reaching `min_fixed_hit` passed through an assumption.
+    min_fixed_hit_via_assumption: bool,
     /// Maximum nesting depth used inside the current frame.
     depth_used: usize,
     /// Memoized sub-projections whose evaluation hit no `fixed` projection.
     cache: FxHashMap<TyId<'db>, CachedProjection<'db>>,
+}
+
+impl<'db> ProjectionState<'db> {
+    fn record_fixed_hit(&mut self, idx: usize, via_assumption: bool) {
+        if idx < self.min_fixed_hit {
+            self.min_fixed_hit = idx;
+            self.min_fixed_hit_via_assumption = via_assumption;
+        } else if idx == self.min_fixed_hit {
+            self.min_fixed_hit_via_assumption |= via_assumption;
+        }
+    }
 }
 
 impl<'db> TypeNormalizer<'db> {
@@ -161,6 +206,8 @@ impl<'db> TypeNormalizer<'db> {
 enum NormalizedProjection<'db> {
     /// The normalized type.
     Ty(TyId<'db>),
+    /// An expanding cycle leaves the projection unresolved.
+    SelfDefined(TyId<'db>),
     /// A limit was reached, here or in a projection resolved for this one.
     Limit,
 }
@@ -214,6 +261,7 @@ fn normalize_projection<'db>(
             work: 0,
             fixed: Vec::new(),
             min_fixed_hit: usize::MAX,
+            min_fixed_hit_via_assumption: false,
             depth_used: 0,
             cache: FxHashMap::default(),
         }),
@@ -314,6 +362,23 @@ fn impl_assoc_ty_diverges_cycle_fn<'db>(
     }
 }
 
+/// Whether `part` is `ty` or one of the types `ty` is made of.
+fn mentions<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, part: TyId<'db>) -> bool {
+    fn search<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        part: TyId<'db>,
+        seen: &mut FxHashSet<TyId<'db>>,
+    ) -> bool {
+        ty == part
+            || (seen.insert(ty)
+                && children(db, ty)
+                    .into_iter()
+                    .any(|child| search(db, child, part, seen)))
+    }
+    search(db, ty, part, &mut FxHashSet::default())
+}
+
 /// The types `ty` is made of, one level down.
 fn children<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Vec<TyId<'db>> {
     struct Children<'db> {
@@ -328,9 +393,15 @@ fn children<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Vec<TyId<'db>> {
             self.children.push(ty);
         }
         // An application is one type with its constructor: `(A, B)` is made
-        // of `A` and `B`, not of `(A,)` applied to `B`.
+        // of `A` and `B`, not of `(A,)` applied to `B`. A higher-kinded
+        // constructor such as an associated type or parameter is itself one
+        // of the parts.
         fn visit_app(&mut self, abs: TyId<'db>, arg: TyId<'db>) {
-            walk_ty(self, abs);
+            if matches!(abs.data(self.db), TyData::TyApp(..) | TyData::TyBase(_)) {
+                walk_ty(self, abs);
+            } else {
+                self.children.push(abs);
+            }
             self.children.push(arg);
         }
     }
@@ -425,9 +496,9 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
             }
             TyData::AssocTy(_)
                 if let Some(state) = &mut self.state
-                    && let Some(idx) = state.fixed.iter().position(|&f| f == ty) =>
+                    && let Some(idx) = state.fixed.iter().position(|&(f, _)| f == ty) =>
             {
-                state.min_fixed_hit = state.min_fixed_hit.min(idx);
+                state.record_fixed_hit(idx, false);
                 ty
             }
             TyData::AssocTy(_) => self.fold_projection(db, ty, || {
@@ -505,7 +576,7 @@ impl<'db> TypeNormalizer<'db> {
             normalize_projection(db, query)
         };
         match outcome {
-            NormalizedProjection::Ty(ty) => ty,
+            NormalizedProjection::Ty(ty) | NormalizedProjection::SelfDefined(ty) => ty,
             NormalizedProjection::Limit => limit(),
         }
     }
@@ -543,7 +614,7 @@ impl<'db> TypeNormalizer<'db> {
             return NormalizedProjection::Limit;
         };
 
-        let (entry_depth, outer_min_fixed, outer_depth_used) = {
+        let (entry_depth, outer_min_fixed, outer_min_fixed_via_assumption, outer_depth_used) = {
             let state = self.state.as_mut().unwrap();
             state.work = state.work.saturating_add(size);
             if state.work > PROJECTION_WORK_LIMIT {
@@ -552,11 +623,20 @@ impl<'db> TypeNormalizer<'db> {
             }
             let entry_depth = state.fixed.len();
             let outer_min_fixed = std::mem::replace(&mut state.min_fixed_hit, usize::MAX);
+            let outer_min_fixed_via_assumption =
+                std::mem::replace(&mut state.min_fixed_hit_via_assumption, false);
             let outer_depth_used = std::mem::replace(&mut state.depth_used, 0);
             state.budget -= 1;
-            (entry_depth, outer_min_fixed, outer_depth_used)
+            (
+                entry_depth,
+                outer_min_fixed,
+                outer_min_fixed_via_assumption,
+                outer_depth_used,
+            )
         };
 
+        let mut self_defined = false;
+        let mut passed_assumption = false;
         let normalized = match ty.data(db) {
             TyData::AssocTy(assoc) => {
                 // An associated shape resolves to its impl's value at the mode it is
@@ -583,6 +663,19 @@ impl<'db> TypeNormalizer<'db> {
                                 .mode
                                 .map_or(base, |mode| base.with_shape_mode(db, mode))
                         };
+                        if let Some(idx) = self
+                            .state
+                            .as_ref()
+                            .and_then(|state| state.fixed.iter().position(|&(f, _)| f == folded_ty))
+                        {
+                            let state = self.state.as_mut().unwrap();
+                            state.budget += 1;
+                            state.depth_used = outer_depth_used.max(state.depth_used + 1);
+                            state.min_fixed_hit = outer_min_fixed;
+                            state.min_fixed_hit_via_assumption = outer_min_fixed_via_assumption;
+                            state.record_fixed_hit(idx, false);
+                            return NormalizedProjection::Ty(folded_ty);
+                        }
                         let solve_cx =
                             TraitSolveCx::new(db, self.scope).with_assumptions(self.assumptions);
                         match normalize_projection_step(
@@ -605,17 +698,23 @@ impl<'db> TypeNormalizer<'db> {
                                     let state = self.state.as_mut().unwrap();
                                     state.budget += 1;
                                     state.depth_used = outer_depth_used.max(state.depth_used + 1);
-                                    state.min_fixed_hit = if state.min_fixed_hit < entry_depth {
-                                        outer_min_fixed.min(state.min_fixed_hit)
-                                    } else {
-                                        outer_min_fixed
-                                    };
+                                    let sub_min_fixed = state.min_fixed_hit;
+                                    let sub_via_assumption = state.min_fixed_hit_via_assumption;
+                                    state.min_fixed_hit = outer_min_fixed;
+                                    state.min_fixed_hit_via_assumption =
+                                        outer_min_fixed_via_assumption;
+                                    if sub_min_fixed < entry_depth {
+                                        state.record_fixed_hit(sub_min_fixed, sub_via_assumption);
+                                    }
                                     return NormalizedProjection::Ty(TyId::invalid(
                                         db,
                                         InvalidCause::DivergentAssocTy,
                                     ));
                                 }
 
+                                if origin.is_none() {
+                                    passed_assumption = true;
+                                }
                                 let replacement = assoc.mode.map_or(replacement, |mode| {
                                     replacement.at_shape_mode(db, mode)
                                 });
@@ -627,35 +726,46 @@ impl<'db> TypeNormalizer<'db> {
                                         // An assumption equating the projection with itself.
                                         Some(folded_ty)
                                     }
-                                } else if origin.is_none() {
-                                    // While folding an assumption's equality, keep this projection
-                                    // in `fixed` so equality cycles (`A: Tr<Out = B::Out>, B: Tr<Out
-                                    // = A::Out>`) stay unresolved, while growing assumptions (`T:
-                                    // Tr<Out = V<T::Out>>`) still unfold and hit the limit.
-                                    self.state.as_mut().unwrap().fixed.push(ty);
+                                } else {
+                                    // Hold both spellings fixed while unfolding the definition.
+                                    // An equality cycle through assumptions is allowed, but a
+                                    // cycle of impl aliases supplies no definition.
+                                    let state = self.state.as_mut().unwrap();
+                                    state.fixed.push((ty, origin.is_some()));
                                     if folded_ty != ty {
-                                        self.state.as_mut().unwrap().fixed.push(folded_ty);
+                                        state.fixed.push((folded_ty, origin.is_some()));
                                     }
-                                    let folded_bound = self.fold_ty(db, replacement);
+                                    let value = self.fold_ty(db, replacement);
                                     let state = self.state.as_mut().unwrap();
                                     state.fixed.truncate(entry_depth);
-                                    let bound_min_fixed = state.min_fixed_hit;
-
-                                    if folded_bound == ty || folded_bound == folded_ty {
+                                    let hit = state.min_fixed_hit;
+                                    let hit_via_assumption = state.min_fixed_hit_via_assumption;
+                                    if hit < entry_depth {
+                                        if !hit_via_assumption
+                                            && value == state.fixed[hit].0
+                                            && state.fixed[hit..]
+                                                .iter()
+                                                .all(|&(_, from_impl)| from_impl)
+                                        {
+                                            // An assumption closes the alias chain at its
+                                            // own projection. Let the impls forward to it
+                                            // regardless of where normalization started.
+                                            // With only impls there is no definition.
+                                            origin.is_none().then_some(folded_ty)
+                                        } else {
+                                            Some(value)
+                                        }
+                                    } else if value == ty || value == folded_ty {
                                         Some(folded_ty)
-                                    } else if bound_min_fixed == usize::MAX
-                                        || bound_min_fixed < entry_depth
+                                    } else if hit != usize::MAX
+                                        && (mentions(db, value, ty)
+                                            || (ty != folded_ty && mentions(db, value, folded_ty)))
                                     {
-                                        Some(folded_bound)
+                                        self_defined = true;
+                                        Some(folded_ty)
                                     } else {
-                                        // `replacement` mentioned `ty` (or `folded_ty`) in a
-                                        // larger type, e.g. `V<T::Out>`; unfold without `ty` in
-                                        // `fixed`.
-                                        state.min_fixed_hit = usize::MAX;
-                                        Some(self.fold_ty(db, folded_bound))
+                                        Some(value)
                                     }
-                                } else {
-                                    Some(self.fold_ty(db, replacement))
                                 }
                             }
                         }
@@ -704,13 +814,14 @@ impl<'db> TypeNormalizer<'db> {
         let state = self.state.as_mut().unwrap();
         state.budget += 1;
         let sub_min_fixed = state.min_fixed_hit;
+        let sub_via_assumption = state.min_fixed_hit_via_assumption || passed_assumption;
         let sub_depth_used = state.depth_used + 1;
         state.depth_used = outer_depth_used.max(sub_depth_used);
-        state.min_fixed_hit = if sub_min_fixed < entry_depth {
-            outer_min_fixed.min(sub_min_fixed)
-        } else {
-            outer_min_fixed
-        };
+        state.min_fixed_hit = outer_min_fixed;
+        state.min_fixed_hit_via_assumption = outer_min_fixed_via_assumption;
+        if sub_min_fixed < entry_depth {
+            state.record_fixed_hit(sub_min_fixed, sub_via_assumption);
+        }
 
         let Some(normalized) = normalized.filter(|&normalized| {
             state.work <= PROJECTION_WORK_LIMIT
@@ -729,7 +840,11 @@ impl<'db> TypeNormalizer<'db> {
                 },
             );
         }
-        NormalizedProjection::Ty(normalized)
+        if self_defined {
+            NormalizedProjection::SelfDefined(normalized)
+        } else {
+            NormalizedProjection::Ty(normalized)
+        }
     }
 }
 
@@ -879,5 +994,57 @@ impl<P: Preset> Generic<P> {
             )),
             "[u8; Generic<P>::COUNT]"
         );
+    }
+
+    #[test]
+    fn impl_alias_cycle_through_assumption_remains_valid() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("impl_alias_cycle_through_assumption.fe"),
+            r#"
+trait Tr {
+    type Out
+}
+
+struct W<T> {}
+
+impl<T: Tr> Tr for W<T> {
+    type Out = T::Out
+}
+
+fn f<T: Tr<Out = <W<T> as Tr>::Out>>(_ x: own <W<T> as Tr>::Out) -> T::Out { x }
+
+fn nested<T: Tr<Out = <W<W<T>> as Tr>::Out>>(_ x: <W<W<T>> as Tr>::Out) {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn mutual_impl_alias_cycle_is_rejected() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("mutual_impl_alias_cycle.fe"),
+            r#"
+trait Tr {
+    type Out
+}
+
+struct A {}
+struct B {}
+
+impl Tr for A {
+    type Out = <B as Tr>::Out
+}
+
+impl Tr for B {
+    type Out = <A as Tr>::Out
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let diags = crate::test_db::format_diagnostics(&db, &db.run_on_top_mod(top_mod));
+        assert_eq!(diags.matches("error[3-0058]").count(), 2, "{diags}");
     }
 }
