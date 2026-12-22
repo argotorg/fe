@@ -474,6 +474,24 @@ pub(super) fn attempt_optional_const_fold<'db>(
     attempt
 }
 
+#[cfg(test)]
+thread_local! {
+    static REFLECTION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+macro_rules! reflected_kinds {
+    ($($name:ident),+) => {
+        #[repr(u16)]
+        enum ReflectedKind { $($name),+ }
+        impl ReflectedKind {
+            const NAMES: &'static [&'static str] = &[$(stringify!($name)),+];
+        }
+    };
+}
+reflected_kinds!(
+    Unit, Bool, Int, String, Tuple, Array, Struct, Enum, Contract, Func, Never, Other
+);
+
 struct CtfeMachine<'db, 'body> {
     db: &'db dyn HirAnalysisDb,
     config: CtfeConfig,
@@ -2725,7 +2743,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         struct IngotCollector<'db, 'a> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
-            visited_adts: FxHashSet<TyId<'db>>,
+            visited: FxHashSet<TyId<'db>>,
         }
         impl<'db> TyVisitor<'db> for IngotCollector<'db, '_> {
             fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -2733,14 +2751,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
 
             fn visit_ty(&mut self, ty: TyId<'db>) {
+                #[cfg(test)]
+                REFLECTION_VISITS.set(REFLECTION_VISITS.get() + 1);
+                if !self.visited.insert(ty) {
+                    return;
+                }
                 if let Some(ingot) = ty.ingot(self.db)
                     && !self.ingots.contains(&ingot)
                 {
                     self.ingots.push(ingot);
                 }
-                if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db)
-                    && self.visited_adts.insert(ty)
-                {
+                if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) {
                     let args = ty.generic_args(self.db);
                     if args.len() == adt.params(self.db).len() {
                         let scope = adt.scope(self.db);
@@ -2764,7 +2785,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let mut collector = IngotCollector {
             db: self.db,
             ingots: &mut self.reflected_ingots,
-            visited_adts: FxHashSet::default(),
+            visited: FxHashSet::default(),
         };
         ty.visit_with(&mut collector);
     }
@@ -2908,6 +2929,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let ty = self.expect_type_const(arg, origin)?;
                 let ty = self.require_finished_type(instance, ty, origin)?;
+                self.validate_type_kind(result_ty, origin)?;
                 let tag = self.classify_type_kind(ty);
                 Ok(CtfeConstValue::enum_(
                     result_ty,
@@ -2974,15 +2996,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         text: &str,
         origin: SemOrigin<'db>,
     ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
-        const MAX_LEN: usize = 31;
+        let max_len = crate::analysis::semantic::consts::fixed_string_capacity_bytes(self.db, ty)
+            .ok_or_else(|| CtfeError::InvalidOperation {
+            origin,
+            message: "expected fixed string for reflected name".into(),
+        })?;
         let bytes = text.as_bytes();
-        if bytes.len() > MAX_LEN {
+        if bytes.len() > max_len {
             return Err(CtfeError::InvalidOperation {
                 origin,
-                message: format!("reflected name `{text}` exceeds MAX_NAME_LEN ({MAX_LEN})"),
+                message: format!("reflected name `{text}` exceeds MAX_NAME_LEN ({max_len})"),
             });
         }
-        let mut padded = vec![0u8; MAX_LEN - bytes.len()];
+        let mut padded = vec![0u8; max_len - bytes.len()];
         padded.extend_from_slice(bytes);
         Ok(CtfeConstValue {
             kind: CtfeConstKind::Bytes {
@@ -3056,8 +3082,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         use crate::analysis::ty::adt_def::AdtRef;
-        const MAX_FIELDS: usize = 16;
-        const MAX_VARIANTS: usize = 16;
 
         let caller_scope = self.reflection_caller_scope(instance);
         let desc_field_tys = result_ty.field_types(self.db);
@@ -3077,6 +3101,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             .into());
         };
+        let max_fields =
+            fields_arr_ty
+                .array_len(self.db)
+                .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "expected fixed array for TypeDesc.fields".into(),
+                })?;
+        let max_variants =
+            variants_arr_ty
+                .array_len(self.db)
+                .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "expected fixed array for TypeDesc.variants".into(),
+                })?;
         let (_, fields_arr_args) = fields_arr_ty.decompose_ty_app(self.db);
         let Some(&field_desc_ty) = fields_arr_args.first() else {
             return Err(CtfeError::InvalidOperation {
@@ -3094,6 +3132,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .into());
         };
 
+        let field_types = field_desc_ty.field_types(self.db);
+        let variant_types = variant_desc_ty.field_types(self.db);
+        if field_types.first() != Some(name_ty)
+            || variant_types.first() != Some(name_ty)
+            || field_types.get(3) != Some(kind_ty)
+        {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "inconsistent reflection descriptor layout".into(),
+            }
+            .into());
+        }
+        self.validate_type_kind(*kind_ty, origin)?;
         let type_name = match ty.adt_ref(self.db) {
             Some(adt_ref) => adt_ref.name(self.db).map_or_else(
                 || ty.pretty_print(self.db).to_string(),
@@ -3105,15 +3156,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let size = self.reflect_type_size_bytes(ty, origin)?;
 
         let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
-        if visible_fields.len() > MAX_FIELDS {
+        if visible_fields.len() > max_fields {
             return Err(CtfeError::InvalidOperation {
                 origin,
-                message: format!("reflected type exceeds MAX_FIELDS ({MAX_FIELDS})"),
+                message: format!("reflected type exceeds MAX_FIELDS ({max_fields})"),
             }
             .into());
         }
         let field_count = visible_fields.len();
-        let mut field_elems = Vec::with_capacity(MAX_FIELDS);
+        let mut field_elems = Vec::with_capacity(max_fields);
         for (visible_idx, (field_name, field_ty, is_public)) in
             visible_fields.into_iter().enumerate()
         {
@@ -3136,23 +3187,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 self.fixed_string_const(*name_ty, "", origin)?,
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
-                CtfeConstValue::enum_(*kind_ty, VariantIndex(0), Vec::new()),
+                CtfeConstValue::enum_(
+                    *kind_ty,
+                    VariantIndex(ReflectedKind::Unit as u16),
+                    Vec::new(),
+                ),
                 CtfeConstValue::bool(false),
             ],
         );
-        while field_elems.len() < MAX_FIELDS {
+        while field_elems.len() < max_fields {
             field_elems.push(empty_field_desc.clone());
         }
 
-        let mut variant_elems = Vec::with_capacity(MAX_VARIANTS);
+        let mut variant_elems = Vec::with_capacity(max_variants);
         let mut variant_count = 0usize;
         if let Some(AdtRef::Enum(enum_)) = ty.adt_ref(self.db) {
             let adt_def = ty.adt_def(self.db);
             let variants: Vec<_> = enum_.variants(self.db).collect();
-            if variants.len() > MAX_VARIANTS {
+            if variants.len() > max_variants {
                 return Err(CtfeError::InvalidOperation {
                     origin,
-                    message: format!("reflected enum exceeds MAX_VARIANTS ({MAX_VARIANTS})"),
+                    message: format!("reflected enum exceeds MAX_VARIANTS ({max_variants})"),
                 }
                 .into());
             }
@@ -3182,7 +3237,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
             ],
         );
-        while variant_elems.len() < MAX_VARIANTS {
+        while variant_elems.len() < max_variants {
             variant_elems.push(empty_variant_desc.clone());
         }
 
@@ -3200,38 +3255,57 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ))
     }
 
+    fn validate_type_kind(
+        &self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        if let Some(def) = ty.as_enum(self.db)
+            && def
+                .variants(self.db)
+                .map(|v| v.name(self.db).map(|n| n.data(self.db).as_str()))
+                .eq(ReflectedKind::NAMES.iter().copied().map(Some))
+        {
+            return Ok(());
+        }
+        Err(CtfeError::InvalidOperation {
+            origin,
+            message: "unexpected core::reflect::TypeKind variants".into(),
+        })
+    }
+
     fn classify_type_kind(&self, ty: TyId<'db>) -> u16 {
         let ty = ty.as_view(self.db).unwrap_or(ty);
         if ty == TyId::unit(self.db) {
-            0 // TypeKind::Unit
+            ReflectedKind::Unit as u16
         } else if ty.is_bool(self.db) {
-            1 // TypeKind::Bool
+            ReflectedKind::Bool as u16
         } else if int_ty_shape(self.db, ty).is_some() {
-            2 // TypeKind::Int
+            ReflectedKind::Int as u16
         } else if ty.is_string(self.db) {
-            3 // TypeKind::String
+            ReflectedKind::String as u16
         } else if ty.is_tuple(self.db) {
-            4 // TypeKind::Tuple
+            ReflectedKind::Tuple as u16
         } else if ty.is_array(self.db) {
-            5 // TypeKind::Array
+            ReflectedKind::Array as u16
         } else if ty.is_struct(self.db) {
-            6 // TypeKind::Struct
+            ReflectedKind::Struct as u16
         } else if ty.as_enum(self.db).is_some() {
-            7 // TypeKind::Enum
+            ReflectedKind::Enum as u16
         } else if matches!(
             ty.base_ty(self.db).data(self.db),
             TyData::TyBase(TyBase::Contract(_))
         ) {
-            8 // TypeKind::Contract
+            ReflectedKind::Contract as u16
         } else if matches!(
             ty.base_ty(self.db).data(self.db),
             TyData::TyBase(TyBase::Func(_) | TyBase::Closure(_))
         ) {
-            9 // TypeKind::Func
+            ReflectedKind::Func as u16
         } else if matches!(ty.data(self.db), TyData::Never) {
-            10 // TypeKind::Never
+            ReflectedKind::Never as u16
         } else {
-            11 // TypeKind::Other
+            ReflectedKind::Other as u16
         }
     }
 
@@ -4675,6 +4749,77 @@ mod tests {
             panic!("expected numeric intrinsic result");
         };
         assert_eq!(*value, BigInt::ZERO);
+    }
+
+    #[test]
+    fn reflect_core_descriptor_contract() {
+        let mut source = String::from(
+            r#"use core::reflect::{Reflect, TypeKind, FieldDesc, VariantDesc, describe, MAX_FIELDS, MAX_VARIANTS, MAX_NAME_LEN}
+struct Example { pub value: u8 }
+const CHECK: bool uses (Reflect) = {
+    let d = describe(Example)
+    let fields: [FieldDesc; MAX_FIELDS] = d.fields
+    let variants: [VariantDesc; MAX_VARIANTS] = d.variants
+    let name: String<MAX_NAME_LEN> = d.name
+    core::assert(d.kind == TypeKind::Struct)
+    core::assert(fields[0].kind == TypeKind::Int)
+"#,
+        );
+        for (index, name) in ReflectedKind::NAMES.iter().enumerate() {
+            source.push_str(&format!(
+                "    core::assert(TypeKind::{name}.tag() == {index})\n"
+            ));
+        }
+        source.push_str("    true\n}\n");
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("descriptor_contract.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+    }
+
+    #[test]
+    fn reflect_shared_tree_has_linear_visits() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "shared.fe".into(),
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+struct Node<L, R> {
+    pub left: L,
+    pub right: R,
+}
+fn tree(_ t: Type, _ depth: usize) -> Type {
+    if depth == 0 { t } else {
+        let sub = tree(t, depth - 1)
+        Node<sub, sub>
+    }
+}
+const K: TypeKind uses (Reflect) = kind_of(tree(u8, 20))
+"#,
+        );
+        REFLECTION_VISITS.set(0);
+        let (module, _) = db.top_mod(file);
+
+        let const_ = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected K const item");
+        let report = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(const_),
+            GenericSubst::none(&db),
+            EvalProfile::Reflect,
+        );
+        let EvalOutcome::Ready(val) = report.outcome else {
+            panic!("expected Ready outcome, got {:?}", report.outcome);
+        };
+        assert!(
+            matches!(val.value(&db), SemConstValue::Enum {variant, ..} if variant.0 == ReflectedKind::Struct as u16)
+        );
+        let visits = REFLECTION_VISITS.get();
+        assert!((1..=1 + 6 * 20).contains(&visits), "{visits} visits");
     }
 
     #[test]
