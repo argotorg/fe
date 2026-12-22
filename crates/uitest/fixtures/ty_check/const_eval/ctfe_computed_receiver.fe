@@ -209,6 +209,14 @@ fn direct_tree() -> u32 {
     tree(u256, 2)::depth()
 }
 
+fn conditional_constructor() -> u32 {
+    (if true { pick_ty(0) } else { pick_ty(1) })::size()
+}
+
+fn match_constructor() -> u32 {
+    (match false { true => Box, false => { (pick_ty(1)) }, })::size()
+}
+
 fn direct_if_expr() -> u32 {
     (if true { A } else { B })::new() + (if false { A } else { B })::new()
 }

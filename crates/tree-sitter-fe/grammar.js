@@ -1088,15 +1088,15 @@ module.exports = grammar({
 
     call_type: $ => seq($.path_type, $.call_arg_list, optional($.generic_arg_list)),
 
-    record_expression: $ => prec.dynamic(-1, seq(
-      field('type', $.path),
+    record_expression: $ => prec.dynamic(-1, prec(-1, seq(
+      field('type', choice($.path, $.scoped_path)),
       optional(field('type_arguments', $.generic_arg_list)),
       choice(
         $._record_brace,
         seq($._record_brace_misplaced, '}'),
       ),
       field('body', $.record_field_list),
-    )),
+    ))),
 
     record_field_list: $ => seq(
       '{',

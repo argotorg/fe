@@ -489,20 +489,42 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
 ) -> TyId<'db> {
-    use crate::hir_def::Expr;
-    let exprs = body.exprs(db);
-    if let Some(Expr::Call(callee_expr, _)) =
-        exprs.get(body.expr(db)).and_then(|e| e.clone().to_opt())
-        && let Some(Expr::Path(Partial::Present(callee_path))) =
-            exprs.get(callee_expr).and_then(|e| e.clone().to_opt())
-        && let Ok(res) = resolve_path(
-            db,
-            callee_path,
-            body.scope(),
-            super::const_ty::assumptions_for_body(db, body),
-            true,
-        )
-        && let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
+    probe_type_expr_result(db, body, body.expr(db)).unwrap_or_else(|| TyId::type_ty(db))
+}
+
+fn probe_type_expr_result<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expr: crate::hir_def::ExprId,
+) -> Option<TyId<'db>> {
+    // Follow result positions only. The body checker unifies all branches.
+    let probe = |expr| probe_type_expr_result(db, body, expr);
+    let callee = match expr.data(db, body) {
+        Partial::Present(Expr::Block(stmts, _)) => {
+            let Partial::Present(Stmt::Expr(tail)) = stmts.last()?.data(db, body) else {
+                return None;
+            };
+            return probe(*tail);
+        }
+        Partial::Present(Expr::If(_, then, Some(other))) => {
+            return probe(*then).or_else(|| probe(*other));
+        }
+        Partial::Present(Expr::Match(_, Partial::Present(arms))) => {
+            return arms.iter().find_map(|arm| probe(arm.body));
+        }
+        Partial::Present(Expr::Call(callee, _)) => callee,
+        _ => return None,
+    };
+    let Partial::Present(Expr::Path(Partial::Present(callee_path))) = callee.data(db, body) else {
+        return None;
+    };
+    if let Ok(res) = resolve_path(
+        db,
+        *callee_path,
+        body.scope(),
+        super::const_ty::assumptions_for_body(db, body),
+        true,
+    ) && let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
         && let Some(hir_ret_ty) = func.ret_type_ref(db)
     {
         let ret_ty = lower_hir_ty(
@@ -512,7 +534,7 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
             PredicateListId::empty_list(db),
         );
         if ret_ty.is_type_val(db).is_some() {
-            return ret_ty;
+            return Some(ret_ty);
         }
         let owner = GenericParamOwner::Func(func);
         let params = collect_generic_params(db, owner);
@@ -559,10 +581,10 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
             && let Ok(ret_ty) = Binder::bind(owner, ret_ty).instantiate_subst(db, &subst)
             && ret_ty.is_type_val(db).is_some()
         {
-            return ret_ty;
+            return Some(ret_ty);
         }
     }
-    TyId::type_ty(db)
+    None
 }
 
 pub(super) fn build_stuck_type_eval<'db>(

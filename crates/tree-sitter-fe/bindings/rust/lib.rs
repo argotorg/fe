@@ -121,6 +121,8 @@ fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
             "fn f() -> u32 { rpow(Pair, 3)::fft(5) }",
             "fn g() -> Pair<u256> { rpow(Pair, 1)<u256>::make(1, 2) }",
             "fn h() -> u32 { (if cond { A } else { B })::new() }",
+            "fn item() -> Choice { pick(1)::Item { value: 1 } }",
+            "fn check() { if pick(1)::FLAG { run() } }",
         ] {
             let tree = parser.parse(source, None).unwrap();
             let root = tree.root_node();

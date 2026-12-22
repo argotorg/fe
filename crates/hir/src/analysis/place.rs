@@ -2,6 +2,7 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         ty::{
+            trait_resolution::PredicateListId,
             ty_check::{LocalBinding, RecordLike, TypedBody},
             ty_def::TyId,
         },
@@ -265,7 +266,11 @@ pub fn projectable_place_ty<'db>(db: &'db dyn HirAnalysisDb, mut ty: TyId<'db>) 
         }
         let (base, args) = ty.decompose_ty_app(db);
         if let crate::analysis::ty::ty_def::TyData::TypeEval(eval) = base.data(db)
-            && let Some(evaluated) = crate::analysis::ty::normalize::eval_type_eval(db, *eval)
+            && let Some(evaluated) = crate::analysis::ty::normalize::eval_type_eval(
+                db,
+                *eval,
+                PredicateListId::empty_list(db),
+            )
         {
             ty = TyId::foldl(db, evaluated, args);
             continue;
