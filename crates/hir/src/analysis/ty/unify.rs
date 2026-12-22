@@ -1218,7 +1218,7 @@ fn type_expr_bodies_structurally_equal<'db>(
                     ) => {
                         if a != b
                             || x.as_ident(db).is_none()
-                            || x.as_ident(db) != y.as_ident(db)
+                            || y.as_ident(db).is_none()
                             || typed1.pat_binding_mode(p1) != typed2.pat_binding_mode(p2)
                         {
                             return false;
@@ -1283,6 +1283,29 @@ fn type_expr_bodies_structurally_equal<'db>(
         }
     }
 
+    fn cond_eq<'db>(
+        db: &'db dyn HirAnalysisDb,
+        b1: crate::hir_def::Body<'db>,
+        b2: crate::hir_def::Body<'db>,
+        typed: (&TypedBody<'db>, &TypedBody<'db>),
+        bindings: &mut Bindings<'db>,
+        c1: crate::hir_def::CondId,
+        c2: crate::hir_def::CondId,
+    ) -> bool {
+        use crate::hir_def::{Cond, Partial::Present};
+        match (b1.conds(db).get(c1), b2.conds(db).get(c2)) {
+            (Some(Present(Cond::Expr(x))), Some(Present(Cond::Expr(y)))) => {
+                expr_eq(db, b1, b2, typed, bindings, *x, *y)
+            }
+            (Some(Present(Cond::Bin(l1, r1, op1))), Some(Present(Cond::Bin(l2, r2, op2)))) => {
+                op1 == op2
+                    && cond_eq(db, b1, b2, typed, bindings, *l1, *l2)
+                    && cond_eq(db, b1, b2, typed, bindings, *r1, *r2)
+            }
+            _ => false,
+        }
+    }
+
     fn expr_eq<'db>(
         db: &'db dyn HirAnalysisDb,
         b1: crate::hir_def::Body<'db>,
@@ -1303,7 +1326,15 @@ fn type_expr_bodies_structurally_equal<'db>(
             (Expr::Path(_), Expr::Path(_)) => {
                 use crate::analysis::ty::ty_check::{ValuePathRef, canonical_size_equality_const};
                 match (typed1.expr_binding(e1), typed2.expr_binding(e2)) {
-                    (Some(l), Some(r)) => return bindings.contains(&(l, r)),
+                    (Some(l), Some(r)) => {
+                        // The innermost mapping involving either binding must pair both.
+                        for &(left, right) in bindings.iter().rev() {
+                            if l == left || r == right {
+                                return l == left && r == right;
+                            }
+                        }
+                        return false;
+                    }
                     (None, None) => {}
                     _ => return false,
                 }
@@ -1326,6 +1357,9 @@ fn type_expr_bodies_structurally_equal<'db>(
                     _ => false,
                 }
             }
+            (Expr::Field(x1, Partial::Present(f1)), Expr::Field(x2, Partial::Present(f2))) => {
+                f1 == f2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+            }
             (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
                 op1 == op2
                     && expr_eq(db, b1, b2, (typed1, typed2), bindings, l1, l2)
@@ -1335,14 +1369,7 @@ fn type_expr_bodies_structurally_equal<'db>(
                 op1 == op2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
             }
             (Expr::If(c1, t1, el1), Expr::If(c2, t2, el2)) => {
-                let cond_eq = match (b1.conds(db).get(c1), b2.conds(db).get(c2)) {
-                    (
-                        Some(Partial::Present(crate::hir_def::Cond::Expr(ce1))),
-                        Some(Partial::Present(crate::hir_def::Cond::Expr(ce2))),
-                    ) => expr_eq(db, b1, b2, (typed1, typed2), bindings, *ce1, *ce2),
-                    _ => false,
-                };
-                cond_eq
+                cond_eq(db, b1, b2, (typed1, typed2), bindings, c1, c2)
                     && expr_eq(db, b1, b2, (typed1, typed2), bindings, t1, t2)
                     && match (el1, el2) {
                         (Some(a), Some(b)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, a, b),

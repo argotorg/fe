@@ -245,7 +245,7 @@ const FLAGS: Flags = Flags { a: true, b: false }
 
 fn same_record_const<const B: bool>(
     _ x: own match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
-) -> match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+) -> match (B, FLAGS) { (true, Flags { a: other, .. }) => if other { u256 } else { u64 }, _ => u64 } {
     x
 }
 
@@ -264,5 +264,17 @@ fn same_inline_record<const B: bool>(
 fn reordered_inline_record<const B: bool>(
     _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
 ) -> match (B, Flags { b: false, a: true }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn renamed<const B: bool>(
+    _ x: own match (B, true) { (true, flag) => u256, _ => u64 }
+) -> match (B, true) { (true, other) => u256, _ => u64 } {
+    x
+}
+
+fn same_field<const B: bool>(
+    _ x: own if B && FLAGS.a { u256 } else { u64 }
+) -> if B && FLAGS.a { u256 } else { u64 } {
     x
 }

@@ -160,9 +160,9 @@ fn convert<const B: bool>(
     x
 }
 
-fn renamed<const B: bool>(
-    _ x: own match (B, true) { (true, flag) => u256, _ => u64 }
-) -> match (B, true) { (true, other) => u256, _ => u64 } {
+fn different_projection<const B: bool>(
+    _ x: own if B && FLAGS.a { u256 } else { u64 }
+) -> if B && FLAGS.b { u256 } else { u64 } {
     x
 }
 
