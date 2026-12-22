@@ -2936,6 +2936,46 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         // Projections can grow forever across epochs. Bound the path independently
         // of CTFE fuel because normalization still recursively folds field types.
         const MAX_REFLECT_EVIDENCE_DEPTH: usize = 256;
+        // Follow type structure only, never the fields of referenced definitions.
+        // Use an explicit stack so the check itself handles deeply nested inputs.
+        fn ty_nesting_exceeds<'db>(
+            db: &'db dyn HirAnalysisDb,
+            ty: TyId<'db>,
+            max_depth: usize,
+        ) -> bool {
+            struct Nesting<'db> {
+                db: &'db dyn HirAnalysisDb,
+                pending: Vec<(TyId<'db>, usize)>,
+                depth: usize,
+            }
+            impl<'db> TyVisitor<'db> for Nesting<'db> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+                fn visit_ty(&mut self, ty: TyId<'db>) {
+                    self.pending.push((ty, self.depth + 1));
+                }
+            }
+            let mut nesting = Nesting {
+                db,
+                pending: vec![(ty, 1)],
+                depth: 0,
+            };
+            let mut deepest = FxHashMap::default();
+            while let Some((ty, depth)) = nesting.pending.pop() {
+                if depth > max_depth {
+                    return true;
+                }
+                let seen = deepest.entry(ty).or_insert(0);
+                if depth > *seen {
+                    *seen = depth;
+                    nesting.depth = depth;
+                    walk_ty(&mut nesting, ty);
+                }
+            }
+            false
+        }
+
         enum CollectorAction<'db> {
             EnterTy(TyId<'db>, usize),
             ExpandAdt(TyId<'db>, usize),
@@ -2959,6 +2999,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ingots: &'a mut Vec<Ingot<'db>>,
             expanded_tys: FxHashSet<TyId<'db>>,
             active_ty_depths: FxHashMap<TyId<'db>, usize>,
+            active_adt_reentries: usize,
             active_adt_insts: FxHashMap<AdtDef<'db>, Vec<ActiveAdtInst<'db>>>,
             project_memo: FxHashMap<ProjectionKey<'db>, bool>,
             embed_memo: EmbedMemo<'db>,
@@ -2991,15 +3032,29 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
         }
         impl<'db> IngotCollector<'db, '_> {
+            fn check_nesting(&mut self, ty: TyId<'db>) -> bool {
+                if ty_nesting_exceeds(self.db, ty, MAX_REFLECT_EVIDENCE_DEPTH * 4) {
+                    self.step_error = Some(CtfeError::StepLimitExceeded {
+                        origin: self.origin,
+                    });
+                    return false;
+                }
+                true
+            }
+
             fn run(&mut self) {
                 while let Some(action) = self.work.pop() {
                     match action {
                         EnterTy(ty, epoch) => self.enter(ty, epoch),
                         ExpandAdt(ty, epoch) => self.expand_adt(ty, epoch),
                         Field(adt, args, field, epoch) => {
+                            let inst = field.instantiate(self.db, args);
+                            if !self.check_nesting(inst) {
+                                break;
+                            }
                             let inst = normalize_ty(
                                 self.db,
-                                field.instantiate(self.db, args),
+                                inst,
                                 adt.scope(self.db),
                                 PredicateListId::empty_list(self.db),
                             );
@@ -3008,7 +3063,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                 .push(EnterTy(inst, epoch + usize::from(projected)));
                         }
                         PopAdt(adt) => {
-                            self.active_adt_insts.get_mut(&adt).unwrap().pop();
+                            let path = self.active_adt_insts.get_mut(&adt).unwrap();
+                            path.pop();
+                            if !path.is_empty() {
+                                self.active_adt_reentries -= 1;
+                            }
                         }
                         FinishTy {
                             ty,
@@ -3039,7 +3098,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     self.min_blocked_depth = self.min_blocked_depth.min(depth);
                     return;
                 }
-                if !self.charge_step() {
+                if !self.charge_step() || !self.check_nesting(ty) {
                     return;
                 }
                 let depth = self.active_ty_depths.len();
@@ -3088,22 +3147,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if !self.charge_step() {
                     return;
                 }
-                // Distinct definitions do not indicate recursive growth.
-                if self
-                    .active_adt_insts
-                    .get(adt)
-                    .is_some_and(|path| path.len() >= MAX_REFLECT_EVIDENCE_DEPTH)
-                {
-                    self.step_error = Some(CtfeError::StepLimitExceeded {
-                        origin: self.origin,
-                    });
-                    return;
+                // Share one budget across a mutual cycle. First visits are free
+                // so long chains of distinct definitions can still finish.
+                let path = self.active_adt_insts.entry(*adt).or_default();
+                if !path.is_empty() {
+                    self.active_adt_reentries += 1;
+                    if self.active_adt_reentries >= MAX_REFLECT_EVIDENCE_DEPTH {
+                        self.step_error = Some(CtfeError::StepLimitExceeded {
+                            origin: self.origin,
+                        });
+                        return;
+                    }
                 }
-                self.active_adt_insts.entry(*adt).or_default().push((
-                    self.active_ty_depths.len() - 1,
-                    projection_epoch,
-                    args,
-                ));
+                path.push((self.active_ty_depths.len() - 1, projection_epoch, args));
                 self.work.push(PopAdt(*adt));
                 let start = self.work.len();
                 for fields in adt.fields(self.db) {
@@ -3120,6 +3176,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ingots: &mut self.reflected_ingots,
             expanded_tys: FxHashSet::default(),
             active_ty_depths: FxHashMap::default(),
+            active_adt_reentries: 0,
             active_adt_insts: FxHashMap::default(),
             project_memo: FxHashMap::default(),
             embed_memo: FxHashMap::default(),
@@ -5552,13 +5609,38 @@ const K: TypeKind uses (Reflect) = kind_of(R<A>)
 
     #[test]
     fn reflect_limits_unbounded_projection_growth() {
-        use crate::analysis::ty::adt_def::AdtRef;
-
         let source = r#"trait Trait { type Output }
 struct Container<T> { pub inner: T }
 struct Wrapper<T: Trait> { pub value: T::Output }
 impl<T> Trait for Container<T> { type Output = Wrapper<Container<Container<T>>> }
 "#;
+        assert_projection_growth_limited(source);
+    }
+
+    #[test]
+    fn reflect_limits_mutually_recursive_projection_growth() {
+        use std::fmt::Write;
+
+        let mut source = String::from(
+            r#"trait Trait { type Output }
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl<T> Trait for Container<T> { type Output = A0<Container<Container<T>>> }
+"#,
+        );
+        for i in 0..15 {
+            writeln!(source, "struct A{i}<T: Trait> {{ next: A{}<T> }}", i + 1).unwrap();
+        }
+        source.push_str("struct A15<T: Trait> { next: Wrapper<T> }\n");
+        REFLECTION_VISITS.set(0);
+        assert_projection_growth_limited(&source);
+        // A per-definition limit would allow thousands of expansions.
+        assert!(REFLECTION_VISITS.get() < 2000);
+    }
+
+    fn assert_projection_growth_limited(source: &str) {
+        use crate::analysis::ty::adt_def::AdtRef;
+
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone("reflect_projection_evidence.fe".into(), source);
         let (module, _) = db.top_mod(file);
