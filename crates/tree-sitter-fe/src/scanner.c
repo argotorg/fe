@@ -525,7 +525,8 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
         while (!lexer->eof(lexer)) {
           int32_t c = lexer->lookahead;
 
-          if (!pending_body && brace_depth == 0 && (c == 'i' || c == 'm' || c == 'e') &&
+          bool at_top = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
+          if (at_top && !pending_body && (c == 'i' || c == 'm' || c == 'e') &&
               (last_top_char == '<' || last_top_char == ',' || last_top_char == '}')) {
             const char *keyword = c == 'i' ? "if" : c == 'm' ? "match" : "else";
             while (*keyword && lexer->lookahead == *keyword) {
@@ -560,22 +561,23 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               advance(lexer);
               continue;
             case '{':
-              // Allow const blocks and the bodies of if, else and match.
-              if (brace_depth == 0 && !pending_body &&
-                  last_top_char != '<' && last_top_char != ',') {
-                goto not_generic;
-              }
-              // Discard unmatched '<' comparisons from the condition.
-              if (pending_body) {
-                angle_depth = pending_body_angle_depth;
-                pending_body = false;
+              if (at_top) {
+                if (pending_body) {
+                  // Discard unmatched '<' comparisons from the condition.
+                  angle_depth = pending_body_angle_depth;
+                  pending_body = false;
+                } else if (last_top_char != '<' && last_top_char != ',') {
+                  goto not_generic;
+                }
               }
               brace_depth++;
               advance(lexer);
               continue;
             case '}':
               if (brace_depth == 0) goto not_generic;
-              if (--brace_depth == 0) last_top_char = '}';
+              if (--brace_depth == 0 && paren_depth == 0 && bracket_depth == 0) {
+                last_top_char = '}';
+              }
               advance(lexer);
               continue;
             case ';':

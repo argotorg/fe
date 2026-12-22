@@ -986,6 +986,7 @@ fn tree_sitter_parses_kind_and_conditional_arguments() {
         "fn f(_ h: Option<*u8>) {}",
         "type WrappedCond = Leaf<if BIG { u256 } else { u64 }>",
         "type Wrapped = Leaf<if A && B { u256 } else { u64 }>",
+        "type Wrapped = Leaf<if check(Box<{1}>::FLAG) && B { u256 } else { u64 }>",
         "type WrappedOr = Leaf<if A || B { u256 } else { u64 }>",
         "type WrappedLt = Leaf<if A < B { u256 } else { u64 }>",
         "type WrappedGt = Leaf<if A > B { u256 } else { u64 }>",
