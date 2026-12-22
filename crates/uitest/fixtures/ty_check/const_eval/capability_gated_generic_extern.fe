@@ -9,3 +9,30 @@ fn wrap(_ n: usize) -> usize {
 fn identity<const N: usize>(_ x: [u8; wrap(N)]) -> [u8; wrap(N)] {
     x
 }
+
+fn twice(_ n: usize) -> usize {
+    unsafe { host(n + n) }
+}
+
+fn repeated<const N: usize>(_ x: [u8; twice(N)]) -> [u8; twice(N)] {
+    x
+}
+
+use core::ops::Drop
+
+struct Token {
+    id: u256,
+}
+
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+fn with_drop(_ n: usize) -> usize {
+    let t = Token { id: 1 }
+    n
+}
+
+fn dropping<const N: usize>(_ x: [u8; with_drop(N)]) -> [u8; with_drop(N)] {
+    x
+}
