@@ -487,14 +487,14 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
         exprs.get(body.expr(db)).and_then(|e| e.clone().to_opt())
         && let Some(Expr::Path(Partial::Present(callee_path))) =
             exprs.get(callee_expr).and_then(|e| e.clone().to_opt())
-        && let Ok(PathRes::Func(ty)) = resolve_path(
+        && let Ok(res) = resolve_path(
             db,
             callee_path,
             body.scope(),
             PredicateListId::empty_list(db),
             true,
         )
-        && let Some(ScopeId::Item(ItemKind::Func(func))) = ty.as_scope(db)
+        && let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
         && let Some(hir_ret_ty) = func.ret_type_ref(db)
     {
         let ret_ty = lower_hir_ty(
@@ -529,9 +529,10 @@ fn build_stuck_type_eval<'db>(
         .exprs(db)
         .get(root_expr)
         .and_then(|e| e.clone().to_opt())
-        // TypeEvalData::Call has no receiver slot. Keep value calls as bodies.
+        // Call stores neither a value receiver nor the trait dispatch context.
         && typed_body.call_receiver(db, root_expr).is_none()
         && let Some(callable) = typed_body.callable_expr(root_expr)
+        && callable.trait_inst().is_none()
     {
         let mut extracted_args = Vec::with_capacity(call_args.len());
         let mut all_extracted = true;

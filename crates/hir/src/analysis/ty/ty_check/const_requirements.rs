@@ -1753,6 +1753,17 @@ pub(super) struct TypeRequirementFailure<'db> {
     failure: RequirementFailure<'db>,
 }
 
+pub(crate) fn constructed_type_is_valid<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    check_ty_wf(db, solve_cx, ty).is_wf()
+        && check_type_requirements(db, ty, scope, &FxHashSet::default()).is_none()
+}
+
 /// Returns the first unmet requirement in `ty`. Failures of the
 /// applications in `reported` were already reported where those types
 /// entered, so the search continues past them.

@@ -1,0 +1,43 @@
+struct X {}
+struct Y {}
+
+trait Choose {
+    fn ty(_ n: usize) -> Type { u16 }
+    fn required(_ n: usize) -> Type
+}
+
+impl Choose for X {
+    fn ty(_ n: usize) -> Type { if n == 0 { u8 } else { u32 } }
+    fn required(_ n: usize) -> Type { u64 }
+}
+
+impl Choose for Y {
+    fn required(_ n: usize) -> Type { u8 }
+}
+
+type Out<const N: usize> = X::ty(N)
+type Required<const N: usize> = X::required(N)
+type Generic<T: Choose, const N: usize> = T::ty(N)
+type GenericRequired<T: Choose, const N: usize> = T::required(N)
+
+fn overridden(_ x: Out<0>) -> u8 { x }
+fn required(_ x: Required<1>) -> u64 { x }
+fn generic(_ x: Generic<X, 1>) -> u32 { x }
+fn inherited(_ x: Generic<Y, 0>) -> u16 { x }
+fn generic_required(_ x: GenericRequired<X, 0>) -> u64 { x }
+
+struct Wrapper<T> { value: T }
+struct Factory {}
+
+impl Factory {
+    fn id(_ t: Type<* -> *>) -> Type<* -> *> { t }
+}
+
+trait Make {
+    fn identity(_ t: Type<* -> *>) -> Type<* -> *> { t }
+}
+
+impl Make for Factory {}
+
+fn inherent(_ x: own Factory::id(Wrapper)<u8>) -> Wrapper<u8> { x }
+fn associated(_ x: own Factory::identity(Wrapper)<u8>) -> Wrapper<u8> { x }

@@ -1928,7 +1928,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::ConstructType { op, args } => {
                 let args = self.eval_value_args(frame_idx, &args, origin)?;
-                Ok(self.eval_construct_type(result_ty, op, args, origin)?)
+                Ok(self.eval_construct_type(
+                    self.frames[frame_idx].body.owner,
+                    result_ty,
+                    op,
+                    args,
+                    origin,
+                )?)
             }
             SExpr::ArrayRepeat { ty, value } => {
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
@@ -3282,6 +3288,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn eval_construct_type(
         &self,
+        instance: SemanticInstance<'db>,
         expected_ty: TyId<'db>,
         op: crate::analysis::semantic::TypeConstructOp<'db>,
         args: Vec<CtfeConstValue<'db>>,
@@ -3321,6 +3328,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "incomplete compile-time type application".into(),
+                    });
+                }
+                let key = instance.key(self.db);
+                if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                    self.db,
+                    acc,
+                    key.owner(self.db).scope(),
+                    key.instantiate_typed_body(self.db).assumptions(),
+                ) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "compile-time type application does not satisfy its declaration requirements".into(),
                     });
                 }
                 acc
