@@ -3,11 +3,14 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/trait_family_wf_cycles_errors.fe
 ---
-error[3-0023]: the expression cannot be evaluated at compile time
-   ┌─ trait_family_wf_cycles_errors.fe:12:41
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_wf_cycles_errors.fe:12:43
    │
+ 9 │ const fn count_missing_outer<X: MissingOuter<App<trait LoopMissingOuter, u8>>>() -> usize {
+   │                                 --------------------------------------------- required by this bound on `count_missing_outer`
+   ·
 12 │ trait LoopMissingOuter<const N: usize = { count_missing_outer<u8>() }> {}
-   │                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsupported in const evaluation
+   │                                           ^^^^^^^^^^^^^^^^^^^^^^^ `u8` doesn't implement `MissingOuter<Req<u8: LoopMissingOuter>>`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ trait_family_wf_cycles_errors.fe:24:24

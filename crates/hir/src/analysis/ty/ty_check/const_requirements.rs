@@ -16,11 +16,14 @@ use crate::analysis::ty::trait_resolution::{
     check_written_type_wf, constraint::collect_constraints,
 };
 use crate::analysis::ty::{
-    const_ty::ConstBodyLowering,
+    const_ty::{ConstBodyLowering, ConstTyData, LoweringContext},
     subst::substitute_complete,
     ty_def::TyFlags,
-    ty_error::{check_written_ty, has_non_visibility_written_ty_error},
-    ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
+    ty_error::{check_written_ty, diag_from_invalid_cause, has_non_visibility_written_ty_error},
+    ty_lower::{
+        CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_opt_const_body,
+        lower_type_alias,
+    },
 };
 use crate::hir_def::{
     CompBinOp, GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId,
@@ -1039,26 +1042,85 @@ fn anon_const_position_check<'db>(
     body: Body<'db>,
     expected: TyId<'db>,
 ) -> RequirementCheck<'db> {
-    use crate::analysis::ty::const_ty::{ConstBodyFailure, const_body_failure};
     let owner = BodyOwner::AnonConstBody { body, expected };
     let (diags, typed) = infer_body(db, owner);
     if diags_allow_evaluation(db, diags) {
-        return check_body_requirements(db, owner, typed);
+        // Evaluation defaults an integer literal's open type, but a copied
+        // mutable access is an error all the same.
+        let mut check = check_body_requirements(db, owner, typed);
+        check.diags.extend(
+            diags
+                .iter()
+                .filter(|diag| matches!(diag, FuncBodyDiag::Body(BodyDiag::MutAccessCopied { .. })))
+                .cloned(),
+        );
+        return check;
     }
-    // A lone path to a constant is read as that constant, not checked as a
-    // body, so its failures are reported where the constant is.
+    // The type reports a failure only if the constant lowers to an invalid
+    // one whose error renders, never one of name resolution, of a path's
+    // segments or of its generic arguments; the parser reports a parse error.
+    // A constant that lowers to a valid, evaluated one although its body
+    // failed was read without inference: a lone path as what it names, an
+    // integer expression evaluated directly, either retyped to `expected`,
+    // and the type checks what it read. Then the body's other diagnostics
+    // are the type's or false. A qualified path that names no constant is
+    // left unevaluated for its uses to check, and nothing has validated the
+    // body: then they are all the position's.
     let position = body.scope().parent(db).unwrap_or(body.scope());
-    let mut check = RequirementCheck::default();
-    if !crate::analysis::ty::ty_lower::const_body_names_a_constant(
+    let lowered = lower_opt_const_body(
         db,
-        body,
+        Partial::Present(body),
         position,
         typed.assumptions(),
-    ) && let ConstBodyFailure::AtPosition(_) = const_body_failure(db, body, diags, typed)
-    {
-        check.diags = diags.clone();
+        &LoweringContext::new(),
+    )
+    .evaluate(db, Some(expected));
+    let const_mismatch = lowered
+        .ty(db)
+        .invalid_cause(db)
+        .and_then(|cause| match cause {
+            InvalidCause::ConstTyMismatch { expected, given } => Some((expected, given)),
+            _ => None,
+        });
+    let owns_all = matches!(lowered.data(db), ConstTyData::UnEvaluated { .. })
+        || lowered.ty(db).invalid_cause(db).is_some_and(|cause| {
+            !matches!(cause, InvalidCause::ParseError)
+                && diag_from_invalid_cause(DynLazySpan::invalid(), &cause).is_none()
+        });
+    let mut skipped_const_mismatch = false;
+    let diags = diags
+        .iter()
+        .filter(|diag| {
+            if owns_all {
+                return true;
+            }
+            if let Some((m_exp, m_giv)) = const_mismatch {
+                if !skipped_const_mismatch
+                    && matches!(
+                        diag,
+                        FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, given: g, .. })
+                            if *e == m_exp && *g == m_giv
+                    )
+                {
+                    skipped_const_mismatch = true;
+                    return false;
+                }
+                return true;
+            }
+            matches!(
+                diag,
+                FuncBodyDiag::NameRes(_) | FuncBodyDiag::Ty(TyDiagCollection::PathRes(_))
+            ) || matches!(
+                diag,
+                FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, .. }) if *e != expected
+            )
+        })
+        .cloned()
+        .collect();
+    RequirementCheck {
+        diags,
+        ..RequirementCheck::default()
     }
-    check
 }
 
 /// The anonymous constants written directly in `path`'s segments, such as

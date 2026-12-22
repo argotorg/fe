@@ -3,12 +3,14 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/trait_family_default_needs_its_own_check.fe
 ---
-error[3-0023]: the expression cannot be evaluated at compile time
-   ┌─ trait_family_default_needs_its_own_check.fe:14:33
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_default_needs_its_own_check.fe:12:18
    │
-14 │   trait SelfLoop<const N: usize = {
-   │ ╭─────────────────────────────────^
-15 │ │     let _x: Wrap<App<trait SelfLoop, u8>> = Wrap {}
-16 │ │     1
-17 │ │ }> where Arr<N>: Never {}
-   │ ╰─^ unsupported in const evaluation
+12 │     let _x: Wrap<App<trait SelfLoop, u8>> = Wrap {}
+   │                  ^^^^^^^^^^^^^^^^^^^^^^^ `Arr<1>` doesn't implement `Never`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_default_needs_its_own_check.fe:15:11
+   │
+15 │ fn f(_ x: App<trait SelfLoop, u8>) {}
+   │           ^^^^^^^^^^^^^^^^^^^^^^^ `Arr<1>` doesn't implement `Never`

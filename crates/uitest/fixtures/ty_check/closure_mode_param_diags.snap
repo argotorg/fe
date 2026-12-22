@@ -63,12 +63,6 @@ error[3-0015]: the expression is not supported in a const type context
 10 │     let _m = |_x: mut [u8; u8]| -> Box<FixedN<u8>> { Box {} }
    │                            ^^ expected a literal, const, or const fn call
 
-error[8-0030]: value is expected
-   ┌─ closure_mode_param_diags.fe:10:28
-   │
-10 │     let _m = |_x: mut [u8; u8]| -> Box<FixedN<u8>> { Box {} }
-   │                            ^^ `type` cannot be used as a value
-
 error[8-0031]: type annotation is needed
   ┌─ closure_mode_param_diags.fe:5:61
   │

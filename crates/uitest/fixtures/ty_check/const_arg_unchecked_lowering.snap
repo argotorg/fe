@@ -1,0 +1,48 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_arg_unchecked_lowering.fe
+---
+error[2-0002]: `N` is not found
+   ┌─ const_arg_unchecked_lowering.fe:13:47
+   │
+13 │ fn bound_on_impl(_ h: Holder<{ Needy<NoImpl>::N }>) {}
+   │                                               ^ `N` is not found
+
+error[2-0002]: `MissingTy` is not found
+   ┌─ const_arg_unchecked_lowering.fe:66:12
+   │
+66 │ const BAD: MissingTy = 4
+   │            ^^^^^^^^^ `MissingTy` is not found
+
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ const_arg_unchecked_lowering.fe:59:40
+   │
+59 │   fn inner_mismatch_hides_undefined(_ h: Holder<{
+   │ ╭────────────────────────────────────────^
+60 │ │     let _: u8 = true
+61 │ │     let _: u8 = false
+62 │ │     let _ = missing
+63 │ │     4
+64 │ │ }>) {}
+   │ ╰──^ expected `u8` type here, but `bool` is given
+
+error[8-0000]: type mismatch
+   ┌─ const_arg_unchecked_lowering.fe:61:17
+   │
+61 │     let _: u8 = false
+   │                 ^^^^^ expected `u8`, but `bool` is given
+
+error[8-0012]: undefined variable
+   ┌─ const_arg_unchecked_lowering.fe:62:13
+   │
+62 │     let _ = missing
+   │             ^^^^^^^ undefined variable `missing`
+
+warning[8-0121]: `var` copies a `mut` access
+   ┌─ const_arg_unchecked_lowering.fe:55:9
+   │
+55 │     var y = b.get()
+   │         ^ this binds a copy of the `usize`, so writes to it do not reach its place
+   │
+   = bind it with `let` to write through the access, or call the read projection to copy
