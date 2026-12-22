@@ -3246,6 +3246,9 @@ fn resolve_name_res_reporting<'db>(
             ScopeId::Item(item) => match item {
                 ItemKind::Struct(_) | ItemKind::Enum(_) => {
                     let adt_ref = AdtRef::try_from_item(item).unwrap();
+                    if lowering_cx.constructor_head == Some(path) {
+                        return Ok(PathRes::Ty(TyId::adt(db, adt_ref.as_adt(db))));
+                    }
                     PathRes::Ty(ty_from_adtref(
                         db,
                         path,
@@ -3289,6 +3292,13 @@ fn resolve_name_res_reporting<'db>(
                         ConstBodyLowering::Eager => lower_type_alias(db, type_alias),
                         ConstBodyLowering::Deferred => lower_type_alias_deferred(db, type_alias),
                     };
+                    if lowering_cx.constructor_head == Some(path) {
+                        return Ok(PathRes::TyAlias(
+                            alias.clone(),
+                            alias.alias_to(db).instantiate_identity(),
+                            None,
+                        ));
+                    }
                     let expected = alias.params(db).len();
                     let given = path.generic_args(db).len(db);
                     if given > expected {

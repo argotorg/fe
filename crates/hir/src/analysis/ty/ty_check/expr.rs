@@ -4738,7 +4738,6 @@ impl<'db> TyChecker<'db> {
         expected: TyId<'db>,
         path_span: crate::span::path::LazyPathSpan<'db>,
         path_expr_span: crate::span::expr::LazyPathExprSpan<'db>,
-        lowering_cx: &LoweringContext<'db>,
     ) -> Option<ExprProp<'db>> {
         use super::{TypeConstructArg, TypeConstructLowering};
         use crate::hir_def::{GenericArg, GenericArgListId, PathKind};
@@ -4785,6 +4784,8 @@ impl<'db> TyChecker<'db> {
             },
             path.parent(self.db),
         );
+        let mut lowering_cx = self.operand_lowering_context();
+        lowering_cx.constructor_head = Some(head_path);
         let head_res = self
             .resolve_path(
                 head_path,
@@ -4792,7 +4793,7 @@ impl<'db> TyChecker<'db> {
                 path_span,
                 path_expr_span.clone().into(),
                 BodyPathSite::Expr(self.body(), expr),
-                lowering_cx,
+                &lowering_cx,
             )
             .ok()?;
         use super::TypeConstructor;
@@ -4822,7 +4823,7 @@ impl<'db> TyChecker<'db> {
                     let (const_ty, rhs) = *pair;
                     (None, const_ty, rhs)
                 }
-                other => (None, None, other),
+                _ => return None,
             };
             match arg {
                 GenericArg::Type(ty_arg) => {
@@ -4998,7 +4999,6 @@ impl<'db> TyChecker<'db> {
                 expected,
                 path_span.clone(),
                 path_expr_span.clone(),
-                &lowering_cx,
             )
         {
             return prop;

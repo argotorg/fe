@@ -2046,10 +2046,6 @@ pub enum InvalidCause<'db> {
         given: TyId<'db>,
     },
 
-    /// Deferred placeholder for a `TypeKind::Expr` during structural scans
-    /// (e.g. `adt_field_params`), where `holds()` must stay conservative.
-    DeferredTypeExpr,
-
     /// Type alias parameter is not bound.
     /// NOTE: In our type system, type alias is a macro, so we can't perform
     /// partial application to type alias.
@@ -2406,7 +2402,6 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
-            InvalidCause::DeferredTypeExpr => "DeferredTypeExpr".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::Family(fault) => fault.describe(db),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),

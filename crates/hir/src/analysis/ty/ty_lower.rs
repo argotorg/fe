@@ -416,20 +416,21 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         return TyId::invalid(db, InvalidCause::ParseError);
     };
     if mode == ConstBodyLowering::Deferred {
-        // Defaults are reusable templates. Keep the expression and its prefix
-        // capture for normalization after substitution, without running CTFE.
-        if matches!(&capture, ConstCaptureEnv::Identity(domain) if domain.is_default()) {
-            let kind = infer_type_expr_expected_ty(db, body)
+        // Structural scans treat a neutral expression as holding every parameter.
+        // Avoid resolving its callee during discovery, which can reenter lowering.
+        // Defaults also support higher-kinded results after substitution.
+        let kind = if matches!(&capture, ConstCaptureEnv::Identity(domain) if domain.is_default()) {
+            infer_type_expr_expected_ty(db, body)
                 .is_type_val(db)
-                .unwrap_or(Kind::Star);
-            return TyId::type_eval(
-                db,
-                super::ty_def::TypeEvalData::Expr { body, capture },
-                kind,
-            );
-        }
-        // Structural scans must conservatively account for any field parameter.
-        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
+                .unwrap_or(Kind::Star)
+        } else {
+            Kind::Star
+        };
+        return TyId::type_eval(
+            db,
+            super::ty_def::TypeEvalData::Expr { body, capture },
+            kind,
+        );
     }
     let expected = infer_type_expr_expected_ty(db, body);
     let const_ty = ConstTyId::unevaluated(
@@ -1216,11 +1217,6 @@ fn lower_type_alias_from_hir_in_mode<'db>(
         )
     ) {
         TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
-    } else if matches!(
-        alias_to.data(db),
-        TyData::Invalid(InvalidCause::DeferredTypeExpr)
-    ) {
-        alias_to
     } else if alias_to.has_invalid(db) {
         // Should be reported by TypeAliasAnalysisPass
         TyId::invalid(db, InvalidCause::Other)

@@ -127,6 +127,9 @@ pub(crate) enum ConstBodyLowering {
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
+    /// Only the stripped final segment skips default application. Parent
+    /// segments still resolve with their own arguments and defaults.
+    pub(crate) constructor_head: Option<PathId<'db>>,
     const_bodies: ConstBodyLowering,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
@@ -156,6 +159,7 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            constructor_head: None,
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,

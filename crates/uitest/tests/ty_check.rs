@@ -652,3 +652,55 @@ fn wrong<const B: bool>(_ x: own left::Pick<B>) -> right::Pick<B> { x }
     let errors = error_headlines(&mut DriverDataBase::default(), path, source);
     assert_eq!(errors, ["error[8-0000]: type mismatch"]);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn computed_impl_header() {
+    let source = r#"
+struct Item {}
+trait Marker {}
+fn selected() -> Type { Item }
+impl Marker for selected() {}
+fn require_marker<T: Marker>() {}
+fn check() { require_marker<Item>() }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/computed_impl.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_adt_defaults() {
+    let source = r#"
+struct Box<T = u8> { value: T }
+struct Pair<T, U = u8> { first: T, second: U }
+fn make(_ t: Type) -> Type { Box<t> }
+fn make_pair(_ t: Type) -> Type { Pair<t> }
+type Wrapped<T = u8> = Box<T>
+fn wrap(_ t: Type) -> Type { Wrapped<t> }
+fn check_alias(_ x: own wrap(u16)) -> Box<u16> { x }
+fn check_box(_ x: own make(u16)) -> Box<u16> { x }
+fn check_pair(_ x: own make_pair(u16)) -> Pair<u16, u8> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/dynamic_defaults.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+    let excess = source.replace("Box<t>", "Box<t, u8>");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, &excess);
+    assert!(!errors.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recursive_computed_impl_alias() {
+    let source = r#"
+trait Marker {}
+type Loop = selected()
+fn selected() -> Type { Loop }
+impl Marker for Loop {}
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/recursive_impl.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert!(!errors.is_empty());
+}
