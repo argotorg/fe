@@ -506,6 +506,28 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
         if ret_ty.is_type_val(db).is_some() {
             return ret_ty;
         }
+        let owner = GenericParamOwner::Func(func);
+        let params = collect_generic_params(db, owner);
+        let offset = params.offset_to_explicit_params_position(db);
+        let cx = LoweringContext::new();
+        let written = lower_generic_arg_list(
+            db,
+            callee_path.generic_args(db),
+            body.scope(),
+            super::const_ty::assumptions_for_body(db, body),
+            &cx,
+        );
+        if let Ok(args) = params.complete_args(
+            db,
+            &params.params(db)[..offset],
+            &written,
+            DefaultApplication::StructuralMetadata(&cx),
+        ) && let Ok(subst) = CompleteSubst::for_owner(db, owner, args)
+            && let Ok(ret_ty) = Binder::bind(owner, ret_ty).instantiate_subst(db, &subst)
+            && ret_ty.is_type_val(db).is_some()
+        {
+            return ret_ty;
+        }
     }
     TyId::type_ty(db)
 }

@@ -3324,11 +3324,30 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let scope = key.owner(self.db).scope();
                 let assumptions = key.instantiate_typed_body(self.db).assumptions();
                 let acc = match base {
-                    TypeConstructor::Base(ty) => Some(
-                        operands
-                            .into_iter()
-                            .fold(ty, |ty, arg| TyId::app(self.db, ty, arg)),
-                    ),
+                    TypeConstructor::Base(ty) => {
+                        use crate::analysis::ty::{
+                            const_ty::LoweringContext, generic_defaults::DefaultApplication,
+                        };
+                        if let TyData::TyBase(TyBase::Adt(adt)) = ty.data(self.db) {
+                            operands = adt
+                                .param_set(self.db)
+                                .complete_args(
+                                    self.db,
+                                    &[],
+                                    &operands,
+                                    DefaultApplication::StructuralMetadata(&LoweringContext::new()),
+                                )
+                                .map_err(|_| CtfeError::InvalidOperation {
+                                    origin,
+                                    message: "invalid compile-time ADT arguments".into(),
+                                })?;
+                        }
+                        Some(
+                            operands
+                                .into_iter()
+                                .fold(ty, |ty, arg| TyId::app(self.db, ty, arg)),
+                        )
+                    }
                     TypeConstructor::Alias(alias) => instantiate_constructed_alias(
                         self.db,
                         &alias,
