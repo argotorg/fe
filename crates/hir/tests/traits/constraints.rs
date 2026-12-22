@@ -2247,3 +2247,60 @@ fn assert_nested_mark(name: &str, src: &str) {
     }
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn implied_trait_is_visible_on_an_unrelated_receiver() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "implied_visibility.fe".into(),
+        r#"
+mod m {
+    pub trait A { fn tag(self) -> u8 }
+    pub trait B { fn tag(self) -> u8 }
+    impl A for u8 { fn tag(self) -> u8 { 1 } }
+    impl B for u8 { fn tag(self) -> u8 { 2 } }
+}
+use m::B
+trait Mid { type Out: m::A }
+trait Outer { type Inner: Mid }
+fn f<T: Outer>(_ x: u8) -> u8 { x.tag() }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert_eq!(
+        diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+        ["multiple trait candidates found"]
+    );
+}
+
+#[test]
+fn second_growth_preserves_unused_equality_exit() {
+    for (supers, exit) in [
+        ("", "type Out: Sub<Elem = X>"),
+        ("", "type Out: Bridge<X>"),
+        (": ViaSuper<X>", ""),
+    ] {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "second_growth_exit.fe".into(),
+            &r#"
+trait Marker { fn mark(self) -> u256 }
+trait Sub { type Elem: Marker }
+trait Bridge<X> { type Next: Sub<Elem = X> }
+trait ViaSuper<X>: Bridge<X> {}
+trait R<X>SUPERS {
+    type A: R<Self>
+    type C: R<Self>
+    type D: R<Self>
+    EXIT
+}
+fn f<U, T: R<U>>(_ x: T::A::C) -> u256 { x.mark() }
+"#
+            .replace("SUPERS", supers)
+            .replace("EXIT", exit),
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+}

@@ -1741,7 +1741,7 @@ impl<'db> PredicateListId<'db> {
     fn extend_supertraits_only_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
         let mut work = PredicateWorklist::new(self.list(db));
 
-        while let Some(idx) = work.pop() {
+        while let Some(idx) = work.pop(Expansion::SupertraitsOnly) {
             let pred = work.predicates[idx];
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
@@ -1765,24 +1765,53 @@ impl<'db> PredicateListId<'db> {
         Self::new(db, work.predicates.into_iter().collect::<Vec<_>>())
     }
 
+    // Visibility needs only the finite closure of declarations, even when
+    // their instantiated projection chains would grow without bound.
+    pub(crate) fn implied_trait_defs(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> IndexSet<crate::hir_def::Trait<'db>> {
+        let mut defs: IndexSet<_> = self.list(db).iter().map(|pred| pred.def(db)).collect();
+        let mut i = 0;
+        while let Some(&owner) = defs.get_index(i) {
+            defs.extend(
+                trait_direct_expansion_edges(db, owner)
+                    .into_iter()
+                    .map(|edge| edge.def(db)),
+            );
+            i += 1;
+        }
+        defs
+    }
+
     fn extend_all_bounds_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
         let mut work = PredicateWorklist::new(self.list(db));
 
         let mut seen_self_independent_traits = FxHashSet::default();
         let mut self_dependencies = FxHashMap::default();
 
-        while let Some(idx) = work.pop() {
+        while let Some(idx) = work.pop(Expansion::AllBounds) {
             let pred = work.predicates[idx];
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
+            let exit_only = work.embed_depth[idx] == 2;
+            let mut subject = pred.self_ty(db);
+            let mut blocked_edges = FxHashSet::default();
+            while let TyData::AssocTy(assoc_ty) = subject.data(db) {
+                blocked_edges.insert((assoc_ty.trait_.def(db), assoc_ty.name));
+                subject = assoc_ty.trait_.self_ty(db);
+            }
+
             // 1. Collect super traits
             for super_trait in hir_trait.super_traits(db) {
-                let inst = normalize_from_assumptions(
-                    db,
-                    super_trait.instantiate(db, pred.args(db)),
-                    hir_trait.scope(),
-                    evidence,
-                );
+                let inst = super_trait.instantiate(db, pred.args(db));
+                if exit_only
+                    && inst.assoc_type_bindings(db).is_empty()
+                    && !trait_reaches_assoc_type_binding_avoiding(db, inst.def(db), &blocked_edges)
+                {
+                    continue;
+                }
+                let inst = normalize_from_assumptions(db, inst, hir_trait.scope(), evidence);
                 let Some(inst) = filter_recursive_projections(db, pred, inst, Expansion::AllBounds)
                 else {
                     continue;
@@ -1798,12 +1827,6 @@ impl<'db> PredicateListId<'db> {
             // associated-type equality binding (such as `type Out: Sub<Elem = X>`).
             // Recursive or pure-bound projection chains are resolved on demand
             // in the trait solver.
-            let mut subject = pred.self_ty(db);
-            let mut blocked_edges = FxHashSet::default();
-            while let TyData::AssocTy(assoc_ty) = subject.data(db) {
-                blocked_edges.insert((assoc_ty.trait_.def(db), assoc_ty.name));
-                subject = assoc_ty.trait_.self_ty(db);
-            }
             let subject_is_assoc_ty = !blocked_edges.is_empty();
 
             // Only share deeper equality searches. Roots need their own depth-1
@@ -1846,8 +1869,7 @@ impl<'db> PredicateListId<'db> {
                 let assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_ty_name);
 
                 for bound in assoc_ty.assoc_type_bounds(db, trait_type) {
-                    if subject_is_assoc_ty
-                        && !explicitly_bound
+                    if (exit_only || (subject_is_assoc_ty && !explicitly_bound))
                         && bound.assoc_type_bindings(db).is_empty()
                     {
                         let mut next_blocked = blocked_edges.clone();
@@ -1900,6 +1922,7 @@ struct PredicateWorklist<'db> {
     expanded: Vec<bool>,
     pending_zero: Vec<usize>,
     pending_one: Vec<usize>,
+    pending_exits: Vec<usize>,
     embed_memo: FxHashMap<(TyId<'db>, TyId<'db>), bool>,
 }
 
@@ -1914,14 +1937,22 @@ impl<'db> PredicateWorklist<'db> {
             expanded: vec![false; n],
             pending_zero: (0..n).collect(),
             pending_one: Vec::new(),
+            pending_exits: Vec::new(),
             predicates,
             embed_memo: FxHashMap::default(),
         }
     }
 
-    fn pop(&mut self) -> Option<usize> {
+    fn pop(&mut self, expansion: Expansion) -> Option<usize> {
         loop {
-            let idx = self.pending_zero.pop().or_else(|| self.pending_one.pop())?;
+            let idx = self
+                .pending_zero
+                .pop()
+                .or_else(|| self.pending_one.pop())
+                .or_else(|| match expansion {
+                    Expansion::SupertraitsOnly => None,
+                    Expansion::AllBounds => self.pending_exits.pop(),
+                })?;
             // A promotion to depth zero leaves a stale entry at depth one.
             if !self.expanded[idx] {
                 self.expanded[idx] = true;
@@ -1979,7 +2010,15 @@ impl<'db> PredicateWorklist<'db> {
         match path_depth {
             0 => self.pending_zero.push(derived),
             1 => self.pending_one.push(derived),
-            _ => {} // Retain the second growth step without expanding it.
+            // At the cutoff only inspect unused equality exits on projections.
+            // Follow their consequences while they introduce no further growth.
+            2 if self.path_depth[parent] < 2
+                && matches!(inst.self_ty(db).data(db), TyData::AssocTy(_)) =>
+            {
+                self.pending_exits.push(derived)
+            }
+            2 if embed_depth == 0 => self.pending_exits.push(derived),
+            _ => {}
         }
     }
 }

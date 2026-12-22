@@ -998,15 +998,14 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             self.db,
             self.scope,
             self.assumptions
-                .list(self.db)
-                .iter()
-                .chain(&shapes)
+                .implied_trait_defs(self.db)
+                .into_iter()
+                .chain(shapes.iter().map(|inst| inst.def(self.db)))
                 // Projection bounds assembled on demand also bring their methods into scope.
                 .chain(self.candidates.traits.iter().filter_map(|cand| match cand {
-                    AssembledTraitMethodCand::Assumption { inst, .. } => Some(inst),
+                    AssembledTraitMethodCand::Assumption { inst, .. } => Some(inst.def(self.db)),
                     AssembledTraitMethodCand::Impl { .. } => None,
-                }))
-                .map(|inst| inst.def(self.db)),
+                })),
         )
     }
 }
