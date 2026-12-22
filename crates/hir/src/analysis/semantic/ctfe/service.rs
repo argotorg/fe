@@ -14,7 +14,7 @@ use crate::analysis::{
         STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
         SemanticAccessCheckResult, SemanticBody, SemanticInstance, SemanticInstanceKey,
         SemanticLocalRole, UnaryOp,
-        access::{body_check, first_non_trivial_drop_diag},
+        access::{body_check, check_const_drops},
         array_const, bool_const,
         consts::{instantiate_const_template, retype_verified_sem_const},
         enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
@@ -397,7 +397,13 @@ fn admit_term_graph<'db>(
         };
         let diagnostic = match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { drops, .. } => {
-                first_non_trivial_drop_diag(db, instance, drops)
+                match check_const_drops(db, instance, drops) {
+                    Ok(dependency) => {
+                        admitted &= dependency.is_none();
+                        None
+                    }
+                    Err(diag) => Some(diag),
+                }
             }
             SemanticAccessCheckResult::Err(diag) => Some(*diag),
             SemanticAccessCheckResult::Blocked(_) => {
@@ -429,6 +435,13 @@ fn admit_term_graph<'db>(
                         SExpr::Call { callee, .. } => (callee.key, root_origin(stmt.origin)),
                         SExpr::Const(SConst::Ref(reference)) => {
                             (reference.instance(db), root_origin(reference.origin(db)))
+                        }
+                        SExpr::CodeRegionRef { .. }
+                        | SExpr::CodeRegionLen { .. }
+                        | SExpr::CodeRegionOffset { .. } => {
+                            return Err(CtfeError::NonConstCall {
+                                origin: root_origin(stmt.origin),
+                            });
                         }
                         _ => continue,
                     };

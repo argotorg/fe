@@ -2101,62 +2101,77 @@ impl DiagnosticVoucher for ReachedConstEvalFailure<'_> {
     }
 }
 
-/// Returns the first compile-time destructor diagnostic for an instance whose
-/// `DropElaboration` still contains non-trivial destruction parts.
-pub(crate) fn first_non_trivial_drop_diag<'db>(
+/// A definite destructor takes priority over any unresolved part. Return
+/// the first type still needed to prove trivial destruction, if any.
+pub(crate) fn check_const_drops<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     drops: &DropElaboration,
-) -> Option<SemanticDiagnosticId<'db>> {
-    let (stmt_id, _) = drops.drops.iter().find(|(_, parts)| !parts.is_empty())?;
-    let body = &normalize_semantic_body(db, instance).ok()?.body;
-    let statement = body
-        .blocks
-        .iter()
-        .flat_map(|block| &block.statements)
-        .find(|statement| statement.id == *stmt_id)?;
-    let NStatementKind::Drop { target } = &statement.kind else {
-        return None;
-    };
-    let ty = match target {
-        NDropTarget::Place(place) => place.ty,
-        NDropTarget::Value(value) => body.values[value.index()].ty,
-    };
+) -> Result<Option<TyId<'db>>, SemanticDiagnosticId<'db>> {
+    if drops.drops.iter().all(|(_, parts)| parts.is_empty()) {
+        return Ok(None);
+    }
+    let body = &normalize_semantic_body(db, instance)
+        .expect("body already passed access checking")
+        .body;
     let owner = instance.key(db).owner(db);
-    let fallback_origin = match statement.origin {
-        SemOrigin::Synthetic => match target {
-            NDropTarget::Place(place) => match place.origin {
-                SemOrigin::Synthetic => match place.base {
-                    NPlaceBase::Root(root) => body.roots[root.index()].origin,
-                    _ => SemOrigin::Body(owner),
+    let assumptions = instance.assumptions(db);
+    let mut unresolved = None;
+    for statement in body.blocks.iter().flat_map(|block| &block.statements) {
+        let NStatementKind::Drop { target } = &statement.kind else {
+            continue;
+        };
+        let ty = match target {
+            NDropTarget::Place(place) => place.ty,
+            NDropTarget::Value(value) => body.values[value.index()].ty,
+        };
+        for part in drops.parts(statement.id) {
+            let part_ty = instance.normalized_ty(db, drop_part_ty(db, instance, ty, &part.path));
+            match ty_destructor_status(db, owner.scope(), assumptions, part_ty) {
+                DestructorStatus::Trivial => continue,
+                DestructorStatus::Unresolved => {
+                    unresolved.get_or_insert(part_ty);
+                    continue;
+                }
+                DestructorStatus::HasDrop => {}
+            }
+            let fallback_origin = match statement.origin {
+                SemOrigin::Synthetic => match target {
+                    NDropTarget::Place(place) => match place.origin {
+                        SemOrigin::Synthetic => match place.base {
+                            NPlaceBase::Root(root) => body.roots[root.index()].origin,
+                            _ => SemOrigin::Body(owner),
+                        },
+                        origin => origin,
+                    },
+                    NDropTarget::Value(value) => body.values[value.index()].origin,
                 },
                 origin => origin,
-            },
-            NDropTarget::Value(value) => body.values[value.index()].origin,
-        },
-        origin => origin,
-    };
-    let origin = if matches!(fallback_origin, SemOrigin::Synthetic) {
-        SemOrigin::Body(owner)
-    } else {
-        fallback_origin
-    };
-    Some(SemanticDiagnosticId::new(
-        db,
-        SemanticDiagnostic::new(
-            instance,
-            SemanticDiagnosticKind::ConstDestructor,
-            format!(
-                "destroying `{}` may run a `Drop` implementation, which compile-time code cannot",
-                ty.pretty_print(db)
-            ),
-            SemanticDiagnosticSpan::OriginWithTemplateFallback {
-                owner,
-                template_owner: body.template_owner,
-                origin,
-            },
-        ),
-    ))
+            };
+            let origin = if matches!(fallback_origin, SemOrigin::Synthetic) {
+                SemOrigin::Body(owner)
+            } else {
+                fallback_origin
+            };
+            return Err(SemanticDiagnosticId::new(
+                db,
+                SemanticDiagnostic::new(
+                    instance,
+                    SemanticDiagnosticKind::ConstDestructor,
+                    format!(
+                        "destroying `{}` may run a `Drop` implementation, which compile-time code cannot",
+                        ty.pretty_print(db)
+                    ),
+                    SemanticDiagnosticSpan::OriginWithTemplateFallback {
+                        owner,
+                        template_owner: body.template_owner,
+                        origin,
+                    },
+                ),
+            ));
+        }
+    }
+    Ok(unresolved)
 }
 
 #[cfg(test)]

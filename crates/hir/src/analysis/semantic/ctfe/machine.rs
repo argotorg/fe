@@ -24,7 +24,7 @@ use crate::{
             SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind, STerminatorKind, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticAccessCheckResult, SemanticBody,
             SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
-            access::{body_check, first_non_trivial_drop_diag},
+            access::{body_check, check_const_drops},
             array_const, bool_const, bytes_const,
             consts::instantiate_const_template,
             enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
@@ -1523,14 +1523,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // compile-time trivial-destruction discharge for this instance.
                 match body_check(self.db, instance) {
                     SemanticAccessCheckResult::Ok { drops, .. } => {
-                        if let Some(diagnostic) =
-                            first_non_trivial_drop_diag(self.db, instance, drops)
+                        if let Some(ty) =
+                            check_const_drops(self.db, instance, drops).map_err(|diagnostic| {
+                                CtfeError::BodyCheckFailed {
+                                    origin: SemOrigin::Body(owner),
+                                    diagnostic,
+                                }
+                            })?
                         {
-                            return Err(CtfeError::BodyCheckFailed {
-                                origin: SemOrigin::Body(owner),
-                                diagnostic,
-                            }
-                            .into());
+                            return Err(EvalStop::Blocked(BlockedInfo::new(
+                                ConstDemandKind::Value,
+                                ConstDependency::Type(ty),
+                                origin,
+                            )));
                         }
                         Ok(body)
                     }
