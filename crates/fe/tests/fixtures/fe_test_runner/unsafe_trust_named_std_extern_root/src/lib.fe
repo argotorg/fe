@@ -1,0 +1,6 @@
+// The checked package calls itself `std` and calls a foreign function without
+// `unsafe`. Only the toolchain's library has that exemption.
+extern {
+    fn host_zero() -> i32
+}
+pub fn zero() -> i32 { host_zero() }

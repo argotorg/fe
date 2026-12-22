@@ -91,15 +91,17 @@ pub fn discover_and_init(db: &mut DriverDataBase, root_url: &Url) -> DiscoveredP
         return result;
     };
 
+    let mut validation_cache = ingot_handler::WorkspaceValidationCache::default();
+
     // Init workspace root if present
     if let Some(ws_root) = &discovery.workspace_root {
-        init_ingot(db, ws_root);
+        init_ingot_graph_with_cache(db, ws_root, &mut validation_cache);
         result.ingot_urls.push(ws_root.clone());
     }
 
     // Init all discovered ingots (workspace members)
     for url in &discovery.ingot_roots {
-        init_ingot(db, url);
+        init_ingot_graph_with_cache(db, url, &mut validation_cache);
         result.ingot_urls.push(url.clone());
     }
 
@@ -115,7 +117,7 @@ pub fn discover_and_init(db: &mut DriverDataBase, root_url: &Url) -> DiscoveredP
         .to_file_path()
         .is_ok_and(|p| p.join("fe.toml").is_file());
     if root_has_config {
-        init_ingot(db, root_url);
+        init_ingot_graph_with_cache(db, root_url, &mut validation_cache);
         result.ingot_urls.push(root_url.clone());
         return result;
     }
@@ -189,12 +191,12 @@ pub fn discover_and_init(db: &mut DriverDataBase, root_url: &Url) -> DiscoveredP
         // handle workspaces (expands members) vs plain ingots.
         if let Ok(sub_discovery) = discover_context(&dir_url, false) {
             if let Some(ws_root) = &sub_discovery.workspace_root {
-                init_ingot(db, ws_root);
+                init_ingot_graph_with_cache(db, ws_root, &mut validation_cache);
                 result.ingot_urls.push(ws_root.clone());
             }
             for url in &sub_discovery.ingot_roots {
                 if !result.ingot_urls.contains(url) {
-                    init_ingot(db, url);
+                    init_ingot_graph_with_cache(db, url, &mut validation_cache);
                     result.ingot_urls.push(url.clone());
                     if let Ok(p) = url.to_file_path() {
                         ingot_src_dirs.push(p);
@@ -202,7 +204,7 @@ pub fn discover_and_init(db: &mut DriverDataBase, root_url: &Url) -> DiscoveredP
                 }
             }
             if sub_discovery.workspace_root.is_none() && sub_discovery.ingot_roots.is_empty() {
-                init_ingot(db, &dir_url);
+                init_ingot_graph_with_cache(db, &dir_url, &mut validation_cache);
                 result.ingot_urls.push(dir_url);
             }
         }
@@ -248,11 +250,20 @@ pub fn check_library_requirements(db: &DriverDataBase) -> Vec<String> {
 }
 
 fn init_ingot_graph(db: &mut DriverDataBase, ingot_url: &Url) -> bool {
+    let mut validation_cache = ingot_handler::WorkspaceValidationCache::default();
+    init_ingot_graph_with_cache(db, ingot_url, &mut validation_cache)
+}
+
+fn init_ingot_graph_with_cache(
+    db: &mut DriverDataBase,
+    ingot_url: &Url,
+    validation_cache: &mut ingot_handler::WorkspaceValidationCache,
+) -> bool {
     tracing::info!(target: "resolver", "Starting ingot resolution for: {}", ingot_url);
     let checkout_root = remote_checkout_root(ingot_url);
     db.dependency_graph().register_root_ingot(db, ingot_url);
-    let mut handler = IngotHandler::new(db);
-    let mut ingot_graph_resolver = GraphResolverImpl::new(ingot_resolver(checkout_root));
+    let mut handler = IngotHandler::new(db, validation_cache);
+    let mut ingot_graph_resolver = GraphResolverImpl::new(ingot_resolver(checkout_root.clone()));
 
     // The root can fail to resolve, for example when its directory does not exist or was
     // removed after the caller looked. The handler has reported the reason.
@@ -262,6 +273,30 @@ fn init_ingot_graph(db: &mut DriverDataBase, ingot_url: &Url) -> bool {
     {
         return true;
     }
+
+    let mut resolved_urls = handler.resolved_ingot_urls();
+    let mut failed_builtins = HashSet::new();
+    while let Some((builtin_url, builtin_descriptor)) =
+        handler.next_pending_implicit_builtin(&resolved_urls, &failed_builtins)
+    {
+        let builtin_checkout_root = if matches!(builtin_descriptor, IngotDescriptor::Remote(_)) {
+            checkout_root.clone()
+        } else {
+            remote_checkout_root(&builtin_url)
+        };
+        let mut builtin_resolver = GraphResolverImpl::new(ingot_resolver(builtin_checkout_root));
+        let errors_before = handler.resolution_error_count();
+        let resolve_failed = builtin_resolver
+            .graph_resolve(&mut handler, &builtin_descriptor)
+            .is_err();
+        if resolve_failed || handler.resolution_error_count() > errors_before {
+            failed_builtins.insert(builtin_url.clone());
+            handler.invalidate_failed_builtin(&builtin_url);
+        }
+        resolved_urls.insert(builtin_url);
+        resolved_urls.extend(handler.resolved_ingot_urls());
+    }
+    handler.publish_pending_workspace_members(&failed_builtins);
 
     let mut had_diagnostics = handler.had_diagnostics();
 
