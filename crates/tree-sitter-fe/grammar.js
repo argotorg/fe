@@ -55,6 +55,13 @@ module.exports = grammar({
   ],
 
   conflicts: $ => [
+    // Keep tuple and constructor patterns viable until a following ::
+    // distinguishes a computed receiver from a completed pattern.
+    [$.tuple_type, $.tuple_pattern],
+    [$.path_type, $._pattern_path],
+    [$.path_type, $._pattern_path, $._path],
+    [$._type, $._pattern_path],
+    [$._pattern_path, $._path],
     [$.path_type, $._expression, $._condition_atom_no_let, $._path],
     [$.path_type, $._expression],
     [$.path_type, $._expression, $._path],
@@ -1043,7 +1050,7 @@ module.exports = grammar({
       ']',
     )),
 
-    // scoped_path: used in both expression and type contexts
+    // scoped_path: used in expressions, types, and patterns
     // Left side uses _path for recursive qualification.
     // Also supports generic args on intermediate segments: Foo<T>::method,
     // and computed type roots: rpow(Pair, 3)::fft, (if cond { A } else { B })::new
@@ -1509,7 +1516,12 @@ module.exports = grammar({
 
     // A pattern's path starts as any path does, a qualified type included:
     // `<T as Trait>::Out { x }`.
-    _pattern_path: $ => choice($.path, $.qualified_path_type),
+    _pattern_path: $ => choice(
+      // Match path_type precedence so ((a, b), _) can still reduce as a pattern.
+      prec(PREC.PATH + 5, $.path),
+      $.scoped_path,
+      $.qualified_path_type,
+    ),
 
     path_tuple_pattern: $ => prec(2, seq(
       $._pattern_path,

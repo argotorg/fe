@@ -1030,3 +1030,25 @@ fn tree_sitter_keeps_comparisons_before_control_flow_bodies() {
         assert!(!sexp.contains("generic_arg_list"), "{source}: {sexp}");
     }
 }
+
+#[test]
+fn tree_sitter_parses_computed_pattern_paths() {
+    let mut parser = new_parser();
+    for source in [
+        r#"fn f() {
+    let pick(1)::Pair { a, b } = value
+    match value {
+        (if true { Choice } else { Choice })::One => 1,
+        pick(1)::One => 2,
+        pick(1)::Pair(x, y) => x,
+        Choice::Pair(x, ..) => pick(x),
+        ((x, y), Some(z)) => y,
+        name => name,
+    }
+}"#,
+        include_str!("../../uitest/fixtures/ty_check/const_eval/ctfe_computed_receiver.fe"),
+    ] {
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+}
