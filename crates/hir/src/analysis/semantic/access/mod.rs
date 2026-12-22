@@ -1208,6 +1208,27 @@ fn effect_is_erased<'db>(
     runtime_zero_sized_ty(db, callee, ty, true, &mut FxHashSet::default())
 }
 
+/// MIR stores session copies after End, which only a returning slide reaches.
+/// Successful EVM halts flush held copies separately, including in the slide.
+fn slide_may_write_back<'db>(
+    db: &'db dyn HirAnalysisDb,
+    projection: SemanticInstance<'db>,
+) -> bool {
+    let Ok(artifacts) = normalize_runtime_semantic_body(db, projection) else {
+        return true;
+    };
+    let body = &artifacts.body;
+    phase_reachable_blocks(body, true, HaltPhase::Slide)
+        .into_iter()
+        .any(|block| {
+            matches!(
+                body.blocks[block.index()].terminator.kind,
+                NTerminatorKind::Return(_)
+            )
+        })
+        || may_halt_successfully(db, projection, HaltPhase::Slide)
+}
+
 /// Borrow and projection holds last until End. Runtime normalization can
 /// remove every End, leaving only successful halts able to flush the copy.
 fn lane_access_may_write_back<'db>(
@@ -1215,9 +1236,11 @@ fn lane_access_may_write_back<'db>(
     caller: SemanticInstance<'db>,
     body: &NormalizedBody<'db>,
     value: NValueId,
+    projection: Option<SemanticInstance<'db>>,
 ) -> bool {
     let reach = access_reach(body, value);
-    reach.reaches_end || statements_may_halt(db, caller, body, reach.statements)
+    (reach.reaches_end && projection.is_none_or(|callee| slide_may_write_back(db, callee)))
+        || statements_may_halt(db, caller, body, reach.statements)
 }
 
 struct AccessReach<'a, 'db> {
@@ -1286,7 +1309,8 @@ fn effect_may_write_back<'db>(
 ) -> bool {
     // Ordinary effects release on return. Projections keep the session open.
     (semantic_may_return(db, instance)
-        && (!instance.is_projection(db) || lane_access_may_write_back(db, caller, body, result)))
+        && (!instance.is_projection(db)
+            || lane_access_may_write_back(db, caller, body, result, Some(instance))))
         || may_halt_successfully(db, instance, HaltPhase::Entry)
 }
 
@@ -1666,6 +1690,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                             if arg.required_mut
                                 && place_is_lane_entry(&arg.place)
                                 && !effect_is_erased(db, callee, arg.binding_idx)
+                                && (unwind || slide_may_write_back(db, callee))
                             {
                                 visit(&arg.place, LaneAccess::Release(def.origin));
                             }
@@ -1714,7 +1739,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                                         && (drop_elaboration.is_none()
                                             || !place_is_lane_entry(place)
                                             || lane_access_may_write_back(
-                                                db, instance, body, *result,
+                                                db, instance, body, *result, None,
                                             )) =>
                                 {
                                     LaneAccess::ReadWrite

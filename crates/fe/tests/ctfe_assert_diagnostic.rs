@@ -969,6 +969,31 @@ fn finish(_ x: mut u32) -> ! {
             true,
         ),
         (
+            "panic_in_slide",
+            r#"fn projected() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    core::panic()
+}
+fn update(_ x: mut u32) { x = 1 }"#,
+            "with (mut counters[key]) { update(mut projected()) }",
+            false,
+        ),
+        (
+            "return_from_slide",
+            r#"fn projected() -> mut u32 uses (x: mut u32) {
+    yield mut x
+}
+fn update(_ x: mut u32) { x = 1 }"#,
+            "with (mut counters[key]) { update(mut projected()) }",
+            true,
+        ),
+        (
+            "halt_in_slide",
+            &format!("{HALTING_SLIDE}\nfn update(_ x: mut u32) {{ x = 1 }}"),
+            "with (mut counters[key]) { update(mut projected()) }",
+            true,
+        ),
+        (
             "abort_projection",
             format!("{HALTING_SLIDE}\nfn abort(_ x: mut u32) -> ! {{ core::panic() }}").as_str(),
             "with (mut counters[key]) { abort(mut projected()) }",
