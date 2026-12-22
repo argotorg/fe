@@ -576,3 +576,89 @@ fn remote_workspace_sparse_checkout_expansion_refreshes_membership_caches() {
         "expanding a sparse checkout for a sibling member must refresh workspace membership caches"
     );
 }
+
+#[test]
+fn cold_sparse_git_dep_selects_remote_workspace_sibling_std() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    let repo_dir = root.join("sparse_builtin_repo");
+    write(
+        &repo_dir.join("fe.toml"),
+        "[workspace]\nname = \"remote_ws\"\nversion = \"0.1.0\"\nmembers = [\"std\", \"dep_lib\"]\n",
+    );
+    write(
+        &repo_dir.join("std/fe.toml"),
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &repo_dir.join("std/src/lib.fe"),
+        "pub fn from_remote_ws_std() -> u256 { 42 }\n",
+    );
+    write(
+        &repo_dir.join("dep_lib/fe.toml"),
+        "[ingot]\nname = \"dep_lib\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &repo_dir.join("dep_lib/src/lib.fe"),
+        "pub fn call_std() -> u256 { std::from_remote_ws_std() }\n",
+    );
+    let rev = init_git_repo(&repo_dir);
+    let repo_url = Url::from_directory_path(&repo_dir).unwrap();
+
+    let app_dir = root.join("app");
+    write(
+        &app_dir.join("fe.toml"),
+        &format!(
+            "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_lib = {{ source = \"{repo_url}\", rev = \"{rev}\", path = \"dep_lib\" }}\n"
+        ),
+    );
+    write(
+        &app_dir.join("src/lib.fe"),
+        "pub fn run() -> u256 { dep_lib::call_std() }\n",
+    );
+
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut db = new_db();
+    let had_diagnostics = init_ingot(&mut db, &app_url);
+    assert!(
+        !had_diagnostics,
+        "cold sparse git dependency should materialize and select its workspace sibling std"
+    );
+
+    let app = db
+        .workspace()
+        .containing_ingot(&db, app_url.clone())
+        .expect("app");
+    let dep_lib_url = app
+        .dependencies(&db)
+        .iter()
+        .find(|(alias, _)| alias == "dep_lib")
+        .map(|(_, url)| url.clone())
+        .expect("dep_lib dependency");
+    let dep_lib = db
+        .workspace()
+        .containing_ingot(&db, dep_lib_url.clone())
+        .expect("dep_lib");
+    let resolved_std_url = dep_lib
+        .dependencies(&db)
+        .iter()
+        .find(|(alias, _)| alias == "std")
+        .map(|(_, url)| url.clone())
+        .expect("dep_lib std dependency");
+    assert_ne!(
+        resolved_std_url.scheme(),
+        "builtin-std",
+        "dep_lib must select its remote workspace std rather than falling back to embedded std"
+    );
+    assert!(
+        resolved_std_url.as_str().ends_with("/std/"),
+        "expected remote workspace std URL, got {resolved_std_url}"
+    );
+    assert!(
+        db.dependency_graph()
+            .remote_git_for_local(&db, &resolved_std_url)
+            .is_some(),
+        "materialized remote workspace std must preserve remote Git provenance"
+    );
+}

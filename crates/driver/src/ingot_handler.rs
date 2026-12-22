@@ -45,6 +45,7 @@ pub(crate) struct WorkspaceValidationCache {
     pub(crate) workspace_member_sets: HashMap<Url, Option<HashSet<Url>>>,
     pub(crate) owning_workspaces: HashMap<Url, Option<Url>>,
     workspace_summaries: HashMap<Url, Result<WorkspaceBuiltinSummary, String>>,
+    materialized_remote_workspaces: HashSet<Url>,
 }
 
 pub struct IngotHandler<'a> {
@@ -303,6 +304,48 @@ impl<'a> IngotHandler<'a> {
             return IngotDescriptor::Remote(git_desc);
         }
         IngotDescriptor::Local(builtin_url.clone())
+    }
+
+    fn ensure_remote_workspace_materialized(
+        &mut self,
+        workspace_root: &Url,
+        description: &GitDescription,
+        checkout_path: &Utf8Path,
+    ) {
+        if !self
+            .validation_cache
+            .materialized_remote_workspaces
+            .insert(workspace_root.clone())
+        {
+            return;
+        }
+        let Ok(ws_rel_path) = relative_path_within_checkout(checkout_path, workspace_root) else {
+            return;
+        };
+        if description.path == ws_rel_path {
+            return;
+        }
+        let Some(remote_checkout_root) = checkout_path.parent() else {
+            return;
+        };
+        let mut ws_description =
+            GitDescription::new(description.source.clone(), description.rev.clone());
+        if let Some(rel_path) = ws_rel_path {
+            ws_description = ws_description.with_path(rel_path);
+        }
+        struct NoopGitHandler;
+        impl resolver::ResolutionHandler<resolver::git::GitResolver> for NoopGitHandler {
+            type Item = ();
+            fn handle_resolution(
+                &mut self,
+                _description: &GitDescription,
+                _resource: resolver::git::GitResource,
+            ) -> Self::Item {
+            }
+        }
+        let mut git_resolver = resolver::git::GitResolver::new(remote_checkout_root.to_owned());
+        let mut noop = NoopGitHandler;
+        let _ = resolver::Resolver::resolve(&mut git_resolver, &mut noop, &ws_description);
     }
 
     fn invalidate_remote_checkout_caches(&mut self, checkout_path: &Utf8Path) {
@@ -2015,7 +2058,18 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
             files_error,
         } = resource;
 
-        if let IngotOrigin::Remote { checkout_path, .. } = &origin {
+        if let IngotOrigin::Remote {
+            description,
+            checkout_path,
+            ..
+        } = &origin
+        {
+            if let Some(ws) = &workspace_root
+                && ws != &ingot_url
+                && description.path.is_some()
+            {
+                self.ensure_remote_workspace_materialized(ws, description, checkout_path);
+            }
             self.invalidate_remote_checkout_caches(checkout_path);
         }
 
