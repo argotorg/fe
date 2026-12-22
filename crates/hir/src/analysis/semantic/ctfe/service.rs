@@ -331,8 +331,8 @@ fn extract_whole_const_term<'db>(
     let mut extraction = TermExtraction {
         profile: config.profile,
         next_order: 0,
-        remaining: config.step_limit.min(256),
-        depth_limit: config.recursion_limit.min(64),
+        remaining: config.step_limit.min(TERM_WORK_LIMIT),
+        depth_limit: config.recursion_limit.min(TERM_DEPTH_LIMIT),
     };
     let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction);
     let Some(term) = term else {
@@ -345,6 +345,9 @@ fn extract_whole_const_term<'db>(
         .then_some(term))
 }
 
+const TERM_WORK_LIMIT: usize = 256;
+const TERM_DEPTH_LIMIT: usize = 64;
+
 /// Check reachable instances independently of the single-use term walk.
 /// A definite rejection survives blocked execution. Incomplete admission
 /// requires retaining the original computation.
@@ -353,13 +356,21 @@ fn admit_term_graph<'db>(
     root: SemanticInstanceKey<'db>,
     config: &CtfeConfig,
 ) -> Result<bool, CtfeError<'db>> {
-    let mut pending = vec![(root, SemOrigin::Body(root.owner(db)))];
+    let depth_limit = config.recursion_limit;
+    let work_limit = config.step_limit.min(TERM_WORK_LIMIT);
+    let origin = SemOrigin::Body(root.owner(db));
+    if depth_limit == 0 {
+        return Err(CtfeError::RecursionLimitExceeded { origin });
+    }
+    if work_limit == 0 {
+        return Err(CtfeError::StepLimitExceeded { origin });
+    }
+    let mut pending = vec![(root, origin, 0)];
     let mut seen = FxHashSet::default();
+    seen.insert(root);
     let mut admitted = true;
-    while let Some((key, origin)) = pending.pop() {
-        if !seen.insert(key) {
-            continue;
-        }
+    let mut limit = None;
+    while let Some((key, origin, depth)) = pending.pop() {
         let owner = key.owner(db);
         if let BodyOwner::Func(func, mode) = owner {
             match config.profile.admit_func(db, func, mode) {
@@ -418,13 +429,25 @@ fn admit_term_graph<'db>(
             let root_origin = |site| if key == root { site } else { origin };
             for stmt in &block.stmts {
                 if let SStmtKind::Assign { expr, .. } = &stmt.kind {
-                    match expr {
-                        SExpr::Call { callee, .. } => {
-                            pending.push((callee.key, root_origin(stmt.origin)))
+                    let (child, origin) = match expr {
+                        SExpr::Call { callee, .. } => (callee.key, root_origin(stmt.origin)),
+                        SExpr::Const(SConst::Ref(reference)) => {
+                            (reference.instance(db), root_origin(reference.origin(db)))
                         }
-                        SExpr::Const(SConst::Ref(reference)) => pending
-                            .push((reference.instance(db), root_origin(reference.origin(db)))),
-                        _ => {}
+                        _ => continue,
+                    };
+                    if seen.contains(&child) {
+                        continue;
+                    }
+                    // Bound the queue too. Finish checking scheduled siblings
+                    // so a definite rejection takes priority over a cutoff.
+                    if depth + 1 >= depth_limit {
+                        limit.get_or_insert(CtfeError::RecursionLimitExceeded { origin });
+                    } else if seen.len() >= work_limit {
+                        limit.get_or_insert(CtfeError::StepLimitExceeded { origin });
+                    } else {
+                        seen.insert(child);
+                        pending.push((child, origin, depth + 1));
                     }
                 }
             }
@@ -438,7 +461,9 @@ fn admit_term_graph<'db>(
             );
         }
     }
-    Ok(admitted)
+    // Concrete execution can still succeed or report its own fault.
+    // Blocked execution must not defer an unchecked generic call.
+    limit.map_or(Ok(admitted), Err)
 }
 
 // Extraction is an optional description optimization. A bounded attempt falls
