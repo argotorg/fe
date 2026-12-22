@@ -1140,6 +1140,52 @@ fn effect_is_erased<'db>(
     erased_effect_ty(db, callee, ty, true, &mut FxHashSet::default())
 }
 
+/// MIR releases the lane copy on normal return. A successful EVM halt
+/// also flushes held copies while unwinding, even through nested calls.
+fn effect_may_write_back<'db>(db: &'db dyn HirAnalysisDb, instance: SemanticInstance<'db>) -> bool {
+    if semantic_may_return(db, instance) {
+        return true;
+    }
+    let mut pending = vec![instance];
+    let mut seen = FxHashSet::default();
+    while let Some(current) = pending.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        if let BodyOwner::Func(func, _) = current.key(db).owner(db)
+            && let Some(kind) = runtime_builtin_func_kind(db, func)
+        {
+            if matches!(
+                kind,
+                RuntimeBuiltinFuncKind::ReturnData
+                    | RuntimeBuiltinFuncKind::Stop
+                    | RuntimeBuiltinFuncKind::SelfDestruct
+            ) {
+                return true;
+            }
+            continue;
+        }
+        let Ok(artifacts) = normalize_runtime_semantic_body(db, current) else {
+            continue;
+        };
+        for statement in artifacts
+            .body
+            .blocks
+            .iter()
+            .flat_map(|block| &block.statements)
+        {
+            if let NStatementKind::Define {
+                expr: NExpr::Call { callee, .. },
+                ..
+            } = &statement.kind
+            {
+                pending.push(SemanticInstance::new(db, callee.key));
+            }
+        }
+    }
+    false
+}
+
 fn generated_body_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -1319,7 +1365,13 @@ fn generated_body_callees<'db>(
                             {
                                 continue;
                             }
-                            let access = if arg.required_mut {
+                            let access = if arg.required_mut
+                                && (drop_elaboration.is_none()
+                                    || !place_is_lane_entry(&arg.place)
+                                    || effect_may_write_back(
+                                        db,
+                                        SemanticInstance::new(db, callee.key),
+                                    )) {
                                 LaneAccess::ReadWrite
                             } else {
                                 LaneAccess::Read

@@ -678,6 +678,50 @@ pub contract C uses (storage: mut RawStorage) {{
         Some("lane set forbidden"),
     );
 
+    for (name, function, writes_back) in [
+        (
+            "abort",
+            "fn abort() -> ! uses (x: mut u32) { core::panic() }",
+            false,
+        ),
+        ("update", "fn update() uses (x: mut u32) { x = 1 }", true),
+        (
+            "finish",
+            "fn finish() -> ! uses (x: mut u32) { std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0) }",
+            true,
+        ),
+    ] {
+        let path = dir.path().join(format!("lane_{name}.fe"));
+        let call = format!("{name}()");
+        let source = format!(
+            r#"{common_prefix}
+{function}
+
+msg M {{
+    #[selector = 1]
+    Apply {{ key: u256 }},
+}}
+
+pub contract C uses (storage: mut RawStorage) {{
+    mut counters: Counters<0>,
+
+    recv M {{
+        Apply {{ key }} uses (mut counters) {{
+            with (mut counters[key]) {{ {call} }}
+        }}
+    }}
+}}
+"#
+        );
+        fs::write(&path, source).unwrap();
+        let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert_eq!(check.status.success(), !writes_back, "{name}: {stderr}");
+        if writes_back {
+            assert_structured_const_assert_diag(&stderr, &[&call], Some("lane set forbidden"));
+        }
+    }
+
     let unused_borrow_path = dir.path().join("lane_unused_borrow.fe");
     let unused_borrow_source = format!(
         r#"{common_prefix}
