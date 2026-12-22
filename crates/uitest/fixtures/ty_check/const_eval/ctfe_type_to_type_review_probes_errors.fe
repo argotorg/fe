@@ -159,3 +159,40 @@ fn convert<const B: bool>(
 ) -> match (B, true) { (false, _) => u256, _ => u64 } {
     x
 }
+
+fn renamed<const B: bool>(
+    _ x: own match (B, true) { (true, flag) => u256, _ => u64 }
+) -> match (B, true) { (true, other) => u256, _ => u64 } {
+    x
+}
+
+fn different_reference<const B: bool>(
+    _ x: own match (B, true) { (a, b) => if a { u256 } else { u64 } }
+) -> match (B, true) { (a, b) => if b { u256 } else { u64 } } {
+    x
+}
+
+enum Choice {
+    Left,
+    Right
+}
+
+fn different_variant<const B: bool>(
+    _ x: own match (B, Choice::Left) { (true, Choice::Left) => u256, _ => u64 }
+) -> match (B, Choice::Left) { (true, Choice::Right) => u256, _ => u64 } {
+    x
+}
+
+mod first {
+    pub const FLAG: bool = true
+}
+
+mod second {
+    pub const FLAG: bool = false
+}
+
+fn different_const<const B: bool>(
+    _ x: own match B { first::FLAG => u256, _ => u64 }
+) -> match B { second::FLAG => u256, _ => u64 } {
+    x
+}

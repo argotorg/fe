@@ -185,3 +185,26 @@ fn same_match<const B: bool>(
 ) -> match (B, true) { (true, _) => u256, _ => u64 } {
     x
 }
+
+fn same<const B: bool>(
+    _ x: own match (B, true) { (true, flag) => u256, _ => u64 }
+) -> match (B, true) { (true, flag) => u256, _ => u64 } {
+    x
+}
+
+fn same_reference<const B: bool>(
+    _ x: own match (B, true) { (flag, _) => if flag { u256 } else { u64 } }
+) -> match (B, true) { (flag, _) => if flag { u256 } else { u64 } } {
+    x
+}
+
+enum Choice {
+    Left,
+    Right
+}
+
+fn same_variant<const B: bool>(
+    _ x: own match (B, Choice::Left) { (true, Choice::Left) => u256, _ => u64 }
+) -> match (B, Choice::Left) { (true, Choice::Left) => u256, _ => u64 } {
+    x
+}

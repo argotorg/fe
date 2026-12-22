@@ -1146,11 +1146,17 @@ fn type_expr_bodies_structurally_equal<'db>(
     let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
     let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
 
+    use super::ty_check::{LocalBinding, TypedBody};
+    use crate::analysis::name_resolution::{PathRes, resolve_path};
+    type Bindings<'db> = Vec<(LocalBinding<'db>, LocalBinding<'db>)>;
+
     // PatIds only identify nodes within their own body.
     fn pat_eq<'db>(
         db: &'db dyn HirAnalysisDb,
         b1: crate::hir_def::Body<'db>,
         b2: crate::hir_def::Body<'db>,
+        (typed1, typed2): (&TypedBody<'db>, &TypedBody<'db>),
+        bindings: &mut Bindings<'db>,
         p1: crate::hir_def::PatId,
         p2: crate::hir_def::PatId,
     ) -> bool {
@@ -1159,11 +1165,54 @@ fn type_expr_bodies_structurally_equal<'db>(
             (Some(Present(Pat::WildCard)), Some(Present(Pat::WildCard)))
             | (Some(Present(Pat::Rest)), Some(Present(Pat::Rest))) => true,
             (Some(Present(Pat::Lit(Present(x)))), Some(Present(Pat::Lit(Present(y))))) => x == y,
+            (Some(Present(Pat::Path(Present(x), m))), Some(Present(Pat::Path(Present(y), n))))
+                if m == n =>
+            {
+                match (typed1.pat_binding(p1), typed2.pat_binding(p2)) {
+                    (
+                        Some(l @ LocalBinding::Local { is_mut: a, .. }),
+                        Some(r @ LocalBinding::Local { is_mut: b, .. }),
+                    ) => {
+                        if a != b
+                            || x.as_ident(db).is_none()
+                            || x.as_ident(db) != y.as_ident(db)
+                            || typed1.pat_binding_mode(p1) != typed2.pat_binding_mode(p2)
+                        {
+                            return false;
+                        }
+                        bindings.push((l, r));
+                        true
+                    }
+                    (None, None) => match (
+                        resolve_path(db, *x, b1.scope(), typed1.assumptions(), true),
+                        resolve_path(db, *y, b2.scope(), typed2.assumptions(), true),
+                    ) {
+                        (Ok(PathRes::EnumVariant(a)), Ok(PathRes::EnumVariant(b))) => {
+                            a.variant == b.variant && typed1.pat_ty(db, p1) == typed2.pat_ty(db, p2)
+                        }
+                        (
+                            Ok(
+                                a @ (PathRes::Const(..)
+                                | PathRes::TraitConst(..)
+                                | PathRes::InherentConst(..)),
+                            ),
+                            Ok(b),
+                        ) => a == b,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
             (Some(Present(Pat::Tuple(xs))), Some(Present(Pat::Tuple(ys)))) => {
-                xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| pat_eq(db, b1, b2, x, y))
+                xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys)
+                        .all(|(&x, &y)| pat_eq(db, b1, b2, (typed1, typed2), bindings, x, y))
             }
             (Some(Present(Pat::Or(x, y))), Some(Present(Pat::Or(u, v)))) => {
-                pat_eq(db, b1, b2, *x, *u) && pat_eq(db, b1, b2, *y, *v)
+                pat_eq(db, b1, b2, (typed1, typed2), bindings, *x, *u)
+                    && pat_eq(db, b1, b2, (typed1, typed2), bindings, *y, *v)
             }
             _ => false,
         }
@@ -1173,8 +1222,8 @@ fn type_expr_bodies_structurally_equal<'db>(
         db: &'db dyn HirAnalysisDb,
         b1: crate::hir_def::Body<'db>,
         b2: crate::hir_def::Body<'db>,
-        typed1: &crate::analysis::ty::ty_check::TypedBody<'db>,
-        typed2: &crate::analysis::ty::ty_check::TypedBody<'db>,
+        (typed1, typed2): (&TypedBody<'db>, &TypedBody<'db>),
+        bindings: &mut Bindings<'db>,
         e1: ExprId,
         e2: ExprId,
     ) -> bool {
@@ -1188,6 +1237,11 @@ fn type_expr_bodies_structurally_equal<'db>(
             (Expr::Lit(l1), Expr::Lit(l2)) => l1 == l2,
             (Expr::Path(_), Expr::Path(_)) => {
                 use crate::analysis::ty::ty_check::{ValuePathRef, canonical_size_equality_const};
+                match (typed1.expr_binding(e1), typed2.expr_binding(e2)) {
+                    (Some(l), Some(r)) => return bindings.contains(&(l, r)),
+                    (None, None) => {}
+                    _ => return false,
+                }
                 match (typed1.value_path_ref(e1), typed2.value_path_ref(e2)) {
                     (Some(ValuePathRef::TypeConst(t1)), Some(ValuePathRef::TypeConst(t2))) => {
                         let norm = |b: crate::hir_def::Body<'db>, t: TyId<'db>| match t.data(db) {
@@ -1204,24 +1258,24 @@ fn type_expr_bodies_structurally_equal<'db>(
             }
             (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
                 op1 == op2
-                    && expr_eq(db, b1, b2, typed1, typed2, l1, l2)
-                    && expr_eq(db, b1, b2, typed1, typed2, r1, r2)
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, l1, l2)
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, r1, r2)
             }
             (Expr::Un(x1, op1), Expr::Un(x2, op2)) => {
-                op1 == op2 && expr_eq(db, b1, b2, typed1, typed2, x1, x2)
+                op1 == op2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
             }
             (Expr::If(c1, t1, el1), Expr::If(c2, t2, el2)) => {
                 let cond_eq = match (b1.conds(db).get(c1), b2.conds(db).get(c2)) {
                     (
                         Some(Partial::Present(crate::hir_def::Cond::Expr(ce1))),
                         Some(Partial::Present(crate::hir_def::Cond::Expr(ce2))),
-                    ) => expr_eq(db, b1, b2, typed1, typed2, *ce1, *ce2),
+                    ) => expr_eq(db, b1, b2, (typed1, typed2), bindings, *ce1, *ce2),
                     _ => false,
                 };
                 cond_eq
-                    && expr_eq(db, b1, b2, typed1, typed2, t1, t2)
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, t1, t2)
                     && match (el1, el2) {
-                        (Some(a), Some(b)) => expr_eq(db, b1, b2, typed1, typed2, a, b),
+                        (Some(a), Some(b)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, a, b),
                         (None, None) => true,
                         _ => false,
                     }
@@ -1236,7 +1290,7 @@ fn type_expr_bodies_structurally_equal<'db>(
                         b2.stmts(db).get(st2).and_then(|s| s.clone().to_opt()),
                     ) {
                         (Some(Stmt::Expr(x1)), Some(Stmt::Expr(x2))) => {
-                            expr_eq(db, b1, b2, typed1, typed2, x1, x2)
+                            expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
                         }
                         _ => false,
                     }
@@ -1247,10 +1301,12 @@ fn type_expr_bodies_structurally_equal<'db>(
                     && t1
                         .iter()
                         .zip(t2.iter())
-                        .all(|(&x1, &x2)| expr_eq(db, b1, b2, typed1, typed2, x1, x2))
+                        .all(|(&x1, &x2)| expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2))
             }
             (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
-                expr_eq(db, b1, b2, typed1, typed2, v1, v2) && l1.to_opt().is_some() && l1 == l2
+                expr_eq(db, b1, b2, (typed1, typed2), bindings, v1, v2)
+                    && l1.to_opt().is_some()
+                    && l1 == l2
             }
             (Expr::Call(_, a1), Expr::Call(_, a2)) => {
                 let (Some(c1), Some(c2)) = (typed1.callable_expr(e1), typed2.callable_expr(e2))
@@ -1260,27 +1316,37 @@ fn type_expr_bodies_structurally_equal<'db>(
                 c1.callable_def() == c2.callable_def()
                     && c1.generic_args() == c2.generic_args()
                     && a1.len() == a2.len()
-                    && a1
-                        .iter()
-                        .zip(a2.iter())
-                        .all(|(x1, x2)| expr_eq(db, b1, b2, typed1, typed2, x1.expr, x2.expr))
+                    && a1.iter().zip(a2.iter()).all(|(x1, x2)| {
+                        expr_eq(db, b1, b2, (typed1, typed2), bindings, x1.expr, x2.expr)
+                    })
             }
             (
                 Expr::Match(sc1, Partial::Present(arms1)),
                 Expr::Match(sc2, Partial::Present(arms2)),
             ) => {
-                expr_eq(db, b1, b2, typed1, typed2, sc1, sc2)
+                expr_eq(db, b1, b2, (typed1, typed2), bindings, sc1, sc2)
                     && arms1.len() == arms2.len()
                     && arms1.iter().zip(arms2.iter()).all(|(a1, a2)| {
-                        pat_eq(db, b1, b2, a1.pat, a2.pat)
-                            && expr_eq(db, b1, b2, typed1, typed2, a1.body, a2.body)
+                        let start = bindings.len();
+                        let equal = pat_eq(db, b1, b2, (typed1, typed2), bindings, a1.pat, a2.pat)
+                            && expr_eq(db, b1, b2, (typed1, typed2), bindings, a1.body, a2.body);
+                        bindings.truncate(start);
+                        equal
                     })
             }
             _ => false,
         }
     }
 
-    expr_eq(db, b1, b2, typed1, typed2, b1.expr(db), b2.expr(db))
+    expr_eq(
+        db,
+        b1,
+        b2,
+        (typed1, typed2),
+        &mut Vec::new(),
+        b1.expr(db),
+        b2.expr(db),
+    )
 }
 
 #[cfg(test)]

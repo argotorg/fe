@@ -63,6 +63,30 @@ error[8-0000]: type mismatch
 160 │     x
     │     ^ expected `<type expr>`, but `<type expr>` is given
 
+error[8-0000]: type mismatch
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:166:5
+    │
+166 │     x
+    │     ^ expected `<type expr>`, but `<type expr>` is given
+
+error[8-0000]: type mismatch
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:172:5
+    │
+172 │     x
+    │     ^ expected `<type expr>`, but `<type expr>` is given
+
+error[8-0000]: type mismatch
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:183:5
+    │
+183 │     x
+    │     ^ expected `<type expr>`, but `<type expr>` is given
+
+error[8-0000]: type mismatch
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:197:5
+    │
+197 │     x
+    │     ^ expected `<type expr>`, but `<type expr>` is given
+
 error[8-0093]: const requirement is not satisfied
    ┌─ ctfe_type_to_type_review_probes_errors.fe:80:5
    │
