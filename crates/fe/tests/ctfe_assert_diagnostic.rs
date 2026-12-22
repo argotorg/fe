@@ -928,15 +928,24 @@ fn ok() {
 
 #[test]
 fn erased_zero_sized_state_index_load_with_failing_const_passes_check_and_test() {
+    check_erased_state_index("let _: () = map[key]");
+}
+
+#[test]
+fn erased_zero_sized_state_index_effect_with_failing_const_passes_check_and_test() {
+    check_erased_state_index("with (map[key]) { h() }");
+}
+
+fn check_erased_state_index(statement: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("erased_state_index_load.fe");
+    let path = dir.path().join("erased_state_index.fe");
     let source = r#"
 use core::marker::{Pinned, Storage}
 use core::ops::{LaneCodec, Location, StateIndex}
 use std::evm::{Evm, RawStorage}
 
 const fn fail(_ n: usize) -> usize {
-    assert!(n > 0, "erased load boom")
+    assert!(n > 0, "erased index boom")
     n
 }
 
@@ -985,6 +994,8 @@ unsafe impl<const N: usize> StateIndex for UnitMap<N> {
     }
 }
 
+fn h() uses (e: ()) {}
+
 msg M {
     #[selector = 1]
     Get { key: u256 } -> u32,
@@ -995,7 +1006,7 @@ pub contract C uses (storage: mut RawStorage) {
 
     recv M {
         Get { key } -> u32 uses (map) {
-            let _: () = map[key]
+            $statement
             42
         }
     }
@@ -1008,18 +1019,18 @@ fn ok() uses (evm: mut Evm) {
     assert!(got == 42)
 }
 "#;
-    fs::write(&path, source).unwrap();
+    fs::write(&path, source.replace("$statement", statement)).unwrap();
 
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(
         check.status.success(),
-        "erased state-index load failed fe check:\n{}",
+        "erased state-index {statement} failed fe check:\n{}",
         String::from_utf8_lossy(&check.stderr)
     );
     let test = run_fe(&["test", "--color", "never"], &path);
     assert!(
         test.status.success(),
-        "erased state-index load failed fe test:\n{}\n{}",
+        "erased state-index {statement} failed fe test:\n{}\n{}",
         String::from_utf8_lossy(&test.stdout),
         String::from_utf8_lossy(&test.stderr)
     );

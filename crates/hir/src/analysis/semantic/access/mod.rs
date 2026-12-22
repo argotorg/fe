@@ -1040,6 +1040,106 @@ fn drop_part_ty<'db>(
     })
 }
 
+// Mirror MIR's runtime_zero_sized_ty and runtime_zero_sized_transport_ty.
+// Capabilities forward their target at the call boundary, but fields of a
+// stored product must be checked in their own representation.
+fn erased_effect_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    ty: TyId<'db>,
+    transport: bool,
+    visiting: &mut FxHashSet<TyId<'db>>,
+) -> bool {
+    use crate::analysis::ty::{
+        const_ty::demand_concrete_array_length,
+        ty_def::{TyBase, TyData},
+    };
+    use num_traits::ToPrimitive;
+
+    let ty = instance.normalized_ty(db, ty);
+    if !visiting.insert(ty) {
+        return false;
+    }
+    let erased = if ty.is_uninhabited_in(
+        db,
+        Some(instance.key(db).owner(db).scope()),
+        instance.assumptions(db),
+    ) || matches!(ty.base_ty(db).data(db), TyData::TyBase(TyBase::Func(_)))
+    {
+        true
+    } else if let Some(inner) = ty.as_view(db) {
+        erased_effect_ty(db, instance, inner, transport, visiting)
+    } else if transport && let Some((_, inner)) = ty.as_capability(db) {
+        erased_effect_ty(db, instance, inner, true, visiting)
+    } else if ty.is_array(db) {
+        let (_, args) = ty.decompose_ty_app(db);
+        args.get(1)
+            .and_then(|&len| demand_concrete_array_length(db, len, len).ok().flatten())
+            .and_then(|len| len.to_usize())
+            .is_some_and(|len| len == 0 || erased_effect_ty(db, instance, args[0], false, visiting))
+    } else {
+        ty.is_product(db)
+            && ty.pin(db).is_none()
+            && ty
+                .field_types(db)
+                .into_iter()
+                .all(|field| erased_effect_ty(db, instance, field, false, visiting))
+    };
+    visiting.remove(&ty);
+    erased
+}
+
+// Keep in sync with MIR's runtime_effect_binding_plan_for_binding_idx and
+// provider_erases_runtime_root. The caller's place can have a runtime address
+// even when the callee takes no input for this effect.
+fn effect_is_erased<'db>(
+    db: &'db dyn HirAnalysisDb,
+    callee: SemanticInstance<'db>,
+    binding_idx: u32,
+) -> bool {
+    use crate::{
+        analysis::{
+            semantic::{PlaceProvenance, SemanticLocalRole, ValueProvenance},
+            ty::ty_check::LocalBinding,
+        },
+        semantic::ProviderSource,
+    };
+
+    let Some(binding) = callee.effect_bindings(db).into_iter().find(|binding| {
+        matches!(binding, LocalBinding::EffectParam { idx, .. } if *idx == binding_idx as usize)
+    }) else {
+        return true;
+    };
+    let ty = match callee.binding_role(db, binding) {
+        SemanticLocalRole::DirectValue {
+            provenance: ValueProvenance::RootProvider(provider),
+        }
+        | SemanticLocalRole::PlaceBoundValue {
+            provenance: PlaceProvenance::RootProvider(provider),
+            ..
+        } => {
+            if let ProviderSource::ContractField { field } = provider.source {
+                return field
+                    .contract
+                    .storage_layout(db)
+                    .values()
+                    .find(|entry| entry.field == field)
+                    .is_none_or(|entry| entry.slot_count == 0);
+            }
+            // Inert provider values are a subset of zero-sized transports.
+            provider.semantics.target_ty.unwrap_or(provider.provider_ty)
+        }
+        SemanticLocalRole::DirectValue { .. } => callee.binding_ty(db, binding),
+        SemanticLocalRole::Erased
+        | SemanticLocalRole::PlaceBoundValue {
+            provenance: PlaceProvenance::Derived(_),
+            ..
+        } => return true,
+        SemanticLocalRole::PlaceCarrier { .. } => unreachable!("effect bindings cannot be borrows"),
+    };
+    erased_effect_ty(db, callee, ty, true, &mut FxHashSet::default())
+}
+
 fn generated_body_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -1204,8 +1304,21 @@ fn generated_body_callees<'db>(
                             visit(place, access);
                         }
                     }
-                    NExpr::Call { effect_args, .. } => {
+                    NExpr::Call {
+                        callee,
+                        effect_args,
+                        ..
+                    } => {
                         for arg in effect_args {
+                            if drop_elaboration.is_some()
+                                && effect_is_erased(
+                                    db,
+                                    SemanticInstance::new(db, callee.key),
+                                    arg.binding_idx,
+                                )
+                            {
+                                continue;
+                            }
                             let access = if arg.required_mut {
                                 LaneAccess::ReadWrite
                             } else {
