@@ -5777,9 +5777,10 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
             generic_args: Vec::new(),
             args: vec![TypeEvalArg::Type(var_ty)],
         };
+        let assumptions = PredicateListId::empty_list(&db);
         let pure_eval = TypeEvalId::new(&db, data.clone(), Kind::Star, EvalProfile::PureType);
-        assert_eq!(eval_type_eval(&db, pure_eval), Some(var_ty));
+        assert_eq!(eval_type_eval(&db, pure_eval, assumptions), Some(var_ty));
         let reflect_eval = TypeEvalId::new(&db, data, Kind::Star, EvalProfile::Reflect);
-        assert_eq!(eval_type_eval(&db, reflect_eval), None);
+        assert_eq!(eval_type_eval(&db, reflect_eval, assumptions), None);
     }
 }
