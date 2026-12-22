@@ -1925,16 +1925,19 @@ impl<'db> PredicateWorklist<'db> {
                     .iter()
                     .zip(inst.args(db))
                     .all(|(&a, &b)| ty_embeds(db, a, b, &mut self.embed_memo));
+                // Keep the implied predicate even if growth stops expansion.
+                if anc.args(db) != inst.args(db) && args_embed {
+                    return;
+                }
                 // A new binding alone adds information without growing an existing type.
-                let mut strict_growth = anc.args(db) != inst.args(db);
+                let mut binding_grew = false;
                 let bindings_embed = anc.assoc_type_bindings(db).iter().all(|(key, &a)| {
                     inst.assoc_type_bindings(db).get(key).is_some_and(|&b| {
-                        strict_growth |= a != b;
+                        binding_grew |= a != b;
                         ty_embeds(db, a, b, &mut self.embed_memo)
                     })
                 });
-                // Keep the implied predicate, but stop expanding on strict growth.
-                if args_embed && bindings_embed && strict_growth {
+                if anc.args(db) == inst.args(db) && bindings_embed && binding_grew {
                     return;
                 }
             }

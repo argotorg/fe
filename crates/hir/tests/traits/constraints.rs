@@ -2046,3 +2046,37 @@ fn check<T: R<Out = T, Tag = u8>>() {}
     );
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn growing_arguments_with_opaque_projection_binding() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "growing_arguments.fe".into(),
+        r#"
+struct Wrap<T> { value: T }
+trait F<X> { type Item }
+trait R<X>: F<X> + F<Wrap<X>> {
+    type Out: R<Wrap<X>, Out = Self, Tag = <Self as F<Wrap<X>>>::Item>
+    type Tag
+}
+fn check<T: R<X, Out = T, Tag = <T as F<X>>::Item>, X>() {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    let env = param_env(&db, ItemKind::Func(check));
+    let bounds: Vec<_> = env
+        .list(&db)
+        .iter()
+        .map(|p| p.pretty_print(&db, true))
+        .filter(|s| s.starts_with("T: R<"))
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            "T: R<X, Out = T, Tag = T::Item>",
+            "T: R<Wrap<X>, Out = T, Tag = T::Item>"
+        ]
+    );
+    db.assert_no_diags(top_mod);
+}
