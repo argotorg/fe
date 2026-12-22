@@ -2135,9 +2135,15 @@ fn resolve_type_member<'db>(
                 // constant. Downstream checks substitute this receiver into inst.
                 let base_ty = ty.base_ty(db);
                 let receiver = if matches!(base_ty.data(db), TyData::AssocTy(_))
-                    && inst.self_ty(db) == base_ty
-                {
-                    base_ty
+                    && (inst.self_ty(db) == base_ty
+                        || inst.self_ty(db)
+                            == normalize_from_assumptions(
+                                db,
+                                base_ty,
+                                scope,
+                                assumptions.extend_all_bounds(db),
+                            )) {
+                    inst.self_ty(db)
                 } else {
                     ty
                 };
@@ -2706,9 +2712,13 @@ fn select_assoc_const_candidate<'db>(
         let receiver = Canonicalized::new(db, receiver_ty);
         receiver.with_materialized(db, |cx| {
             let match_bound = |cx: &mut MaterializedCx<'_, 'db, TyId<'db>>,
+                               normalized: Option<TyId<'db>>,
                                pred: TraitInstId<'db>| {
-                let receiver = cx.query();
                 let snapshot = cx.snapshot();
+                let receiver = match normalized {
+                    Some(ty) => cx.materialize(ty),
+                    None => cx.query(),
+                };
                 // A `*`-kinded receiver needs a fully applied bound `Self`; a
                 // container-kinded one is compared as the bound states it.
                 let self_ty = if receiver.is_star_kind(db) {
@@ -2736,15 +2746,16 @@ fn select_assoc_const_candidate<'db>(
                 assumptions
                     .list(db)
                     .iter()
-                    .filter_map(|&pred| match_bound(cx, pred)),
+                    .filter_map(|&pred| match_bound(cx, None, pred)),
             );
 
             // Applied projections must match the full receiver, just like explicit bounds.
-            let recover = |cx: &mut MaterializedCx<'_, 'db, TyId<'db>>, bound| {
+            let recover = |cx: &mut MaterializedCx<'_, 'db, TyId<'db>>, bound, evidence| {
                 if receiver_ty == base_ty {
                     Some(bound)
                 } else {
-                    match_bound(cx, bound)
+                    let normalized = normalize_from_assumptions(db, receiver_ty, scope, evidence);
+                    match_bound(cx, Some(normalized), bound)
                 }
             };
             if let TyData::AssocTy(assoc_ty) = base_ty.data(db) {
@@ -2779,7 +2790,7 @@ fn select_assoc_const_candidate<'db>(
                                 let bound_inst =
                                     normalize_from_assumptions(db, bound_inst, scope, assumptions);
                                 if bound_inst.def(db).const_(db, name).is_some() {
-                                    matches.extend(recover(cx, bound_inst));
+                                    matches.extend(recover(cx, bound_inst, assumptions));
                                 }
                             }
                         }
@@ -2787,6 +2798,8 @@ fn select_assoc_const_candidate<'db>(
                     if let Some(norm_assumptions) =
                         assoc_ty_owner_holds_by_assumption(db, scope, assumptions, assoc_ty)
                     {
+                        let normalized_base =
+                            normalize_from_assumptions(db, base_ty, scope, norm_assumptions);
                         for &bound in
                             assoc_type_implied_supertrait_bounds(db, trait_, assoc_name).list(db)
                         {
@@ -2794,10 +2807,10 @@ fn select_assoc_const_candidate<'db>(
                                 .instantiate(db, assoc_ty.trait_.args(db));
                             let bound_inst =
                                 normalize_from_assumptions(db, bound_inst, scope, norm_assumptions);
-                            if bound_inst.self_ty(db) == base_ty
+                            if bound_inst.self_ty(db) == normalized_base
                                 && bound_inst.def(db).const_(db, name).is_some()
                             {
-                                matches.extend(recover(cx, bound_inst));
+                                matches.extend(recover(cx, bound_inst, norm_assumptions));
                             }
                         }
                     }

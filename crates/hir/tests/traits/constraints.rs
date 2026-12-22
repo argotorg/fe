@@ -2507,3 +2507,34 @@ fn check<T: R<INITIAL, Out = T>>() {}
         assert_eq!(env.list(&db).len(), 5, "{next}");
     }
 }
+
+#[test]
+fn qualified_projection_normalizes_arguments_for_recovered_bounds() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "qualified_projection.fe".into(),
+        r#"
+trait Marker {
+    fn tag() -> u8
+    const K: u8
+}
+trait HasTag where Self: * -> * { const K: u8 }
+trait Mid<X> {
+    type Out: Marker
+    type Family: * -> * + HasTag
+}
+trait Outer {
+    type Key
+    type Inner
+}
+fn check<T: Outer<Key = u8>>() -> (u8, u8) where T::Inner: Mid<T::Key> {
+    (<T::Inner as Mid<T::Key>>::Out::tag(), <T::Inner as Mid<T::Key>>::Out::K)
+}
+fn applied<T: Outer<Key = u8>>() -> u8 where T::Inner: Mid<T::Key> {
+    <T::Inner as Mid<T::Key>>::Family<u8>::K
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}

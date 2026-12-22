@@ -402,14 +402,18 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                 );
                 if use_assoc_bounds {
                     let owner_trait = assoc_ty.trait_.def(self.db);
-                    let match_receiver = if receiver_unwrapped != receiver_orig {
-                        if receiver_unwrapped.is_star_kind(self.db) {
-                            cx.materialize_to_term(receiver_unwrapped)
-                        } else {
-                            cx.materialize(receiver_unwrapped)
-                        }
-                    } else {
+                    let normalized = normalize_from_assumptions(
+                        self.db,
+                        receiver_unwrapped,
+                        self.scope,
+                        norm_assumptions,
+                    );
+                    let match_receiver = if normalized == receiver_orig {
                         receiver
+                    } else if receiver_unwrapped.is_star_kind(self.db) {
+                        cx.materialize_to_term(normalized)
+                    } else {
+                        cx.materialize(normalized)
                     };
                     for &bound in
                         assoc_type_implied_supertrait_bounds(self.db, owner_trait, assoc_ty.name)
