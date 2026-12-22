@@ -1029,7 +1029,7 @@ fn drop_part_ty<'db>(
 // Mirror MIR's runtime_zero_sized_ty and runtime_zero_sized_transport_ty.
 // Capabilities forward their target at the call boundary, but fields of a
 // stored product must be checked in their own representation.
-fn erased_effect_ty<'db>(
+fn runtime_zero_sized_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     ty: TyId<'db>,
@@ -1054,22 +1054,24 @@ fn erased_effect_ty<'db>(
     {
         true
     } else if let Some(inner) = ty.as_view(db) {
-        erased_effect_ty(db, instance, inner, transport, visiting)
+        runtime_zero_sized_ty(db, instance, inner, transport, visiting)
     } else if transport && let Some((_, inner)) = ty.as_capability(db) {
-        erased_effect_ty(db, instance, inner, true, visiting)
+        runtime_zero_sized_ty(db, instance, inner, true, visiting)
     } else if ty.is_array(db) {
         let (_, args) = ty.decompose_ty_app(db);
         args.get(1)
             .and_then(|&len| demand_concrete_array_length(db, len, len).ok().flatten())
             .and_then(|len| len.to_usize())
-            .is_some_and(|len| len == 0 || erased_effect_ty(db, instance, args[0], false, visiting))
+            .is_some_and(|len| {
+                len == 0 || runtime_zero_sized_ty(db, instance, args[0], false, visiting)
+            })
     } else {
         ty.is_product(db)
             && ty.pin(db).is_none()
             && ty
                 .field_types(db)
                 .into_iter()
-                .all(|field| erased_effect_ty(db, instance, field, false, visiting))
+                .all(|field| runtime_zero_sized_ty(db, instance, field, false, visiting))
     };
     visiting.remove(&ty);
     erased
@@ -1123,7 +1125,7 @@ fn effect_is_erased<'db>(
         } => return true,
         SemanticLocalRole::PlaceCarrier { .. } => unreachable!("effect bindings cannot be borrows"),
     };
-    erased_effect_ty(db, callee, ty, true, &mut FxHashSet::default())
+    runtime_zero_sized_ty(db, callee, ty, true, &mut FxHashSet::default())
 }
 
 /// Borrow and projection holds last until End. Runtime normalization can
@@ -1566,32 +1568,33 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 // Destroying a value runs the `drop` of each part whose type
                 // implements `Drop`, and that `drop` destroys its `self`
                 // field by field.
+                let has_payload =
+                    |ty| !runtime_zero_sized_ty(db, instance, ty, false, &mut FxHashSet::default());
+                let mut reads_source = drop_elaboration.is_none();
+                let mut destructors = Vec::new();
                 let mut parts: Vec<_> = match drop_elaboration {
                     Some(elaboration) => elaboration
                         .parts(statement.id)
                         .iter()
                         .map(|part| {
-                            let part_ty = drop_part_ty(db, instance, ty, &part.path);
-                            (
-                                instance.normalized_ty(db, part_ty),
-                                drops_own_self && part.path.is_empty(),
-                            )
+                            let part_ty = instance
+                                .normalized_ty(db, drop_part_ty(db, instance, ty, &part.path));
+                            // MIR tests variant guards before destroying the part.
+                            if part
+                                .path
+                                .iter()
+                                .any(|step| matches!(step, DropStep::Variant { .. }))
+                                && db.runtime_needs_drop(part_ty)
+                            {
+                                reads_source = true;
+                            }
+                            (part_ty, drops_own_self && part.path.is_empty())
                         })
                         .collect(),
                     None => vec![(instance.normalized_ty(db, ty), false)],
                 };
-                // Like MIR lower_drop, read the source only if a part survives.
-                // A destructor's own self is always expanded field by field.
-                let survives = |&(ty, field_wise): &(TyId<'db>, bool)| {
-                    drop_elaboration.is_none() || field_wise || db.runtime_needs_drop(ty)
-                };
-                if let NDropTarget::Place(place) = target
-                    && parts.iter().any(survives)
-                {
-                    visit(place, LaneAccess::Read);
-                }
                 while let Some((ty, field_wise)) = parts.pop() {
-                    if !survives(&(ty, field_wise)) {
+                    if drop_elaboration.is_some() && !field_wise && !db.runtime_needs_drop(ty) {
                         continue;
                     }
                     if !dropped.insert((ty, field_wise))
@@ -1606,7 +1609,10 @@ fn generated_statement_callees<'a, 'db: 'a>(
                             .adt_def(db)
                             .is_some_and(|adt| adt_drop_impl(db, adt.adt_ref(db)).is_some())
                     {
-                        callees.extend(
+                        // MIR read_part supplies an erased argument without
+                        // resolving the place, but still calls the destructor.
+                        reads_source = reads_source || has_payload(ty);
+                        destructors.extend(
                             core_method_callee_key(
                                 db,
                                 scope,
@@ -1626,14 +1632,16 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     if ty.is_array(db)
                         && let Some(len) = ty.array_len(db)
                     {
-                        parts.extend(
-                            (len > 0).then(|| {
-                                (instance.normalized_ty(db, ty.generic_args(db)[0]), false)
-                            }),
-                        );
+                        // MIR hoists the array source before looping over elements.
+                        let element = instance.normalized_ty(db, ty.generic_args(db)[0]);
+                        if len > 1 && !reads_source && db.runtime_needs_drop(element) {
+                            reads_source = has_payload(ty);
+                        }
+                        parts.extend((len > 0).then_some((element, false)));
                     } else if let Some(adt) = ty.adt_def(db)
                         && matches!(adt.adt_ref(db), AdtRef::Enum(_))
                     {
+                        reads_source = true;
                         for variant in 0..adt.fields(db).len() as u16 {
                             if ty.is_enum_variant_uninhabited_in(
                                 db,
@@ -1662,6 +1670,10 @@ fn generated_statement_callees<'a, 'db: 'a>(
                         );
                     }
                 }
+                if reads_source && let NDropTarget::Place(place) = target {
+                    visit(place, LaneAccess::Read);
+                }
+                callees.extend(destructors);
             }
             // Before halt unwinding, borrowed and projected copies are stored
             // at End. Their locate/get may precede the hold being checked.

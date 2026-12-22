@@ -551,9 +551,7 @@ fn drop_delegating_wrapper() {
     );
 }
 
-#[test]
-fn lane_overwrite_reads_old_item_only_for_effectful_drop() {
-    let dir = tempfile::tempdir().unwrap();
+fn lane_overwrite_source(zero_sized: bool) -> String {
     let source = r#"
 use core::marker::{Pinned, Storage}
 use core::ops::{Drop, LaneCodec, Location, StateIndex}
@@ -564,7 +562,7 @@ const fn check_get(_ n: usize) -> usize {
     n
 }
 
-struct Item { value: u32 }
+struct Item { FIELDS }
 
 impl Drop for Item {
     fn drop(own self) { DROP_BODY }
@@ -581,11 +579,11 @@ impl<const N: usize> LaneCodec<Item> for WriteOnlyLanes<N> {
 
     fn get(_ word: u256, offset: u256) -> Item {
         let _ = WriteOnlyLanes<N>::CHECK
-        Item { value: ((word >> offset) & 0xffffffff).downcast_truncate() }
+        Item { GET_FIELDS }
     }
 
     fn set(_ word: u256, offset: u256, value: own Item) -> u256 {
-        (word & !(0xffffffff << offset)) | ((value.value as u256) << offset)
+        SET_WORD
     }
 }
 
@@ -615,11 +613,77 @@ pub contract C uses (storage: mut RawStorage) {
 
     recv M {
         Set { key, val } uses (mut map) {
-            map[key] = Item { value: val }
+            map[key] = Item { NEW_FIELDS }
         }
     }
 }
 "#;
+    if zero_sized {
+        source
+            .replace("GET_FIELDS", "")
+            .replace("NEW_FIELDS", "")
+            .replace("FIELDS", "")
+            .replace("SET_WORD", "word")
+    } else {
+        source
+            .replace(
+                "GET_FIELDS",
+                "value: ((word >> offset) & 0xffffffff).downcast_truncate()",
+            )
+            .replace("NEW_FIELDS", "value: val")
+            .replace("FIELDS", "value: u32")
+            .replace(
+                "SET_WORD",
+                "(word & !(0xffffffff << offset)) | ((value.value as u256) << offset)",
+            )
+    }
+}
+
+#[test]
+fn lane_overwrite_runs_zero_sized_drop_without_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = lane_overwrite_source(true)
+        + r#"
+const fn check_drop(_ n: usize) -> usize {
+    assert!(n > 0, "drop reached")
+    n
+}
+
+struct DropCheck<const N: usize> {}
+impl<const N: usize> DropCheck<N> {
+    const CHECK: usize = check_drop(N)
+}
+
+fn helper<const N: usize>() {
+    let _ = DropCheck<N>::CHECK
+    assert!(false)
+}
+"#;
+    for n in [1, 0] {
+        let path = dir.path().join(format!("drop{n}.fe"));
+        fs::write(
+            &path,
+            source.replace("DROP_BODY", &format!("helper<{n}>()")),
+        )
+        .unwrap();
+        let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert_eq!(check.status.success(), n == 1, "{stderr}");
+        assert!(!stderr.contains("lane get forbidden"), "{stderr}");
+        if n == 0 {
+            assert_structured_const_assert_diag(
+                &stderr,
+                &["helper<0>()", "map[key] = Item"],
+                Some("drop reached"),
+            );
+        }
+    }
+}
+
+#[test]
+fn lane_overwrite_reads_old_item_only_for_effectful_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = lane_overwrite_source(false);
     for (name, body) in [("empty", ""), ("effectful", "assert!(self.value > 0)")] {
         let path = dir.path().join(format!("{name}.fe"));
         fs::write(&path, source.replace("DROP_BODY", body)).unwrap();
