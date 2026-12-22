@@ -659,6 +659,7 @@ pub(crate) fn resolve_assoc_item_path<'db>(
     } else {
         [extra_bounds, Some(bounds), own]
     };
+    let mut candidates = indexmap::IndexSet::new();
     for list in lists.into_iter().flatten() {
         let norm_assumptions = if list == bounds {
             bounds
@@ -674,7 +675,6 @@ pub(crate) fn resolve_assoc_item_path<'db>(
             )
         };
         let norm_self_ty = normalize_ty(db, self_ty, scope, norm_assumptions);
-        let mut matches: Vec<(TraitInstId<'db>, usize)> = Vec::new();
         for inst in list.list(db).iter().copied() {
             let inst = inst.normalize(db, scope, norm_assumptions);
             if inst.self_ty(db) != self_ty && inst.self_ty(db) != norm_self_ty {
@@ -683,25 +683,10 @@ pub(crate) fn resolve_assoc_item_path<'db>(
             let Some(idx) = item(inst.def(db), name) else {
                 continue;
             };
-            let canonical = canonical_row_inst(db, inst);
-            if !matches
-                .iter()
-                .any(|(seen, seen_idx)| *seen == canonical && *seen_idx == idx)
-            {
-                matches.push((canonical, idx));
-            }
+            candidates.insert((canonical_row_inst(db, inst), idx));
         }
-        match matches.len() {
-            0 => continue,
-            1 => {
-                let (inst, idx) = matches.pop().unwrap();
-                return AssocItemPathRes::Found(inst, idx);
-            }
-            _ => {
-                return AssocItemPathRes::Ambiguous(
-                    matches.into_iter().map(|(inst, _)| inst).collect(),
-                );
-            }
+        if !candidates.is_empty() {
+            break;
         }
     }
     if let TyData::AssocTy(assoc_ty) = self_ty.data(db) {
@@ -710,38 +695,35 @@ pub(crate) fn resolve_assoc_item_path<'db>(
             None => assumptions,
         };
         let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(check_assumptions);
-        if !matches!(
+        if matches!(
             resolve_trait_impl_instance(db, solve_cx, assoc_ty.trait_.as_predicate(db)),
             Selection::Unique(resolved)
                 if matches!(resolved.selected().origin(db), ImplementorOrigin::Assumption)
         ) {
-            return AssocItemPathRes::NotFound;
-        }
-        let norm_assumptions = check_assumptions.extend_all_bounds(db);
-        let owner_trait = assoc_ty.trait_.def(db);
-        let implied = assoc_type_implied_supertrait_bounds(db, owner_trait, assoc_ty.name)
-            .list(db)
-            .iter()
-            .copied()
-            .map(|bound| {
-                let bound_inst = Binder::bind(owner_trait.into(), bound)
-                    .instantiate(db, assoc_ty.trait_.args(db));
-                normalize_from_assumptions(db, bound_inst, scope, norm_assumptions)
-            })
-            .filter(|inst| inst.self_ty(db) == self_ty)
-            .filter_map(|inst| Some((canonical_row_inst(db, inst), item(inst.def(db), name)?)))
-            .collect::<indexmap::IndexSet<_>>();
-        match implied.len() {
-            0 => (),
-            1 => return AssocItemPathRes::Found(implied[0].0, implied[0].1),
-            _ => {
-                return AssocItemPathRes::Ambiguous(
-                    implied.into_iter().map(|(inst, _)| inst).collect(),
-                );
-            }
+            let norm_assumptions = check_assumptions.extend_all_bounds(db);
+            let owner_trait = assoc_ty.trait_.def(db);
+            candidates.extend(
+                assoc_type_implied_supertrait_bounds(db, owner_trait, assoc_ty.name)
+                    .list(db)
+                    .iter()
+                    .copied()
+                    .map(|bound| {
+                        let bound_inst = Binder::bind(owner_trait.into(), bound)
+                            .instantiate(db, assoc_ty.trait_.args(db));
+                        normalize_from_assumptions(db, bound_inst, scope, norm_assumptions)
+                    })
+                    .filter(|inst| inst.self_ty(db) == self_ty)
+                    .filter_map(|inst| {
+                        Some((canonical_row_inst(db, inst), item(inst.def(db), name)?))
+                    }),
+            );
         }
     }
-    AssocItemPathRes::NotFound
+    match candidates.len() {
+        0 => AssocItemPathRes::NotFound,
+        1 => AssocItemPathRes::Found(candidates[0].0, candidates[0].1),
+        _ => AssocItemPathRes::Ambiguous(candidates.into_iter().map(|(inst, _)| inst).collect()),
+    }
 }
 
 /// The trait instance whose items `scope` names unqualified: that of the

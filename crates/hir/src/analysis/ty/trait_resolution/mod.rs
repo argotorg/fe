@@ -1754,9 +1754,9 @@ impl<'db> PredicateListId<'db> {
                     hir_trait.scope(),
                     evidence,
                 );
-                if step_introduces_recursive_assoc_projection(db, pred, inst) {
+                let Some(inst) = filter_recursive_projections(db, pred, inst) else {
                     continue;
-                }
+                };
 
                 if all_predicates.insert(inst) {
                     worklist.push(inst);
@@ -1787,9 +1787,9 @@ impl<'db> PredicateListId<'db> {
                     hir_trait.scope(),
                     evidence,
                 );
-                if step_introduces_recursive_assoc_projection(db, pred, inst) {
+                let Some(inst) = filter_recursive_projections(db, pred, inst) else {
                     continue;
-                }
+                };
 
                 if all_predicates.insert(inst) {
                     // New predicate added, add to worklist for further processing
@@ -1880,9 +1880,11 @@ impl<'db> PredicateListId<'db> {
                     // would be a second candidate for every method of the impl.
                     // A bound still generic in an argument or a binding,
                     // `Reader: Read<T>`, is evidence no implementation gives.
-                    if predicate_is_concrete(db, trait_inst)
-                        || step_introduces_recursive_assoc_projection(db, pred, trait_inst)
-                    {
+                    let Some(trait_inst) = filter_recursive_projections(db, pred, trait_inst)
+                    else {
+                        continue;
+                    };
+                    if predicate_is_concrete(db, trait_inst) {
                         continue;
                     }
                     if all_predicates.insert(trait_inst) {
@@ -2149,9 +2151,10 @@ fn emit_binding_consequences<'db>(
                 owner.scope(),
                 evidence,
             );
-            if predicate_is_concrete(db, bound)
-                || step_introduces_recursive_assoc_projection(db, inst, bound)
-            {
+            let Some(bound) = filter_recursive_projections(db, inst, bound) else {
+                continue;
+            };
+            if predicate_is_concrete(db, bound) {
                 continue;
             }
             if !collect_predicate_subtys(db, bound).contains(&formal_self) {
@@ -2351,32 +2354,41 @@ fn collect_ty_assoc_keys_checking_cycles<'db>(
     result
 }
 
-fn step_introduces_recursive_assoc_projection<'db>(
+// Arguments identify the predicate, but each associated equality can
+// independently transfer bounds to its right-hand side.
+fn filter_recursive_projections<'db>(
     db: &'db dyn HirAnalysisDb,
     pred: TraitInstId<'db>,
     inst: TraitInstId<'db>,
-) -> bool {
+) -> Option<TraitInstId<'db>> {
     if !predicate_has_recursive_assoc_projection(db, inst) {
-        return false;
+        return Some(inst);
     }
 
     let pred_subtys = collect_predicate_subtys(db, pred);
     let mut memo = FxHashMap::default();
-    let mut active = FxHashSet::default();
-
-    inst.args(db)
-        .iter()
-        .chain(inst.assoc_type_bindings(db).values())
-        .any(|&ty| {
-            collect_ty_assoc_keys_checking_cycles(
-                db,
-                ty,
-                Some(&pred_subtys),
-                &mut memo,
-                &mut active,
-            )
-            .is_err()
-        })
+    let mut recursive = |ty| {
+        collect_ty_assoc_keys_checking_cycles(
+            db,
+            ty,
+            Some(&pred_subtys),
+            &mut memo,
+            &mut FxHashSet::default(),
+        )
+        .is_err()
+    };
+    if inst.args(db).iter().any(|&ty| recursive(ty)) {
+        return None;
+    }
+    let mut bindings = inst.assoc_type_bindings(db).clone();
+    bindings.retain(|_, ty| !recursive(*ty));
+    Some(TraitInstId::new(
+        db,
+        inst.def(db),
+        inst.args(db).to_vec(),
+        bindings,
+        inst.mode(db),
+    ))
 }
 
 fn predicate_has_recursive_assoc_projection<'db>(
@@ -3578,11 +3590,10 @@ fn probe<T: Mirror>() {}
             crate::hir_def::ModeMarker::None,
         );
         assert!(!super::predicate_has_recursive_assoc_projection(&db, inst));
-        assert!(!super::step_introduces_recursive_assoc_projection(
-            &db,
-            mirror_inst,
-            inst
-        ));
+        assert_eq!(
+            super::filter_recursive_projections(&db, mirror_inst, inst),
+            Some(inst)
+        );
     }
 
     #[test]

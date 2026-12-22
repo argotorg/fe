@@ -1618,3 +1618,54 @@ trait R<X> {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn independent_binding_survives_repeated_projection() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "independent.fe".into(),
+        r#"
+trait Step { type Next: Step }
+trait Marker {}
+trait Sub {
+    type Elem
+    type Other: Marker
+}
+trait Root<U>: Step {
+    type Out: Sub<Elem = Self::Next::Next, Other = U>
+}
+fn needs_marker<T: Marker>() {}
+fn check<U, T: Root<U>>() { needs_marker<U>() }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn projected_row_combines_explicit_and_implied_candidates() {
+    for bound in ["A", "B"] {
+        let mut db = HirAnalysisTestDb::default();
+        let source = r#"
+trait A { uses E }
+trait B { uses E }
+trait Mid { type Out: A }
+trait Outer { type Inner: Mid }
+fn check<T: Outer>() uses (T::Inner::Out::E) where T::Inner::Out: BOUND {}
+"#
+        .replace("BOUND", bound);
+        let file = db.new_stand_alone("rows.fe".into(), &source);
+        let (top_mod, _) = db.top_mod(file);
+        if bound == "A" {
+            db.assert_no_diags(top_mod);
+        } else {
+            let diags = diagnostics_for(&db, top_mod);
+            assert!(
+                diags
+                    .iter()
+                    .any(|diag| diag.message == "ambiguous effect row"),
+                "{diags:#?}"
+            );
+        }
+    }
+}
