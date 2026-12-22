@@ -1408,18 +1408,36 @@ fn ok() {
 
 #[test]
 fn erased_zero_sized_state_index_load_with_failing_const_passes_check_and_test() {
-    check_erased_state_index("let _: () = map[key]");
+    check_erased_state_index("()", "()", "let _: () = map[key]");
 }
 
 #[test]
 fn erased_zero_sized_state_index_effect_with_failing_const_passes_check_and_test() {
-    check_erased_state_index("with (map[key]) { h() }");
+    check_erased_state_index("()", "()", "with (map[key]) { use_effect() }");
 }
 
-fn check_erased_state_index(statement: &str) {
+#[test]
+fn erased_zero_sized_state_index_view_passes_check_and_test() {
+    check_erased_state_index("Empty", "Empty {}", "h(map[key])");
+}
+
+#[test]
+fn non_empty_state_index_view_reports_const_assert() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("erased_state_index.fe");
-    let source = r#"
+    let path = dir.path().join("state_index_view.fe");
+    fs::write(&path, state_index_source("u32", "0", "h(map[key])")).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    assert_structured_const_assert_diag(
+        &String::from_utf8_lossy(&check.stderr),
+        &["map[key]"],
+        Some("erased index boom"),
+    );
+}
+
+fn state_index_source(entry: &str, value: &str, statement: &str) -> String {
+    r#"
 use core::marker::{Pinned, Storage}
 use core::ops::{LaneCodec, Location, StateIndex}
 use std::evm::{Evm, RawStorage}
@@ -1439,17 +1457,19 @@ fn helper<const N: usize>() {
     let _ = Foo<N>::BAD
 }
 
+struct Empty {}
+
 struct BadCodec<const N: usize> {}
 
-impl<const N: usize> LaneCodec<()> for BadCodec<N> {
+impl<const N: usize> LaneCodec<$entry> for BadCodec<N> {
     const BITS: u256 = 8
 
-    fn get(_ word: u256, offset: u256) -> () {
+    fn get(_ word: u256, offset: u256) -> $entry {
         helper<N>()
-        ()
+        $value
     }
 
-    fn set(_ word: u256, offset: u256, value: own ()) -> u256 {
+    fn set(_ word: u256, offset: u256, value: own $entry) -> u256 {
         helper<N>()
         word
     }
@@ -1465,7 +1485,7 @@ impl<const N: usize> Pinned for UnitMap<N> {
 
 unsafe impl<const N: usize> StateIndex for UnitMap<N> {
     type Key = u256
-    type Entry = ()
+    type Entry = $entry
     type Lanes = BadCodec<N>
 
     fn locate(self, _ root: u256, _ key: u256) -> Location {
@@ -1474,7 +1494,8 @@ unsafe impl<const N: usize> StateIndex for UnitMap<N> {
     }
 }
 
-fn h() uses (e: ()) {}
+fn use_effect() uses (e: ()) {}
+fn h(_ x: $entry) {}
 
 msg M {
     #[selector = 1]
@@ -1498,8 +1519,16 @@ fn ok() uses (evm: mut Evm) {
     let got: u32 = evm.call(addr: c, gas: 300000, value: Wei::zero(), message: M::Get { key: 1 })
     assert!(got == 42)
 }
-"#;
-    fs::write(&path, source.replace("$statement", statement)).unwrap();
+"#
+    .replace("$entry", entry)
+    .replace("$value", value)
+    .replace("$statement", statement)
+}
+
+fn check_erased_state_index(entry: &str, value: &str, statement: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("erased_state_index.fe");
+    fs::write(&path, state_index_source(entry, value, statement)).unwrap();
 
     let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
     assert!(

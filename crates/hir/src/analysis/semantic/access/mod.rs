@@ -1577,6 +1577,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
     mode: CalleeMode<'_, 'db>,
     callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
 ) {
+    let runtime = !matches!(mode, CalleeMode::All);
     let runtime_calls = matches!(mode, CalleeMode::Halt(_));
     let resume_halt = matches!(mode, CalleeMode::ResumeHalt(_));
     let unwind = resume_halt || matches!(mode, CalleeMode::Unwind(_));
@@ -1598,6 +1599,20 @@ fn generated_statement_callees<'a, 'db: 'a>(
         Release(SemOrigin<'db>),
     }
 
+    let has_payload =
+        |ty| !runtime_zero_sized_ty(db, instance, ty, false, &mut FxHashSet::default());
+    // MIR erases a borrow's transport when its target has no payload.
+    // An erased borrow neither opens a lane nor writes it back at End.
+    let borrow_is_erased = |result: NValueId| {
+        runtime
+            && runtime_zero_sized_ty(
+                db,
+                instance,
+                body.values[result.index()].ty,
+                true,
+                &mut FxHashSet::default(),
+            )
+    };
     // Each type's drop (and field-wise `self` drop) is followed once.
     let mut dropped = FxHashSet::default();
     for statement in statements {
@@ -1719,7 +1734,11 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     place,
                     kind: BorrowKind::Mut,
                     ..
-                } if body.access_is_used(access) && place_is_lane_entry(place) && held() => {
+                } if !borrow_is_erased(access)
+                    && body.access_is_used(access)
+                    && place_is_lane_entry(place)
+                    && held() =>
+                {
                     visit(place, LaneAccess::Release(def.origin))
                 }
                 NExpr::Call {
@@ -1749,15 +1768,15 @@ fn generated_statement_callees<'a, 'db: 'a>(
             NStatementKind::Define { result, expr } => {
                 match expr {
                     NExpr::Load { place, .. } => {
-                        let erased_load = drop_elaboration.is_some()
-                            && instance
-                                .normalized_ty(db, body.values[result.index()].ty)
-                                .is_zero_sized(db);
-                        if !erased_load {
+                        if !runtime || has_payload(body.values[result.index()].ty) {
                             visit(place, LaneAccess::Read);
                         }
                     }
                     NExpr::MakeView { place, .. } => {
+                        // MIR's normalized_view_class erases even used views of empty places.
+                        if runtime && !has_payload(place.ty) {
+                            continue;
+                        }
                         let dead = drop_elaboration.is_some()
                             && !body.access_is_used(*result)
                             && (place_is_lane_entry(place)
@@ -1776,7 +1795,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                         let dead = drop_elaboration.is_some()
                             && !body.access_is_used(*result)
                             && place_is_lane_entry(place);
-                        if !dead {
+                        if !dead && !borrow_is_erased(*result) {
                             let access = match kind {
                                 BorrowKind::Mut
                                     if !runtime_calls
@@ -1892,8 +1911,6 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 // Destroying a value runs the `drop` of each part whose type
                 // implements `Drop`, and that `drop` destroys its `self`
                 // field by field.
-                let has_payload =
-                    |ty| !runtime_zero_sized_ty(db, instance, ty, false, &mut FxHashSet::default());
                 let mut reads_source = drop_elaboration.is_none();
                 let mut destructors = Vec::new();
                 let mut parts: Vec<_> = match drop_elaboration {
