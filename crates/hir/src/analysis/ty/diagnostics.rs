@@ -208,6 +208,7 @@ pub enum TyLowerDiag<'db> {
     },
     /// A compile-time-only type (such as `Type`) used in a runtime position.
     CompileTimeOnlyType {
+        shape: super::adt_def::RuntimeShape,
         span: DynLazySpan<'db>,
         ty: TyId<'db>,
         position: &'static str,

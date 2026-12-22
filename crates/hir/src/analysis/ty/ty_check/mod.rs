@@ -1999,8 +1999,10 @@ impl<'db> TyChecker<'db> {
                         assumptions,
                     );
                     let span: DynLazySpan<'db> = ty_span.into();
-                    if ty.contains_compile_time_only_with(self.db, assumptions) {
+                    let shape = ty.runtime_shape(self.db, assumptions);
+                    if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
                         self.push_diag(TyDiagCollection::from(TyLowerDiag::CompileTimeOnlyType {
+                            shape,
                             span,
                             ty,
                             position: "a contract `init` parameter",

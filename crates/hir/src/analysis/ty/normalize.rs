@@ -1054,12 +1054,19 @@ pub(crate) fn eval_type_eval<'db>(
             }
         }
         TypeEvalData::Expr { body, capture } => {
+            let expected = TyId::type_of_kind(db, eval.kind(db).clone());
+            // Defaults retain their expression until their prefix is substituted.
+            // Use the same neutral as ordinary lowering when evaluation stalls.
+            let neutral_call = || {
+                let neutral =
+                    super::ty_lower::build_stuck_type_eval(db, *body, expected, capture.clone());
+                (neutral != TyId::new(db, TyData::TypeEval(eval))).then_some(neutral)
+            };
             if let ConstCaptureEnv::Bound(subst) = capture
                 && subst.values().iter().any(|&arg| blocks_type_eval(db, arg))
             {
-                return None;
+                return neutral_call();
             }
-            let expected = TyId::type_of_kind(db, eval.kind(db).clone());
             let const_ty = ConstTyId::unevaluated(
                 db,
                 Partial::Present(*body),
@@ -1081,7 +1088,7 @@ pub(crate) fn eval_type_eval<'db>(
                     _ => None,
                 },
                 ConstTyData::Invalid(invalid_ty) => Some(*invalid_ty),
-                _ => None,
+                _ => neutral_call(),
             }
         }
     }

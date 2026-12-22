@@ -257,16 +257,37 @@ fn adt_field_params_cycle_initial<'db>(
 /// Whether `ty` is or structurally holds a compile-time-only type (such as
 /// `Type`), which cannot appear in runtime data structures, ABI/storage
 /// layout, or runtime codegen.
-#[salsa::tracked(returns(copy), cycle_initial = ty_contains_compile_time_only_cycle_initial)]
-pub(crate) fn ty_contains_compile_time_only<'db>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuntimeShape {
+    Representable,
+    CompileTimeOnly,
+    LimitExceeded,
+}
+
+impl RuntimeShape {
+    pub(crate) fn type_value_error(self) -> Option<&'static str> {
+        match self {
+            Self::Representable => None,
+            Self::CompileTimeOnly => Some("compile-time-only type cannot be a `Type` value"),
+            Self::LimitExceeded => Some("runtime shape traversal limit exceeded"),
+        }
+    }
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = runtime_shape_cycle_initial)]
+pub(crate) fn runtime_shape<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     assumptions: PredicateListId<'db>,
-) -> bool {
+) -> RuntimeShape {
     let mut scan = CompileTimeScan::default();
     let outcome = scan.scan_compile_time_only(db, ty, assumptions);
     // Exact cycles add no leaves, but a budget cutoff can hide one.
-    scan.budget_exceeded || matches!(outcome, ScanOutcome::Found)
+    match outcome {
+        ScanOutcome::Found => RuntimeShape::CompileTimeOnly,
+        ScanOutcome::NotFound { .. } if scan.budget_exceeded => RuntimeShape::LimitExceeded,
+        ScanOutcome::NotFound { .. } => RuntimeShape::Representable,
+    }
 }
 
 const MAX_ADT_REENTRIES: usize = 512;
@@ -460,13 +481,13 @@ impl<'db> CompileTimeScan<'db> {
     }
 }
 
-fn ty_contains_compile_time_only_cycle_initial<'db>(
+fn runtime_shape_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: TyId<'db>,
     _: PredicateListId<'db>,
-) -> bool {
-    false
+) -> RuntimeShape {
+    RuntimeShape::LimitExceeded
 }
 
 impl<'db> AdtDef<'db> {

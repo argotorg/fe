@@ -1192,10 +1192,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )));
             }
-            if ty.contains_compile_time_only_with(self.db, self.active_assumptions()) {
+            if let Some(message) = ty
+                .runtime_shape(self.db, self.active_assumptions())
+                .type_value_error()
+            {
                 return Err(CtfeError::InvalidOperation {
                     origin,
-                    message: "compile-time-only type cannot be a `Type` value".into(),
+                    message: message.into(),
                 }
                 .into());
             }
@@ -3519,10 +3522,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 array_ty
             }
         };
-        if ty.contains_compile_time_only_with(self.db, self.active_assumptions()) {
+        if let Some(message) = ty
+            .runtime_shape(self.db, self.active_assumptions())
+            .type_value_error()
+        {
             return Err(CtfeError::InvalidOperation {
                 origin,
-                message: "compile-time-only type cannot be a `Type` value".into(),
+                message: message.into(),
             });
         }
         Ok(CtfeValue::Value(CtfeConstValue {

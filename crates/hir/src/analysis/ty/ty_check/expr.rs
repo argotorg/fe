@@ -4869,9 +4869,11 @@ impl<'db> TyChecker<'db> {
                             )
                         },
                     );
-                    if lowered.contains_compile_time_only_with(self.db, self.env.assumptions()) {
+                    let shape = lowered.runtime_shape(self.db, self.env.assumptions());
+                    if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
                         self.push_diag(TyDiagCollection::from(
                             crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                                shape,
                                 span: path_expr_span.clone().into(),
                                 ty: lowered,
                                 position: "a `Type` value",
@@ -5156,11 +5158,10 @@ impl<'db> TyChecker<'db> {
                         } else {
                             ty
                         };
-                        if candidate
-                            .contains_compile_time_only_with(self.db, self.env.assumptions())
-                        {
+                        let shape = candidate.runtime_shape(self.db, self.env.assumptions());
+                        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
                             self.push_diag(TyDiagCollection::from(
-                                crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                                crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType { shape,
                                     span: path_expr_span.clone().into(),
                                     ty: candidate,
                                     position: "a `Type` value",

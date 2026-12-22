@@ -243,7 +243,9 @@ pub fn describe_const_computation<'db>(
     let mut cx = ForceContext::new(config);
     // Admission applies even when explicit inputs prevent whole-term extraction.
     let admission = match computation.entry(db) {
-        ConstEntry::Resolved(key) => admit_term_graph(db, key, &config, &[]).map(|ok| ok.then_some(key)),
+        ConstEntry::Resolved(key) => {
+            admit_term_graph(db, key, &config, &[]).map(|ok| ok.then_some(key))
+        }
         ConstEntry::Associated(_) | ConstEntry::Inherent(_) => Ok(None),
     };
     let extracted = match admission {

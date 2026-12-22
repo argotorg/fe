@@ -272,8 +272,14 @@ fn verify_sem_const_shape_impl<'db>(
         SemConstValue::Type(inner) => {
             if inner.has_invalid(db) {
                 Err("compile-time type value contains an invalid type")
-            } else if inner.contains_compile_time_only(db) {
-                Err("compile-time-only type cannot be a `Type` value")
+            } else if let Some(message) = inner
+                .runtime_shape(
+                    db,
+                    crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
+                )
+                .type_value_error()
+            {
+                Err(message)
             } else {
                 Ok(())
             }

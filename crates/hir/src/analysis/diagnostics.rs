@@ -1779,7 +1779,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
-            Self::CompileTimeOnlyType { span, ty, position } => primary_diag(
+            Self::CompileTimeOnlyType { span, ty, shape: crate::analysis::ty::adt_def::RuntimeShape::LimitExceeded, .. } => primary_diag(
+                Severity::Error,
+                format!("runtime shape traversal limit exceeded for `{}`", ty.pretty_print(db)),
+                "could not verify the runtime representation of this type".to_string(),
+                span.resolve(db), error_code,
+            ),
+            Self::CompileTimeOnlyType { span, ty, position, .. } => primary_diag(
                 Severity::Error,
                 format!("`{}` is a compile-time-only type", ty.pretty_print(db)),
                 format!("a compile-time-only type cannot be {position}"),

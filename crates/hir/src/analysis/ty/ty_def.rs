@@ -281,19 +281,18 @@ impl<'db> TyId<'db> {
         }
     }
 
-    /// Returns `true` if `self` is or structurally contains a compile-time-only
-    /// type (such as `Type`), which cannot appear in runtime data structures,
-    /// ABI/storage layout, or runtime codegen.
+    /// Reject uncertain shapes at runtime boundaries too.
     pub fn contains_compile_time_only(self, db: &'db dyn HirAnalysisDb) -> bool {
-        self.contains_compile_time_only_with(db, PredicateListId::empty_list(db))
+        self.runtime_shape(db, PredicateListId::empty_list(db))
+            != super::adt_def::RuntimeShape::Representable
     }
 
-    pub fn contains_compile_time_only_with(
+    pub fn runtime_shape(
         self,
         db: &'db dyn HirAnalysisDb,
         assumptions: PredicateListId<'db>,
-    ) -> bool {
-        super::adt_def::ty_contains_compile_time_only(db, self, assumptions)
+    ) -> super::adt_def::RuntimeShape {
+        super::adt_def::runtime_shape(db, self, assumptions)
     }
 
     /// Returns `true` if the type is a never type.

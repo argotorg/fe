@@ -6315,9 +6315,11 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
-        if ty.contains_compile_time_only_with(db, constraints_for(db, owner_item)) {
+        let shape = ty.runtime_shape(db, constraints_for(db, owner_item));
+        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {
+                    shape,
                     span: span.clone(),
                     ty,
                     position: "a field",

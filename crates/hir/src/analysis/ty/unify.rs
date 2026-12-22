@@ -1334,6 +1334,35 @@ fn expr_bodies_structurally_equal<'db>(
         false
     }
 
+    fn effect_args_eq<'db>(
+        bindings: &Bindings<'_, 'db>,
+        left: Option<&[super::ty_check::ResolvedEffectArg<'db>]>,
+        right: Option<&[super::ty_check::ResolvedEffectArg<'db>]>,
+    ) -> bool {
+        use super::ty_check::EffectArg;
+
+        let (Some(left), Some(right)) = (left, right) else {
+            return left.is_none() && right.is_none();
+        };
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(l, r)| {
+                l.target == r.target
+                    && l.key == r.key
+                    && l.required_mut == r.required_mut
+                    && l.key_kind == r.key_kind
+                    && l.instantiated_key_ty == r.instantiated_key_ty
+                    && l.provider_target_ty == r.provider_target_ty
+                    && l.provider == r.provider
+                    && match (l.arg, r.arg) {
+                        (EffectArg::Binding(a), EffectArg::Binding(b)) => {
+                            binding_eq(bindings, a, b)
+                        }
+                        // With captures are body-local and have no established mapping.
+                        _ => false,
+                    }
+            })
+    }
+
     fn local_len<'db>(typed: &TypedBody<'db>, expr: ExprId) -> Option<LocalBinding<'db>> {
         match typed.type_construct_lowering(expr)? {
             TypeConstructLowering::Array {
@@ -1357,6 +1386,10 @@ fn expr_bodies_structurally_equal<'db>(
         };
         let Some(d2) = b2.exprs(db).get(e2).and_then(|e| e.clone().to_opt()) else {
             return false;
+        };
+        let mut operands_eq = |l1, r1, l2, r2| {
+            expr_eq(db, b1, b2, (typed1, typed2), bindings, l1, l2)
+                && expr_eq(db, b1, b2, (typed1, typed2), bindings, r1, r2)
         };
         match (d1, d2) {
             (Expr::Lit(l1), Expr::Lit(l2)) => l1 == l2,
@@ -1451,9 +1484,7 @@ fn expr_bodies_structurally_equal<'db>(
                 f1 == f2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
             }
             (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
-                op1 == op2
-                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, l1, l2)
-                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, r1, r2)
+                op1 == op2 && operands_eq(l1, r1, l2, r2)
             }
             (Expr::Un(x1, op1), Expr::Un(x2, op2)) => {
                 op1 == op2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
@@ -1506,7 +1537,14 @@ fn expr_bodies_structurally_equal<'db>(
                 bindings.locals.truncate(start);
                 equal
             }
-            (Expr::Tuple(t1), Expr::Tuple(t2)) => {
+            // TypedBody does not retain each binding's resolved key. Even identical
+            // written keys can select different providers across scopes.
+            (Expr::With(..), Expr::With(..)) => false,
+            (Expr::Assign(l1, r1), Expr::Assign(l2, r2)) => operands_eq(l1, r1, l2, r2),
+            (Expr::AugAssign(l1, r1, op1), Expr::AugAssign(l2, r2, op2)) => {
+                op1 == op2 && operands_eq(l1, r1, l2, r2)
+            }
+            (Expr::Array(t1), Expr::Array(t2)) | (Expr::Tuple(t1), Expr::Tuple(t2)) => {
                 t1.len() == t2.len()
                     && t1
                         .iter()
@@ -1561,6 +1599,12 @@ fn expr_bodies_structurally_equal<'db>(
                 };
                 c1.callable_def() == c2.callable_def()
                     && c1.generic_args() == c2.generic_args()
+                    && c1.effect_providers() == c2.effect_providers()
+                    && effect_args_eq(
+                        bindings,
+                        typed1.call_effect_args(e1),
+                        typed2.call_effect_args(e2),
+                    )
                     && a1.len() == a2.len()
                     && match (typed1.call_receiver(db, e1), typed2.call_receiver(db, e2)) {
                         (Some(x), Some(y)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),

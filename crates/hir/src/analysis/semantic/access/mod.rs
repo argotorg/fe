@@ -1057,7 +1057,8 @@ fn emit_runtime_compile_time_only_diags<'db>(
     let mut reported_fallback = false;
     let mut check_ty =
         |ty: TyId<'db>, binding: Option<LocalBinding<'db>>, origin: SemOrigin<'db>| {
-            if !ty.contains_compile_time_only_with(db, instance.assumptions(db)) {
+            let shape = ty.runtime_shape(db, instance.assumptions(db));
+            if shape == crate::analysis::ty::adt_def::RuntimeShape::Representable {
                 return;
             }
             let span: DynLazySpan<'db> = match binding {
@@ -1081,6 +1082,7 @@ fn emit_runtime_compile_time_only_diags<'db>(
                 }
             };
             diags.push(Box::new(TyLowerDiag::CompileTimeOnlyType {
+                shape,
                 span,
                 ty,
                 position: "a runtime value",

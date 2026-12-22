@@ -33,3 +33,21 @@ fn forward<const B: bool>(
 ) {
     accept<B, _>(x)
 }
+
+fn choose(_ b: bool) -> Type { if b { u8 } else { u16 } }
+
+struct Holder<const B: bool, T = choose(B)> { value: T }
+
+fn explicit<const B: bool>(_ x: own Holder<B>) -> Holder<B, choose(B)> { x }
+
+fn array_identity<const B: bool>(
+    _ x: own if B {
+        let a: [u8; 2] = [1, 2]
+        u8
+    } else { u16 }
+) -> if B {
+    let a: [u8; 2] = [1, 2]
+    u8
+} else { u16 } {
+    x
+}

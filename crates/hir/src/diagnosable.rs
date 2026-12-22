@@ -2214,9 +2214,11 @@ impl<'db> VariantView<'db> {
                 );
                 continue;
             }
-            if ty.contains_compile_time_only_with(db, assumptions) {
+            let shape = ty.runtime_shape(db, assumptions);
+            if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
                 out.push(
                     TyLowerDiag::CompileTimeOnlyType {
+                        shape,
                         span: span.clone().into(),
                         ty,
                         position: "a field",

@@ -540,7 +540,7 @@ fn reflect_shared_tree() -> Type { (Cell<N64>, Cell<N1>) }
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/deep.fe");
     let errors = error_headlines(&mut DriverDataBase::default(), path, source);
     let deep = format!(
-        "error[3-0099]: `Cell<{}Tag{}>` is a compile-time-only type",
+        "error[3-0099]: runtime shape traversal limit exceeded for `Cell<{}Tag{}>`",
         "Next<".repeat(64),
         ">".repeat(64)
     );
@@ -548,9 +548,14 @@ fn reflect_shared_tree() -> Type { (Cell<N64>, Cell<N1>) }
         errors,
         [
             deep.clone(),
-            deep,
+            deep.clone(),
             "error[3-0099]: `Cell<Next<Tag>>` is a compile-time-only type".into()
         ]
+    );
+    let runtime = source.replace("type Item = Type", "type Item = u8");
+    assert_eq!(
+        error_headlines(&mut DriverDataBase::default(), path, &runtime),
+        [deep.clone(), deep]
     );
 }
 
@@ -606,4 +611,44 @@ fn caller<T: Flag>(_ x: own make(T)) -> Bounded<T> where T::OK { x }
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/premise.fe");
     let result = diagnostics(&mut DriverDataBase::default(), path, source);
     assert!(result.is_empty(), "{result}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn neutral_with_distinguishes_effect_providers() {
+    let source = r#"
+pub trait Flag { fn enabled(ref self) -> bool }
+pub trait Other {}
+pub struct Switch { pub on: bool }
+impl Flag for Switch {
+    fn enabled(ref self) -> bool { self.on }
+}
+impl Other for Switch {}
+pub fn pick() -> Type uses (f: Flag) {
+    if f.enabled() { u8 } else { u16 }
+}
+
+mod left {
+    use super::Flag as First
+    use super::Other as Second
+    use super::Switch
+    use super::pick
+    pub type Pick<const B: bool> = if B {
+        with (First = Switch { on: true }, Second = Switch { on: false }) { pick() }
+    } else { u32 }
+}
+mod right {
+    use super::Other as First
+    use super::Flag as Second
+    use super::Switch
+    use super::pick
+    pub type Pick<const B: bool> = if B {
+        with (First = Switch { on: true }, Second = Switch { on: false }) { pick() }
+    } else { u32 }
+}
+fn wrong<const B: bool>(_ x: own left::Pick<B>) -> right::Pick<B> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/providers.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(errors, ["error[8-0000]: type mismatch"]);
 }

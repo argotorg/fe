@@ -539,7 +539,7 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
     TyId::type_ty(db)
 }
 
-fn build_stuck_type_eval<'db>(
+pub(super) fn build_stuck_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expected: TyId<'db>,
@@ -614,7 +614,7 @@ fn build_stuck_type_eval<'db>(
             return match capture {
                 ConstCaptureEnv::Bound(subst) => {
                     crate::analysis::ty::subst::substitute_complete(db, eval_ty, &subst)
-                        .unwrap_or(eval_ty)
+                        .unwrap_or_else(|_| TyId::invalid(db, InvalidCause::Other))
                 }
                 ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => eval_ty,
             };

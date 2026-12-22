@@ -19,6 +19,7 @@ use hir::analysis::{
         panic_payload_revert_key, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
     },
     ty::{
+        adt_def::RuntimeShape,
         const_expr::ConstExpr,
         const_ty::ConstTyData,
         corelib::{
@@ -121,11 +122,20 @@ pub fn lower_to_rmir<'db>(
         .chain(normalized_body.normalized.roots.iter().map(|root| root.ty))
         .chain(normalized_body.locals.iter().map(|local| local.ty))
     {
-        if ty.contains_compile_time_only_with(db, semantic.assumptions(db)) {
-            return Err(LowerError::Unsupported(format!(
-                "compile-time-only type `{}` cannot be lowered to runtime code",
-                ty.pretty_print(db)
-            )));
+        match ty.runtime_shape(db, semantic.assumptions(db)) {
+            RuntimeShape::Representable => {}
+            RuntimeShape::CompileTimeOnly => {
+                return Err(LowerError::Unsupported(format!(
+                    "compile-time-only type `{}` cannot be lowered to runtime code",
+                    ty.pretty_print(db)
+                )));
+            }
+            RuntimeShape::LimitExceeded => {
+                return Err(LowerError::Unsupported(format!(
+                    "runtime shape traversal limit exceeded for `{}`",
+                    ty.pretty_print(db)
+                )));
+            }
         }
         validate_runtime_array_extents_in_env(db, type_env, ty)?;
     }
