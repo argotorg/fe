@@ -2186,7 +2186,7 @@ fn evaluate_const_ty_impl<'db>(
                         inst.mode(db),
                     );
                     let inst = capture.specialize(db, inst);
-                    let assumptions = capture.specialize(db, assumptions);
+                    let assumptions = capture.specialize_assumptions(db, assumptions);
 
                     let mk_abstract = |expected_ty: TyId<'db>| {
                         let expr = ConstExprId::new(
@@ -2219,7 +2219,7 @@ fn evaluate_const_ty_impl<'db>(
                 }
                 PathRes::InherentConst(recv_ty, impl_, name) => {
                     let recv_ty = capture.specialize(db, recv_ty);
-                    let assumptions = capture.specialize(db, assumptions);
+                    let assumptions = capture.specialize_assumptions(db, assumptions);
                     let mk_abstract = |expected_ty: TyId<'db>| {
                         let use_ = super::assoc_const::InherentConstUse::new(
                             use_scope,
@@ -3585,6 +3585,25 @@ impl<'db> ConstCaptureEnv<'db> {
             Some(subst) => super::subst::substitute_complete(db, value, &subst)
                 .expect("capture covers its declaration domain"),
             None => value,
+        }
+    }
+
+    /// Projects `assumptions` to the parameters covered by this capture
+    /// environment before specializing them. Explicit-only captures of
+    /// self-free trait defaults omit `Self`, so supertrait predicates on `Self`
+    /// must be dropped before substitution.
+    pub(crate) fn specialize_assumptions(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> PredicateListId<'db> {
+        match self.complete(db) {
+            Some(subst) => {
+                let projected = project_assumptions(db, assumptions, &subst);
+                super::subst::substitute_complete(db, projected, &subst)
+                    .expect("projected assumptions are covered by capture domain")
+            }
+            None => assumptions,
         }
     }
 

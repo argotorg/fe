@@ -13,7 +13,9 @@ use super::{
     shape::Shape,
     subst::ParameterSubst,
     trait_def::TraitInstId,
-    trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
+    trait_resolution::{
+        PredicateListId, constraint::collect_candidate_constraints, explicit_trait_path_arg_count,
+    },
     ty_check::{
         BodyOwner, ConstRef, ValuePathRef, check_generic_default_body_types,
         diags_allow_evaluation, infer_body,
@@ -699,7 +701,7 @@ impl<'db> Visitor<'db> for ClosedFamilyDefaultVisitor<'db> {
                 self.open = true;
                 return;
             };
-            let supplied = path.generic_args(self.db).data(self.db).len();
+            let supplied = explicit_trait_path_arg_count(self.db, path);
             self.cycle_visitor
                 .visit_owner(GenericParamOwner::Trait(target), supplied);
             if self.cycle_visitor.cyclic {
@@ -723,7 +725,7 @@ impl<'db> Visitor<'db> for ClosedFamilyDefaultVisitor<'db> {
             resolve_type_path_definition(self.db, path, ctxt.scope())
             && let Some(owner) = cycle_check_owner(item)
         {
-            let supplied = path.generic_args(self.db).data(self.db).len();
+            let supplied = explicit_trait_path_arg_count(self.db, path);
             self.cycle_visitor.visit_owner(owner, supplied);
             if self.cycle_visitor.cyclic {
                 self.open = true;
@@ -874,7 +876,7 @@ impl<'db> Visitor<'db> for CycleVisitor<'db> {
                 self.cyclic = true;
                 return;
             };
-            let supplied = path.generic_args(self.db).data(self.db).len();
+            let supplied = explicit_trait_path_arg_count(self.db, path);
             self.visit_owner(GenericParamOwner::Trait(next), supplied);
             if self.cyclic {
                 return;
@@ -891,7 +893,7 @@ impl<'db> Visitor<'db> for CycleVisitor<'db> {
             resolve_type_path_definition(self.db, path, ctxt.scope())
             && let Some(owner) = cycle_check_owner(item)
         {
-            let supplied = path.generic_args(self.db).data(self.db).len();
+            let supplied = explicit_trait_path_arg_count(self.db, path);
             self.visit_owner(owner, supplied);
             if self.cyclic {
                 return;
@@ -1824,5 +1826,56 @@ fn ok_fixed<P: * -> * = Fixed<4>>() {}
             diags.contains("missing"),
             "missing declaration diagnostic: {diags}"
         );
+    }
+
+    #[test]
+    fn self_free_const_default_on_trait_with_supertrait_projects_assumptions() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("self_free_const_default_supertrait.fe"),
+            r#"
+trait Marker {}
+trait HasLen {
+    const LEN: usize
+}
+struct Four {}
+impl HasLen for Four {
+    const LEN: usize = 4
+}
+trait Tr<T: HasLen, const N: usize = T::LEN>: Marker {}
+
+fn use_concrete<X: Tr<Four>>() {}
+fn use_generic<T: HasLen, X: Tr<T>>() {}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+    }
+
+    #[test]
+    fn assoc_type_binding_does_not_count_as_positional_arg_in_default_cycle_check() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("assoc_binding_recursive_default.fe"),
+            r#"
+struct Fam<P: * -> Constraint> {}
+trait Rec<T = Fam<trait Rec<Item = u8>>> {
+    type Item
+}
+fn use_rec<X: Rec>() {}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let rec = module
+            .all_traits(&db)
+            .iter()
+            .copied()
+            .find(|tr| tr.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Rec"))
+            .expect("Rec trait");
+        assert!(
+            !trait_default_is_closed_and_self_free(&db, rec, 0),
+            "assoc type binding must not satisfy positional param T"
+        );
+        let _ = db.run_on_top_mod(module);
     }
 }
