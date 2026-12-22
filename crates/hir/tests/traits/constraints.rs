@@ -2560,3 +2560,35 @@ fn applied<T: Outer<Key = u8>>() -> u8 where T::Inner: Mid<T::Key> {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn permutation_cycles_preserve_all_marker_bounds() {
+    for bindings in ["", ", Rotate = Self, Swap = Self"] {
+        let root = bindings.replace("Self", "T");
+        let src = format!(
+            r#"
+trait Marker {{}}
+trait Sub {{ type Elem: Marker }}
+trait R<A, B, C, D, E, F, G, H> {{
+    type Rotate: R<B, C, D, E, F, G, H, A{bindings}>
+    type Swap: R<B, A, C, D, E, F, G, H{bindings}>
+    type Out: Sub<Elem = A>
+}}
+fn check<A, B, C, D, E, F, G, H, T: R<A, B, C, D, E, F, G, H{root}>>() {{}}
+"#
+        );
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("permutations.fe".into(), &src);
+        let (top_mod, _) = db.top_mod(file);
+        let check = top_mod.all_funcs(&db)[0];
+        let env = param_env(&db, ItemKind::Func(check));
+        assert!(env.list(&db).len() < 512, "{bindings}");
+        let markers = env
+            .list(&db)
+            .iter()
+            .filter(|pred| pred.def(&db).name(&db).unwrap().data(&db) == "Marker")
+            .count();
+        assert_eq!(markers, 8, "{bindings}");
+        db.assert_no_diags(top_mod);
+    }
+}

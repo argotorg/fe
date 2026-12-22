@@ -1940,6 +1940,7 @@ struct PredicateWorklist<'db> {
     pending_zero: Vec<usize>,
     pending_one: Vec<usize>,
     pending_exits: Vec<usize>,
+    permutations: Permutations<'db>,
     embed_memo: EmbedMemo<'db>,
 }
 
@@ -1956,6 +1957,7 @@ impl<'db> PredicateWorklist<'db> {
             pending_one: Vec::new(),
             pending_exits: Vec::new(),
             predicates,
+            permutations: Permutations::default(),
             embed_memo: FxHashMap::default(),
         }
     }
@@ -1985,6 +1987,7 @@ impl<'db> PredicateWorklist<'db> {
         if !inserted && self.expanded[derived] {
             return;
         }
+        let mut permutation = false;
         let mut embed_depth = 0u8;
         let mut next = Some(parent);
         while let Some(idx) = next {
@@ -1997,8 +2000,9 @@ impl<'db> PredicateWorklist<'db> {
                 let small = anc.args(db);
                 let large = inst.args(db);
                 // Shifting or duplicating existing arguments can embed positionally
-                // without growing the set of types. Deduplication bounds these shifts.
+                // without growing the set of types.
                 if large.iter().all(|arg| small.contains(arg)) {
+                    permutation |= small.iter().all(|arg| large.contains(arg));
                     continue;
                 }
                 args_embed(
@@ -2035,6 +2039,10 @@ impl<'db> PredicateWorklist<'db> {
             self.embed_depth.push(embed_depth);
             self.path_depth.push(path_depth);
             self.expanded.push(false);
+            // Keep the direct predicate even when we stop deriving its children.
+            if permutation && self.permutations.exhausted(inst.def(db), inst.args(db)) {
+                return;
+            }
         } else if path_depth < self.path_depth[derived] {
             self.parents[derived] = Some(parent);
             self.embed_depth[derived] = embed_depth;
@@ -2231,6 +2239,22 @@ fn trait_reaches_assoc_type_binding<'db>(
 
 type EqualityNode<'db> = (crate::hir_def::Trait<'db>, Vec<TyId<'db>>);
 
+// Exact deduplication alone allows n! orderings. Limit recursive expansion
+// separately for each trait and multiset, leaving unrelated arguments alone.
+#[derive(Default)]
+struct Permutations<'db>(FxHashMap<EqualityNode<'db>, usize>);
+
+impl<'db> Permutations<'db> {
+    fn exhausted(&mut self, trait_: crate::hir_def::Trait<'db>, args: &[TyId<'db>]) -> bool {
+        use salsa::plumbing::AsId;
+        let mut key = args.to_vec();
+        key.sort_unstable_by_key(|arg| arg.as_id());
+        let visits = self.0.entry((trait_, key)).or_default();
+        *visits += 1;
+        *visits > 64
+    }
+}
+
 struct ActiveFrame<'db> {
     node: EqualityNode<'db>,
     incoming: Option<TraitInstId<'db>>,
@@ -2245,6 +2269,7 @@ fn expand_independent_equalities<'db>(
     seen_self_independent_traits: &mut FxHashSet<EqualityNode<'db>>,
     mut emit: impl FnMut(TraitInstId<'db>),
 ) {
+    let mut permutations = Permutations::default();
     let mut active_stack: Vec<ActiveFrame<'db>> = Vec::new();
     let mut active_index: FxHashMap<EqualityNode<'db>, usize> = FxHashMap::default();
     let mut scc_stack: Vec<EqualityNode<'db>> = Vec::new();
@@ -2305,6 +2330,16 @@ fn expand_independent_equalities<'db>(
         }
         let trait_ = node.0;
         let args = &node.1;
+        if let Some(ancestor) = active_stack.iter().position(|anc| {
+            anc.node.0 == trait_
+                && anc.node.1.iter().all(|arg| args.contains(arg))
+                && args.iter().all(|arg| anc.node.1.contains(arg))
+        }) && permutations.exhausted(trait_, args)
+        {
+            let parent = active_stack.last_mut().unwrap();
+            parent.min_pruned_anc = parent.min_pruned_anc.min(ancestor);
+            continue;
+        }
         let grows_from = |old_args: &[TyId<'db>]| {
             let mut subtys = FxHashSet::default();
             for &arg in old_args {
