@@ -2808,6 +2808,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ) -> bool {
             struct References<'db> {
                 db: &'db dyn HirAnalysisDb,
+                may_project: bool,
                 pending: Vec<AdtDef<'db>>,
                 seen: FxHashSet<TyId<'db>>,
             }
@@ -2818,6 +2819,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
                 fn visit_ty(&mut self, ty: TyId<'db>) {
                     if self.seen.insert(ty) {
+                        // An applied parameter can hide an ADT with projected fields.
+                        if matches!(ty.data(self.db), TyData::TyApp(..))
+                            && matches!(
+                                ty.base_ty(self.db).data(self.db),
+                                TyData::TyParam(_) | TyData::TypeEval(_) | TyData::AssocTy(_)
+                            )
+                        {
+                            self.may_project = true;
+                            return;
+                        }
                         if let TyData::TyBase(TyBase::Adt(adt)) = ty.data(self.db) {
                             self.pending.push(*adt);
                         }
@@ -2828,6 +2839,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
             let mut refs = References {
                 db,
+                may_project: false,
                 pending: vec![root],
                 seen: FxHashSet::default(),
             };
@@ -2846,11 +2858,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 for fields in adt.fields(db) {
                     for field in fields.iter_types(db) {
                         let ty = field.skip_binder();
-                        if ty.has_projection(db) {
+                        refs.visit_ty(*ty);
+                        if refs.may_project || ty.has_projection(db) {
                             memo.insert(root, true);
                             return true;
                         }
-                        refs.visit_ty(*ty);
                     }
                 }
             }
@@ -5369,6 +5381,26 @@ struct R<T: Trait> {
     value: Wrapper<T>,
 }
 const K: TypeKind uses (Reflect) = kind_of(R<A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_records_higher_kinded_projection_after_finite_structural_growth() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct R<F: * -> *, T: Trait> {
+    next: *Phantom<R<F, Container<A>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Wrapper, A>)
 "#,
         );
     }
