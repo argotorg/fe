@@ -562,11 +562,14 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '{':
               if (at_top) {
-                if (pending_body) {
+                if (last_top_char == '<' || last_top_char == ',') {
+                  // A const generic argument can occur inside a conditional
+                  // header, as in `if Box<{1}>::FLAG && B { ... }`.
+                } else if (pending_body) {
                   // Discard unmatched '<' comparisons from the condition.
                   angle_depth = pending_body_angle_depth;
                   pending_body = false;
-                } else if (last_top_char != '<' && last_top_char != ',') {
+                } else {
                   goto not_generic;
                 }
               }
