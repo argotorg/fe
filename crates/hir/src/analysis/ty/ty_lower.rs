@@ -394,12 +394,6 @@ pub(crate) fn lower_type_expr_body<'db>(
     let Some(body) = body.to_opt() else {
         return TyId::invalid(db, InvalidCause::ParseError);
     };
-    if mode == ConstBodyLowering::Deferred {
-        // Deferred lowering (used for structural/cycle scans) avoids running
-        // CTFE before the surrounding definitions are indexed, while signalling
-        // to `adt_field_params` that this field may hold any parameter.
-        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
-    }
     lower_type_expr_body_with_capture(
         db,
         Partial::Present(body),
@@ -422,6 +416,19 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         return TyId::invalid(db, InvalidCause::ParseError);
     };
     if mode == ConstBodyLowering::Deferred {
+        // Defaults are reusable templates. Keep the expression and its prefix
+        // capture for normalization after substitution, without running CTFE.
+        if matches!(&capture, ConstCaptureEnv::Identity(domain) if domain.is_default()) {
+            let kind = infer_type_expr_expected_ty(db, body)
+                .is_type_val(db)
+                .unwrap_or(Kind::Star);
+            return TyId::type_eval(
+                db,
+                super::ty_def::TypeEvalData::Expr { body, capture },
+                kind,
+            );
+        }
+        // Structural scans must conservatively account for any field parameter.
         return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
     }
     let expected = infer_type_expr_expected_ty(db, body);

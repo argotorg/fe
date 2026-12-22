@@ -3406,6 +3406,10 @@ impl<'db> ConstCaptureDomain<'db> {
         self.owner
     }
 
+    pub(super) fn is_default(self) -> bool {
+        self.before.is_some()
+    }
+
     fn full(owner: GenericParamOwner<'db>, basis: ParamBasis) -> Self {
         Self {
             owner,

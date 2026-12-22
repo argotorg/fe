@@ -464,3 +464,22 @@ fn bad_offset<const N: usize>(_ bytes: [u8; offset(N)]) {}
         ["error[3-0024]: unsupported call in const context"; 2]
     );
 }
+
+#[test]
+fn computed_type_default() {
+    let source = r#"
+fn pick() -> Type { u8 }
+struct Holder<T = pick()> {
+    value: T,
+}
+fn accept(_ x: own Holder) -> Holder<u8> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/computed_type_default.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+
+    // An invalid default can suppress mismatches, so check the inferred type too.
+    let wrong = source.replace("Holder<u8>", "Holder<u16>");
+    let result = diagnostics(&mut DriverDataBase::default(), path, &wrong);
+    assert!(result.contains("Holder<u8>"), "{result}");
+}

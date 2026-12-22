@@ -906,14 +906,18 @@ impl<'db> TypeNormalizer<'db> {
     }
 }
 
-/// Returns `true` if `ty` contains an unresolved const inference variable.
+/// Returns whether a type argument blocks evaluation of a neutral call.
 ///
-/// Plain type inference variables (`?T`) are kept parametric in `TypeEvalArg::Type`
+/// Plain type inference variables (`?T`) are kept parametric in both argument lists
 /// so calls like `tree(?T, 0)` can reduce to `Leaf<?T>` and infer `?T` from the
 /// call argument, whereas unresolved const inference variables inside compound
 /// type arguments (such as `Pos<?N>`) must defer until `?N` is known so const
 /// assertions are not dropped prematurely.
-fn contains_const_var<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    // The projection flag also covers nested TypeEval nodes.
+    if ty.has_projection(db) {
+        return true;
+    }
     if !ty.has_var(db) {
         return false;
     }
@@ -973,7 +977,7 @@ pub(crate) fn eval_type_eval<'db>(
                 if arg.has_invalid(db) {
                     return Some(arg);
                 }
-                if arg.has_var(db) || arg.contains_type_eval(db) {
+                if blocks_type_eval(db, arg) {
                     return None;
                 }
             }
@@ -987,7 +991,7 @@ pub(crate) fn eval_type_eval<'db>(
                         if arg_ty.has_invalid(db) {
                             return Some(*arg_ty);
                         }
-                        if contains_const_var(db, *arg_ty) || arg_ty.contains_type_eval(db) {
+                        if blocks_type_eval(db, *arg_ty) {
                             return None;
                         }
                         let sem_val = type_const(db, *arg_ty);

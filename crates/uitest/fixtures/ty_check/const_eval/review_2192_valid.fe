@@ -46,3 +46,17 @@ fn maybe_size(_ n: usize) -> Option<usize> {
 fn id_let_opt<const N: usize>(
     _ x: own if let Option::Some(n) = maybe_size(N) { [u8; n] } else { u64 },
 ) -> if let Option::Some(m) = maybe_size(N) { [u8; m] } else { u64 } { x }
+
+struct Leaf<T> {
+    value: T,
+}
+
+fn wrap<T, const N: usize>() -> Type {
+    if N == 0 { Leaf<T> } else { u8 }
+}
+
+fn infer_leaf<T, const N: usize>(_ a: [u8; N], _ x: own wrap<T, N>()) {}
+
+fn infer_after_length(_ a: [u8; 0], _ x: own Leaf<u8>) {
+    infer_leaf(a, x)
+}
