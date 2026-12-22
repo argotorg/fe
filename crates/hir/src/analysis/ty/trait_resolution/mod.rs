@@ -1768,6 +1768,7 @@ impl<'db> PredicateListId<'db> {
     fn extend_all_bounds_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
         let mut work = PredicateWorklist::new(self.list(db));
 
+        let mut retry_bounds = FxHashMap::<usize, Vec<_>>::default();
         let mut seen_self_independent_traits = FxHashSet::default();
         let mut self_dependencies = FxHashMap::default();
 
@@ -1814,11 +1815,23 @@ impl<'db> PredicateListId<'db> {
                     .entry(hir_trait)
                     .or_insert_with(|| trait_equality_depends_on_self(db, hir_trait))
             {
+                // The shared search skips completed nodes. Replay their bounds
+                // if this predicate gets a shallower derivation.
+                if let Some(bounds) = retry_bounds.remove(&idx) {
+                    for bound in bounds {
+                        work.derive(db, idx, bound);
+                    }
+                    continue;
+                }
+                let may_retry = work.embed_depth[idx] == 1;
                 expand_independent_equalities(
                     db,
                     pred,
                     &mut seen_self_independent_traits,
                     |bound| {
+                        if may_retry {
+                            retry_bounds.entry(idx).or_default().push(bound);
+                        }
                         work.derive(db, idx, bound);
                     },
                 );
@@ -1914,14 +1927,16 @@ impl<'db> PredicateWorklist<'db> {
 
     fn derive(&mut self, db: &'db dyn HirAnalysisDb, parent: usize, inst: TraitInstId<'db>) {
         let (derived, inserted) = self.predicates.insert_full(inst);
-        // Only pruned predicates can safely change parents. They have never
-        // been queued, so they cannot be ancestors of the new parent.
-        if !inserted && self.embed_depth[derived] < 2 {
+        if !inserted && self.embed_depth[derived] == 0 {
             return;
         }
         let mut depth = 0u8;
         let mut next = Some(parent);
         while let Some(idx) = next {
+            // Reparenting an ancestor would create a cycle.
+            if !inserted && idx == derived {
+                return;
+            }
             next = self.parents[idx];
             let anc = self.predicates[idx];
             if anc.def(db) != inst.def(db) {
@@ -1944,17 +1959,19 @@ impl<'db> PredicateWorklist<'db> {
                 depth = depth.max(self.embed_depth[idx].saturating_add(1));
             }
         }
+        // Expand one growth step and retain the second without expanding it.
         if inserted {
             self.parents.push(Some(parent));
             self.embed_depth.push(depth);
-        } else {
+            if depth < 2 {
+                self.pending.push(derived);
+            }
+        } else if depth < self.embed_depth[derived] {
             self.parents[derived] = Some(parent);
             self.embed_depth[derived] = depth;
-        }
-        // Expand one growth step for finite projection transitions. Keep the
-        // second implied predicate without expanding it further.
-        if depth < 2 {
-            self.pending.push(derived);
+            if depth < 2 && !self.pending.contains(&derived) {
+                self.pending.push(derived);
+            }
         }
     }
 }

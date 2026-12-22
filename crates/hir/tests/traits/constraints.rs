@@ -2181,6 +2181,15 @@ fn check<T: F<u8> + R<<T as F<u8>>::Item, Out = T>>() {}
 
 #[test]
 fn independent_derivation_expands_pruned_predicate_in_both_root_orders() {
+    check_independent_derivation("Wrap<Wrap<u8>>");
+}
+
+#[test]
+fn independent_derivation_reexpands_depth_one_predicate_in_both_root_orders() {
+    check_independent_derivation("Wrap<u8>");
+}
+
+fn check_independent_derivation(seed_arg: &str) {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
         "independent_derivation.fe".into(),
@@ -2190,10 +2199,12 @@ trait Mark<X> {}
 trait R<X>: Mark<X> {
     type Out: R<Wrap<X>, Out = Self>
 }
-trait Seed: R<Wrap<Wrap<u8>>, Out = Self> {}
+trait Seed: R<SEED_ARG, Out = Self> {}
 fn f<T: Seed + R<u8, Out = T>>() {}
 fn g<T: R<u8, Out = T> + Seed>() {}
-"#,
+"#
+        .replace("SEED_ARG", seed_arg)
+        .as_str(),
     );
     let (top_mod, _) = db.top_mod(file);
     let funcs = top_mod.all_funcs(&db);
