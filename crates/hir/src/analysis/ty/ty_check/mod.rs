@@ -250,10 +250,12 @@ pub(crate) fn const_type_diag<'db>(
         }
         return Some(TyLowerDiag::ExpectedStarKind(span).into());
     }
-    if ty.contains_compile_time_only(db) {
+    let shape = ty.runtime_shape(db, PredicateListId::empty_list(db));
+    if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
         return Some(
             TyLowerDiag::CompileTimeOnlyType {
                 span,
+                shape,
                 ty,
                 position: "the type of a `const`",
             }
