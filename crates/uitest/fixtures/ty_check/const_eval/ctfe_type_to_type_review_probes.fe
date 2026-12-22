@@ -278,3 +278,11 @@ fn same_field<const B: bool>(
 ) -> if B && FLAGS.a { u256 } else { u64 } {
     x
 }
+
+fn compose_id(_ h: Type<* -> *>) -> Type<* -> *> {
+    Comp<Id, h>
+}
+
+fn check_compose_id(_ x: own compose_id(Pair)<u8>) -> Comp<Id, Pair, u8> {
+    x
+}

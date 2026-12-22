@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_type_callable_receiver.fe
+---
+error[8-0000]: type mismatch
+   ┌─ ctfe_type_callable_receiver.fe:25:5
+   │
+25 │     x
+   │     ^ expected `<type expr>`, but `<type expr>` is given

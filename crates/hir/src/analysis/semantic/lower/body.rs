@@ -1871,7 +1871,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                         let arg_ty = this.instance.normalized_ty(this.db, arg_ty);
                         this.emit_expr_with_origin(
                             origin,
-                            TyId::type_ty(this.db),
+                            TyId::type_of_kind(this.db, arg_ty.kind(this.db).clone()),
                             SExpr::Const(SConst::from_trusted_source(
                                 this.db,
                                 type_const(this.db, arg_ty),

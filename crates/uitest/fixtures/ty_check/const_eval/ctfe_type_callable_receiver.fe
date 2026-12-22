@@ -1,0 +1,26 @@
+use core::functional::Fn
+
+struct Pick {
+    large: bool,
+}
+
+impl Fn() -> Type for Pick {
+    fn call(self) -> Type {
+        if self.large { u256 } else { u8 }
+    }
+}
+
+const SMALL: Pick = Pick { large: false }
+const LARGE: Pick = Pick { large: true }
+
+fn same<const B: bool>(
+    _ x: own if B { SMALL() } else { u8 }
+) -> if B { SMALL() } else { u8 } {
+    x
+}
+
+fn different<const B: bool>(
+    _ x: own if B { SMALL() } else { u8 }
+) -> if B { LARGE() } else { u8 } {
+    x
+}

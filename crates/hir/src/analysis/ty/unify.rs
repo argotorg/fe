@@ -1420,7 +1420,8 @@ fn type_expr_bodies_structurally_equal<'db>(
                     && l1.to_opt().is_some()
                     && l1 == l2
             }
-            (Expr::Call(_, a1), Expr::Call(_, a2)) => {
+            (Expr::Call(_, a1), Expr::Call(_, a2))
+            | (Expr::MethodCall(_, _, _, a1), Expr::MethodCall(_, _, _, a2)) => {
                 let (Some(c1), Some(c2)) = (typed1.callable_expr(e1), typed2.callable_expr(e2))
                 else {
                     return false;
@@ -1428,6 +1429,11 @@ fn type_expr_bodies_structurally_equal<'db>(
                 c1.callable_def() == c2.callable_def()
                     && c1.generic_args() == c2.generic_args()
                     && a1.len() == a2.len()
+                    && match (typed1.call_receiver(db, e1), typed2.call_receiver(db, e2)) {
+                        (Some(x), Some(y)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),
+                        (None, None) => true,
+                        _ => false,
+                    }
                     && a1.iter().zip(a2.iter()).all(|(x1, x2)| {
                         expr_eq(db, b1, b2, (typed1, typed2), bindings, x1.expr, x2.expr)
                     })

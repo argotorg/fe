@@ -529,6 +529,8 @@ fn build_stuck_type_eval<'db>(
         .exprs(db)
         .get(root_expr)
         .and_then(|e| e.clone().to_opt())
+        // TypeEvalData::Call has no receiver slot. Keep value calls as bodies.
+        && typed_body.call_receiver(db, root_expr).is_none()
         && let Some(callable) = typed_body.callable_expr(root_expr)
     {
         let mut extracted_args = Vec::with_capacity(call_args.len());
