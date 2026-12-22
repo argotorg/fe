@@ -1811,7 +1811,7 @@ impl<'db> BodyDiag<'db> {
             Self::ConstItemMutableEffect(_) => 166,
             Self::ConstFnEffectsNotAllowed(_) => 55,
             Self::ConstFnNonConstCall { .. } => 62,
-            Self::ConstFnCapabilityDenied { .. } => 165,
+            Self::ConstFnCapabilityDenied { .. } => 167,
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,
