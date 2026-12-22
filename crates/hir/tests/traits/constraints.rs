@@ -1921,7 +1921,7 @@ trait R { type Out: R<Out = Wrap<Self>> }
 fn check<T: R<Out = Wrap<U>>, U>() {}
 "#,
     );
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
 }
 
 #[test]
@@ -1952,10 +1952,57 @@ fn check<T: Sup<U>, U>() {}
     );
     let (top_mod, _) = db.top_mod(file);
     let check = top_mod.all_funcs(&db)[0];
-    assert_eq!(param_env(&db, ItemKind::Func(check)).list(&db).len(), 1);
+    assert_eq!(param_env(&db, ItemKind::Func(check)).list(&db).len(), 2);
     assert!(
         diagnostics_for(&db, top_mod)
             .iter()
             .any(|diag| diag.message == "cyclic trait bounds are not allowed")
     );
+}
+
+#[test]
+fn growing_receiver_retains_implied_equality() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "growing_receiver.fe".into(),
+        r#"
+struct Wrap<U> { value: U }
+trait R {
+    type Tag
+    type Out: R<Tag = u8>
+}
+fn check<T: R<Out = Wrap<T>>>(x: <Wrap<T> as R>::Tag) -> u8 { x }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    let env = param_env(&db, ItemKind::Func(check));
+    assert!(
+        env.list(&db)
+            .iter()
+            .any(|pred| pred.pretty_print(&db, true) == "Wrap<T>: R<Tag = u8>"),
+        "{}",
+        env.pretty_print(&db)
+    );
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn growing_receiver_supertrait() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "growing_super.fe".into(),
+        r#"
+struct Wrap<U> { value: U }
+trait Sup {}
+trait R: Sup {
+    type Tag
+    type Out: R<Tag = u8>
+}
+fn need<X: Sup>() {}
+fn check<T: R<Out = Wrap<T>>>() { need<Wrap<T>>() }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
 }

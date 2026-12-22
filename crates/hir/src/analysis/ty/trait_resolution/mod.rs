@@ -1911,13 +1911,15 @@ impl<'db> PredicateWorklist<'db> {
     }
 
     fn derive(&mut self, db: &'db dyn HirAnalysisDb, parent: usize, inst: TraitInstId<'db>) {
-        if self.predicates.contains(&inst) {
+        let (derived, inserted) = self.predicates.insert_full(inst);
+        if !inserted {
             return;
         }
+        self.parents.push(Some(parent));
         let mut next = Some(parent);
         while let Some(idx) = next {
             let anc = self.predicates[idx];
-            // Equal arguments can carry new bindings. Only cut strict growth.
+            // Keep the implied predicate, but stop expanding on strict growth.
             if anc.def(db) == inst.def(db)
                 && anc.args(db) != inst.args(db)
                 && anc
@@ -1930,9 +1932,7 @@ impl<'db> PredicateWorklist<'db> {
             }
             next = self.parents[idx];
         }
-        self.pending.push(self.predicates.len());
-        self.parents.push(Some(parent));
-        self.predicates.insert(inst);
+        self.pending.push(derived);
     }
 }
 
