@@ -332,6 +332,7 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
                     && let Some(reduced) = crate::analysis::ty::normalize::eval_type_eval(
                         db,
                         folded_eval,
+                        self.scope,
                         self.assumptions,
                     )
                 {

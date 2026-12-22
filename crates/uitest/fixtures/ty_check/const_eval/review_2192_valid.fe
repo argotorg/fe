@@ -115,3 +115,8 @@ struct Triple<A, B, C = u8> { a: A, b: B, c: C }
 impl TripleConstructor for TriplePrefix { type C = Triple<u16> }
 fn apply_triple(_ t: Type) -> Type { TriplePrefix::C<t> }
 fn prefixed_triple(_ x: own apply_triple(u32)) -> Triple<u16, u32, u8> { x }
+
+fn take<T, const B: bool>(_ x: own if B { T } else { u8 }) {}
+fn infer_conditional_payload() {
+    take<_, true>(1 as u32)
+}

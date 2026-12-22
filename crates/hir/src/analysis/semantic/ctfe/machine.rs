@@ -3358,6 +3358,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let key = instance.key(self.db);
                 let scope = key.owner(self.db).scope();
                 let assumptions = self.active_assumptions();
+                // Generic operands are expressed in the outer caller's parameter space.
+                let premise_scope = self
+                    .frames
+                    .iter()
+                    .find(|frame| !frame.suspended && !frame.finished)
+                    .map_or(scope, |frame| {
+                        frame
+                            .body
+                            .owner
+                            .key(self.db)
+                            .impl_env(self.db)
+                            .normalization_scope(self.db)
+                    });
                 let application = match base {
                     TypeConstructor::Base(ty) => {
                         use crate::analysis::ty::{
@@ -3380,11 +3393,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                     message: "invalid compile-time ADT arguments".into(),
                                 })?;
                         }
+                        let mut forms = lowering.take_formed_types();
+                        forms.extend_from_slice(&operands);
                         Some((
                             operands
                                 .into_iter()
                                 .fold(adt_base, |ty, arg| TyId::app(self.db, ty, arg)),
-                            lowering.take_formed_types(),
+                            forms,
                         ))
                     }
                     TypeConstructor::Alias(alias) => instantiate_constructed_alias(
@@ -3393,6 +3408,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         key.subst(self.db).mapping(self.db).as_ref(),
                         &operands,
                         scope,
+                        premise_scope,
                         assumptions,
                     ),
                 };
@@ -3417,6 +3433,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         self.db,
                         form,
                         scope,
+                        premise_scope,
                         assumptions,
                     ) {
                         return Err(CtfeError::InvalidOperation {
@@ -3437,6 +3454,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     self.db,
                     acc,
                     scope,
+                    premise_scope,
                     assumptions,
                 ) {
                     return Err(CtfeError::InvalidOperation {

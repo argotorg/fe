@@ -585,7 +585,8 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                 };
                 let folded_eval = TypeEvalId::new(db, data, kind);
                 if self.resolve_impls
-                    && let Some(reduced) = eval_type_eval(db, folded_eval, self.assumptions)
+                    && let Some(reduced) =
+                        eval_type_eval(db, folded_eval, self.scope, self.assumptions)
                 {
                     if let Some(state) = &mut self.state {
                         state.work += 1;
@@ -955,11 +956,14 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
 pub(crate) fn eval_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     eval: super::ty_def::TypeEvalId<'db>,
+    scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    use super::const_ty::{UnevaluatedConstPolicy, invalid_cause_from_eval_failure};
+    use super::const_ty::{
+        ConstCaptureEnv, UnevaluatedConstPolicy, invalid_cause_from_eval_failure,
+    };
     use super::ty_check::BodyOwner;
-    use super::ty_def::{TyFlags, TypeEvalArg, TypeEvalData};
+    use super::ty_def::{TypeEvalArg, TypeEvalData};
     use crate::analysis::semantic::{
         ConstComputationId, ConstDesc, ConstEntry, ConstRepr, CtfeConfig, EffectProviderSubst,
         EvalOutcome, GenericSubst, ImplEnv, SemConstValue, SemOrigin, SemanticInstanceKey,
@@ -1022,7 +1026,7 @@ pub(crate) fn eval_type_eval<'db>(
                 owner,
                 subst,
                 EffectProviderSubst::empty(db),
-                ImplEnv::new(db, func.scope(), assumptions, vec![]),
+                ImplEnv::new(db, scope, assumptions, vec![]),
                 EvidenceList::none(db),
             );
             let expected_ty = TyId::type_of_kind(db, eval.kind(db).clone());
@@ -1031,7 +1035,7 @@ pub(crate) fn eval_type_eval<'db>(
                 ConstEntry::Resolved(key),
                 inputs,
                 expected_ty,
-                func.scope(),
+                scope,
                 SemOrigin::Body(owner),
             );
             match describe_const_computation(db, request, CtfeConfig::default()) {
@@ -1050,9 +1054,8 @@ pub(crate) fn eval_type_eval<'db>(
             }
         }
         TypeEvalData::Expr { body, capture } => {
-            if TyId::new(db, TyData::TypeEval(eval))
-                .flags(db)
-                .contains(TyFlags::HAS_VAR)
+            if let ConstCaptureEnv::Bound(subst) = capture
+                && subst.values().iter().any(|&arg| blocks_type_eval(db, arg))
             {
                 return None;
             }
@@ -1088,6 +1091,7 @@ fn eval_type_eval_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: super::ty_def::TypeEvalId<'db>,
+    _: ScopeId<'db>,
     _: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
     Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))

@@ -553,3 +553,57 @@ fn reflect_shared_tree() -> Type { (Cell<N64>, Cell<N1>) }
         ]
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_alias_capture() {
+    let source = r#"
+type Pick<T, const B: bool> = if B {
+    type A<U> = (T, U)
+    let t: Type = u8
+    A<t>
+} else { u8 }
+fn wrong<const B: bool>(_ x: own Pick<u8, B>) -> Pick<u16, B> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/capture.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(errors, ["error[8-0000]: type mismatch"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_computed_default() {
+    let source = r#"
+fn checked(_ n: usize) -> Type {
+    assert(n > 0)
+    u8
+}
+type Erase<const N: usize, T = checked(N)> = u8
+fn erase(_ n: usize) -> Type { Erase<n> }
+type Bad = erase(0)
+struct Record<const N: usize, T = checked(N)> { value: T }
+fn record(_ n: usize) -> Type { Record<n> }
+type BadRecord = record(0)
+fn good(_ x: erase(1)) -> u8 { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/computed.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[3-0052]: invalid operation in const context"; 2]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_caller_premise() {
+    let source = r#"
+trait Flag { const OK: bool }
+struct Bounded<T: Flag> where T::OK { value: T }
+fn make(_ t: Type) -> Type { Bounded<t> }
+fn caller<T: Flag>(_ x: own make(T)) -> Bounded<T> where T::OK { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/premise.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+}

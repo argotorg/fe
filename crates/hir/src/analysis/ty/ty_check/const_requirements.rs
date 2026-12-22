@@ -1759,6 +1759,7 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
     args: &[TyId<'db>],
     scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
     if args.len() > alias.param_set.explicit_param_count(db) {
@@ -1802,11 +1803,15 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let args = subst.values();
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     (check_goals_wf(db, cx, bounds.list(db)).is_wf()
-        // Defaults can carry requirements even when the RHS erases them.
-        && args
-            .iter()
-            .copied()
-            .all(|form| constructed_type_is_valid(db, form, scope, assumptions)))
+        // A computed default can itself fault even if the RHS erases it
+        // and none of its nested forms have requirements.
+        && args.iter().all(|&arg| {
+            use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
+            let arg = normalize_ty(db, arg, scope, assumptions);
+            first_invalid_ty_cause(db, arg).is_none()
+                && demanded_ground_const_cause(db, arg).is_none()
+                && constructed_type_is_valid(db, arg, scope, premise_scope, assumptions)
+        }))
     .then_some((ty, forms))
 }
 
@@ -1814,11 +1819,12 @@ pub(crate) fn constructed_type_is_valid<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> bool {
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     check_ty_wf(db, solve_cx, ty).is_wf()
-        && check_type_requirements(db, ty, scope, &FxHashSet::default()).is_none()
+        && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
 }
 
 /// Returns the first unmet requirement in `ty`. Failures of the
@@ -3119,6 +3125,7 @@ fn recursive_call_preserves_swapped_alias_operand() {
         alias,
         Some(&swapped),
         &[u],
+        func.scope(),
         func.scope(),
         PredicateListId::empty_list(&db),
     );

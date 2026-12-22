@@ -1386,8 +1386,28 @@ fn expr_bodies_structurally_equal<'db>(
                             (TypeConstructor::Base(a), TypeConstructor::Base(b)) => {
                                 bindings.constraints.push((*a, *b));
                             }
-                            _ if l != r => return false,
-                            _ => {}
+                            (TypeConstructor::Alias(a), TypeConstructor::Alias(b)) if a == b => {
+                                // The handle is shared, but its template still names outer parameters.
+                                use super::generic_defaults::{GenericDefault, generic_default};
+                                let mut templates = a.formed_types(db).to_vec();
+                                templates.push(a.alias_to(db).instantiate_identity());
+                                for index in xs.len()..a.param_set.explicit_param_count(db) {
+                                    if let Ok(Some(GenericDefault::Type { ty, formed_types })) =
+                                        generic_default(db, a.alias.into(), index)
+                                    {
+                                        templates.push(ty.instantiate_identity());
+                                        templates
+                                            .extend(formed_types.clone().instantiate_identity());
+                                    }
+                                }
+                                for template in templates {
+                                    bindings.constraints.push((
+                                        bindings.captures.0.specialize(db, template),
+                                        bindings.captures.1.specialize(db, template),
+                                    ));
+                                }
+                            }
+                            _ => return false,
                         }
                         return xs.len() == ys.len()
                             && xs.iter().zip(ys).all(|(x, y)| match (x, y) {
