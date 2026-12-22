@@ -2805,11 +2805,12 @@ fn select_assoc_const_candidate<'db>(
     // candidates. The list is elaborated so constants inherited through
     // transitive super-trait bounds are visible.
     let (base_ty, _) = receiver_ty.decompose_ty_app(db);
-    let receiver_is_ty_param = matches!(
-        base_ty.data(db),
+    let base = base_ty.data(db);
+    let bounds_only = matches!(
+        base,
         TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_)
     );
-    if receiver_is_ty_param {
+    if bounds_only || matches!(base, TyData::TypeEval(_)) {
         let assumptions = assumptions.extend_all_bounds(db);
         let mut matches: IndexSet<TraitInstId<'db>> = IndexSet::default();
         let receiver = Canonicalized::new(db, receiver_ty);
@@ -2921,11 +2922,14 @@ fn select_assoc_const_candidate<'db>(
             }
         });
 
-        return match matches.len() {
-            0 => AssocConstSelection::NotFound,
-            1 => AssocConstSelection::Found(*matches.iter().next().unwrap()),
-            _ => AssocConstSelection::Ambiguous(matches.into_iter().collect()),
-        };
+        // A neutral computation can still match a blanket impl.
+        if bounds_only || !matches.is_empty() {
+            return match matches.len() {
+                0 => AssocConstSelection::NotFound,
+                1 => AssocConstSelection::Found(*matches.iter().next().unwrap()),
+                _ => AssocConstSelection::Ambiguous(matches.into_iter().collect()),
+            };
+        }
     }
 
     let receiver = Canonicalized::new(db, receiver_ty);
@@ -3179,15 +3183,19 @@ fn find_associated_type_in_mode<'db>(
         original_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
     ];
 
+    let is_param = matches!(original_ty.data(db), TyData::TyParam(_));
+    let is_computed = matches!(original_ty.base_ty(db).data(db), TyData::TypeEval(_));
+    let mut search_impls = !is_param;
+
     ty.with_materialized(db, |cx| -> Result<(), FindAssociatedTypeError> {
         let lhs_ty = cx.query();
 
-        // Only consult explicit bounds for type-parameter receivers; concrete
+        // Parameters and neutral computations use explicit bounds. Concrete
         // receivers get their candidates from impl lookup to avoid spurious
         // ambiguity between bounds and implementations. The parameters in
         // these bounds are the ones in scope, so they are matched as they
         // are: freshening them would let a bound on `T` match `U` or `Self`.
-        if let TyData::TyParam(_) = original_ty.data(db) {
+        if is_param || is_computed {
             for &trait_inst in assumptions.list(db) {
                 let snapshot = cx.snapshot();
                 let pred_self_ty = cx.materialize(trait_inst.self_ty(db));
@@ -3205,11 +3213,13 @@ fn find_associated_type_in_mode<'db>(
                 }
                 cx.rollback_to(snapshot);
             }
+            // Prefer matching bounds over blanket impls for neutral computations.
+            search_impls = is_computed && candidates.is_empty();
         }
 
         // Search both the call-site ingot and the receiver's ingot so local
         // traits on external types and external traits on local types are both visible.
-        if !matches!(original_ty.data(db), TyData::TyParam(_)) {
+        if search_impls {
             for ingot in search_ingots.into_iter().flatten() {
                 for impl_ in impls_for_ty_with_satisfied_constraints_reporting(
                     db,
@@ -3358,12 +3368,8 @@ fn find_associated_type_in_mode<'db>(
     let mut seen = IndexSet::new();
     candidates.retain(|candidate| seen.insert(*candidate));
 
-    // The implementations of a concrete type are narrowed as associated
-    // consts are; the candidates of a parameter come from its bounds.
-    if !matches!(
-        original_ty.data(db),
-        TyData::TyParam(_) | TyData::AssocTy(_)
-    ) {
+    // Apply trait visibility to impl candidates, including blanket impls.
+    if search_impls && !matches!(original_ty.data(db), TyData::AssocTy(_)) {
         candidates = visible_trait_candidates(
             db,
             scope,

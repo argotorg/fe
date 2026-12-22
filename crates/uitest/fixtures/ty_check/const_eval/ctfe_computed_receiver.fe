@@ -387,3 +387,51 @@ const fn verify_computed_receiver_exec() -> u32 {
 }
 
 const EXEC_OK: u32 = verify_computed_receiver_exec()
+
+trait HasMember {
+    type Item
+    const TAG: u32
+}
+
+const fn pick(_ t: Type, _ b: bool) -> Type {
+    if b { t } else { A }
+}
+
+fn neutral_item<T, const B: bool>(_ x: pick(T, B)::Item) -> pick(T, B)::Item
+where
+    pick(T, B): HasMember,
+{
+    x
+}
+
+fn neutral_tag<T, const B: bool>() -> u32
+where
+    pick(T, B): HasMember,
+{
+    pick(T, B)::TAG
+}
+
+fn applied_tag<T, const N: usize>(_ x: pick_ty(N)<T>::Item) -> u32
+where
+    pick_ty(N)<T>: HasMember,
+{
+    pick_ty(N)<T>::TAG
+}
+
+trait BlanketMember {
+    type Item
+    const TAG: u32
+}
+
+impl<X> BlanketMember for X {
+    type Item = u32
+    const TAG: u32 = 42
+}
+
+fn neutral_blanket<T, const B: bool>() -> pick(T, B)::Item {
+    pick(T, B)::TAG
+}
+
+fn applied_blanket<T, const N: usize>() -> pick_ty(N)<T>::Item {
+    pick_ty(N)<T>::TAG
+}
