@@ -5528,30 +5528,41 @@ const K: TypeKind uses (Reflect) = kind_of(R<A>)
 
     #[test]
     fn reflect_limits_unbounded_projection_growth() {
-        let source = r#"use core::reflect::{Reflect, TypeKind, kind_of}
-trait Trait { type Output }
+        use crate::analysis::ty::adt_def::AdtRef;
+
+        let source = r#"trait Trait { type Output }
 struct Container<T> { pub inner: T }
 struct Wrapper<T: Trait> { pub value: T::Output }
 impl<T> Trait for Container<T> { type Output = Wrapper<Container<Container<T>>> }
-const K: TypeKind uses (Reflect) = kind_of(Wrapper<Container<u8>>)
 "#;
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone("reflect_projection_evidence.fe".into(), source);
         let (module, _) = db.top_mod(file);
-        let const_ = module
-            .children_non_nested(&db)
-            .find_map(|item| match item {
-                crate::hir_def::ItemKind::Const(c) => Some(c),
-                _ => None,
-            })
-            .expect("expected K const item");
-        let report = eval_body_owner_const_with_evidence(
+        db.assert_no_diags(module);
+
+        // The compile-time-only scan exhausts its budget before this type
+        // can reach kind_of as a Type value. Exercise the evidence walk directly.
+        let structs = module.all_structs(&db);
+        let [container, wrapper] =
+            [structs[0], structs[1]].map(|item| TyId::adt(&db, AdtRef::Struct(item).as_adt(&db)));
+        let ty = TyId::app(&db, wrapper, TyId::app(&db, container, TyId::u8(&db)));
+        let mut machine = CtfeMachine::new(
             &db,
-            BodyOwner::Const(const_),
-            GenericSubst::none(&db),
-            EvalProfile::Reflect,
+            CtfeConfig {
+                profile: EvalProfile::Reflect,
+                ..CtfeConfig::default()
+            },
         );
-        assert_step_limit(report.outcome);
+        let result = machine.record_reflected_ty(ty, SemOrigin::Synthetic);
+        assert!(
+            matches!(
+                result,
+                Err(EvalStop::Failed(EvalFailure::Ctfe(
+                    CtfeError::StepLimitExceeded { .. }
+                )))
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
