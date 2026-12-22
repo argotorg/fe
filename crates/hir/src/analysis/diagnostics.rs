@@ -304,6 +304,16 @@ fn revealed_const_fault(
     use_span: &crate::span::DynLazySpan,
     error_code: GlobalErrorCode,
 ) -> CompleteDiagnostic {
+    revealed_const_fault_with_span(db, fault, use_label, use_span.resolve(db), error_code)
+}
+
+pub(crate) fn revealed_const_fault_with_span(
+    db: &dyn SpannedHirAnalysisDb,
+    fault: &TyDiagCollection,
+    use_label: &str,
+    use_span: Option<Span>,
+    error_code: GlobalErrorCode,
+) -> CompleteDiagnostic {
     let mut diag = fault.to_complete(db);
     for sub in &mut diag.sub_diagnostics {
         if sub.style == LabelStyle::Primary {
@@ -312,7 +322,7 @@ fn revealed_const_fault(
     }
     diag.sub_diagnostics.insert(
         0,
-        SubDiagnostic::new(LabelStyle::Primary, use_label.into(), use_span.resolve(db)),
+        SubDiagnostic::new(LabelStyle::Primary, use_label.into(), use_span),
     );
     diag.error_code = error_code;
     diag

@@ -123,29 +123,14 @@ pub fn runtime_semantic_body_admission<'db>(
     runtime_admitted_semantic_body_query(db, instance)
 }
 
-/// The body runtime lowering consumes, with what relates it to the checked
-/// body; ownership is checked on [`normalize_semantic_body`] instead.
-pub fn normalize_runtime_semantic_body<'db>(
-    db: &'db dyn HirAnalysisDb,
-    instance: SemanticInstance<'db>,
-) -> Result<RuntimeNormalizedArtifacts<'db>, SemanticNormalizationFailure<'db>> {
-    let NormalizedArtifacts {
-        mut body,
-        mut layout_plan,
-    } = artifacts_from_admission(db, runtime_admitted_semantic_body_query(db, instance))?;
-    let checked = semantic_body_admission(db, instance).ready(db)?;
-    let layout_locals = NLayoutLocals::new(db, &body, &layout_plan, instance.body(db));
-
-    // Runtime code is the control flow the borrow check proved executable,
-    // so representation choices and the summary's return contract agree on
-    // which paths run. Code after a diverging call, unreachable blocks, and
-    // infeasible edges become unreachable.
-    let executable = semantic_executable_control_flow(db, instance)
-        .expect("an admitted body has executable control flow");
+pub(crate) fn prune_to_executable_flow(
+    body: &mut NormalizedBody<'_>,
+    executable: &ExecutableControlFlow,
+) -> Option<NBlockId> {
     assert_eq!(
         executable.0.len(),
         body.blocks.len(),
-        "executable control flow must cover the runtime body"
+        "executable control flow must cover the normalized body"
     );
     let trap = NBlockId::new(body.blocks.len());
     let mut trapped = false;
@@ -161,7 +146,7 @@ pub fn normalize_runtime_semantic_body<'db>(
                     .statements
                     .iter()
                     .position(|statement| statement.source == Some(*call))
-                    .expect("a diverging call survives runtime normalization");
+                    .expect("a diverging call survives normalization");
                 block.statements.truncate(end + 1);
                 block.terminator.kind = NTerminatorKind::Unreachable;
             }
@@ -171,7 +156,7 @@ pub fn normalize_runtime_semantic_body<'db>(
                         .statements
                         .iter()
                         .position(|statement| statement.source == Some(anchor))
-                        .expect("a trap's anchor survives runtime normalization")
+                        .expect("a trap's anchor survives normalization")
                         + 1
                 });
                 block.statements.truncate(keep);
@@ -212,6 +197,29 @@ pub fn normalize_runtime_semantic_body<'db>(
             unroll_hint: None,
         });
     }
+    trapped.then_some(trap)
+}
+
+/// The body runtime lowering consumes, with what relates it to the checked
+/// body; ownership is checked on [`normalize_semantic_body`] instead.
+pub fn normalize_runtime_semantic_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Result<RuntimeNormalizedArtifacts<'db>, SemanticNormalizationFailure<'db>> {
+    let NormalizedArtifacts {
+        mut body,
+        mut layout_plan,
+    } = artifacts_from_admission(db, runtime_admitted_semantic_body_query(db, instance))?;
+    let checked = semantic_body_admission(db, instance).ready(db)?;
+    let layout_locals = NLayoutLocals::new(db, &body, &layout_plan, instance.body(db));
+
+    // Runtime code is the control flow the borrow check proved executable,
+    // so representation choices and the summary's return contract agree on
+    // which paths run. Code after a diverging call, unreachable blocks, and
+    // infeasible edges become unreachable.
+    let executable = semantic_executable_control_flow(db, instance)
+        .expect("an admitted body has executable control flow");
+    let trap = prune_to_executable_flow(&mut body, executable);
     let defined = |value: NValueId| match body.values[value.index()].definition {
         NValueDefinition::EntryParam { .. } => true,
         NValueDefinition::BlockParam { block, index } => {
@@ -245,10 +253,7 @@ pub fn normalize_runtime_semantic_body<'db>(
         layout_plan,
         layout_locals,
         executable,
-        correspondence: RuntimeBodyCorrespondence {
-            trap: trapped.then_some(trap),
-            statements,
-        },
+        correspondence: RuntimeBodyCorrespondence { trap, statements },
     })
 }
 

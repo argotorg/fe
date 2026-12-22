@@ -8,8 +8,9 @@ use hir::analysis::{
         BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, GeneratedCallError, Overflow,
         RuntimeSizeError, SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue,
         SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef, SemanticCodeRegionTarget,
-        SemanticConstRef, SemanticInstance, SemanticInstanceKey, SemanticLocalRole, VariantIndex,
-        core_method_callee_key, eval_const_ref, generated_callee_key,
+        SemanticConstRef, SemanticDiagnosticSpan, SemanticInstance, SemanticInstanceKey,
+        SemanticLocalRole, VariantIndex, const_eval_failure_diagnostic, core_method_callee_key,
+        eval_const_ref, generated_callee_key,
         normalized::{
             NBlockId, NDataPath, NDataProjection, NEffectArg, NExpr, NIndex, NOperand, NPlace,
             NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind, NSuccessor,
@@ -100,6 +101,7 @@ use super::{
 };
 
 mod drops;
+pub use drops::runtime_needs_drop;
 
 pub fn lower_to_rmir<'db>(
     db: &'db dyn MirDb,
@@ -224,9 +226,20 @@ pub(super) fn check_runtime_body_supported<'db>(
                         )));
                     }
                     EvalOutcome::Failed(failure) => {
+                        let site = SemanticDiagnosticSpan::Origin {
+                            owner: key.owner(db),
+                            origin: cref.origin(db),
+                        };
+                        if let Some(diag) = const_eval_failure_diagnostic(
+                            db,
+                            cref.instance(db).owner(db),
+                            failure.clone(),
+                            Some(site),
+                        ) {
+                            return Err(LowerError::Analysis(diag));
+                        }
                         return Err(LowerError::Unsupported(format!(
-                            "semantic constant `{const_name}` referenced from {:?} failed CTFE: {failure:?}",
-                            cref.origin(db)
+                            "semantic constant `{const_name}` failed compile-time evaluation"
                         )));
                     }
                 };
@@ -4356,16 +4369,8 @@ impl<'db> RmirEmitter<'db> {
         func: Func<'db>,
         args: &[NOperand],
     ) -> Option<RLocalId> {
-        let path = match (
-            runtime_builtin_func_kind(self.db, func)?,
-            self.target() == Target::Evm,
-        ) {
-            (RuntimeBuiltinFuncKind::Keccak256, false) => "core::hash::keccak_raw",
-            (RuntimeBuiltinFuncKind::IntrinsicKeccak256, false) => "core::hash::keccak_packed",
-            (RuntimeBuiltinFuncKind::IntrinsicKeccakWords, false) => "core::hash::keccak_words",
-            (RuntimeBuiltinFuncKind::Sha256Compress, true) => "core::hash::sha256_compress_routine",
-            _ => return None,
-        };
+        let path = runtime_builtin_func_kind(self.db, func)?
+            .hash_routine_path(self.target() == Target::Evm)?;
         let routine = resolve_lib_func_path(self.db, func.scope(), path)
             .unwrap_or_else(|| panic!("missing {path}"));
         let env = RuntimeTypeEnv::for_semantic(self.db, semantic);

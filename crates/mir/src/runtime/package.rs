@@ -3532,4 +3532,56 @@ pub contract NoInitBox {}
             "contract init root should always call the synthesized init abi wrapper"
         );
     }
+
+    #[test]
+    fn failed_const_assert_during_runtime_lowering_returns_analysis_diagnostic() {
+        let mut db = DriverDataBase::default();
+        let file_url = Url::parse("file:///const_assert_failure.fe").unwrap();
+        let source = r#"
+const fn prefix_shift(_ n: usize) -> u256 {
+    assert!(n > 0 && n <= 32, "length must be in 1..=32")
+    ((32 - n) * 8) as u256
+}
+
+pub struct BoundedWord<const N: usize> {
+    word: u256,
+}
+
+impl<const N: usize> BoundedWord<N> {
+    const SHIFT: u256 = prefix_shift(N)
+
+    pub const fn from_word(_ word: u256) -> Self {
+        let _ = Self::SHIFT
+        Self { word }
+    }
+}
+
+#[test]
+fn bad() {
+    let _ = BoundedWord<0>::from_word(1)
+}
+"#;
+        let file = db
+            .workspace()
+            .touch(&mut db, file_url, Some(source.to_string()));
+        let top_mod = db.top_mod(file);
+        let err = build_test_runtime_package(&db, &[top_mod], None)
+            .expect_err("failing const assert must return a LowerError::Analysis");
+        let LowerError::Analysis(diag) = err else {
+            panic!("expected LowerError::Analysis, got: {err}");
+        };
+        assert_eq!(diag.message, "assertion failed in const context");
+        assert!(
+            diag.notes
+                .iter()
+                .any(|note| note.contains("assertion message: length must be in 1..=32")),
+            "expected assertion message note, got: {:?}",
+            diag.notes
+        );
+        assert!(
+            diag.sub_diagnostics.len() >= 2,
+            "expected caller and assert spans, got: {:?}",
+            diag.sub_diagnostics
+        );
+    }
 }

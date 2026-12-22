@@ -22,7 +22,7 @@ use crate::{
 
 /// The control flow a body can execute. Block indices and successor
 /// positions are those of the raw semantic body, which every normalization of
-/// an instance preserves; a diverging call or trapping cut is named by its raw
+/// an instance preserves; a diverging statement or trapping cut is named by its raw
 /// statement.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct ExecutableControlFlow(pub Box<[ExecutableBlock]>);
@@ -30,7 +30,7 @@ pub struct ExecutableControlFlow(pub Box<[ExecutableBlock]>);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum ExecutableBlock {
     Unreachable,
-    /// Execution ends after this call, whose callee does not return.
+    /// Execution ends after this call or projection End.
     Diverges(SStmtId),
     /// Execution traps before reaching an uninhabited operation. Only the
     /// statements up to and including the anchor run: the last statement
@@ -161,7 +161,7 @@ impl<'db> Uninhabited<'_, 'db> {
     }
 }
 
-fn executable_flow<'db>(
+pub(super) fn executable_flow<'db>(
     db: &'db dyn HirAnalysisDb,
     body: &NormalizedBody<'db>,
 ) -> (ExecutableControlFlow, bool) {
@@ -189,14 +189,10 @@ fn executable_flow<'db>(
             // A call traps before it is made when an argument is uninhabited.
             let operands = uninhabited.operands(statement);
             if !operands
-                && let NStatementKind::Define {
-                    expr: NExpr::Call { callee, .. },
-                    ..
-                } = &statement.kind
-                && !semantic_may_return(db, SemanticInstance::new(db, callee.key))
-                && let Some(call) = statement.source
+                && let Some(source) = statement.source
+                && !super::statement_may_complete(db, body, statement)
             {
-                cut = Some(ExecutableBlock::Diverges(call));
+                cut = Some(ExecutableBlock::Diverges(source));
                 break;
             }
             if operands || uninhabited.defines(statement) {

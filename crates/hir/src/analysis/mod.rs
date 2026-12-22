@@ -17,10 +17,18 @@ use self::ty::{
 };
 
 #[salsa::db]
-pub trait HirAnalysisDb: HirDb {}
+pub trait HirAnalysisDb: HirDb {
+    /// HIR-only databases conservatively retain drops without MIR effect analysis.
+    fn runtime_needs_drop<'db>(&'db self, _ty: ty::ty_def::TyId<'db>) -> bool {
+        true
+    }
+}
 
 #[salsa::db]
-impl<T> HirAnalysisDb for T where T: HirDb {}
+impl HirAnalysisDb for crate::test_db::HirAnalysisTestDb {}
+
+#[salsa::db]
+impl HirAnalysisDb for crate::test_db::TestDb {}
 
 pub mod name_resolution;
 pub mod ty;

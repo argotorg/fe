@@ -742,14 +742,15 @@ impl<'a, 'db> BodyEnv<'a, 'db> {
                 ),
             },
             NExpr::MakeView { place, .. } => self.normalized_view_class(carriers, place)?,
-            NExpr::Borrow { place, .. } => self
-                .normalized_place_address_class(carriers, place)
-                .or_else(|| match expr_facts {
-                    Some(ExprStaticFacts::Borrow { provider_fallback }) => {
-                        provider_fallback.clone()
-                    }
-                    _ => None,
-                })?,
+            NExpr::Borrow { place, .. } => {
+                self.normalized_borrow_class(carriers, place)
+                    .or_else(|| match expr_facts {
+                        Some(ExprStaticFacts::Borrow { provider_fallback }) => {
+                            provider_fallback.clone()
+                        }
+                        _ => None,
+                    })?
+            }
             NExpr::Call {
                 args, effect_args, ..
             } => {
@@ -872,6 +873,18 @@ impl<'a, 'db> BodyEnv<'a, 'db> {
             }
         }
         current
+    }
+
+    fn normalized_borrow_class(
+        self,
+        carriers: &[RuntimeCarrier<'db>],
+        place: &NPlace<'db>,
+    ) -> Option<RuntimeClass<'db>> {
+        // An erased borrow needs no address, even when the place has a lane layout.
+        if runtime_zero_sized_transport_ty(self.db, place.ty, self.scope(), self.assumptions()) {
+            return None;
+        }
+        self.normalized_place_address_class(carriers, place)
     }
 
     fn normalized_view_class(
@@ -2552,7 +2565,7 @@ fn normalized_value_runtime_class<'db>(
         )),
         NExpr::Load { place, .. } => env.normalized_load_class(carriers, place),
         NExpr::MakeView { place, .. } => env.normalized_view_class(carriers, place),
-        NExpr::Borrow { place, .. } => env.normalized_place_address_class(carriers, place),
+        NExpr::Borrow { place, .. } => env.normalized_borrow_class(carriers, place),
         NExpr::CodeRegionRef { .. }
         | NExpr::Const(_)
         | NExpr::Unary { .. }
