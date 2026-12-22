@@ -93,8 +93,8 @@ error[8-0036]: missing effect `Reflect` required by `describe`
 24 │ const BAD_DESC: TypeDesc = describe(vault::Account)
    │                            ^^^^^^^^^^^^^^^^^^^^^^^^ `describe` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `type_eq`
    ┌─ ctfe_reflect_stage2_errors.fe:25:22
@@ -102,8 +102,8 @@ error[8-0036]: missing effect `Reflect` required by `type_eq`
 25 │ const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `field_type`
    ┌─ ctfe_reflect_stage2_errors.fe:25:30
@@ -111,8 +111,8 @@ error[8-0036]: missing effect `Reflect` required by `field_type`
 25 │ const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
    │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `field_type` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0055]: unsupported effects in a `const fn`
    ┌─ ctfe_reflect_stage2_errors.fe:18:35

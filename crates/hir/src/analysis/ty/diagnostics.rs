@@ -624,6 +624,14 @@ pub enum MarkerPosition {
     LoopBase,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum MissingEffectSite {
+    Const,
+    AnonConst,
+    Drop,
+    Function,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum BodyDiag<'db> {
     TypeMismatch {
@@ -749,7 +757,8 @@ pub enum BodyDiag<'db> {
         func: Func<'db>,
         key: HirTypeId<'db>,
         mode: ModeMarker,
-        in_drop: bool,
+        site: MissingEffectSite,
+        compile_time_only: bool,
     },
 
     /// A call needs an abstract row, which only the caller's own can supply.

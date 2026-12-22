@@ -44,8 +44,8 @@ error[8-0036]: missing effect `Reflect` required by `type_eq`
 8 │ const BAD_EQ: bool = type_eq(u256, u256)
   │                      ^^^^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
   │
-  = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-  = or provide it to a block of this function with `with (Reflect = value) { .. }`
+  = only the compile-time root can provide `Reflect`
+  = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `size_of`
   ┌─ ctfe_reflect_stage1_errors.fe:9:25
@@ -53,8 +53,8 @@ error[8-0036]: missing effect `Reflect` required by `size_of`
 9 │ const BAD_SIZE: usize = size_of(u256)
   │                         ^^^^^^^^^^^^^ `size_of` requires effect `Reflect` to be in scope
   │
-  = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-  = or provide it to a block of this function with `with (Reflect = value) { .. }`
+  = only the compile-time root can provide `Reflect`
+  = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `kind_of`
    ┌─ ctfe_reflect_stage1_errors.fe:10:28
@@ -62,8 +62,8 @@ error[8-0036]: missing effect `Reflect` required by `kind_of`
 10 │ const BAD_KIND: TypeKind = kind_of(u256)
    │                            ^^^^^^^^^^^^^ `kind_of` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `reflect_helper`
    ┌─ ctfe_reflect_stage1_errors.fe:13:27
@@ -71,8 +71,8 @@ error[8-0036]: missing effect `Reflect` required by `reflect_helper`
 13 │ const NO_ESCALATE: bool = reflect_helper(u256)
    │                           ^^^^^^^^^^^^^^^^^^^^ `reflect_helper` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `type_eq`
    ┌─ ctfe_reflect_stage1_errors.fe:17:5
@@ -80,8 +80,8 @@ error[8-0036]: missing effect `Reflect` required by `type_eq`
 17 │     type_eq(t, u256)
    │     ^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = require it in this function's signature with `uses (r: Reflect)`
 
 error[8-0036]: missing effect `Reflect` required by `size_of`
    ┌─ ctfe_reflect_stage1_errors.fe:21:28
@@ -89,8 +89,8 @@ error[8-0036]: missing effect `Reflect` required by `size_of`
 21 │ pub fn bad_array() -> [u8; size_of(u8)] {
    │                            ^^^^^^^^^^^ `size_of` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = type-level constant expressions cannot inherit effects from the enclosing item
+   = compute the value in a named constant with `const NAME: ... uses (Reflect) = ...` and use `NAME` here
 
 error[8-0153]: unsupported entry effect
    ┌─ ctfe_reflect_stage1_errors.fe:45:31

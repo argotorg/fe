@@ -3708,8 +3708,10 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 func,
                 key,
                 mode,
-                in_drop,
+                site,
+                compile_time_only,
             } => {
+                use crate::analysis::ty::diagnostics::MissingEffectSite;
                 let func_name = func
                     .name(db)
                     .to_opt().map_or_else(|| "<unknown>".to_string(), |n| n.data(db).to_string());
@@ -3725,16 +3727,45 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: primary.resolve(db),
                     }],
-                    notes: if *in_drop {
-                        vec![
-                            "a `drop` declares no effects: it runs where no call is written, so no caller provides one"
-                                .to_string(),
+                    notes: match site {
+                        MissingEffectSite::AnonConst => {
+                            let mut notes = vec![
+                                "type-level constant expressions cannot inherit effects from the enclosing item".to_string(),
+                            ];
+                            if *compile_time_only {
+                                notes.push(format!(
+                                    "compute the value in a named constant with `const NAME: ... uses ({key_str}) = ...` and use `NAME` here"
+                                ));
+                            }
+                            notes
+                        }
+                        MissingEffectSite::Const if *compile_time_only => vec![
+                            format!("only the compile-time root can provide `{key_str}`"),
+                            format!("request it on this constant with `uses ({key_str})` before `=`"),
+                        ],
+                        MissingEffectSite::Const => vec![format!(
+                            "provide a local `{key_str}` in the constant initializer with `with (provider) {{ .. }}`"
+                        )],
+                        MissingEffectSite::Function if *compile_time_only => vec![
+                            format!("only the compile-time root can provide `{key_str}`"),
                             format!(
-                                "provide it to a block of this `drop` with `with ({key_str} = value) {{ .. }}`"
+                                "require it in this function's signature with `uses {}`",
+                                effect_clause(db, *func, *key, *mode)
                             ),
-                        ]
-                    } else {
-                        vec![
+                        ],
+                        MissingEffectSite::Drop => {
+                            let mut notes = vec![
+                                "a `drop` declares no effects: it runs where no call is written, so no caller provides one"
+                                    .to_string(),
+                            ];
+                            if !compile_time_only {
+                                notes.push(format!(
+                                    "provide it to a block of this `drop` with `with ({key_str} = value) {{ .. }}`"
+                                ));
+                            }
+                            notes
+                        }
+                        MissingEffectSite::Function => vec![
                             format!(
                                 "require it in this function's signature with `uses {}`, so that its callers provide it",
                                 effect_clause(db, *func, *key, *mode)
@@ -3742,7 +3773,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             format!(
                                 "or provide it to a block of this function with `with ({key_str} = value) {{ .. }}`"
                             ),
-                        ]
+                        ],
                     },
                     error_code,
                 }

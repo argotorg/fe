@@ -179,7 +179,8 @@ pub fn check_func_body<'db>(
             func: callee,
             key,
             mode: ModeMarker::Mut,
-            in_drop,
+            site,
+            compile_time_only,
         }) = &diag
             && let Some(FuncBodyDiag::Body(BodyDiag::MissingEffect { mode, .. })) =
                 diags.iter_mut().find(|other| {
@@ -189,7 +190,8 @@ pub fn check_func_body<'db>(
                             func: *callee,
                             key: *key,
                             mode: ModeMarker::None,
-                            in_drop: *in_drop,
+                            site: *site,
+                            compile_time_only: *compile_time_only,
                         })
                 })
         {
