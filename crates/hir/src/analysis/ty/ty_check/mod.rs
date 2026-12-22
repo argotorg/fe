@@ -102,7 +102,9 @@ use super::{
     trait_resolution::{
         CanonicalGoalQuery, FamilyGoalError, GoalSatisfiability, PredicateListId, TraitSolveCx,
         WellFormedness, check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
-        check_written_type_wf, explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
+        check_written_type_wf,
+        constraint::{AssocItemPathRes, resolve_assoc_item_path},
+        explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
         is_goal_query_satisfiable, is_goal_satisfiable,
     },
     ty_def::{
@@ -851,25 +853,42 @@ pub(crate) fn effect_key_wf_diag<'db>(
         && let TypeKind::Path(Partial::Present(path)) = key_ty.data(db)
         && let Some(parent) = path.parent(db)
         && let PathKind::QualifiedType { type_, .. } = parent.kind(db)
-        && matches!(
-            is_goal_satisfiable(db, solve_cx, row.inst),
-            GoalSatisfiability::UnSat(_)
-        )
     {
-        let ty = match row.inst.self_ty(db).data(db) {
-            TyData::TyParam(param) if param.is_effect_provider() => {
-                type_.pretty_print(db).to_string()
-            }
-            _ => row.inst.self_ty(db).pretty_print(db).to_string(),
+        let pred_inst = match resolve_assoc_item_path(
+            db,
+            *path,
+            scope,
+            solve_cx.assumptions(),
+            &LoweringContext::new(),
+            |trait_def, name| {
+                trait_def
+                    .rows(db)
+                    .iter()
+                    .position(|row| row.name.to_opt() == Some(name))
+            },
+        ) {
+            AssocItemPathRes::Found(inst, _) => inst,
+            _ => row.inst,
         };
-        return row.inst.def(db).name(db).to_opt().map(|trait_name| {
-            BodyDiag::TraitNotImplemented {
-                primary: span.into(),
-                ty,
-                trait_name,
-            }
-            .into()
-        });
+        if matches!(
+            is_goal_satisfiable(db, solve_cx, pred_inst),
+            GoalSatisfiability::UnSat(_)
+        ) {
+            let ty = match pred_inst.self_ty(db).data(db) {
+                TyData::TyParam(param) if param.is_effect_provider() => {
+                    type_.pretty_print(db).to_string()
+                }
+                _ => pred_inst.self_ty(db).pretty_print(db).to_string(),
+            };
+            return pred_inst.def(db).name(db).to_opt().map(|trait_name| {
+                BodyDiag::TraitNotImplemented {
+                    primary: span.into(),
+                    ty,
+                    trait_name,
+                }
+                .into()
+            });
+        }
     }
     if matches!(
         key,

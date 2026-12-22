@@ -16,7 +16,7 @@ use crate::analysis::{
         effects::{canonical_effect_identity_for_binding, place_effect_provider_param_index_map},
         fold::TyFoldable,
         instantiate_trait_self,
-        normalize::normalize_from_assumptions,
+        normalize::{normalize_from_assumptions, normalize_ty},
         trait_def::TraitInstId,
         trait_lower::{lower_impl_trait, lower_trait_ref, lower_trait_ref_with_minter},
         trait_resolution::PredicateListId,
@@ -650,16 +650,31 @@ pub(crate) fn resolve_assoc_item_path<'db>(
         return AssocItemPathRes::Found(own_inst, idx);
     }
     let own = own.map(|inst| PredicateListId::new(db, vec![inst]).extend_all_bounds(db));
-    let bounds = Some(assumptions.extend_all_bounds(db));
+    let bounds = assumptions.extend_all_bounds(db);
     let lists = if path.parent(db).is_none_or(|parent| parent.is_self_ty(db)) {
-        [own, bounds, None]
+        [own, Some(bounds), None]
     } else {
-        [extra_bounds, bounds, own]
+        [extra_bounds, Some(bounds), own]
     };
     for list in lists.into_iter().flatten() {
+        let norm_assumptions = if list == bounds {
+            bounds
+        } else {
+            PredicateListId::new(
+                db,
+                bounds
+                    .list(db)
+                    .iter()
+                    .chain(list.list(db).iter())
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let norm_self_ty = normalize_ty(db, self_ty, scope, norm_assumptions);
         let mut matches: Vec<(TraitInstId<'db>, usize)> = Vec::new();
         for inst in list.list(db).iter().copied() {
-            if inst.self_ty(db) != self_ty {
+            let inst = inst.normalize(db, scope, norm_assumptions);
+            if inst.self_ty(db) != self_ty && inst.self_ty(db) != norm_self_ty {
                 continue;
             }
             let Some(idx) = item(inst.def(db), name) else {
@@ -1002,5 +1017,66 @@ fn require_decode<T>() where T: Decode<Sol> {}
                 ),
             }
         }
+    }
+
+    #[test]
+    fn normalized_equivalent_row_bounds_deduplicate() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("normalized_equivalent_row_bounds.fe"),
+            r#"
+trait Has {
+    type Item
+}
+
+trait Row<T> {
+    uses E
+}
+
+fn use_row<A>() uses A::E
+where
+    A: Has<Item = u8> + Row<A::Item> + Row<u8>,
+{}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn qualified_row_validates_associated_type_bindings() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("qualified_row_validates_assoc_binding.fe"),
+            r#"
+pub trait Has {
+    type Item
+    uses E
+}
+
+pub struct S {}
+
+impl Has for S {
+    type Item = u32
+    uses E = ()
+}
+
+fn good_struct() uses (<S as Has<Item = u32>>::E) {}
+
+fn bad_struct() uses (<S as Has<Item = bool>>::E) {}
+
+fn bad_stage() uses (stage: mut Has, <stage as Has<Item = bool>>::E) {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let rendered = crate::test_db::format_diagnostics(&db, &db.run_on_top_mod(top_mod));
+        assert!(
+            rendered.contains("bad_struct") && rendered.contains("bad_stage"),
+            "expected unsatisfied qualified binding diagnostics for both struct and stage:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("good_struct"),
+            "did not expect diagnostic on matching good_struct binding:\n{rendered}"
+        );
     }
 }
