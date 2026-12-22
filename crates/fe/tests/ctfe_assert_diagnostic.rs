@@ -905,6 +905,36 @@ fn outer() -> mut u32 uses (counters: mut Counters<0>) {
 
     for (name, function, call, writes_back) in [
         (
+            "finish_during_resume",
+            r#"fn finish(_ x: mut u32) -> ! {
+    std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)
+}
+
+fn projected() -> mut u32 uses (counters: mut Counters<0>) {
+    let x = mut counters[0]
+    yield mut x
+    finish(mut x)
+}
+
+fn update(_ x: mut u32) { x = 1 }"#,
+            "update(mut projected())",
+            true,
+        ),
+        (
+            "abort_during_resume",
+            r#"fn abort(_ x: mut u32) -> ! { core::panic() }
+
+fn projected() -> mut u32 uses (counters: mut Counters<0>) {
+    let x = mut counters[0]
+    yield mut x
+    abort(mut x)
+}
+
+fn update(_ x: mut u32) { x = 1 }"#,
+            "update(mut projected())",
+            false,
+        ),
+        (
             "abort_nested_projection",
             format!("{NESTED}\nfn abort(_ x: mut u32) -> ! {{ core::panic() }}").as_str(),
             "abort(mut outer())",
@@ -1034,6 +1064,8 @@ pub contract C uses (storage: mut RawStorage) {{
         assert_eq!(check.status.success(), !writes_back, "{name}: {stderr}");
         if writes_back {
             assert_structured_const_assert_diag(&stderr, &[call], Some("lane set forbidden"));
+        } else {
+            assert!(!stderr.contains("lane set forbidden"), "{name}: {stderr}");
         }
     }
 

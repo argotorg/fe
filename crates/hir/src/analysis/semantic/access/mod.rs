@@ -743,6 +743,21 @@ impl<'db> RuntimeConstEvalCollector<'db> {
             },
             &mut generated,
         );
+        // A successful halt in the slide also flushes holds inherited from
+        // the ramp. Only follow resumes reached with that particular hold live.
+        if phase == HaltPhase::Slide && instance.is_projection(self.db) {
+            let ramp = phase_reachable_blocks(body, true, HaltPhase::Entry);
+            generated_statement_callees(
+                self.db,
+                instance,
+                body,
+                drop_elaboration.as_ref(),
+                ramp.into_iter()
+                    .flat_map(|id| &body.blocks[id.index()].statements),
+                CalleeMode::ResumeHalt(&mut unwinds),
+                &mut generated,
+            );
+        }
         for (key, origin) in generated {
             push_callee(key, origin);
         }
@@ -1207,7 +1222,7 @@ fn lane_access_may_write_back<'db>(
 
 struct AccessReach<'a, 'db> {
     reaches_end: bool,
-    reaches_yield: bool,
+    resumes: Vec<NBlockId>,
     statements: Vec<&'a NStatement<'db>>,
 }
 
@@ -1218,11 +1233,18 @@ fn access_reach<'a, 'db>(body: &'a NormalizedBody<'db>, value: NValueId) -> Acce
     else {
         unreachable!("lane access is defined by a statement")
     };
-    let mut pending = vec![(block, statement as usize + 1)];
+    access_reach_from(body, value, vec![(block, statement as usize + 1)])
+}
+
+fn access_reach_from<'a, 'db>(
+    body: &'a NormalizedBody<'db>,
+    value: NValueId,
+    mut pending: Vec<(NBlockId, usize)>,
+) -> AccessReach<'a, 'db> {
     let mut seen = FxHashSet::default();
     let mut statements = Vec::new();
     let mut reaches_end = false;
-    let mut reaches_yield = false;
+    let mut resumes = Vec::new();
     'blocks: while let Some((block, start)) = pending.pop() {
         if !seen.insert(block) {
             continue;
@@ -1236,8 +1258,8 @@ fn access_reach<'a, 'db>(body: &'a NormalizedBody<'db>, value: NValueId) -> Acce
             statements.push(stmt);
         }
         // A projection resumes only when its caller ends the access.
-        if matches!(data.terminator.kind, NTerminatorKind::Yield { .. }) {
-            reaches_yield = true;
+        if let NTerminatorKind::Yield { resume, .. } = &data.terminator.kind {
+            resumes.push(resume.block);
         } else {
             pending.extend(
                 data.terminator
@@ -1250,7 +1272,7 @@ fn access_reach<'a, 'db>(body: &'a NormalizedBody<'db>, value: NValueId) -> Acce
     }
     AccessReach {
         reaches_end,
-        reaches_yield,
+        resumes,
         statements,
     }
 }
@@ -1467,6 +1489,7 @@ enum CalleeMode<'a, 'db> {
     All,
     ConstEval(&'a mut ProjectionSessions<'db>),
     Unwind(&'a mut ProjectionSessions<'db>),
+    ResumeHalt(&'a mut ProjectionSessions<'db>),
     Halt(&'a mut ProjectionSessions<'db>),
 }
 
@@ -1480,10 +1503,12 @@ fn generated_statement_callees<'a, 'db: 'a>(
     callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
 ) {
     let runtime_calls = matches!(mode, CalleeMode::Halt(_));
-    let unwind = matches!(mode, CalleeMode::Unwind(_));
+    let resume_halt = matches!(mode, CalleeMode::ResumeHalt(_));
+    let unwind = resume_halt || matches!(mode, CalleeMode::Unwind(_));
     let mut sessions = match mode {
         CalleeMode::All => None,
         CalleeMode::Unwind(sessions)
+        | CalleeMode::ResumeHalt(sessions)
         | CalleeMode::ConstEval(sessions)
         | CalleeMode::Halt(sessions) => Some(sessions),
     };
@@ -1605,7 +1630,22 @@ fn generated_statement_callees<'a, 'db: 'a>(
             let NStatementKind::Define { expr, .. } = &def.kind else {
                 continue;
             };
-            let held = || !unwind || access_reach(body, access).reaches_yield;
+            let held = || {
+                if !unwind {
+                    return true;
+                }
+                let resumes = access_reach(body, access).resumes;
+                if !resume_halt || resumes.is_empty() {
+                    return !resumes.is_empty();
+                }
+                let starts = resumes.into_iter().map(|block| (block, 0)).collect();
+                statements_may_halt(
+                    db,
+                    instance,
+                    body,
+                    access_reach_from(body, access, starts).statements,
+                )
+            };
             match expr {
                 NExpr::Borrow {
                     place,
