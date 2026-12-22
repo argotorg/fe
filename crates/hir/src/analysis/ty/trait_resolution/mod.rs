@@ -2380,6 +2380,16 @@ fn filter_recursive_projections<'db>(
     if inst.args(db).iter().any(|&ty| recursive(ty)) {
         return None;
     }
+    // An explicitly substituted parameter has no projection to look up on
+    // demand. Keep its equalities after checking the predicate arguments.
+    if matches!(inst.self_ty(db).data(db), TyData::TyParam(_))
+        && pred
+            .assoc_type_bindings(db)
+            .values()
+            .any(|&ty| ty == inst.self_ty(db))
+    {
+        return Some(inst);
+    }
     let mut bindings = inst.assoc_type_bindings(db).clone();
     bindings.retain(|_, ty| !recursive(*ty));
     Some(TraitInstId::new(

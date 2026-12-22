@@ -1001,6 +1001,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 .list(self.db)
                 .iter()
                 .chain(&shapes)
+                // Projection bounds assembled on demand also bring their methods into scope.
+                .chain(self.candidates.traits.iter().filter_map(|cand| match cand {
+                    AssembledTraitMethodCand::Assumption { inst, .. } => Some(inst),
+                    AssembledTraitMethodCand::Impl { .. } => None,
+                }))
                 .map(|inst| inst.def(self.db)),
         )
     }

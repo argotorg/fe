@@ -1669,3 +1669,47 @@ fn check<T: Outer>() uses (T::Inner::Out::E) where T::Inner::Out: BOUND {}
         }
     }
 }
+
+#[test]
+fn projected_method_keeps_implied_trait_visible() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "projected_method.fe".into(),
+        r#"
+mod m {
+    pub trait A { fn tag(self) -> u256 }
+    pub trait B { fn tag(self) -> u256 }
+}
+use m::B
+trait Mid { type Out: m::A }
+trait Outer { type Inner: Mid }
+fn check<T: Outer>(x: T::Inner::Out) -> u256 where T::Inner::Out: B {
+    x.tag()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.message == "multiple trait candidates found"),
+        "{diags:#?}"
+    );
+}
+
+#[test]
+fn explicit_parameter_keeps_finite_repeated_projection_equality() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "finite_equality.fe".into(),
+        r#"
+trait Step { type Next: Step }
+trait Sub { type Elem }
+trait Root: Step { type Out: Sub<Elem = Self::Next::Next> }
+fn check<U, T: Root<Out = U>>(x: <U as Sub>::Elem) -> T::Next::Next { x }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
