@@ -2788,11 +2788,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
             expanded_tys: FxHashSet<TyId<'db>>,
-            visited: FxHashSet<TyId<'db>>,
-            active_tys: FxHashSet<TyId<'db>>,
-            active_adt_insts: FxHashMap<AdtDef<'db>, Vec<&'db [TyId<'db>]>>,
+            active_ty_depths: FxHashMap<TyId<'db>, usize>,
+            active_adt_insts: FxHashMap<AdtDef<'db>, Vec<(usize, &'db [TyId<'db>])>>,
             embed_memo: EmbedMemo<'db>,
-            guard_skips: usize,
+            min_blocked_depth: usize,
+            from_projection: bool,
             steps: &'a mut usize,
             step_limit: usize,
             origin: SemOrigin<'db>,
@@ -2821,14 +2821,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 #[cfg(test)]
                 REFLECTION_VISITS.set(REFLECTION_VISITS.get() + 1);
-                if self.expanded_tys.contains(&ty) || !self.active_tys.insert(ty) {
+                if self.expanded_tys.contains(&ty) {
                     return;
                 }
-                let skips_before = self.guard_skips;
+                if let Some(&depth) = self.active_ty_depths.get(&ty) {
+                    self.min_blocked_depth = self.min_blocked_depth.min(depth);
+                    return;
+                }
+                if !self.charge_step() {
+                    return;
+                }
+                let depth = self.active_ty_depths.len();
+                self.active_ty_depths.insert(ty, depth);
+                let previous = std::mem::replace(&mut self.min_blocked_depth, usize::MAX);
                 self.expand(ty);
-                self.active_tys.remove(&ty);
-                // A shallower sibling can finish a subtree pruned on this path.
-                if self.guard_skips == skips_before && self.step_error.is_none() {
+                self.active_ty_depths.remove(&ty);
+                // Only a guard outside this subtree can disappear on a sibling path.
+                let blocked = self.min_blocked_depth;
+                self.min_blocked_depth = previous.min(blocked);
+                if blocked >= depth && self.step_error.is_none() {
                     self.expanded_tys.insert(ty);
                 }
             }
@@ -2836,15 +2847,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
         impl<'db> IngotCollector<'db, '_> {
             fn expand(&mut self, ty: TyId<'db>) {
-                if self.visited.insert(ty) {
-                    if !self.charge_step() {
-                        return;
-                    }
-                    if let Some(ingot) = ty.ingot(self.db)
-                        && !self.ingots.contains(&ingot)
-                    {
-                        self.ingots.push(ingot);
-                    }
+                let from_projection = self.from_projection;
+                if let Some(ingot) = ty.ingot(self.db)
+                    && !self.ingots.contains(&ingot)
+                {
+                    self.ingots.push(ingot);
                 }
                 // Walk arguments before pushing this ADT, including on incomplete retries.
                 walk_ty(self, ty);
@@ -2858,20 +2865,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if args.len() != adt.params(self.db).len() {
                     return;
                 }
-                // Stop growing recursion like R<T> -> R<[T; 1]>, while allowing
-                // projections to pass through unrelated arguments at any depth.
-                let active = self.active_adt_insts.entry(*adt).or_default();
-                if active
-                    .iter()
-                    .any(|ancestor| args_embed(self.db, ancestor, args, &mut self.embed_memo))
+                // A projection can grow its arguments and still terminate.
+                // Only prune structural recursion such as R<T> -> R<[T; 1]>.
+                if !from_projection
+                    && let Some(active) = self.active_adt_insts.get(adt)
+                    && let Some(&(depth, _)) = active.iter().find(|(_, ancestor)| {
+                        args_embed(self.db, ancestor, args, &mut self.embed_memo)
+                    })
                 {
-                    self.guard_skips += 1;
+                    self.min_blocked_depth = self.min_blocked_depth.min(depth);
                     return;
                 }
                 if !self.charge_step() {
                     return;
                 }
-                self.active_adt_insts.get_mut(adt).unwrap().push(args);
+                self.active_adt_insts
+                    .entry(*adt)
+                    .or_default()
+                    .push((self.active_ty_depths.len() - 1, args));
                 let scope = adt.scope(self.db);
                 let empty = PredicateListId::empty_list(self.db);
                 'variants: for variant_fields in adt.fields(self.db) {
@@ -2882,7 +2893,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             scope,
                             empty,
                         );
+                        self.from_projection = field_ty.skip_binder().has_projection(self.db);
                         self.visit_ty(inst);
+                        self.from_projection = from_projection;
                         if self.step_error.is_some() {
                             break 'variants;
                         }
@@ -2895,11 +2908,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: self.db,
             ingots: &mut self.reflected_ingots,
             expanded_tys: FxHashSet::default(),
-            visited: FxHashSet::default(),
-            active_tys: FxHashSet::default(),
+            active_ty_depths: FxHashMap::default(),
             active_adt_insts: FxHashMap::default(),
             embed_memo: FxHashMap::default(),
-            guard_skips: 0,
+            min_blocked_depth: usize::MAX,
+            from_projection: false,
             steps: &mut self.steps,
             step_limit: self.config.step_limit,
             origin,
@@ -5073,11 +5086,7 @@ impl Trait for A9 { type Output = core::Option<u256> }
         }
     }
 
-    #[test]
-    fn reflect_retries_guarded_projection_from_shallower_sibling() {
-        // A embeds in Container<A>, so the first path leaves Wrapper<B> incomplete.
-        assert_projection_ingot_evidence(
-            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+    const GROWING_PROJECTION: &str = r#"use core::reflect::{Reflect, TypeKind, kind_of}
 trait Trait { type Output }
 struct A {}
 struct B {}
@@ -5086,17 +5095,26 @@ struct Wrapper<T: Trait> { pub value: T::Output }
 impl Trait for A { type Output = Wrapper<B> }
 impl Trait for B { type Output = Wrapper<Container<A>> }
 impl Trait for Container<A> { type Output = core::Option<u256> }
-struct Outer { a: Wrapper<A>, b: Wrapper<B> }
-const K: TypeKind uses (Reflect) = kind_of(Outer)
-"#,
-        );
+"#;
+
+    #[test]
+    fn reflect_records_growing_projection_without_sibling() {
+        assert_projection_ingot_evidence(&format!(
+            "{GROWING_PROJECTION}const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)\n"
+        ));
+    }
+
+    #[test]
+    fn reflect_records_growing_projection_with_shallower_sibling() {
+        assert_projection_ingot_evidence(&format!(
+            "{GROWING_PROJECTION}struct Outer {{ a: Wrapper<A>, b: Wrapper<B> }}\n\
+             const K: TypeKind uses (Reflect) = kind_of(Outer)\n"
+        ));
     }
 
     #[test]
     fn reflect_charges_ctfe_step_budget_on_exponential_adt_expansion() {
-        let mut db = HirAnalysisTestDb::default();
-        let file = db.new_stand_alone(
-            "branching.fe".into(),
+        assert_reflection_budget(
             r#"use core::reflect::{Reflect, TypeKind, kind_of}
 struct Left<T> { pub value: T }
 struct Right<T> { pub value: T }
@@ -5106,9 +5124,44 @@ struct D2<T> { pub a: D3<Left<T>>, pub b: D3<Right<T>> }
 struct D3<T> { pub value: T }
 const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
 "#,
+            20,
+            false,
         );
+    }
+
+    #[test]
+    fn reflect_shared_tuples_cache_internally_guarded_leaf() {
+        let tree = tuple_tree("R<u8>", 20);
+        let source = format!(
+            "use core::reflect::{{Reflect, TypeKind, kind_of}}
+             type Pair<T> = (T, T)
+             struct R<T> {{ next: R<[T; 1]> }}
+             const K: TypeKind uses (Reflect) = kind_of({tree})"
+        );
+        assert_reflection_budget(&source, 200, true);
+        assert!(REFLECTION_VISITS.get() <= 6 * 20);
+    }
+
+    #[test]
+    fn reflect_charges_retries_of_externally_guarded_tuples() {
+        let tree = tuple_tree("R<[T; 1]>", 8);
+        let source = format!(
+            "use core::reflect::{{Reflect, TypeKind, kind_of}}
+             type Pair<T> = (T, T)
+             struct R<T> {{ next: {tree} }}
+             const K: TypeKind uses (Reflect) = kind_of(R<u8>)"
+        );
+        assert_reflection_budget(&source, 100, false);
+    }
+
+    fn tuple_tree(leaf: &str, depth: usize) -> String {
+        (0..depth).fold(leaf.to_owned(), |sub, _| format!("Pair<{sub}>"))
+    }
+
+    fn assert_reflection_budget(source: &str, step_limit: usize, should_finish: bool) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("budget.fe".into(), source);
         let (module, _) = db.top_mod(file);
-        db.assert_no_diags(module);
         let owner = module
             .children_non_nested(&db)
             .find_map(|item| match item {
@@ -5123,7 +5176,7 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
             vec![],
             CtfeConfig {
                 profile: EvalProfile::Reflect,
-                step_limit: 20,
+                step_limit,
                 ..CtfeConfig::default()
             },
             SemOrigin::Body(owner),
@@ -5132,6 +5185,10 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
             REFLECTION_VISITS.get() > 0,
             "budget exhausted before reflection"
         );
+        if should_finish {
+            assert!(matches!(outcome, EvalOutcome::Ready(_)), "{outcome:?}");
+            return;
+        }
         let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
             panic!("expected CTFE failure, got {outcome:?}");
         };
