@@ -80,6 +80,13 @@ fn double(_ x: u256) -> Result<u8, u256> {
     Result::Ok(v * 2)
 }
 
+fn double_twice(var _ x: own u256) -> Result<u8, u256> {
+    for _ in 0 .. 2 {
+        x = double(x)?
+    }
+    Result::Ok(x)
+}
+
 fn bump_first(_ a: mut Arr) -> Option<u256> {
     let x = mut a.first_mut()?
     x += 1
@@ -196,6 +203,13 @@ fn values() {
         Result::Ok(_) => assert!(false)
         Result::Err(e) => assert!(e == 1)
     }
+}
+
+#[test]
+fn reassign_parameter_after_try() {
+    assert!(double_twice(5).unwrap() == 20)
+    assert!(double_twice(6).is_err())
+    assert!(double_twice(11).is_err())
 }
 
 #[test]
