@@ -1369,8 +1369,16 @@ fn expr_bodies_structurally_equal<'db>(
                         Some(TypeConstructLowering::Apply { base: l, args: xs }),
                         Some(TypeConstructLowering::Apply { base: r, args: ys }),
                     ) => {
-                        return l == r
-                            && xs.len() == ys.len()
+                        use super::ty_check::TypeConstructor;
+                        // TypedBody specialization already folded the base and static arguments.
+                        match (l, r) {
+                            (TypeConstructor::Base(a), TypeConstructor::Base(b)) => {
+                                bindings.constraints.push((*a, *b));
+                            }
+                            _ if l != r => return false,
+                            _ => {}
+                        }
+                        return xs.len() == ys.len()
                             && xs.iter().zip(ys).all(|(x, y)| match (x, y) {
                                 (TypeConstructArg::Local(a), TypeConstructArg::Local(b)) => {
                                     binding_eq(bindings, *a, *b)

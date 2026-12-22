@@ -17,3 +17,19 @@ fn identity<const B: bool>(
 } else { u16 } {
     x
 }
+
+fn accept<const B: bool, F: * -> *>(
+    _ x: own if B {
+        let t: Type = u8
+        F<t>
+    } else { u16 }
+) {}
+
+fn forward<const B: bool>(
+    _ x: own if B {
+        let t: Type = u8
+        Box<t>
+    } else { u16 }
+) {
+    accept<B, _>(x)
+}
