@@ -2178,3 +2178,35 @@ fn check<T: F<u8> + R<<T as F<u8>>::Item, Out = T>>() {}
     );
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn independent_derivation_expands_pruned_predicate_in_both_root_orders() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "independent_derivation.fe".into(),
+        r#"
+struct Wrap<X> { value: X }
+trait Mark<X> {}
+trait R<X>: Mark<X> {
+    type Out: R<Wrap<X>, Out = Self>
+}
+trait Seed: R<Wrap<Wrap<u8>>, Out = Self> {}
+fn f<T: Seed + R<u8, Out = T>>() {}
+fn g<T: R<u8, Out = T> + Seed>() {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let funcs = top_mod.all_funcs(&db);
+    assert_eq!(funcs.len(), 2);
+    for &func in funcs.iter() {
+        let env = param_env(&db, ItemKind::Func(func));
+        assert!(
+            env.list(&db)
+                .iter()
+                .any(|pred| pred.pretty_print(&db, true) == "T: Mark<Wrap<Wrap<u8>>>"),
+            "{}",
+            env.pretty_print(&db)
+        );
+    }
+    db.assert_no_diags(top_mod);
+}

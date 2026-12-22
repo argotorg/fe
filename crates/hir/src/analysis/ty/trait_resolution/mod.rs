@@ -1914,10 +1914,11 @@ impl<'db> PredicateWorklist<'db> {
 
     fn derive(&mut self, db: &'db dyn HirAnalysisDb, parent: usize, inst: TraitInstId<'db>) {
         let (derived, inserted) = self.predicates.insert_full(inst);
-        if !inserted {
+        // Only pruned predicates can safely change parents. They have never
+        // been queued, so they cannot be ancestors of the new parent.
+        if !inserted && self.embed_depth[derived] < 2 {
             return;
         }
-        self.parents.push(Some(parent));
         let mut depth = 0u8;
         let mut next = Some(parent);
         while let Some(idx) = next {
@@ -1943,7 +1944,13 @@ impl<'db> PredicateWorklist<'db> {
                 depth = depth.max(self.embed_depth[idx].saturating_add(1));
             }
         }
-        self.embed_depth.push(depth);
+        if inserted {
+            self.parents.push(Some(parent));
+            self.embed_depth.push(depth);
+        } else {
+            self.parents[derived] = Some(parent);
+            self.embed_depth[derived] = depth;
+        }
         // Expand one growth step for finite projection transitions. Keep the
         // second implied predicate without expanding it further.
         if depth < 2 {
