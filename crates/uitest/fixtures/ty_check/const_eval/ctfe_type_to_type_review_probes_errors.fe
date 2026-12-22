@@ -153,3 +153,9 @@ fn fail_ty() -> Type {
 }
 
 type BadLeaf = Leaf<fail_ty()>
+
+fn convert<const B: bool>(
+    _ x: own match (B, true) { (true, _) => u256, _ => u64 }
+) -> match (B, true) { (false, _) => u256, _ => u64 } {
+    x
+}

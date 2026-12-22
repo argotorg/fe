@@ -1146,6 +1146,29 @@ fn type_expr_bodies_structurally_equal<'db>(
     let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
     let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
 
+    // PatIds only identify nodes within their own body.
+    fn pat_eq<'db>(
+        db: &'db dyn HirAnalysisDb,
+        b1: crate::hir_def::Body<'db>,
+        b2: crate::hir_def::Body<'db>,
+        p1: crate::hir_def::PatId,
+        p2: crate::hir_def::PatId,
+    ) -> bool {
+        use crate::hir_def::{Partial::Present, Pat};
+        match (b1.pats(db).get(p1), b2.pats(db).get(p2)) {
+            (Some(Present(Pat::WildCard)), Some(Present(Pat::WildCard)))
+            | (Some(Present(Pat::Rest)), Some(Present(Pat::Rest))) => true,
+            (Some(Present(Pat::Lit(Present(x)))), Some(Present(Pat::Lit(Present(y))))) => x == y,
+            (Some(Present(Pat::Tuple(xs))), Some(Present(Pat::Tuple(ys)))) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| pat_eq(db, b1, b2, x, y))
+            }
+            (Some(Present(Pat::Or(x, y))), Some(Present(Pat::Or(u, v)))) => {
+                pat_eq(db, b1, b2, *x, *u) && pat_eq(db, b1, b2, *y, *v)
+            }
+            _ => false,
+        }
+    }
+
     fn expr_eq<'db>(
         db: &'db dyn HirAnalysisDb,
         b1: crate::hir_def::Body<'db>,
@@ -1249,7 +1272,7 @@ fn type_expr_bodies_structurally_equal<'db>(
                 expr_eq(db, b1, b2, typed1, typed2, sc1, sc2)
                     && arms1.len() == arms2.len()
                     && arms1.iter().zip(arms2.iter()).all(|(a1, a2)| {
-                        b1.pats(db).get(a1.pat) == b2.pats(db).get(a2.pat)
+                        pat_eq(db, b1, b2, a1.pat, a2.pat)
                             && expr_eq(db, b1, b2, typed1, typed2, a1.body, a2.body)
                     })
             }
