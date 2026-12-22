@@ -2080,3 +2080,52 @@ fn check<T: R<X, Out = T, Tag = <T as F<X>>::Item>, X>() {}
     );
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn growing_binding_with_changing_projection() {
+    // As above, recursive projection normalization needs more stack in debug builds.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(check_growing_binding_with_changing_projection)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_growing_binding_with_changing_projection() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "growing_binding_with_projection.fe".into(),
+        r#"
+struct Wrap<T> { value: T }
+trait F<X> { type Item }
+trait R: F<Self::Grow> + F<Wrap<Self::Grow>> {
+    type Grow
+    type Tag
+    type Out: R<
+        Out = Self,
+        Grow = Wrap<Self::Grow>,
+        Tag = <Self as F<Wrap<Self::Grow>>>::Item
+    >
+}
+fn check<T: R<Out = T, Grow = u8, Tag = <T as F<u8>>::Item>>() {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    let env = param_env(&db, ItemKind::Func(check));
+    let bounds: Vec<_> = env
+        .list(&db)
+        .iter()
+        .map(|p| p.pretty_print(&db, true))
+        .filter(|s| s.starts_with("T: R<"))
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            "T: R<Out = T, Grow = u8, Tag = T::Item>",
+            "T: R<Out = T, Grow = Wrap<u8>, Tag = T::Item>"
+        ]
+    );
+    db.assert_no_diags(top_mod);
+}

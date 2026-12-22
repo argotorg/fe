@@ -1947,8 +1947,8 @@ impl<'db> PredicateWorklist<'db> {
     }
 }
 
-// An application can embed a type in either child, or match another
-// application component by component. Other types are opaque leaves.
+// Only applications allow diving into children. Compare projection arguments
+// under matching heads so T does not embed into T::Inner.
 fn ty_embeds<'db>(
     db: &'db dyn HirAnalysisDb,
     small: TyId<'db>,
@@ -1958,15 +1958,35 @@ fn ty_embeds<'db>(
     if small == large {
         return true;
     }
-    let TyData::TyApp(l, r) = large.data(db) else {
-        return false;
-    };
     if let Some(&result) = memo.get(&(small, large)) {
         return result;
     }
-    let result = ty_embeds(db, small, *l, memo)
-        || ty_embeds(db, small, *r, memo)
-        || matches!(small.data(db), TyData::TyApp(a,b) if ty_embeds(db,*a,*l,memo) && ty_embeds(db,*b,*r,memo));
+    let result = match (small.data(db), large.data(db)) {
+        (small_data, TyData::TyApp(l, r)) => {
+            ty_embeds(db, small, *l, memo)
+                || ty_embeds(db, small, *r, memo)
+                || matches!(small_data, TyData::TyApp(a, b) if ty_embeds(db, *a, *l, memo) && ty_embeds(db, *b, *r, memo))
+        }
+        (s, l) => {
+            let (s, l) = match (s, l) {
+                (TyData::AssocTy(s), TyData::AssocTy(l))
+                    if s.name == l.name && s.mode == l.mode =>
+                {
+                    (s.trait_, l.trait_)
+                }
+                (TyData::QualifiedTy(s), TyData::QualifiedTy(l)) => {
+                    (s.trait_ref(db), l.trait_ref(db))
+                }
+                _ => return false,
+            };
+            s.def(db) == l.def(db)
+                && s.args(db).len() == l.args(db).len()
+                && s.args(db)
+                    .iter()
+                    .zip(l.args(db))
+                    .all(|(&a, &b)| ty_embeds(db, a, b, memo))
+        }
+    };
     memo.insert((small, large), result);
     result
 }
