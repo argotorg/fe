@@ -31,3 +31,15 @@ fn inner<const B: bool>(_ x: own if B { u8 } else { u16 }) {}
 fn different<const A: bool, const C: bool>(_ x: own if A { u8 } else { u16 }) {
     inner<C>(x)
 }
+
+trait Trait<T> {}
+
+fn f<T: Trait<*>>() {}
+
+impl Trait<*> for Pair {}
+
+trait Sub: Trait<*> {}
+
+fn bounded<T>() where T: Trait<*> {}
+
+type BadFamily = trait Trait<*>

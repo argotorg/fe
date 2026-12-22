@@ -307,7 +307,8 @@ pub(crate) fn path_arg_diags<'db>(
                         }
                     }
                 }
-                GenericArg::Const(_) | GenericArg::Kind(_) => Vec::new(),
+                GenericArg::Const(_) => Vec::new(),
+                GenericArg::Kind(_) => vec![TyLowerDiag::KindArgOutsideType(span.into()).into()],
                 GenericArg::Mode(_) => vec![TyLowerDiag::ModeArgNotShape(span.into()).into()],
                 GenericArg::Infer => vec![TyLowerDiag::InferArgOutsideCall(span.into()).into()],
             }
@@ -845,7 +846,9 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                     GenericArg::Infer => self
                         .diags
                         .push(TyLowerDiag::InferArgOutsideCall(arg_span.into()).into()),
-                    GenericArg::Kind(_) => {}
+                    GenericArg::Kind(_) => self
+                        .diags
+                        .push(TyLowerDiag::KindArgOutsideType(arg_span.into()).into()),
                 }
             }
         }

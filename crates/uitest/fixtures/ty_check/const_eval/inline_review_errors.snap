@@ -9,6 +9,36 @@ error[3-0100]: kind arguments are only allowed on `Type`
 5 │ type Bad = Wrap<*>
   │            ^^^^^^^ use a kind argument in `Type<K>`
 
+error[3-0100]: kind arguments are only allowed on `Type`
+   ┌─ inline_review_errors.fe:37:15
+   │
+37 │ fn f<T: Trait<*>>() {}
+   │               ^ use a kind argument in `Type<K>`
+
+error[3-0100]: kind arguments are only allowed on `Type`
+   ┌─ inline_review_errors.fe:39:12
+   │
+39 │ impl Trait<*> for Pair {}
+   │            ^ use a kind argument in `Type<K>`
+
+error[3-0100]: kind arguments are only allowed on `Type`
+   ┌─ inline_review_errors.fe:41:18
+   │
+41 │ trait Sub: Trait<*> {}
+   │                  ^ use a kind argument in `Type<K>`
+
+error[3-0100]: kind arguments are only allowed on `Type`
+   ┌─ inline_review_errors.fe:43:32
+   │
+43 │ fn bounded<T>() where T: Trait<*> {}
+   │                                ^ use a kind argument in `Type<K>`
+
+error[3-0100]: kind arguments are only allowed on `Type`
+   ┌─ inline_review_errors.fe:45:30
+   │
+45 │ type BadFamily = trait Trait<*>
+   │                              ^ use a kind argument in `Type<K>`
+
 error[8-0000]: type mismatch
    ┌─ inline_review_errors.fe:26:5
    │

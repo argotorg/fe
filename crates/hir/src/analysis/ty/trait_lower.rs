@@ -631,7 +631,7 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     report_invalid_type_arg: impl FnOnce(usize),
 ) -> Result<TraitInstId<'db>, TraitArgError<'db>> {
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, t, lowering_cx);
-    // A trait takes no mode or `_`, which is reported where it is written.
+    // Modes, `_`, and kinds are diagnosed where they are written.
     if parts.has_non_arguments {
         return Err(TraitArgError::Ignored);
     }
@@ -668,7 +668,7 @@ pub(crate) struct TraitRefParts<'db> {
     /// First non-shape associated-type binding whose lowered value kind does
     /// not match the trait's declared kind for that associated type.
     pub assoc_kind_err: Option<(Kind<'db>, TyId<'db>)>,
-    /// Whether a mode or `_` is written among the arguments, which are no
+    /// Whether a mode, `_`, or kind was written. These are not
     /// arguments of a trait and are left out of `explicit`.
     pub has_non_arguments: bool,
 }
