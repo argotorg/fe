@@ -1928,6 +1928,26 @@ fn ok_fixed<P: * -> * = Fixed<4>>() {}
     }
 
     #[test]
+    fn self_free_const_call_default_preserves_supertrait_context() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("self_free_const_call_default.fe"),
+            r#"
+const fn four() -> usize { 4 }
+trait Marker {}
+trait Tr<const N: usize = { four() }>: Marker {}
+struct Fam<P: * -> Constraint> {}
+
+fn require_four<X: Tr<4>>() {}
+fn ordinary<X: Tr>() { require_four<X>() }
+fn same(x: Fam<trait Tr>) -> Fam<trait Tr<4>> { x }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+    }
+
+    #[test]
     fn self_free_const_default_on_trait_with_supertrait_projects_assumptions() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(

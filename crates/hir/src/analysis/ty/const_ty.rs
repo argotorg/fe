@@ -3621,7 +3621,13 @@ impl<'db> ConstCaptureEnv<'db> {
             })
             .map_or_else(
                 || GenericSubst::none(db),
-                |subst| GenericSubst::complete(db, subst),
+                |subst| {
+                    // A self-free trait default captures only explicit arguments.
+                    // CTFE instantiates the entire declaration template, including
+                    // its signature and predicates like Self: Marker. Keep omitted
+                    // leading formals symbolic there without capturing a subject.
+                    GenericSubst::complete(db, subst.with_leading_formals(db))
+                },
             )
     }
 

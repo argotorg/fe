@@ -1618,6 +1618,18 @@ impl<'db> CompleteSubst<'db> {
         Self { domain, values }
     }
 
+    /// Extend a slice to a prefix, leaving earlier slots at their formals.
+    pub(crate) fn with_leading_formals(self, db: &'db dyn HirAnalysisDb) -> Self {
+        let start = self.domain.start(db);
+        if start == 0 {
+            return self;
+        }
+        let prefix = ParamDomainId::prefix(db, self.domain.schema(db), start + self.domain.len(db));
+        Self::from_optional_values(db, prefix, |slot| {
+            self.values.get(slot.0.checked_sub(start)?).copied()
+        })
+    }
+
     /// Maps each value while keeping the domain.
     pub fn map_values(&self, f: impl FnMut(TyId<'db>) -> TyId<'db>) -> Self {
         Self {
