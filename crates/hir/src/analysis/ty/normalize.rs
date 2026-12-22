@@ -741,14 +741,17 @@ impl<'db> TypeNormalizer<'db> {
                                     let hit = state.min_fixed_hit;
                                     let hit_via_assumption = state.min_fixed_hit_via_assumption;
                                     if hit < entry_depth {
-                                        if origin.is_some()
-                                            && !hit_via_assumption
+                                        if !hit_via_assumption
                                             && value == state.fixed[hit].0
                                             && state.fixed[hit..]
                                                 .iter()
                                                 .all(|&(_, from_impl)| from_impl)
                                         {
-                                            None
+                                            // An assumption closes the alias chain at its
+                                            // own projection. Let the impls forward to it
+                                            // regardless of where normalization started.
+                                            // With only impls there is no definition.
+                                            origin.is_none().then_some(folded_ty)
                                         } else {
                                             Some(value)
                                         }
@@ -1009,10 +1012,39 @@ impl<T: Tr> Tr for W<T> {
     type Out = T::Out
 }
 
-fn f<T: Tr<Out = <W<W<T>> as Tr>::Out>>(_ x: <W<W<T>> as Tr>::Out) {}
+fn f<T: Tr<Out = <W<T> as Tr>::Out>>(_ x: own <W<T> as Tr>::Out) -> T::Out { x }
+
+fn nested<T: Tr<Out = <W<W<T>> as Tr>::Out>>(_ x: <W<W<T>> as Tr>::Out) {}
 "#,
         );
         let (top_mod, _) = db.top_mod(file);
         db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn mutual_impl_alias_cycle_is_rejected() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("mutual_impl_alias_cycle.fe"),
+            r#"
+trait Tr {
+    type Out
+}
+
+struct A {}
+struct B {}
+
+impl Tr for A {
+    type Out = <B as Tr>::Out
+}
+
+impl Tr for B {
+    type Out = <A as Tr>::Out
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let diags = crate::test_db::format_diagnostics(&db, &db.run_on_top_mod(top_mod));
+        assert_eq!(diags.matches("error[3-0058]").count(), 2, "{diags}");
     }
 }
