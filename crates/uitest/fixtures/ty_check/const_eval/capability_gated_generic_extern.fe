@@ -1,0 +1,11 @@
+extern {
+    fn host(_ n: usize) -> usize
+}
+
+fn wrap(_ n: usize) -> usize {
+    unsafe { host(n) }
+}
+
+fn identity<const N: usize>(_ x: [u8; wrap(N)]) -> [u8; wrap(N)] {
+    x
+}

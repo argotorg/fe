@@ -1,0 +1,17 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/capability_gated_generic_extern.fe
+---
+error[3-0024]: unsupported call in const context
+  ┌─ capability_gated_generic_extern.fe:9:39
+  │
+9 │ fn identity<const N: usize>(_ x: [u8; wrap(N)]) -> [u8; wrap(N)] {
+  │                                       ^^^^^^^ cannot be called in const context
+
+error[3-0024]: unsupported call in const context
+  ┌─ capability_gated_generic_extern.fe:9:57
+  │
+9 │ fn identity<const N: usize>(_ x: [u8; wrap(N)]) -> [u8; wrap(N)] {
+  │                                                         ^^^^^^^ cannot be called in const context

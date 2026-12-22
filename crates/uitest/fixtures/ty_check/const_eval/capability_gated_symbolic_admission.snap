@@ -16,8 +16,8 @@ error[3-0024]: unsupported call in const context
 12 │     unsafe { non_const_zero() }
    │              ^^^^^^^^^^^^^^^^ cannot be called in const context
 
-error[8-0000]: type mismatch
-   ┌─ capability_gated_symbolic_admission.fe:27:5
+error[3-0024]: unsupported call in const context
+   ┌─ capability_gated_symbolic_admission.fe:26:46
    │
-27 │     x
-   │     ^ expected `[u8; 1]`, but `[u8; wrap_non_const(const N: usize)]` is given
+26 │ fn generic_no_leak<const N: usize>(_ x: [u8; wrap_non_const(N)]) -> [u8; 1] {
+   │                                              ^^^^^^^^^^^^^^^^^ cannot be called in const context

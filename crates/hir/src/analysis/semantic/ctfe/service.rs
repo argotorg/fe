@@ -241,7 +241,10 @@ pub fn describe_const_computation<'db>(
     config: CtfeConfig,
 ) -> EvalOutcome<'db, ConstDesc<'db>> {
     let mut cx = ForceContext::new(config);
-    let extracted = extract_whole_const_term(db, computation, &config);
+    let (extracted, rejection) = match extract_whole_const_term(db, computation, &config) {
+        Ok(term) => (term, None),
+        Err(error) => (None, Some(error)),
+    };
     if let Some(provenance) = extracted.as_ref()
         && let ConstTyData::Abstract(expr, _) = provenance.term.data(db)
         && let ConstExpr::Invocation(invocation) = expr.data(db)
@@ -297,7 +300,12 @@ pub fn describe_const_computation<'db>(
         EvalOutcome::Ready(value) => {
             EvalOutcome::Ready(ConstDesc::value(db, value, computation.parameter_owner(db)))
         }
-        EvalOutcome::Blocked(_) => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
+        // Concrete execution takes precedence for closed faults and untaken branches.
+        // A generic operand can block it before it reaches a rejected call.
+        EvalOutcome::Blocked(_) => match rejection {
+            Some(error) => EvalOutcome::Failed(EvalFailure::Ctfe(error)),
+            None => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
+        },
         EvalOutcome::Failed(failure) => EvalOutcome::Failed(failure),
     }
 }
@@ -310,30 +318,39 @@ fn extract_whole_const_term<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
     config: &CtfeConfig,
-) -> Option<TermProvenance<'db>> {
+) -> Result<Option<TermProvenance<'db>>, CtfeError<'db>> {
     let ConstEntry::Resolved(key) = computation.entry(db) else {
-        return None;
+        return Ok(None);
     };
     if !computation.inputs(db).is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut extraction = TermExtraction {
+        rejection: None,
         next_order: 0,
         remaining: config.step_limit.min(256),
         depth_limit: config.recursion_limit.min(64),
         profile: config.profile,
     };
-    let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction)?;
+    let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction);
+    if let Some(error) = extraction.rejection {
+        return Err(error);
+    }
+    let Some(term) = term else {
+        return Ok(None);
+    };
     let mut observed = 0;
-    (term.term.ty(db) == computation.result_ty(db)
+    Ok((term.term.ty(db) == computation.result_ty(db)
         && term.preserves_source_order(&mut observed)
         && observed == extraction.next_order)
-        .then_some(term)
+        .then_some(term))
 }
 
 // Extraction is an optional description optimization. A bounded attempt falls
 // back to the original computation; only the executor reports resource faults.
-struct TermExtraction {
+struct TermExtraction<'db> {
+    // Shared by nested walks so a rejected call cannot become an opaque invocation.
+    rejection: Option<CtfeError<'db>>,
     next_order: usize,
     remaining: usize,
     depth_limit: usize,
@@ -345,7 +362,7 @@ fn operation_provenance<'db>(
     origin: SemOrigin<'db>,
     operands: Vec<TermProvenance<'db>>,
     frames: &[TermCallFrame<'db>],
-    extraction: &mut TermExtraction,
+    extraction: &mut TermExtraction<'db>,
 ) -> TermProvenance<'db> {
     let operation_order = extraction.next_order;
     extraction.next_order += 1;
@@ -365,7 +382,7 @@ fn extract_pure_body_term<'db>(
     inputs: &[TermProvenance<'db>],
     stack: &[BodyOwner<'db>],
     frames: &[TermCallFrame<'db>],
-    extraction: &mut TermExtraction,
+    extraction: &mut TermExtraction<'db>,
 ) -> Option<TermProvenance<'db>> {
     // Execution only accepts pure instances whose bodies pass access and
     // compile-time trivial-destruction checks, and rejects extern bodies.
@@ -501,7 +518,7 @@ struct BodyTermWalk<'a, 'db> {
     body: &'db SemanticBody<'db>,
     stack: Vec<BodyOwner<'db>>,
     frames: &'a [TermCallFrame<'db>],
-    extraction: &'a mut TermExtraction,
+    extraction: &'a mut TermExtraction<'db>,
     reachable: Vec<bool>,
     post_dominators: Option<Vec<FxHashSet<usize>>>,
 }
@@ -1014,6 +1031,10 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 } else {
                     None
                 };
+                if self.extraction.rejection.is_some() {
+                    return None;
+                }
+                let origin = stmt.origin;
                 let admitted_for_invocation =
                     match self.extraction.profile.admit_func(db, func, mode) {
                         CalleeAdmission::SymbolicExtern => true,
@@ -1026,8 +1047,14 @@ impl<'db> BodyTermWalk<'_, 'db> {
                                     InstanceEffects::Pure
                                 )
                         }
-                        CalleeAdmission::DisallowedExtern | CalleeAdmission::UnsupportedEffects => {
-                            false
+                        CalleeAdmission::DisallowedExtern => {
+                            self.extraction.rejection = Some(CtfeError::NonConstCall { origin });
+                            return None;
+                        }
+                        CalleeAdmission::UnsupportedEffects => {
+                            self.extraction.rejection =
+                                Some(CtfeError::NotConstEvaluable { origin });
+                            return None;
                         }
                     };
                 let term = if let Some(term) = inlined {
