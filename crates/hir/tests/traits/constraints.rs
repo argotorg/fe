@@ -1813,3 +1813,28 @@ fn f<T: Root<Out = Wrap<U>>, U>(x: <Wrap<U> as Sub>::Elem) -> T::Next::Next { x 
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn growing_recursive_binding_on_applied_receiver_stays_bounded() {
+    assert_bounded_recursive_bounds(
+        r#"
+struct Wrap<U> { value: U }
+trait Step { type Next: Step }
+trait R: Step { type Out: R<Out = Wrap<Self::Next::Next>> }
+fn check<T: R<Out = Wrap<U>>, U>() {}
+"#,
+    );
+}
+
+#[test]
+fn mutually_recursive_bindings_on_applied_receivers_stay_bounded() {
+    assert_bounded_recursive_bounds(
+        r#"
+struct Wrap<U> { value: U }
+trait Step { type Next: Step }
+trait A: Step { type Out: B<Out = Wrap<Self::Next::Next>> }
+trait B: Step { type Out: A<Out = Wrap<Self::Next::Next>> }
+fn check<T: A<Out = Wrap<U>>, U>() {}
+"#,
+    );
+}

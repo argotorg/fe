@@ -2386,6 +2386,28 @@ fn collect_ty_assoc_keys_checking_cycles<'db>(
     result
 }
 
+fn expansion_reaches_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    start: crate::hir_def::Trait<'db>,
+    target: crate::hir_def::Trait<'db>,
+) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![start];
+    while let Some(owner) = stack.pop() {
+        if owner == target {
+            return true;
+        }
+        if visited.insert(owner) {
+            stack.extend(
+                trait_direct_expansion_edges(db, owner)
+                    .into_iter()
+                    .map(|edge| edge.def(db)),
+            );
+        }
+    }
+    false
+}
+
 enum Expansion {
     SupertraitsOnly,
     AllBounds,
@@ -2419,10 +2441,14 @@ fn filter_recursive_projections<'db>(
         return None;
     }
     // Supertrait-only lookup never follows associated type bounds, so keep
-    // inherited equalities for on-demand normalization. Eager expansion can
-    // recover a pruned binding only from a projected receiver's declaration.
+    // inherited equalities for on-demand normalization. Projected receivers
+    // can recover equalities from their declaration. For other receivers keep
+    // finite transfers, but a return path can turn each new binding into the
+    // next receiver, bypassing the existing-subtype check above.
     if matches!(expansion, Expansion::SupertraitsOnly)
-        || !matches!(inst.self_ty(db).data(db), TyData::AssocTy(_))
+        || matches!(inst.self_ty(db).data(db), TyData::TyParam(_))
+        || (!matches!(inst.self_ty(db).data(db), TyData::AssocTy(_))
+            && !expansion_reaches_trait(db, inst.def(db), pred.def(db)))
     {
         return Some(inst);
     }
