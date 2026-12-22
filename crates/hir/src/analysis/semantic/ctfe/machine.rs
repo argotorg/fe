@@ -2735,7 +2735,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
-    fn record_reflected_ty(&mut self, ty: TyId<'db>) {
+    fn record_reflected_ty(
+        &mut self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
         use crate::analysis::ty::trait_resolution::PredicateListId;
         use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_ty};
         use rustc_hash::FxHashSet;
@@ -2745,7 +2749,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ingots: &'a mut Vec<Ingot<'db>>,
             expanded_tys: FxHashSet<TyId<'db>>,
             visited: FxHashSet<TyId<'db>>,
-            active_adts: FxHashSet<crate::analysis::ty::adt_def::AdtDef<'db>>,
+            active_adt_depth: FxHashMap<crate::analysis::ty::adt_def::AdtDef<'db>, usize>,
+            steps: &'a mut usize,
+            step_limit: usize,
+            origin: SemOrigin<'db>,
+            step_error: Option<CtfeError<'db>>,
+        }
+        impl IngotCollector<'_, '_> {
+            fn charge_step(&mut self) -> bool {
+                *self.steps += 1;
+                if *self.steps > self.step_limit {
+                    self.step_error = Some(CtfeError::StepLimitExceeded {
+                        origin: self.origin,
+                    });
+                    return false;
+                }
+                true
+            }
         }
         impl<'db> TyVisitor<'db> for IngotCollector<'db, '_> {
             fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -2753,9 +2773,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
 
             fn visit_ty(&mut self, ty: TyId<'db>) {
+                const MAX_ACTIVE_ADT_DEPTH: usize = 8;
+                if self.step_error.is_some() {
+                    return;
+                }
                 #[cfg(test)]
                 REFLECTION_VISITS.set(REFLECTION_VISITS.get() + 1);
                 if self.visited.insert(ty) {
+                    if !self.charge_step() {
+                        return;
+                    }
                     if let Some(ingot) = ty.ingot(self.db)
                         && !self.ingots.contains(&ingot)
                     {
@@ -2764,19 +2791,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     // Visit existing arguments before guarding against recursive field types.
                     walk_ty(self, ty);
                 }
-                // A previous visit may have skipped fields while the ADT was active.
-                if self.expanded_tys.contains(&ty) {
+                // A previous visit may have skipped fields at the depth limit.
+                if self.step_error.is_some() || self.expanded_tys.contains(&ty) {
                     return;
                 }
                 if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) {
                     let args = ty.generic_args(self.db);
-                    // Recursive applications can grow their arguments indefinitely. Only block
-                    // active definitions so siblings can normalize different associated types.
-                    if args.len() == adt.params(self.db).len() && self.active_adts.insert(*adt) {
+                    // Projections can reveal another instance of this ADT. Bound only
+                    // active nesting so growing arguments like R<[T; 1]> terminate.
+                    let depth = self.active_adt_depth.get(adt).copied().unwrap_or(0);
+                    if args.len() == adt.params(self.db).len() && depth < MAX_ACTIVE_ADT_DEPTH {
+                        if !self.charge_step() {
+                            return;
+                        }
+                        self.active_adt_depth.insert(*adt, depth + 1);
                         self.expanded_tys.insert(ty);
                         let scope = adt.scope(self.db);
                         let empty = PredicateListId::empty_list(self.db);
-                        for variant_fields in adt.fields(self.db) {
+                        'variants: for variant_fields in adt.fields(self.db) {
                             for field_ty in variant_fields.iter_types(self.db) {
                                 let inst = normalize_ty(
                                     self.db,
@@ -2785,9 +2817,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                     empty,
                                 );
                                 self.visit_ty(inst);
+                                if self.step_error.is_some() {
+                                    break 'variants;
+                                }
                             }
                         }
-                        self.active_adts.remove(adt);
+                        if depth == 0 {
+                            self.active_adt_depth.remove(adt);
+                        } else {
+                            self.active_adt_depth.insert(*adt, depth);
+                        }
                     }
                 }
             }
@@ -2797,9 +2836,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ingots: &mut self.reflected_ingots,
             expanded_tys: FxHashSet::default(),
             visited: FxHashSet::default(),
-            active_adts: FxHashSet::default(),
+            active_adt_depth: FxHashMap::default(),
+            steps: &mut self.steps,
+            step_limit: self.config.step_limit,
+            origin,
+            step_error: None,
         };
         ty.visit_with(&mut collector);
+        if let Some(error) = collector.step_error {
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     fn require_finished_type(
@@ -2853,7 +2900,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 origin,
             )));
         }
-        self.record_reflected_ty(ty);
+        self.record_reflected_ty(ty, origin)?;
         Ok(ty)
     }
 
@@ -4908,6 +4955,73 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<Wrapper<LocalB>>)
         );
     }
 
+    #[test]
+    fn reflect_records_assoc_projection_reentrant_adt_ingot_evidence() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct B {}
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl Trait for A { type Output = Wrapper<B> }
+impl Trait for B { type Output = core::Option<u256> }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_charges_ctfe_step_budget_on_exponential_adt_expansion() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "branching.fe".into(),
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+struct Left<T> { pub value: T }
+struct Right<T> { pub value: T }
+struct D0<T> { pub a: D1<Left<T>>, pub b: D1<Right<T>> }
+struct D1<T> { pub a: D2<Left<T>>, pub b: D2<Right<T>> }
+struct D2<T> { pub a: D3<Left<T>>, pub b: D3<Right<T>> }
+struct D3<T> { pub value: T }
+const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let owner = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(BodyOwner::Const(c)),
+                _ => None,
+            })
+            .expect("expected K");
+        REFLECTION_VISITS.set(0);
+        let outcome = execute_resolved_const_computation(
+            &db,
+            identity_semantic_instance_key(&db, owner),
+            vec![],
+            CtfeConfig {
+                profile: EvalProfile::Reflect,
+                step_limit: 20,
+                ..CtfeConfig::default()
+            },
+            SemOrigin::Body(owner),
+        );
+        assert!(
+            REFLECTION_VISITS.get() > 0,
+            "budget exhausted before reflection"
+        );
+        let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
+            panic!("expected CTFE failure, got {outcome:?}");
+        };
+        while let CtfeError::CalleeError { source, .. } = error {
+            error = *source;
+        }
+        assert!(
+            matches!(error, CtfeError::StepLimitExceeded { .. }),
+            "{error:?}"
+        );
+    }
+
     fn assert_projection_ingot_evidence(source: &str) {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone("reflect_projection_evidence.fe".into(), source);
@@ -4944,7 +5058,7 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<Wrapper<LocalB>>)
                 .reflected_ingots
                 .iter()
                 .any(|ingot| ingot.kind(&db) == common::ingot::IngotKind::Core),
-            "expected LocalB::Output defining ingot (core) in reflection evidence"
+            "expected projected type defining ingot (core) in reflection evidence"
         );
     }
 
