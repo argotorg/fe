@@ -551,8 +551,7 @@ fn drop_delegating_wrapper() {
     );
 }
 
-fn lane_overwrite_source(zero_sized: bool) -> String {
-    let source = r#"
+const LANE_OVERWRITE: &str = r#"
 use core::marker::{Pinned, Storage}
 use core::ops::{Drop, LaneCodec, Location, StateIndex}
 use std::evm::RawStorage
@@ -562,11 +561,7 @@ const fn check_get(_ n: usize) -> usize {
     n
 }
 
-struct Item { FIELDS }
-
-impl Drop for Item {
-    fn drop(own self) { DROP_BODY }
-}
+ITEM_DEF
 
 struct WriteOnlyLanes<const N: usize> {}
 
@@ -579,7 +574,7 @@ impl<const N: usize> LaneCodec<Item> for WriteOnlyLanes<N> {
 
     fn get(_ word: u256, offset: u256) -> Item {
         let _ = WriteOnlyLanes<N>::CHECK
-        Item { GET_FIELDS }
+        GET_ITEM
     }
 
     fn set(_ word: u256, offset: u256, value: own Item) -> u256 {
@@ -613,11 +608,24 @@ pub contract C uses (storage: mut RawStorage) {
 
     recv M {
         Set { key, val } uses (mut map) {
-            map[key] = Item { NEW_FIELDS }
+            map[key] = NEW_ITEM
         }
     }
 }
 "#;
+
+fn lane_overwrite_source(zero_sized: bool) -> String {
+    let source = LANE_OVERWRITE
+        .replace(
+            "ITEM_DEF",
+            r#"struct Item { FIELDS }
+
+impl Drop for Item {
+    fn drop(own self) { DROP_BODY }
+}"#,
+        )
+        .replace("GET_ITEM", "Item { GET_FIELDS }")
+        .replace("NEW_ITEM", "Item { NEW_FIELDS }");
     if zero_sized {
         source
             .replace("GET_FIELDS", "")
@@ -637,6 +645,46 @@ pub contract C uses (storage: mut RawStorage) {
                 "(word & !(0xffffffff << offset)) | ((value.value as u256) << offset)",
             )
     }
+}
+
+#[test]
+fn lane_overwrite_skips_get_and_drop_for_uninhabited_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dead_lane.fe");
+    let source = LANE_OVERWRITE
+        .replace(
+            "ITEM_DEF",
+            r#"
+const fn check_drop(_ n: usize) -> usize {
+    assert!(n > 0, "dead token drop forbidden")
+    n
+}
+
+struct Token<const N: usize> { x: u256 }
+impl<const N: usize> Token<N> {
+    const CHECK: usize = check_drop(N)
+}
+impl<const N: usize> Drop for Token<N> {
+    fn drop(own self) {
+        let _ = Token<N>::CHECK
+        assert!(self.x > 0)
+    }
+}
+
+enum E { Live, Dead(Token<0>, !) }
+"#,
+        )
+        .replace("Item", "E")
+        .replace("GET_ITEM", "E::Live")
+        .replace("NEW_ITEM", "E::Live")
+        .replace("SET_WORD", "word");
+    fs::write(&path, source).unwrap();
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
 }
 
 #[test]

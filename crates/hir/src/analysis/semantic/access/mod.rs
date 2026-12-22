@@ -1641,7 +1641,6 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     } else if let Some(adt) = ty.adt_def(db)
                         && matches!(adt.adt_ref(db), AdtRef::Enum(_))
                     {
-                        reads_source = true;
                         for variant in 0..adt.fields(db).len() as u16 {
                             if ty.is_enum_variant_uninhabited_in(
                                 db,
@@ -1651,16 +1650,16 @@ fn generated_statement_callees<'a, 'db: 'a>(
                             ) {
                                 continue;
                             }
-                            parts.extend(
-                                instance
-                                    .normalized_enum_variant_field_tys(
-                                        db,
-                                        ty,
-                                        VariantIndex(variant),
-                                    )
-                                    .into_iter()
-                                    .map(|&ty| (ty, false)),
+                            let fields = instance.normalized_enum_variant_field_tys(
+                                db,
+                                ty,
+                                VariantIndex(variant),
                             );
+                            // MIR guards the variant even for an erased payload,
+                            // but skips the tag test if no field needs destruction.
+                            reads_source |=
+                                fields.iter().any(|&field| db.runtime_needs_drop(field));
+                            parts.extend(fields.into_iter().map(|&ty| (ty, false)));
                         }
                     } else {
                         parts.extend(
