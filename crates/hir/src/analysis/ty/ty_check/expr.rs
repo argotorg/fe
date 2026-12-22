@@ -4929,8 +4929,9 @@ impl<'db> TyChecker<'db> {
             return None;
         }
         // Alias instantiation fills defaults or rejects missing parameters.
-        if matches!(base, TypeConstructor::Alias(_)) {
-            cur_kind = crate::analysis::ty::ty_def::Kind::Star;
+        if let TypeConstructor::Alias(alias) = &base {
+            let target = alias.alias_to(self.db).instantiate_identity();
+            cur_kind = target.kind(self.db).clone();
         }
         self.env
             .register_type_construct_lowering(expr, TypeConstructLowering::Apply { base, args });

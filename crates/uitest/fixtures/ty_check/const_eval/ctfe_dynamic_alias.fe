@@ -36,3 +36,11 @@ fn local_len<const B: bool, const N: usize>(_ v: own if B {
 } else { u64 } {
     v
 }
+
+struct Wrap<T> {
+    value: T,
+}
+
+type Keep<F: * -> *> = F
+fn keep(_ f: Type<* -> *>) -> Type<* -> *> { Keep<f> }
+fn kept(_ x: own keep(Wrap)<u8>) -> Wrap<u8> { x }
