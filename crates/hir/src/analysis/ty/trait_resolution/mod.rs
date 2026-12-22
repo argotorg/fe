@@ -1996,6 +1996,11 @@ impl<'db> PredicateWorklist<'db> {
             let grows = if anc.args(db) != inst.args(db) {
                 let small = anc.args(db);
                 let large = inst.args(db);
+                // Shifting or duplicating existing arguments can embed positionally
+                // without growing the set of types. Deduplication bounds these shifts.
+                if large.iter().all(|arg| small.contains(arg)) {
+                    continue;
+                }
                 args_embed(
                     db,
                     small,

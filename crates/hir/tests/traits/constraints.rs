@@ -2380,6 +2380,28 @@ fn f<U, T: R<U>>(_ x: T::A::C) -> u256 { x.mark() }
 }
 
 #[test]
+fn converging_type_arguments_preserve_equality_exit() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "converging_types.fe".into(),
+        r#"
+struct Wrap<X> { value: X }
+trait Marker { fn mark(self) -> u8 }
+trait Sub { type Elem: Marker }
+trait R<X, Y, Z> {
+    type Next: R<Y, Z, Z, Next = Self>
+    type Out: Sub<Elem = X>
+}
+fn check<U, T: R<U, Wrap<U>, Wrap<Wrap<U>>, Next = T>>(_ x: Wrap<Wrap<U>>) -> u8 {
+    x.mark()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
 fn changing_const_argument_bounds_recursive_expansion() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
