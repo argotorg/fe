@@ -241,9 +241,16 @@ pub fn describe_const_computation<'db>(
     config: CtfeConfig,
 ) -> EvalOutcome<'db, ConstDesc<'db>> {
     let mut cx = ForceContext::new(config);
-    let (extracted, rejection) = match extract_whole_const_term(db, computation, &config) {
-        Ok(term) => (term, None),
-        Err(error) => (None, Some(error)),
+    // Admission applies even when explicit inputs prevent whole-term extraction.
+    let admission = match computation.entry(db) {
+        ConstEntry::Resolved(key) => admit_term_graph(db, key, &config).map(|ok| ok.then_some(key)),
+        ConstEntry::Associated(_) | ConstEntry::Inherent(_) => Ok(None),
+    };
+    let extracted = match admission {
+        Ok(Some(key)) if computation.inputs(db).is_empty() => {
+            extract_whole_const_term(db, key, computation.result_ty(db), &config)
+        }
+        _ => None,
     };
     if let Some(provenance) = extracted.as_ref()
         && let ConstTyData::Abstract(expr, _) = provenance.term.data(db)
@@ -302,9 +309,9 @@ pub fn describe_const_computation<'db>(
         }
         // Concrete execution takes precedence for closed faults and untaken branches.
         // A generic operand can block it before it reaches a rejected call.
-        EvalOutcome::Blocked(_) => match rejection {
-            Some(error) => EvalOutcome::Failed(EvalFailure::Ctfe(error)),
-            None => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
+        EvalOutcome::Blocked(_) => match admission {
+            Err(error) => EvalOutcome::Failed(EvalFailure::Ctfe(error)),
+            Ok(_) => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
         },
         EvalOutcome::Failed(failure) => EvalOutcome::Failed(failure),
     }
@@ -316,33 +323,22 @@ pub fn describe_const_computation<'db>(
 /// would erase.
 fn extract_whole_const_term<'db>(
     db: &'db dyn HirAnalysisDb,
-    computation: ConstComputationId<'db>,
+    key: SemanticInstanceKey<'db>,
+    result_ty: TyId<'db>,
     config: &CtfeConfig,
-) -> Result<Option<TermProvenance<'db>>, CtfeError<'db>> {
-    let ConstEntry::Resolved(key) = computation.entry(db) else {
-        return Ok(None);
-    };
-    if !computation.inputs(db).is_empty() {
-        return Ok(None);
-    }
-    if !admit_term_graph(db, key, config)? {
-        return Ok(None);
-    }
+) -> Option<TermProvenance<'db>> {
     let mut extraction = TermExtraction {
         profile: config.profile,
         next_order: 0,
         remaining: config.step_limit.min(TERM_WORK_LIMIT),
         depth_limit: config.recursion_limit.min(TERM_DEPTH_LIMIT),
     };
-    let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction);
-    let Some(term) = term else {
-        return Ok(None);
-    };
+    let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction)?;
     let mut observed = 0;
-    Ok((term.term.ty(db) == computation.result_ty(db)
+    (term.term.ty(db) == result_ty
         && term.preserves_source_order(&mut observed)
         && observed == extraction.next_order)
-        .then_some(term))
+        .then_some(term)
 }
 
 const TERM_WORK_LIMIT: usize = 256;
@@ -2075,5 +2071,53 @@ fn force_selected_const_ty<'db>(
                 origin,
             ))
         }
+    }
+}
+
+#[test]
+fn blocked_explicit_input_and_body_call_both_reject_forbidden_extern() {
+    use crate::{
+        analysis::semantic::identity_semantic_instance_key, hir_def::Partial,
+        test_db::HirAnalysisTestDb,
+    };
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "blocked_input.fe".into(),
+        r#"
+extern {
+    fn host(_ n: usize) -> usize
+}
+fn wrap(_ n: usize) -> usize { unsafe { host(n) } }
+fn input<const N: usize>() -> usize { N }
+fn caller<const N: usize>() -> usize { wrap(N) }
+"#,
+    );
+    let (module, _) = db.top_mod(file);
+    let request = |name: &str, inputs| {
+        let func = module
+            .all_funcs(&db)
+            .iter()
+            .copied()
+            .find(|func| matches!(func.name(&db), Partial::Present(id) if id.data(&db) == name))
+            .unwrap();
+        let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+        const_computation_for_instance(&db, key, inputs)
+    };
+    let config = CtfeConfig::default();
+    let input = describe_const_computation(&db, request("input", vec![]), config)
+        .into_ready()
+        .unwrap();
+    for computation in [request("wrap", vec![input]), request("caller", vec![])] {
+        let forced = force_const_computation(&db, computation, config);
+        assert!(matches!(forced, EvalOutcome::Blocked(_)), "{forced:?}");
+        let outcome = describe_const_computation(&db, computation, config);
+        assert!(
+            matches!(
+                outcome,
+                EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::NonConstCall { .. }))
+            ),
+            "{outcome:?}"
+        );
     }
 }
