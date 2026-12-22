@@ -1655,7 +1655,8 @@ fn force_const_term<'db>(
             scope,
             origin,
         );
-        let wraps_callee = matches!(invocation.key.owner(db), BodyOwner::Func(func, _) if func.is_const(db) && !func.is_extern(db));
+        let wraps_callee =
+            matches!(invocation.key.owner(db), BodyOwner::Func(func, _) if !func.is_extern(db));
         return match cx.force_computation(db, request) {
             EvalOutcome::Ready(value) => Ok(value.value()),
             EvalOutcome::Blocked(mut info) => {
