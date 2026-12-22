@@ -1739,12 +1739,10 @@ impl<'db> PredicateListId<'db> {
     }
 
     fn extend_supertraits_only_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
-        let mut all_predicates: IndexSet<TraitInstId<'db>> =
-            self.list(db).iter().copied().collect();
+        let mut work = PredicateWorklist::new(self.list(db));
 
-        let mut worklist: Vec<TraitInstId<'db>> = self.list(db).to_vec();
-
-        while let Some(pred) = worklist.pop() {
+        while let Some(idx) = work.pending.pop() {
+            let pred = work.predicates[idx];
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
             for super_trait in hir_trait.super_traits(db) {
@@ -1760,25 +1758,21 @@ impl<'db> PredicateListId<'db> {
                     continue;
                 };
 
-                if all_predicates.insert(inst) {
-                    worklist.push(inst);
-                }
+                work.derive(db, idx, inst);
             }
         }
 
-        Self::new(db, all_predicates.into_iter().collect::<Vec<_>>())
+        Self::new(db, work.predicates.into_iter().collect::<Vec<_>>())
     }
 
     fn extend_all_bounds_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
-        let mut all_predicates: IndexSet<TraitInstId<'db>> =
-            self.list(db).iter().copied().collect();
-
-        let mut worklist: Vec<TraitInstId<'db>> = self.list(db).to_vec();
+        let mut work = PredicateWorklist::new(self.list(db));
 
         let mut seen_self_independent_traits = FxHashSet::default();
         let mut self_dependencies = FxHashMap::default();
 
-        while let Some(pred) = worklist.pop() {
+        while let Some(idx) = work.pending.pop() {
+            let pred = work.predicates[idx];
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
             // 1. Collect super traits
@@ -1794,10 +1788,7 @@ impl<'db> PredicateListId<'db> {
                     continue;
                 };
 
-                if all_predicates.insert(inst) {
-                    // New predicate added, add to worklist for further processing
-                    worklist.push(inst);
-                }
+                work.derive(db, idx, inst);
             }
 
             // 2. Collect depth-1 associated type bounds (when `pred`'s subject
@@ -1828,9 +1819,7 @@ impl<'db> PredicateListId<'db> {
                     pred,
                     &mut seen_self_independent_traits,
                     |bound| {
-                        if all_predicates.insert(bound) {
-                            worklist.push(bound);
-                        }
+                        work.derive(db, idx, bound);
                     },
                 );
                 continue;
@@ -1847,6 +1836,11 @@ impl<'db> PredicateListId<'db> {
                     .keys()
                     .any(|binding| binding.name == assoc_ty_name);
 
+                let edge = (hir_trait, assoc_ty_name);
+                if !explicitly_bound && blocked_edges.contains(&edge) {
+                    continue;
+                }
+
                 // Keep the entire bound in declaration coordinates until every
                 // formal, including non-Self trait parameters, is instantiated.
                 let assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_ty_name);
@@ -1856,10 +1850,6 @@ impl<'db> PredicateListId<'db> {
                         && !explicitly_bound
                         && bound.assoc_type_bindings(db).is_empty()
                     {
-                        let edge = (hir_trait, assoc_ty_name);
-                        if blocked_edges.contains(&edge) {
-                            continue;
-                        }
                         let mut next_blocked = blocked_edges.clone();
                         next_blocked.insert(edge);
                         if !trait_reaches_assoc_type_binding_avoiding(
@@ -1891,15 +1881,83 @@ impl<'db> PredicateListId<'db> {
                     if predicate_is_concrete(db, trait_inst) {
                         continue;
                     }
-                    if all_predicates.insert(trait_inst) {
-                        worklist.push(trait_inst);
-                    }
+                    work.derive(db, idx, trait_inst);
                 }
             }
         }
 
-        Self::new(db, all_predicates.into_iter().collect::<Vec<_>>())
+        Self::new(db, work.predicates.into_iter().collect::<Vec<_>>())
     }
+}
+
+// Indices stay stable because the set is append-only. Compare only along
+// the derivation path so independent assumptions cannot prune one another.
+struct PredicateWorklist<'db> {
+    predicates: IndexSet<TraitInstId<'db>>,
+    parents: Vec<Option<usize>>,
+    pending: Vec<usize>,
+    embed_memo: FxHashMap<(TyId<'db>, TyId<'db>), bool>,
+}
+
+impl<'db> PredicateWorklist<'db> {
+    fn new(roots: &[TraitInstId<'db>]) -> Self {
+        let predicates: IndexSet<_> = roots.iter().copied().collect();
+        Self {
+            parents: vec![None; predicates.len()],
+            pending: (0..predicates.len()).collect(),
+            predicates,
+            embed_memo: FxHashMap::default(),
+        }
+    }
+
+    fn derive(&mut self, db: &'db dyn HirAnalysisDb, parent: usize, inst: TraitInstId<'db>) {
+        if self.predicates.contains(&inst) {
+            return;
+        }
+        let mut next = Some(parent);
+        while let Some(idx) = next {
+            let anc = self.predicates[idx];
+            // Equal arguments can carry new bindings. Only cut strict growth.
+            if anc.def(db) == inst.def(db)
+                && anc.args(db) != inst.args(db)
+                && anc
+                    .args(db)
+                    .iter()
+                    .zip(inst.args(db))
+                    .all(|(&a, &b)| ty_embeds(db, a, b, &mut self.embed_memo))
+            {
+                return;
+            }
+            next = self.parents[idx];
+        }
+        self.pending.push(self.predicates.len());
+        self.parents.push(Some(parent));
+        self.predicates.insert(inst);
+    }
+}
+
+// An application can embed a type in either child, or match another
+// application component by component. Other types are opaque leaves.
+fn ty_embeds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    small: TyId<'db>,
+    large: TyId<'db>,
+    memo: &mut FxHashMap<(TyId<'db>, TyId<'db>), bool>,
+) -> bool {
+    if small == large {
+        return true;
+    }
+    let TyData::TyApp(l, r) = large.data(db) else {
+        return false;
+    };
+    if let Some(&result) = memo.get(&(small, large)) {
+        return result;
+    }
+    let result = ty_embeds(db, small, *l, memo)
+        || ty_embeds(db, small, *r, memo)
+        || matches!(small.data(db), TyData::TyApp(a,b) if ty_embeds(db,*a,*l,memo) && ty_embeds(db,*b,*r,memo));
+    memo.insert((small, large), result);
+    result
 }
 
 // Normalizing implied bounds can resolve traits under assumptions that lead

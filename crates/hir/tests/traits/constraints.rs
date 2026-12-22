@@ -1911,3 +1911,51 @@ impl<T: Outer> Returns<u8> for Wrap<T> {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn constructor_growth_in_recursive_equality() {
+    let count = recursive_bound_count(
+        r#"
+struct Wrap<U> { value: U }
+trait R { type Out: R<Out = Wrap<Self>> }
+fn check<T: R<Out = Wrap<U>>, U>() {}
+"#,
+    );
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn constructor_growth_in_projected_bound_with_binding() {
+    let count = recursive_bound_count(
+        r#"
+struct Wrap<U> { value: U }
+trait R2<X> {
+    type Tag
+    type Out: R2<Wrap<X>, Tag = u8>
+}
+fn check<T: R2<U>, U>() {}
+"#,
+    );
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn constructor_growth_in_supertrait_cycle() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "super_cycle.fe".into(),
+        r#"
+struct Wrap<U> { value: U }
+trait Sup<X>: Sup<Wrap<X>> {}
+fn check<T: Sup<U>, U>() {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    assert_eq!(param_env(&db, ItemKind::Func(check)).list(&db).len(), 1);
+    assert!(
+        diagnostics_for(&db, top_mod)
+            .iter()
+            .any(|diag| diag.message == "cyclic trait bounds are not allowed")
+    );
+}
