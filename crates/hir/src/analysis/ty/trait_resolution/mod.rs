@@ -1805,13 +1805,12 @@ impl<'db> PredicateListId<'db> {
             // Recursive or pure-bound projection chains are resolved on demand
             // in the trait solver.
             let mut subject = pred.self_ty(db);
-            let mut blocked_traits = FxHashSet::default();
+            let mut blocked_edges = FxHashSet::default();
             while let TyData::AssocTy(assoc_ty) = subject.data(db) {
-                blocked_traits.insert(assoc_ty.trait_.def(db));
+                blocked_edges.insert((assoc_ty.trait_.def(db), assoc_ty.name));
                 subject = assoc_ty.trait_.self_ty(db);
             }
-            let subject_is_assoc_ty = !blocked_traits.is_empty();
-            blocked_traits.insert(hir_trait);
+            let subject_is_assoc_ty = !blocked_edges.is_empty();
 
             // Only share deeper equality searches. Roots need their own depth-1
             // bounds and explicit bindings can change the projected subject.
@@ -1853,14 +1852,20 @@ impl<'db> PredicateListId<'db> {
                     if subject_is_assoc_ty
                         && !explicitly_bound
                         && bound.assoc_type_bindings(db).is_empty()
-                        && (blocked_traits.contains(&bound.def(db))
-                            || !trait_reaches_assoc_type_binding_avoiding(
-                                db,
-                                bound.def(db),
-                                &blocked_traits,
-                            ))
                     {
-                        continue;
+                        let edge = (hir_trait, assoc_ty_name);
+                        if blocked_edges.contains(&edge) {
+                            continue;
+                        }
+                        let mut next_blocked = blocked_edges.clone();
+                        next_blocked.insert(edge);
+                        if !trait_reaches_assoc_type_binding_avoiding(
+                            db,
+                            bound.def(db),
+                            &next_blocked,
+                        ) {
+                            continue;
+                        }
                     }
                     let trait_inst = normalize_from_assumptions(
                         db,
@@ -2183,20 +2188,26 @@ fn trait_equality_depends_on_self<'db>(
     false
 }
 
-// An equality reachable only by returning to an ancestor cannot
-// justify expanding an unbound intermediate projection.
+// An equality reachable only by repeating an already-traversed
+// `(Trait, AssocTyName)` projection edge cannot justify expanding an unbound
+// intermediate projection.
 fn trait_reaches_assoc_type_binding_avoiding<'db>(
     db: &'db dyn HirAnalysisDb,
     start: crate::hir_def::Trait<'db>,
-    blocked_traits: &FxHashSet<crate::hir_def::Trait<'db>>,
+    blocked_edges: &FxHashSet<(crate::hir_def::Trait<'db>, IdentId<'db>)>,
 ) -> bool {
-    let mut visited = blocked_traits.clone();
+    let mut visited = FxHashSet::default();
     let mut stack = vec![start];
     while let Some(trait_) = stack.pop() {
         if !visited.insert(trait_) {
             continue;
         }
         for edge in trait_direct_expansion_edges(db, trait_) {
+            if let TyData::AssocTy(assoc_ty) = edge.self_ty(db).data(db)
+                && blocked_edges.contains(&(trait_, assoc_ty.name))
+            {
+                continue;
+            }
             if !edge.assoc_type_bindings(db).is_empty() {
                 return true;
             }
@@ -2211,31 +2222,25 @@ fn collect_ty_subtys<'db>(
     ty: TyId<'db>,
     out: &mut FxHashSet<TyId<'db>>,
 ) {
-    if !out.insert(ty) {
-        return;
+    struct SubtyCollector<'db, 'a> {
+        db: &'db dyn HirAnalysisDb,
+        out: &'a mut FxHashSet<TyId<'db>>,
     }
 
-    match ty.data(db) {
-        TyData::ConstTy(const_ty) => collect_ty_subtys(db, const_ty.ty(db), out),
-        TyData::AssocTy(assoc_ty) => {
-            for &arg in assoc_ty.trait_.args(db) {
-                collect_ty_subtys(db, arg, out);
+    impl<'db> TyVisitor<'db> for SubtyCollector<'db, '_> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.out.insert(ty) {
+                walk_ty(self, ty);
             }
         }
-        TyData::QualifiedTy(trait_inst) => {
-            for &arg in trait_inst.args(db) {
-                collect_ty_subtys(db, arg, out);
-            }
-            for &ty in trait_inst.assoc_type_bindings(db).values() {
-                collect_ty_subtys(db, ty, out);
-            }
-        }
-        TyData::TyApp(lhs, rhs) => {
-            collect_ty_subtys(db, *lhs, out);
-            collect_ty_subtys(db, *rhs, out);
-        }
-        _ => {}
     }
+
+    let mut collector = SubtyCollector { db, out };
+    ty.visit_with(&mut collector);
 }
 
 fn collect_predicate_subtys<'db>(

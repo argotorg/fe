@@ -1479,3 +1479,80 @@ trait SelfCaller: Mirror {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn inherited_assoc_type_bound_instantiates_owner_params_not_caller_params() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "inherited_assoc_bound_param_scope.fe".into(),
+        r#"
+trait Base<X> {
+    type Item
+}
+trait Derived<X>: Base<X> {}
+trait Owner<X> {
+    type Out: Derived<X>
+}
+
+fn f<X, T: Owner<u8>>(_ x: T::Out::Item) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn finite_nonrepeating_same_trait_projection_preserves_equality_transfer() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "finite_same_trait_projection_equality.fe".into(),
+        r#"
+trait Marker {
+    fn mark(self) -> u256
+}
+trait Sub {
+    type Elem: Marker
+}
+trait R<X> {
+    type A: R<Self>
+    type C: R<Self>
+    type Out: Sub<Elem = X>
+}
+
+fn use_ta<U, T: R<U>>(_ x: T::A) -> u256 {
+    x.mark()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn const_expr_self_dependency_does_not_leak_synthetic_self_into_assumptions() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "const_expr_self_dependency.fe".into(),
+        r#"
+trait Marker {
+    fn mark(self) -> u256
+}
+trait Sub {
+    type Elem: Marker
+}
+trait C {
+    const N: usize
+    type Out: Sub<Elem = [u8; Self::N]>
+}
+trait A {
+    type Inner: C
+}
+
+fn use_arr<T: A>(_ x: [u8; T::Inner::N]) -> u256 {
+    x.mark()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}

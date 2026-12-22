@@ -3124,20 +3124,27 @@ fn find_associated_type_in_mode<'db>(
             let trait_ = assoc_ty.trait_.def(db);
             let assoc_name = assoc_ty.name;
             if let Some(decl) = trait_.assoc_ty(db, assoc_name) {
-                // Bounds like `type Assoc: Encode<Self>` are lowered in the
-                // owner trait's `Self` environment.
-                let owner_self = cx.materialize(assoc_ty.trait_.self_ty(db));
+                // Lower bounds in the owner trait's declaration scope so
+                // generic parameters like `X` in `type Out: Derived<X>` bind
+                // to the trait's parameters rather than caller parameters of
+                // the same name, then instantiate with `assoc_ty.trait_.args`.
+                let formal_trait = TraitInstId::new_simple(db, trait_, trait_.params(db).to_vec());
+                let formal_assoc_ty =
+                    cx.materialize(TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_name));
+                let formal_self = cx.materialize(formal_trait.self_ty(db));
+                let decl_scope = trait_.scope();
+                let decl_assumptions = PredicateListId::empty_list(db);
                 for bound in &decl.bounds {
                     let TypeBound::Trait(trait_ref, _) = *bound else {
                         continue;
                     };
 
                     let inst = match cx.lower_trait_ref(
-                        lhs_ty,
+                        formal_assoc_ty,
                         trait_ref,
-                        scope,
-                        assumptions,
-                        Some(owner_self),
+                        decl_scope,
+                        decl_assumptions,
+                        Some(formal_self),
                     ) {
                         Ok(inst) => inst,
                         Err(TraitRefLowerError::Cycle) => {
@@ -3152,6 +3159,8 @@ fn find_associated_type_in_mode<'db>(
                     };
 
                     if let Some(inst) = cx.try_extract::<TraitInstId<'db>>(inst) {
+                        let inst = Binder::bind(trait_.into(), inst)
+                            .instantiate(db, assoc_ty.trait_.args(db));
                         for &bound_inst in PredicateListId::new(db, vec![inst])
                             .extend_supertraits_only(db)
                             .list(db)
