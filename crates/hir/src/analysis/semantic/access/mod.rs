@@ -2101,48 +2101,6 @@ impl DiagnosticVoucher for ReachedConstEvalFailure<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_db::{HirAnalysisTestDb, find_func};
-
-    #[test]
-    fn cold_executable_flow_for_recursive_projection() {
-        let mut db = HirAnalysisTestDb::default();
-        let file = db.new_stand_alone(
-            "recursive_projection.fe".into(),
-            r#"fn projected() -> mut u32 uses (x: mut u32) {
-    yield mut x
-    helper()
-}
-fn update(_ x: mut u32) { x = 1 }
-fn helper() uses (x: mut u32) {
-    update(mut projected())
-}"#,
-        );
-        let (module, _) = db.top_mod(file);
-        let owner = BodyOwner::Func(find_func(&db, module, "projected"), None);
-        // Use the effect bindings from the recursive call, which can give
-        // projected a different query key from its identity instance.
-        let helper = BodyOwner::Func(find_func(&db, module, "helper"), None);
-        let helper = SemanticInstance::new(&db, identity_semantic_instance_key(&db, helper));
-        let callee = helper
-            .callees(&db)
-            .iter()
-            .find(|callee| callee.key.owner(&db) == owner)
-            .unwrap();
-        let projected = SemanticInstance::new(&db, callee.key);
-
-        // Query flow before diagnostics can populate the return summaries.
-        let flow = semantic_executable_control_flow(&db, projected).unwrap();
-        assert!(
-            flow.0
-                .iter()
-                .any(|block| matches!(block, ExecutableBlock::Diverges(_)))
-        );
-    }
-}
-
 /// Returns the first compile-time destructor diagnostic for an instance whose
 /// `DropElaboration` still contains non-trivial destruction parts.
 pub(crate) fn first_non_trivial_drop_diag<'db>(
@@ -2199,4 +2157,46 @@ pub(crate) fn first_non_trivial_drop_diag<'db>(
             },
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    #[test]
+    fn cold_executable_flow_for_recursive_projection() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "recursive_projection.fe".into(),
+            r#"fn projected() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    helper()
+}
+fn update(_ x: mut u32) { x = 1 }
+fn helper() uses (x: mut u32) {
+    update(mut projected())
+}"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let owner = BodyOwner::Func(find_func(&db, module, "projected"), None);
+        // Use the effect bindings from the recursive call, which can give
+        // projected a different query key from its identity instance.
+        let helper = BodyOwner::Func(find_func(&db, module, "helper"), None);
+        let helper = SemanticInstance::new(&db, identity_semantic_instance_key(&db, helper));
+        let callee = helper
+            .callees(&db)
+            .iter()
+            .find(|callee| callee.key.owner(&db) == owner)
+            .unwrap();
+        let projected = SemanticInstance::new(&db, callee.key);
+
+        // Query flow before diagnostics can populate the return summaries.
+        let flow = semantic_executable_control_flow(&db, projected).unwrap();
+        assert!(
+            flow.0
+                .iter()
+                .any(|block| matches!(block, ExecutableBlock::Diverges(_)))
+        );
+    }
 }
