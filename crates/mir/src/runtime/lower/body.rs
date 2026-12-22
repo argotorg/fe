@@ -4368,16 +4368,8 @@ impl<'db> RmirEmitter<'db> {
         func: Func<'db>,
         args: &[NOperand],
     ) -> Option<RLocalId> {
-        let path = match (
-            runtime_builtin_func_kind(self.db, func)?,
-            self.target() == Target::Evm,
-        ) {
-            (RuntimeBuiltinFuncKind::Keccak256, false) => "core::hash::keccak_raw",
-            (RuntimeBuiltinFuncKind::IntrinsicKeccak256, false) => "core::hash::keccak_packed",
-            (RuntimeBuiltinFuncKind::IntrinsicKeccakWords, false) => "core::hash::keccak_words",
-            (RuntimeBuiltinFuncKind::Sha256Compress, true) => "core::hash::sha256_compress_routine",
-            _ => return None,
-        };
+        let path = runtime_builtin_func_kind(self.db, func)?
+            .hash_routine_path(self.target() == Target::Evm)?;
         let routine = resolve_lib_func_path(self.db, func.scope(), path)
             .unwrap_or_else(|| panic!("missing {path}"));
         let env = RuntimeTypeEnv::for_semantic(self.db, semantic);

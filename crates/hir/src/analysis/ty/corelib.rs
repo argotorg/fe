@@ -278,6 +278,17 @@ define_runtime_intrinsics! {
 }
 
 impl RuntimeBuiltinFuncKind {
+    /// The Fe routine substituted for this builtin during runtime lowering.
+    pub fn hash_routine_path(self, evm: bool) -> Option<&'static str> {
+        match (self, evm) {
+            (Self::Keccak256, false) => Some("core::hash::keccak_raw"),
+            (Self::IntrinsicKeccak256, false) => Some("core::hash::keccak_packed"),
+            (Self::IntrinsicKeccakWords, false) => Some("core::hash::keccak_words"),
+            (Self::Sha256Compress, true) => Some("core::hash::sha256_compress_routine"),
+            _ => None,
+        }
+    }
+
     /// Whether this is a panic with a payload value: `panic_with_value`, or
     /// `panic_unwrap_err`, which `Result::unwrap` panics with. Both revert
     /// with the payload's encoding and behave alike everywhere, except for

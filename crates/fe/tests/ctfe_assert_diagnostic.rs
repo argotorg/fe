@@ -678,12 +678,41 @@ pub contract C uses (storage: mut RawStorage) {{
         Some("lane set forbidden"),
     );
 
+    const FINISH_ON_DROP: &str = r#"use core::ops::Drop
+
+struct Finish { value: u256 }
+
+impl Drop for Finish {
+    fn drop(own self) {
+        std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)
+    }
+}
+
+fn finish_then_panic() -> ! {
+    core::mem::drop(Finish { value: 1 })
+    core::panic()
+}"#;
+
     for (name, function, call, writes_back) in [
         (
             "abort_arg",
             "fn abort(_ x: mut u32) -> ! { core::panic() }",
             "abort(mut counters[key])",
             false,
+        ),
+        (
+            "drop_finish_arg",
+            &format!("{FINISH_ON_DROP}\nfn abort(_ x: mut u32) -> ! {{ finish_then_panic() }}"),
+            "abort(mut counters[key])",
+            true,
+        ),
+        (
+            "drop_finish_effect",
+            &format!(
+                "{FINISH_ON_DROP}\nfn abort() -> ! uses (x: mut u32) {{ finish_then_panic() }}"
+            ),
+            "with (mut counters[key]) { abort() }",
+            true,
         ),
         (
             "finish_arg",
