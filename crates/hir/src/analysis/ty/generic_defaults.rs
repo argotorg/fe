@@ -715,9 +715,7 @@ impl<'db> Visitor<'db> for ClosedFamilyDefaultVisitor<'db> {
             return;
         }
         let self_ident = IdentId::make_self_ty(self.db);
-        if path.ident(self.db).to_opt() == Some(self_ident)
-            || path.root_ident(self.db) == Some(self_ident)
-        {
+        if path.root_ident(self.db) == Some(self_ident) {
             self.open = true;
             return;
         }
@@ -778,9 +776,7 @@ fn trait_param_mentions_self<'db>(
                 return;
             }
             let self_ident = IdentId::make_self_ty(self.db);
-            if path.ident(self.db).to_opt() == Some(self_ident)
-                || path.root_ident(self.db) == Some(self_ident)
-            {
+            if path.root_ident(self.db) == Some(self_ident) {
                 self.found = true;
                 return;
             }
@@ -908,12 +904,14 @@ impl<'db> Visitor<'db> for CycleVisitor<'db> {
 
 fn mentions_trait_self<'db>(
     db: &'db dyn HirAnalysisDb,
-    trait_scope: ScopeId<'db>,
+    trait_: Trait<'db>,
+    param_idx: usize,
     ty: TyId<'db>,
 ) -> bool {
     struct SelfFinder<'db> {
         db: &'db dyn HirAnalysisDb,
-        trait_scope: ScopeId<'db>,
+        trait_: Trait<'db>,
+        param_idx: usize,
         found: bool,
     }
 
@@ -923,8 +921,29 @@ fn mentions_trait_self<'db>(
         }
 
         fn visit_param(&mut self, param: &TyParam<'db>) {
-            if param.owner == self.trait_scope && param.idx == 0 {
+            if param.owner == self.trait_.scope() && param.idx == 0 {
                 self.found = true;
+            }
+        }
+
+        fn visit_const_ty(&mut self, value: &ConstTyId<'db>) {
+            walk_const_ty(self, value);
+            // Identity captures have no substitution values for walk_const_ty to visit.
+            if !self.found
+                && let ConstTyData::UnEvaluated {
+                    body,
+                    capture: ConstCaptureEnv::Identity(domain),
+                    ..
+                } = value.data(self.db)
+                && domain.owner() == GenericParamOwner::Trait(self.trait_)
+            {
+                self.found = const_body_mentions_trait_self(
+                    self.db,
+                    self.trait_,
+                    self.param_idx,
+                    *body,
+                    value.ty(self.db),
+                );
             }
         }
 
@@ -936,7 +955,8 @@ fn mentions_trait_self<'db>(
 
     let mut finder = SelfFinder {
         db,
-        trait_scope,
+        trait_,
+        param_idx,
         found: false,
     };
     ty.visit_with(&mut finder);
@@ -951,76 +971,84 @@ fn trait_default_semantically_mentions_self<'db>(
     let owner = GenericParamOwner::Trait(trait_);
     match generic_default(db, owner, param_idx) {
         Ok(Some(GenericDefault::Type { ty, formed_types })) => {
-            mentions_trait_self(db, trait_.scope(), *ty.skip_binder())
+            mentions_trait_self(db, trait_, param_idx, *ty.skip_binder())
                 || formed_types
                     .skip_binder()
                     .iter()
-                    .any(|&t| mentions_trait_self(db, trait_.scope(), t))
+                    .any(|&t| mentions_trait_self(db, trait_, param_idx, t))
         }
         Ok(Some(GenericDefault::Const { value, expected })) => {
-            if mentions_trait_self(db, trait_.scope(), *expected.skip_binder()) {
+            if mentions_trait_self(db, trait_, param_idx, *expected.skip_binder()) {
                 return true;
             }
-            if let Partial::Present(crate::hir_def::Expr::Path(path)) =
-                value.expr(db).data(db, *value)
-                && let Some(path) = path.to_opt()
-            {
-                let assumptions = super::const_ty::assumptions_for_body(db, *value);
-                if let Ok(resolved) = crate::analysis::name_resolution::path_resolver::resolve_path(
-                    db,
-                    path,
-                    value.scope(),
-                    assumptions,
-                    true,
-                ) {
-                    return match resolved {
-                        crate::analysis::name_resolution::path_resolver::PathRes::TraitConst(
-                            recv_ty,
-                            inst,
-                            _,
-                        ) => {
-                            mentions_trait_self(db, trait_.scope(), recv_ty)
-                                || inst
-                                    .args(db)
-                                    .iter()
-                                    .any(|&arg| mentions_trait_self(db, trait_.scope(), arg))
-                                || inst
-                                    .assoc_type_bindings(db)
-                                    .values()
-                                    .any(|&ty| mentions_trait_self(db, trait_.scope(), ty))
-                        }
-                        crate::analysis::name_resolution::path_resolver::PathRes::InherentConst(
-                            recv_ty,
-                            _,
-                            _,
-                        ) => mentions_trait_self(db, trait_.scope(), recv_ty),
-                        crate::analysis::name_resolution::path_resolver::PathRes::Ty(ty)
-                        | crate::analysis::name_resolution::path_resolver::PathRes::TyAlias(
-                            _,
-                            ty,
-                            _,
-                        ) => mentions_trait_self(db, trait_.scope(), ty),
-                        _ => false,
-                    };
-                }
-                return false;
-            }
-            if param_idx == 0 {
-                return false;
-            }
-            let Some(deps) =
-                const_body_parameter_dependencies(db, *value, *expected.skip_binder(), owner, None)
-            else {
-                return false;
-            };
-            let self_key = param_schema(db, owner, ParamBasis::Full)
-                .keys(db)
-                .first()
-                .copied();
-            self_key.is_some_and(|key| deps.contains(&key))
+            const_body_mentions_trait_self(db, trait_, param_idx, *value, *expected.skip_binder())
         }
         Ok(None) | Err(_) => true,
     }
+}
+
+// Resolve simple paths directly so self-referential defaults do not trigger
+// body inference while their family arguments are still being completed.
+fn const_body_mentions_trait_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    param_idx: usize,
+    value: Body<'db>,
+    expected: TyId<'db>,
+) -> bool {
+    let owner = GenericParamOwner::Trait(trait_);
+    if let Partial::Present(crate::hir_def::Expr::Path(path)) = value.expr(db).data(db, value)
+        && let Some(path) = path.to_opt()
+    {
+        let assumptions = super::const_ty::assumptions_for_body(db, value);
+        if let Ok(resolved) = crate::analysis::name_resolution::path_resolver::resolve_path(
+            db,
+            path,
+            value.scope(),
+            assumptions,
+            true,
+        ) {
+            return match resolved {
+                crate::analysis::name_resolution::path_resolver::PathRes::TraitConst(
+                    recv_ty,
+                    inst,
+                    _,
+                ) => {
+                    mentions_trait_self(db, trait_, param_idx, recv_ty)
+                        || inst
+                            .args(db)
+                            .iter()
+                            .any(|&arg| mentions_trait_self(db, trait_, param_idx, arg))
+                        || inst
+                            .assoc_type_bindings(db)
+                            .values()
+                            .any(|&ty| mentions_trait_self(db, trait_, param_idx, ty))
+                }
+                crate::analysis::name_resolution::path_resolver::PathRes::InherentConst(
+                    recv_ty,
+                    _,
+                    _,
+                ) => mentions_trait_self(db, trait_, param_idx, recv_ty),
+                crate::analysis::name_resolution::path_resolver::PathRes::Ty(ty)
+                | crate::analysis::name_resolution::path_resolver::PathRes::TyAlias(_, ty, _) => {
+                    mentions_trait_self(db, trait_, param_idx, ty)
+                }
+                _ => false,
+            };
+        }
+        return false;
+    }
+    if param_idx == 0 {
+        return false;
+    }
+    let Some(deps) = const_body_parameter_dependencies(db, value, expected, owner, None) else {
+        return false;
+    };
+    let self_key = param_schema(db, owner, ParamBasis::Full)
+        .keys(db)
+        .first()
+        .copied();
+    self_key.is_some_and(|key| deps.contains(&key))
 }
 
 fn trait_default_is_closed_and_self_free<'db>(
@@ -1977,6 +2005,57 @@ fn use_generic<T, X: Tr<T>>() where T: HasLen<X> {}
             !trait_default_is_closed_and_self_free(&db, tr, 1),
             "const default T::LEN under T: HasLen<Self> depends on Self"
         );
+        db.assert_no_diags(module);
+    }
+
+    #[test]
+    fn array_default_selecting_assoc_const_through_self_bound_is_not_self_free() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("array_default_self_bound_assoc_const.fe"),
+            r#"
+trait HasLen<S> {
+    const LEN: usize
+}
+struct Four {}
+impl<S> HasLen<S> for Four {
+    const LEN: usize = 4
+}
+trait Tr<T: HasLen<Self>, A = [u8; T::LEN]> {}
+
+fn use_concrete<X: Tr<Four>>() {}
+fn use_generic<T, X: Tr<T>>() where T: HasLen<X> {}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let tr = module
+            .all_traits(&db)
+            .iter()
+            .copied()
+            .find(|tr| tr.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Tr"))
+            .expect("Tr trait");
+        assert!(
+            !trait_default_is_closed_and_self_free(&db, tr, 1),
+            "array length T::LEN under T: HasLen<Self> depends on Self"
+        );
+        db.assert_no_diags(module);
+    }
+
+    #[test]
+    fn qualified_trait_self_default_is_closed() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("qualified_trait_self_default.fe"),
+            r#"
+trait Base {}
+trait Outer<P: * -> Constraint = trait Base::Self> {}
+struct Fam<P: * -> Constraint> {}
+fn same(x: Fam<trait Outer>) -> Fam<trait Outer<trait Base>> {
+    x
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
         db.assert_no_diags(module);
     }
 
