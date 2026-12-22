@@ -1746,3 +1746,37 @@ trait Owner<X: Id> {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn parameter_keeps_repeated_projection_equality_from_supertrait() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "supertrait_equality.fe".into(),
+        r#"
+trait Base { type Elem }
+trait R: Base<Elem = Self::Next::Next> { type Next: R }
+fn f<T: R>(x: <T as Base>::Elem) -> T::Next::Next { x }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn implied_effect_row_normalizes_qualified_receiver() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "qualified_row.fe".into(),
+        r#"
+trait HasRow { uses E }
+trait Mid<X> { type Out: HasRow }
+trait Outer {
+    type Key
+    type Inner: Mid<Self::Key>
+}
+fn check<T: Outer<Key = u8>>() uses (<T::Inner as Mid<T::Key>>::Out::E) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}

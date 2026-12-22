@@ -701,6 +701,7 @@ pub(crate) fn resolve_assoc_item_path<'db>(
                 if matches!(resolved.selected().origin(db), ImplementorOrigin::Assumption)
         ) {
             let norm_assumptions = check_assumptions.extend_all_bounds(db);
+            let norm_self_ty = normalize_ty(db, self_ty, scope, norm_assumptions);
             let owner_trait = assoc_ty.trait_.def(db);
             candidates.extend(
                 assoc_type_implied_supertrait_bounds(db, owner_trait, assoc_ty.name)
@@ -712,7 +713,7 @@ pub(crate) fn resolve_assoc_item_path<'db>(
                             .instantiate(db, assoc_ty.trait_.args(db));
                         normalize_from_assumptions(db, bound_inst, scope, norm_assumptions)
                     })
-                    .filter(|inst| inst.self_ty(db) == self_ty)
+                    .filter(|inst| inst.self_ty(db) == self_ty || inst.self_ty(db) == norm_self_ty)
                     .filter_map(|inst| {
                         Some((canonical_row_inst(db, inst), item(inst.def(db), name)?))
                     }),
