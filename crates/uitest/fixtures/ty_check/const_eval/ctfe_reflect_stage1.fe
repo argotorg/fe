@@ -60,6 +60,8 @@ const KIND_STRUCT: TypeKind uses (Reflect) = via_named_cap(Pair)
 const KIND_ENUM: TypeKind uses (Reflect) = kind_of(Signal)
 
 const CHECK_ALL: bool uses (Reflect) = {
+    core::assert(K == TypeKind::Struct)
+    core::assert(copy_types(u8, Leaf))
     core::assert(EQ_SAME)
     core::assert(!EQ_DIFF)
     core::assert(EQ_COMPUTED)
@@ -92,4 +94,24 @@ pub fn runtime_read_reflect_consts() -> (bool, usize, TypeKind, SizedBuf) {
         KIND_STRUCT,
         SizedBuf { buf: [7] },
     )
+}
+
+struct Phantom<T> {}
+struct R<T> {
+    next: *Phantom<R<[T; 1]>>,
+}
+
+const K: TypeKind uses (Reflect) = kind_of(R<u8>)
+
+fn deferred<const N: usize>(_ bytes: [u8; N + SIZE_U8]) {}
+
+fn dup<T: Copy>(_ x: T) -> (T, T) {
+    (x, x)
+}
+
+fn copy_types(_ t: Type, _ ctor: Type<* -> *>) -> bool uses (Reflect) {
+    let pair = dup(t)
+    let _ = dup(ctor)
+    let arrays = dup([t, t])
+    type_eq(pair.0, pair.1) && type_eq(arrays.0[0], arrays.1[0])
 }

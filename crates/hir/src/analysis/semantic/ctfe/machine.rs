@@ -2744,6 +2744,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
             visited: FxHashSet<TyId<'db>>,
+            expanded: FxHashSet<crate::analysis::ty::adt_def::AdtDef<'db>>,
         }
         impl<'db> TyVisitor<'db> for IngotCollector<'db, '_> {
             fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -2763,7 +2764,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) {
                     let args = ty.generic_args(self.db);
-                    if args.len() == adt.params(self.db).len() {
+                    // walk_ty visits every argument. Expand the field template only once,
+                    // since recursive applications can grow their arguments indefinitely.
+                    if args.len() == adt.params(self.db).len() && self.expanded.insert(*adt) {
                         let scope = adt.scope(self.db);
                         let empty = PredicateListId::empty_list(self.db);
                         for variant_fields in adt.fields(self.db) {
@@ -2786,6 +2789,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: self.db,
             ingots: &mut self.reflected_ingots,
             visited: FxHashSet::default(),
+            expanded: FxHashSet::default(),
         };
         ty.visit_with(&mut collector);
     }
