@@ -6337,6 +6337,13 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
 
+            BodyDiag::ConstItemMutableEffect(primary) => primary_diag(
+                severity,
+                "mutable effect in a `const` item",
+                "compile-time root effects cannot be requested mutably",
+                primary.resolve(db),
+                error_code,
+            ),
             BodyDiag::ConstFnEffectsNotAllowed(primary) => primary_diag(
                 severity,
                 "unsupported effects in a `const fn`",

@@ -2102,7 +2102,7 @@ impl<'db> TyChecker<'db> {
                         .into(),
                 });
             } else if effect.mode == ModeMarker::Mut {
-                self.push_diag(BodyDiag::ConstFnEffectsNotAllowed(
+                self.push_diag(BodyDiag::ConstItemMutableEffect(
                     EffectParamOwner::Const(const_)
                         .effect_param_ty_span(self.db, idx)
                         .into(),

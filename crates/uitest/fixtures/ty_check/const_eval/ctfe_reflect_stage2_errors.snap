@@ -114,8 +114,8 @@ error[8-0036]: missing effect `Reflect` required by `field_type`
    = only the compile-time root can provide `Reflect`
    = request it on this constant with `uses (Reflect)` before `=`
 
-error[8-0055]: unsupported effects in a `const fn`
+error[8-0166]: mutable effect in a `const` item
    ┌─ ctfe_reflect_stage2_errors.fe:18:35
    │
 18 │ const BAD_MUT: usize uses (r: mut Reflect) = r.size_of(u256)
-   │                                   ^^^^^^^ a `const fn` may only use memory-backed effect providers
+   │                                   ^^^^^^^ compile-time root effects cannot be requested mutably
