@@ -2401,3 +2401,92 @@ trait Owner: Step {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn const_rotation_transfers_all_array_bounds() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "const_rotation.fe".into(),
+        r#"
+trait Marker { fn mark(self) -> u256 }
+trait Sub { type Elem: Marker }
+trait R<X, const A: usize, const B: usize, const C: usize> {
+    type Next: R<X, B, C, A, Next = Self>
+    type Out: Sub<Elem = [X; A]>
+}
+fn check<X, T: R<X, 1, 2, 3, Next = T>>(_ x: [X; 3]) -> u256 { x.mark() }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn synthetic_receiver_bounds_growing_supertrait_consequences() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "synthetic_cycle.fe".into(),
+        r#"
+struct Wrap<X, Y> { x: X, y: Y }
+trait Step { type Next: Step }
+trait Root { type Via }
+trait R<X, Y: Step>: R<Wrap<X, Y::Next::Next>, Y, Tag = u8> { type Tag }
+fn check<T: Root, U: Step>() where T::Via: R<U::Next::Next, U> {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    let _ = param_env(&db, ItemKind::Func(check));
+    assert!(
+        diagnostics_for(&db, top_mod)
+            .iter()
+            .any(|diag| diag.message == "cyclic trait bounds are not allowed")
+    );
+}
+
+#[test]
+fn const_shift_transfers_final_array_bound() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "const_shift.fe".into(),
+        r#"
+trait Marker { fn mark(self) -> u256 }
+trait Sub { type Elem: Marker }
+trait R<X, const A: usize, const B: usize> {
+    type Next: R<X, B, 0, Next = Self>
+    type Out: Sub<Elem = [X; A]>
+}
+fn check<X, T: R<X, 1, 2, Next = T>>(_ x: [X; 0]) -> u256 { x.mark() }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn decreasing_and_rotating_const_growth_is_bounded() {
+    for (params, next, initial) in [
+        ("const N: usize", "{N - 1}", "100"),
+        ("const A: usize, const B: usize", "B, {A + 1}", "1, 2"),
+    ] {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "const_growth.fe".into(),
+            &r#"
+trait Step { type Next: Step }
+trait R<PARAMS>: Step {
+    type Tag
+    type Out: R<NEXT, Out = Self, Tag = Self::Next::Next>
+}
+fn check<T: R<INITIAL, Out = T>>() {}
+"#
+            .replace("PARAMS", params)
+            .replace("NEXT", next)
+            .replace("INITIAL", initial),
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let check = top_mod.all_funcs(&db)[0];
+        let env = param_env(&db, ItemKind::Func(check));
+        assert_eq!(env.list(&db).len(), 5, "{next}");
+    }
+}

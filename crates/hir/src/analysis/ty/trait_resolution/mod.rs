@@ -1940,7 +1940,7 @@ struct PredicateWorklist<'db> {
     pending_zero: Vec<usize>,
     pending_one: Vec<usize>,
     pending_exits: Vec<usize>,
-    embed_memo: FxHashMap<(TyId<'db>, TyId<'db>), bool>,
+    embed_memo: EmbedMemo<'db>,
 }
 
 impl<'db> PredicateWorklist<'db> {
@@ -1994,14 +1994,28 @@ impl<'db> PredicateWorklist<'db> {
                 continue;
             }
             let grows = if anc.args(db) != inst.args(db) {
-                args_embed(db, anc.args(db), inst.args(db), &mut self.embed_memo)
+                let small = anc.args(db);
+                let large = inst.args(db);
+                args_embed(
+                    db,
+                    small,
+                    large,
+                    introduces_const(db, small, large),
+                    &mut self.embed_memo,
+                )
             } else {
                 // Adding a binding alone does not grow an existing type.
                 let mut changed = false;
                 let embeds = anc.assoc_type_bindings(db).iter().all(|(key, &a)| {
                     inst.assoc_type_bindings(db).get(key).is_some_and(|&b| {
                         changed |= a != b;
-                        ty_embeds(db, a, b, &mut self.embed_memo)
+                        ty_embeds(
+                            db,
+                            a,
+                            b,
+                            introduces_const(db, &[a], &[b]),
+                            &mut self.embed_memo,
+                        )
                     })
                 });
                 embeds && changed
@@ -2040,59 +2054,80 @@ impl<'db> PredicateWorklist<'db> {
     }
 }
 
+type EmbedMemo<'db> = FxHashMap<(TyId<'db>, TyId<'db>, bool), bool>;
+
+// Compare the entire argument list so a rotation of existing constants
+// stays exact, while an unbounded sequence of new values counts as growth.
+fn introduces_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    small: &[TyId<'db>],
+    large: &[TyId<'db>],
+) -> bool {
+    let subtys = |args: &[TyId<'db>]| {
+        let mut types = FxHashSet::default();
+        for &arg in args {
+            collect_ty_subtys(db, arg, &mut types);
+        }
+        types
+    };
+    let mut constants = subtys(large);
+    constants.retain(|ty| matches!(ty.data(db), TyData::ConstTy(_)));
+    !constants.is_empty() && !constants.is_subset(&subtys(small))
+}
+
 fn args_embed<'db>(
     db: &'db dyn HirAnalysisDb,
     small: &[TyId<'db>],
     large: &[TyId<'db>],
-    memo: &mut FxHashMap<(TyId<'db>, TyId<'db>), bool>,
+    allow_const_wildcard: bool,
+    memo: &mut EmbedMemo<'db>,
 ) -> bool {
     small.len() == large.len()
         && small
             .iter()
             .zip(large)
-            .all(|(&a, &b)| ty_embeds(db, a, b, memo))
+            .all(|(&a, &b)| ty_embeds(db, a, b, allow_const_wildcard, memo))
 }
 
 fn ty_embeds<'db>(
     db: &'db dyn HirAnalysisDb,
     small: TyId<'db>,
     large: TyId<'db>,
-    memo: &mut FxHashMap<(TyId<'db>, TyId<'db>), bool>,
+    allow_const_wildcard: bool,
+    memo: &mut EmbedMemo<'db>,
 ) -> bool {
-    if let Some(&result) = memo.get(&(small, large)) {
+    if let Some(&result) = memo.get(&(small, large, allow_const_wildcard)) {
         return result;
     }
     let result = small == large
         || match (small.data(db), large.data(db)) {
-            // Const values and expression captures can change indefinitely at
-            // the same position. Use one label for them in the growth test.
-            (TyData::ConstTy(_), TyData::ConstTy(_)) => true,
+            (TyData::ConstTy(_), TyData::ConstTy(_)) => allow_const_wildcard,
             (s, TyData::TyApp(l, r)) => {
-                ty_embeds(db, small, *l, memo)
-                    || ty_embeds(db, small, *r, memo)
-                    || matches!(s, TyData::TyApp(a, b) if ty_embeds(db, *a, *l, memo) && ty_embeds(db, *b, *r, memo))
+                ty_embeds(db, small, *l, allow_const_wildcard, memo)
+                    || ty_embeds(db, small, *r, allow_const_wildcard, memo)
+                    || matches!(s, TyData::TyApp(a, b) if ty_embeds(db, *a, *l, allow_const_wildcard, memo) && ty_embeds(db, *b, *r, allow_const_wildcard, memo))
             }
             (s, TyData::AssocTy(l)) => {
                 l.trait_
                     .args(db)
                     .iter()
-                    .any(|&b| ty_embeds(db, small, b, memo))
+                    .any(|&b| ty_embeds(db, small, b, allow_const_wildcard, memo))
                     || matches!(s, TyData::AssocTy(s) if s.name == l.name && s.mode == l.mode
                     && s.trait_.def(db) == l.trait_.def(db)
-                    && args_embed(db, s.trait_.args(db), l.trait_.args(db), memo))
+                    && args_embed(db, s.trait_.args(db), l.trait_.args(db), allow_const_wildcard, memo))
             }
             (s, TyData::QualifiedTy(l)) => {
                 let large_ref = l.trait_ref(db);
                 large_ref
                     .args(db)
                     .iter()
-                    .any(|&b| ty_embeds(db, small, b, memo))
+                    .any(|&b| ty_embeds(db, small, b, allow_const_wildcard, memo))
                     || matches!(s, TyData::QualifiedTy(s) if s.trait_ref(db).def(db) == large_ref.def(db)
-                    && args_embed(db, s.trait_ref(db).args(db), large_ref.args(db), memo))
+                    && args_embed(db, s.trait_ref(db).args(db), large_ref.args(db), allow_const_wildcard, memo))
             }
             _ => false,
         };
-    memo.insert((small, large), result);
+    memo.insert((small, large, allow_const_wildcard), result);
     result
 }
 
@@ -2357,12 +2392,9 @@ fn emit_binding_consequences<'db>(
     formal_self: TyId<'db>,
     emit: &mut impl FnMut(TraitInstId<'db>),
 ) {
-    let mut pending = vec![binding];
-    let mut visited = FxHashSet::default();
-    while let Some(inst) = pending.pop() {
-        if !visited.insert(inst) {
-            continue;
-        }
+    let mut work = PredicateWorklist::new(&[binding]);
+    while let Some(idx) = work.pop(Expansion::AllBounds) {
+        let inst = work.predicates[idx];
         let owner = inst.def(db);
         let evidence = PredicateListId::new(db, vec![inst]);
         for edge in trait_direct_expansion_edges(db, owner) {
@@ -2389,7 +2421,7 @@ fn emit_binding_consequences<'db>(
             if !collect_predicate_subtys(db, bound).contains(&formal_self) {
                 emit(bound);
             } else if !bound.assoc_type_bindings(db).is_empty() {
-                pending.push(bound);
+                work.derive(db, idx, bound);
             }
         }
     }
