@@ -55,7 +55,13 @@ module.exports = grammar({
   ],
 
   conflicts: $ => [
-    [$._expression, $.paren_type_root],
+    [$.path_type, $._expression, $._condition_atom_no_let, $._path],
+    [$.path_type, $._expression],
+    [$.path_type, $._expression, $._path],
+    [$.path_type, $._path],
+    [$.call_type],
+    [$._type, $.call_type],
+    [$._type, $._expression],
     [$._expression, $._condition_atom_no_let, $._path],
     [$._expression, $._condition_atom_no_let, $._path, $.path_segment],
     [$.where_clause],
@@ -66,11 +72,13 @@ module.exports = grammar({
     [$.tuple_type, $.tuple_expression],
     // Self type vs self path segment vs expression
     [$.self_type, $.path_segment],
+    [$.self_type, $._path, $.path_segment],
     [$.self_type, $._expression, $.path_segment],
     // `Fn(..)` callable shape vs a path in a where-clause bound
     [$.fn_shape, $.path_segment],
+    [$.fn_shape, $._path, $.path_segment],
     // `Step<ref> = ..` vs a generic type argument `Step<T>`, until the `=`
-    [$.assoc_type_generic_arg, $.path_segment],
+    [$.assoc_type_generic_arg, $._path, $.path_segment],
     // recv arm pattern
     [$.recv_arm_pattern],
     // _condition variants use the same terminals as expressions.
@@ -719,6 +727,9 @@ module.exports = grammar({
 
     _type: $ => choice(
       $.path_type,
+      $.call_type,
+      $.if_expression,
+      $.match_expression,
       $.trait_family_type,
       $.tuple_type,
       $.array_type,
@@ -747,10 +758,10 @@ module.exports = grammar({
       repeat1(seq('::', field('name', $._contextual_identifier))),
     )),
 
-    path_type: $ => prec.right(PREC.PATH + 5, seq(
-      $.path,
-      optional($.generic_arg_list),
-    )),
+    path_type: $ => choice(
+      prec.right(PREC.PATH + 5, seq($.path, optional($.generic_arg_list))),
+      seq($.scoped_path, optional($.generic_arg_list)),
+    ),
 
     tuple_type: $ => seq(
       '(',
@@ -767,7 +778,7 @@ module.exports = grammar({
     ),
 
     pointer_type: $ => seq(
-      '*',
+      choice('*', '**'),
       $._type,
     ),
 
@@ -1061,7 +1072,7 @@ module.exports = grammar({
       )),
     ),
 
-    paren_type_root: $ => seq('(', choice($._type, $.if_expression, $.match_expression, $.call_type), ')'),
+    paren_type_root: $ => seq('(', $._type, ')'),
 
     call_type: $ => seq($.path_type, $.call_arg_list, optional($.generic_arg_list)),
 

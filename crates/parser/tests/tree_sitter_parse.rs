@@ -948,6 +948,14 @@ fn tree_sitter_agrees_on_record_initializers_in_conditions() {
 fn tree_sitter_agrees_on_computed_type_receivers() {
     let mut parser = new_parser();
     for (expr, valid) in [
+        ("(lift()::First)::make()", true),
+        ("((lift(), A))::make()", true),
+        ("([lift()::First; 2])::make()", true),
+        ("(ref *lift())::make()", true),
+        (
+            "((if cond { A } else { B }, match x { _ => A }))::make()",
+            true,
+        ),
         ("lift<Choice>()::First", true),
         ("lift<Choice>()<u256>::make()", true),
         ("(lift<Choice>())::First", true),
