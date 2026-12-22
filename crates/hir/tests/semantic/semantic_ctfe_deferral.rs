@@ -2171,6 +2171,48 @@ fn runtime_reification_rejects_mismatched_scalar_and_array_element_types() {
 }
 
 #[test]
+fn wide_generic_graph_defers_and_executes_when_specialized() {
+    let mut source = String::new();
+    for i in 0..257 {
+        source.push_str(&format!(
+            "const fn add{i}(_ x: usize) -> usize {{ x + 1 }}\n"
+        ));
+    }
+    source.push_str("const fn wide<const N: usize>() -> usize {\n    var x = N\n");
+    for i in 0..257 {
+        source.push_str(&format!("    x = add{i}(x)\n"));
+    }
+    source.push_str("    x\n}\ntype Wide<const N: usize> = [u8; wide<N>()]\n");
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("wide.fe".into(), &source);
+    let (module, _) = db.top_mod(file);
+    db.assert_no_diags(module);
+    let owner = BodyOwner::Func(function(&db, module, "wide"), None);
+    let request =
+        const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
+    let config = CtfeConfig::default();
+    let description = describe_const_computation(&db, request, config)
+        .into_ready()
+        .unwrap();
+    assert!(matches!(description.repr(), ConstRepr::Deferred(saved) if *saved == request));
+
+    let ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+    let args = [TyId::new(
+        &db,
+        TyData::ConstTy(ConstTyId::integer(&db, ty, BigInt::from(7))),
+    )];
+    let concrete = specialize_const_computation(&db, request, owner.scope(), &args).unwrap();
+    let description = describe_const_computation(&db, concrete, config)
+        .into_ready()
+        .unwrap();
+    let result = force_const_description(&db, &description, config, SemOrigin::Body(owner))
+        .into_ready()
+        .unwrap();
+    assert_eq!(result.value(), int_const(&db, ty, BigInt::from(264)));
+}
+
+#[test]
 fn term_extraction_bounds_expanding_recursion() {
     const CHILD: &str = "FE_CTFE_EXTRACTION_CHILD";
     if var_os(CHILD).is_none() {

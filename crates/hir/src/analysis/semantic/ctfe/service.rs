@@ -359,17 +359,13 @@ fn admit_term_graph<'db>(
     let depth_limit = config.recursion_limit;
     let work_limit = config.step_limit.min(TERM_WORK_LIMIT);
     let origin = SemOrigin::Body(root.owner(db));
-    if depth_limit == 0 {
-        return Err(CtfeError::RecursionLimitExceeded { origin });
-    }
-    if work_limit == 0 {
-        return Err(CtfeError::StepLimitExceeded { origin });
+    if depth_limit == 0 || work_limit == 0 {
+        return Ok(false);
     }
     let mut pending = vec![(root, origin, 0)];
     let mut seen = FxHashSet::default();
     seen.insert(root);
     let mut admitted = true;
-    let mut limit = None;
     while let Some((key, origin, depth)) = pending.pop() {
         let owner = key.owner(db);
         if let BodyOwner::Func(func, mode) = owner {
@@ -441,10 +437,8 @@ fn admit_term_graph<'db>(
                     }
                     // Bound the queue too. Finish checking scheduled siblings
                     // so a definite rejection takes priority over a cutoff.
-                    if depth + 1 >= depth_limit {
-                        limit.get_or_insert(CtfeError::RecursionLimitExceeded { origin });
-                    } else if seen.len() >= work_limit {
-                        limit.get_or_insert(CtfeError::StepLimitExceeded { origin });
+                    if depth + 1 >= depth_limit || seen.len() >= work_limit {
+                        admitted = false;
                     } else {
                         seen.insert(child);
                         pending.push((child, origin, depth + 1));
@@ -461,9 +455,7 @@ fn admit_term_graph<'db>(
             );
         }
     }
-    // Concrete execution can still succeed or report its own fault.
-    // Blocked execution must not defer an unchecked generic call.
-    limit.map_or(Ok(admitted), Err)
+    Ok(admitted)
 }
 
 // Extraction is an optional description optimization. A bounded attempt falls
