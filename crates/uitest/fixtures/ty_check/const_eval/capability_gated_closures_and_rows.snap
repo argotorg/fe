@@ -1,18 +1,9 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/capability_gated_closures_and_rows.fe
 ---
-error[3-0023]: the expression cannot be evaluated at compile time
-    ┌─ capability_gated_closures_and_rows.fe:123:17
-    │
-123 │       let _: [u8; {
-    │ ╭─────────────────^
-124 │ │         let f = |x: usize| x
-125 │ │         f(1)
-126 │ │     }] = [0; 1]
-    │ ╰─────^ unsupported in const evaluation
-
 error[3-0024]: unsupported call in const context
     ┌─ capability_gated_closures_and_rows.fe:120:63
     │
@@ -33,11 +24,8 @@ error[3-0073]: compile-time destructor in `fn <closure>`
 114 │ │ )
     │ ╰─^ while evaluating this
 
-error[8-0031]: type annotation is needed
-    ┌─ capability_gated_closures_and_rows.fe:123:9
+error[8-0108]: closures cannot be used in constant contexts
+    ┌─ capability_gated_closures_and_rows.fe:124:17
     │
-123 │     let _: [u8; {
-    │         ^
-    │         │
-    │         type annotation is needed
-    │         consider giving `: [{integer}; 1]` here
+124 │         let f = |x: usize| x
+    │                 ^^^^^^^^^^^^ constant evaluation cannot evaluate a closure
