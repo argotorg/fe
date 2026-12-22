@@ -1754,7 +1754,9 @@ impl<'db> PredicateListId<'db> {
                     hir_trait.scope(),
                     evidence,
                 );
-                let Some(inst) = filter_recursive_projections(db, pred, inst) else {
+                let Some(inst) =
+                    filter_recursive_projections(db, pred, inst, Expansion::SupertraitsOnly)
+                else {
                     continue;
                 };
 
@@ -1787,7 +1789,8 @@ impl<'db> PredicateListId<'db> {
                     hir_trait.scope(),
                     evidence,
                 );
-                let Some(inst) = filter_recursive_projections(db, pred, inst) else {
+                let Some(inst) = filter_recursive_projections(db, pred, inst, Expansion::AllBounds)
+                else {
                     continue;
                 };
 
@@ -1880,7 +1883,8 @@ impl<'db> PredicateListId<'db> {
                     // would be a second candidate for every method of the impl.
                     // A bound still generic in an argument or a binding,
                     // `Reader: Read<T>`, is evidence no implementation gives.
-                    let Some(trait_inst) = filter_recursive_projections(db, pred, trait_inst)
+                    let Some(trait_inst) =
+                        filter_recursive_projections(db, pred, trait_inst, Expansion::AllBounds)
                     else {
                         continue;
                     };
@@ -2178,7 +2182,8 @@ fn emit_binding_consequences<'db>(
                 owner.scope(),
                 evidence,
             );
-            let Some(bound) = filter_recursive_projections(db, inst, bound) else {
+            let Some(bound) = filter_recursive_projections(db, inst, bound, Expansion::AllBounds)
+            else {
                 continue;
             };
             if predicate_is_concrete(db, bound) {
@@ -2381,12 +2386,18 @@ fn collect_ty_assoc_keys_checking_cycles<'db>(
     result
 }
 
+enum Expansion {
+    SupertraitsOnly,
+    AllBounds,
+}
+
 // Arguments identify the predicate, but each associated equality can
 // independently transfer bounds to its right-hand side.
 fn filter_recursive_projections<'db>(
     db: &'db dyn HirAnalysisDb,
     pred: TraitInstId<'db>,
     inst: TraitInstId<'db>,
+    expansion: Expansion,
 ) -> Option<TraitInstId<'db>> {
     if !predicate_has_recursive_assoc_projection(db, inst) {
         return Some(inst);
@@ -2407,9 +2418,12 @@ fn filter_recursive_projections<'db>(
     if inst.args(db).iter().any(|&ty| recursive(ty)) {
         return None;
     }
-    // A plain parameter has no projection from which to recover equalities
-    // on demand, including those inherited from supertraits.
-    if matches!(inst.self_ty(db).data(db), TyData::TyParam(_)) {
+    // Supertrait-only lookup never follows associated type bounds, so keep
+    // inherited equalities for on-demand normalization. Eager expansion can
+    // recover a pruned binding only from a projected receiver's declaration.
+    if matches!(expansion, Expansion::SupertraitsOnly)
+        || !matches!(inst.self_ty(db).data(db), TyData::AssocTy(_))
+    {
         return Some(inst);
     }
     let mut bindings = inst.assoc_type_bindings(db).clone();
@@ -3623,7 +3637,12 @@ fn probe<T: Mirror>() {}
         );
         assert!(!super::predicate_has_recursive_assoc_projection(&db, inst));
         assert_eq!(
-            super::filter_recursive_projections(&db, mirror_inst, inst),
+            super::filter_recursive_projections(
+                &db,
+                mirror_inst,
+                inst,
+                super::Expansion::AllBounds
+            ),
             Some(inst)
         );
     }

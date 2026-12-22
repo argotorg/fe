@@ -1780,3 +1780,36 @@ fn check<T: Outer<Key = u8>>() uses (<T::Inner as Mid<T::Key>>::Out::E) {}
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn projected_receiver_inherits_supertrait_equality_on_demand() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "projected_supertrait.fe".into(),
+        r#"
+trait Base { type Elem }
+trait R: Base<Elem = Self::Next::Next> { type Next: R }
+trait Outer { type Inner: R }
+fn f<T: Outer>(x: <T::Inner as Base>::Elem) -> T::Inner::Next::Next { x }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn applied_receiver_keeps_repeated_projection_equality() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "applied_receiver.fe".into(),
+        r#"
+struct Wrap<U> { value: U }
+trait Sub { type Elem }
+trait Step { type Next: Step }
+trait Root: Step { type Out: Sub<Elem = Self::Next::Next> }
+fn f<T: Root<Out = Wrap<U>>, U>(x: <Wrap<U> as Sub>::Elem) -> T::Next::Next { x }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
