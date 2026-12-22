@@ -2741,7 +2741,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, ()> {
         use crate::analysis::ty::trait_resolution::PredicateListId;
-        use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_ty};
+        use crate::analysis::ty::visitor::{TyVisitor, walk_ty};
         use rustc_hash::FxHashSet;
 
         use crate::analysis::ty::adt_def::AdtDef;
@@ -2754,21 +2754,38 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             large: TyId<'db>,
             memo: &mut EmbedMemo<'db>,
         ) -> bool {
+            // Revisit each pair once the next required subproblem is cached.
             if small == large {
                 return true;
             }
             if let Some(&result) = memo.get(&(small, large)) {
                 return result;
             }
-            let TyData::TyApp(head, arg) = large.data(db) else {
-                return false;
-            };
-            let result = ty_embeds(db, small, *head, memo)
-                || ty_embeds(db, small, *arg, memo)
-                || matches!(small.data(db), TyData::TyApp(h, a)
-                    if ty_embeds(db, *h, *head, memo) && ty_embeds(db, *a, *arg, memo));
-            memo.insert((small, large), result);
-            result
+            let mut pending = vec![(small, large)];
+            while let Some(&(s, l)) = pending.last() {
+                let result = if s == l {
+                    true
+                } else if let TyData::TyApp(head, arg) = *l.data(db) {
+                    macro_rules! embedded {
+                        ($left:expr, $right:expr) => {{
+                            let pair = ($left, $right);
+                            let Some(&value) = memo.get(&pair) else {
+                                pending.push(pair);
+                                continue;
+                            };
+                            value
+                        }};
+                    }
+                    embedded!(s, head)
+                        || embedded!(s, arg)
+                        || matches!(*s.data(db), TyData::TyApp(h, a) if embedded!(h, head) && embedded!(a, arg))
+                } else {
+                    false
+                };
+                memo.insert((s, l), result);
+                pending.pop();
+            }
+            memo[&(small, large)]
         }
 
         fn args_embed<'db>(
@@ -2787,7 +2804,28 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         // Active ADT depth, projection epoch, and type arguments.
         type ActiveAdtInst<'db> = (usize, usize, &'db [TyId<'db>]);
 
+        // Projections can grow forever across epochs. Bound the path independently
+        // of CTFE fuel because normalization still recursively folds field types.
+        const MAX_REFLECT_EVIDENCE_DEPTH: usize = 256;
+        enum CollectorAction<'db> {
+            EnterTy(TyId<'db>, usize),
+            ExpandAdt(TyId<'db>, usize),
+            Field(
+                AdtDef<'db>,
+                &'db [TyId<'db>],
+                crate::analysis::ty::binder::Binder<'db, TyId<'db>>,
+                usize,
+            ),
+            PopAdt(AdtDef<'db>),
+            FinishTy {
+                ty: TyId<'db>,
+                depth: usize,
+                previous: usize,
+            },
+        }
+        use CollectorAction::*;
         struct IngotCollector<'db, 'a> {
+            work: Vec<CollectorAction<'db>>,
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
             expanded_tys: FxHashSet<TyId<'db>>,
@@ -2804,7 +2842,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         impl IngotCollector<'_, '_> {
             fn charge_step(&mut self) -> bool {
                 *self.steps += 1;
-                if *self.steps > self.step_limit {
+                if *self.steps > self.step_limit
+                    || self.active_ty_depths.len() >= MAX_REFLECT_EVIDENCE_DEPTH
+                {
                     self.step_error = Some(CtfeError::StepLimitExceeded {
                         origin: self.origin,
                     });
@@ -2819,9 +2859,49 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
 
             fn visit_ty(&mut self, ty: TyId<'db>) {
-                if self.step_error.is_some() {
-                    return;
+                self.work.push(EnterTy(ty, self.projection_epoch));
+            }
+        }
+        impl<'db> IngotCollector<'db, '_> {
+            fn run(&mut self) {
+                while let Some(action) = self.work.pop() {
+                    match action {
+                        EnterTy(ty, epoch) => self.enter(ty, epoch),
+                        ExpandAdt(ty, epoch) => self.expand_adt(ty, epoch),
+                        Field(adt, args, field, epoch) => {
+                            let inst = normalize_ty(
+                                self.db,
+                                field.instantiate(self.db, args),
+                                adt.scope(self.db),
+                                PredicateListId::empty_list(self.db),
+                            );
+                            let projected = field.skip_binder().has_projection(self.db);
+                            self.work
+                                .push(EnterTy(inst, epoch + usize::from(projected)));
+                        }
+                        PopAdt(adt) => {
+                            self.active_adt_insts.get_mut(&adt).unwrap().pop();
+                        }
+                        FinishTy {
+                            ty,
+                            depth,
+                            previous,
+                        } => {
+                            self.active_ty_depths.remove(&ty);
+                            // Only a guard outside this subtree can disappear on a sibling path.
+                            let blocked = self.min_blocked_depth;
+                            self.min_blocked_depth = previous.min(blocked);
+                            if blocked >= depth {
+                                self.expanded_tys.insert(ty);
+                            }
+                        }
+                    }
+                    if self.step_error.is_some() {
+                        break;
+                    }
                 }
+            }
+            fn enter(&mut self, ty: TyId<'db>, epoch: usize) {
                 #[cfg(test)]
                 REFLECTION_VISITS.set(REFLECTION_VISITS.get() + 1);
                 if self.expanded_tys.contains(&ty) {
@@ -2837,29 +2917,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let depth = self.active_ty_depths.len();
                 self.active_ty_depths.insert(ty, depth);
                 let previous = std::mem::replace(&mut self.min_blocked_depth, usize::MAX);
-                self.expand(ty);
-                self.active_ty_depths.remove(&ty);
-                // Only a guard outside this subtree can disappear on a sibling path.
-                let blocked = self.min_blocked_depth;
-                self.min_blocked_depth = previous.min(blocked);
-                if blocked >= depth && self.step_error.is_none() {
-                    self.expanded_tys.insert(ty);
-                }
-            }
-        }
-
-        impl<'db> IngotCollector<'db, '_> {
-            fn expand(&mut self, ty: TyId<'db>) {
+                self.work.push(FinishTy {
+                    ty,
+                    depth,
+                    previous,
+                });
                 if let Some(ingot) = ty.ingot(self.db)
                     && !self.ingots.contains(&ingot)
                 {
                     self.ingots.push(ingot);
                 }
                 // Walk arguments before pushing this ADT, including on incomplete retries.
+                self.work.push(ExpandAdt(ty, epoch));
+                self.projection_epoch = epoch;
+                let start = self.work.len();
                 walk_ty(self, ty);
-                if self.step_error.is_some() {
-                    return;
-                }
+                self.work[start..].reverse();
+            }
+            fn expand_adt(&mut self, ty: TyId<'db>, projection_epoch: usize) {
                 let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) else {
                     return;
                 };
@@ -2871,7 +2946,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // intervening ADTs. Only compare ancestors since the last projection.
                 if let Some(active) = self.active_adt_insts.get(adt)
                     && let Some(&(depth, _, _)) = active.iter().find(|(_, epoch, ancestor)| {
-                        *epoch == self.projection_epoch
+                        *epoch == projection_epoch
                             && args_embed(self.db, ancestor, args, &mut self.embed_memo)
                     })
                 {
@@ -2883,34 +2958,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 self.active_adt_insts.entry(*adt).or_default().push((
                     self.active_ty_depths.len() - 1,
-                    self.projection_epoch,
+                    projection_epoch,
                     args,
                 ));
-                let scope = adt.scope(self.db);
-                let empty = PredicateListId::empty_list(self.db);
-                'variants: for variant_fields in adt.fields(self.db) {
-                    for field_ty in variant_fields.iter_types(self.db) {
-                        let inst = normalize_ty(
-                            self.db,
-                            field_ty.instantiate(self.db, args),
-                            scope,
-                            empty,
-                        );
-                        let prev_epoch = self.projection_epoch;
-                        if field_ty.skip_binder().has_projection(self.db) {
-                            self.projection_epoch += 1;
-                        }
-                        self.visit_ty(inst);
-                        self.projection_epoch = prev_epoch;
-                        if self.step_error.is_some() {
-                            break 'variants;
-                        }
+                self.work.push(PopAdt(*adt));
+                let start = self.work.len();
+                for fields in adt.fields(self.db) {
+                    for field in fields.iter_types(self.db) {
+                        self.work.push(Field(*adt, args, field, projection_epoch));
                     }
                 }
-                self.active_adt_insts.get_mut(adt).unwrap().pop();
+                self.work[start..].reverse();
             }
         }
         let mut collector = IngotCollector {
+            work: vec![EnterTy(ty, 0)],
             db: self.db,
             ingots: &mut self.reflected_ingots,
             expanded_tys: FxHashSet::default(),
@@ -2924,7 +2986,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             origin,
             step_error: None,
         };
-        ty.visit_with(&mut collector);
+        collector.run();
         if let Some(error) = collector.step_error {
             return Err(error.into());
         }
@@ -5211,6 +5273,10 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
             assert!(matches!(outcome, EvalOutcome::Ready(_)), "{outcome:?}");
             return;
         }
+        assert_step_limit(outcome);
+    }
+
+    fn assert_step_limit(outcome: EvalOutcome<'_, impl std::fmt::Debug>) {
         let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
             panic!("expected CTFE failure, got {outcome:?}");
         };
@@ -5221,6 +5287,61 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
             matches!(error, CtfeError::StepLimitExceeded { .. }),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn reflect_limits_unbounded_projection_growth() {
+        let source = r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl<T> Trait for Container<T> { type Output = Wrapper<Container<Container<T>>> }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<Container<u8>>)
+"#;
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("reflect_projection_evidence.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let const_ = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected K const item");
+        let report = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(const_),
+            GenericSubst::none(&db),
+            EvalProfile::Reflect,
+        );
+        assert_step_limit(report.outcome);
+    }
+
+    #[test]
+    fn reflect_records_fifty_projected_wrappers() {
+        use std::fmt::Write;
+        let mut source = String::from(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct Wrapper<T: Trait> { pub value: T::Output }
+struct A0 {}
+"#,
+        );
+        for i in 0..49 {
+            writeln!(
+                source,
+                "struct A{next} {{}}
+impl Trait for A{i} {{ type Output = Wrapper<A{next}> }}",
+                next = i + 1
+            )
+            .unwrap();
+        }
+        source.push_str(
+            "impl Trait for A49 { type Output = core::Option<u256> }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
+",
+        );
+        assert_projection_ingot_evidence(&source);
     }
 
     fn assert_projection_ingot_evidence(source: &str) {
