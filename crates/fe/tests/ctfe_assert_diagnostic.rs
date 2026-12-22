@@ -890,7 +890,30 @@ fn finish_then_panic() -> ! {
     core::panic()
 }"#;
 
+    const HALTING_SLIDE: &str = r#"fn projected() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)
+}"#;
+
     for (name, function, call, writes_back) in [
+        (
+            "abort_projection",
+            format!("{HALTING_SLIDE}\nfn abort(_ x: mut u32) -> ! {{ core::panic() }}").as_str(),
+            "with (mut counters[key]) { abort(mut projected()) }",
+            false,
+        ),
+        (
+            "resume_projection",
+            &format!(
+                "{HALTING_SLIDE}\nfn update(_ x: mut u32) {{ x = 1 }}
+fn consume() -> ! uses (x: mut u32) {{
+    update(mut projected())
+    core::panic()
+}}"
+            ),
+            "with (mut counters[key]) { consume() }",
+            true,
+        ),
         (
             "abort_arg",
             "fn abort(_ x: mut u32) -> ! { core::panic() }",

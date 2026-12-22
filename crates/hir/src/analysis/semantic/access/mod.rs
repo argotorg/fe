@@ -48,8 +48,8 @@ use crate::{
             eval_const_ref, generated_callee_key, identity_semantic_instance_key,
             normalized::{
                 NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NPlaceBase, NRootKind,
-                NStatement, NStatementId, NStatementKind, NValueDefinition, NValueId,
-                NormalizedBody, SemanticBodyAdmission, normalize_runtime_semantic_body,
+                NStatement, NStatementId, NStatementKind, NTerminatorKind, NValueDefinition,
+                NValueId, NormalizedBody, SemanticBodyAdmission, normalize_runtime_semantic_body,
                 normalize_semantic_body, runtime_semantic_body_admission, semantic_body_admission,
             },
             panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_field_decoders,
@@ -1175,7 +1175,7 @@ fn effect_may_write_back<'db>(
     // Ordinary effects release on return. Projections keep the session open.
     (semantic_may_return(db, instance)
         && (!instance.is_projection(db) || lane_access_may_write_back(db, caller, body, result)))
-        || may_halt_successfully(db, instance)
+        || may_halt_successfully(db, instance, HaltPhase::Entry)
 }
 
 fn payload_revert<'db>(
@@ -1208,6 +1208,7 @@ fn statements_may_halt<'a, 'db: 'a>(
     statements: impl IntoIterator<Item = &'a NStatement<'db>>,
 ) -> bool {
     let mut calls = Vec::new();
+    let mut slides = Vec::new();
     let drops = runtime_drop_elaboration(db, instance);
     generated_statement_callees(
         db,
@@ -1215,16 +1216,29 @@ fn statements_may_halt<'a, 'db: 'a>(
         body,
         drops.as_ref(),
         statements,
-        true,
+        Some(&mut slides),
         &mut calls,
     );
     calls
         .into_iter()
-        .any(|(key, _)| may_halt_successfully(db, SemanticInstance::new(db, key)))
+        .any(|(key, _)| may_halt_successfully(db, SemanticInstance::new(db, key), HaltPhase::Entry))
+        || slides
+            .into_iter()
+            .any(|callee| may_halt_successfully(db, callee, HaltPhase::Slide))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HaltPhase {
+    Entry,
+    Slide,
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = halt_cycle_initial)]
-fn may_halt_successfully<'db>(db: &'db dyn HirAnalysisDb, instance: SemanticInstance<'db>) -> bool {
+fn may_halt_successfully<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    phase: HaltPhase,
+) -> bool {
     if let BodyOwner::Func(func, _) = instance.key(db).owner(db)
         && let Some(kind) = runtime_builtin_func_kind(db, func)
     {
@@ -1244,7 +1258,9 @@ fn may_halt_successfully<'db>(db: &'db dyn HirAnalysisDb, instance: SemanticInst
                 None,
                 key.subst(db).generic_args(db),
             )
-            .is_ok_and(|key| may_halt_successfully(db, SemanticInstance::new(db, key)));
+            .is_ok_and(|key| {
+                may_halt_successfully(db, SemanticInstance::new(db, key), HaltPhase::Entry)
+            });
         }
         return matches!(
             kind,
@@ -1257,11 +1273,43 @@ fn may_halt_successfully<'db>(db: &'db dyn HirAnalysisDb, instance: SemanticInst
         return false;
     };
     let body = &artifacts.body;
+    if !instance.is_projection(db) {
+        return statements_may_halt(
+            db,
+            instance,
+            body,
+            body.blocks.iter().flat_map(|block| &block.statements),
+        );
+    }
+
+    // MIR enters the ramp at the call and dispatches to a yield's resume
+    // block only at End. A shared block can be reachable in both phases.
+    let mut pending = match phase {
+        HaltPhase::Entry => vec![body.entry],
+        HaltPhase::Slide => body
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.terminator.kind {
+                NTerminatorKind::Yield { resume, .. } => Some(resume.block),
+                _ => None,
+            })
+            .collect(),
+    };
+    let mut seen = FxHashSet::default();
+    while let Some(block) = pending.pop() {
+        if seen.insert(block) {
+            let term = &body.blocks[block.index()].terminator.kind;
+            if !matches!(term, NTerminatorKind::Yield { .. }) {
+                pending.extend(term.successors().into_iter().map(|succ| succ.block));
+            }
+        }
+    }
     statements_may_halt(
         db,
         instance,
         body,
-        body.blocks.iter().flat_map(|block| &block.statements),
+        seen.into_iter()
+            .flat_map(|block| &body.blocks[block.index()].statements),
     )
 }
 
@@ -1269,6 +1317,7 @@ fn halt_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: SemanticInstance<'db>,
+    _: HaltPhase,
 ) -> bool {
     false
 }
@@ -1321,7 +1370,7 @@ fn generated_body_callees<'db>(
         body,
         drop_elaboration,
         body.blocks.iter().flat_map(|block| &block.statements),
-        false,
+        None,
         callees,
     );
 }
@@ -1332,9 +1381,10 @@ fn generated_statement_callees<'a, 'db: 'a>(
     body: &NormalizedBody<'db>,
     drop_elaboration: Option<&DropElaboration>,
     statements: impl IntoIterator<Item = &'a NStatement<'db>>,
-    runtime_calls: bool,
+    mut slides: Option<&mut Vec<SemanticInstance<'db>>>,
     callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
 ) {
+    let runtime_calls = slides.is_some();
     let root = |owner| root_semantic_instance_key(db, owner).ok();
     let scope = instance.key(db).owner(db).scope();
     let assumptions = instance.assumptions(db);
@@ -1676,7 +1726,10 @@ fn generated_statement_callees<'a, 'db: 'a>(
             }
             // Before halt unwinding, borrowed and projected copies are stored
             // at End. Their locate/get may precede the hold being checked.
-            NStatementKind::End { access } if runtime_calls => {
+            NStatementKind::End { access } => {
+                let Some(slides) = slides.as_mut() else {
+                    continue;
+                };
                 let NValueDefinition::Statement { block, statement } =
                     body.values[access.index()].definition
                 else {
@@ -1699,6 +1752,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     } => {
                         let callee = SemanticInstance::new(db, callee.key);
                         if callee.is_projection(db) {
+                            slides.push(callee);
                             for arg in effect_args {
                                 if arg.required_mut
                                     && !effect_is_erased(db, callee, arg.binding_idx)
@@ -1711,7 +1765,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     _ => {}
                 }
             }
-            NStatementKind::End { .. } | NStatementKind::CheckIndex { .. } => {}
+            NStatementKind::CheckIndex { .. } => {}
         }
     }
 }
