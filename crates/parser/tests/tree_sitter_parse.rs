@@ -985,6 +985,12 @@ fn tree_sitter_parses_kind_and_conditional_arguments() {
         "fn f(_ h: Type<(* -> *) -> * -> *>) {}",
         "fn f(_ h: Option<*u8>) {}",
         "type WrappedCond = Leaf<if BIG { u256 } else { u64 }>",
+        "type Wrapped = Leaf<if A && B { u256 } else { u64 }>",
+        "type WrappedOr = Leaf<if A || B { u256 } else { u64 }>",
+        "type WrappedLt = Leaf<if A < B { u256 } else { u64 }>",
+        "type WrappedGt = Leaf<if A > B { u256 } else { u64 }>",
+        "type WrappedNested = Leaf<if Box<T>::FLAG { u256 } else if A && B { u128 } else { u64 }>",
+        "type WrappedShift = Leaf<if A << 2 <= B { u256 } else { u64 }>",
         "type WrappedMatch = Leaf<match X { 0 => u8, _ => u16 }>",
         "type Nested = Outer<Leaf<match X { 0 => u8, _ => u16 }>>",
     ] {
@@ -1002,15 +1008,20 @@ fn tree_sitter_parses_kind_and_conditional_arguments() {
 #[test]
 fn tree_sitter_keeps_comparisons_before_control_flow_bodies() {
     let mut parser = new_parser();
-    for source in [
-        "fn f() { if a < b { } }",
-        "fn f() { match a < b { _ => 0 } }",
+    for (source, comparisons) in [
+        ("fn f() { if a < b { } }", 1),
+        ("fn f() { if a < b { }\nif a > b { } }", 2),
+        ("fn f() { match a < b { _ => 0 } }", 1),
     ] {
         let tree = parser.parse(source, None).unwrap();
         let root = tree.root_node();
         let sexp = root.to_sexp();
         assert!(!root.has_error(), "{source}: {sexp}");
-        assert!(sexp.contains("binary_expression"), "{source}: {sexp}");
+        assert_eq!(
+            sexp.matches("binary_expression").count(),
+            comparisons,
+            "{source}: {sexp}"
+        );
         assert!(!sexp.contains("generic_arg_list"), "{source}: {sexp}");
     }
 }
