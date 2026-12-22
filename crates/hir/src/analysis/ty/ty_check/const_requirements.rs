@@ -1753,6 +1753,28 @@ pub(super) struct TypeRequirementFailure<'db> {
     failure: RequirementFailure<'db>,
 }
 
+pub(crate) fn instantiate_constructed_alias<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
+    args: &[TyId<'db>],
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    if args.len() > alias.param_set.explicit_param_count(db) {
+        return None;
+    }
+    let (ty, args) = alias.instantiate(db, args, &LoweringContext::new(), |_| None);
+    let args = args?;
+    let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, &args);
+    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    (check_goals_wf(db, cx, bounds.list(db)).is_wf()
+        && alias
+            .instantiated_formed_types(db, &args)
+            .into_iter()
+            .all(|form| constructed_type_is_valid(db, form, scope, assumptions)))
+    .then_some(ty)
+}
+
 pub(crate) fn constructed_type_is_valid<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,

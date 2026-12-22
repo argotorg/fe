@@ -3540,7 +3540,7 @@ impl<'db> HasKind<'db> for PrimTy {
     }
 }
 
-fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
+pub(crate) fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
     let mut kind = Kind::Star;
     for param in params.iter().rev() {
         kind = if let Some(const_ty) = param.const_ty_ty(db) {

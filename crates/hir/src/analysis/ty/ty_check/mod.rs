@@ -4,7 +4,7 @@ use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
     canonical_size_equality_const, check_declared_type_requirements, constructed_type_is_valid,
-    written_type_bounds,
+    instantiate_constructed_alias, written_type_bounds,
 };
 mod contract;
 mod effect_env;
@@ -4718,9 +4718,13 @@ impl<'db> TyChecker<'db> {
         let mut requirements = PathRequirements::default();
         let mut observe_segment =
             |segment: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
+                // The stripped constructor head has no operands yet. Its bounds
+                // and expansion are checked with the actual arguments in CTFE.
+                let constructor = !resolve_tail_as_value && segment == path;
                 // An alias named without all its arguments infers the rest, as a
                 // generic type named without its arguments does.
-                if let PathRes::TyAlias(alias, ty, args) = reso
+                if !constructor
+                    && let PathRes::TyAlias(alias, ty, args) = reso
                     && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
                 {
                     let given = lower_generic_arg_list(
@@ -4739,7 +4743,9 @@ impl<'db> TyChecker<'db> {
                         })
                     });
                 }
-                requirements.add(db, segment, reso, || segment != path);
+                if !constructor {
+                    requirements.add(db, segment, reso, || segment != path);
+                }
                 if invisible.is_some() {
                     return;
                 }
@@ -4808,6 +4814,9 @@ impl<'db> TyChecker<'db> {
             .extend(lowering_cx.take_formed_types());
         self.env
             .register_path_requirements(site_node, site, requirements);
+        if !resolve_tail_as_value {
+            return Ok(res);
+        }
         Ok(match res {
             // The receiver of a trait constant is the trait's `Self`, so it is
             // applied only as far as that `Self` is. A container-kinded trait
@@ -5413,10 +5422,16 @@ pub enum TypeConstructArg<'db> {
     Local(LocalBinding<'db>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TypeConstructor<'db> {
+    Base(TyId<'db>),
+    Alias(crate::analysis::ty::ty_lower::TyAlias<'db>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub enum TypeConstructLowering<'db> {
     Apply {
-        base: TyId<'db>,
+        base: TypeConstructor<'db>,
         args: Vec<TypeConstructArg<'db>>,
     },
     Tuple,
@@ -5540,7 +5555,9 @@ impl<'db> TyVisitable<'db> for TypeConstructLowering<'db> {
     {
         match self {
             Self::Apply { base, args } => {
-                base.visit_with(visitor);
+                if let TypeConstructor::Base(ty) = base {
+                    ty.visit_with(visitor);
+                }
                 for arg in args {
                     if let TypeConstructArg::Static(ty) = arg {
                         ty.visit_with(visitor);
@@ -5564,7 +5581,10 @@ impl<'db> TyFoldable<'db> for TypeConstructLowering<'db> {
     {
         match self {
             Self::Apply { base, args } => Self::Apply {
-                base: base.fold_with(db, folder),
+                base: match base {
+                    TypeConstructor::Base(ty) => TypeConstructor::Base(ty.fold_with(db, folder)),
+                    alias => alias,
+                },
                 args: args
                     .into_iter()
                     .map(|arg| match arg {

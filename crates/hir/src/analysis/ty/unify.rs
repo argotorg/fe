@@ -344,11 +344,11 @@ where
                             capture: cap2,
                         },
                     ) if b1 == b2
-                        || type_expr_bodies_structurally_equal(
+                        || expr_bodies_structurally_equal(
                             self.db,
                             *b1,
                             *b2,
-                            e1.kind(self.db),
+                            TyId::type_of_kind(self.db, e1.kind(self.db).clone()),
                         ) =>
                     {
                         if cap1 == cap2 {
@@ -1133,16 +1133,15 @@ where
 /// Compares two inline type-expression bodies by resolved structure so two
 /// textually/semantically identical inline conditionals (e.g. `if B { u256 } else { u64 }`)
 /// in different source positions unify as the same neutral type.
-fn type_expr_bodies_structurally_equal<'db>(
+fn expr_bodies_structurally_equal<'db>(
     db: &'db dyn HirAnalysisDb,
     b1: crate::hir_def::Body<'db>,
     b2: crate::hir_def::Body<'db>,
-    kind: &Kind<'db>,
+    expected: TyId<'db>,
 ) -> bool {
     use crate::analysis::ty::ty_check::{BodyOwner, infer_body};
     use crate::hir_def::{Expr, ExprId, Partial, Stmt};
 
-    let expected = TyId::type_of_kind(db, kind.clone());
     let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
     let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
 
@@ -1417,8 +1416,9 @@ fn type_expr_bodies_structurally_equal<'db>(
             }
             (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
                 expr_eq(db, b1, b2, (typed1, typed2), bindings, v1, v2)
-                    && l1.to_opt().is_some()
-                    && l1 == l2
+                    && l1.to_opt().zip(l2.to_opt()).is_some_and(|(a, b)| {
+                        expr_bodies_structurally_equal(db, a, b, TyId::usize(db))
+                    })
             }
             (Expr::Call(_, a1), Expr::Call(_, a2))
             | (Expr::MethodCall(_, _, _, a1), Expr::MethodCall(_, _, _, a2)) => {

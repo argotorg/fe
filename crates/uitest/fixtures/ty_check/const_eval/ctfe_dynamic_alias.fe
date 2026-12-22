@@ -1,0 +1,22 @@
+type Swap<A, B> = (B, A)
+type Nested<T> = Swap<T, (T, bool)>
+
+fn swap(_ a: Type, _ b: Type) -> Type { Swap<a, b> }
+fn nested(_ t: Type) -> Type { Nested<t> }
+
+fn swapped(_ x: own swap(u8, u64)) -> (u64, u8) { x }
+fn expanded(_ x: own nested(u8)) -> ((u8, bool), u8) { x }
+
+fn id<const B: bool, const N: usize>(_ x: own if B { [u8; N] } else { u64 }) -> if B { [u8; N] } else { u64 } {
+    x
+}
+
+type WithDefault<A, B = bool> = (B, A)
+fn with_default(_ t: Type) -> Type { WithDefault<t> }
+fn defaulted(_ x: own with_default(u8)) -> (bool, u8) { x }
+
+trait Allowed {}
+impl Allowed for u8 {}
+type Checked<T: Allowed> = (T, bool)
+fn checked(_ t: Type) -> Type { Checked<t> }
+fn allowed(_ x: own checked(u8)) -> (u8, bool) { x }

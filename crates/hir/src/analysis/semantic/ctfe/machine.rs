@@ -3299,7 +3299,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
         let ty = match op {
             TypeConstructOp::Apply { base } => {
-                let mut acc = base;
+                use crate::analysis::ty::ty_check::{
+                    TypeConstructor, instantiate_constructed_alias,
+                };
+                let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
                     let arg_ty = match arg.kind {
                         CtfeConstKind::Type(ty) => ty,
@@ -3315,14 +3318,31 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             TyId::const_ty(self.db, const_ty)
                         }
                     };
-                    acc = TyId::app(self.db, acc, arg_ty);
-                    if acc.has_invalid(self.db) {
-                        return Err(CtfeError::InvalidOperation {
-                            origin,
-                            message: "invalid compile-time type application".into(),
-                        });
-                    }
+                    operands.push(arg_ty);
                 }
+                let key = instance.key(self.db);
+                let scope = key.owner(self.db).scope();
+                let assumptions = key.instantiate_typed_body(self.db).assumptions();
+                let acc = match base {
+                    TypeConstructor::Base(ty) => Some(
+                        operands
+                            .into_iter()
+                            .fold(ty, |ty, arg| TyId::app(self.db, ty, arg)),
+                    ),
+                    TypeConstructor::Alias(alias) => instantiate_constructed_alias(
+                        self.db,
+                        &alias,
+                        &operands,
+                        scope,
+                        assumptions,
+                    ),
+                };
+                let Some(acc) = acc.filter(|ty| !ty.has_invalid(self.db)) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "invalid compile-time type application".into(),
+                    });
+                };
                 let expected_kind = expected_ty.is_type_val(self.db).unwrap_or(Kind::Star);
                 if !acc.kind(self.db).does_match(&expected_kind) {
                     return Err(CtfeError::InvalidOperation {
@@ -3330,12 +3350,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "incomplete compile-time type application".into(),
                     });
                 }
-                let key = instance.key(self.db);
                 if !crate::analysis::ty::ty_check::constructed_type_is_valid(
                     self.db,
                     acc,
-                    key.owner(self.db).scope(),
-                    key.instantiate_typed_body(self.db).assumptions(),
+                    scope,
+                    assumptions,
                 ) {
                     return Err(CtfeError::InvalidOperation {
                         origin,

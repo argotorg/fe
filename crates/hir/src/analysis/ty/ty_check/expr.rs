@@ -4795,17 +4795,24 @@ impl<'db> TyChecker<'db> {
                 lowering_cx,
             )
             .ok()?;
-        let (PathRes::Ty(head_ty) | PathRes::TyAlias(_, head_ty, _)) = head_res else {
-            return None;
+        use super::TypeConstructor;
+        let (base, mut cur_kind) = match head_res {
+            PathRes::Ty(ty) => {
+                let ty = ty.base_ty(self.db);
+                if ty.const_ty_ty(self.db).is_some() || ty.applicable_ty(self.db).is_none() {
+                    return None;
+                }
+                (TypeConstructor::Base(ty), ty.kind(self.db).clone())
+            }
+            PathRes::TyAlias(alias, ..) => {
+                let kind =
+                    crate::analysis::ty::ty_def::kind_from_params(self.db, alias.params(self.db));
+                (TypeConstructor::Alias(alias), kind)
+            }
+            _ => return None,
         };
-        let head_ty = head_ty.base_ty(self.db);
-        if head_ty.const_ty_ty(self.db).is_some() || head_ty.applicable_ty(self.db).is_none() {
-            return None;
-        }
-
         let mut args = Vec::with_capacity(generic_args.data(self.db).len());
         let mut any_local = false;
-        let mut cur_kind = head_ty.kind(self.db).clone();
         for arg in generic_args.data(self.db) {
             let (param_kind, expected_const_ty, next_kind) = match cur_kind {
                 crate::analysis::ty::ty_def::Kind::Abs(pair) => {
@@ -4921,13 +4928,12 @@ impl<'db> TyChecker<'db> {
         if !any_local {
             return None;
         }
-        self.env.register_type_construct_lowering(
-            expr,
-            TypeConstructLowering::Apply {
-                base: head_ty,
-                args,
-            },
-        );
+        // Alias instantiation fills defaults or rejects missing parameters.
+        if matches!(base, TypeConstructor::Alias(_)) {
+            cur_kind = crate::analysis::ty::ty_def::Kind::Star;
+        }
+        self.env
+            .register_type_construct_lowering(expr, TypeConstructLowering::Apply { base, args });
         let result_ty = TyId::type_of_kind(self.db, cur_kind);
         Some(ExprProp::new(result_ty, true))
     }

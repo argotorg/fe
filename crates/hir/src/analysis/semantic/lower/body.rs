@@ -1885,7 +1885,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
         match lowering {
             TypeConstructLowering::Apply { base, args } => {
-                let base = self.instance.normalized_ty(self.db, base);
+                use crate::analysis::ty::ty_check::TypeConstructor;
+                let base = match base {
+                    TypeConstructor::Base(ty) => {
+                        TypeConstructor::Base(self.instance.normalized_ty(self.db, ty))
+                    }
+                    alias => alias,
+                };
                 let lowered_args = args
                     .into_iter()
                     .map(|arg| lower_arg(self, arg))

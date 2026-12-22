@@ -1,0 +1,24 @@
+fn different<const B: bool, const N: usize, const M: usize>(_ x: own if B { [u8; N] } else { u64 }) -> if B { [u8; M] } else { u64 } {
+    x
+}
+
+trait Allowed {}
+impl Allowed for u8 {}
+
+type Checked<T: Allowed> = (T, bool)
+fn checked(_ t: Type) -> Type { Checked<t> }
+type Rejected = checked(u16)
+
+type Pair<A, B> = (A, B)
+fn partial(_ t: Type) -> Type { Pair<t> }
+type Missing = partial(u8)
+
+struct Nonempty<const N: usize>
+where
+    N > 0,
+{
+    bytes: [u8; N],
+}
+type Wrapped<const N: usize> = (bool, Nonempty<N>)
+fn wrapped(_ n: usize) -> Type { Wrapped<n> }
+type Empty = wrapped(0)

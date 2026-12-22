@@ -679,8 +679,10 @@ pub enum SExpr<'db> {
 /// Compile-time type construction operation evaluated under `EvalProfile::PureType`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TypeConstructOp<'db> {
-    /// Apply `base` (nominal ADT or `String`) to type and/or const arguments.
-    Apply { base: TyId<'db> },
+    /// Apply a constructor or alias template to type and/or const arguments.
+    Apply {
+        base: crate::analysis::ty::ty_check::TypeConstructor<'db>,
+    },
     /// Construct a tuple type `(T0, T1, ...)` from `Type` operands.
     Tuple,
     /// Construct an array type `[T; N]` from `(elem: Type, len: usize)`.
