@@ -1,0 +1,156 @@
+use core::iter::Bidirectional
+
+const fn range_sums(_ lo: usize, _ hi: usize) -> (usize, usize, usize, usize) {
+    var known: usize = 0
+    for i in 0..4 {
+        known += i
+    }
+
+    var known_start: usize = 0
+    for i in 0..hi {
+        known_start += i
+    }
+
+    var known_end: usize = 0
+    for i in lo..4 {
+        known_end += i
+    }
+
+    var dynamic: usize = 0
+    for i in lo..hi {
+        dynamic += i
+    }
+
+    (known, known_start, known_end, dynamic)
+}
+
+const fn sum_n<const N: usize>() -> usize {
+    var total: usize = 0
+    for i in 0..N {
+        total += i
+    }
+    total
+}
+
+const fn cheapest(_ costs: [u32; 2]) -> u32 {
+    var best = costs[0]
+    for i in 0..2 {
+        if costs[i] < best {
+            best = costs[i]
+        }
+    }
+    best
+}
+
+const fn nested_and_control(_ limit: usize) -> usize {
+    var total: usize = 0
+    for i in 0..4 {
+        if i == 1 {
+            continue
+        }
+        for j in i..6 {
+            if j == 3 {
+                break
+            }
+            total += j
+        }
+        if total >= limit {
+            return total
+        }
+    }
+    total
+}
+
+const fn reuse_range() -> usize {
+    let r = 0..4
+    var acc: usize = 0
+    for i in r {
+        acc += i
+    }
+    for j in r {
+        acc += j
+    }
+    acc
+}
+
+struct Acc {
+    sum: usize,
+}
+
+const fn non_copy_trivial_local_in_range() -> usize {
+    var total: usize = 0
+    for i in 0..4 {
+        let a = Acc { sum: i + 1 }
+        total += a.sum
+    }
+    total
+}
+
+const fn bidirectional_range_endpoints(_ lo: usize, _ hi: usize) -> (usize, usize, usize, usize) {
+    let r_kk = 2..6
+    let r_ku = 2..hi
+    let r_uk = lo..6
+    let r_uu = lo..hi
+    (
+        Bidirectional::prev(r_kk, Bidirectional::last(r_kk)),
+        Bidirectional::last(r_ku),
+        Bidirectional::last(r_uk),
+        Bidirectional::prev(r_uu, Bidirectional::last(r_uu)),
+    )
+}
+
+const SUMS: (usize, usize, usize, usize) = range_sums(2, 4)
+const EMPTY_DYN: (usize, usize, usize, usize) = range_sums(4, 4)
+const INVERTED_DYN: (usize, usize, usize, usize) = range_sums(5, 2)
+const EMPTY_KNOWN: usize = {
+    var total: usize = 0
+    for i in 0..0 {
+        total += i + 1
+    }
+    for i in 5..2 {
+        total += i + 1
+    }
+    total
+}
+const SUM_N_0: usize = sum_n<0>()
+const SUM_N_5: usize = sum_n<5>()
+const BLOCK_SUM: usize = {
+    var total: usize = 0
+    for i in 0..5 {
+        total += i
+    }
+    total
+}
+const BEST: u32 = cheapest([9, 4])
+const NESTED_EARLY: usize = nested_and_control(3)
+const NESTED_FULL: usize = nested_and_control(100)
+const REUSED: usize = reuse_range()
+const NON_COPY_ACC: usize = non_copy_trivial_local_in_range()
+const ENDS: (usize, usize, usize, usize) = bidirectional_range_endpoints(2, 6)
+
+const fn verify_all() -> usize {
+    assert!(SUMS.0 == 6)
+    assert!(SUMS.1 == 6)
+    assert!(SUMS.2 == 5)
+    assert!(SUMS.3 == 5)
+    assert!(EMPTY_DYN.1 == 6)
+    assert!(EMPTY_DYN.2 == 0)
+    assert!(EMPTY_DYN.3 == 0)
+    assert!(INVERTED_DYN.3 == 0)
+    assert!(EMPTY_KNOWN == 0)
+    assert!(SUM_N_0 == 0)
+    assert!(SUM_N_5 == 10)
+    assert!(BLOCK_SUM == 10)
+    assert!(BEST == 4)
+    assert!(NESTED_EARLY == 3)
+    assert!(NESTED_FULL == 5)
+    assert!(REUSED == 12)
+    assert!(NON_COPY_ACC == 10)
+    assert!(ENDS.0 == 4)
+    assert!(ENDS.1 == 5)
+    assert!(ENDS.2 == 5)
+    assert!(ENDS.3 == 4)
+    1
+}
+
+type Verified = [u8; verify_all()]
