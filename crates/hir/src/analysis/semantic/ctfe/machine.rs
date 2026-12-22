@@ -2801,7 +2801,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .all(|(&s, &l)| ty_embeds(db, s, l, memo))
         }
 
-        type ProjectionKey<'db> = (AdtDef<'db>, Option<Vec<TyId<'db>>>);
+        type ProjectionKey<'db> = (AdtDef<'db>, Vec<Option<TyId<'db>>>);
 
         fn adt_may_project<'db>(
             db: &'db dyn HirAnalysisDb,
@@ -2818,18 +2818,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 adt: AdtDef<'db>,
                 args: &[TyId<'db>],
             ) -> ProjectionKey<'db> {
-                if args.len() != adt.params(db).len() {
-                    return (adt, None);
-                }
                 let constructors = adt
                     .params(db)
                     .iter()
-                    .zip(args)
-                    .filter_map(|(param, &arg)| {
-                        (!matches!(param.kind(db), Kind::Star)).then_some(arg)
-                    })
+                    .enumerate()
+                    .filter(|(_, param)| !matches!(param.kind(db), Kind::Star))
+                    .map(|(i, _)| args.get(i).copied())
                     .collect();
-                (adt, Some(constructors))
+                (adt, constructors)
             }
 
             struct References<'db> {
@@ -2880,6 +2876,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             let mut visited = FxHashSet::default();
             let root = key(db, root, args);
             while let Some((adt, cur_args, depth)) = refs.pending.pop() {
+                if cur_args.len() > adt.params(db).len() {
+                    return true;
+                }
                 let current = key(db, adt, cur_args);
                 if visited.contains(&current) {
                     continue;
@@ -2895,16 +2894,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if depth >= MAX_REFLECT_EVIDENCE_DEPTH {
                     return true;
                 }
-                let fully_applied = current.1.is_some();
+                // Keep supplied constructors bound and leave missing parameters generic.
+                let mut subst = cur_args.to_vec();
+                subst.extend_from_slice(&adt.params(db)[cur_args.len()..]);
                 visited.insert(current);
                 refs.depth = depth;
                 for fields in adt.fields(db) {
                     for field in fields.iter_types(db) {
-                        let ty = if fully_applied {
-                            field.instantiate(db, cur_args)
-                        } else {
-                            *field.skip_binder()
-                        };
+                        let ty = field.instantiate(db, &subst);
                         refs.visit_ty(ty);
                         if refs.may_project || ty.has_projection(db) {
                             memo.insert(root, true);
@@ -5450,6 +5447,24 @@ const K: TypeKind uses (Reflect) = kind_of(R<Phantom, u8>)
     }
 
     #[test]
+    fn reflect_nested_relay_allows_projection_free_hkt_growth() {
+        assert_reflection_budget(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+struct Phantom<T> {}
+struct Container<T> {}
+struct Relay<F: * -> *, T> { value: F<T> }
+struct R<F: * -> *, T> {
+    next: *Phantom<R<F, Container<T>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Relay<Phantom>, u8>)
+"#,
+            200,
+            true,
+        );
+    }
+
+    #[test]
     fn reflect_records_higher_kinded_projection_after_finite_structural_growth() {
         assert_projection_ingot_evidence(
             r#"use core::reflect::{Reflect, TypeKind, kind_of}
@@ -5465,6 +5480,27 @@ struct R<F: * -> *, T: Trait> {
     value: F<T>,
 }
 const K: TypeKind uses (Reflect) = kind_of(R<Wrapper, A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_nested_relay_records_higher_kinded_projection_after_finite_structural_growth() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct Relay<F: * -> *, T> { value: F<T> }
+struct R<F: * -> *, T: Trait> {
+    next: *Phantom<R<F, Container<A>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Relay<Wrapper>, A>)
 "#,
         );
     }
