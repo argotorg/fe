@@ -988,23 +988,22 @@ func private %runtime() {
     block1:
         v2.i256 = call %calldataload 0.i256;
         v4.i256 = shr 224.i256 v2;
-        v6.i1 = eq v4 1889567281.i256;
-        br v6 block2 block12;
+        br_table v4 block11 (1889567281.i256 block2) (3714247998.i256 block3) (117300739.i256 block4) (2514000705.i256 block5) (826074471.i256 block6) (2835717307.i256 block7) (157198259.i256 block8) (599290589.i256 block9) (1086394137.i256 block10);
 
     block2:
-        v8.i256 = call %calldataload 4.i256;
-        v9.@layout_0 = call %impl_Address__new v8;
-        v11.i256 = call %erc20_low_level__balance_of v9 0.i256;
-        call %abi_encode_u256 v11;
+        v15.i256 = call %calldataload 4.i256;
+        v16.@layout_0 = call %impl_Address__new v15;
+        v18.i256 = call %erc20_low_level__balance_of v16 0.i256;
+        call %abi_encode_u256 v18;
         unreachable;
 
     block3:
-        v12.i256 = call %calldataload 4.i256;
-        v13.@layout_0 = call %impl_Address__new v12;
-        v15.i256 = call %calldataload 36.i256;
-        v16.@layout_0 = call %impl_Address__new v15;
-        v18.i256 = call %erc20_low_level__allowance v13 v16 0.i256;
-        call %abi_encode_u256 v18;
+        v19.i256 = call %calldataload 4.i256;
+        v20.@layout_0 = call %impl_Address__new v19;
+        v22.i256 = call %calldataload 36.i256;
+        v23.@layout_0 = call %impl_Address__new v22;
+        v25.i256 = call %erc20_low_level__allowance v20 v23 0.i256;
+        call %abi_encode_u256 v25;
         unreachable;
 
     block4:
@@ -1020,93 +1019,58 @@ func private %runtime() {
         unreachable;
 
     block7:
-        v24.i256 = call %calldataload 4.i256;
-        v25.@layout_0 = call %impl_Address__new v24;
-        v26.i256 = call %calldataload 36.i256;
-        v28.i256 = call %transfer__gcd5c v25 v26 0.i256;
-        call %abi_encode_u256 v28;
+        v31.i256 = call %calldataload 4.i256;
+        v32.@layout_0 = call %impl_Address__new v31;
+        v33.i256 = call %calldataload 36.i256;
+        v35.i256 = call %transfer__gcd5c v32 v33 0.i256;
+        call %abi_encode_u256 v35;
         unreachable;
 
     block8:
-        v29.i256 = call %calldataload 4.i256;
-        v30.@layout_0 = call %impl_Address__new v29;
-        v31.i256 = call %calldataload 36.i256;
-        v33.i256 = call %approve__gcd5c v30 v31 0.i256;
-        call %abi_encode_u256 v33;
+        v36.i256 = call %calldataload 4.i256;
+        v37.@layout_0 = call %impl_Address__new v36;
+        v38.i256 = call %calldataload 36.i256;
+        v40.i256 = call %approve__gcd5c v37 v38 0.i256;
+        call %abi_encode_u256 v40;
         unreachable;
 
     block9:
-        v34.i256 = call %calldataload 4.i256;
-        v35.@layout_0 = call %impl_Address__new v34;
-        v36.i256 = call %calldataload 36.i256;
-        v37.@layout_0 = call %impl_Address__new v36;
-        v39.i256 = call %calldataload 68.i256;
-        v41.i256 = call %transfer_from__gcd5c v35 v37 v39 0.i256;
-        call %abi_encode_u256 v41;
+        v41.i256 = call %calldataload 4.i256;
+        v42.@layout_0 = call %impl_Address__new v41;
+        v43.i256 = call %calldataload 36.i256;
+        v44.@layout_0 = call %impl_Address__new v43;
+        v46.i256 = call %calldataload 68.i256;
+        v48.i256 = call %transfer_from__gcd5c v42 v44 v46 0.i256;
+        call %abi_encode_u256 v48;
         unreachable;
 
     block10:
-        v42.i256 = call %calldataload 4.i256;
-        v43.@layout_0 = call %impl_Address__new v42;
-        v44.i256 = call %calldataload 36.i256;
-        v46.i256 = call %mint__gcd5c v43 v44 0.i256;
-        call %abi_encode_u256 v46;
+        v49.i256 = call %calldataload 4.i256;
+        v50.@layout_0 = call %impl_Address__new v49;
+        v51.i256 = call %calldataload 36.i256;
+        v53.i256 = call %mint__gcd5c v50 v51 0.i256;
+        call %abi_encode_u256 v53;
         unreachable;
 
     block11:
-        jump block22;
+        jump block13;
 
     block12:
-        v49.i1 = eq v4 3714247998.i256;
-        br v49 block3 block13;
-
-    block13:
-        v52.i1 = eq v4 117300739.i256;
-        br v52 block4 block14;
-
-    block14:
-        v55.i1 = eq v4 2514000705.i256;
-        br v55 block5 block15;
-
-    block15:
-        v58.i1 = eq v4 826074471.i256;
-        br v58 block6 block16;
-
-    block16:
-        v61.i1 = eq v4 2835717307.i256;
-        br v61 block7 block17;
-
-    block17:
-        v64.i1 = eq v4 157198259.i256;
-        br v64 block8 block18;
-
-    block18:
-        v67.i1 = eq v4 599290589.i256;
-        br v67 block9 block19;
-
-    block19:
-        v70.i1 = eq v4 1086394137.i256;
-        br v70 block10 block20;
-
-    block20:
-        jump block11;
-
-    block21:
         call %revert v0;
         unreachable;
 
-    block22:
-        v72.i256 = call %core__lib__ptr__alloc_bytes_4704 0.i256;
-        v73.i256 = call %cast__gf0ab v72;
-        jump block24;
+    block13:
+        v55.i256 = call %core__lib__ptr__alloc_bytes_4704 0.i256;
+        v56.i256 = call %cast__gf0ab v55;
+        jump block15;
 
-    block23:
-        jump block21;
+    block14:
+        jump block12;
 
-    block24:
-        v77.@layout_3 = agg.make @layout_3 v73 0.i256;
-        obj.store v0 v77;
-        jump block23;
+    block15:
+        v60.@layout_3 = agg.make @layout_3 v56 0.i256;
+        obj.store v0 v60;
+        jump block14;
 }
 
 func inline(always) private %set__g5cd5(v0.i256, v1.@layout_0, v2.i256) {

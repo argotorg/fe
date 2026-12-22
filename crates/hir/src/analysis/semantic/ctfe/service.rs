@@ -508,16 +508,8 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 } => {
                     let merge = self.join_of(current)?;
                     let cond_term = state.terms.get_mut(cond.value.index())?.take()?;
-                    let mut arms = Vec::with_capacity(2);
-                    for entry in [then_bb, else_bb] {
-                        let mut arm = state.clone();
-                        let BodyTermExit::Join = self.walk(entry.index(), Some(merge), &mut arm)?
-                        else {
-                            return None;
-                        };
-                        arms.push(arm);
-                    }
-                    let [then_arm, else_arm] = <[_; 2]>::try_from(arms).ok()?;
+                    let then_arm = self.walk_join_arm(*then_bb, merge, state)?;
+                    let else_arm = self.walk_join_arm(*else_bb, merge, state)?;
                     self.select(
                         cond.value,
                         cond_term,
@@ -531,12 +523,102 @@ impl<'db> BodyTermWalk<'_, 'db> {
                     }
                     current = merge;
                 }
+                STerminatorKind::SwitchInt {
+                    value,
+                    ty,
+                    cases,
+                    default,
+                } if !cases.is_empty() => {
+                    let merge = self.join_of(current)?;
+                    let value_term = state.terms.get_mut(value.value.index())?.take()?;
+                    if value_term.term.ty(self.db) != *ty || int_ty_shape(self.db, *ty).is_none() {
+                        return None;
+                    }
+                    if cases.len() > 1 && (!value_term.opaque || !value_term.operands.is_empty()) {
+                        return None;
+                    }
+                    let origin = block.terminator.origin;
+                    let mut initial_value = Some(value_term.clone());
+                    let mut case_arms = Vec::with_capacity(cases.len());
+                    for &(case_const, target) in cases.iter() {
+                        let lhs_term = match initial_value.take() {
+                            Some(term) => term,
+                            None => {
+                                let operation_order = self.extraction.next_order;
+                                self.extraction.next_order += 1;
+                                TermProvenance {
+                                    operation_order,
+                                    ..value_term.clone()
+                                }
+                            }
+                        };
+                        let mut rhs_term = operation_provenance(
+                            const_ty_from_sem_const(self.db, case_const),
+                            origin,
+                            Vec::new(),
+                            self.frames,
+                            self.extraction,
+                        );
+                        rhs_term.opaque = true;
+                        let cond_const = ConstTyId::new(
+                            self.db,
+                            ConstTyData::Abstract(
+                                ConstExprId::new(
+                                    self.db,
+                                    ConstExpr::Compare {
+                                        op: CompBinOp::Eq,
+                                        lhs: TyId::const_ty(self.db, lhs_term.term),
+                                        rhs: TyId::const_ty(self.db, rhs_term.term),
+                                    },
+                                ),
+                                TyId::bool(self.db),
+                            ),
+                        );
+                        let cond_term = operation_provenance(
+                            cond_const,
+                            origin,
+                            vec![lhs_term, rhs_term],
+                            self.frames,
+                            self.extraction,
+                        );
+                        let arm = self.walk_join_arm(target, merge, state)?;
+                        case_arms.push((cond_term, arm));
+                    }
+                    let mut acc = self.walk_join_arm(*default, merge, state)?;
+                    for (cond_term, arm) in case_arms.into_iter().rev() {
+                        let mut next_state = state.clone();
+                        self.select(value.value, cond_term, origin, arm, acc, &mut next_state)?;
+                        acc = next_state;
+                    }
+                    *state = acc;
+                    if Some(merge) == join {
+                        return Some(BodyTermExit::Join);
+                    }
+                    current = merge;
+                }
                 STerminatorKind::Return(_)
                 | STerminatorKind::Yield { .. }
                 | STerminatorKind::MatchEnum { .. }
+                | STerminatorKind::SwitchInt { .. }
                 | STerminatorKind::Fail(_)
                 | STerminatorKind::Unreachable => return None,
             }
+        }
+    }
+
+    fn walk_join_arm(
+        &mut self,
+        entry: super::super::SBlockId,
+        merge: usize,
+        state: &BodyTerms<'db>,
+    ) -> Option<BodyTerms<'db>> {
+        if entry.index() == merge {
+            return Some(state.clone());
+        }
+        let mut arm = state.clone();
+        match self.walk(entry.index(), Some(merge), &mut arm)? {
+            BodyTermExit::Join => Some(arm),
+            BodyTermExit::Return(_) => None,
         }
     }
 

@@ -1,14 +1,19 @@
 use cranelift_entity::EntityRef;
 use fe_hir::{
     analysis::{
+        initialize_analysis_pass,
         semantic::{
-            SExpr, SStmtKind, STerminatorKind, SemanticInstance, access::check_semantic_accesses,
+            BinaryOp, SBlockId, SExpr, SLocalId, SStmtKind, STerminatorKind, SemConstScalar,
+            SemConstValue, SemanticInstance, SemanticVerifyError, access::check_semantic_accesses,
             identity_semantic_instance_key, normalized::normalize_semantic_body,
-            semantic_may_return,
+            semantic_may_return, verify_semantic_body,
         },
-        ty::ty_check::{BodyOwner, check_contract_recv_arm_body, check_func_body},
+        ty::{
+            diagnostics::{BodyDiag, FuncBodyDiag},
+            ty_check::{BodyOwner, check_contract_recv_arm_body, check_func_body},
+        },
     },
-    hir_def::ItemKind,
+    hir_def::{ItemKind, expr::CompBinOp},
     test_db::HirAnalysisTestDb,
 };
 
@@ -440,4 +445,267 @@ fn chain_never_binding(_ x: own !) {
             "{name} may_return mismatch"
         );
     }
+}
+
+fn semantic_body<'db>(
+    db: &'db HirAnalysisTestDb,
+    top_mod: fe_hir::hir_def::TopLevelMod<'db>,
+    name: &str,
+) -> &'db fe_hir::analysis::semantic::SemanticBody<'db> {
+    let func = find_func(db, top_mod, name);
+    let (diags, _) = check_func_body(db, func).clone();
+    assert!(diags.is_empty(), "{name}: {diags:?}");
+    let instance = SemanticInstance::new(
+        db,
+        identity_semantic_instance_key(db, BodyOwner::Func(func, None)),
+    );
+    instance.body(db)
+}
+
+/// The integer keys of each `SwitchInt` in `body`, as decimal strings, in case order.
+fn switch_int_keys<'db>(
+    db: &'db HirAnalysisTestDb,
+    body: &fe_hir::analysis::semantic::SemanticBody<'db>,
+) -> Vec<Vec<String>> {
+    body.blocks
+        .iter()
+        .filter_map(|block| match &block.terminator.kind {
+            STerminatorKind::SwitchInt { cases, .. } => Some(
+                cases
+                    .iter()
+                    .map(|(key, _)| match key.value(db) {
+                        SemConstValue::Scalar {
+                            value: SemConstScalar::Int { value },
+                            ..
+                        } => value.to_string(),
+                        other => panic!("integer switch key is not an integer: {other:?}"),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+fn count_terminators<'db>(
+    body: &fe_hir::analysis::semantic::SemanticBody<'db>,
+    pred: impl Fn(&STerminatorKind<'db>) -> bool,
+) -> usize {
+    body.blocks
+        .iter()
+        .filter(|block| pred(&block.terminator.kind))
+        .count()
+}
+
+/// A branch whose condition is `==` of a value against a constant: the shape
+/// the lowering used to emit for each integer key.
+fn literal_eq_branches(body: &fe_hir::analysis::semantic::SemanticBody<'_>) -> usize {
+    body.blocks
+        .iter()
+        .filter(|block| {
+            let STerminatorKind::Branch { cond, .. } = &block.terminator.kind else {
+                return false;
+            };
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    &stmt.kind,
+                    SStmtKind::Assign {
+                        dst,
+                        expr: SExpr::Binary {
+                            op: BinaryOp::Comp(CompBinOp::Eq),
+                            ..
+                        },
+                    } if *dst == cond.value
+                )
+            })
+        })
+        .count()
+}
+
+#[test]
+fn integer_match_lowers_to_one_switch() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "integer_switch.fe".into(),
+        r#"
+const NEG: i8 = -3
+fn dense(_ x: u256) -> u256 { match x { 0 => 1, 1 => 2, 2 => 3, _ => 0 } }
+fn flag(_ b: bool) -> u256 { match b { true => 1, false => 0 } }
+enum E { A, B }
+fn tag(_ e: E) -> u256 { match e { E::A => 1, E::B => 2 } }
+fn pair(_ x: u8, _ y: bool) -> u256 { match (x, y) { (1, true) => 1, (1, false) => 2, (2, _) => 3, _ => 0 } }
+fn test_one(_ x: u8) -> bool { if let 7 = x { true } else { false } }
+fn ref_signed(_ x: ref i8) -> u256 { match x { NEG => 1, 0 => 2, _ => 0 } }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let is_switch = |kind: &STerminatorKind<'_>| matches!(kind, STerminatorKind::SwitchInt { .. });
+    let is_branch = |kind: &STerminatorKind<'_>| matches!(kind, STerminatorKind::Branch { .. });
+    let is_enum = |kind: &STerminatorKind<'_>| matches!(kind, STerminatorKind::MatchEnum { .. });
+
+    let dense = semantic_body(&db, top_mod, "dense");
+    assert_eq!(switch_int_keys(&db, dense), [["0", "1", "2"]]);
+    assert_eq!(literal_eq_branches(dense), 0);
+
+    let flag = semantic_body(&db, top_mod, "flag");
+    assert_eq!(count_terminators(flag, is_switch), 0);
+    assert_eq!(count_terminators(flag, is_branch), 1);
+
+    let tag = semantic_body(&db, top_mod, "tag");
+    assert_eq!(count_terminators(tag, is_enum), 1);
+    assert_eq!(count_terminators(tag, is_switch), 0);
+
+    let pair = semantic_body(&db, top_mod, "pair");
+    assert_eq!(switch_int_keys(&db, pair), [["1", "2"]]);
+    assert_eq!(count_terminators(pair, is_branch), 1);
+    // The only equality test left is the one on the `bool` component.
+    assert_eq!(literal_eq_branches(pair), 1);
+
+    let test_one = semantic_body(&db, top_mod, "test_one");
+    assert_eq!(switch_int_keys(&db, test_one), [["7"]]);
+    assert_eq!(literal_eq_branches(test_one), 0);
+
+    let ref_signed = semantic_body(&db, top_mod, "ref_signed");
+    assert_eq!(switch_int_keys(&db, ref_signed), [["-3", "0"]]);
+    assert_eq!(literal_eq_branches(ref_signed), 0);
+    let ref_signed_func = find_func(&db, top_mod, "ref_signed");
+    let ref_signed_instance = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(ref_signed_func, None)),
+    );
+    normalize_semantic_body(&db, ref_signed_instance)
+        .unwrap_or_else(|err| panic!("ref_signed failed normalization: {err:?}"));
+}
+
+#[test]
+fn out_of_range_integer_literal_patterns_diagnose_without_panicking() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "out_of_range_int_patterns.fe".into(),
+        r#"
+const NEG128: i8 = -128
+
+pub fn dup_u8(_ x: u8) -> u256 {
+    match x {
+        0 => 1
+        256 => 2
+        _ => 0
+    }
+}
+
+pub fn dup_i8(_ x: i8) -> u256 {
+    match x {
+        NEG128 => 1
+        128 => 2
+        _ => 0
+    }
+}
+
+pub fn dup_tuple(_ x: u8, _ y: u8) -> u256 {
+    match (x, y) {
+        (0, 1) => 1
+        (256, 1) => 2
+        _ => 0
+    }
+}
+
+pub fn dup_or(_ x: u8) -> u256 {
+    match x {
+        0 | 256 => 1
+        _ => 0
+    }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+
+    for name in ["dup_u8", "dup_i8", "dup_tuple", "dup_or"] {
+        let func = find_func(&db, top_mod, name);
+        let (diags, _) = check_func_body(&db, func).clone();
+        assert!(
+            diags.iter().any(|diag| matches!(
+                diag,
+                FuncBodyDiag::Body(BodyDiag::IntLiteralOutOfRange { .. })
+            )),
+            "expected BodyDiag::IntLiteralOutOfRange diagnostic for `{name}`, got {diags:?}"
+        );
+    }
+
+    let mut passes = initialize_analysis_pass();
+    let pass_diags = passes.run_on_module(&db, top_mod);
+    let codes: Vec<String> = pass_diags
+        .iter()
+        .map(|diag| diag.to_complete(&db).error_code.to_string())
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["8-0074", "8-0074", "8-0074", "8-0074"],
+        "expected 4 IntLiteralOutOfRange (`8-0074`) diagnostics across full analysis passes, got {codes:?}"
+    );
+}
+
+#[test]
+fn semantic_switch_int_verifier_rejects_malformed_terminators() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "semantic_switch_verify.fe".into(),
+        r#"
+fn dense(_ x: u8) -> u256 {
+    match x {
+        0 => 1
+        1 => 2
+        _ => 0
+    }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let valid = semantic_body(&db, top_mod, "dense");
+    verify_semantic_body(valid).expect("valid SwitchInt body verifies");
+
+    let mut missing_local = valid.clone();
+    let invalid_local = SLocalId::new(missing_local.locals.len());
+    for block in &mut missing_local.blocks {
+        if let STerminatorKind::SwitchInt { value, .. } = &mut block.terminator.kind {
+            value.value = invalid_local;
+        }
+    }
+    assert_eq!(
+        verify_semantic_body(&missing_local),
+        Err(SemanticVerifyError::MissingSemanticLocal(invalid_local))
+    );
+
+    let mut duplicate_key = valid.clone();
+    for block in &mut duplicate_key.blocks {
+        if let STerminatorKind::SwitchInt { cases, .. } = &mut block.terminator.kind {
+            cases[1].0 = cases[0].0;
+        }
+    }
+    assert_eq!(
+        verify_semantic_body(&duplicate_key),
+        Err(SemanticVerifyError::DuplicateSemanticSwitchKey)
+    );
+
+    let invalid_block = SBlockId::new(valid.blocks.len());
+    let mut missing_case_block = valid.clone();
+    for block in &mut missing_case_block.blocks {
+        if let STerminatorKind::SwitchInt { cases, .. } = &mut block.terminator.kind {
+            cases[0].1 = invalid_block;
+        }
+    }
+    assert_eq!(
+        verify_semantic_body(&missing_case_block),
+        Err(SemanticVerifyError::MissingSemanticBlock(invalid_block))
+    );
+
+    let mut missing_default_block = valid.clone();
+    for block in &mut missing_default_block.blocks {
+        if let STerminatorKind::SwitchInt { default, .. } = &mut block.terminator.kind {
+            *default = invalid_block;
+        }
+    }
+    assert_eq!(
+        verify_semantic_body(&missing_default_block),
+        Err(SemanticVerifyError::MissingSemanticBlock(invalid_block))
+    );
 }

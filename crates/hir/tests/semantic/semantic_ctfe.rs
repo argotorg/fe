@@ -1753,3 +1753,72 @@ const fn answer() -> u32 {
     };
     assert_eq!(value.to_usize(), Some(5));
 }
+
+#[test]
+fn semantic_ctfe_int_match_extracts_symbolic_select_equivalently() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "semantic_ctfe_int_match.fe".into(),
+        r#"
+const fn from_match1<const N: usize>() -> usize {
+    match N {
+        0 => 1,
+        _ => 2,
+    }
+}
+
+const fn from_if1<const N: usize>() -> usize {
+    if N == 0 { 1 } else { 2 }
+}
+
+const fn from_match2<const N: usize>() -> usize {
+    match N {
+        0 => 1,
+        1 => 2,
+        _ => 3,
+    }
+}
+
+const fn from_if2<const N: usize>() -> usize {
+    if N == 0 {
+        1
+    } else if N == 1 {
+        2
+    } else {
+        3
+    }
+}
+
+fn unify1<const N: usize>(x: [u8; from_match1<N>()]) -> [u8; from_if1<N>()] {
+    x
+}
+
+fn unify2<const N: usize>(x: [u8; from_match2<N>()]) -> [u8; from_if2<N>()] {
+    x
+}
+
+const fn check_concrete() -> usize {
+    from_match2<0>() * 100 + from_match2<1>() * 10 + from_match2<9>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+    let func = find_func(&db, top_mod, "check_concrete");
+    let value = match eval_body_owner_const(
+        &db,
+        BodyOwner::Func(func, None),
+        GenericSubst::for_owner(&db, func.into(), Vec::new()),
+    ) {
+        EvalOutcome::Ready(value) => value,
+        outcome => panic!("{outcome:?}"),
+    };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = value.value(&db)
+    else {
+        panic!("expected scalar");
+    };
+    assert_eq!(value.to_usize(), Some(123));
+}

@@ -786,6 +786,16 @@ pub enum STerminatorKind<'db> {
         cases: Box<[(VariantIndex, SBlockId)]>,
         default: Option<SBlockId>,
     },
+    /// Goes to the case whose key equals `value`, else to `default`. `ty` is an
+    /// integer type; every key is an integer constant of `ty`; keys are
+    /// distinct. An integer switch always has a default, because the integer
+    /// constructor space is open.
+    SwitchInt {
+        value: SOperand,
+        ty: TyId<'db>,
+        cases: Box<[(SemConstId<'db>, SBlockId)]>,
+        default: SBlockId,
+    },
     /// Execution fails.
     Fail(FailReason<'db>),
     /// Control never reaches here: the rest of a block after a call that
@@ -812,6 +822,11 @@ impl STerminatorKind<'_> {
                 .map(|(_, block)| *block)
                 .chain(*default)
                 .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter()
+                .map(|(_, block)| *block)
+                .chain(std::iter::once(*default))
+                .collect(),
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
         }
     }
@@ -828,6 +843,11 @@ impl STerminatorKind<'_> {
                 .map(|(_, block)| block)
                 .chain(default.as_mut())
                 .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter_mut()
+                .map(|(_, block)| block)
+                .chain(std::iter::once(default))
+                .collect(),
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
         }
     }
@@ -837,6 +857,7 @@ impl STerminatorKind<'_> {
             Self::Goto(_) | Self::Fail(_) | Self::Unreachable | Self::Return(None) => Vec::new(),
             Self::Branch { cond: value, .. }
             | Self::MatchEnum { value, .. }
+            | Self::SwitchInt { value, .. }
             | Self::Return(Some(value))
             | Self::Yield { value, .. } => vec![value.value],
         }
