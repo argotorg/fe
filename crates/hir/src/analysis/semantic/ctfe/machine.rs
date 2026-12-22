@@ -2744,12 +2744,55 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_ty};
         use rustc_hash::FxHashSet;
 
+        use crate::analysis::ty::adt_def::AdtDef;
+
+        type EmbedMemo<'db> = FxHashMap<(TyId<'db>, TyId<'db>), bool>;
+
+        fn ty_embeds<'db>(
+            db: &'db dyn HirAnalysisDb,
+            small: TyId<'db>,
+            large: TyId<'db>,
+            memo: &mut EmbedMemo<'db>,
+        ) -> bool {
+            if small == large {
+                return true;
+            }
+            if let Some(&result) = memo.get(&(small, large)) {
+                return result;
+            }
+            let TyData::TyApp(head, arg) = large.data(db) else {
+                return false;
+            };
+            let result = ty_embeds(db, small, *head, memo)
+                || ty_embeds(db, small, *arg, memo)
+                || matches!(small.data(db), TyData::TyApp(h, a)
+                    if ty_embeds(db, *h, *head, memo) && ty_embeds(db, *a, *arg, memo));
+            memo.insert((small, large), result);
+            result
+        }
+
+        fn args_embed<'db>(
+            db: &'db dyn HirAnalysisDb,
+            small: &[TyId<'db>],
+            large: &[TyId<'db>],
+            memo: &mut EmbedMemo<'db>,
+        ) -> bool {
+            small.len() == large.len()
+                && small
+                    .iter()
+                    .zip(large)
+                    .all(|(&s, &l)| ty_embeds(db, s, l, memo))
+        }
+
         struct IngotCollector<'db, 'a> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
             expanded_tys: FxHashSet<TyId<'db>>,
             visited: FxHashSet<TyId<'db>>,
-            active_adt_depth: FxHashMap<crate::analysis::ty::adt_def::AdtDef<'db>, usize>,
+            active_tys: FxHashSet<TyId<'db>>,
+            active_adt_insts: FxHashMap<AdtDef<'db>, Vec<&'db [TyId<'db>]>>,
+            embed_memo: EmbedMemo<'db>,
+            guard_skips: usize,
             steps: &'a mut usize,
             step_limit: usize,
             origin: SemOrigin<'db>,
@@ -2773,12 +2816,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
 
             fn visit_ty(&mut self, ty: TyId<'db>) {
-                const MAX_ACTIVE_ADT_DEPTH: usize = 8;
                 if self.step_error.is_some() {
                     return;
                 }
                 #[cfg(test)]
                 REFLECTION_VISITS.set(REFLECTION_VISITS.get() + 1);
+                if self.expanded_tys.contains(&ty) || !self.active_tys.insert(ty) {
+                    return;
+                }
+                let skips_before = self.guard_skips;
+                self.expand(ty);
+                self.active_tys.remove(&ty);
+                // A shallower sibling can finish a subtree pruned on this path.
+                if self.guard_skips == skips_before && self.step_error.is_none() {
+                    self.expanded_tys.insert(ty);
+                }
+            }
+        }
+
+        impl<'db> IngotCollector<'db, '_> {
+            fn expand(&mut self, ty: TyId<'db>) {
                 if self.visited.insert(ty) {
                     if !self.charge_step() {
                         return;
@@ -2788,47 +2845,50 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     {
                         self.ingots.push(ingot);
                     }
-                    // Visit existing arguments before guarding against recursive field types.
-                    walk_ty(self, ty);
                 }
-                // A previous visit may have skipped fields at the depth limit.
-                if self.step_error.is_some() || self.expanded_tys.contains(&ty) {
+                // Walk arguments before pushing this ADT, including on incomplete retries.
+                walk_ty(self, ty);
+                if self.step_error.is_some() {
                     return;
                 }
-                if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) {
-                    let args = ty.generic_args(self.db);
-                    // Projections can reveal another instance of this ADT. Bound only
-                    // active nesting so growing arguments like R<[T; 1]> terminate.
-                    let depth = self.active_adt_depth.get(adt).copied().unwrap_or(0);
-                    if args.len() == adt.params(self.db).len() && depth < MAX_ACTIVE_ADT_DEPTH {
-                        if !self.charge_step() {
-                            return;
-                        }
-                        self.active_adt_depth.insert(*adt, depth + 1);
-                        self.expanded_tys.insert(ty);
-                        let scope = adt.scope(self.db);
-                        let empty = PredicateListId::empty_list(self.db);
-                        'variants: for variant_fields in adt.fields(self.db) {
-                            for field_ty in variant_fields.iter_types(self.db) {
-                                let inst = normalize_ty(
-                                    self.db,
-                                    field_ty.instantiate(self.db, args),
-                                    scope,
-                                    empty,
-                                );
-                                self.visit_ty(inst);
-                                if self.step_error.is_some() {
-                                    break 'variants;
-                                }
-                            }
-                        }
-                        if depth == 0 {
-                            self.active_adt_depth.remove(adt);
-                        } else {
-                            self.active_adt_depth.insert(*adt, depth);
+                let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) else {
+                    return;
+                };
+                let args = ty.generic_args(self.db);
+                if args.len() != adt.params(self.db).len() {
+                    return;
+                }
+                // Stop growing recursion like R<T> -> R<[T; 1]>, while allowing
+                // projections to pass through unrelated arguments at any depth.
+                let active = self.active_adt_insts.entry(*adt).or_default();
+                if active
+                    .iter()
+                    .any(|ancestor| args_embed(self.db, ancestor, args, &mut self.embed_memo))
+                {
+                    self.guard_skips += 1;
+                    return;
+                }
+                if !self.charge_step() {
+                    return;
+                }
+                self.active_adt_insts.get_mut(adt).unwrap().push(args);
+                let scope = adt.scope(self.db);
+                let empty = PredicateListId::empty_list(self.db);
+                'variants: for variant_fields in adt.fields(self.db) {
+                    for field_ty in variant_fields.iter_types(self.db) {
+                        let inst = normalize_ty(
+                            self.db,
+                            field_ty.instantiate(self.db, args),
+                            scope,
+                            empty,
+                        );
+                        self.visit_ty(inst);
+                        if self.step_error.is_some() {
+                            break 'variants;
                         }
                     }
                 }
+                self.active_adt_insts.get_mut(adt).unwrap().pop();
             }
         }
         let mut collector = IngotCollector {
@@ -2836,7 +2896,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ingots: &mut self.reflected_ingots,
             expanded_tys: FxHashSet::default(),
             visited: FxHashSet::default(),
-            active_adt_depth: FxHashMap::default(),
+            active_tys: FxHashSet::default(),
+            active_adt_insts: FxHashMap::default(),
+            embed_memo: FxHashMap::default(),
+            guard_skips: 0,
             steps: &mut self.steps,
             step_limit: self.config.step_limit,
             origin,
@@ -4966,6 +5029,65 @@ struct Wrapper<T: Trait> { pub value: T::Output }
 impl Trait for A { type Output = Wrapper<B> }
 impl Trait for B { type Output = core::Option<u256> }
 const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)
+"#,
+        );
+    }
+
+    const PROJECTED_WRAPPERS: &str = r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct Wrapper<T: Trait> { pub value: T::Output }
+struct A1 {}
+struct A2 {}
+struct A3 {}
+struct A4 {}
+struct A5 {}
+struct A6 {}
+struct A7 {}
+struct A8 {}
+struct A9 {}
+impl Trait for A1 { type Output = Wrapper<A2> }
+impl Trait for A2 { type Output = Wrapper<A3> }
+impl Trait for A3 { type Output = Wrapper<A4> }
+impl Trait for A4 { type Output = Wrapper<A5> }
+impl Trait for A5 { type Output = Wrapper<A6> }
+impl Trait for A6 { type Output = Wrapper<A7> }
+impl Trait for A7 { type Output = Wrapper<A8> }
+impl Trait for A8 { type Output = Wrapper<A9> }
+impl Trait for A9 { type Output = core::Option<u256> }
+"#;
+
+    #[test]
+    fn reflect_records_ninth_projected_wrapper() {
+        assert_projection_ingot_evidence(&format!(
+            "{PROJECTED_WRAPPERS}const K: TypeKind uses (Reflect) = kind_of(Wrapper<A1>)\n"
+        ));
+    }
+
+    #[test]
+    fn reflect_records_projected_wrappers_in_either_sibling_order() {
+        for (first, second) in [("A1", "A5"), ("A5", "A1")] {
+            assert_projection_ingot_evidence(&format!(
+                "{PROJECTED_WRAPPERS}struct Outer {{ a: Wrapper<{first}>, b: Wrapper<{second}> }}\n\
+                 const K: TypeKind uses (Reflect) = kind_of(Outer)\n"
+            ));
+        }
+    }
+
+    #[test]
+    fn reflect_retries_guarded_projection_from_shallower_sibling() {
+        // A embeds in Container<A>, so the first path leaves Wrapper<B> incomplete.
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct B {}
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl Trait for A { type Output = Wrapper<B> }
+impl Trait for B { type Output = Wrapper<Container<A>> }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+struct Outer { a: Wrapper<A>, b: Wrapper<B> }
+const K: TypeKind uses (Reflect) = kind_of(Outer)
 "#,
         );
     }
