@@ -1456,6 +1456,7 @@ fn may_halt_successfully<'db>(
 }
 
 struct PhaseReach<'a, 'db> {
+    resumes: Vec<NBlockId>,
     statements: Vec<&'a NStatement<'db>>,
     returns: bool,
 }
@@ -1471,17 +1472,11 @@ fn phase_reach<'a, 'db>(
     let mut pending = match phase {
         _ if !is_projection => vec![body.entry],
         HaltPhase::Entry | HaltPhase::Unwind => vec![body.entry],
-        HaltPhase::Slide => body
-            .blocks
-            .iter()
-            .filter_map(|block| match &block.terminator.kind {
-                NTerminatorKind::Yield { resume, .. } => Some(resume.block),
-                _ => None,
-            })
-            .collect(),
+        HaltPhase::Slide => phase_reach(db, body, true, HaltPhase::Entry).resumes,
     };
     let mut seen = FxHashSet::default();
     let mut reach = PhaseReach {
+        resumes: Vec::new(),
         statements: Vec::new(),
         returns: false,
     };
@@ -1499,7 +1494,9 @@ fn phase_reach<'a, 'db>(
         }
         let term = &data.terminator.kind;
         reach.returns |= matches!(term, NTerminatorKind::Return(_));
-        if !matches!(term, NTerminatorKind::Yield { .. }) {
+        if let NTerminatorKind::Yield { resume, .. } = term {
+            reach.resumes.push(resume.block);
+        } else {
             pending.extend(term.successors().into_iter().map(|succ| succ.block));
         }
     }

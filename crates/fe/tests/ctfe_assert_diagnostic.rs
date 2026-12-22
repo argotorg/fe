@@ -905,6 +905,40 @@ fn outer() -> mut u32 uses (counters: mut Counters<0>) {
 
     for (name, function, call, writes_back) in [
         (
+            "panic_before_outer_yield",
+            r#"fn inner() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    core::panic()
+}
+
+fn update(_ x: mut u32) { x = 1 }
+
+fn outer() -> mut u32 uses (x: mut u32) {
+    update(mut inner())
+    yield mut x
+}"#,
+            "with (mut counters[key]) { update(mut outer()) }",
+            false,
+        ),
+        (
+            "panic_in_helper_before_outer_yield",
+            r#"fn inner() -> mut u32 uses (x: mut u32) {
+    yield mut x
+    core::panic()
+}
+
+fn update(_ x: mut u32) { x = 1 }
+
+fn helper() uses (x: mut u32) { update(mut inner()) }
+
+fn outer() -> mut u32 uses (x: mut u32) {
+    helper()
+    yield mut x
+}"#,
+            "with (mut counters[key]) { update(mut outer()) }",
+            false,
+        ),
+        (
             "panic_in_nested_slide",
             r#"fn inner() -> mut u32 uses (x: mut u32) {
     yield mut x
