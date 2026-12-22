@@ -1556,3 +1556,65 @@ fn use_arr<T: A>(_ x: [u8; T::Inner::N]) -> u256 {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn assoc_const_uses_owner_arguments() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "assoc_const_uses_owner_arguments.fe".into(),
+        r#"
+trait Base<X> { const K: u256 }
+trait Mid<X>: Base<X> {}
+trait Derived<X>: Mid<X> {}
+trait Owner<X> { type Out: Derived<X> }
+fn f<X, T: Owner<u8>>() -> u256 { T::Out::K }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn growing_recursive_node_emits_local_equalities() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "growing_recursive_node_emits_local_equalities.fe".into(),
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait R<X> {
+    type Next: R<(X, u8)>
+    type Out: Sub<Elem = X>
+}
+trait Root<X> { type Via: R<X> }
+fn needs_marker<T: Marker>() {}
+fn check<U, T: Root<U>>() {
+    needs_marker<(U, u8)>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn default_method_self_is_a_real_equality_argument() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "default_method_self_is_a_real_equality_argument.fe".into(),
+        r#"
+trait Marker {}
+trait Sub { type Elem: Marker }
+trait Outer { type Inner }
+fn needs_marker<T: Marker>() {}
+trait R<X> {
+    type Out: Sub<Elem = X>
+    fn check<V: Outer>() where V::Inner: R<Self> {
+        needs_marker<Self>()
+    }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}

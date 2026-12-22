@@ -19,7 +19,9 @@ use crate::analysis::{
         normalize::{normalize_from_assumptions, normalize_ty},
         trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
         trait_lower::{lower_impl_trait, lower_trait_ref, lower_trait_ref_with_minter},
-        trait_resolution::{PredicateListId, Selection, TraitSolveCx, assoc_type_implied_supertrait_bounds},
+        trait_resolution::{
+            PredicateListId, Selection, TraitSolveCx, assoc_type_implied_supertrait_bounds,
+        },
         ty_def::{TyBase, TyData, TyId, TyVarSort},
         ty_lower::{collect_generic_params, lower_hir_ty, lower_hir_ty_with_minter},
         unify::InferenceKey,
@@ -703,37 +705,41 @@ pub(crate) fn resolve_assoc_item_path<'db>(
         }
     }
     if let TyData::AssocTy(assoc_ty) = self_ty.data(db) {
-            let check_assumptions = match own_inst {
-                Some(inst) => assumptions.merge(db, PredicateListId::new(db, vec![inst])),
-                None => assumptions,
-            };
-            let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(check_assumptions);
-            if !matches!(
-                resolve_trait_impl_instance(db, solve_cx, assoc_ty.trait_.as_predicate(db)),
-                Selection::Unique(resolved)
-                    if matches!(resolved.selected().origin(db), ImplementorOrigin::Assumption)
-            ) {
-                return AssocItemPathRes::NotFound;
+        let check_assumptions = match own_inst {
+            Some(inst) => assumptions.merge(db, PredicateListId::new(db, vec![inst])),
+            None => assumptions,
+        };
+        let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(check_assumptions);
+        if !matches!(
+            resolve_trait_impl_instance(db, solve_cx, assoc_ty.trait_.as_predicate(db)),
+            Selection::Unique(resolved)
+                if matches!(resolved.selected().origin(db), ImplementorOrigin::Assumption)
+        ) {
+            return AssocItemPathRes::NotFound;
+        }
+        let norm_assumptions = check_assumptions.extend_all_bounds(db);
+        let owner_trait = assoc_ty.trait_.def(db);
+        let implied = assoc_type_implied_supertrait_bounds(db, owner_trait, assoc_ty.name)
+            .list(db)
+            .iter()
+            .copied()
+            .map(|bound| {
+                let bound_inst = Binder::bind(owner_trait.into(), bound)
+                    .instantiate(db, assoc_ty.trait_.args(db));
+                normalize_from_assumptions(db, bound_inst, scope, norm_assumptions)
+            })
+            .filter(|inst| inst.self_ty(db) == self_ty)
+            .filter_map(|inst| Some((canonical_row_inst(db, inst), item(inst.def(db), name)?)))
+            .collect::<indexmap::IndexSet<_>>();
+        match implied.len() {
+            0 => (),
+            1 => return AssocItemPathRes::Found(implied[0].0, implied[0].1),
+            _ => {
+                return AssocItemPathRes::Ambiguous(
+                    implied.into_iter().map(|(inst, _)| inst).collect(),
+                );
             }
-            let norm_assumptions = check_assumptions.extend_all_bounds(db);
-            let owner_trait = assoc_ty.trait_.def(db);
-            let implied = assoc_type_implied_supertrait_bounds(db, owner_trait, assoc_ty.name)
-                .list(db)
-                .iter()
-                .copied()
-                .map(|bound| {
-                    let bound_inst = Binder::bind(owner_trait.into(), bound)
-                        .instantiate(db, assoc_ty.trait_.args(db));
-                    normalize_from_assumptions(db, bound_inst, scope, norm_assumptions)
-                })
-                .filter(|inst| inst.self_ty(db) == self_ty)
-                .filter_map(|inst| Some((canonical_row_inst(db, inst), item(inst.def(db), name)?)))
-                .collect::<indexmap::IndexSet<_>>();
-            match implied.len() {
-                0 => (),
-                1 => return AssocItemPathRes::Found(implied[0].0, implied[0].1),
-                _ => return AssocItemPathRes::Ambiguous(implied.into_iter().map(|(inst, _)| inst).collect()),
-            }
+        }
     }
     AssocItemPathRes::NotFound
 }

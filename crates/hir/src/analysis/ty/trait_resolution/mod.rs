@@ -2052,7 +2052,7 @@ fn expand_independent_equalities<'db>(
         }
         let trait_ = node.0;
         let args = &node.1;
-        if let Some(anc_idx) = active_stack.iter().position(|anc| {
+        let pruned_at = active_stack.iter().position(|anc| {
             let (ancestor, old_args) = &anc.node;
             if *ancestor != trait_ {
                 return false;
@@ -2073,25 +2073,34 @@ fn expand_independent_equalities<'db>(
                 collect_ty_subtys(db, arg, &mut nested);
                 old_args.iter().any(|old| nested.contains(old))
             })
-        }) {
-            if let Some(parent) = active_stack.last_mut() {
-                parent.min_pruned_anc = parent.min_pruned_anc.min(anc_idx);
-            }
-            continue;
+        });
+        if let Some(anc_idx) = pruned_at
+            && let Some(parent) = active_stack.last_mut()
+        {
+            parent.min_pruned_anc = parent.min_pruned_anc.min(anc_idx);
         }
 
-        let formal_self = trait_.params(db)[0];
+        // The caller may pass this very trait's Self as a real argument.
+        // Reserve an index outside the declaration for the local receiver.
+        let TyData::TyParam(receiver) = trait_.params(db)[0].data(db) else {
+            unreachable!()
+        };
+        let mut receiver = receiver.clone();
+        receiver.idx = usize::MAX;
+        let formal_self = TyId::new(db, TyData::TyParam(receiver));
         let mut formal_args = vec![formal_self];
         formal_args.extend_from_slice(args);
-        let depth = active_stack.len();
-        active_index.insert(node.clone(), depth);
-        active_stack.push(ActiveFrame {
-            node,
-            lowlink: depth,
-            min_pruned_anc: usize::MAX,
-            scc_start: scc_stack.len(),
-        });
-        pending.push(None);
+        if pruned_at.is_none() {
+            let depth = active_stack.len();
+            active_index.insert(node.clone(), depth);
+            active_stack.push(ActiveFrame {
+                node,
+                lowlink: depth,
+                min_pruned_anc: usize::MAX,
+                scc_start: scc_stack.len(),
+            });
+            pending.push(None);
+        }
         for edge in trait_direct_expansion_edges(db, trait_) {
             let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
             if edge.assoc_type_bindings(db).is_empty() && !reaches_binding {
@@ -2101,7 +2110,8 @@ fn expand_independent_equalities<'db>(
             if !inst.assoc_type_bindings(db).is_empty() {
                 emit_binding_consequences(db, inst, formal_self, &mut emit);
             }
-            if reaches_binding {
+            // Even a growing node contributes its own bindings before traversal stops.
+            if pruned_at.is_none() && reaches_binding {
                 pending.push(Some((inst.def(db), inst.args(db)[1..].to_vec())));
             }
         }
