@@ -1752,12 +1752,8 @@ impl<'db> PredicateListId<'db> {
                     hir_trait.scope(),
                     evidence,
                 );
-                let Some(inst) =
-                    filter_recursive_projections(db, pred, inst, Expansion::SupertraitsOnly)
-                else {
-                    continue;
-                };
-
+                // Member lookup follows only supertraits. The worklist bounds cycles
+                // while preserving finite repeated projections in arguments.
                 work.derive(db, idx, inst);
             }
         }
@@ -1835,8 +1831,7 @@ impl<'db> PredicateListId<'db> {
                     continue;
                 }
                 let inst = normalize_from_assumptions(db, inst, hir_trait.scope(), evidence);
-                let Some(inst) = filter_recursive_projections(db, pred, inst, Expansion::AllBounds)
-                else {
+                let Some(inst) = filter_recursive_projections(db, pred, inst) else {
                     continue;
                 };
 
@@ -1918,8 +1913,7 @@ impl<'db> PredicateListId<'db> {
                     // would be a second candidate for every method of the impl.
                     // A bound still generic in an argument or a binding,
                     // `Reader: Read<T>`, is evidence no implementation gives.
-                    let Some(trait_inst) =
-                        filter_recursive_projections(db, pred, trait_inst, Expansion::AllBounds)
+                    let Some(trait_inst) = filter_recursive_projections(db, pred, trait_inst)
                     else {
                         continue;
                     };
@@ -2070,6 +2064,9 @@ fn ty_embeds<'db>(
     }
     let result = small == large
         || match (small.data(db), large.data(db)) {
+            // Const values and expression captures can change indefinitely at
+            // the same position. Use one label for them in the growth test.
+            (TyData::ConstTy(_), TyData::ConstTy(_)) => true,
             (s, TyData::TyApp(l, r)) => {
                 ty_embeds(db, small, *l, memo)
                     || ty_embeds(db, small, *r, memo)
@@ -2383,8 +2380,7 @@ fn emit_binding_consequences<'db>(
                 owner.scope(),
                 evidence,
             );
-            let Some(bound) = filter_recursive_projections(db, inst, bound, Expansion::AllBounds)
-            else {
+            let Some(bound) = filter_recursive_projections(db, inst, bound) else {
                 continue;
             };
             if predicate_is_concrete(db, bound) {
@@ -2620,7 +2616,6 @@ fn filter_recursive_projections<'db>(
     db: &'db dyn HirAnalysisDb,
     pred: TraitInstId<'db>,
     inst: TraitInstId<'db>,
-    expansion: Expansion,
 ) -> Option<TraitInstId<'db>> {
     if !predicate_has_recursive_assoc_projection(db, inst) {
         return Some(inst);
@@ -2641,12 +2636,10 @@ fn filter_recursive_projections<'db>(
     if inst.args(db).iter().any(|&ty| recursive(ty)) {
         return None;
     }
-    // Supertrait-only lookup never follows associated type bounds. During
-    // full expansion, even a projected receiver may have an explicit bound
+    // During full expansion, even a projected receiver may have an explicit bound
     // absent from its declaration. Keep finite transfers unless a return path
     // can turn each new binding into the next receiver.
-    if matches!(expansion, Expansion::SupertraitsOnly)
-        || matches!(inst.self_ty(db).data(db), TyData::TyParam(_))
+    if matches!(inst.self_ty(db).data(db), TyData::TyParam(_))
         || !expansion_reaches_trait(db, inst.def(db), pred.def(db))
     {
         return Some(inst);
@@ -3862,12 +3855,7 @@ fn probe<T: Mirror>() {}
         );
         assert!(!super::predicate_has_recursive_assoc_projection(&db, inst));
         assert_eq!(
-            super::filter_recursive_projections(
-                &db,
-                mirror_inst,
-                inst,
-                super::Expansion::AllBounds
-            ),
+            super::filter_recursive_projections(&db, mirror_inst, inst),
             Some(inst)
         );
     }

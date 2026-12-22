@@ -2361,3 +2361,43 @@ fn f<U, T: R<U>>(_ x: T::A::C) -> u256 { x.mark() }
         db.assert_no_diags(top_mod);
     }
 }
+
+#[test]
+fn changing_const_argument_bounds_recursive_expansion() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "changing_const.fe".into(),
+        r#"
+trait Step { type Next: Step }
+trait R<const N: usize>: Step {
+    type Tag
+    type Out: R<{N + 1}, Out = Self, Tag = Self::Next::Next>
+}
+fn check<T: R<0, Out = T>>() {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let check = top_mod.all_funcs(&db)[0];
+    let env = param_env(&db, ItemKind::Func(check));
+    assert_eq!(env.list(&db).len(), 5);
+}
+
+#[test]
+fn inherited_constant_preserves_repeated_projection_argument() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "inherited_constant.fe".into(),
+        r#"
+trait Step { type Next: Step }
+trait Base<X> { const K: u8 }
+impl<X, Y> Base<X> for Y { const K: u8 = 1 }
+trait Derived<X: Step>: Base<X::Next> {}
+trait Owner: Step {
+    type Out: Derived<Self::Next>
+    fn value() -> u8 { Self::Out::K }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
