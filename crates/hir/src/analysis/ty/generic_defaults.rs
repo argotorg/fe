@@ -1041,9 +1041,6 @@ fn const_body_mentions_trait_self<'db>(
         }
         return false;
     }
-    if param_idx == 0 {
-        return false;
-    }
     let Some(deps) = const_body_parameter_dependencies(db, value, expected, owner, None) else {
         return false;
     };
@@ -1996,6 +1993,34 @@ fn use_rec<X: Rec>() {}
             "assoc type binding must not satisfy positional param T"
         );
         let _ = db.run_on_top_mod(module);
+    }
+
+    #[test]
+    fn first_const_default_selecting_method_through_self_bound_stays_open() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("first_const_default_self_bound.fe"),
+            r#"
+trait Len<S> {
+    const fn len() -> usize
+}
+struct Fixed {}
+trait Tr<const N: usize = { Fixed::len() }> where Fixed: Len<Self> {}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        // Skip assert_no_diags because Fixed: Len<Self> triggers ConcreteTypeBound.
+        let tr = module
+            .all_traits(&db)
+            .iter()
+            .copied()
+            .find(|tr| tr.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Tr"))
+            .expect("Tr trait");
+        assert!(!trait_default_is_closed_and_self_free(&db, tr, 0));
+
+        let mut args = Vec::new();
+        complete_closed_family_defaults(&db, tr, &LoweringContext::new(), &mut args);
+        assert!(args.is_empty(), "N must stay open until Self is known");
     }
 
     #[test]
