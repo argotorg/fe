@@ -36,3 +36,13 @@ fn choose<const N: usize>() -> usize {
 }
 
 fn chosen<const N: usize>(_ x: [u8; choose<N>()]) {}
+
+fn id_let_bool<const B: bool>(_ x: own if let true = B { u8 } else { u16 }) -> if let true = B { u8 } else { u16 } { x }
+
+fn maybe_size(_ n: usize) -> Option<usize> {
+    if n > 0 { Option::Some(n) } else { Option::None }
+}
+
+fn id_let_opt<const N: usize>(
+    _ x: own if let Option::Some(n) = maybe_size(N) { [u8; n] } else { u64 },
+) -> if let Option::Some(m) = maybe_size(N) { [u8; m] } else { u64 } { x }

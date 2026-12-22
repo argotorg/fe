@@ -1295,15 +1295,26 @@ fn expr_bodies_structurally_equal<'db>(
         c1: crate::hir_def::CondId,
         c2: crate::hir_def::CondId,
     ) -> bool {
-        use crate::hir_def::{Cond, Partial::Present};
+        use crate::hir_def::{Cond, LogicalBinOp, Partial::Present};
         match (b1.conds(db).get(c1), b2.conds(db).get(c2)) {
             (Some(Present(Cond::Expr(x))), Some(Present(Cond::Expr(y)))) => {
                 expr_eq(db, b1, b2, typed, bindings, *x, *y)
             }
+            (Some(Present(Cond::Let(p1, x))), Some(Present(Cond::Let(p2, y)))) => {
+                expr_eq(db, b1, b2, typed, bindings, *x, *y)
+                    && pat_eq(db, b1, b2, typed, bindings, *p1, *p2)
+            }
             (Some(Present(Cond::Bin(l1, r1, op1))), Some(Present(Cond::Bin(l2, r2, op2)))) => {
+                // Only && can extend the binding scope. The parser rejects let under ||.
+                let start = bindings.locals.len();
+                let valid_scope = |bindings: &Bindings<'_, 'db>| {
+                    *op1 == LogicalBinOp::And || bindings.locals.len() == start
+                };
                 op1 == op2
                     && cond_eq(db, b1, b2, typed, bindings, *l1, *l2)
+                    && valid_scope(bindings)
                     && cond_eq(db, b1, b2, typed, bindings, *r1, *r2)
+                    && valid_scope(bindings)
             }
             _ => false,
         }
@@ -1428,8 +1439,11 @@ fn expr_bodies_structurally_equal<'db>(
                 op1 == op2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
             }
             (Expr::If(c1, t1, el1), Expr::If(c2, t2, el2)) => {
-                cond_eq(db, b1, b2, (typed1, typed2), bindings, c1, c2)
-                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, t1, t2)
+                let start = bindings.locals.len();
+                let equal = cond_eq(db, b1, b2, (typed1, typed2), bindings, c1, c2)
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, t1, t2);
+                bindings.locals.truncate(start);
+                equal
                     && match (el1, el2) {
                         (Some(a), Some(b)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, a, b),
                         (None, None) => true,
