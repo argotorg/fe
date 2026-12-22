@@ -156,6 +156,22 @@ pub enum CtfeError<'db> {
 }
 
 impl<'db> CtfeError<'db> {
+    fn from_invalid_type(
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        cause: InvalidCause<'db>,
+    ) -> Self {
+        match cause {
+            InvalidCause::ConstEvalDivisionByZero { .. } => Self::DivisionByZero { origin },
+            InvalidCause::ConstEvalArithmeticOverflow { .. } => Self::ArithmeticOverflow { origin },
+            InvalidCause::ConstEvalNegativeExponent { .. } => Self::NegativeExponent { origin },
+            cause => Self::InvalidOperation {
+                origin,
+                message: cause.pretty_print(db),
+            },
+        }
+    }
+
     /// Whether the root error (through any `CalleeError` chain) is a
     /// recursive-const error.
     pub fn root_is_recursive_const(&self) -> bool {
@@ -2548,19 +2564,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                     message: "concrete type size could not be determined".to_string(),
                 },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalDivisionByZero { .. }) => {
-                    CtfeError::DivisionByZero { origin }
+                RuntimeSizeError::InvalidType(cause) => {
+                    CtfeError::from_invalid_type(self.db, origin, cause)
                 }
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalArithmeticOverflow {
-                    ..
-                }) => CtfeError::ArithmeticOverflow { origin },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalNegativeExponent {
-                    ..
-                }) => CtfeError::NegativeExponent { origin },
-                RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
-                    origin,
-                    message: cause.pretty_print(self.db),
-                },
             })?
             // Only a type that still names a parameter has no size yet.
             .ok_or_else(|| {
@@ -3352,30 +3358,34 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let key = instance.key(self.db);
                 let scope = key.owner(self.db).scope();
                 let assumptions = self.active_assumptions();
-                let acc = match base {
+                let application = match base {
                     TypeConstructor::Base(ty) => {
                         use crate::analysis::ty::{
                             const_ty::LoweringContext, generic_defaults::DefaultApplication,
                         };
-                        if let TyData::TyBase(TyBase::Adt(adt)) = ty.data(self.db) {
+                        let lowering = LoweringContext::new().recording_formed_types();
+                        let (adt_base, prefix_args) = ty.decompose_ty_app(self.db);
+                        operands.splice(..0, prefix_args.iter().copied());
+                        if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db) {
                             operands = adt
                                 .param_set(self.db)
                                 .complete_args(
                                     self.db,
                                     &[],
                                     &operands,
-                                    DefaultApplication::StructuralMetadata(&LoweringContext::new()),
+                                    DefaultApplication::StructuralMetadata(&lowering),
                                 )
                                 .map_err(|_| CtfeError::InvalidOperation {
                                     origin,
                                     message: "invalid compile-time ADT arguments".into(),
                                 })?;
                         }
-                        Some(
+                        Some((
                             operands
                                 .into_iter()
-                                .fold(ty, |ty, arg| TyId::app(self.db, ty, arg)),
-                        )
+                                .fold(adt_base, |ty, arg| TyId::app(self.db, ty, arg)),
+                            lowering.take_formed_types(),
+                        ))
                     }
                     TypeConstructor::Alias(alias) => instantiate_constructed_alias(
                         self.db,
@@ -3386,12 +3396,36 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         assumptions,
                     ),
                 };
-                let Some(acc) = acc.filter(|ty| !ty.has_invalid(self.db)) else {
+                let Some((acc, forms)) = application.filter(|(ty, _)| !ty.has_invalid(self.db))
+                else {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "invalid compile-time type application".into(),
                     });
                 };
+                for form in forms {
+                    use crate::analysis::ty::ty_error::{
+                        demanded_ground_const_cause, first_invalid_ty_cause,
+                    };
+                    let form = normalize_ty(self.db, form, scope, assumptions);
+                    if let Some(cause) = first_invalid_ty_cause(self.db, form)
+                        .or_else(|| demanded_ground_const_cause(self.db, form))
+                    {
+                        return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                    }
+                    if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                        self.db,
+                        form,
+                        scope,
+                        assumptions,
+                    ) {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "invalid type formed during compile-time type application"
+                                .into(),
+                        });
+                    }
+                }
                 let expected_kind = expected_ty.is_type_val(self.db).unwrap_or(Kind::Star);
                 if !acc.kind(self.db).does_match(&expected_kind) {
                     return Err(CtfeError::InvalidOperation {

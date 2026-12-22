@@ -483,3 +483,73 @@ fn accept(_ x: own Holder) -> Holder<u8> { x }
     let result = diagnostics(&mut DriverDataBase::default(), path, &wrong);
     assert!(result.contains("Holder<u8>"), "{result}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_erased_defaults() {
+    let source = r#"
+type Erase<T> = u8
+struct S<const N: usize, T = Erase<[u8; 1 / N]>> {}
+type A<const N: usize, T = Erase<[u8; 1 / N]>> = T
+
+fn make(_ n: usize) -> Type { S<n> }
+fn alias(_ n: usize) -> Type { A<n> }
+
+type Bad = make(0)
+type BadAlias = alias(0)
+fn good(_ x: own make(1)) -> S<1, u8> { x }
+fn good_alias(_ x: alias(1)) -> u8 { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/defaults.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[3-0025]: division by zero in const context"; 2]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deep_projection_alone_and_with_sibling() {
+    let source = r#"
+trait Has {
+    type Item
+}
+
+struct Tag {}
+impl Has for Tag {
+    type Item = Type
+}
+
+struct Cell<T: Has> {
+    item: T::Item,
+}
+
+struct Next<T> {}
+impl<T: Has> Has for Next<T> {
+    type Item = Cell<T>
+}
+
+type N1 = Next<Tag>
+type Eight<T> = Next<Next<Next<Next<Next<Next<Next<Next<T>>>>>>>>
+type N64 = Eight<Eight<Eight<Eight<Eight<Eight<Eight<Eight<Tag>>>>>>>>
+
+fn reflect_deep() -> Type { Cell<N64> }
+fn reflect_shared_tree() -> Type { (Cell<N64>, Cell<N1>) }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/deep.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    let deep = format!(
+        "error[3-0099]: `Cell<{}Tag{}>` is a compile-time-only type",
+        "Next<".repeat(64),
+        ">".repeat(64)
+    );
+    assert_eq!(
+        errors,
+        [
+            deep.clone(),
+            deep,
+            "error[3-0099]: `Cell<Next<Tag>>` is a compile-time-only type".into()
+        ]
+    );
+}

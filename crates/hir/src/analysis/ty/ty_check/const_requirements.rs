@@ -1760,7 +1760,7 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     args: &[TyId<'db>],
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
+) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
     if args.len() > alias.param_set.explicit_param_count(db) {
         return None;
     }
@@ -1770,6 +1770,16 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let mut ty = alias.alias_to(db).instantiate_identity();
     let mut forms = alias.formed_types(db).to_vec();
     let mut bounds = collect_constraints(db, owner).instantiate_identity();
+    // Like the RHS, erased default operands must see the enclosing
+    // substitution before the alias arguments are inserted.
+    use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
+    for index in args.len()..alias.param_set.explicit_param_count(db) {
+        if let Some(GenericDefault::Type { formed_types, .. }) =
+            generic_default(db, owner, index).as_ref().ok()?
+        {
+            forms.extend(formed_types.clone().instantiate_identity());
+        }
+    }
     let lowering = LoweringContext::new();
     let application = if let Some(enclosing) = enclosing {
         // These templates still contain the alias's own parameters. The
@@ -1796,9 +1806,8 @@ pub(crate) fn instantiate_constructed_alias<'db>(
         && args
             .iter()
             .copied()
-            .chain(forms)
             .all(|form| constructed_type_is_valid(db, form, scope, assumptions)))
-    .then_some(ty)
+    .then_some((ty, forms))
 }
 
 pub(crate) fn constructed_type_is_valid<'db>(
@@ -3114,5 +3123,8 @@ fn recursive_call_preserves_swapped_alias_operand() {
         PredicateListId::empty_list(&db),
     );
     let default = TyId::tuple_with_elems(&db, &[t, u]);
-    assert_eq!(actual, Some(TyId::tuple_with_elems(&db, &[u, u, default])));
+    assert_eq!(
+        actual.map(|(ty, _)| ty),
+        Some(TyId::tuple_with_elems(&db, &[u, u, default]))
+    );
 }

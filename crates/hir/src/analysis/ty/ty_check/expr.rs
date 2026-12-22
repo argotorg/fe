@@ -4798,7 +4798,6 @@ impl<'db> TyChecker<'db> {
         use super::TypeConstructor;
         let (base, mut cur_kind) = match head_res {
             PathRes::Ty(ty) => {
-                let ty = ty.base_ty(self.db);
                 if ty.const_ty_ty(self.db).is_some() || ty.applicable_ty(self.db).is_none() {
                     return None;
                 }
@@ -4932,26 +4931,27 @@ impl<'db> TyChecker<'db> {
         if let TypeConstructor::Alias(alias) = &base {
             let target = alias.alias_to(self.db).instantiate_identity();
             cur_kind = target.kind(self.db).clone();
-        } else if let TypeConstructor::Base(ty) = &base
-            && let TyData::TyBase(TyBase::Adt(adt)) = ty.data(self.db)
-        {
-            // Only count defaults here. CTFE substitutes the actual local values.
-            let params = adt.param_set(self.db).params(self.db);
-            let owner = adt.as_generic_param_owner(self.db);
-            let mut supplied = args.len();
-            while supplied < params.len()
-                && matches!(
-                    crate::analysis::ty::generic_defaults::generic_default(
-                        self.db, owner, supplied
-                    ),
-                    Ok(Some(_))
-                )
-            {
-                supplied += 1;
-            }
-            if supplied > args.len() {
-                cur_kind =
-                    crate::analysis::ty::ty_def::kind_from_params(self.db, &params[supplied..]);
+        } else if let TypeConstructor::Base(ty) = &base {
+            let (adt_base, prefix_args) = ty.decompose_ty_app(self.db);
+            if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db) {
+                // Only count defaults here. CTFE substitutes the actual local values.
+                let params = adt.param_set(self.db).params(self.db);
+                let owner = adt.as_generic_param_owner(self.db);
+                let mut supplied = prefix_args.len() + args.len();
+                while supplied < params.len()
+                    && matches!(
+                        crate::analysis::ty::generic_defaults::generic_default(
+                            self.db, owner, supplied
+                        ),
+                        Ok(Some(_))
+                    )
+                {
+                    supplied += 1;
+                }
+                if supplied > prefix_args.len() + args.len() {
+                    cur_kind =
+                        crate::analysis::ty::ty_def::kind_from_params(self.db, &params[supplied..]);
+                }
             }
         }
         self.env

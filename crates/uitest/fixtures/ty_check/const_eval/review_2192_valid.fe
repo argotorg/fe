@@ -97,3 +97,21 @@ fn build(_ t: Type, _ b: bool) -> Type {
 
 type Out<T: Allowed, const B: bool> = build(T, B)
 fn bounded<T: Allowed>(_ x: own Out<T, true>) -> Restricted<T> { x }
+
+trait Constructor { type C: * -> * }
+struct Prefix {}
+struct Pair<A, B> { a: A, b: B }
+impl Constructor for Prefix { type C = Pair<u8> }
+fn apply_prefix(_ t: Type) -> Type { Prefix::C<t> }
+fn prefixed(_ x: own apply_prefix(u16)) -> Pair<u8, u16> { x }
+
+fn restricted(_ t: Type) -> Type { Restricted<t> }
+type Conditional<T, const B: bool> = if B { restricted(T) } else { u8 }
+fn conditional<T: Allowed>(_ x: own Conditional<T, true>) -> Restricted<T> { x }
+
+trait TripleConstructor { type C: * -> * -> * }
+struct TriplePrefix {}
+struct Triple<A, B, C = u8> { a: A, b: B, c: C }
+impl TripleConstructor for TriplePrefix { type C = Triple<u16> }
+fn apply_triple(_ t: Type) -> Type { TriplePrefix::C<t> }
+fn prefixed_triple(_ x: own apply_triple(u32)) -> Triple<u16, u32, u8> { x }

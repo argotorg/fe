@@ -1065,7 +1065,13 @@ pub(crate) fn eval_type_eval<'db>(
                 capture.clone(),
                 UnevaluatedConstPolicy::Evaluate,
             );
-            let evaluated = const_ty.evaluate(db, Some(expected));
+            let evaluated = super::const_ty::evaluate_const_ty_with_assumptions(
+                db,
+                const_ty,
+                Some(expected),
+                assumptions,
+            )
+            .0;
             match evaluated.data(db) {
                 ConstTyData::Value(verified) => match verified.value().value(db) {
                     SemConstValue::Type(result_ty) => Some(*result_ty),

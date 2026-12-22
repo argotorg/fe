@@ -263,10 +263,10 @@ pub(crate) fn ty_contains_compile_time_only<'db>(
     ty: TyId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> bool {
-    matches!(
-        CompileTimeScan::default().scan_compile_time_only(db, ty, assumptions),
-        ScanOutcome::Found
-    )
+    let mut scan = CompileTimeScan::default();
+    let outcome = scan.scan_compile_time_only(db, ty, assumptions);
+    // Exact cycles add no leaves, but a budget cutoff can hide one.
+    scan.budget_exceeded || matches!(outcome, ScanOutcome::Found)
 }
 
 const MAX_ADT_REENTRIES: usize = 512;
@@ -279,8 +279,44 @@ enum ScanOutcome {
     NotFound { truncated: bool },
 }
 
+// A recursive ADT built entirely from parameters and fixed runtime
+// constructors can only propagate leaves from its held arguments. Check
+// the finite graph of field templates once, without expanding substitutions.
+// Projections, computed types and applied parameters need the full scan.
+fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> bool {
+    let mut pending = vec![TyId::adt(db, root)];
+    let mut seen = FxHashSet::default();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let (base, args) = ty.decompose_ty_app(db);
+        match base.data(db) {
+            TyData::TyBase(TyBase::Adt(adt)) => {
+                let held = adt_field_params(db, *adt);
+                pending.extend(args.iter().enumerate().filter_map(|(idx, &arg)| {
+                    held.get(idx).copied().unwrap_or(true).then_some(arg)
+                }));
+                pending.extend(
+                    adt.fields(db)
+                        .iter()
+                        .flat_map(|v| v.iter_types(db))
+                        .map(|field| field.instantiate_identity()),
+                );
+            }
+            TyData::TyBase(TyBase::Prim(_)) => pending.extend_from_slice(args),
+            TyData::ConstTy(_) | TyData::Never => {}
+            TyData::TyParam(_) if args.is_empty() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[derive(Default)]
 struct CompileTimeScan<'db> {
+    budget_exceeded: bool,
+    structural: FxHashMap<AdtDef<'db>, bool>,
     total_reentries: usize,
     reentries: FxHashMap<AdtDef<'db>, usize>,
     active_tys: FxHashSet<TyId<'db>>,
@@ -372,10 +408,18 @@ impl<'db> CompileTimeScan<'db> {
                 let prev_reentries = if *depth == 0 {
                     Some(self.reentries.insert(*adt, 0).unwrap_or(0))
                 } else {
+                    if *self
+                        .structural
+                        .entry(*adt)
+                        .or_insert_with(|| has_only_structural_fields(db, *adt))
+                    {
+                        return NotFound { truncated };
+                    }
                     if *depth >= MAX_ACTIVE_ADT_INSTANTIATIONS
                         || self.reentries.get(adt).copied().unwrap_or(0) >= MAX_ADT_REENTRIES
                         || self.total_reentries >= MAX_TOTAL_ADT_REENTRIES
                     {
+                        self.budget_exceeded = true;
                         return NotFound { truncated: true };
                     }
                     *self.reentries.entry(*adt).or_default() += 1;
@@ -892,8 +936,9 @@ struct R<A, B, C, D> {
         let mut scan = CompileTimeScan::default();
         assert!(matches!(
             scan.scan_compile_time_only(&db, root, PredicateListId::new(&db, vec![])),
-            ScanOutcome::NotFound { truncated: true }
+            ScanOutcome::NotFound { truncated: false }
         ));
+        assert!(!scan.budget_exceeded);
     }
 
     #[test]
