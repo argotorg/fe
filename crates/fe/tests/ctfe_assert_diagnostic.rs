@@ -911,6 +911,28 @@ fn outer() -> mut u32 uses (counters: mut Counters<0>) {
             false,
         ),
         (
+            "finish_nested_projection",
+            &format!(
+                "{NESTED}\nfn finish(_ x: mut u32) -> ! {{ std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0) }}"
+            ),
+            "finish(mut outer())",
+            true,
+        ),
+        (
+            "finish_inner_lane",
+            r#"fn inner() -> mut u32 uses (counters: mut Counters<0>) {
+    yield mut counters[0]
+}
+fn outer() -> mut u32 uses (counters: mut Counters<0>) {
+    yield mut inner()
+}
+fn finish(_ x: mut u32) -> ! {
+    std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)
+}"#,
+            "finish(mut outer())",
+            true,
+        ),
+        (
             "resume_nested_projection",
             &format!("{NESTED}\nfn consume(_ x: mut u32) {{ x = 1 }}"),
             "consume(mut outer())",

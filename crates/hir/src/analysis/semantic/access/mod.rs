@@ -680,32 +680,48 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                     .is_none_or(|ids| ids.contains(&NBlockId::new(*idx)))
             })
             .flat_map(|(_, block)| &block.statements);
-        for statement in statements.clone() {
-            match &statement.kind {
-                NStatementKind::Define {
-                    expr: NExpr::Const(SConst::Ref(cref)),
-                    ..
-                } => {
-                    let const_key = cref.instance(self.db);
-                    if !const_key.subst(self.db).generic_args(self.db).is_empty()
-                        && is_concrete_runtime_instance(self.db, const_key)
-                        && let Some(failure) = self.eval_const(*cref, const_key)
-                    {
-                        summary
-                            .direct_failures
-                            .push((const_key, failure, cref.origin(self.db)));
+        let mut unwinds = Vec::new();
+        if phase != HaltPhase::Unwind {
+            for statement in statements.clone() {
+                match &statement.kind {
+                    NStatementKind::Define {
+                        expr: NExpr::Const(SConst::Ref(cref)),
+                        ..
+                    } => {
+                        let const_key = cref.instance(self.db);
+                        if !const_key.subst(self.db).generic_args(self.db).is_empty()
+                            && is_concrete_runtime_instance(self.db, const_key)
+                            && let Some(failure) = self.eval_const(*cref, const_key)
+                        {
+                            summary.direct_failures.push((
+                                const_key,
+                                failure,
+                                cref.origin(self.db),
+                            ));
+                        }
                     }
-                }
-                NStatementKind::Define {
-                    expr: NExpr::Call { callee, .. },
-                    ..
-                } => {
-                    push_callee(callee.key, statement.origin);
-                    if let Some(key) = payload_revert(self.db, instance, callee.key) {
-                        push_callee(key, statement.origin);
+                    NStatementKind::Define {
+                        expr: NExpr::Call { callee, .. },
+                        result,
+                    } => {
+                        let projection = SemanticInstance::new(self.db, callee.key);
+                        if projection.is_projection(self.db)
+                            && statements_may_halt(
+                                self.db,
+                                instance,
+                                body,
+                                access_reach(body, *result).statements,
+                            )
+                        {
+                            unwinds.push((projection, statement.origin));
+                        }
+                        push_callee(callee.key, statement.origin);
+                        if let Some(key) = payload_revert(self.db, instance, callee.key) {
+                            push_callee(key, statement.origin);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let mut generated = Vec::new();
@@ -720,12 +736,21 @@ impl<'db> RuntimeConstEvalCollector<'db> {
             body,
             drop_elaboration.as_ref(),
             statements,
-            CalleeMode::ConstEval(&mut slides),
+            if phase == HaltPhase::Unwind {
+                CalleeMode::Unwind(&mut unwinds)
+            } else {
+                CalleeMode::ConstEval(&mut slides)
+            },
             &mut generated,
         );
         for (key, origin) in generated {
             push_callee(key, origin);
         }
+        summary.callees.extend(
+            unwinds
+                .into_iter()
+                .map(|(callee, origin)| ((callee, HaltPhase::Unwind), origin)),
+        );
         summary.callees.extend(
             slides
                 .into_iter()
@@ -1176,6 +1201,19 @@ fn lane_access_may_write_back<'db>(
     body: &NormalizedBody<'db>,
     value: NValueId,
 ) -> bool {
+    let reach = access_reach(body, value);
+    reach.reaches_end || statements_may_halt(db, caller, body, reach.statements)
+}
+
+struct AccessReach<'a, 'db> {
+    reaches_end: bool,
+    reaches_yield: bool,
+    statements: Vec<&'a NStatement<'db>>,
+}
+
+// Stop each path independently. An End on one branch does not rule out a
+// successful halt with the access still live on another.
+fn access_reach<'a, 'db>(body: &'a NormalizedBody<'db>, value: NValueId) -> AccessReach<'a, 'db> {
     let NValueDefinition::Statement { block, statement } = body.values[value.index()].definition
     else {
         unreachable!("lane access is defined by a statement")
@@ -1183,19 +1221,24 @@ fn lane_access_may_write_back<'db>(
     let mut pending = vec![(block, statement as usize + 1)];
     let mut seen = FxHashSet::default();
     let mut statements = Vec::new();
-    while let Some((block, start)) = pending.pop() {
+    let mut reaches_end = false;
+    let mut reaches_yield = false;
+    'blocks: while let Some((block, start)) = pending.pop() {
         if !seen.insert(block) {
             continue;
         }
         let data = &body.blocks[block.index()];
         for stmt in &data.statements[start..] {
             if matches!(stmt.kind, NStatementKind::End { access } if access == value) {
-                return true;
+                reaches_end = true;
+                continue 'blocks;
             }
             statements.push(stmt);
         }
         // A projection resumes only when its caller ends the access.
-        if !matches!(data.terminator.kind, NTerminatorKind::Yield { .. }) {
+        if matches!(data.terminator.kind, NTerminatorKind::Yield { .. }) {
+            reaches_yield = true;
+        } else {
             pending.extend(
                 data.terminator
                     .kind
@@ -1205,7 +1248,11 @@ fn lane_access_may_write_back<'db>(
             );
         }
     }
-    statements_may_halt(db, caller, body, statements)
+    AccessReach {
+        reaches_end,
+        reaches_yield,
+        statements,
+    }
 }
 
 fn effect_may_write_back<'db>(
@@ -1274,6 +1321,8 @@ fn statements_may_halt<'a, 'db: 'a>(
 enum HaltPhase {
     Entry,
     Slide,
+    // A caller halts while this projection is suspended. Only flush holds.
+    Unwind,
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = halt_cycle_initial)]
@@ -1340,7 +1389,7 @@ fn phase_reachable_blocks(
     // MIR enters the ramp at the call and dispatches to a yield's resume
     // block only at End. A shared block can be reachable in both phases.
     let mut pending = match phase {
-        HaltPhase::Entry => vec![body.entry],
+        HaltPhase::Entry | HaltPhase::Unwind => vec![body.entry],
         HaltPhase::Slide => body
             .blocks
             .iter()
@@ -1412,12 +1461,13 @@ fn generated_boundary_callees<'db>(
         );
     }
 }
-type Slides<'db> = Vec<(SemanticInstance<'db>, SemOrigin<'db>)>;
+type ProjectionSessions<'db> = Vec<(SemanticInstance<'db>, SemOrigin<'db>)>;
 
 enum CalleeMode<'a, 'db> {
     All,
-    ConstEval(&'a mut Slides<'db>),
-    Halt(&'a mut Slides<'db>),
+    ConstEval(&'a mut ProjectionSessions<'db>),
+    Unwind(&'a mut ProjectionSessions<'db>),
+    Halt(&'a mut ProjectionSessions<'db>),
 }
 
 fn generated_statement_callees<'a, 'db: 'a>(
@@ -1430,9 +1480,12 @@ fn generated_statement_callees<'a, 'db: 'a>(
     callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
 ) {
     let runtime_calls = matches!(mode, CalleeMode::Halt(_));
-    let mut slides = match mode {
+    let unwind = matches!(mode, CalleeMode::Unwind(_));
+    let mut sessions = match mode {
         CalleeMode::All => None,
-        CalleeMode::ConstEval(slides) | CalleeMode::Halt(slides) => Some(slides),
+        CalleeMode::Unwind(sessions)
+        | CalleeMode::ConstEval(sessions)
+        | CalleeMode::Halt(sessions) => Some(sessions),
     };
     let root = |owner| root_semantic_instance_key(db, owner).ok();
     let scope = instance.key(db).owner(db).scope();
@@ -1526,6 +1579,63 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     })
                 })
         };
+        // End runs the slide. MIR's unwind_halts instead flushes the same
+        // copies at suspension without executing any slide statements.
+        if unwind || matches!(statement.kind, NStatementKind::End { .. }) {
+            let Some(sessions) = sessions.as_mut() else {
+                continue;
+            };
+            let (access, def) = match &statement.kind {
+                NStatementKind::Define { result, .. } => (*result, statement),
+                NStatementKind::End { access } if !unwind => {
+                    let NValueDefinition::Statement {
+                        block,
+                        statement: index,
+                    } = body.values[access.index()].definition
+                    else {
+                        continue;
+                    };
+                    (
+                        *access,
+                        &body.blocks[block.index()].statements[index as usize],
+                    )
+                }
+                _ => continue,
+            };
+            let NStatementKind::Define { expr, .. } = &def.kind else {
+                continue;
+            };
+            let held = || !unwind || access_reach(body, access).reaches_yield;
+            match expr {
+                NExpr::Borrow {
+                    place,
+                    kind: BorrowKind::Mut,
+                    ..
+                } if body.access_is_used(access) && place_is_lane_entry(place) && held() => {
+                    visit(place, LaneAccess::Release(def.origin))
+                }
+                NExpr::Call {
+                    callee,
+                    effect_args,
+                    ..
+                } => {
+                    let callee = SemanticInstance::new(db, callee.key);
+                    if callee.is_projection(db) && held() {
+                        sessions.push((callee, statement.origin));
+                        for arg in effect_args {
+                            if arg.required_mut
+                                && place_is_lane_entry(&arg.place)
+                                && !effect_is_erased(db, callee, arg.binding_idx)
+                            {
+                                visit(&arg.place, LaneAccess::Release(def.origin));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         match &statement.kind {
             NStatementKind::Define { result, expr } => {
                 match expr {
@@ -1779,51 +1889,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 }
                 callees.extend(destructors);
             }
-            // Before halt unwinding, borrowed and projected copies are stored
-            // at End. Their locate/get may precede the hold being checked.
-            NStatementKind::End { access } => {
-                let Some(slides) = slides.as_mut() else {
-                    continue;
-                };
-                let NValueDefinition::Statement {
-                    block,
-                    statement: index,
-                } = body.values[access.index()].definition
-                else {
-                    continue;
-                };
-                let def = &body.blocks[block.index()].statements[index as usize];
-                let NStatementKind::Define { expr, .. } = &def.kind else {
-                    continue;
-                };
-                match expr {
-                    NExpr::Borrow {
-                        place,
-                        kind: BorrowKind::Mut,
-                        ..
-                    } if body.access_is_used(*access) => {
-                        visit(place, LaneAccess::Release(def.origin))
-                    }
-                    NExpr::Call {
-                        callee,
-                        effect_args,
-                        ..
-                    } => {
-                        let callee = SemanticInstance::new(db, callee.key);
-                        if callee.is_projection(db) {
-                            slides.push((callee, statement.origin));
-                            for arg in effect_args {
-                                if arg.required_mut
-                                    && !effect_is_erased(db, callee, arg.binding_idx)
-                                {
-                                    visit(&arg.place, LaneAccess::Release(def.origin));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            NStatementKind::End { .. } => unreachable!(),
             NStatementKind::CheckIndex { .. } => {}
         }
     }
