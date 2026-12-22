@@ -455,3 +455,124 @@ fn dependency_workspace_implicit_std_matches_between_cold_and_warm_db() {
         BuiltinLibrary::Std
     ));
 }
+
+fn init_git_repo(dir: &Path) -> String {
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    run(&["init"]);
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+    run(&["rev-parse", "HEAD"])
+}
+
+#[test]
+fn remote_workspace_implicit_builtin_rejects_escaping_relative_dep() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    let repo_dir = root.join("remote_repo");
+    write(
+        &repo_dir.join("fe.toml"),
+        "[workspace]\nname = \"remote_ws\"\nversion = \"0.1.0\"\nmembers = [\"std\", \"dep_lib\"]\n",
+    );
+    write(
+        &repo_dir.join("std/fe.toml"),
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\nescape = { path = \"../..\" }\n",
+    );
+    write(&repo_dir.join("std/src/lib.fe"), "pub fn helper() {}\n");
+    write(
+        &repo_dir.join("dep_lib/fe.toml"),
+        "[ingot]\nname = \"dep_lib\"\nversion = \"0.1.0\"\n",
+    );
+    write(&repo_dir.join("dep_lib/src/lib.fe"), "pub fn f() {}\n");
+    let rev = init_git_repo(&repo_dir);
+    let repo_url = Url::from_directory_path(&repo_dir).unwrap();
+
+    let app_dir = root.join("app");
+    write(
+        &app_dir.join("fe.toml"),
+        &format!(
+            "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_lib = {{ source = \"{repo_url}\", rev = \"{rev}\", name = \"dep_lib\" }}\n"
+        ),
+    );
+    write(&app_dir.join("src/lib.fe"), "pub fn run() {}\n");
+
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut db = new_db();
+    let had_diagnostics = init_ingot(&mut db, &app_url);
+    assert!(
+        had_diagnostics,
+        "remote implicit builtin with a relative path escaping the checkout must fail"
+    );
+}
+
+#[test]
+fn remote_workspace_sparse_checkout_expansion_refreshes_membership_caches() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    let repo_dir = root.join("remote_ws_repo");
+    write(
+        &repo_dir.join("fe.toml"),
+        "[workspace]\nname = \"remote_ws\"\nversion = \"0.1.0\"\nmembers = [\"member_a\", \"member_b\", \"shared\"]\n",
+    );
+    write(
+        &repo_dir.join("member_a/fe.toml"),
+        "[ingot]\nname = \"member_a\"\nversion = \"0.1.0\"\n",
+    );
+    write(&repo_dir.join("member_a/src/lib.fe"), "pub fn a() {}\n");
+    write(
+        &repo_dir.join("shared/fe.toml"),
+        "[ingot]\nname = \"shared\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &repo_dir.join("shared/src/lib.fe"),
+        "pub fn val() -> u256 { 1 }\n",
+    );
+    write(
+        &repo_dir.join("member_b/fe.toml"),
+        "[ingot]\nname = \"member_b\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { workspace = true }\n",
+    );
+    write(
+        &repo_dir.join("member_b/src/lib.fe"),
+        "pub fn b() -> u256 { shared::val() }\n",
+    );
+    let rev = init_git_repo(&repo_dir);
+    let repo_url = Url::from_directory_path(&repo_dir).unwrap();
+
+    let app_dir = root.join("app");
+    write(
+        &app_dir.join("fe.toml"),
+        &format!(
+            "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmember_a = {{ source = \"{repo_url}\", rev = \"{rev}\", path = \"member_a\" }}\nmember_b = {{ source = \"{repo_url}\", rev = \"{rev}\", path = \"member_b\" }}\n"
+        ),
+    );
+    write(
+        &app_dir.join("src/lib.fe"),
+        "pub fn run() -> u256 { member_b::b() }\n",
+    );
+
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut db = new_db();
+    let had_diagnostics = init_ingot(&mut db, &app_url);
+    assert!(
+        !had_diagnostics,
+        "expanding a sparse checkout for a sibling member must refresh workspace membership caches"
+    );
+}

@@ -63,6 +63,7 @@ pub struct IngotHandler<'a> {
     failed_file_paths: Vec<Utf8PathBuf>,
     pending_builtin_snapshots: Vec<(Url, String, Option<String>)>,
     pending_workspace_member_updates: Vec<(Url, Vec<WorkspaceMemberRecord>)>,
+    remote_workspace_origins: HashMap<Url, (GitDescription, Utf8PathBuf)>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +131,7 @@ impl<'a> IngotHandler<'a> {
             failed_file_paths: Vec::new(),
             pending_builtin_snapshots: Vec::new(),
             pending_workspace_member_updates: Vec::new(),
+            remote_workspace_origins: HashMap::new(),
         }
     }
 
@@ -175,7 +177,7 @@ impl<'a> IngotHandler<'a> {
         &mut self,
         resolved_urls: &HashSet<Url>,
         failed_builtins: &HashSet<Url>,
-    ) -> Option<Url> {
+    ) -> Option<(Url, IngotDescriptor)> {
         let mut ordered_urls: Vec<Url> = resolved_urls.iter().cloned().collect();
         ordered_urls.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         let mut builtins_by_workspace: HashMap<Url, (Option<Url>, Option<Url>)> = HashMap::new();
@@ -269,17 +271,60 @@ impl<'a> IngotHandler<'a> {
                 && !has_explicit("core")
                 && let Some(core_url) = pending_core
             {
-                return Some(core_url);
+                let descriptor = self.descriptor_for_workspace_builtin(&workspace_root, &core_url);
+                return Some((core_url, descriptor));
             }
             if !is_core
                 && !is_std
                 && !has_explicit("std")
                 && let Some(std_url) = pending_std
             {
-                return Some(std_url);
+                let descriptor = self.descriptor_for_workspace_builtin(&workspace_root, &std_url);
+                return Some((std_url, descriptor));
             }
         }
         None
+    }
+
+    fn descriptor_for_workspace_builtin(
+        &self,
+        workspace_root: &Url,
+        builtin_url: &Url,
+    ) -> IngotDescriptor {
+        if let Some((description, checkout_path)) =
+            self.remote_workspace_origins.get(workspace_root)
+            && let Ok(relative_path) = relative_path_within_checkout(checkout_path, builtin_url)
+        {
+            let mut git_desc =
+                GitDescription::new(description.source.clone(), description.rev.clone());
+            if let Some(path) = relative_path {
+                git_desc = git_desc.with_path(path);
+            }
+            return IngotDescriptor::Remote(git_desc);
+        }
+        IngotDescriptor::Local(builtin_url.clone())
+    }
+
+    fn invalidate_remote_checkout_caches(&mut self, checkout_path: &Utf8Path) {
+        let Ok(checkout_url) = Url::from_directory_path(checkout_path.as_std_path()) else {
+            return;
+        };
+        let prefix = checkout_url.as_str();
+        self.validation_cache
+            .workspace_member_sets
+            .retain(|url, _| !url.as_str().starts_with(prefix));
+        self.validation_cache
+            .workspace_summaries
+            .retain(|url, _| !url.as_str().starts_with(prefix));
+        self.validation_cache
+            .owning_workspaces
+            .retain(|url, _| !url.as_str().starts_with(prefix));
+        self.validation_cache
+            .validated_workspaces
+            .retain(|url| !url.as_str().starts_with(prefix));
+        self.validation_cache
+            .manifests
+            .retain(|url, res| res.is_ok() || !url.as_str().starts_with(prefix));
     }
 
     pub fn publish_pending_workspace_members(&mut self, failed_builtins: &HashSet<Url>) {
@@ -1970,6 +2015,10 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
             files_error,
         } = resource;
 
+        if let IngotOrigin::Remote { checkout_path, .. } = &origin {
+            self.invalidate_remote_checkout_caches(checkout_path);
+        }
+
         // Validate the disk-derived workspace owner against the effective
         // manifest (which may contain unsaved editor edits).
         let workspace_root = match workspace_root {
@@ -1977,6 +2026,20 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
             Some(_) => self.current_owning_workspace(&ingot_url),
             None => None,
         };
+
+        if let (
+            Some(ws),
+            IngotOrigin::Remote {
+                description,
+                checkout_path,
+                ..
+            },
+        ) = (&workspace_root, &origin)
+        {
+            self.remote_workspace_origins
+                .entry(ws.clone())
+                .or_insert_with(|| (description.clone(), checkout_path.clone()));
+        }
 
         let previous_workspace_root = self
             .db
