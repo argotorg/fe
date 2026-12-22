@@ -34,6 +34,7 @@ impl Factory {
 }
 
 trait Make {
+    fn ctor() -> Type<* -> *> { Wrapper }
     fn identity(_ t: Type<* -> *>) -> Type<* -> *> { t }
 }
 
@@ -41,3 +42,6 @@ impl Make for Factory {}
 
 fn inherent(_ x: own Factory::id(Wrapper)<u8>) -> Wrapper<u8> { x }
 fn associated(_ x: own Factory::identity(Wrapper)<u8>) -> Wrapper<u8> { x }
+
+type Constructed<T: Make> = T::ctor()<u8>
+fn generic_ctor(_ x: own Constructed<Factory>) -> Wrapper<u8> { x }

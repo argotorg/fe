@@ -3,3 +3,17 @@ fn inner<const B: bool>(_ x: own if B { u8 } else { u16 }) {}
 fn outer<const A: bool>(_ x: own if A { u8 } else { u16 }) {
     inner<A>(x)
 }
+
+struct Box<T> { value: T }
+
+fn identity<const B: bool>(
+    _ x: own if B {
+        let t: Type = u8
+        Box<t>
+    } else { u16 }
+) -> if B {
+    let t: Type = u8
+    Box<t>
+} else { u16 } {
+    x
+}

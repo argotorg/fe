@@ -491,7 +491,7 @@ pub(super) fn infer_type_expr_expected_ty<'db>(
             db,
             callee_path,
             body.scope(),
-            PredicateListId::empty_list(db),
+            super::const_ty::assumptions_for_body(db, body),
             true,
         )
         && let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)

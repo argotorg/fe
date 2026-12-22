@@ -1150,7 +1150,7 @@ fn expr_bodies_structurally_equal<'db>(
     // Compare references in the caller's environment, including nested generic arguments.
     let typed1 = bindings.captures.0.specialize(db, typed1.clone());
     let typed2 = bindings.captures.1.specialize(db, typed2.clone());
-    use super::ty_check::{LocalBinding, TypedBody};
+    use super::ty_check::{LocalBinding, TypeConstructArg, TypeConstructLowering, TypedBody};
     use crate::analysis::name_resolution::{PathRes, resolve_path};
 
     fn fields_eq<K: Ord, V>(
@@ -1324,7 +1324,6 @@ fn expr_bodies_structurally_equal<'db>(
     }
 
     fn local_len<'db>(typed: &TypedBody<'db>, expr: ExprId) -> Option<LocalBinding<'db>> {
-        use super::ty_check::{TypeConstructArg, TypeConstructLowering};
         match typed.type_construct_lowering(expr)? {
             TypeConstructLowering::Array {
                 len: TypeConstructArg::Local(binding),
@@ -1359,6 +1358,30 @@ fn expr_bodies_structurally_equal<'db>(
                 }
                 match (typed1.expr_const_ref(e1), typed2.expr_const_ref(e2)) {
                     (Some(x), Some(y)) => return x == y,
+                    (None, None) => {}
+                    _ => return false,
+                }
+                match (
+                    typed1.type_construct_lowering(e1),
+                    typed2.type_construct_lowering(e2),
+                ) {
+                    (
+                        Some(TypeConstructLowering::Apply { base: l, args: xs }),
+                        Some(TypeConstructLowering::Apply { base: r, args: ys }),
+                    ) => {
+                        return l == r
+                            && xs.len() == ys.len()
+                            && xs.iter().zip(ys).all(|(x, y)| match (x, y) {
+                                (TypeConstructArg::Local(a), TypeConstructArg::Local(b)) => {
+                                    binding_eq(bindings, *a, *b)
+                                }
+                                (TypeConstructArg::Static(a), TypeConstructArg::Static(b)) => {
+                                    bindings.constraints.push((*a, *b));
+                                    true
+                                }
+                                _ => false,
+                            });
+                    }
                     (None, None) => {}
                     _ => return false,
                 }
