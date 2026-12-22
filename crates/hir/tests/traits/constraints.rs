@@ -2190,9 +2190,8 @@ fn independent_derivation_reexpands_depth_one_predicate_in_both_root_orders() {
 }
 
 fn check_independent_derivation(seed_arg: &str) {
-    let mut db = HirAnalysisTestDb::default();
-    let file = db.new_stand_alone(
-        "independent_derivation.fe".into(),
+    assert_nested_mark(
+        "independent_derivation.fe",
         r#"
 struct Wrap<X> { value: X }
 trait Mark<X> {}
@@ -2206,6 +2205,33 @@ fn g<T: R<u8, Out = T> + Seed>() {}
         .replace("SEED_ARG", seed_arg)
         .as_str(),
     );
+}
+
+#[test]
+fn independent_derivation_through_bridge_in_both_root_orders() {
+    assert_nested_mark(
+        "bridge.fe",
+        r#"
+struct Wrap<X> { value: X }
+trait Mark<X> {}
+trait R<X>: Mark<X> {
+    type Start: R<Wrap<X>, Next = Self>
+    type Next: Bridge<X, Out = Self>
+}
+trait Bridge<X> {
+    type Out: R<Wrap<X>, Next = Self>
+}
+trait Seed: R<Wrap<u8>, Next = Self> {}
+
+fn f<T: Seed + R<u8, Start = T>>() {}
+fn g<T: R<u8, Start = T> + Seed>() {}
+"#,
+    );
+}
+
+fn assert_nested_mark(name: &str, src: &str) {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(name.into(), src);
     let (top_mod, _) = db.top_mod(file);
     let funcs = top_mod.all_funcs(&db);
     assert_eq!(funcs.len(), 2);

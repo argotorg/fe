@@ -1741,7 +1741,7 @@ impl<'db> PredicateListId<'db> {
     fn extend_supertraits_only_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
         let mut work = PredicateWorklist::new(self.list(db));
 
-        while let Some(idx) = work.pending.pop() {
+        while let Some(idx) = work.pop() {
             let pred = work.predicates[idx];
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
@@ -1768,11 +1768,10 @@ impl<'db> PredicateListId<'db> {
     fn extend_all_bounds_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
         let mut work = PredicateWorklist::new(self.list(db));
 
-        let mut retry_bounds = FxHashMap::<usize, Vec<_>>::default();
         let mut seen_self_independent_traits = FxHashSet::default();
         let mut self_dependencies = FxHashMap::default();
 
-        while let Some(idx) = work.pending.pop() {
+        while let Some(idx) = work.pop() {
             let pred = work.predicates[idx];
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
@@ -1815,23 +1814,11 @@ impl<'db> PredicateListId<'db> {
                     .entry(hir_trait)
                     .or_insert_with(|| trait_equality_depends_on_self(db, hir_trait))
             {
-                // The shared search skips completed nodes. Replay their bounds
-                // if this predicate gets a shallower derivation.
-                if let Some(bounds) = retry_bounds.remove(&idx) {
-                    for bound in bounds {
-                        work.derive(db, idx, bound);
-                    }
-                    continue;
-                }
-                let may_retry = work.embed_depth[idx] == 1;
                 expand_independent_equalities(
                     db,
                     pred,
                     &mut seen_self_independent_traits,
                     |bound| {
-                        if may_retry {
-                            retry_bounds.entry(idx).or_default().push(bound);
-                        }
                         work.derive(db, idx, bound);
                     },
                 );
@@ -1909,34 +1896,50 @@ struct PredicateWorklist<'db> {
     predicates: IndexSet<TraitInstId<'db>>,
     parents: Vec<Option<usize>>,
     embed_depth: Vec<u8>,
-    pending: Vec<usize>,
+    path_depth: Vec<u8>,
+    expanded: Vec<bool>,
+    pending_zero: Vec<usize>,
+    pending_one: Vec<usize>,
     embed_memo: FxHashMap<(TyId<'db>, TyId<'db>), bool>,
 }
 
 impl<'db> PredicateWorklist<'db> {
     fn new(roots: &[TraitInstId<'db>]) -> Self {
         let predicates: IndexSet<_> = roots.iter().copied().collect();
+        let n = predicates.len();
         Self {
-            parents: vec![None; predicates.len()],
-            embed_depth: vec![0; predicates.len()],
-            pending: (0..predicates.len()).collect(),
+            parents: vec![None; n],
+            embed_depth: vec![0; n],
+            path_depth: vec![0; n],
+            expanded: vec![false; n],
+            pending_zero: (0..n).collect(),
+            pending_one: Vec::new(),
             predicates,
             embed_memo: FxHashMap::default(),
         }
     }
 
+    fn pop(&mut self) -> Option<usize> {
+        loop {
+            let idx = self.pending_zero.pop().or_else(|| self.pending_one.pop())?;
+            // A promotion to depth zero leaves a stale entry at depth one.
+            if !self.expanded[idx] {
+                self.expanded[idx] = true;
+                return Some(idx);
+            }
+        }
+    }
+
     fn derive(&mut self, db: &'db dyn HirAnalysisDb, parent: usize, inst: TraitInstId<'db>) {
         let (derived, inserted) = self.predicates.insert_full(inst);
-        if !inserted && self.embed_depth[derived] == 0 {
+        // Path depth never decreases along edges, so expanded depths are final.
+        // Only expanded nodes are parents, making reparenting cycle-free.
+        if !inserted && self.expanded[derived] {
             return;
         }
-        let mut depth = 0u8;
+        let mut embed_depth = 0u8;
         let mut next = Some(parent);
         while let Some(idx) = next {
-            // Reparenting an ancestor would create a cycle.
-            if !inserted && idx == derived {
-                return;
-            }
             next = self.parents[idx];
             let anc = self.predicates[idx];
             if anc.def(db) != inst.def(db) {
@@ -1956,22 +1959,27 @@ impl<'db> PredicateWorklist<'db> {
                 embeds && changed
             };
             if grows {
-                depth = depth.max(self.embed_depth[idx].saturating_add(1));
+                embed_depth = embed_depth.max(self.embed_depth[idx].saturating_add(1));
             }
         }
-        // Expand one growth step and retain the second without expanding it.
+        let path_depth = self.path_depth[parent].max(embed_depth);
         if inserted {
             self.parents.push(Some(parent));
-            self.embed_depth.push(depth);
-            if depth < 2 {
-                self.pending.push(derived);
-            }
-        } else if depth < self.embed_depth[derived] {
+            self.embed_depth.push(embed_depth);
+            self.path_depth.push(path_depth);
+            self.expanded.push(false);
+        } else if path_depth < self.path_depth[derived] {
             self.parents[derived] = Some(parent);
-            self.embed_depth[derived] = depth;
-            if depth < 2 && !self.pending.contains(&derived) {
-                self.pending.push(derived);
-            }
+            self.embed_depth[derived] = embed_depth;
+            self.path_depth[derived] = path_depth;
+        } else {
+            return;
+        }
+
+        match path_depth {
+            0 => self.pending_zero.push(derived),
+            1 => self.pending_one.push(derived),
+            _ => {} // Retain the second growth step without expanding it.
         }
     }
 }
