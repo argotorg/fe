@@ -1241,7 +1241,10 @@ struct BodyInferenceKey<'db> {
     owner: BodyOwner<'db>,
 }
 
-#[salsa::tracked(cycle_initial=infer_body_cycle_initial)]
+#[salsa::tracked(
+    cycle_initial = infer_body_cycle_initial,
+    cycle_fn = infer_body_cycle_fn
+)]
 fn infer_body_query<'db>(
     db: &'db dyn HirAnalysisDb,
     key: BodyInferenceKey<'db>,
@@ -1325,6 +1328,23 @@ fn infer_body_cycle_initial<'db>(
         )],
         typed,
     )
+}
+
+/// Keeps an oscillating ill-formed body-inference cycle from toggling between
+/// real diagnostics and an empty diagnostic list past the bounded fixpoint
+/// window, locking in the failure once seen.
+fn infer_body_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &(Vec<FuncBodyDiag<'db>>, TypedBody<'db>),
+    value: (Vec<FuncBodyDiag<'db>>, TypedBody<'db>),
+    _key: BodyInferenceKey<'db>,
+) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
+    if cycle.iteration() >= 8 && !last.0.is_empty() && !inference_met_lowering_cycle(db, last) {
+        last.clone()
+    } else {
+        value
+    }
 }
 
 /// Whether inference met a type lowering cycle, in the body or in the

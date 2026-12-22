@@ -31,13 +31,13 @@ error[6-0003]: trait bound is not satisfied
    │                            ^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_family_default_levels.fe:31:22
+   ┌─ trait_family_default_levels.fe:31:26
    │
 31 │ type FromUnapplied = App<trait OuterUnapplied, u8>
-   │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+   │                          ^^^^^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_family_default_levels.fe:32:20
+   ┌─ trait_family_default_levels.fe:32:24
    │
 32 │ type FromApplied = App<trait OuterApplied, u8>
-   │                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+   │                        ^^^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`

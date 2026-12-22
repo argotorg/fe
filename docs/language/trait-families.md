@@ -76,10 +76,11 @@ same.
   Fixed<4>`. For a trait whose constant parameters have plain types (such as
   `const N: usize`, `bool`, a non-generic unit enum or a non-generic alias to
   one), the declaration determines the constant's type, just as for a bound.
-- Nothing is filled in from the defaults of the trait where a family is
-  written. With `trait Fixed<const N: usize = 4>`, `trait Fixed` and `trait
-  Fixed<4>` are two families, though they give the same goal for every subject.
-  This is a type error:
+- Any prefix of omitted trailing defaults that do not mention `Self` and do not
+  cycle through trait families is filled in from the trait's defaults where the
+  family is written, matching struct and type-alias default completion. With
+  `trait Fixed<const N: usize = 4>`, `trait Fixed` and `trait Fixed<4>` are the
+  same family:
 
   ```fe
   trait Fixed<const N: usize = 4> {}
@@ -90,13 +91,9 @@ same.
   }
   ```
 
-  It is refused with 8-0000, a type mismatch. Ordinary types differ: with
-  `struct Fixed<const N: usize = 4> {}`, `fn f(_ x: own Fixed) -> Fixed<4> { x }`
-  is accepted, because `Fixed` is completed to `Fixed<4>` where it is written.
-
-  A family is therefore written the same way where it is implemented and where
-  it is used. An implementation for one spelling is not found through the
-  other:
+  An implementation for `Fam<trait Shift<K>>` also applies to
+  `Fam<trait Shift<4, 5>>`, because `M = { N + 1 }` is closed and completes onto
+  the family head:
 
   ```fe
   trait Shift<const N: usize, const M: usize = { N + 1 }> {}
@@ -104,32 +101,28 @@ same.
   trait Tag {
       const fn v() -> u256
   }
-  impl Tag for Fam<trait Shift<4, 5>> {
+  impl<const K: usize> Tag for Fam<trait Shift<K>> {
       const fn v() -> u256 {
           1
       }
   }
-  const X: u256 = Fam<trait Shift<4>>::v()
+  const X: u256 = Fam<trait Shift<4, 5>>::v()
   ```
 
-  The last line is refused with "no method named `v` found for struct
-  `Fam<trait Shift<4>>`" (2-0010). `trait Shift<4>` and `trait Shift<4, 5>` give
-  the same goal when applied, but they are different families. Writing
-  `Fam<trait Shift<4, 5>>` in the use fixes it. The same holds for an
-  associated type or constant looked up through a family. Implementations over
-  `Fam<trait Shift<K>>` and over `Fam<trait Shift<4, 5>>` are implementations for
-  two types, which do not overlap, and a type has the one implementation
-  written for it.
+  Defaults that depend on `Self`, and any defaults declared after them, remain
+  open until the family is applied to a subject, preserving kind polymorphism.
+  With `trait Hash<Rhs = Self>`, `trait Hash` and `trait Hash<u8>` remain two
+  families even though both give `u8: Hash<u8>` when applied to `u8`.
 - A trait that needs an argument cannot be applied to any subject, so a family
   that leaves it out is refused where it is written. `Fam<trait NoDef>` with
   `trait NoDef<T> {}` is refused with 2-0011, "incorrect number of generic
   arguments", at the trait path, as the bound `X: NoDef` is.
-- When a family is applied to a subject, the omitted arguments are filled in
-  from the defaults of the trait with that subject, exactly as for the bound
-  `subject: Trait`. A default that names the subject, such as `Rhs = Self` in
-  `Hash`, takes the subject. A default that fails for a concrete subject, as
-  `{ 1 / Self::V }` with `V = 0`, is reported where the applied family is
-  checked, as the failure of the bound `Z: T` is.
+- When a family is applied to a subject, any remaining omitted arguments (such as
+  those after a `Self`-dependent default) are filled in from the defaults of the
+  trait with that subject, exactly as for the bound `subject: Trait`. A default
+  that fails for a concrete subject, as `{ 1 / Self::V }` with `V = 0`, is
+  reported where the applied family is checked, as the failure of the bound
+  `Z: T` is.
 - A family parameter is matched and inferred like any type constructor
   parameter. `P<T>` unifies with `trait Hash<u8>` applied to `u8` by `P =
   trait Hash<u8>` and `T = u8`, so a generic implementation over `Requirement<P<T>>`
@@ -248,10 +241,15 @@ without asserting or requiring it, so a goal that has no implementation, such as
   `Mid`, reports what `Outer`'s own default completes to and not what `Mid`'s
   does. A requirement of a trait that no subject changes is checked for a
   family wherever the family is applied, in a default as anywhere else.
-- A family is not completed where it is written, because it has no subject. A
-  default that fails for the written arguments (`trait Tr<const A: usize, const
-  B: usize = { 1 / (A - 1) }>` written `trait Tr<1>`) is accepted in
-  `Fam<trait Tr<1>>`, and reported where the family is applied to a subject.
+- Subject-dependent defaults are not completed where a family is written,
+  because it has no subject. A default after a `Self`-dependent parameter that
+  fails for the written arguments (`trait Tr<const A: usize, const D: usize = {
+  A + 1 }, Rhs = Self, const B: usize = { 1 / (A - 1) }>` written `trait Tr<1>`)
+  is accepted in `Fam<trait Tr<1>>`, and reported where the family is applied
+  to a subject. Closed defaults before any `Self`-dependent parameter (such as
+  `D = { A + 1 }`) complete onto `trait Tr<1>`, and deferred closed defaults
+  are validated at type-alias and goal well-formedness sites as struct defaults
+  are.
 - An application formed in generic code, `Requirement<P<T>>`, is checked where
   it is written and not again after `P` and `T` are replaced in a field of a
   struct or an enum, as for other type constructor parameters. `struct Hold<P:
@@ -296,8 +294,8 @@ different type before layout, and ends in an internal error, 16-0004, as for the
 struct. Both implementations are accepted and each runs for its own spelling, so
 `Fam<trait X<K, { K + 0 }>>::v()` and `Fam<trait X<K, K>>::v()` return the
 values of two different bodies for the same `K`, as `S<K, { K + 0 }>` and
-`S<K, K>` do on master. Defaults take no part, because a family does not fill
-them in.
+`S<K, K>` do on master. Closed defaults on a family complete into this form;
+subject-dependent defaults remain open until applied.
 
 A `where` predicate can be a family bound, `trait Name: Bound`, and a trait item
 starts with the same words, so the parser decides at a `trait` after a predicate.
