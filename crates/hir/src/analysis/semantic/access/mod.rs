@@ -574,9 +574,11 @@ fn is_concrete_runtime_instance<'db>(
         .any(|ty| ty.has_param(db))
 }
 
+type ConstEvalNode<'db> = (SemanticInstance<'db>, HaltPhase);
+
 struct InstanceConstSummary<'db> {
     direct_failures: Vec<(SemanticInstanceKey<'db>, EvalFailure<'db>, SemOrigin<'db>)>,
-    callees: Vec<(SemanticInstance<'db>, SemOrigin<'db>)>,
+    callees: Vec<(ConstEvalNode<'db>, SemOrigin<'db>)>,
 }
 
 struct ConstFailureComponent<'db> {
@@ -586,15 +588,15 @@ struct ConstFailureComponent<'db> {
 
 struct RuntimeConstEvalCollector<'db> {
     db: &'db dyn HirAnalysisDb,
-    root_set: FxHashSet<SemanticInstance<'db>>,
+    root_set: FxHashSet<ConstEvalNode<'db>>,
     const_evals: FxHashMap<SemanticInstanceKey<'db>, Option<EvalFailure<'db>>>,
-    summaries: FxHashMap<SemanticInstance<'db>, InstanceConstSummary<'db>>,
+    summaries: FxHashMap<ConstEvalNode<'db>, InstanceConstSummary<'db>>,
     next_index: u32,
-    indices: FxHashMap<SemanticInstance<'db>, u32>,
-    lowlink: FxHashMap<SemanticInstance<'db>, u32>,
-    on_stack: FxHashSet<SemanticInstance<'db>>,
-    tarjan_stack: Vec<SemanticInstance<'db>>,
-    scc_of: FxHashMap<SemanticInstance<'db>, usize>,
+    indices: FxHashMap<ConstEvalNode<'db>, u32>,
+    lowlink: FxHashMap<ConstEvalNode<'db>, u32>,
+    on_stack: FxHashSet<ConstEvalNode<'db>>,
+    tarjan_stack: Vec<ConstEvalNode<'db>>,
+    scc_of: FxHashMap<ConstEvalNode<'db>, usize>,
     components: Vec<ConstFailureComponent<'db>>,
 }
 
@@ -613,7 +615,7 @@ impl<'db> RuntimeConstEvalCollector<'db> {
             .clone()
     }
 
-    fn summary(&mut self, instance: SemanticInstance<'db>) -> &InstanceConstSummary<'db> {
+    fn summary(&mut self, instance: ConstEvalNode<'db>) -> &InstanceConstSummary<'db> {
         if !self.summaries.contains_key(&instance) {
             let summary = self.build_summary(instance);
             self.summaries.insert(instance, summary);
@@ -621,7 +623,10 @@ impl<'db> RuntimeConstEvalCollector<'db> {
         &self.summaries[&instance]
     }
 
-    fn build_summary(&mut self, instance: SemanticInstance<'db>) -> InstanceConstSummary<'db> {
+    fn build_summary(
+        &mut self,
+        (instance, phase): ConstEvalNode<'db>,
+    ) -> InstanceConstSummary<'db> {
         let mut summary = InstanceConstSummary {
             direct_failures: Vec::new(),
             callees: Vec::new(),
@@ -638,9 +643,10 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                 if let Ok(key) = root_semantic_instance_key(self.db, body_owner)
                     && is_concrete_runtime_instance(self.db, key)
                 {
-                    summary
-                        .callees
-                        .push((SemanticInstance::new(self.db, key), SemOrigin::Body(owner)));
+                    summary.callees.push((
+                        (SemanticInstance::new(self.db, key), HaltPhase::Entry),
+                        SemOrigin::Body(owner),
+                    ));
                 }
             }
             return summary;
@@ -655,12 +661,26 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                 BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
             ) && is_concrete_runtime_instance(self.db, key)
             {
-                summary
-                    .callees
-                    .push((SemanticInstance::new(self.db, key), origin));
+                summary.callees.push((
+                    (SemanticInstance::new(self.db, key), HaltPhase::Entry),
+                    origin,
+                ));
             }
         };
-        for statement in body.blocks.iter().flat_map(|block| &block.statements) {
+        let blocks = instance
+            .is_projection(self.db)
+            .then(|| phase_reachable_blocks(body, true, phase));
+        let statements = body
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| {
+                blocks
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&NBlockId::new(*idx)))
+            })
+            .flat_map(|(_, block)| &block.statements);
+        for statement in statements.clone() {
             match &statement.kind {
                 NStatementKind::Define {
                     expr: NExpr::Const(SConst::Ref(cref)),
@@ -690,23 +710,34 @@ impl<'db> RuntimeConstEvalCollector<'db> {
         }
         let mut generated = Vec::new();
         let drop_elaboration = runtime_drop_elaboration(self.db, instance);
-        generated_body_callees(
+        if phase == HaltPhase::Entry {
+            generated_boundary_callees(self.db, instance, &mut generated);
+        }
+        let mut slides = Vec::new();
+        generated_statement_callees(
             self.db,
             instance,
             body,
             drop_elaboration.as_ref(),
+            statements,
+            CalleeMode::ConstEval(&mut slides),
             &mut generated,
         );
         for (key, origin) in generated {
             push_callee(key, origin);
         }
+        summary.callees.extend(
+            slides
+                .into_iter()
+                .map(|(callee, origin)| ((callee, HaltPhase::Slide), origin)),
+        );
         summary
     }
 
     fn enter_tarjan_node(
         &mut self,
-        node: SemanticInstance<'db>,
-        frames: &mut Vec<(SemanticInstance<'db>, usize)>,
+        node: ConstEvalNode<'db>,
+        frames: &mut Vec<(ConstEvalNode<'db>, usize)>,
     ) {
         self.summary(node);
         let index = self.next_index;
@@ -737,7 +768,7 @@ impl<'db> RuntimeConstEvalCollector<'db> {
         failures
     }
 
-    fn reachable_failures_scc(&mut self, start: SemanticInstance<'db>) -> usize {
+    fn reachable_failures_scc(&mut self, start: ConstEvalNode<'db>) -> usize {
         if let Some(&scc_id) = self.scc_of.get(&start) {
             return scc_id;
         }
@@ -858,7 +889,7 @@ fn collect_runtime_const_eval_failures<'db>(
         .filter(|key| is_concrete_runtime_instance(db, *key))
     {
         let instance = SemanticInstance::new(db, key);
-        if root_set.insert(instance) {
+        if root_set.insert((instance, HaltPhase::Entry)) {
             root_instances.push(instance);
         }
     }
@@ -885,7 +916,7 @@ fn collect_runtime_const_eval_failures<'db>(
             origin,
         };
         let (direct_failures, callees) = {
-            let summary = collector.summary(root);
+            let summary = collector.summary((root, HaltPhase::Entry));
             (summary.direct_failures.clone(), summary.callees.clone())
         };
         for (const_key, failure, origin) in direct_failures {
@@ -1006,7 +1037,16 @@ fn generated_callees<'db>(
                 .ok()??;
         Some((key, SemOrigin::Expr(expr)))
     }));
-    generated_body_callees(db, instance, body, None, &mut callees);
+    generated_boundary_callees(db, instance, &mut callees);
+    generated_statement_callees(
+        db,
+        instance,
+        body,
+        None,
+        body.blocks.iter().flat_map(|block| &block.statements),
+        CalleeMode::All,
+        &mut callees,
+    );
     callees
 }
 
@@ -1154,13 +1194,16 @@ fn lane_access_may_write_back<'db>(
             }
             statements.push(stmt);
         }
-        pending.extend(
-            data.terminator
-                .kind
-                .successors()
-                .into_iter()
-                .map(|succ| (succ.block, 0)),
-        );
+        // A projection resumes only when its caller ends the access.
+        if !matches!(data.terminator.kind, NTerminatorKind::Yield { .. }) {
+            pending.extend(
+                data.terminator
+                    .kind
+                    .successors()
+                    .into_iter()
+                    .map(|succ| (succ.block, 0)),
+            );
+        }
     }
     statements_may_halt(db, caller, body, statements)
 }
@@ -1216,7 +1259,7 @@ fn statements_may_halt<'a, 'db: 'a>(
         body,
         drops.as_ref(),
         statements,
-        Some(&mut slides),
+        CalleeMode::Halt(&mut slides),
         &mut calls,
     );
     calls
@@ -1224,7 +1267,7 @@ fn statements_may_halt<'a, 'db: 'a>(
         .any(|(key, _)| may_halt_successfully(db, SemanticInstance::new(db, key), HaltPhase::Entry))
         || slides
             .into_iter()
-            .any(|callee| may_halt_successfully(db, callee, HaltPhase::Slide))
+            .any(|(callee, _)| may_halt_successfully(db, callee, HaltPhase::Slide))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1273,15 +1316,27 @@ fn may_halt_successfully<'db>(
         return false;
     };
     let body = &artifacts.body;
-    if !instance.is_projection(db) {
-        return statements_may_halt(
-            db,
-            instance,
-            body,
-            body.blocks.iter().flat_map(|block| &block.statements),
-        );
-    }
+    let blocks = phase_reachable_blocks(body, instance.is_projection(db), phase);
+    statements_may_halt(
+        db,
+        instance,
+        body,
+        body.blocks
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| blocks.contains(&NBlockId::new(*idx)))
+            .flat_map(|(_, block)| &block.statements),
+    )
+}
 
+fn phase_reachable_blocks(
+    body: &NormalizedBody<'_>,
+    is_projection: bool,
+    phase: HaltPhase,
+) -> FxHashSet<NBlockId> {
+    if !is_projection {
+        return (0..body.blocks.len()).map(NBlockId::new).collect();
+    }
     // MIR enters the ramp at the call and dispatches to a yield's resume
     // block only at End. A shared block can be reachable in both phases.
     let mut pending = match phase {
@@ -1304,13 +1359,7 @@ fn may_halt_successfully<'db>(
             }
         }
     }
-    statements_may_halt(
-        db,
-        instance,
-        body,
-        seen.into_iter()
-            .flat_map(|block| &body.blocks[block.index()].statements),
-    )
+    seen
 }
 
 fn halt_cycle_initial<'db>(
@@ -1322,11 +1371,9 @@ fn halt_cycle_initial<'db>(
     false
 }
 
-fn generated_body_callees<'db>(
+fn generated_boundary_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-    body: &NormalizedBody<'db>,
-    drop_elaboration: Option<&DropElaboration>,
     callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
 ) {
     // Only the EVM builds contracts.
@@ -1364,15 +1411,13 @@ fn generated_body_callees<'db>(
                 .map(|key| (key, SemOrigin::Body(owner))),
         );
     }
-    generated_statement_callees(
-        db,
-        instance,
-        body,
-        drop_elaboration,
-        body.blocks.iter().flat_map(|block| &block.statements),
-        None,
-        callees,
-    );
+}
+type Slides<'db> = Vec<(SemanticInstance<'db>, SemOrigin<'db>)>;
+
+enum CalleeMode<'a, 'db> {
+    All,
+    ConstEval(&'a mut Slides<'db>),
+    Halt(&'a mut Slides<'db>),
 }
 
 fn generated_statement_callees<'a, 'db: 'a>(
@@ -1381,25 +1426,29 @@ fn generated_statement_callees<'a, 'db: 'a>(
     body: &NormalizedBody<'db>,
     drop_elaboration: Option<&DropElaboration>,
     statements: impl IntoIterator<Item = &'a NStatement<'db>>,
-    mut slides: Option<&mut Vec<SemanticInstance<'db>>>,
+    mode: CalleeMode<'_, 'db>,
     callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
 ) {
-    let runtime_calls = slides.is_some();
+    let runtime_calls = matches!(mode, CalleeMode::Halt(_));
+    let mut slides = match mode {
+        CalleeMode::All => None,
+        CalleeMode::ConstEval(slides) | CalleeMode::Halt(slides) => Some(slides),
+    };
     let root = |owner| root_semantic_instance_key(db, owner).ok();
     let scope = instance.key(db).owner(db).scope();
     let assumptions = instance.assumptions(db);
     #[derive(Clone, Copy)]
-    enum LaneAccess {
+    enum LaneAccess<'db> {
         Read,
         Write,
         ReadWrite,
-        Release,
+        Release(SemOrigin<'db>),
     }
 
     // Each type's drop (and field-wise `self` drop) is followed once.
     let mut dropped = FxHashSet::default();
     for statement in statements {
-        let mut visit = |place: &NPlace<'db>, access: LaneAccess| {
+        let mut visit = |place: &NPlace<'db>, access: LaneAccess<'db>| {
             for (idx, projection) in place.path.iter().enumerate() {
                 let NDataProjection::Entry(_) = projection else {
                     continue;
@@ -1419,7 +1468,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 let methods: &[&str] = if drop_elaboration.is_some() {
                     match access {
                         LaneAccess::Read => &["get"],
-                        LaneAccess::Release => &["set"],
+                        LaneAccess::Release(_) => &["set"],
                         LaneAccess::ReadWrite => &["get", "set"],
                         LaneAccess::Write => {
                             if idx + 1 == place.path.len() {
@@ -1448,12 +1497,18 @@ fn generated_statement_callees<'a, 'db: 'a>(
                         )
                     })
                 });
+                // End may be synthetic. Attribute write-back to the original access so
+                // a same-phase release and its borrow report a single diagnostic.
+                let origin = match access {
+                    LaneAccess::Release(origin) => origin,
+                    _ => statement.origin,
+                };
                 callees.extend(
                     iter::once(locate)
-                        .filter(|_| !matches!(access, LaneAccess::Release))
+                        .filter(|_| !matches!(access, LaneAccess::Release(_)))
                         .chain(codec)
                         .filter_map(Result::ok)
-                        .map(|key| (key, statement.origin)),
+                        .map(|key| (key, origin)),
                 );
             }
         };
@@ -1730,12 +1785,14 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 let Some(slides) = slides.as_mut() else {
                     continue;
                 };
-                let NValueDefinition::Statement { block, statement } =
-                    body.values[access.index()].definition
+                let NValueDefinition::Statement {
+                    block,
+                    statement: index,
+                } = body.values[access.index()].definition
                 else {
                     continue;
                 };
-                let def = &body.blocks[block.index()].statements[statement as usize];
+                let def = &body.blocks[block.index()].statements[index as usize];
                 let NStatementKind::Define { expr, .. } = &def.kind else {
                     continue;
                 };
@@ -1744,7 +1801,9 @@ fn generated_statement_callees<'a, 'db: 'a>(
                         place,
                         kind: BorrowKind::Mut,
                         ..
-                    } if body.access_is_used(*access) => visit(place, LaneAccess::Release),
+                    } if body.access_is_used(*access) => {
+                        visit(place, LaneAccess::Release(def.origin))
+                    }
                     NExpr::Call {
                         callee,
                         effect_args,
@@ -1752,12 +1811,12 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     } => {
                         let callee = SemanticInstance::new(db, callee.key);
                         if callee.is_projection(db) {
-                            slides.push(callee);
+                            slides.push((callee, statement.origin));
                             for arg in effect_args {
                                 if arg.required_mut
                                     && !effect_is_erased(db, callee, arg.binding_idx)
                                 {
-                                    visit(&arg.place, LaneAccess::Release);
+                                    visit(&arg.place, LaneAccess::Release(def.origin));
                                 }
                             }
                         }

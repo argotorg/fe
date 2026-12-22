@@ -895,7 +895,27 @@ fn finish_then_panic() -> ! {
     std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)
 }"#;
 
+    const NESTED: &str = r#"fn inner() -> mut u32 uses (x: mut u32) {
+    yield mut x
+}
+
+fn outer() -> mut u32 uses (counters: mut Counters<0>) {
+    with (mut counters[0]) { yield mut inner() }
+}"#;
+
     for (name, function, call, writes_back) in [
+        (
+            "abort_nested_projection",
+            format!("{NESTED}\nfn abort(_ x: mut u32) -> ! {{ core::panic() }}").as_str(),
+            "abort(mut outer())",
+            false,
+        ),
+        (
+            "resume_nested_projection",
+            &format!("{NESTED}\nfn consume(_ x: mut u32) {{ x = 1 }}"),
+            "consume(mut outer())",
+            true,
+        ),
         (
             "abort_projection",
             format!("{HALTING_SLIDE}\nfn abort(_ x: mut u32) -> ! {{ core::panic() }}").as_str(),
