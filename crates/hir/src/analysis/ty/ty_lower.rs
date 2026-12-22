@@ -37,7 +37,7 @@ use super::{
 };
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
-    resolve_ident_to_bucket, resolve_path_with_minter, resolve_type_path_definition,
+    resolve_ident_to_bucket, resolve_path, resolve_path_with_minter, resolve_type_path_definition,
     resolve_type_position_path_with_minter, resolve_valid_trait_path,
     traits_in_scope::declared_super_traits,
 };
@@ -477,18 +477,24 @@ fn lower_type_expr_body_with_capture_cycle_initial<'db>(
     TyId::invalid(db, InvalidCause::TypeLoweringCycle)
 }
 
-fn infer_type_expr_expected_ty<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> TyId<'db> {
+pub(super) fn infer_type_expr_expected_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+) -> TyId<'db> {
     use crate::hir_def::Expr;
     let exprs = body.exprs(db);
     if let Some(Expr::Call(callee_expr, _)) =
         exprs.get(body.expr(db)).and_then(|e| e.clone().to_opt())
         && let Some(Expr::Path(Partial::Present(callee_path))) =
             exprs.get(callee_expr).and_then(|e| e.clone().to_opt())
-        && let Ok(NameResKind::Scope(ScopeId::Item(ItemKind::Func(func)))) =
-            resolve_ident_to_bucket(db, callee_path, body.scope())
-                .pick(NameDomain::VALUE)
-                .as_ref()
-                .map(|res| res.kind)
+        && let Ok(PathRes::Func(ty)) = resolve_path(
+            db,
+            callee_path,
+            body.scope(),
+            PredicateListId::empty_list(db),
+            true,
+        )
+        && let Some(ScopeId::Item(ItemKind::Func(func))) = ty.as_scope(db)
         && let Some(hir_ret_ty) = func.ret_type_ref(db)
     {
         let ret_ty = lower_hir_ty(

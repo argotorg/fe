@@ -384,23 +384,11 @@ impl super::Parse for TypeBoundScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        // `Constraint` starts a kind only as the argument of an arrow;
-        // alone it names a trait.
-        // A kind is read with newlines significant, so the arrow is looked for
-        // on the same line.
-        let is_constraint_arrow = parser.is_ident("Constraint") && {
-            let newline_as_trivia = parser.set_newline_as_trivia(false);
-            let arrow = parser.peek_n_non_trivia(2).get(1) == Some(&SyntaxKind::Arrow);
-            parser.set_newline_as_trivia(newline_as_trivia);
-            arrow
-        };
-        let is_type_kind = is_constraint_arrow
-            || matches!(
-                parser.current_kind(),
-                Some(SyntaxKind::LParen | SyntaxKind::Star)
-            );
-
-        if is_type_kind {
+        if matches!(
+            parser.current_kind(),
+            Some(SyntaxKind::LParen | SyntaxKind::Star)
+        ) || starts_constraint_arrow(parser)
+        {
             parse_kind_bound(parser)
         } else {
             if self.disallow_trait_bound {
@@ -414,6 +402,31 @@ impl super::Parse for TypeBoundScope {
             parser.parse_or_recover(TraitRefScope::default())
         }
     }
+}
+
+// Alone, Constraint can name a trait or type. Look for an arrow on the
+// same line, allowing parentheses around its argument.
+fn starts_constraint_arrow<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    if !parser.is_ident("Constraint") && parser.current_kind() != Some(SyntaxKind::LParen) {
+        return false;
+    }
+    let previous = parser.set_newline_as_trivia(false);
+    let arrow = parser.dry_run(|p| {
+        let mut depth = 0;
+        while p.bump_if(SyntaxKind::LParen) {
+            depth += 1;
+        }
+        if !p.is_ident("Constraint") {
+            return false;
+        }
+        p.bump();
+        while depth > 0 && p.bump_if(SyntaxKind::RParen) {
+            depth -= 1;
+        }
+        p.current_kind() == Some(SyntaxKind::Arrow)
+    });
+    parser.set_newline_as_trivia(previous);
+    arrow
 }
 
 fn parse_kind_bound<S: TokenStream>(parser: &mut Parser<S>) -> Result<(), Recovery<ErrProof>> {
@@ -591,7 +604,7 @@ impl super::Parse for GenericArgScope {
                     )
                 )
         };
-        if starts_kind {
+        if starts_kind || starts_constraint_arrow(parser) {
             parser.set_scope_kind(SyntaxKind::KindGenericArg);
             parse_kind_bound(parser)?;
             return Ok(());

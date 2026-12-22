@@ -360,9 +360,19 @@ mod wasm {
 }
 
 #[test]
-fn deeply_parenthesized_kind_and_pointer_arguments() {
-    for (arg, expected) in [("(((((((*)))))))", true), ("(((((((*u8)))))))", false)] {
-        let source = format!("type Example = Wrapper<{arg}>");
+fn kind_and_type_arguments() {
+    for (arg, expected) in [
+        ("* -> *", true),
+        ("Constraint -> *", true),
+        ("(Constraint) -> *", true),
+        ("((Constraint)) -> *", true),
+        ("((Constraint -> *) -> *)", true),
+        ("Constraint", false),
+        ("(Constraint)", false),
+        ("(((((((*)))))))", true),
+        ("(((((((*u8)))))))", false),
+    ] {
+        let source = format!("fn f(_ x: Type<{arg}>) {{}}");
         let (green, errors) = parse_source_file(&source, RecoveryMode::Recover);
         assert!(errors.is_empty(), "{source}\n{errors:?}");
         let root = SyntaxNode::new_root(green);

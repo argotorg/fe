@@ -533,6 +533,40 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             self.lowering_cx.const_bodies(),
         );
 
+        // Type expressions have no separate body check. Preserve name errors
+        // from inference before reporting a generic CTFE failure.
+        if let TypeKind::Expr(Partial::Present(body), _) = hir_ty.data(self.db)
+            && matches!(
+                ty.invalid_cause(self.db),
+                Some(InvalidCause::ConstEvalUnsupported { .. })
+            )
+        {
+            use super::{
+                diagnostics::FuncBodyDiag,
+                ty_check::{BodyOwner, infer_body},
+            };
+            let expected = super::ty_lower::infer_type_expr_expected_ty(self.db, *body);
+            let (diags, _) = infer_body(
+                self.db,
+                BodyOwner::AnonConstBody {
+                    body: *body,
+                    expected,
+                },
+            );
+            let before = self.diags.len();
+            self.diags
+                .extend(diags.iter().filter_map(|diag| match diag {
+                    FuncBodyDiag::NameRes(path)
+                    | FuncBodyDiag::Ty(TyDiagCollection::PathRes(path)) => {
+                        Some(path.clone().into())
+                    }
+                    _ => None,
+                }));
+            if self.diags.len() > before {
+                return;
+            }
+        }
+
         // This will report errors with nested types that are fundamental to the nested type,
         // but will not catch cases where the nested type is fine on its own, but incompatible
         // with the current type we're visiting. An invalid nested type makes the current type
