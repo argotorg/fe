@@ -2034,16 +2034,37 @@ impl<'db> PredicateWorklist<'db> {
             }
         }
         let path_depth = self.path_depth[parent].max(embed_depth);
+        let queue_tier = match path_depth {
+            0 => Some(0u8),
+            1 => Some(1),
+            // At the cutoff only inspect unused equality exits on projections.
+            // Follow their consequences while they introduce no further growth.
+            2 if self.path_depth[parent] < 2
+                && matches!(inst.self_ty(db).data(db), TyData::AssocTy(_)) =>
+            {
+                Some(2)
+            }
+            2 if embed_depth == 0 => Some(2),
+            _ => None,
+        };
         if inserted {
+            let stop = permutation && self.permutations.exhausted(inst.def(db), inst.args(db));
             self.parents.push(Some(parent));
             self.embed_depth.push(embed_depth);
-            self.path_depth.push(path_depth);
+            self.path_depth
+                .push(if stop { u8::MAX } else { path_depth });
             self.expanded.push(false);
             // Keep the direct predicate even when we stop deriving its children.
-            if permutation && self.permutations.exhausted(inst.def(db), inst.args(db)) {
+            if stop {
                 return;
             }
         } else if path_depth < self.path_depth[derived] {
+            if self.path_depth[derived] == u8::MAX && queue_tier.is_none() {
+                return;
+            }
+            if permutation && self.permutations.exhausted(inst.def(db), inst.args(db)) {
+                return;
+            }
             self.parents[derived] = Some(parent);
             self.embed_depth[derived] = embed_depth;
             self.path_depth[derived] = path_depth;
@@ -2051,17 +2072,10 @@ impl<'db> PredicateWorklist<'db> {
             return;
         }
 
-        match path_depth {
-            0 => self.pending_zero.push(derived),
-            1 => self.pending_one.push(derived),
-            // At the cutoff only inspect unused equality exits on projections.
-            // Follow their consequences while they introduce no further growth.
-            2 if self.path_depth[parent] < 2
-                && matches!(inst.self_ty(db).data(db), TyData::AssocTy(_)) =>
-            {
-                self.pending_exits.push(derived)
-            }
-            2 if embed_depth == 0 => self.pending_exits.push(derived),
+        match queue_tier {
+            Some(0) => self.pending_zero.push(derived),
+            Some(1) => self.pending_one.push(derived),
+            Some(2) => self.pending_exits.push(derived),
             _ => {}
         }
     }
@@ -2260,6 +2274,8 @@ struct ActiveFrame<'db> {
     incoming: Option<TraitInstId<'db>>,
     lowlink: usize,
     min_pruned_anc: usize,
+    // A fresh traversal gets a new permutation budget.
+    budget_pruned: bool,
     scc_start: usize,
 }
 
@@ -2273,7 +2289,7 @@ fn expand_independent_equalities<'db>(
     let mut active_stack: Vec<ActiveFrame<'db>> = Vec::new();
     let mut active_index: FxHashMap<EqualityNode<'db>, usize> = FxHashMap::default();
     let mut scc_stack: Vec<EqualityNode<'db>> = Vec::new();
-    let mut in_scc: FxHashMap<EqualityNode<'db>, (usize, usize)> = FxHashMap::default();
+    let mut in_scc: FxHashMap<EqualityNode<'db>, (usize, usize, bool)> = FxHashMap::default();
     // The caller already traversed the projections in the root subject.
     let mut prefix = Vec::new();
     let mut subject = root.self_ty(db);
@@ -2292,16 +2308,23 @@ fn expand_independent_equalities<'db>(
             if let Some(parent) = active_stack.last_mut() {
                 parent.lowlink = parent.lowlink.min(frame.lowlink);
                 parent.min_pruned_anc = parent.min_pruned_anc.min(frame.min_pruned_anc);
+                parent.budget_pruned |= frame.budget_pruned;
             }
             if frame.lowlink < depth {
                 if frame.min_pruned_anc == usize::MAX || frame.min_pruned_anc <= frame.lowlink {
                     scc_stack.push(frame.node.clone());
-                    in_scc.insert(frame.node, (frame.lowlink, frame.min_pruned_anc));
+                    in_scc.insert(
+                        frame.node,
+                        (frame.lowlink, frame.min_pruned_anc, frame.budget_pruned),
+                    );
                 }
             } else {
                 let members: Vec<_> = scc_stack.drain(frame.scc_start..).collect();
                 for member in &members {
                     in_scc.remove(member);
+                }
+                if frame.budget_pruned {
+                    continue;
                 }
                 if frame.min_pruned_anc == usize::MAX {
                     seen_self_independent_traits.insert(frame.node);
@@ -2321,23 +2344,23 @@ fn expand_independent_equalities<'db>(
             }
             continue;
         }
-        if let Some(&(scc_low, scc_pruned)) = in_scc.get(&node) {
+        if let Some(&(scc_low, scc_pruned, scc_budget_pruned)) = in_scc.get(&node) {
             if let Some(parent) = active_stack.last_mut() {
                 parent.lowlink = parent.lowlink.min(scc_low);
                 parent.min_pruned_anc = parent.min_pruned_anc.min(scc_pruned);
+                parent.budget_pruned |= scc_budget_pruned;
             }
             continue;
         }
         let trait_ = node.0;
         let args = &node.1;
-        if let Some(ancestor) = active_stack.iter().position(|anc| {
+        if active_stack.iter().any(|anc| {
             anc.node.0 == trait_
                 && anc.node.1.iter().all(|arg| args.contains(arg))
                 && args.iter().all(|arg| anc.node.1.contains(arg))
         }) && permutations.exhausted(trait_, args)
         {
-            let parent = active_stack.last_mut().unwrap();
-            parent.min_pruned_anc = parent.min_pruned_anc.min(ancestor);
+            active_stack.last_mut().unwrap().budget_pruned = true;
             continue;
         }
         let grows_from = |old_args: &[TyId<'db>]| {
@@ -2383,6 +2406,7 @@ fn expand_independent_equalities<'db>(
             incoming,
             lowlink: depth,
             min_pruned_anc: usize::MAX,
+            budget_pruned: false,
             scc_start: scc_stack.len(),
         });
         pending.push(None);
