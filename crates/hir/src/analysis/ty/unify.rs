@@ -1305,6 +1305,30 @@ fn expr_bodies_structurally_equal<'db>(
         }
     }
 
+    fn binding_eq<'db>(
+        bindings: &Bindings<'db>,
+        l: LocalBinding<'db>,
+        r: LocalBinding<'db>,
+    ) -> bool {
+        // The innermost mapping involving either binding must pair both.
+        for &(left, right) in bindings.iter().rev() {
+            if l == left || r == right {
+                return l == left && r == right;
+            }
+        }
+        false
+    }
+
+    fn local_len<'db>(typed: &TypedBody<'db>, expr: ExprId) -> Option<LocalBinding<'db>> {
+        use super::ty_check::{TypeConstructArg, TypeConstructLowering};
+        match typed.type_construct_lowering(expr)? {
+            TypeConstructLowering::Array {
+                len: TypeConstructArg::Local(binding),
+            } => Some(*binding),
+            _ => None,
+        }
+    }
+
     fn expr_eq<'db>(
         db: &'db dyn HirAnalysisDb,
         b1: crate::hir_def::Body<'db>,
@@ -1325,15 +1349,7 @@ fn expr_bodies_structurally_equal<'db>(
             (Expr::Path(_), Expr::Path(_)) => {
                 use crate::analysis::ty::ty_check::{ValuePathRef, canonical_size_equality_const};
                 match (typed1.expr_binding(e1), typed2.expr_binding(e2)) {
-                    (Some(l), Some(r)) => {
-                        // The innermost mapping involving either binding must pair both.
-                        for &(left, right) in bindings.iter().rev() {
-                            if l == left || r == right {
-                                return l == left && r == right;
-                            }
-                        }
-                        return false;
-                    }
+                    (Some(l), Some(r)) => return binding_eq(bindings, l, r),
                     (None, None) => {}
                     _ => return false,
                 }
@@ -1376,21 +1392,41 @@ fn expr_bodies_structurally_equal<'db>(
                         _ => false,
                     }
             }
+            (Expr::Cast(x1, _), Expr::Cast(x2, _)) => {
+                let target = typed1.expr_ty(db, e1);
+                !target.has_invalid(db)
+                    && target == typed2.expr_ty(db, e2)
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+            }
             (Expr::Block(s1, k1), Expr::Block(s2, k2)) => {
                 if k1 != k2 || s1.len() != s2.len() {
                     return false;
                 }
-                s1.iter().zip(s2.iter()).all(|(&st1, &st2)| {
+                let start = bindings.len();
+                let equal = s1.iter().zip(s2.iter()).all(|(&st1, &st2)| {
                     match (
                         b1.stmts(db).get(st1).and_then(|s| s.clone().to_opt()),
                         b2.stmts(db).get(st2).and_then(|s| s.clone().to_opt()),
                     ) {
+                        (
+                            Some(Stmt::Let(p1, t1, Some(x1), None)),
+                            Some(Stmt::Let(p2, t2, Some(x2), None)),
+                        ) => {
+                            let ty = typed1.pat_ty(db, p1);
+                            t1.is_some() == t2.is_some()
+                                && !ty.has_invalid(db)
+                                && ty == typed2.pat_ty(db, p2)
+                                && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+                                && pat_eq(db, b1, b2, (typed1, typed2), bindings, p1, p2)
+                        }
                         (Some(Stmt::Expr(x1)), Some(Stmt::Expr(x2))) => {
                             expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
                         }
                         _ => false,
                     }
-                })
+                });
+                bindings.truncate(start);
+                equal
             }
             (Expr::Tuple(t1), Expr::Tuple(t2)) => {
                 t1.len() == t2.len()
@@ -1416,9 +1452,13 @@ fn expr_bodies_structurally_equal<'db>(
             }
             (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
                 expr_eq(db, b1, b2, (typed1, typed2), bindings, v1, v2)
-                    && l1.to_opt().zip(l2.to_opt()).is_some_and(|(a, b)| {
-                        expr_bodies_structurally_equal(db, a, b, TyId::usize(db))
-                    })
+                    && match (local_len(typed1, e1), local_len(typed2, e2)) {
+                        (Some(l), Some(r)) => binding_eq(bindings, l, r),
+                        (None, None) => l1.to_opt().zip(l2.to_opt()).is_some_and(|(a, b)| {
+                            expr_bodies_structurally_equal(db, a, b, TyId::usize(db))
+                        }),
+                        _ => false,
+                    }
             }
             (Expr::Call(_, a1), Expr::Call(_, a2))
             | (Expr::MethodCall(_, _, _, a1), Expr::MethodCall(_, _, _, a2)) => {

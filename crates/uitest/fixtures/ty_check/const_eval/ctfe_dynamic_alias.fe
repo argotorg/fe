@@ -20,3 +20,19 @@ impl Allowed for u8 {}
 type Checked<T: Allowed> = (T, bool)
 fn checked(_ t: Type) -> Type { Checked<t> }
 fn allowed(_ x: own checked(u8)) -> (u8, bool) { x }
+
+fn cast_len<const B: bool, const N: u32>(_ x: own if B { [u8; N as usize] } else { u64 }) -> if B { [u8; N as usize] } else { u64 } {
+    x
+}
+
+fn local_len<const B: bool, const N: usize>(_ v: own if B {
+    let x: usize = N
+    let x = x
+    [u8; x]
+} else { u64 }) -> if B {
+    let z: usize = N
+    let y = z
+    [u8; y]
+} else { u64 } {
+    v
+}

@@ -22,3 +22,13 @@ where
 type Wrapped<const N: usize> = (bool, Nonempty<N>)
 fn wrapped(_ n: usize) -> Type { Wrapped<n> }
 type Empty = wrapped(0)
+
+type Drop<const N: usize, T = Nonempty<N>> = u8
+fn dropped(_ n: usize) -> Type { Drop<n> }
+type InvalidDefault = dropped(0)
+fn dropped_valid(_ n: usize) -> Type { Drop<n> }
+fn valid_default(_ x: own dropped_valid(1)) -> u8 { x }
+
+fn different_cast<const B: bool, const N: u32>(_ x: own if B { [u8; (N as u8) as usize] } else { u64 }) -> if B { [u8; (N as u16) as usize] } else { u64 } {
+    x
+}

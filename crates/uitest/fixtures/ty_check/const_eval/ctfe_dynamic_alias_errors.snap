@@ -21,8 +21,29 @@ error[3-0052]: invalid operation in const context
 23 │ fn wrapped(_ n: usize) -> Type { Wrapped<n> }
    │                                  ^^^^^^^^^^ compile-time type application does not satisfy its declaration requirements
 
+error[3-0052]: invalid operation in const context
+   ┌─ ctfe_dynamic_alias_errors.fe:27:34
+   │
+27 │ fn dropped(_ n: usize) -> Type { Drop<n> }
+   │                                  ^^^^^^^ invalid compile-time type application
+
 error[8-0000]: type mismatch
   ┌─ ctfe_dynamic_alias_errors.fe:2:5
   │
 2 │     x
   │     ^ expected `<type expr>`, but `<type expr>` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_dynamic_alias_errors.fe:33:5
+   │
+33 │     x
+   │     ^ expected `<type expr>`, but `<type expr>` is given
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ ctfe_dynamic_alias_errors.fe:26:31
+   │
+18 │     N > 0,
+   │     ----- required by this predicate
+   ·
+26 │ type Drop<const N: usize, T = Nonempty<N>> = u8
+   │                               ^^^^^^^^^^^ no matching const requirement in the caller after substitution

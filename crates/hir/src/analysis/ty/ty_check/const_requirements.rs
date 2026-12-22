@@ -1768,9 +1768,11 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, &args);
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     (check_goals_wf(db, cx, bounds.list(db)).is_wf()
-        && alias
-            .instantiated_formed_types(db, &args)
-            .into_iter()
+        // Defaults can carry requirements even when the RHS erases them.
+        && args
+            .iter()
+            .copied()
+            .chain(alias.instantiated_formed_types(db, &args))
             .all(|form| constructed_type_is_valid(db, form, scope, assumptions)))
     .then_some(ty)
 }
