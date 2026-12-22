@@ -14,7 +14,7 @@ use super::goto::Cursor;
 
 /// Find all occurrences of the symbol at the cursor position within the same file.
 fn find_highlights_at_cursor<'db>(
-    db: &'db impl hir::SpannedHirDb,
+    db: &'db impl hir::analysis::diagnostics::SpannedHirAnalysisDb,
     top_mod: TopLevelMod<'db>,
     cursor: Cursor,
 ) -> Vec<DocumentHighlight> {

@@ -13,7 +13,7 @@ use super::goto::Cursor;
 
 /// Find all references to the symbol at the cursor position.
 fn find_references_at_cursor<'db>(
-    db: &'db impl hir::SpannedHirDb,
+    db: &'db impl hir::analysis::diagnostics::SpannedHirAnalysisDb,
     top_mod: TopLevelMod<'db>,
     cursor: Cursor,
 ) -> Vec<async_lsp::lsp_types::Location> {

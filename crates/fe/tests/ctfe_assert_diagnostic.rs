@@ -552,6 +552,91 @@ fn drop_delegating_wrapper() {
 }
 
 #[test]
+fn lane_overwrite_reads_old_item_only_for_effectful_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+use core::marker::{Pinned, Storage}
+use core::ops::{Drop, LaneCodec, Location, StateIndex}
+use std::evm::RawStorage
+
+const fn check_get(_ n: usize) -> usize {
+    assert!(n > 0, "lane get forbidden")
+    n
+}
+
+struct Item { value: u32 }
+
+impl Drop for Item {
+    fn drop(own self) { DROP_BODY }
+}
+
+struct WriteOnlyLanes<const N: usize> {}
+
+impl<const N: usize> WriteOnlyLanes<N> {
+    const CHECK: usize = check_get(N)
+}
+
+impl<const N: usize> LaneCodec<Item> for WriteOnlyLanes<N> {
+    const BITS: u256 = 32
+
+    fn get(_ word: u256, offset: u256) -> Item {
+        let _ = WriteOnlyLanes<N>::CHECK
+        Item { value: ((word >> offset) & 0xffffffff).downcast_truncate() }
+    }
+
+    fn set(_ word: u256, offset: u256, value: own Item) -> u256 {
+        (word & !(0xffffffff << offset)) | ((value.value as u256) << offset)
+    }
+}
+
+struct Map { slot: u256 }
+
+impl Pinned for Map {
+    type Space = Storage
+}
+
+unsafe impl StateIndex for Map {
+    type Key = u256
+    type Entry = Item
+    type Lanes = WriteOnlyLanes<0>
+
+    fn locate(self, _ root: u256, _ key: u256) -> Location {
+        Location { slot: root + key / 8, offset: (key % 8) * 32 }
+    }
+}
+
+msg M {
+    #[selector = 1]
+    Set { key: u256, val: u32 },
+}
+
+pub contract C uses (storage: mut RawStorage) {
+    mut map: Map,
+
+    recv M {
+        Set { key, val } uses (mut map) {
+            map[key] = Item { value: val }
+        }
+    }
+}
+"#;
+    for (name, body) in [("empty", ""), ("effectful", "assert!(self.value > 0)")] {
+        let path = dir.path().join(format!("{name}.fe"));
+        fs::write(&path, source.replace("DROP_BODY", body)).unwrap();
+        let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert_eq!(check.status.success(), body.is_empty(), "{stderr}");
+        if !body.is_empty() {
+            assert_structured_const_assert_diag(
+                &stderr,
+                &["map[key] = Item"],
+                Some("lane get forbidden"),
+            );
+        }
+    }
+}
+
+#[test]
 fn read_only_lane_codec_skips_failing_set_while_write_reports_it() {
     let dir = tempfile::tempdir().unwrap();
     let common_prefix = r#"

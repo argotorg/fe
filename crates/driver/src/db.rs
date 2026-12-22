@@ -24,6 +24,13 @@ use crate::diagnostics::ToCsDiag;
 
 define_input_db!(DriverDataBase);
 
+#[salsa::db]
+impl hir::analysis::HirAnalysisDb for DriverDataBase {
+    fn runtime_needs_drop<'db>(&'db self, ty: hir::analysis::ty::ty_def::TyId<'db>) -> bool {
+        mir::runtime::lower::body::runtime_needs_drop(self, ty)
+    }
+}
+
 impl DriverDataBase {
     // TODO: An temporary implementation for ui testing.
     pub fn run_on_top_mod<'db>(&'db self, top_mod: TopLevelMod<'db>) -> DiagnosticsCollection<'db> {

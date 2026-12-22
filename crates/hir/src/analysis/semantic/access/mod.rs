@@ -1540,12 +1540,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     dropped.clear();
                 }
                 let ty = match target {
-                    NDropTarget::Place(place) => {
-                        if drop_elaboration.is_none_or(|e| !e.parts(statement.id).is_empty()) {
-                            visit(place, LaneAccess::Read);
-                        }
-                        place.ty
-                    }
+                    NDropTarget::Place(place) => place.ty,
                     NDropTarget::Value(value) => body.values[value.index()].ty,
                 };
                 let drops_own_self = match instance.key(db).owner(db) {
@@ -1585,7 +1580,20 @@ fn generated_statement_callees<'a, 'db: 'a>(
                         .collect(),
                     None => vec![(instance.normalized_ty(db, ty), false)],
                 };
+                // Like MIR lower_drop, read the source only if a part survives.
+                // A destructor's own self is always expanded field by field.
+                let survives = |&(ty, field_wise): &(TyId<'db>, bool)| {
+                    drop_elaboration.is_none() || field_wise || db.runtime_needs_drop(ty)
+                };
+                if let NDropTarget::Place(place) = target
+                    && parts.iter().any(survives)
+                {
+                    visit(place, LaneAccess::Read);
+                }
                 while let Some((ty, field_wise)) = parts.pop() {
+                    if !survives(&(ty, field_wise)) {
+                        continue;
+                    }
                     if !dropped.insert((ty, field_wise))
                         || ty.is_uninhabited_in(db, Some(scope), assumptions)
                         || ty_destructor_status(db, scope, assumptions, ty)

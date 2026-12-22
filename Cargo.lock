@@ -2566,6 +2566,7 @@ dependencies = [
  "codespan-reporting",
  "fe-common",
  "fe-hir",
+ "fe-mir",
  "fe-resolver",
  "fe-test-utils",
  "glob",
