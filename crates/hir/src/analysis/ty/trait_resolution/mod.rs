@@ -1765,21 +1765,44 @@ impl<'db> PredicateListId<'db> {
         Self::new(db, work.predicates.into_iter().collect::<Vec<_>>())
     }
 
-    // Visibility needs only the finite closure of declarations, even when
-    // their instantiated projection chains would grow without bound.
+    // Pure projection bounds still affect visibility after evidence expansion
+    // stops. Distinguish concrete substitutions, but never key the walk on
+    // growing types such as T::Next::Next or nested generic arguments.
     pub(crate) fn implied_trait_defs(
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> IndexSet<crate::hir_def::Trait<'db>> {
-        let mut defs: IndexSet<_> = self.list(db).iter().map(|pred| pred.def(db)).collect();
-        let mut i = 0;
-        while let Some(&owner) = defs.get_index(i) {
-            defs.extend(
-                trait_direct_expansion_edges(db, owner)
-                    .into_iter()
-                    .map(|edge| edge.def(db)),
-            );
-            i += 1;
+        let mut defs = IndexSet::new();
+        let mut seen = FxHashSet::default();
+        let mut pending = self.list(db).to_vec();
+        while let Some(pred) = pending.pop() {
+            let owner = pred.def(db);
+            let args: Vec<_> = pred
+                .args(db)
+                .iter()
+                .map(|&ty| bound_ty_is_concrete(db, ty))
+                .collect();
+            let bindings: Vec<_> = pred
+                .assoc_type_bindings(db)
+                .iter()
+                .map(|(key, &ty)| (*key, bound_ty_is_concrete(db, ty)))
+                .collect();
+            if !seen.insert((owner, args, bindings)) {
+                continue;
+            }
+            defs.insert(owner);
+            let evidence = PredicateListId::new(db, vec![pred]);
+            for edge in trait_direct_expansion_edges(db, owner) {
+                let bound = normalize_from_assumptions(
+                    db,
+                    Binder::bind(owner.into(), edge).instantiate(db, pred.args(db)),
+                    owner.scope(),
+                    evidence,
+                );
+                if !predicate_is_concrete(db, bound) {
+                    pending.push(bound);
+                }
+            }
         }
         defs
     }
@@ -2155,7 +2178,11 @@ fn predicate_is_concrete<'db>(db: &'db dyn HirAnalysisDb, pred: TraitInstId<'db>
     pred.args(db)
         .iter()
         .chain(pred.assoc_type_bindings(db).values())
-        .all(|ty| !ty.has_invalid(db) && !ty.has_param(db) && !ty.has_projection(db))
+        .all(|&ty| bound_ty_is_concrete(db, ty))
+}
+
+fn bound_ty_is_concrete<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    !ty.has_invalid(db) && !ty.has_param(db) && !ty.has_projection(db)
 }
 
 fn trait_reaches_assoc_type_binding<'db>(

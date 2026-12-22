@@ -2275,6 +2275,63 @@ fn f<T: Outer>(_ x: u8) -> u8 { x.tag() }
 }
 
 #[test]
+fn implied_trait_makes_associated_constant_ambiguous() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "implied_const_visibility.fe".into(),
+        r#"
+mod m {
+    pub trait A { const K: u8 }
+    pub trait B { const K: u8 }
+    impl A for u8 { const K: u8 = 1 }
+    impl B for u8 { const K: u8 = 2 }
+}
+use m::B
+trait Mid { type Out: m::A }
+trait Outer { type Inner: Mid }
+fn f<T: Outer>() -> u8 { u8::K }
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert_eq!(
+        diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+        ["multiple trait candidates found"]
+    );
+}
+
+#[test]
+fn concrete_implied_bounds_do_not_import_methods() {
+    for (bounds, constraint) in [
+        ("trait Root { type Out: m::A }", "Root<Out = u8>"),
+        (
+            "trait Mid { type Inner: m::A }\ntrait Root { type Out: Mid<Inner = u8> }",
+            "Root",
+        ),
+    ] {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "concrete_visibility.fe".into(),
+            &r#"
+mod m {
+    pub trait A { fn tag(self) -> u8 }
+    pub trait B { fn tag(self) -> u8 }
+    impl A for u8 { fn tag(self) -> u8 { 1 } }
+    impl B for u8 { fn tag(self) -> u8 { 2 } }
+}
+use m::B
+BOUNDS
+fn f<T: CONSTRAINT>(_ x: u8) -> u8 { x.tag() }
+"#
+            .replace("BOUNDS", bounds)
+            .replace("CONSTRAINT", constraint),
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+}
+
+#[test]
 fn second_growth_preserves_unused_equality_exit() {
     for (supers, exit) in [
         ("", "type Out: Sub<Elem = X>"),

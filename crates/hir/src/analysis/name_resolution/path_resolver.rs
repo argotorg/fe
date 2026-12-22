@@ -2857,11 +2857,8 @@ fn visible_trait_candidates<'db, T>(
     inst: impl Fn(&T) -> TraitInstId<'db>,
 ) -> Vec<T> {
     visible_candidates(candidates, || {
-        let available = traits_available_for_selection(
-            db,
-            scope,
-            assumptions.list(db).iter().map(|pred| pred.def(db)),
-        );
+        let available =
+            traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db));
         move |candidate: &T| {
             let inst = inst(candidate);
             enclosing.contains(&inst) || available.contains(&inst.def(db))
