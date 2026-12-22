@@ -667,9 +667,58 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                 ));
             }
         };
+        let mut generated = Vec::new();
+        let mut unwinds = Vec::new();
+        let mut slides = Vec::new();
+        if phase == HaltPhase::Entry {
+            let boundary = generated_boundary_callees(self.db, instance);
+            let origin = SemOrigin::Body(owner);
+            let mut sessions = Vec::new();
+            let mut flushed = 0;
+            for key in boundary.inputs {
+                push_callee(key, origin);
+                let input = SemanticInstance::new(self.db, key);
+                // A halt during entry only flushes previously yielded sessions.
+                if flushed < sessions.len()
+                    && may_halt_successfully(self.db, input, HaltPhase::Entry)
+                {
+                    unwinds.extend_from_slice(&sessions[flushed..]);
+                    flushed = sessions.len();
+                }
+                if !semantic_may_return(self.db, input) {
+                    summary.callees.extend(
+                        unwinds
+                            .into_iter()
+                            .map(|(callee, origin)| ((callee, HaltPhase::Unwind), origin)),
+                    );
+                    return summary;
+                }
+                if input.is_projection(self.db) {
+                    sessions.push((input, origin));
+                }
+            }
+            if !sessions.is_empty() || boundary.output.is_some() {
+                let mut returns = semantic_may_return(self.db, instance);
+                let mut halts = !sessions.is_empty()
+                    && may_halt_successfully(self.db, instance, HaltPhase::Entry);
+                // End sessions in reverse order before encoding the result.
+                for (idx, (decoder, origin)) in sessions.into_iter().enumerate().rev() {
+                    if halts && idx >= flushed {
+                        unwinds.push((decoder, origin));
+                    }
+                    if returns {
+                        slides.push((decoder, origin));
+                        halts |= slide_may_halt(self.db, decoder);
+                        returns = slide_may_return(self.db, decoder);
+                    }
+                }
+                if returns && let Some(key) = boundary.output {
+                    push_callee(key, origin);
+                }
+            }
+        }
         let reach = phase_reach(self.db, body, instance.is_projection(self.db), phase);
         let statements = reach.statements.iter().copied();
-        let mut unwinds = Vec::new();
         if phase != HaltPhase::Unwind {
             for statement in statements.clone() {
                 match &statement.kind {
@@ -713,12 +762,7 @@ impl<'db> RuntimeConstEvalCollector<'db> {
                 }
             }
         }
-        let mut generated = Vec::new();
         let drop_elaboration = runtime_drop_elaboration(self.db, instance);
-        if phase == HaltPhase::Entry {
-            generated_boundary_callees(self.db, instance, &mut generated);
-        }
-        let mut slides = Vec::new();
         generated_statement_callees(
             self.db,
             instance,
@@ -1065,7 +1109,14 @@ fn generated_callees<'db>(
                 .ok()??;
         Some((key, SemOrigin::Expr(expr)))
     }));
-    generated_boundary_callees(db, instance, &mut callees);
+    let boundary = generated_boundary_callees(db, instance);
+    callees.extend(
+        boundary
+            .inputs
+            .into_iter()
+            .chain(boundary.output)
+            .map(|key| (key, SemOrigin::Body(instance.key(db).owner(db)))),
+    );
     generated_statement_callees(
         db,
         instance,
@@ -1517,47 +1568,50 @@ fn halt_cycle_initial<'db>(
     false
 }
 
+#[derive(Default)]
+struct BoundaryCallees<'db> {
+    inputs: Vec<SemanticInstanceKey<'db>>,
+    output: Option<SemanticInstanceKey<'db>>,
+}
+
 fn generated_boundary_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-    callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
-) {
-    // Only the EVM builds contracts.
-    if db.compilation_settings().target(db) == Target::Evm {
-        let owner = instance.key(db).owner(db);
-        let boundary = match owner {
-            BodyOwner::ContractInit { contract } => vec![contract_init_decode_key(db, contract)],
-            BodyOwner::ContractRecvArm {
-                contract,
-                recv_idx,
-                arm_idx,
-            } => contract
+) -> BoundaryCallees<'db> {
+    let mut boundary = BoundaryCallees::default();
+    if db.compilation_settings().target(db) != Target::Evm {
+        return boundary;
+    }
+    match instance.key(db).owner(db) {
+        BodyOwner::ContractInit { contract } => {
+            boundary
+                .inputs
+                .extend(contract_init_decode_key(db, contract).ok().flatten());
+        }
+        BodyOwner::ContractRecvArm {
+            contract,
+            recv_idx,
+            arm_idx,
+        } => {
+            if let Some(arm) = contract
                 .recv(db, recv_idx)
                 .and_then(|recv| recv.arm(db, arm_idx))
-                .map_or_else(Vec::new, |arm| {
-                    let mut calls = vec![
-                        recv_arm_decode_args_key(db, arm),
-                        recv_arm_return_value_key(db, arm),
-                    ];
-                    for field in recv_arm_field_decoders(db, arm).unwrap_or_default() {
-                        calls.push(Ok(Some(field.decode)));
-                        calls.push(Ok(field.advance));
-                    }
-                    calls
-                }),
-            BodyOwner::Func(..)
-            | BodyOwner::Const(_)
-            | BodyOwner::AnonConstBody { .. }
-            | BodyOwner::Closure { .. } => Vec::new(),
-        };
-        callees.extend(
-            boundary
-                .into_iter()
-                .filter_map(|key| key.ok().flatten())
-                .map(|key| (key, SemOrigin::Body(owner))),
-        );
+            {
+                boundary
+                    .inputs
+                    .extend(recv_arm_decode_args_key(db, arm).ok().flatten());
+                for field in recv_arm_field_decoders(db, arm).unwrap_or_default() {
+                    boundary.inputs.push(field.decode);
+                    boundary.inputs.extend(field.advance);
+                }
+                boundary.output = recv_arm_return_value_key(db, arm).ok().flatten();
+            }
+        }
+        _ => {}
     }
+    boundary
 }
+
 type ProjectionSessions<'db> = Vec<(SemanticInstance<'db>, SemOrigin<'db>)>;
 
 enum CalleeMode<'a, 'db> {

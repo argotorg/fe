@@ -1544,3 +1544,118 @@ fn check_erased_state_index(entry: &str, value: &str, statement: &str) {
         String::from_utf8_lossy(&test.stderr)
     );
 }
+
+#[test]
+fn recv_decoder_slide_requires_remaining_decoders_and_handler_to_return() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, handler, width, returns) in [
+        ("second_reverts", "()", 0, false),
+        ("normal", "()", 0, true),
+        ("valid", "()", 1, true),
+        ("revert", "core::panic()", 0, false),
+        (
+            "stop",
+            "std::evm::encode_bytes_return_from_calldata(data_ptr: 0, len: 0)",
+            0,
+            false,
+        ),
+    ] {
+        let path = dir.path().join(format!("{name}.fe"));
+        let source = reproducer_source(
+            Some("decoder cleanup"),
+            r#"
+use core::abi::{ByteInput, DecodeView}
+use std::abi::Sol
+use std::evm::Evm
+
+#[abi]
+pub struct Marker { pub flag: bool }
+
+#[view]
+pub struct Checked {}
+
+impl<I: ByteInput + Copy> DecodeView<Sol, I> for Marker {
+    type View = Checked
+
+    fn decode_view_from_prechecked_head(_ input: I, _ pos: u256, _ len: u256) -> ref Checked {
+        let checked = Checked {}
+        yield ref checked
+        let _ = BoundedWord<WIDTH>::SHIFT
+    }
+}
+
+msg M {
+    #[selector = 1]
+    Read { marker: Marker },
+}
+
+pub contract C {
+    recv M {
+        Read { ref marker } { HANDLER }
+    }
+}
+
+#[test]
+fn deploy() uses (evm: mut Evm) {
+    let _ = evm.create2<C>(value: Wei::zero(), args: (), salt: 0)
+}
+"#,
+        );
+        let source = if name == "second_reverts" {
+            source
+                .replace(
+                    "msg M",
+                    r#"
+#[abi]
+pub struct Second { pub flag: bool }
+
+impl<I: ByteInput + Copy> DecodeView<Sol, I> for Second {
+    type View = Checked
+
+    fn decode_view_from_prechecked_head(_ input: I, _ pos: u256, _ len: u256) -> ref Checked {
+        core::panic()
+        let checked = Checked {}
+        yield ref checked
+    }
+}
+
+msg M"#,
+                )
+                .replace("marker: Marker", "marker: Marker, second: Second")
+                .replace("ref marker }", "ref marker, ref second }")
+        } else {
+            source
+        };
+        fs::write(
+            &path,
+            source
+                .replace("HANDLER", handler)
+                .replace("WIDTH", &width.to_string()),
+        )
+        .unwrap();
+        // Codegen still lowers unreachable decoder slides when decoding or the handler diverges.
+        let commands = if returns {
+            &["check", "test"][..]
+        } else {
+            &["check"][..]
+        };
+        let fails = returns && width == 0;
+        for &command in commands {
+            let output = run_fe(&[command, "--color", "never"], &path);
+            let diagnostics = String::from_utf8_lossy(&output.stdout).to_string()
+                + &String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                !fails,
+                "{name} {command}: {diagnostics}"
+            );
+            if fails {
+                assert_structured_const_assert_diag(
+                    &diagnostics,
+                    &["Read { ref marker }"],
+                    Some("decoder cleanup"),
+                );
+            }
+        }
+    }
+}
