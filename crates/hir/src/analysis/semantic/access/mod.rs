@@ -56,6 +56,7 @@ use crate::{
             recv_arm_return_value_key, root_semantic_instance_key,
         },
         ty::{
+            adt_def::AdtRef,
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
             drop_glue::{DestructorStatus, adt_drop_impl, implements_drop, ty_destructor_status},
             provider::AddressSpace,
@@ -1168,7 +1169,13 @@ fn generated_body_callees<'db>(
             NStatementKind::Define { result, expr } => {
                 match expr {
                     NExpr::Load { place, .. } => {
-                        visit(place, LaneAccess::Read);
+                        let erased_load = drop_elaboration.is_some()
+                            && instance
+                                .normalized_ty(db, body.values[result.index()].ty)
+                                .is_zero_sized(db);
+                        if !erased_load {
+                            visit(place, LaneAccess::Read);
+                        }
                     }
                     NExpr::MakeView { place, .. } => {
                         let dead = drop_elaboration.is_some()
@@ -1291,6 +1298,7 @@ fn generated_body_callees<'db>(
                 };
                 while let Some((ty, field_wise)) = parts.pop() {
                     if !dropped.insert((ty, field_wise))
+                        || ty.is_uninhabited_in(db, Some(scope), assumptions)
                         || ty_destructor_status(db, scope, assumptions, ty)
                             == DestructorStatus::Trivial
                     {
@@ -1326,6 +1334,29 @@ fn generated_body_callees<'db>(
                                 (instance.normalized_ty(db, ty.generic_args(db)[0]), false)
                             }),
                         );
+                    } else if let Some(adt) = ty.adt_def(db)
+                        && matches!(adt.adt_ref(db), AdtRef::Enum(_))
+                    {
+                        for variant in 0..adt.fields(db).len() as u16 {
+                            if ty.is_enum_variant_uninhabited_in(
+                                db,
+                                usize::from(variant),
+                                Some(scope),
+                                assumptions,
+                            ) {
+                                continue;
+                            }
+                            parts.extend(
+                                instance
+                                    .normalized_enum_variant_field_tys(
+                                        db,
+                                        ty,
+                                        VariantIndex(variant),
+                                    )
+                                    .into_iter()
+                                    .map(|&ty| (ty, false)),
+                            );
+                        }
                     } else {
                         parts.extend(
                             drop_components(db, instance, ty)

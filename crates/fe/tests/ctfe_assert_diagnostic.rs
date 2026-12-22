@@ -864,3 +864,163 @@ fn caller() -> usize {
         Some("cycle boom"),
     );
 }
+
+#[test]
+fn uninhabited_enum_variant_drop_with_failing_associated_const_passes_check_and_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uninhabited_variant_drop.fe");
+    let source = r#"
+use core::ops::Drop
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "dead variant drop boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn helper<const N: usize>() {
+    let _ = Foo<N>::BAD
+}
+
+struct Token<const N: usize> {
+    x: u256,
+}
+
+impl<const N: usize> Drop for Token<N> {
+    fn drop(own self) {
+        helper<N>()
+    }
+}
+
+enum E {
+    Live,
+    Dead(Token<0>, !),
+}
+
+fn touch(_ e: own E) {}
+
+#[test]
+fn ok() {
+    touch(E::Live)
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(
+        check.status.success(),
+        "uninhabited enum variant drop failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = run_fe(&["test", "--color", "never"], &path);
+    assert!(
+        test.status.success(),
+        "uninhabited enum variant drop failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+}
+
+#[test]
+fn erased_zero_sized_state_index_load_with_failing_const_passes_check_and_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("erased_state_index_load.fe");
+    let source = r#"
+use core::marker::{Pinned, Storage}
+use core::ops::{LaneCodec, Location, StateIndex}
+use std::evm::{Evm, RawStorage}
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "erased load boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn helper<const N: usize>() {
+    let _ = Foo<N>::BAD
+}
+
+struct BadCodec<const N: usize> {}
+
+impl<const N: usize> LaneCodec<()> for BadCodec<N> {
+    const BITS: u256 = 8
+
+    fn get(_ word: u256, offset: u256) -> () {
+        helper<N>()
+        ()
+    }
+
+    fn set(_ word: u256, offset: u256, value: own ()) -> u256 {
+        helper<N>()
+        word
+    }
+}
+
+struct UnitMap<const N: usize> {
+    root: u256,
+}
+
+impl<const N: usize> Pinned for UnitMap<N> {
+    type Space = Storage
+}
+
+unsafe impl<const N: usize> StateIndex for UnitMap<N> {
+    type Key = u256
+    type Entry = ()
+    type Lanes = BadCodec<N>
+
+    fn locate(self, _ root: u256, _ key: u256) -> Location {
+        helper<N>()
+        Location { slot: 0, offset: 0 }
+    }
+}
+
+msg M {
+    #[selector = 1]
+    Get { key: u256 } -> u32,
+}
+
+pub contract C uses (storage: mut RawStorage) {
+    mut map: UnitMap<0>,
+
+    recv M {
+        Get { key } -> u32 uses (map) {
+            let _: () = map[key]
+            42
+        }
+    }
+}
+
+#[test]
+fn ok() uses (evm: mut Evm) {
+    let c = evm.create2<C>(value: Wei::zero(), args: (), salt: 0)
+    let got: u32 = evm.call(addr: c, gas: 300000, value: Wei::zero(), message: M::Get { key: 1 })
+    assert!(got == 42)
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(
+        check.status.success(),
+        "erased state-index load failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = run_fe(&["test", "--color", "never"], &path);
+    assert!(
+        test.status.success(),
+        "erased state-index load failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+}
