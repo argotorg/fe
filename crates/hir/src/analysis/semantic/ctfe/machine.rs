@@ -3219,11 +3219,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 ) {
                     return Err(CtfeError::RecursiveConst { origin }.into());
                 }
-                return Err(CtfeError::InvalidOperation {
-                    origin,
-                    message: cause.pretty_print(self.db),
-                }
-                .into());
+                return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
             }
             return Err(CtfeError::InvalidOperation {
                 origin,
@@ -3462,7 +3458,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn eval_reflect_field_type(
-        &self,
+        &mut self,
         instance: SemanticInstance<'db>,
         ty: TyId<'db>,
         index: usize,
@@ -3473,8 +3469,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let Some((_, field_ty, _)) = visible_fields.get(index) else {
             return Err(CtfeError::OutOfBounds { origin }.into());
         };
+        let field_ty = self.require_finished_type(instance, *field_ty, origin)?;
+        if let Some(cause) =
+            crate::analysis::ty::ty_error::demanded_ground_const_cause(self.db, field_ty)
+        {
+            return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
+        }
         Ok(CtfeConstValue {
-            kind: CtfeConstKind::Type(*field_ty),
+            kind: CtfeConstKind::Type(field_ty),
         })
     }
 
@@ -5182,11 +5184,67 @@ const CHECK: bool uses (Reflect) = {
     }
 
     #[test]
+    fn reflect_field_type_validates_extracted_field() {
+        for n in [0, 1] {
+            let mut db = HirAnalysisTestDb::default();
+            let source = r#"use core::reflect::{Reflect, field_type}
+struct S<const N: usize> { pub a: [u8; 1 / N] }
+fn ignore(_ t: Type) -> bool { true }
+const CHECK: bool uses (Reflect) = ignore(field_type(S<ARG>, 0))
+"#
+            .replace("ARG", &n.to_string());
+            let file = db.new_stand_alone("field.fe".into(), &source);
+            let (module, _) = db.top_mod(file);
+
+            let const_ = module
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Const(c) => Some(c),
+                    _ => None,
+                })
+                .expect("expected CHECK const item");
+            let report = eval_body_owner_const_with_evidence(
+                &db,
+                BodyOwner::Const(const_),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            if n == 1 {
+                assert!(
+                    matches!(report.outcome, EvalOutcome::Ready(_)),
+                    "{:?}",
+                    report.outcome
+                );
+                continue;
+            }
+            let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = report.outcome else {
+                panic!("expected division by zero, got {:?}", report.outcome);
+            };
+            while let CtfeError::CalleeError { source, .. } = error {
+                error = *source;
+            }
+            assert!(
+                matches!(error, CtfeError::DivisionByZero { .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reflect_shared_tree_has_linear_visits() {
+        check_shared_tree(20);
+    }
+
+    #[test]
+    fn reflect_shared_tree_depth_forty_stays_bounded() {
+        check_shared_tree(40);
+    }
+
+    fn check_shared_tree(depth: usize) {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(
             "shared.fe".into(),
-            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+            &r#"use core::reflect::{Reflect, TypeKind, kind_of}
 struct Node<L, R> {
     pub left: L,
     pub right: R,
@@ -5197,24 +5255,42 @@ fn tree(_ t: Type, _ depth: usize) -> Type {
         Node<sub, sub>
     }
 }
-const K: TypeKind uses (Reflect) = kind_of(tree(u8, 20))
-"#,
+const WARM: TypeKind uses (Reflect) = kind_of(u8)
+const K: TypeKind uses (Reflect) = kind_of(tree(u8, DEPTH))
+"#
+            .replace("DEPTH", &depth.to_string()),
         );
-        REFLECTION_VISITS.set(0);
         let (module, _) = db.top_mod(file);
 
-        let const_ = module
+        let mut constants = module
             .children_non_nested(&db)
-            .find_map(|item| match item {
+            .filter_map(|item| match item {
                 crate::hir_def::ItemKind::Const(c) => Some(c),
                 _ => None,
-            })
-            .expect("expected K const item");
+            });
+        // Load core reflection before timing construction and reflection of the tree.
+        let warm = constants.next().unwrap();
+        let const_ = constants.next().unwrap();
+        assert!(matches!(
+            eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(warm),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect
+            ),
+            EvalOutcome::Ready(_)
+        ));
+        REFLECTION_VISITS.set(0);
+        let start = std::time::Instant::now();
         let report = eval_body_owner_const_with_evidence(
             &db,
             BodyOwner::Const(const_),
             GenericSubst::none(&db),
             EvalProfile::Reflect,
+        );
+        eprintln!(
+            "tree depth {depth} construction and reflection took {:?}",
+            start.elapsed()
         );
         let EvalOutcome::Ready(val) = report.outcome else {
             panic!("expected Ready outcome, got {:?}", report.outcome);
@@ -5223,7 +5299,7 @@ const K: TypeKind uses (Reflect) = kind_of(tree(u8, 20))
             matches!(val.value(&db), SemConstValue::Enum {variant, ..} if variant.0 == ReflectedKind::Struct as u16)
         );
         let visits = REFLECTION_VISITS.get();
-        assert!((1..=1 + 6 * 20).contains(&visits), "{visits} visits");
+        assert!((1..=1 + 6 * depth).contains(&visits), "{visits} visits");
     }
 
     #[test]
