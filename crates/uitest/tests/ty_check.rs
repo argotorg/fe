@@ -779,3 +779,76 @@ fn check(_ x: own Out) -> Wrapper<u8> { x }
     let errors = diagnostics(&mut DriverDataBase::default(), path, source);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn neutral_operator_modes() {
+    let source = r#"
+pub struct Flag {}
+pub const X: Flag = Flag {}
+impl core::ops::Neg for Flag {
+    type Output = bool
+    fn neg(own self) -> bool { true }
+}
+impl core::ops::WrappingNeg for Flag {
+    type Output = bool
+    fn wrapping_neg(own self) -> bool { false }
+}
+impl core::ops::Add for Flag {
+    type Output = bool
+    fn add(own self, _ other: own Flag) -> bool { true }
+}
+impl core::ops::WrappingAdd for Flag {
+    type Output = bool
+    fn wrapping_add(own self, _ other: own Flag) -> bool { false }
+}
+mod left {
+    use super::X
+    pub type Pick<const B: bool> = if B { if X + X { u8 } else { u16 } } else { u32 }
+}
+#[arithmetic(unchecked)]
+mod right {
+    use super::X
+    pub type Pick<const B: bool> = if B { if X + X { u8 } else { u16 } } else { u32 }
+}
+fn wrong<const B: bool>(_ x: own left::Pick<B>) -> right::Pick<B> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/operators.fe");
+    for condition in [
+        "X + X",
+        "-X",
+        "(255 as u8) + 1 == 0",
+        "{ var n: u8 = 255\n n += 1\n n == 0 }",
+    ] {
+        let case = source.replace("X + X", condition);
+        let errors = error_headlines(&mut DriverDataBase::default(), path, &case);
+        assert_eq!(errors, ["error[8-0000]: type mismatch"], "{condition}");
+        let checked = case.replace("#[arithmetic(unchecked)]", "");
+        let errors = diagnostics(&mut DriverDataBase::default(), path, &checked);
+        assert!(errors.is_empty(), "{condition}: {errors}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn constructor_argument_preserves_fixed_alias() {
+    let source = r#"
+struct Wrap<T> { value: T }
+type Filled = Wrap<u8>
+fn id(_ x: Type<* -> *>) -> Type<* -> *> { x }
+type Out = id(Filled)<u16>
+fn check(_ x: own Out) -> Wrap<u16> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/constructor.fe");
+    for alias in ["Filled = Wrap<u8>", "Filled<T = u8> = Wrap<T>"] {
+        let case = source.replace("Filled = Wrap<u8>", alias);
+        let errors = diagnostics(&mut DriverDataBase::default(), path, &case);
+        assert!(
+            errors.contains("expected `Type<(* -> *)>` type here, but `Type` is given"),
+            "{errors}"
+        );
+    }
+    let valid = source.replace("id(Filled)", "id(Wrap)");
+    let errors = diagnostics(&mut DriverDataBase::default(), path, &valid);
+    assert!(errors.is_empty(), "{errors}");
+}

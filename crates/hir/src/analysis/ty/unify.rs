@@ -1387,7 +1387,45 @@ fn expr_bodies_structurally_equal<'db>(
         let Some(d2) = b2.exprs(db).get(e2).and_then(|e| e.clone().to_opt()) else {
             return false;
         };
-        let mut operands_eq = |l1, r1, l2, r2| {
+        use crate::hir_def::{ArithBinOp, BinOp, UnOp};
+
+        let callable_eq = |bindings: &Bindings<'_, 'db>| {
+            let (Some(c1), Some(c2)) = (typed1.callable_expr(e1), typed2.callable_expr(e2)) else {
+                return false;
+            };
+            c1.trait_inst() == c2.trait_inst()
+                && c1.callable_def() == c2.callable_def()
+                && c1.generic_args() == c2.generic_args()
+                && c1.effect_providers() == c2.effect_providers()
+                && effect_args_eq(
+                    bindings,
+                    typed1.call_effect_args(e1),
+                    typed2.call_effect_args(e2),
+                )
+        };
+        let operator_eq = |bindings: &Bindings<'_, 'db>, intrinsic: bool| {
+            let resolved = |ty: TyId<'db>| !ty.has_invalid(db) && !ty.has_var(db);
+            if !resolved(typed1.expr_ty(db, e1)) || !resolved(typed2.expr_ty(db, e2)) {
+                return false;
+            }
+            match (
+                typed1.builtin_op(e1),
+                typed2.builtin_op(e2),
+                typed1.callable_expr(e1),
+                typed2.callable_expr(e2),
+            ) {
+                (Some(a), Some(b), None, None) => a == b,
+                (None, None, Some(c), Some(_)) => {
+                    callable_eq(bindings)
+                        && c.generic_args().iter().copied().all(resolved)
+                        && c.trait_inst()
+                            .is_some_and(|inst| inst.args(db).iter().copied().all(resolved))
+                }
+                (None, None, None, None) => intrinsic,
+                _ => false,
+            }
+        };
+        let operands_eq = |bindings: &mut Bindings<'_, 'db>, l1, r1, l2, r2| {
             expr_eq(db, b1, b2, (typed1, typed2), bindings, l1, l2)
                 && expr_eq(db, b1, b2, (typed1, typed2), bindings, r1, r2)
         };
@@ -1484,10 +1522,28 @@ fn expr_bodies_structurally_equal<'db>(
                 f1 == f2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
             }
             (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
-                op1 == op2 && operands_eq(l1, r1, l2, r2)
+                // Logical operations, ranges and direct place indexing do not
+                // record a builtin or a trait call.
+                let intrinsic = match op1 {
+                    BinOp::Logical(_) | BinOp::Arith(ArithBinOp::Range) => true,
+                    BinOp::Index => {
+                        (typed1.is_place_entry(e1) && typed2.is_place_entry(e2))
+                            || (typed1.expr_ty(db, l1).is_array(db)
+                                && typed2.expr_ty(db, l2).is_array(db))
+                    }
+                    _ => false,
+                };
+                op1 == op2
+                    && operator_eq(bindings, intrinsic)
+                    && operands_eq(bindings, l1, r1, l2, r2)
             }
             (Expr::Un(x1, op1), Expr::Un(x2, op2)) => {
-                op1 == op2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+                op1 == op2
+                    && operator_eq(
+                        bindings,
+                        matches!(op1, UnOp::Plus | UnOp::Mut | UnOp::Ref | UnOp::Deref),
+                    )
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
             }
             (Expr::If(c1, t1, el1), Expr::If(c2, t2, el2)) => {
                 let start = bindings.locals.len();
@@ -1540,9 +1596,12 @@ fn expr_bodies_structurally_equal<'db>(
             // TypedBody does not retain each binding's resolved key. Even identical
             // written keys can select different providers across scopes.
             (Expr::With(..), Expr::With(..)) => false,
-            (Expr::Assign(l1, r1), Expr::Assign(l2, r2)) => operands_eq(l1, r1, l2, r2),
+            (Expr::Assign(l1, r1), Expr::Assign(l2, r2)) => operands_eq(bindings, l1, r1, l2, r2),
             (Expr::AugAssign(l1, r1, op1), Expr::AugAssign(l2, r2, op2)) => {
-                op1 == op2 && operands_eq(l1, r1, l2, r2)
+                op1 == op2
+                    && typed1.assigns_operator_result(e1) == typed2.assigns_operator_result(e2)
+                    && operator_eq(bindings, false)
+                    && operands_eq(bindings, l1, r1, l2, r2)
             }
             (Expr::Array(t1), Expr::Array(t2)) | (Expr::Tuple(t1), Expr::Tuple(t2)) => {
                 t1.len() == t2.len()
@@ -1593,18 +1652,7 @@ fn expr_bodies_structurally_equal<'db>(
             }
             (Expr::Call(_, a1), Expr::Call(_, a2))
             | (Expr::MethodCall(_, _, _, a1), Expr::MethodCall(_, _, _, a2)) => {
-                let (Some(c1), Some(c2)) = (typed1.callable_expr(e1), typed2.callable_expr(e2))
-                else {
-                    return false;
-                };
-                c1.callable_def() == c2.callable_def()
-                    && c1.generic_args() == c2.generic_args()
-                    && c1.effect_providers() == c2.effect_providers()
-                    && effect_args_eq(
-                        bindings,
-                        typed1.call_effect_args(e1),
-                        typed2.call_effect_args(e2),
-                    )
+                callable_eq(bindings)
                     && a1.len() == a2.len()
                     && match (typed1.call_receiver(db, e1), typed2.call_receiver(db, e2)) {
                         (Some(x), Some(y)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),

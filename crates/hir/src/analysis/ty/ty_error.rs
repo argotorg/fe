@@ -13,6 +13,7 @@ use crate::{
         walk_type,
     },
 };
+use rustc_hash::FxHashSet;
 
 use crate::analysis::{
     HirAnalysisDb,
@@ -1551,6 +1552,7 @@ pub(crate) fn first_invalid_ty_cause<'db>(
     ty: TyId<'db>,
 ) -> Option<InvalidCause<'db>> {
     struct InvalidCauseVisitor<'db> {
+        seen: FxHashSet<TyId<'db>>,
         db: &'db dyn HirAnalysisDb,
         first: Option<InvalidCause<'db>>,
         reportable: Option<InvalidCause<'db>>,
@@ -1558,6 +1560,11 @@ pub(crate) fn first_invalid_ty_cause<'db>(
     impl<'db> TyVisitor<'db> for InvalidCauseVisitor<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.seen.insert(ty) {
+                walk_ty(self, ty);
+            }
         }
         fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
             self.first.get_or_insert_with(|| cause.clone());
@@ -1579,6 +1586,7 @@ pub(crate) fn first_invalid_ty_cause<'db>(
     }
 
     let mut visitor = InvalidCauseVisitor {
+        seen: FxHashSet::default(),
         db,
         first: None,
         reportable: None,
@@ -1595,6 +1603,7 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     ty: TyId<'db>,
 ) -> Option<InvalidCause<'db>> {
     struct GroundConstDemand<'db> {
+        seen: FxHashSet<TyId<'db>>,
         db: &'db dyn HirAnalysisDb,
         cause: Option<InvalidCause<'db>>,
     }
@@ -1603,7 +1612,7 @@ pub(crate) fn demanded_ground_const_cause<'db>(
             self.db
         }
         fn visit_ty(&mut self, ty: TyId<'db>) {
-            if self.cause.is_some() {
+            if self.cause.is_some() || !self.seen.insert(ty) {
                 return;
             }
             let (head, args) = ty.decompose_ty_app(self.db);
@@ -1638,7 +1647,11 @@ pub(crate) fn demanded_ground_const_cause<'db>(
         }
     }
 
-    let mut visitor = GroundConstDemand { db, cause: None };
+    let mut visitor = GroundConstDemand {
+        seen: FxHashSet::default(),
+        db,
+        cause: None,
+    };
     visitor.visit_ty(ty);
     visitor.cause
 }

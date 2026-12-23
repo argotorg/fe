@@ -509,6 +509,8 @@ pub fn demand_concrete_array_length<'db>(
     }
 }
 
+// Deferred const captures can share entire constructed type subgraphs.
+#[salsa::tracked(returns(copy))]
 pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     match ty.data(db) {
         TyData::TyVar(_)

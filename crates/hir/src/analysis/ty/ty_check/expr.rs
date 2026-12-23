@@ -5122,7 +5122,14 @@ impl<'db> TyChecker<'db> {
                             .fold_with(self.db, &mut self.table)
                             .is_type_val(self.db)
                     {
-                        let candidate = if path.generic_args(self.db).data(self.db).is_empty()
+                        // Only an ADT declaration can recover its unapplied head.
+                        // An alias expansion may already bind some or all arguments.
+                        let candidate = if matches!(reso, PathRes::Ty(_))
+                            && matches!(
+                                ty.base_ty(self.db).data(self.db),
+                                TyData::TyBase(TyBase::Adt(_))
+                            )
+                            && path.generic_args(self.db).data(self.db).is_empty()
                             && !ty.kind(self.db).does_match(&expected_kind)
                         {
                             ty.base_ty(self.db)

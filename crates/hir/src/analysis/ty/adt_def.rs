@@ -185,7 +185,7 @@ fn ty_pinned_part_cycle_initial<'db>(
 /// `TyId::view_part`.
 pub(crate) fn ty_view_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
     let held = match ty.base_ty(db).data(db) {
-        TyData::TyBase(TyBase::Adt(adt)) => adt_field_params(db, *adt).as_slice(),
+        TyData::TyBase(TyBase::Adt(adt)) => adt_field_params(db, *adt, Hold::Possible).as_slice(),
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => &[],
         _ => return None,
     };
@@ -196,13 +196,19 @@ pub(crate) fn ty_view_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Op
         .find_map(|(_, &arg)| arg.is_view(db).then_some(arg).or_else(|| arg.view_part(db)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+enum Hold {
+    Possible,
+    Definite,
+}
+
 /// Whether some field of `adt` holds a value of each of its parameters: an
 /// argument for one that none does only distinguishes the type. Type lowering
 /// asks this of every ADT it names, impl headers included, so the fields'
 /// const bodies stay unevaluated: evaluating one proves bounds through those
 /// impls, and a const holds no value anyway.
 #[salsa::tracked(cycle_initial = adt_field_params_cycle_initial)]
-pub(crate) fn adt_field_params<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<bool> {
+fn adt_field_params<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>, mode: Hold) -> Vec<bool> {
     let params = adt.params(db);
     if params.is_empty() {
         return Vec::new();
@@ -217,28 +223,38 @@ pub(crate) fn adt_field_params<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>
         .collect();
     params
         .iter()
-        .map(|&param| fields.iter().any(|&field| holds(db, field, param)))
+        .map(|&param| fields.iter().any(|&field| holds(db, field, param, mode)))
         .collect()
 }
 
 /// Whether a value of `ty` holds a value of `param`: it is one, or holds one
 /// through an argument of a tuple, an array or a pointer, or of an ADT
-/// parameter that its fields hold. A projection may be any type, an
-/// equality's among them, so it holds every parameter.
-fn holds<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, param: TyId<'db>) -> bool {
+/// parameter that its fields hold. Dynamic fields can only establish possible
+/// containment until substitution resolves their constructors.
+fn holds<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, param: TyId<'db>, mode: Hold) -> bool {
     if ty == param {
         return true;
     }
     match ty.base_ty(db).data(db) {
         TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => true,
         TyData::TyBase(TyBase::Adt(adt)) => {
-            let held = adt_field_params(db, *adt);
-            ty.generic_args(db)
-                .iter()
-                .enumerate()
-                .any(|(idx, &arg)| held.get(idx).copied().unwrap_or(true) && holds(db, arg, param))
+            let held = adt_field_params(db, *adt, mode);
+            ty.generic_args(db).iter().enumerate().any(|(idx, &arg)| {
+                held.get(idx).copied().unwrap_or(mode == Hold::Possible)
+                    && holds(db, arg, param, mode)
+            })
         }
-        _ => ty.generic_args(db).iter().any(|&arg| holds(db, arg, param)),
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => ty
+            .generic_args(db)
+            .iter()
+            .any(|&arg| holds(db, arg, param, mode)),
+        _ => {
+            mode == Hold::Possible
+                && ty
+                    .generic_args(db)
+                    .iter()
+                    .any(|&arg| holds(db, arg, param, mode))
+        }
     }
 }
 
@@ -247,8 +263,9 @@ fn adt_field_params_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     adt: AdtDef<'db>,
+    mode: Hold,
 ) -> Vec<bool> {
-    vec![true; adt.params(db).len()]
+    vec![mode == Hold::Possible; adt.params(db).len()]
 }
 
 /// Whether `ty` is or structurally holds a compile-time-only type (such as
@@ -312,7 +329,7 @@ fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>
         let (base, args) = ty.decompose_ty_app(db);
         match base.data(db) {
             TyData::TyBase(TyBase::Adt(adt)) => {
-                let held = adt_field_params(db, *adt);
+                let held = adt_field_params(db, *adt, Hold::Possible);
                 pending.extend(args.iter().enumerate().filter_map(|(idx, &arg)| {
                     held.get(idx).copied().unwrap_or(true).then_some(arg)
                 }));
@@ -411,9 +428,9 @@ impl<'db> CompileTimeScan<'db> {
                 closure.captures(db).iter().any(|&cap| visit(self, cap))
             }
             TyData::TyBase(TyBase::Adt(adt)) => {
-                let held = adt_field_params(db, *adt);
+                let held = adt_field_params(db, *adt, Hold::Definite);
                 if args.iter().enumerate().any(|(idx, &arg)| {
-                    held.get(idx).copied().unwrap_or(true)
+                    held.get(idx).copied().unwrap_or(false)
                         && !arg.is_const_ty(db)
                         && visit(self, arg)
                 }) {
@@ -423,6 +440,7 @@ impl<'db> CompileTimeScan<'db> {
                 if args.len() > params.len() {
                     return NotFound { truncated };
                 }
+                let held = adt_field_params(db, *adt, Hold::Possible);
                 let held_projection = args.iter().enumerate().any(|(idx, &arg)| {
                     held.get(idx).copied().unwrap_or(true)
                         && !arg.is_const_ty(db)
@@ -840,6 +858,66 @@ fn instantiate_adt_field_shape_in_mode<'db>(
 mod compile_time_scan_tests {
     use super::*;
     use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn applied_constructor_determines_held_arguments() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "apply.fe".into(),
+            r#"
+struct Phantom<T> {}
+struct Wrap<U> { value: U }
+struct Apply<F: * -> *, T> { value: F<T> }
+struct PhantomHolding<T> { value: Type }
+struct Container { value: Apply<Phantom, Type> }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let items = module.all_structs(&db);
+        let [phantom, wrap, apply, holding, container] =
+            [0, 1, 2, 3, 4].map(|i| TyId::adt(&db, AdtRef::Struct(items[i]).as_adt(&db)));
+        let shape = |ty| runtime_shape(&db, ty, PredicateListId::new(&db, vec![]));
+        let applied = |f| TyId::app(&db, TyId::app(&db, apply, f), TyId::type_ty(&db));
+        assert_eq!(shape(applied(phantom)), RuntimeShape::Representable);
+        assert_eq!(shape(container), RuntimeShape::Representable);
+        assert_eq!(shape(applied(wrap)), RuntimeShape::CompileTimeOnly);
+        assert_eq!(
+            shape(TyId::app(&db, holding, TyId::type_ty(&db))),
+            RuntimeShape::CompileTimeOnly
+        );
+    }
+
+    #[test]
+    fn shared_constructed_type_dag() {
+        use crate::analysis::ty::{
+            trait_resolution::check_ty_wf,
+            ty_check::constructed_type_is_valid,
+            ty_error::{demanded_ground_const_cause, first_invalid_ty_cause},
+        };
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("dag.fe".into(), "struct Node<A, B> { left: A, right: B }");
+        let (module, _) = db.top_mod(file);
+        let item = AdtRef::Struct(module.all_structs(&db)[0]);
+        let node = TyId::adt(&db, item.as_adt(&db));
+        let scope = item.scope();
+        let assumptions = PredicateListId::new(&db, vec![]);
+        let mut ty = TyId::u8(&db);
+        for _ in 0..40 {
+            ty = TyId::app(&db, TyId::app(&db, node, ty), ty);
+        }
+        assert_eq!(normalize_ty(&db, ty, scope, assumptions), ty);
+        assert!(crate::analysis::ty::const_ty::ty_is_fully_ground(&db, ty));
+        assert!(first_invalid_ty_cause(&db, ty).is_none());
+        assert!(demanded_ground_const_cause(&db, ty).is_none());
+        assert!(constructed_type_is_valid(
+            &db,
+            ty,
+            scope,
+            scope,
+            assumptions
+        ));
+        assert!(check_ty_wf(&db, TraitSolveCx::new(&db, scope), ty).is_wf());
+    }
 
     #[test]
     fn projected_siblings_reach_last_type_leaf() {

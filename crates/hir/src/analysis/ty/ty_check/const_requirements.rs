@@ -1836,9 +1836,22 @@ fn check_type_requirements<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
+    check_type_requirements_inner(db, ty, scope, reported, &mut FxHashSet::default())
+}
+
+fn check_type_requirements_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    reported: &FxHashSet<TyId<'db>>,
+    seen: &mut FxHashSet<TyId<'db>>,
+) -> Option<TypeRequirementFailure<'db>> {
+    if !seen.insert(ty) {
+        return None;
+    }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(db, arg, scope, reported) {
+        if let Some(failure) = check_type_requirements_inner(db, arg, scope, reported, seen) {
             return Some(failure);
         }
     }

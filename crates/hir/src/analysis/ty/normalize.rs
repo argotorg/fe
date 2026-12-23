@@ -140,6 +140,7 @@ struct TypeNormalizer<'db> {
     /// Whether a projection resolved through an impl whose definition
     /// diverges is marked so (see [`impl_assoc_ty_diverges`]).
     mark_divergent: bool,
+    folded: FxHashMap<TyId<'db>, TyId<'db>>,
     /// State for normalizing a single top-level projection inside
     /// [`normalize_projection`]. When `None`, each projection encountered
     /// calls [`normalize_projection`] as a Salsa query with a fresh budget.
@@ -196,6 +197,7 @@ impl<'db> TypeNormalizer<'db> {
             assumptions,
             resolve_impls,
             mark_divergent: true,
+            folded: FxHashMap::default(),
             state: None,
         }
     }
@@ -256,6 +258,7 @@ fn normalize_projection<'db>(
         assumptions: query.assumptions(db),
         resolve_impls: query.resolve_impls(db),
         mark_divergent: query.mark_divergent(db),
+        folded: FxHashMap::default(),
         state: Some(ProjectionState {
             budget: PROJECTION_DEPTH_LIMIT,
             work: 0,
@@ -485,6 +488,32 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
     }
 
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+        if let Some(state) = &self.state {
+            // Failure is sticky. The enclosing projection discards its result.
+            if state.work > PROJECTION_WORK_LIMIT {
+                return ty;
+            }
+            if matches!(ty.data(db), TyData::AssocTy(_) | TyData::ConstTy(_)) {
+                return self.fold_uncached(db, ty);
+            }
+        }
+        if let Some(&result) = self.folded.get(&ty) {
+            return result;
+        }
+        let result = self.fold_uncached(db, ty);
+        if self
+            .state
+            .as_ref()
+            .is_none_or(|s| s.work <= PROJECTION_WORK_LIMIT)
+        {
+            self.folded.insert(ty, result);
+        }
+        result
+    }
+}
+
+impl<'db> TypeNormalizer<'db> {
+    fn fold_uncached(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         match ty.data(self.db) {
             TyData::TyParam(p @ TyParam { owner, .. }) if p.is_trait_self() => {
                 if let Some(impl_) = owner.resolve_to::<ImplTrait>(self.db) {
@@ -595,7 +624,16 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                         }
                         state.budget -= 1;
                     }
+                    // Isolate structural memoization across budget reductions so an
+                    // outer sibling cannot bypass this frame's decremented budget.
+                    let outer = self
+                        .state
+                        .is_some()
+                        .then(|| std::mem::take(&mut self.folded));
                     let result = self.fold_ty(db, reduced);
+                    if let Some(outer) = outer {
+                        self.folded = outer;
+                    }
                     if let Some(state) = &mut self.state {
                         state.budget += 1;
                     }
@@ -619,7 +657,13 @@ impl<'db> TypeNormalizer<'db> {
         limit: impl FnOnce() -> TyId<'db>,
     ) -> TyId<'db> {
         let outcome = if self.state.is_some() {
-            self.fold_projection_inner(db, ty)
+            // Structural folds are reusable only within one projection frame.
+            // Its fixed hits and maximum depth already include the first fold,
+            // and its budget is unchanged between siblings.
+            let outer = std::mem::take(&mut self.folded);
+            let outcome = self.fold_projection_inner(db, ty);
+            self.folded = outer;
+            outcome
         } else {
             // Normalization depends only on the originating ingot, not the
             // enclosing item or block scope.
@@ -794,7 +838,10 @@ impl<'db> TypeNormalizer<'db> {
                                     if folded_ty != ty {
                                         state.fixed.push((folded_ty, origin.is_some()));
                                     }
+                                    // Target folds predate the new fixed spellings.
+                                    self.folded.clear();
                                     let value = self.fold_ty(db, replacement);
+                                    self.folded.clear();
                                     let state = self.state.as_mut().unwrap();
                                     state.fixed.truncate(entry_depth);
                                     let hit = state.min_fixed_hit;
@@ -1117,6 +1164,64 @@ mod tests {
     };
     use crate::hir_def::{CallableDef, IdentId, ItemKind, ModeMarker};
     use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn shared_dag_inside_projection() {
+        use crate::analysis::ty::trait_def::AssocBinding;
+        use crate::analysis::ty::{adt_def::AdtRef, ty_def::InvalidCause};
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "projection.fe".into(),
+            "struct Node<A, B> { left: A, right: B }\ntrait Project { type Output\n type Other }",
+        );
+        let (module, _) = db.top_mod(file);
+        let node = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        let project = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Trait(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let leaf = TyId::u8(&db);
+        let inst = TraitInstId::new_simple(&db, project, vec![leaf]);
+        let output = IdentId::new(&db, "Output");
+        let other = IdentId::new(&db, "Other");
+        let projection = TyId::assoc_ty(&db, inst.trait_ref(&db), output);
+        let dag =
+            |depth, base| (0..depth).fold(base, |t, _| TyId::app(&db, TyId::app(&db, node, t), t));
+        for base in [leaf, TyId::assoc_ty(&db, inst.trait_ref(&db), other)] {
+            for depth in [8, 40] {
+                let bound = TraitInstId::new(
+                    &db,
+                    project,
+                    vec![leaf],
+                    [
+                        (AssocBinding::of(output), dag(depth, base)),
+                        (AssocBinding::of(other), leaf),
+                    ]
+                    .into_iter()
+                    .collect::<IndexMap<_, _>>(),
+                    ModeMarker::None,
+                );
+                let assumptions = PredicateListId::new(&db, vec![bound]);
+                let scope = module.scope();
+                let start = std::time::Instant::now();
+                let result = normalize_ty(&db, projection, scope, assumptions);
+                let elapsed = start.elapsed();
+                // Depth 8 also warms the test database before timing the large DAG.
+                if depth == 40 {
+                    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+                }
+                let expected = if depth == 8 {
+                    dag(depth, leaf)
+                } else {
+                    TyId::invalid(&db, InvalidCause::TypeNormalizationLimit)
+                };
+                assert_eq!(result, expected);
+            }
+        }
+    }
 
     /// An associated shape normalizes to its impl's value at the mode it is
     /// named at, `ref` and `mut` independently, and a nested family keeps its
