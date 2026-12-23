@@ -391,30 +391,8 @@ fn merged_section_observability<'db>(
         let Some(mut merged) = section_artifact.observability.clone() else {
             return Ok(None);
         };
-        let mut embed_cursor = merged
-            .code_bytes
-            .checked_add(merged.data_bytes)
-            .ok_or_else(|| {
-                LowerError::Internal(format!(
-                    "observability section `{}` code/data layout overflows",
-                    merged.section.0
-                ))
-            })?;
-        let expected_section_bytes =
-            embed_cursor
-                .checked_add(merged.embed_bytes)
-                .ok_or_else(|| {
-                    LowerError::Internal(format!(
-                        "observability section `{}` embed layout overflows",
-                        merged.section.0
-                    ))
-                })?;
-        if expected_section_bytes != merged.section_bytes {
-            return Err(LowerError::Internal(format!(
-                "observability section `{}` layout describes {expected_section_bytes} bytes but reports {}",
-                merged.section.0, merged.section_bytes
-            )));
-        }
+        let embeds = observability::embed_range(&merged.section.0, &merged)?;
+        let mut embed_cursor = embeds.start;
 
         for embed in &section.embeds {
             if external_embeds == ExternalEmbeds::Data
@@ -465,10 +443,10 @@ fn merged_section_observability<'db>(
             path.remove(&embed_key);
         }
 
-        if embed_cursor != merged.section_bytes {
+        if embed_cursor != embeds.end {
             return Err(LowerError::Internal(format!(
-                "observability section `{}` merged embeds end at {embed_cursor} but section size is {}",
-                merged.section.0, merged.section_bytes
+                "observability section `{}` merged embeds end at {embed_cursor} but the embed region ends at {}",
+                merged.section.0, embeds.end
             )));
         }
 
@@ -573,10 +551,11 @@ fn merge_embedded_pc_map(
                 "observability embed {embed_key:?} symbol range overflows"
             ))
         })?;
-    if symbol_end > merged.section_bytes {
+    let embeds = observability::embed_range(&merged.section.0, merged)?;
+    if symbol_def.offset < embeds.start || symbol_end > embeds.end {
         return Err(LowerError::Internal(format!(
-            "observability embed {embed_key:?} symbol range [{}, {symbol_end}) exceeds section size {}",
-            symbol_def.offset, merged.section_bytes
+            "observability embed {embed_key:?} symbol range [{}, {symbol_end}) outside embed region {embeds:?}",
+            symbol_def.offset
         )));
     }
     if embedded.section_bytes != symbol_def.size {
@@ -585,6 +564,7 @@ fn merge_embedded_pc_map(
             embedded.section_bytes, symbol_def.size
         )));
     }
+    let child_end = observability::embed_range(&embedded.section.0, &embedded)?.end;
     for mut entry in embedded.pc_map {
         if entry.pc_end < entry.pc_start {
             return Err(LowerError::Internal(format!(
@@ -596,6 +576,11 @@ fn merge_embedded_pc_map(
             return Err(LowerError::Internal(format!(
                 "observability embed {embed_key:?} range [{}, {}) exceeds symbol size {}",
                 entry.pc_start, entry.pc_end, symbol_def.size
+            )));
+        }
+        if entry.pc_end > child_end {
+            return Err(LowerError::Internal(format!(
+                "observability embed {embed_key:?} range enters trailer"
             )));
         }
         entry.pc_start = entry
@@ -777,6 +762,7 @@ fn all_unmapped_observability(
         code_bytes,
         data_bytes: 0,
         embed_bytes: section_bytes.saturating_sub(code_bytes),
+        trailer_bytes: 0,
         mapped_code_bytes: 0,
         unmapped_code_bytes: code_bytes,
         unmapped_reason_coverage,
@@ -2374,6 +2360,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             code_bytes: 0,
             data_bytes: 0,
             embed_bytes: section_bytes,
+            trailer_bytes: 0,
             mapped_code_bytes: 0,
             unmapped_code_bytes: 0,
             unmapped_reason_coverage: Default::default(),
@@ -2460,6 +2447,27 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
         )
         .unwrap_err();
         assert!(err.to_string().contains("reversed range"));
+
+        let mut root = test_embed_observability(8, &[]);
+        root.embed_bytes = 7;
+        root.trailer_bytes = 1;
+        let mut child = test_embed_observability(4, &[(0, 4)]);
+        child.embed_bytes = 3;
+        child.trailer_bytes = 1;
+        let symbol = SymbolDef { offset: 3, size: 4 };
+        assert!(merge_embedded_pc_map(&mut root, child.clone(), symbol, &embed_key).is_err());
+        child.pc_map[0].pc_end = 3;
+        assert!(
+            merge_embedded_pc_map(
+                &mut root,
+                child.clone(),
+                SymbolDef { offset: 4, size: 4 },
+                &embed_key
+            )
+            .is_err()
+        );
+        merge_embedded_pc_map(&mut root, child, symbol, &embed_key).unwrap();
+        assert_eq!(root.pc_map[0].pc_end, 6);
 
         let mut root = test_embed_observability(u32::MAX, &[]);
         let err = merge_embedded_pc_map(
