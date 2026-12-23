@@ -28,8 +28,8 @@ fn word_prefix_out_of_range_const_lengths_fail_compile() {
             "expected WordPrefix<{len}> to fail compilation, got stdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(
-            stdout.contains("AssertionFailed") || stderr.contains("AssertionFailed"),
-            "expected CTFE AssertionFailed for WordPrefix<{len}>, got stdout:\n{stdout}\nstderr:\n{stderr}"
+            stdout.contains("assertion failed in const context"),
+            "expected a failed CTFE assertion for WordPrefix<{len}>, got stdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }
