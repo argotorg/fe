@@ -21,11 +21,13 @@ use super::{
     CanonicalSolverGoal, EitherNormalizeAnswer, EitherSide, GoalSatisfiability, NormalizeAnswer,
     NormalizeQuery, NormalizeSource, PredicateListId, ProjectionStep, SolverGoal,
     TRAIT_SOLVER_ROOT_ANSWER_LIMIT, TraitGoalSolution, TraitSolveCompletion, TraitSolveCx,
-    TraitSolverQuery, normalize_trait_inst_preserving_validity,
+    TraitSolverQuery, assoc_type_implied_supertrait_bounds,
+    normalize_trait_inst_preserving_validity,
 };
 use crate::analysis::{
     HirAnalysisDb,
     ty::{
+        binder::Binder,
         canonical::{Canonical, Solution},
         clearable::clearable_implementor,
         closure::{
@@ -970,9 +972,11 @@ enum Clause<'db> {
     /// The compiler's `LaneCodec<T>` implementation for std's Solidity codec
     /// and a `T` without a `SolPacked` encoding (`ty::sol_codec`).
     SolCodec,
+    AssocTyBound(TraitInstId<'db>),
 
     NormalizeInner(AssocTy<'db>),
     NormalizeAssumption(usize),
+    NormalizeAssocTyBound(TraitInstId<'db>),
     NormalizeCallable,
     NormalizeImpl(ImplementorId<'db>, bool),
     NormalizeEitherSide(EitherSide),
@@ -1019,10 +1023,21 @@ enum CandidateStateKind<'db> {
     TraitAssumption {
         root_goal: TraitInstId<'db>,
     },
+    TraitAssocTyBound {
+        root_goal: TraitInstId<'db>,
+        owner_goal: TraitInstId<'db>,
+    },
     NormalizeAssumption {
         orig_trait_ref: TraitRefId<'db>,
         orig_assoc_ty: TyId<'db>,
         bound: TyId<'db>,
+        bound_query_var: bool,
+    },
+    NormalizeAssocTyBound {
+        orig_trait_ref: TraitRefId<'db>,
+        orig_assoc_ty: TyId<'db>,
+        bound: TyId<'db>,
+        owner_goal: TraitInstId<'db>,
         bound_query_var: bool,
     },
     NormalizeImpl {
@@ -1061,6 +1076,13 @@ impl<'db> TyVisitable<'db> for CandidateStateKind<'db> {
             Self::TraitImplRecheck { root_goal, .. } | Self::TraitAssumption { root_goal } => {
                 root_goal.visit_with(visitor);
             }
+            Self::TraitAssocTyBound {
+                root_goal,
+                owner_goal,
+            } => {
+                root_goal.visit_with(visitor);
+                owner_goal.visit_with(visitor);
+            }
             Self::NormalizeAssumption {
                 orig_trait_ref,
                 orig_assoc_ty,
@@ -1070,6 +1092,18 @@ impl<'db> TyVisitable<'db> for CandidateStateKind<'db> {
                 orig_trait_ref.visit_with(visitor);
                 orig_assoc_ty.visit_with(visitor);
                 bound.visit_with(visitor);
+            }
+            Self::NormalizeAssocTyBound {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                owner_goal,
+                ..
+            } => {
+                orig_trait_ref.visit_with(visitor);
+                orig_assoc_ty.visit_with(visitor);
+                bound.visit_with(visitor);
+                owner_goal.visit_with(visitor);
             }
             Self::NormalizeImpl {
                 orig_trait_ref,
@@ -1122,6 +1156,13 @@ impl<'db> TyFoldable<'db> for CandidateStateKind<'db> {
             Self::TraitAssumption { root_goal } => Self::TraitAssumption {
                 root_goal: root_goal.fold_with(db, folder),
             },
+            Self::TraitAssocTyBound {
+                root_goal,
+                owner_goal,
+            } => Self::TraitAssocTyBound {
+                root_goal: root_goal.fold_with(db, folder),
+                owner_goal: owner_goal.fold_with(db, folder),
+            },
             Self::NormalizeAssumption {
                 orig_trait_ref,
                 orig_assoc_ty,
@@ -1131,6 +1172,19 @@ impl<'db> TyFoldable<'db> for CandidateStateKind<'db> {
                 orig_trait_ref: orig_trait_ref.fold_with(db, folder),
                 orig_assoc_ty: orig_assoc_ty.fold_with(db, folder),
                 bound: bound.fold_with(db, folder),
+                bound_query_var,
+            },
+            Self::NormalizeAssocTyBound {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                owner_goal,
+                bound_query_var,
+            } => Self::NormalizeAssocTyBound {
+                orig_trait_ref: orig_trait_ref.fold_with(db, folder),
+                orig_assoc_ty: orig_assoc_ty.fold_with(db, folder),
+                bound: bound.fold_with(db, folder),
+                owner_goal: owner_goal.fold_with(db, folder),
                 bound_query_var,
             },
             Self::NormalizeImpl {
@@ -1211,10 +1265,20 @@ enum CandidateKind<'db> {
     TraitAssumption {
         root_goal: TraitInstId<'db>,
     },
+    TraitAssocTyBound {
+        root_goal: TraitInstId<'db>,
+        owner_goal: TraitInstId<'db>,
+    },
     NormalizeAssumption {
         orig_trait_ref: TraitRefId<'db>,
         orig_assoc_ty: TyId<'db>,
         bound: TyId<'db>,
+    },
+    NormalizeAssocTyBound {
+        orig_trait_ref: TraitRefId<'db>,
+        orig_assoc_ty: TyId<'db>,
+        bound: TyId<'db>,
+        owner_goal: TraitInstId<'db>,
     },
     NormalizeImpl {
         query: NormalizeQuery<'db>,
@@ -1241,6 +1305,18 @@ enum Branch<'db> {
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
         deferred_header: Option<DeferredHeader<'db>>,
+    },
+    AssocTyBoundSubgoal {
+        table: PersistentUnificationTable<'db>,
+        root_goal: TraitInstId<'db>,
+        saw_undecided: bool,
+    },
+    NormalizeAssocTyBoundSubgoal {
+        table: PersistentUnificationTable<'db>,
+        orig_trait_ref: TraitRefId<'db>,
+        orig_assoc_ty: TyId<'db>,
+        bound: TyId<'db>,
+        saw_undecided: bool,
     },
     NormalizingGoalProjection {
         table: PersistentUnificationTable<'db>,
@@ -1290,7 +1366,9 @@ enum Branch<'db> {
 impl<'db> Branch<'db> {
     fn trait_table(&self) -> Option<&PersistentUnificationTable<'db>> {
         match self {
-            Self::TraitSubgoals { table, .. } => Some(table),
+            Self::TraitSubgoals { table, .. } | Self::AssocTyBoundSubgoal { table, .. } => {
+                Some(table)
+            }
             _ => None,
         }
     }
@@ -1568,7 +1646,10 @@ impl<'db> RootNormalizeStop<'db> {
     ) {
         if matches!(
             clause,
-            Clause::NormalizeInner(_) | Clause::NormalizeAssumption(_) | Clause::NormalizeCallable
+            Clause::NormalizeInner(_)
+                | Clause::NormalizeAssumption(_)
+                | Clause::NormalizeAssocTyBound(_)
+                | Clause::NormalizeCallable
         ) {
             self.unstarted_non_impl_clauses = self.unstarted_non_impl_clauses.saturating_sub(1);
             if matches!(transition, Transition::Suspend { .. }) {
@@ -1791,6 +1872,138 @@ impl<'db> TraitResolutionContext<'db> {
                     TyData::AssocTy(_) | TyData::QualifiedTy(_)
                 )
         })
+    }
+
+    fn direct_or_owner_assoc_ty_has_binding(
+        &self,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+        assoc_ty: &AssocTy<'db>,
+        self_ty: TyId<'db>,
+    ) -> bool {
+        let norm_ty = |ty: TyId<'db>| {
+            if ty.has_projection(self.db) {
+                crate::analysis::ty::normalize::normalize_from_assumptions(
+                    self.db,
+                    ty,
+                    scope,
+                    assumptions,
+                )
+            } else {
+                ty
+            }
+        };
+        let args_eq = |lhs: &[TyId<'db>], rhs: &[TyId<'db>]| {
+            lhs.len() == rhs.len()
+                && lhs
+                    .iter()
+                    .zip(rhs.iter())
+                    .all(|(&a, &b)| a == b || norm_ty(a) == norm_ty(b))
+        };
+        let binding = AssocBinding {
+            name: assoc_ty.name,
+            mode: assoc_ty.mode,
+        };
+        if assumptions.list(self.db).iter().any(|&pred| {
+            pred.def(self.db) == assoc_ty.trait_.def(self.db)
+                && args_eq(pred.args(self.db), assoc_ty.trait_.args(self.db))
+                && pred
+                    .bound_assoc_ty(self.db, binding)
+                    .is_some_and(|bound_ty| bound_ty != self_ty)
+        }) {
+            return true;
+        }
+        let TyData::AssocTy(owner_assoc) = assoc_ty.trait_.self_ty(self.db).data(self.db) else {
+            return false;
+        };
+        let owner_trait = owner_assoc.trait_.def(self.db);
+        assoc_type_implied_supertrait_bounds(self.db, owner_trait, owner_assoc.name)
+            .list(self.db)
+            .iter()
+            .copied()
+            .any(|bound| {
+                if bound.def(self.db) != assoc_ty.trait_.def(self.db)
+                    || bound.bound_assoc_ty(self.db, binding).is_none()
+                {
+                    return false;
+                }
+                let inst = Binder::bind(owner_trait.into(), bound)
+                    .instantiate(self.db, owner_assoc.trait_.args(self.db));
+                args_eq(inst.args(self.db), assoc_ty.trait_.args(self.db))
+                    && inst
+                        .bound_assoc_ty(self.db, binding)
+                        .is_some_and(|bound_ty| bound_ty != self_ty)
+            })
+    }
+
+    fn assoc_ty_has_implied_equality_binding(
+        &self,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+        mut assoc_ty: &AssocTy<'db>,
+        mut self_ty: TyId<'db>,
+    ) -> bool {
+        loop {
+            if self.direct_or_owner_assoc_ty_has_binding(scope, assumptions, assoc_ty, self_ty) {
+                return true;
+            }
+            let owner_self = assoc_ty.trait_.self_ty(self.db);
+            let TyData::AssocTy(inner) = owner_self.data(self.db) else {
+                return false;
+            };
+            assoc_ty = inner;
+            self_ty = owner_self;
+        }
+    }
+
+    fn unify_assoc_bound_owner_answer(
+        &self,
+        table: &mut PersistentUnificationTable<'db>,
+        answer: SolverAnswer<'db>,
+        rebase: &CanonicalSolverGoal<'db>,
+    ) -> Result<(bool, PredicateListId<'db>), ()> {
+        let SolverGoal::Trait(pending_query) = rebase.goal() else {
+            unreachable!("assoc-bound subgoal only suspends on Trait");
+        };
+        let SolverAnswer::Trait(sub_answer) = answer else {
+            unreachable!("Trait goal only produces Trait answer");
+        };
+        let (solution, is_undecided) = match sub_answer {
+            TraitAnswer::Solved(sol) => {
+                let sub = rebase.extract_solution(table, sol);
+                if !matches!(
+                    sub.implementor.origin(self.db),
+                    ImplementorOrigin::Assumption
+                ) {
+                    return Err(());
+                }
+                (sub.inst, false)
+            }
+            TraitAnswer::UndecidedProjection(sol) => (rebase.extract_solution(table, sol), true),
+        };
+        let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
+            self.db,
+            self.origin_ingot,
+            pending_query.goal,
+        );
+        let pending_folded = structural_normalize_trait_inst_preserving_validity(
+            self.db,
+            pending_query.goal.fold_with(self.db, table),
+            scope,
+            pending_query.assumptions,
+            true,
+        );
+        let solution_folded = structural_normalize_trait_inst_preserving_validity(
+            self.db,
+            solution.fold_with(self.db, table),
+            scope,
+            pending_query.assumptions,
+            true,
+        );
+        table
+            .unify(pending_folded, solution_folded)
+            .map_err(|_| ())?;
+        Ok((is_undecided, pending_query.assumptions))
     }
 
     fn answer_trait(
@@ -2164,6 +2377,13 @@ impl<'db> TraitResolutionContext<'db> {
             CandidateKind::TraitAssumption { root_goal } => {
                 CandidateStateKind::TraitAssumption { root_goal }
             }
+            CandidateKind::TraitAssocTyBound {
+                root_goal,
+                owner_goal,
+            } => CandidateStateKind::TraitAssocTyBound {
+                root_goal,
+                owner_goal,
+            },
             CandidateKind::NormalizeAssumption {
                 orig_trait_ref,
                 orig_assoc_ty,
@@ -2172,6 +2392,18 @@ impl<'db> TraitResolutionContext<'db> {
                 orig_trait_ref,
                 orig_assoc_ty,
                 bound,
+                bound_query_var: binds_query_var(self.db, table, orig_trait_ref),
+            },
+            CandidateKind::NormalizeAssocTyBound {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                owner_goal,
+            } => CandidateStateKind::NormalizeAssocTyBound {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                owner_goal,
                 bound_query_var: binds_query_var(self.db, table, orig_trait_ref),
             },
             CandidateKind::NormalizeImpl {
@@ -2462,6 +2694,30 @@ impl<'db> TraitResolutionContext<'db> {
                     ImplementorId::assumption(self.db, root_goal.fold_with(self.db, &mut table));
                 self.finish_trait_branch(parent, table, root_goal, selected_impl)
             }
+            CandidateKind::TraitAssocTyBound {
+                root_goal,
+                owner_goal,
+            } => {
+                let next_query = TraitSolverQuery {
+                    goal: owner_goal.fold_with(self.db, &mut table),
+                    assumptions: assumptions.fold_with(self.db, &mut table),
+                    require_impl: false,
+                };
+                if self
+                    .type_depth_budget
+                    .exceeded_goal(self.db, SolverGoal::Trait(next_query))
+                {
+                    return Transition::Stop(StopReason::MaximumTypeDepth);
+                }
+                Transition::Suspend {
+                    goal: SolverGoal::Trait(next_query),
+                    state: Branch::AssocTyBoundSubgoal {
+                        table,
+                        root_goal,
+                        saw_undecided,
+                    },
+                }
+            }
             CandidateKind::NormalizeAssumption {
                 orig_trait_ref,
                 orig_assoc_ty,
@@ -2482,6 +2738,42 @@ impl<'db> TraitResolutionContext<'db> {
                     resolved,
                     NormalizeSource::Assumption,
                 )
+            }
+            CandidateKind::NormalizeAssocTyBound {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                owner_goal,
+            } => {
+                if saw_undecided || binds_query_var(self.db, &mut table, orig_trait_ref) {
+                    return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                        value: NormalizeAnswer::BindsQueryVar,
+                    }));
+                }
+                if bound.fold_with(self.db, &mut table) == orig_assoc_ty {
+                    return Transition::Reject;
+                }
+                let next_query = TraitSolverQuery {
+                    goal: owner_goal.fold_with(self.db, &mut table),
+                    assumptions: assumptions.fold_with(self.db, &mut table),
+                    require_impl: false,
+                };
+                if self
+                    .type_depth_budget
+                    .exceeded_goal(self.db, SolverGoal::Trait(next_query))
+                {
+                    return Transition::Stop(StopReason::MaximumTypeDepth);
+                }
+                Transition::Suspend {
+                    goal: SolverGoal::Trait(next_query),
+                    state: Branch::NormalizeAssocTyBoundSubgoal {
+                        table,
+                        orig_trait_ref,
+                        orig_assoc_ty,
+                        bound,
+                        saw_undecided,
+                    },
+                }
             }
             CandidateKind::NormalizeImpl {
                 query,
@@ -2729,6 +3021,32 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             })
                             .map(|(idx, _)| Clause::Assumption(idx)),
                     );
+                    if let TyData::AssocTy(assoc_ty) =
+                        structural_goal.self_ty(self.db).data(self.db)
+                        && !self.assoc_ty_has_implied_equality_binding(
+                            scope,
+                            query.assumptions,
+                            assoc_ty,
+                            structural_goal.self_ty(self.db),
+                        )
+                    {
+                        let owner_trait = assoc_ty.trait_.def(self.db);
+                        for &bound in assoc_type_implied_supertrait_bounds(
+                            self.db,
+                            owner_trait,
+                            assoc_ty.name,
+                        )
+                        .list(self.db)
+                        {
+                            if bound.def(self.db) == goal_def
+                                && (!goal_is_mut || bound.is_mut(self.db))
+                            {
+                                let candidate = Binder::bind(owner_trait.into(), bound)
+                                    .instantiate(self.db, assoc_ty.trait_.args(self.db));
+                                clauses.push(Clause::AssocTyBound(candidate));
+                            }
+                        }
+                    }
                 }
                 Ok(CallbackOutcome::Continue(clauses))
             }
@@ -2771,6 +3089,29 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         && pred.bound_assoc_ty(self.db, binding).is_some()
                     {
                         clauses.push(Clause::NormalizeAssumption(idx));
+                    }
+                }
+                if let TyData::AssocTy(assoc_ty) =
+                    structural_trait_ref.self_ty(self.db).data(self.db)
+                    && !self.assoc_ty_has_implied_equality_binding(
+                        query.scope,
+                        query.assumptions,
+                        assoc_ty,
+                        structural_trait_ref.self_ty(self.db),
+                    )
+                {
+                    let owner_trait = assoc_ty.trait_.def(self.db);
+                    for &bound in
+                        assoc_type_implied_supertrait_bounds(self.db, owner_trait, assoc_ty.name)
+                            .list(self.db)
+                    {
+                        if bound.def(self.db) == structural_trait_ref.def(self.db)
+                            && bound.bound_assoc_ty(self.db, binding).is_some()
+                        {
+                            let candidate = Binder::bind(owner_trait.into(), bound)
+                                .instantiate(self.db, assoc_ty.trait_.args(self.db));
+                            clauses.push(Clause::NormalizeAssocTyBound(candidate));
+                        }
                     }
                 }
 
@@ -2837,6 +3178,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                 clause,
                                 Clause::NormalizeInner(_)
                                     | Clause::NormalizeAssumption(_)
+                                    | Clause::NormalizeAssocTyBound(_)
                                     | Clause::NormalizeCallable
                             )
                         })
@@ -2977,6 +3319,37 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             vec![(assumption, structural_goal)],
                         ))
                     }
+                    Clause::AssocTyBound(candidate) => {
+                        let TyData::AssocTy(assoc_ty) =
+                            structural_goal.self_ty(self.db).data(self.db)
+                        else {
+                            return Ok(Transition::Reject);
+                        };
+                        let owner_goal = assoc_ty.trait_.as_predicate(self.db);
+                        let candidate =
+                            materialize_goal_assoc_bindings(self.db, candidate, structural_goal);
+                        let candidate = structural_normalize_trait_inst_preserving_validity(
+                            self.db,
+                            candidate,
+                            scope,
+                            query.assumptions,
+                            true,
+                        );
+                        Ok(self.unify_or_normalize_candidate(
+                            key,
+                            table,
+                            CandidateKind::TraitAssocTyBound {
+                                root_goal: query.goal,
+                                owner_goal,
+                            },
+                            candidate,
+                            structural_goal,
+                            scope,
+                            query.assumptions,
+                            true,
+                            vec![(candidate, structural_goal)],
+                        ))
+                    }
                     Clause::Clearable | Clause::CallableCopy => {
                         let implementor = if matches!(clause, Clause::Clearable) {
                             clearable_implementor(self.db, structural_goal)
@@ -3032,6 +3405,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     }
                     Clause::NormalizeInner(_)
                     | Clause::NormalizeAssumption(_)
+                    | Clause::NormalizeAssocTyBound(_)
                     | Clause::NormalizeCallable
                     | Clause::NormalizeImpl(..)
                     | Clause::NormalizeEitherSide(_) => unreachable!(),
@@ -3116,6 +3490,47 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             Transition::Reject
                         }
                     }
+                    Clause::NormalizeAssocTyBound(candidate) => {
+                        if let TyData::AssocTy(assoc_ty) =
+                            structural_trait_ref.self_ty(self.db).data(self.db)
+                            && let Some(bound) = candidate.bound_assoc_ty(
+                                self.db,
+                                AssocBinding {
+                                    name: query.name,
+                                    mode: query.mode,
+                                },
+                            )
+                        {
+                            let candidate_inst =
+                                structural_normalize_trait_inst_preserving_validity(
+                                    self.db,
+                                    candidate.trait_ref(self.db).as_predicate(self.db),
+                                    query.scope,
+                                    query.assumptions,
+                                    query.resolve_impls,
+                                );
+                            let target_inst = structural_trait_ref.as_predicate(self.db);
+                            let owner_goal = assoc_ty.trait_.as_predicate(self.db);
+                            self.unify_or_normalize_candidate(
+                                key,
+                                table,
+                                CandidateKind::NormalizeAssocTyBound {
+                                    orig_trait_ref: query.trait_ref,
+                                    orig_assoc_ty,
+                                    bound,
+                                    owner_goal,
+                                },
+                                candidate_inst,
+                                target_inst,
+                                query.scope,
+                                query.assumptions,
+                                query.resolve_impls,
+                                vec![(candidate_inst, target_inst)],
+                            )
+                        } else {
+                            Transition::Reject
+                        }
+                    }
                     Clause::NormalizeCallable => {
                         if let Some(&shape) = structural_trait_ref.args(self.db).get(1)
                             && let Some(out) = callable_out_ty(
@@ -3180,6 +3595,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     Clause::NormalizeGoalProjection(_)
                     | Clause::Implementor(_)
                     | Clause::Assumption(_)
+                    | Clause::AssocTyBound(_)
                     | Clause::Callable
                     | Clause::Clearable
                     | Clause::CallableCopy
@@ -3455,7 +3871,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             }
                             CandidateKind::TraitImplRecheck { .. }
                             | CandidateKind::TraitAssumption { .. }
+                            | CandidateKind::TraitAssocTyBound { .. }
                             | CandidateKind::NormalizeAssumption { .. }
+                            | CandidateKind::NormalizeAssocTyBound { .. }
                             | CandidateKind::NormalizeImplRecheck { .. } => None,
                         };
                         let saw_undecided = deferred.is_none();
@@ -3674,6 +4092,70 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 };
                 self.continue_normalize_impl_branch(parent, branch)
             }
+            Branch::AssocTyBoundSubgoal {
+                mut table,
+                root_goal,
+                saw_undecided,
+            } => {
+                let Ok((is_undecided, pending_assumptions)) =
+                    self.unify_assoc_bound_owner_answer(&mut table, answer, &rebase)
+                else {
+                    return Ok(Transition::Reject);
+                };
+                if saw_undecided || is_undecided {
+                    return Ok(self.answer_trait_undecided(parent, &mut table, root_goal));
+                }
+                let root_goal = root_goal.fold_with(self.db, &mut table);
+                let folded_assumptions = pending_assumptions.fold_with(self.db, &mut table);
+                let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
+                    self.db,
+                    self.origin_ingot,
+                    root_goal,
+                );
+                if let TyData::AssocTy(folded_assoc) = root_goal.self_ty(self.db).data(self.db)
+                    && self.assoc_ty_has_implied_equality_binding(
+                        scope,
+                        folded_assumptions,
+                        folded_assoc,
+                        root_goal.self_ty(self.db),
+                    )
+                {
+                    return Ok(Transition::Reject);
+                }
+                let selected_impl = ImplementorId::assumption(self.db, root_goal);
+                self.finish_trait_branch(parent, table, root_goal, selected_impl)
+            }
+            Branch::NormalizeAssocTyBoundSubgoal {
+                mut table,
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                saw_undecided,
+            } => match self.unify_assoc_bound_owner_answer(&mut table, answer, &rebase) {
+                Err(()) => Transition::Reject,
+                Ok((is_undecided, _)) => {
+                    if saw_undecided
+                        || is_undecided
+                        || binds_query_var(self.db, &mut table, orig_trait_ref)
+                    {
+                        Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            value: NormalizeAnswer::BindsQueryVar,
+                        }))
+                    } else {
+                        let resolved = bound.fold_with(self.db, &mut table);
+                        if resolved == orig_assoc_ty {
+                            Transition::Reject
+                        } else {
+                            self.answer_normalize_resolved(
+                                parent,
+                                &mut table,
+                                resolved,
+                                NormalizeSource::Assumption,
+                            )
+                        }
+                    }
+                }
+            },
         };
         if let Some(stop) = &mut self.root_normalize_stop
             && *parent == stop.root
