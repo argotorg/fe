@@ -1,6 +1,7 @@
 use hir::hir_def::expr::{BinOp, CompBinOp};
 use rustc_hash::FxHashSet;
 
+use crate::runtime::package::guard_value_at_dispatch;
 use crate::{
     db::MirDb,
     instance::{RuntimeInstance, runtime::runtime_body_with_lane_holds},
@@ -151,10 +152,17 @@ fn verify_synthetic_function<'db>(
         RuntimeFunctionOwner::Semantic(_) => Ok(()),
         RuntimeFunctionOwner::Synthetic(spec) => match spec {
             RuntimeSyntheticSpec::ContractRuntimeRoot {
-                dispatch, default, ..
-            } => verify_dispatch_root(body, &dispatch, default),
+                contract,
+                dispatch,
+                default,
+            } => verify_dispatch_root(
+                body,
+                &dispatch,
+                default,
+                guard_value_at_dispatch(db, contract),
+            ),
             RuntimeSyntheticSpec::TestSuiteRoot { dispatch } => {
-                verify_dispatch_root(body, &dispatch, DispatchDefault::RevertEmpty)
+                verify_dispatch_root(body, &dispatch, DispatchDefault::RevertEmpty, false)
             }
             RuntimeSyntheticSpec::ContractInitRoot { .. } => verify_has_terminator(body, |term| {
                 matches!(
@@ -168,13 +176,6 @@ fn verify_synthetic_function<'db>(
                 // handler. Check every reachable exit, comparing calls by
                 // semantic instance since their carriers may be specialized.
                 let semantic = |callee: RuntimeInstance<'db>| callee.key(db).semantic(db);
-                let is_zero = |def: Option<(usize, &RExpr<'db>)>| {
-                    matches!(
-                        def,
-                        Some((_, RExpr::ConstScalar(ConstScalar::Int { words, .. })))
-                            if words.iter().all(|byte| *byte == 0)
-                    )
-                };
                 let handler_calls = |block: &RBlock<'db>| {
                     block
                         .stmts
@@ -188,45 +189,14 @@ fn verify_synthetic_function<'db>(
                 let Some(entry) = body.blocks.first() else {
                     return Err(VerifyError::InvalidRecvAbiWrapper);
                 };
-                let start = if plan.payable {
-                    // A projection ramp starts with a jump. No payable
-                    // wrapper starts with a conditional payment guard.
+                let start = if plan.payable || guard_value_at_dispatch(db, plan.contract) {
+                    // A payable or already guarded wrapper enters the decoder directly.
                     if matches!(entry.terminator, RTerminator::Branch { .. }) {
                         return Err(VerifyError::InvalidRecvAbiWrapper);
                     }
                     RBlockId::from_u32(0)
                 } else {
-                    let RTerminator::Branch {
-                        cond,
-                        then_bb,
-                        else_bb,
-                    } = entry.terminator
-                    else {
-                        return Err(VerifyError::InvalidRecvAbiWrapper);
-                    };
-                    let guarded = match last_assignment(&entry.stmts, cond) {
-                        Some((
-                            idx,
-                            RExpr::Binary {
-                                op: BinOp::Comp(CompBinOp::NotEq),
-                                lhs,
-                                rhs,
-                            },
-                        )) => {
-                            matches!(
-                                last_assignment(&entry.stmts[..idx], *lhs),
-                                Some((_, RExpr::Builtin(RuntimeBuiltin::CallValue)))
-                            ) && is_zero(last_assignment(&entry.stmts[..idx], *rhs))
-                        }
-                        _ => false,
-                    };
-                    let reverts = body
-                        .block(then_bb)
-                        .is_some_and(|block| block.terminator == RTerminator::RevertEmpty);
-                    if !guarded || !reverts || handler_calls(entry) != 0 {
-                        return Err(VerifyError::InvalidRecvAbiWrapper);
-                    }
-                    else_bb
+                    payment_guard_continuation(body).ok_or(VerifyError::InvalidRecvAbiWrapper)?
                 };
                 // A projection may reject its input through a diverging call
                 // (e.g. Sol::decode_error). Only accept terminal callees
@@ -321,14 +291,61 @@ fn verify_synthetic_function<'db>(
     }
 }
 
+fn is_zero(def: Option<(usize, &RExpr<'_>)>) -> bool {
+    matches!(def, Some((_, RExpr::ConstScalar(ConstScalar::Int { words, .. }))) if words.iter().all(|byte| *byte == 0))
+}
+
+fn payment_guard_continuation(body: &crate::runtime::RuntimeBody<'_>) -> Option<RBlockId> {
+    let entry = body.blocks.first()?;
+    let RTerminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = entry.terminator
+    else {
+        return None;
+    };
+    let guarded = match last_assignment(&entry.stmts, cond) {
+        Some((
+            idx,
+            RExpr::Binary {
+                op: BinOp::Comp(CompBinOp::NotEq),
+                lhs,
+                rhs,
+            },
+        )) => {
+            matches!(
+                last_assignment(&entry.stmts[..idx], *lhs),
+                Some((_, RExpr::Builtin(RuntimeBuiltin::CallValue)))
+            ) && is_zero(last_assignment(&entry.stmts[..idx], *rhs))
+        }
+        _ => false,
+    };
+    let reverts = body.block(then_bb).is_some_and(|block| {
+        block.stmts.is_empty() && block.terminator == RTerminator::RevertEmpty
+    });
+    // Only the zero, CALLVALUE and comparison may run before rejection.
+    if !guarded || !reverts || entry.stmts.len() != 3 {
+        return None;
+    }
+
+    Some(else_bb)
+}
+
 /// Checks that `body` runs the wrapper of `dispatch` that the calldata
 /// selector names, and `default` for any other calldata.
 fn verify_dispatch_root<'db>(
     body: &crate::runtime::RuntimeBody<'db>,
     dispatch: &[DispatchArm<'db>],
     default: DispatchDefault<'db>,
+    guard_value: bool,
 ) -> Result<(), VerifyError<'db>> {
-    let Some(entry) = body.blocks.first() else {
+    let start = if guard_value {
+        payment_guard_continuation(body).ok_or(VerifyError::InvalidReturnClass)?
+    } else {
+        RBlockId::from_u32(0)
+    };
+    let Some(entry) = body.block(start) else {
         return Err(VerifyError::InvalidReturnClass);
     };
     let (cases, default_bb) = match &entry.terminator {
@@ -780,6 +797,64 @@ pub contract C {
             }
         }
         panic!("expected the custom decoder's rejection path");
+    }
+
+    #[test]
+    fn payment_guard_covers_the_selector_and_fallback_together() {
+        for (attribute, shared) in [("", true), ("#[payable]", false)] {
+            let mut db = DriverDataBase::default();
+            db.workspace().touch(
+                &mut db,
+                Url::parse(SOURCE_URL).unwrap(),
+                Some(format!(
+                    r#"
+msg M {{
+    #[selector = 0x11223300]
+    Ping,
+}}
+pub contract C {{
+    recv {{
+        M::Ping {{}}
+        {attribute}
+        _ {{}}
+    }}
+}}
+"#
+                )),
+            );
+            let (package, wrappers) = recv_wrappers(&db);
+            let root = package
+                .functions(&db)
+                .iter()
+                .find(|f| {
+                    matches!(
+                        f.owner(&db),
+                        RuntimeFunctionOwner::Synthetic(
+                            RuntimeSyntheticSpec::ContractRuntimeRoot { .. }
+                        )
+                    )
+                })
+                .unwrap();
+            let body = root.instance(&db).body(&db);
+            let continuation = payment_guard_continuation(body);
+            assert_eq!(continuation.is_some(), shared);
+            assert_eq!(wrappers.len(), 2);
+            for (_, plan, wrapper) in wrappers {
+                assert_eq!(
+                    payment_guard_continuation(&wrapper).is_some(),
+                    !shared && !plan.payable
+                );
+            }
+            if let Some(next) = continuation {
+                // Bypassing the guard still leaves a valid short-input check.
+                let mut broken = body.clone();
+                broken.blocks[0] = body.blocks[next.index()].clone();
+                assert_eq!(
+                    verify_synthetic_function(&db, root.owner(&db).clone(), &broken),
+                    Err(VerifyError::InvalidReturnClass)
+                );
+            }
+        }
     }
 
     #[test]
