@@ -8839,7 +8839,13 @@ impl<'db> TyCheckerFinalizer<'db> {
                 continue;
             }
             let ty = normalize_ty(db, self.body.expr_ty(db, id), scope, assumptions);
-            if ty.contains_root_only_provider(db) {
+            let sealed_binding = match self.body.expr_binding(id) {
+                Some(LocalBinding::EffectParam { site, idx, .. }) =>
+                    crate::core::semantic::EffectEnvView::new(site).requirements(db).iter().any(|req|
+                        req.binding_idx as usize == idx && matches!(req.key, crate::core::semantic::EffectRequirementKey::Trait(inst) if super::is_root_only_trait(db, inst.def(db)))),
+                _ => false,
+            };
+            if sealed_binding || ty.contains_root_only_provider(db) {
                 self.diags.push(
                     TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {
                         span: id.span(body).into(),

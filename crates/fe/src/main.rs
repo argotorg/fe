@@ -176,14 +176,7 @@ impl BuildBackend {
     /// Sets up a new compiler database to compile for this backend's target
     /// and platform, as [`BuildBackend::database`] does.
     pub fn configure(self, db: &mut DriverDataBase, profile: &str, recovery_mode: bool) {
-        db.compiler_options()
-            .set_recovery_mode(db)
-            .to(recovery_mode);
-        db.compilation_settings().set_profile(db).to(profile.into());
-        db.compilation_settings().set_target(db).to(self.target());
-        db.compilation_settings()
-            .set_platform(db)
-            .to(self.platform());
+        configure_database(db, profile, recovery_mode, self.target(), self.platform());
     }
 
     pub fn is_native(self) -> bool {
@@ -777,6 +770,41 @@ fn workspace_target_error(conflict: TargetConflict) -> String {
     )
 }
 
+fn configure_database(
+    db: &mut DriverDataBase,
+    profile: &str,
+    recovery_mode: bool,
+    target: Target,
+    platform: Option<Platform>,
+) {
+    db.compiler_options()
+        .set_recovery_mode(db)
+        .to(recovery_mode);
+    db.compilation_settings().set_profile(db).to(profile.into());
+    db.compilation_settings().set_target(db).to(target);
+    db.compilation_settings().set_platform(db).to(platform);
+}
+
+fn check_target(
+    flag: Option<BuildBackend>,
+    path: &Utf8PathBuf,
+    ingot: Option<&str>,
+    standalone: bool,
+) -> (Target, Option<Platform>) {
+    if let Some(backend) = flag {
+        return (backend.target(), backend.platform());
+    }
+    let target = project_target(path, ingot, standalone)
+        .unwrap_or_else(|err| exit_with_error(&workspace_target_error(err)))
+        .unwrap_or_default();
+    let platform = if target == Target::Native {
+        Platform::host()
+    } else {
+        None
+    };
+    (target, platform)
+}
+
 /// The backend `--backend` names, or the one for the target in `fe.toml`.
 fn resolve_backend(
     flag: Option<BuildBackend>,
@@ -943,7 +971,7 @@ pub fn run(opts: &Options) {
                 path,
                 ingot.as_deref(),
                 *standalone,
-                resolve_backend(*backend, path, ingot.as_deref(), *standalone),
+                check_target(*backend, path, ingot.as_deref(), *standalone),
                 profile,
                 *dump_mir,
                 (*report).then_some(report_out),

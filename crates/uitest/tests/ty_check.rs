@@ -1506,11 +1506,21 @@ fn takes_chain(_ c: Chain<A>) {}
         )
     };
     let chain_blocks = diag_blocks(&same_adt_distinct_inst);
+    // An unconstrained sequence of associated types has no finite shape
+    // proof. The concrete A -> B -> B cycle does, and exposes the provider.
+    assert_eq!(chain_blocks.len(), 2, "{same_adt_distinct_inst}");
     assert!(
-        chain_blocks.len() == 1
-            && chain_blocks[0].starts_with("error[3-0101]:")
-            && chain_blocks[0].contains("fn takes_chain(_ c: Chain<A>)"),
-        "expected exactly one `3-0101` diagnostic block on `fn takes_chain(_ c: Chain<A>)`, got:\n{same_adt_distinct_inst}"
+        chain_blocks.iter().any(|block| block
+            .starts_with("error[3-0099]: runtime shape traversal limit exceeded")
+            && block.contains("next: *Chain<S::Next>")),
+        "{same_adt_distinct_inst}"
+    );
+    assert!(
+        chain_blocks
+            .iter()
+            .any(|block| block.starts_with("error[3-0101]:")
+                && block.contains("fn takes_chain(_ c: Chain<A>)")),
+        "{same_adt_distinct_inst}"
     );
 
     // 4d. Polymorphic recursion (`Grow<T> -> *Grow<(T, T)>`) terminates cleanly
@@ -1727,4 +1737,24 @@ fn target_root_abilities_missing_provider() {
         errors.contains("cannot resolve the root provider"),
         "{errors}"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_hidden_provider() {
+    let errors = root_diagnostics(
+        Target::Native,
+        "use std::root::WideningMul\nfn consume<T>(_ x: T) {}\nfn probe() uses (w: WideningMul) { consume(w) }",
+    );
+    assert!(errors.contains("error[3-0101]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_implied_capability() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        "use std::root::U64\ntrait Wide: U64 {}\nfn probe(_ x: u64) -> u64 uses (Wide) { x }",
+    );
+    assert!(errors.is_empty(), "{errors}");
 }

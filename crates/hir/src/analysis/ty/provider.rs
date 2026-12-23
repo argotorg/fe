@@ -349,13 +349,21 @@ pub fn trait_matches_registered_spec<'db>(
 /// registered root-only seal trait as a direct or transitive supertrait.
 #[salsa::tracked(returns(copy))]
 pub fn is_root_only_trait<'db>(db: &'db dyn HirAnalysisDb, trait_def: Trait<'db>) -> bool {
+    implies_registered_trait(db, trait_def, ROOT_ONLY_SEAL_SPECS)
+}
+
+fn implies_registered_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+    specs: &[RegisteredItemSpec],
+) -> bool {
     let mut visited = FxHashSet::default();
     let mut stack = vec![trait_def];
     while let Some(current) = stack.pop() {
         if !visited.insert(current) {
             continue;
         }
-        if ROOT_ONLY_SEAL_SPECS
+        if specs
             .iter()
             .any(|&spec| trait_matches_registered_spec(db, current, spec))
         {
@@ -444,7 +452,7 @@ pub fn scope_has_target_prim_capability<'db>(
         .into_iter()
         .any(|req| match req.key {
             crate::core::semantic::EffectRequirementKey::Trait(trait_inst) => {
-                trait_matches_registered_spec(db, trait_inst.def(db), spec.capability)
+                implies_registered_trait(db, trait_inst.def(db), &[spec.capability])
             }
             _ => false,
         })
