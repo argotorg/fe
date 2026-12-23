@@ -1054,7 +1054,7 @@ fn emit_runtime_compile_time_only_diags<'db>(
     };
     // An ordinary trait can be supplied by a restricted host several calls
     // upstream. Only the instantiated effect environment identifies that host.
-    let typed = instance.typed_body(db);
+    let typed = instance.key(db).typed_body(db);
     if !crate::analysis::ty::is_builtin_ingot(body.scope().ingot(db).kind(db))
         && !instance.effect_bindings(db).is_empty()
     {
