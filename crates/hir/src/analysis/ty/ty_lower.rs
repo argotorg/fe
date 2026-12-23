@@ -153,6 +153,17 @@ fn lower_hir_ty_impl<'db>(
             } else {
                 let args =
                     lower_generic_arg_list(db, *generic_args, scope, assumptions, lowering_cx);
+                // An applied neutral needs its constructor kind before foldl.
+                // Keep unapplied structural scans independent of call resolution.
+                let base = if lowering_cx.const_bodies() == ConstBodyLowering::Deferred
+                    && let TyData::TypeEval(eval) = base.data(db)
+                    && let Some(body) = body.to_opt()
+                    && let Some(kind) = infer_type_expr_expected_ty(db, body).is_type_val(db)
+                {
+                    TyId::type_eval_with_profile(db, eval.data(db).clone(), kind, eval.profile(db))
+                } else {
+                    base
+                };
                 TyId::foldl(db, base, &args)
             }
         }
@@ -532,13 +543,35 @@ fn probe_type_expr_result<'db>(
     let Partial::Present(Expr::Path(Partial::Present(callee_path))) = callee.data(db, body) else {
         return None;
     };
-    if let Ok(res) = resolve_path(
+    let res = resolve_path(
         db,
         *callee_path,
         body.scope(),
         super::const_ty::assumptions_for_body(db, body),
         true,
-    ) && let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
+    )
+    .ok()?;
+    if matches!(
+        res,
+        PathRes::Const(..) | PathRes::TraitConst(..) | PathRes::InherentConst(..)
+    ) {
+        use super::ty_check::{BodyOwner, infer_body};
+        // A value call obtains its output from the selected Fn implementation.
+        let owner = BodyOwner::AnonConstBody {
+            body,
+            expected: TyId::type_ty(db),
+        };
+        let (_, typed) = infer_body(db, owner);
+        let ret = typed.callable_expr(expr)?.ret_ty(db);
+        let ret = normalize_ty(
+            db,
+            ret,
+            body.scope(),
+            super::const_ty::assumptions_for_body(db, body),
+        );
+        return ret.is_type_val(db).map(|_| ret);
+    }
+    if let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
         && let Some(hir_ret_ty) = func.ret_type_ref(db)
     {
         let ret_ty = lower_hir_ty(

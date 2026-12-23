@@ -9343,4 +9343,28 @@ type Wrong = id(ctor())<Wrapper>
         assert_eq!(diags.len(), 1, "{text}");
         assert!(text.contains("type Wrong"), "{text}");
     }
+
+    #[test]
+    fn higher_kind_for_callable_constant_and_deferred_application() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "constructors.fe".into(),
+            r#"use core::functional::Fn
+struct Wrap<T> { value: T }
+struct Maker {}
+impl Fn() -> Type<* -> *> for Maker {
+    fn call(self) -> Type<* -> *> { Wrap }
+}
+const MK: Maker = Maker {}
+fn applied(_ x: own MK()<u8>) -> Wrap<u8> { x }
+fn ctor() -> Type<* -> *> { Wrap }
+trait Marker {}
+impl Marker for ctor()<u8> {}
+fn require<T: Marker>(_ x: own T) {}
+fn check(_ x: own Wrap<u8>) { require(x) }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+    }
 }
