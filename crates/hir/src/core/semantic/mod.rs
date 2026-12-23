@@ -41,7 +41,9 @@ use crate::analysis::ty::shape::{
     lower_opaque_param, lower_param_product, lower_return_shape, lower_shape_value, may_name_shape,
     names_assoc_ty, names_shape_without_mode,
 };
-use crate::analysis::ty::trait_resolution::{GoalSatisfiability, is_goal_satisfiable};
+use crate::analysis::ty::trait_resolution::{
+    GoalSatisfiability, assoc_type_implied_supertrait_bounds, is_goal_satisfiable,
+};
 use crate::analysis::ty::ty_def::{AssocTy, BorrowKind, Kind, ShapeMode};
 use crate::analysis::ty::{
     ty_check::written_type_bounds,
@@ -5552,11 +5554,50 @@ pub(crate) fn has_access_in_every_impl<'db>(
             .iter()
             .any(|elem| has_access_in_every_impl(db, assumptions, elem)),
         Shape::Sum { payload, .. } => has_access_in_every_impl(db, assumptions, payload),
-        Shape::Opaque(term) => matches!(term.data(db), TyData::AssocTy(assoc)
-        if trait_returns_shape(db, assoc.trait_.def(db), assoc.name)
-            || assumptions.list(db).iter().any(|&pred| {
-                returned_shapes(db, pred).contains(&AssocTy { mode: None, ..*assoc })
-            })),
+        Shape::Opaque(term) => {
+            let TyData::AssocTy(assoc) = term.data(db) else {
+                return false;
+            };
+            // Inherited shapes can introduce projections in the declaring
+            // trait's arguments. Compare those arguments without resolving
+            // the opaque shape itself or considering its mode.
+            let decl = assoc.trait_.def(db);
+            let normalize =
+                |trait_ref| normalize_from_assumptions(db, trait_ref, decl.scope(), assumptions);
+            let returns_target = |pred| {
+                returned_shapes(db, pred).into_iter().any(|returned| {
+                    returned.name == assoc.name
+                        && returned.trait_.def(db) == decl
+                        && normalize(returned.trait_) == normalize(assoc.trait_)
+                })
+            };
+            if trait_returns_shape(db, decl, assoc.name)
+                || assumptions.list(db).iter().copied().any(returns_target)
+            {
+                return true;
+            }
+
+            // Pure bounds on nested projections are omitted from the environment.
+            // Any ancestor can return the target through its associated types.
+            // Walk the original, finite projection chain, normalizing only bounds.
+            let mut subject = assoc.trait_.self_ty(db);
+            let mut checked: FxHashSet<_> = assumptions.list(db).iter().copied().collect();
+            while let TyData::AssocTy(receiver) = subject.data(db) {
+                let owner = receiver.trait_.def(db);
+                for &bound in
+                    assoc_type_implied_supertrait_bounds(db, owner, receiver.name).list(db)
+                {
+                    let bound =
+                        Binder::bind(owner.into(), bound).instantiate(db, receiver.trait_.args(db));
+                    let bound = normalize_from_assumptions(db, bound, owner.scope(), assumptions);
+                    if checked.insert(bound) && returns_target(bound) {
+                        return true;
+                    }
+                }
+                subject = receiver.trait_.self_ty(db);
+            }
+            false
+        }
     }
 }
 
