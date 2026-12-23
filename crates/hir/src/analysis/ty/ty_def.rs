@@ -321,16 +321,14 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         scope: Option<ScopeId<'db>>,
     ) -> bool {
-        super::provider::denied_primitives(db, scope)
-            .iter()
-            .any(|&prim| {
-                super::adt_def::structural_search(
-                    db,
-                    self,
-                    PredicateListId::empty_list(db),
-                    super::adt_def::Leaf::Primitive(prim),
-                ) != super::adt_def::Search::Absent
-            })
+        super::provider::denied_primitives(db, scope).any(|prim| {
+            super::adt_def::structural_search(
+                db,
+                self,
+                PredicateListId::empty_list(db),
+                super::adt_def::Leaf::Primitive(prim),
+            ) != super::adt_def::Search::Absent
+        })
     }
 
     /// Returns `true` if the type is a never type.

@@ -426,6 +426,7 @@ pub fn active_gated_prim_spec(
 /// Returns `true` if `prim` is permitted in `scope` (unwrapping any number of
 /// nested `ItemKind::Body` scopes to find an enclosing `Func` carrying the
 /// required sealed root capability).
+#[salsa::tracked(returns(copy))]
 pub fn scope_has_target_prim_capability<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -471,25 +472,23 @@ pub fn scope_has_target_prim_capability<'db>(
             .any(|part| !rows.is_abstract(part.path.entry) && supplies(&part.requirement.key))
 }
 
-#[salsa::tracked]
 pub(super) fn denied_primitives<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: Option<ScopeId<'db>>,
-) -> Vec<PrimTy> {
+) -> impl Iterator<Item = PrimTy> + 'db {
     let target = db.compilation_settings().target(db);
     TARGET_GATED_PRIM_SPECS
         .iter()
-        .filter(|spec| {
+        .filter(move |spec| {
             spec.target == target
                 && !scope
                     .is_some_and(|scope| scope_has_target_prim_capability(db, scope, spec.prim))
         })
         .map(|spec| spec.prim)
-        .collect()
 }
 
 pub fn scope_allows_all_primitives<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> bool {
-    denied_primitives(db, Some(scope)).is_empty()
+    denied_primitives(db, Some(scope)).next().is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]
