@@ -3164,6 +3164,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let start = self.work.len();
                 for fields in adt.fields(self.db) {
                     for field in fields.iter_types(self.db) {
+                        // Charge before queuing even when the field type is already cached.
+                        if !self.charge_step() {
+                            return;
+                        }
                         self.work.push(Field(*adt, args, field, projection_epoch));
                     }
                 }
@@ -5585,6 +5589,21 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)
             "{GROWING_PROJECTION}struct Outer {{ a: Wrapper<A>, b: Wrapper<B> }}\n\
              const K: TypeKind uses (Reflect) = kind_of(Outer)\n"
         ));
+    }
+
+    #[test]
+    fn reflect_charges_repeated_fields() {
+        let fields = (0..64)
+            .map(|i| format!("f{i}: u8"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!(
+            "use core::reflect::{{Reflect, TypeKind, kind_of}}
+             struct Wide {{ {fields} }}
+             const K: TypeKind uses (Reflect) = kind_of(Wide)"
+        );
+        assert_reflection_budget(&source, 128, true);
+        assert_reflection_budget(&source, 32, false);
     }
 
     #[test]
