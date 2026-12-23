@@ -14,6 +14,7 @@ pub use sol::{self, *}
 pub use dyn_array::{DynArray, canonical_dyn_array, dyn_array_from}
 pub use array_view::{ArrayView, decode_array_view, decode_array_view_at}
 
+use core::num::div_ceil
 use core::ptr
 use core::abi::store_word
 use super::evm::ops
@@ -67,7 +68,7 @@ pub fn bytes_from_words_prefix<const LEN: usize, const N: usize>(_ words: [u256;
     if len > capacity {
         ops::revert_empty()
     }
-    let payload_words: usize = (LEN + 31) / 32
+    let payload_words: usize = div_ceil(LEN, 32)
     let payload: u256 = (payload_words as u256) * 32
     let size: u256 = 32 + payload
     let data = ptr::alloc_bytes(ptr::allocation_len(size))

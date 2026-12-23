@@ -4,24 +4,24 @@ expression: diags
 input_file: fixtures/ty_check/string_literal_trait_bound_not_sat.fe
 ---
 error[6-0003]: trait bound is not satisfied
-   ┌─ string_literal_trait_bound_not_sat.fe:13:5
+   ┌─ string_literal_trait_bound_not_sat.fe:15:5
    │
- 8 │ fn takes_asbytes<T: AsBytes>(_ x: T) -> u256 {
+10 │ fn takes_asbytes<T: AsBytes>(_ x: T) -> u256 {
    │                     ------- required by this bound on `takes_asbytes`
    ·
-13 │     takes_asbytes(("a", true))
+15 │     takes_asbytes(("a", NotBytes {}))
    │     ^^^^^^^^^^^^^
    │     │
-   │     `(String<1>, bool)` doesn't implement `AsBytes`
-   │     trait bound `bool: AsBytes` is not satisfied
+   │     `(String<1>, NotBytes)` doesn't implement `AsBytes`
+   │     trait bound `NotBytes: AsBytes` is not satisfied
 
 error[6-0003]: trait bound is not satisfied
-    ┌─ string_literal_trait_bound_not_sat.fe:17:5
+    ┌─ string_literal_trait_bound_not_sat.fe:19:5
     │
- 17 │     core::keccak(("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r"))
+ 19 │     core::keccak(("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r"))
     │     ^^^^^^^^^^^^ `([u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1], [u8; 1])` doesn't implement `AsBytes`
     │
-    ┌─ src/bytes.fe:679:24
+    ┌─ src/bytes.fe:926:24
     │
-679 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
+926 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
     │                        ------- required by this bound on `keccak`

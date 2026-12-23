@@ -3,6 +3,8 @@ use super::default::Default
 use super::marker::Copy
 use super::option::Option::{self, *}
 use super::panic
+use super::panic_code
+use super::panics::{PANIC_DIVISION_BY_ZERO, PANIC_OVERFLOW}
 
 // Generic bitcast intrinsic - reinterprets bits between any two primitive integer types
 extern {
@@ -683,6 +685,57 @@ pub trait IntWord: Copy {
     const fn from_word(_: u256) -> Self
 }
 
+trait UnsignedSeal {}
+
+/// Marker for unsigned primitive integer types (`u8` through `u256`, and `usize`).
+pub trait Unsigned: IntWord + UnsignedSeal {}
+
+impl UnsignedSeal for u8 {}
+impl Unsigned for u8 {}
+impl UnsignedSeal for u16 {}
+impl Unsigned for u16 {}
+impl UnsignedSeal for u32 {}
+impl Unsigned for u32 {}
+impl UnsignedSeal for u64 {}
+impl Unsigned for u64 {}
+impl UnsignedSeal for u128 {}
+impl Unsigned for u128 {}
+impl UnsignedSeal for u256 {}
+impl Unsigned for u256 {}
+impl UnsignedSeal for usize {}
+impl Unsigned for usize {}
+
+trait FixedWidthIntSeal {}
+
+/// Marker for fixed-width primitive integer types (`u8` through `u256` and
+/// `i8` through `i256`), excluding target-dependent `usize` and `isize`.
+pub trait FixedWidthInt: IntWord + FixedWidthIntSeal {}
+
+impl FixedWidthIntSeal for u8 {}
+impl FixedWidthInt for u8 {}
+impl FixedWidthIntSeal for u16 {}
+impl FixedWidthInt for u16 {}
+impl FixedWidthIntSeal for u32 {}
+impl FixedWidthInt for u32 {}
+impl FixedWidthIntSeal for u64 {}
+impl FixedWidthInt for u64 {}
+impl FixedWidthIntSeal for u128 {}
+impl FixedWidthInt for u128 {}
+impl FixedWidthIntSeal for u256 {}
+impl FixedWidthInt for u256 {}
+impl FixedWidthIntSeal for i8 {}
+impl FixedWidthInt for i8 {}
+impl FixedWidthIntSeal for i16 {}
+impl FixedWidthInt for i16 {}
+impl FixedWidthIntSeal for i32 {}
+impl FixedWidthInt for i32 {}
+impl FixedWidthIntSeal for i64 {}
+impl FixedWidthInt for i64 {}
+impl FixedWidthIntSeal for i128 {}
+impl FixedWidthInt for i128 {}
+impl FixedWidthIntSeal for i256 {}
+impl FixedWidthInt for i256 {}
+
 pub trait WordValue {
     fn to_word(self) -> u256
 }
@@ -994,6 +1047,72 @@ extern {
 
     /// `x` with the order of its bytes reversed, on every target.
     pub fn swap_bytes<T: IntWord>(_ x: T) -> T
+}
+
+const SIGNED_ORDER_BIAS: u256 = 1 << 255
+
+/// Returns the smaller of `a` and `b`.
+#[inline(always)]
+pub const fn min<T: IntWord>(_ a: T, _ b: T) -> T {
+    let bias = if T::IS_SIGNED { SIGNED_ORDER_BIAS } else { 0 }
+    if (a.to_word() ^ bias) < (b.to_word() ^ bias) { a } else { b }
+}
+
+/// Returns the larger of `a` and `b`.
+#[inline(always)]
+pub const fn max<T: IntWord>(_ a: T, _ b: T) -> T {
+    let bias = if T::IS_SIGNED { SIGNED_ORDER_BIAS } else { 0 }
+    if (a.to_word() ^ bias) > (b.to_word() ^ bias) { a } else { b }
+}
+
+/// Ceiling division: `ceil(a / b)` without intermediate overflow.
+///
+/// Reverts with `Panic(0x12)` when `b == 0`.
+#[arithmetic(unchecked)]
+#[inline(always)]
+pub const fn div_ceil<T: Unsigned>(_ a: T, _ b: T) -> T {
+    let aw = a.to_word()
+    let bw = b.to_word()
+    if bw == 0 {
+        panic_code(PANIC_DIVISION_BY_ZERO)
+    }
+    let q = aw / bw
+    let r = aw % bw
+    T::from_word(q + ((r != 0) as u256))
+}
+
+/// Smallest multiple of `b` greater than or equal to `a`.
+///
+/// Reverts with `Panic(0x12)` when `b == 0` and `Panic(0x11)` when the result
+/// exceeds `T::max()`.
+#[arithmetic(unchecked)]
+#[inline(always)]
+pub const fn next_multiple_of<T: Unsigned>(_ a: T, _ b: T) -> T {
+    let aw = a.to_word()
+    let bw = b.to_word()
+    if bw == 0 {
+        panic_code(PANIC_DIVISION_BY_ZERO)
+    }
+    let r = aw % bw
+    if r == 0 {
+        return a
+    }
+    let pad = bw - r
+    if pad > T::MASK - aw {
+        panic_code(PANIC_OVERFLOW)
+    }
+    T::from_word(aw + pad)
+}
+
+/// Repeat `lane` across every lane of a `u256`.
+///
+/// For `u8` this repeats the byte 32 times; for `u16`, 16 times; for `u32`,
+/// 8 times; for `u64`, 4 times; for `u128`, twice; for `u256`, once. For
+/// `usize`, the lane width matches the target's `usize` width.
+#[arithmetic(unchecked)]
+#[inline(always)]
+pub const fn splat<T: Unsigned>(_ lane: T) -> u256 {
+    (u256::max() / T::MASK) * lane.to_word()
 }
 
 /// Returns the greatest common divisor of `a` and `b`.

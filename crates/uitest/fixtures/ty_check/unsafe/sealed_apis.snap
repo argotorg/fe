@@ -9,9 +9,9 @@ error[8-0097]: call to unsafe function `copy_raw` requires an `unsafe` block or 
    6 │     ptr::copy_raw(dest, source, 32)
      │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
      │
-     ┌─ src/ptr.fe:1551:15
+     ┌─ src/ptr.fe:1552:15
      │
-1551 │ pub unsafe fn copy_raw(_ dest: *u8, _ source: *u8, _ len: usize) {
+1552 │ pub unsafe fn copy_raw(_ dest: *u8, _ source: *u8, _ len: usize) {
      │               -------- callee defined here
 
 error[8-0097]: call to unsafe function `from_raw_parts` requires an `unsafe` block or function
@@ -20,9 +20,9 @@ error[8-0097]: call to unsafe function `from_raw_parts` requires an `unsafe` blo
  10 │     MemSlice::from_raw_parts(ptr: p, len: 4)
     │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
     │
-    ┌─ src/ptr.fe:641:19
+    ┌─ src/ptr.fe:642:19
     │
-641 │     pub unsafe fn from_raw_parts(ptr: *T, len: usize) -> mut? Self {
+642 │     pub unsafe fn from_raw_parts(ptr: *T, len: usize) -> mut? Self {
     │                   -------------- callee defined here
 
 error[8-0097]: call to unsafe function `store_word` requires an `unsafe` block or function
@@ -31,9 +31,9 @@ error[8-0097]: call to unsafe function `store_word` requires an `unsafe` block o
  14 │     store_word(ptr: p, value: 1)
     │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
     │
-    ┌─ src/abi.fe:333:15
+    ┌─ src/abi.fe:427:15
     │
-333 │ pub unsafe fn store_word(ptr: *u8, value: u256) {
+427 │ pub unsafe fn store_word(ptr: *u8, value: u256) {
     │               ---------- callee defined here
 
 error[8-0097]: call to unsafe function `from_raw_parts` requires an `unsafe` block or function
@@ -42,9 +42,9 @@ error[8-0097]: call to unsafe function `from_raw_parts` requires an `unsafe` blo
  18 │     value.encode(AbiFrame::from_raw_parts(ptr: p, len: 32))
     │                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
     │
-    ┌─ src/abi.fe:285:19
+    ┌─ src/abi.fe:379:19
     │
-285 │     pub unsafe fn from_raw_parts(ptr: *u8, len: u256) -> Self {
+379 │     pub unsafe fn from_raw_parts(ptr: *u8, len: u256) -> Self {
     │                   -------------- callee defined here
 
 error[8-0097]: call to unsafe function `alloc_array` requires an `unsafe` block or function
@@ -53,7 +53,7 @@ error[8-0097]: call to unsafe function `alloc_array` requires an `unsafe` block 
   22 │     let array = ptr::alloc_array<u256>(1)
      │                 ^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
      │
-     ┌─ src/ptr.fe:1504:15
+     ┌─ src/ptr.fe:1505:15
      │
-1504 │ pub unsafe fn alloc_array<T>(_ len: usize) -> MemArray<T> {
+1505 │ pub unsafe fn alloc_array<T>(_ len: usize) -> MemArray<T> {
      │               ----------- callee defined here
