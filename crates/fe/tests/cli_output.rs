@@ -2210,10 +2210,122 @@ fn test_cli_build_emit_metadata_settings_reflect_optimize_and_arithmetic() {
         &fs::read_to_string(out_dir.join("Foo.metadata.json")).expect("read metadata"),
     )
     .expect("parse metadata");
+    assert!(value["settings"]["optimizer"].get("runs").is_none());
     assert_eq!(value["settings"]["optimizer"]["level"], "2");
     assert_eq!(value["settings"]["arithmetic"], "unchecked");
     // `dependencyArithmetic` defaults to `defer` when unset.
     assert_eq!(value["settings"]["dependencyArithmetic"], "defer");
+}
+
+#[test]
+fn test_cli_build_optimize_runs_round_trip() {
+    // A shifted constant gives the backend a choice between a short sequence and PUSH32.
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("foo.fe"),
+        r#"
+pub msg FooMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Run -> u256 { 1 << 224 }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let build = |out: &str, args: &[&str]| {
+        let mut command = vec![
+            "build",
+            "--emit",
+            "runtime-bytecode,metadata",
+            "--out-dir",
+            out,
+        ];
+        command.extend_from_slice(args);
+        let (output, code) = run_fe_main_in_dir(&command, dir);
+        assert_eq!(code, 0, "{command:?}: {output}");
+        let meta: Value =
+            serde_json::from_slice(&fs::read(dir.join(out).join("Foo.metadata.json")).unwrap())
+                .unwrap();
+        let runtime = fs::read(dir.join(out).join("Foo.runtime.bin")).unwrap();
+        (meta["settings"]["optimizer"].clone(), runtime, output)
+    };
+    let (settings, small, _) = build("small", &["foo.fe", "--optimize-runs", "0"]);
+    assert_eq!(settings, serde_json::json!({"level": "2", "runs": 0}));
+    let from = ["--from-metadata", "small/Foo.metadata.json"];
+    let (settings2, rebuilt, _) = build("replay", &from);
+    assert_eq!(settings2, settings);
+    assert_eq!(rebuilt, small);
+
+    let (settings, fast, warning) = build("fast", &[from[0], from[1], "--optimize-runs", "max"]);
+    assert!(warning.contains("overrides optimizer runs"), "{warning}");
+    assert_eq!(settings, serde_json::json!({"level": "2", "runs": "max"}));
+    assert_ne!(small, fast, "runs must reach bytecode generation");
+    let (_, rebuilt, _) = build(
+        "replay-fast",
+        &["--from-metadata", "fast/Foo.metadata.json"],
+    );
+    assert_eq!(rebuilt, fast);
+
+    let (settings, _, _) = build("finite", &["foo.fe", "-O", "1", "--optimize-runs", "200"]);
+    assert_eq!(settings, serde_json::json!({"level": "1", "runs": 200}));
+    let (settings, _, warning) = build("size", &[from[0], from[1], "-O", "s"]);
+    assert!(warning.contains("disables the optimizer runs"), "{warning}");
+    assert_eq!(settings, serde_json::json!({"level": "s"}));
+
+    let (settings, _, _) = build("default", &["foo.fe", "-O", "2"]);
+    assert_eq!(settings, serde_json::json!({"level": "2"}));
+    let (settings, rebuilt, warning) = build(
+        "override-default",
+        &[
+            "--from-metadata",
+            "default/Foo.metadata.json",
+            "--optimize-runs",
+            "0",
+        ],
+    );
+    assert!(
+        warning.contains("overrides the default optimizer policy"),
+        "{warning}"
+    );
+    assert_eq!(settings, settings2);
+    assert_eq!(rebuilt, small);
+}
+
+#[test]
+fn test_cli_build_optimize_runs_invalid_options() {
+    for level in ["0", "s"] {
+        let (output, code) = run_fe_main(&["build", "-O", level, "--optimize-runs", "200"]);
+        assert_ne!(code, 0);
+        assert!(
+            output.contains("--optimize-runs cannot be used"),
+            "{output}"
+        );
+    }
+    for invalid in ["foo", "-1", "18446744073709551616"] {
+        let (output, code) = run_fe_main(&["build", &format!("--optimize-runs={invalid}")]);
+        assert_ne!(code, 0);
+        assert!(
+            output.contains("expected a non-negative integer"),
+            "{output}"
+        );
+    }
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn test_cli_build_optimize_runs_requires_evm() {
+    let (output, code) = run_fe_main(&["build", "--backend", "wasm", "--optimize-runs", "200"]);
+    assert_ne!(code, 0);
+    assert!(
+        output.contains("requires the Sonatina EVM backend"),
+        "{output}"
+    );
 }
 
 #[test]

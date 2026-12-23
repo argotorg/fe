@@ -6,7 +6,7 @@ mod sonatina;
 mod test_output;
 pub mod trace;
 
-pub use backend::OptLevel;
+pub use backend::{OptLevel, Optimization, RunsTarget};
 pub use debug::{
     BytecodeDebugError, BytecodePcRange, BytecodeSourceMapEntry, BytecodeSourceMapEntryKind,
 };
