@@ -5492,8 +5492,7 @@ pub(crate) fn assoc_ty_value_diags<'db>(
                 .into(),
             ];
         }
-        if !crate::analysis::ty::scope_has_u64_capability(db, scope) && normalized.contains_u64(db)
-        {
+        if normalized.contains_denied_primitive(db, Some(scope)) {
             return vec![TyLowerDiag::GpuU64RequiresCapability { span: span.into() }.into()];
         }
     }
@@ -6471,9 +6470,7 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
-        if !crate::analysis::ty::scope_has_u64_capability(db, self.parent.scope())
-            && normalized_ty.contains_u64(db)
-        {
+        if normalized_ty.contains_denied_primitive(db, Some(self.parent.scope())) {
             out.push(TyLowerDiag::GpuU64RequiresCapability { span: span.clone() }.into());
             return out;
         }

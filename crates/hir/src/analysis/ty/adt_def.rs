@@ -305,7 +305,7 @@ pub(super) enum Leaf {
     #[default]
     CompileTime,
     Root,
-    GatedPrimitive,
+    Primitive(PrimTy),
 }
 
 impl Leaf {
@@ -316,8 +316,8 @@ impl Leaf {
                     || matches!(ty.base_ty(db).data(db), TyData::TyBase(TyBase::TypeVal(_)))
             }
             Self::Root => super::is_restricted_root_provider_ty(db, ty),
-            Self::GatedPrimitive => matches!(ty.base_ty(db).data(db),
-                TyData::TyBase(TyBase::Prim(prim)) if super::active_gated_prim_spec(db, *prim).is_some()),
+            Self::Primitive(expected) => matches!(ty.base_ty(db).data(db),
+                TyData::TyBase(TyBase::Prim(prim)) if *prim == expected),
         }
     }
 }

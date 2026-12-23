@@ -711,10 +711,10 @@ impl<'db> Func<'db> {
                 .into(),
             );
         }
-        if !ty::scope_has_u64_capability(db, self.scope()) {
+        if !ty::scope_allows_all_primitives(db, self.scope()) {
             for param in self.params(db) {
                 let param_ty = normalize(param.ty(db));
-                if param_ty.contains_u64(db) {
+                if param_ty.contains_denied_primitive(db, Some(self.scope())) {
                     out.push(
                         TyLowerDiag::GpuU64RequiresCapability {
                             span: param.span().into(),
@@ -723,7 +723,7 @@ impl<'db> Func<'db> {
                     );
                 }
             }
-            if ret_ty.contains_u64(db) {
+            if ret_ty.contains_denied_primitive(db, Some(self.scope())) {
                 out.push(
                     TyLowerDiag::GpuU64RequiresCapability {
                         span: self.span().ret_ty().into(),
@@ -777,9 +777,7 @@ impl<'db> Diagnosable<'db> for TypeAlias<'db> {
                         }
                         .into(),
                     );
-                } else if !ty::scope_has_u64_capability(db, self.scope())
-                    && normalized.contains_u64(db)
-                {
+                } else if normalized.contains_denied_primitive(db, Some(self.scope())) {
                     out.push(
                         TyLowerDiag::GpuU64RequiresCapability {
                             span: self.span().ty().into(),
@@ -2336,9 +2334,7 @@ impl<'db> VariantView<'db> {
                 );
                 continue;
             }
-            if !ty::scope_has_u64_capability(db, self.owner.scope())
-                && normalized_ty.contains_u64(db)
-            {
+            if normalized_ty.contains_denied_primitive(db, Some(self.owner.scope())) {
                 out.push(
                     TyLowerDiag::GpuU64RequiresCapability {
                         span: span.clone().into(),
@@ -2515,14 +2511,13 @@ impl<'db> GenericParamOwner<'db> {
                     TyData::Invalid(cause) => Some(cause.clone()),
                     TyData::ConstTy(ct) => match ct.ty(db).data(db) {
                         TyData::Invalid(cause) => Some(cause.clone()),
-                        _ if !ty::scope_has_u64_capability(db, self.scope())
-                            && ty::normalize::normalize_ty(
-                                db,
-                                ct.ty(db),
-                                self.scope(),
-                                generic_param_owner_assumptions(db, self.scope()),
-                            )
-                            .contains_u64(db) =>
+                        _ if ty::normalize::normalize_ty(
+                            db,
+                            ct.ty(db),
+                            self.scope(),
+                            generic_param_owner_assumptions(db, self.scope()),
+                        )
+                        .contains_denied_primitive(db, Some(self.scope())) =>
                         {
                             out.push(
                                 TyLowerDiag::GpuU64RequiresCapability {

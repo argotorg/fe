@@ -306,13 +306,7 @@ pub(crate) fn const_type_diag<'db>(
             .into(),
         );
     }
-    if crate::analysis::ty::active_gated_prim_spec(db, crate::analysis::ty::ty_def::PrimTy::U64)
-        .is_some()
-        && !span.top_mod(db).is_some_and(|top_mod| {
-            crate::analysis::ty::ingot_exempt_from_target_prim_gate(top_mod.ingot(db).kind(db))
-        })
-        && ty.contains_u64(db)
-    {
+    if ty.contains_denied_primitive(db, span.top_mod(db).map(|module| module.scope())) {
         return Some(TyLowerDiag::GpuU64RequiresCapability { span }.into());
     }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
@@ -920,8 +914,8 @@ pub(crate) fn effect_key_wf_diag<'db>(
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
     if let ResolvedEffectKey::Type(schema) = key
-        && !super::scope_has_u64_capability(db, scope)
-        && normalize_ty(db, schema.carrier, scope, solve_cx.assumptions()).contains_u64(db)
+        && normalize_ty(db, schema.carrier, scope, solve_cx.assumptions())
+            .contains_denied_primitive(db, Some(scope))
     {
         return Some(
             TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability { span: span.into() })
@@ -2245,9 +2239,7 @@ impl<'db> TyChecker<'db> {
                         ));
                         continue;
                     }
-                    if !crate::analysis::ty::scope_has_u64_capability(self.db, scope)
-                        && ty.contains_u64(self.db)
-                    {
+                    if ty.contains_denied_primitive(self.db, Some(scope)) {
                         self.push_diag(TyDiagCollection::from(
                             TyLowerDiag::GpuU64RequiresCapability { span },
                         ));
@@ -8853,7 +8845,7 @@ impl<'db> TyCheckerFinalizer<'db> {
         self.check_unknown_types();
         self.check_path_bounds();
         self.check_root_provider_locals();
-        self.check_gpu_u64_uses();
+        self.check_target_primitive_uses();
         (self.diags, self.body)
     }
 
@@ -8905,11 +8897,11 @@ impl<'db> TyCheckerFinalizer<'db> {
 
     /// On `Target::Gpu`, rejects bare `u64` across all expressions and pattern
     /// bindings unless the enclosing function declares `std::root::U64`.
-    fn check_gpu_u64_uses(&mut self) {
+    fn check_target_primitive_uses(&mut self) {
         let Some(body) = self.body.body() else {
             return;
         };
-        if crate::analysis::ty::scope_has_u64_capability(self.db, body.scope()) {
+        if crate::analysis::ty::scope_allows_all_primitives(self.db, body.scope()) {
             return;
         }
         let db = self.db;
@@ -8920,21 +8912,21 @@ impl<'db> TyCheckerFinalizer<'db> {
                 continue;
             };
             let expr_ty = normalize_ty(db, self.body.expr_ty(db, expr_id), scope, assumptions);
-            let is_disallowed_u64 = expr_ty.contains_u64(db)
+            let is_denied = expr_ty.contains_denied_primitive(db, Some(scope))
                 || match expr {
                     Expr::Cast(inner, _) | Expr::Un(inner, _) => {
                         normalize_ty(db, self.body.expr_ty(db, *inner), scope, assumptions)
-                            .contains_u64(db)
+                            .contains_denied_primitive(db, Some(scope))
                     }
                     Expr::Bin(lhs, rhs, _) | Expr::AugAssign(lhs, rhs, _) => {
                         normalize_ty(db, self.body.expr_ty(db, *lhs), scope, assumptions)
-                            .contains_u64(db)
+                            .contains_denied_primitive(db, Some(scope))
                             || normalize_ty(db, self.body.expr_ty(db, *rhs), scope, assumptions)
-                                .contains_u64(db)
+                                .contains_denied_primitive(db, Some(scope))
                     }
                     _ => false,
                 };
-            if is_disallowed_u64 {
+            if is_denied {
                 self.diags.push(
                     BodyDiag::GpuU64RequiresCapability {
                         primary: expr_id.span(body).into(),
@@ -8948,7 +8940,7 @@ impl<'db> TyCheckerFinalizer<'db> {
                 continue;
             }
             let pat_ty = normalize_ty(db, self.body.pat_ty(db, pat_id), scope, assumptions);
-            if pat_ty.contains_u64(db) {
+            if pat_ty.contains_denied_primitive(db, Some(scope)) {
                 self.diags.push(
                     BodyDiag::GpuU64RequiresCapability {
                         primary: pat_id.span(body).into(),
@@ -9029,9 +9021,7 @@ impl<'db> TyCheckerFinalizer<'db> {
             if ty.has_invalid(db) {
                 continue;
             }
-            if !crate::analysis::ty::scope_has_u64_capability(db, written.scope)
-                && ty.contains_u64(db)
-            {
+            if ty.contains_denied_primitive(db, Some(written.scope)) {
                 self.diags.push(
                     TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability {
                         span: written.span.clone(),

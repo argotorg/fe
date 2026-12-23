@@ -307,7 +307,7 @@ pub(crate) fn type_default_diags<'db>(
                     }
                     .into(),
                 );
-            } else if !super::scope_has_u64_capability(db, owner.scope()) && ty.contains_u64(db) {
+            } else if ty.contains_denied_primitive(db, Some(owner.scope())) {
                 errors.push(
                     TyLowerDiag::GpuU64RequiresCapability {
                         span: span.clone().into(),

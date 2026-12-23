@@ -86,7 +86,6 @@ pub(crate) fn trait_ref_arg_diags<'db>(
             &LoweringContext::new(),
         ));
         if !super::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
-            let allow_u64 = super::scope_has_u64_capability(db, scope);
             for (arg, arg_span) in path_generic_args(db, path, span.path()) {
                 let hir_ty = match arg {
                     GenericArg::Type(t) => t.ty.to_opt(),
@@ -114,7 +113,7 @@ pub(crate) fn trait_ref_arg_diags<'db>(
                         }
                         .into(),
                     );
-                } else if !allow_u64 && ty.contains_u64(db) {
+                } else if ty.contains_denied_primitive(db, Some(scope)) {
                     diags.push(
                         TyLowerDiag::GpuU64RequiresCapability {
                             span: arg_span.into(),

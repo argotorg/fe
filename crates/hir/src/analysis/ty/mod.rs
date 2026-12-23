@@ -79,7 +79,7 @@ pub use provider::{
     ingot_exempt_from_target_prim_gate, is_builtin_ingot, is_compile_time_root_provider_ty,
     is_restricted_root_provider_ty, is_root_only_trait, provider_semantics,
     registered_root_providers, resolve_registered_item_ty, resolve_target_root_provider_ty,
-    scope_has_target_prim_capability, scope_has_u64_capability, ty_satisfies_root_only_seal,
+    scope_allows_all_primitives, scope_has_target_prim_capability, ty_satisfies_root_only_seal,
 };
 
 pub fn ty_is_borrow<'db>(

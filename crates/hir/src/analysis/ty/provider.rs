@@ -458,9 +458,25 @@ pub fn scope_has_target_prim_capability<'db>(
         })
 }
 
-/// Returns `true` if bare `u64` is permitted in `scope`.
-pub fn scope_has_u64_capability<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> bool {
-    scope_has_target_prim_capability(db, scope, PrimTy::U64)
+#[salsa::tracked]
+pub(super) fn denied_primitives<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: Option<ScopeId<'db>>,
+) -> Vec<PrimTy> {
+    let target = db.compilation_settings().target(db);
+    TARGET_GATED_PRIM_SPECS
+        .iter()
+        .filter(|spec| {
+            spec.target == target
+                && !scope
+                    .is_some_and(|scope| scope_has_target_prim_capability(db, scope, spec.prim))
+        })
+        .map(|spec| spec.prim)
+        .collect()
+}
+
+pub fn scope_allows_all_primitives<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> bool {
+    denied_primitives(db, Some(scope)).is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]

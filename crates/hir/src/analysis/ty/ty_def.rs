@@ -316,13 +316,21 @@ impl<'db> TyId<'db> {
         ) != super::adt_def::Search::Absent
     }
 
-    pub fn contains_u64(self, db: &'db dyn HirAnalysisDb) -> bool {
-        super::adt_def::structural_search(
-            db,
-            self,
-            PredicateListId::empty_list(db),
-            super::adt_def::Leaf::GatedPrimitive,
-        ) != super::adt_def::Search::Absent
+    pub(crate) fn contains_denied_primitive(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: Option<ScopeId<'db>>,
+    ) -> bool {
+        super::provider::denied_primitives(db, scope)
+            .iter()
+            .any(|&prim| {
+                super::adt_def::structural_search(
+                    db,
+                    self,
+                    PredicateListId::empty_list(db),
+                    super::adt_def::Leaf::Primitive(prim),
+                ) != super::adt_def::Search::Absent
+            })
     }
 
     /// Returns `true` if the type is a never type.
@@ -3402,7 +3410,7 @@ impl<'db> TyBase<'db> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Copy, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Copy, Eq, Hash, SalsaValue)]
 pub enum PrimTy {
     Bool,
     U8,
