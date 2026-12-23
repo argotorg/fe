@@ -971,6 +971,7 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     }
     struct Finder<'db> {
         db: &'db dyn HirAnalysisDb,
+        visited: FxHashSet<TyId<'db>>,
         found: bool,
     }
     impl<'db> TyVisitor<'db> for Finder<'db> {
@@ -979,7 +980,7 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
         }
 
         fn visit_ty(&mut self, ty: TyId<'db>) {
-            if self.found || !ty.has_var(self.db) {
+            if self.found || !ty.has_var(self.db) || !self.visited.insert(ty) {
                 return;
             }
             walk_ty(self, ty);
@@ -991,7 +992,11 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
             }
         }
     }
-    let mut finder = Finder { db, found: false };
+    let mut finder = Finder {
+        db,
+        visited: FxHashSet::default(),
+        found: false,
+    };
     finder.visit_ty(ty);
     finder.found
 }
@@ -1156,11 +1161,12 @@ mod tests {
     use camino::Utf8PathBuf;
     use common::indexmap::IndexMap;
 
-    use super::{normalize_from_assumptions, normalize_ty};
+    use super::{blocks_type_eval, normalize_from_assumptions, normalize_ty};
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_resolution::PredicateListId,
-        ty_def::{ShapeMode, TyId},
+        ty_def::{Kind, ShapeMode, TyId, TyVarSort},
+        unify::UnificationTable,
     };
     use crate::hir_def::{CallableDef, IdentId, ItemKind, ModeMarker};
     use crate::test_db::HirAnalysisTestDb;
@@ -1407,5 +1413,20 @@ impl Tr for B {
         let (top_mod, _) = db.top_mod(file);
         let diags = crate::test_db::format_diagnostics(&db, &db.run_on_top_mod(top_mod));
         assert_eq!(diags.matches("error[3-0058]").count(), 2, "{diags}");
+    }
+
+    #[test]
+    fn blocks_type_eval_memoizes_shared_type_dag_with_type_var() {
+        let db = HirAnalysisTestDb::default();
+        let mut table = UnificationTable::new(&db);
+        let var = table.new_var(TyVarSort::General, &Kind::Star);
+        let mut acc = var;
+        for _ in 0..40 {
+            acc = TyId::tuple_with_elems(&db, &[acc, acc]);
+        }
+        let start = std::time::Instant::now();
+        assert!(!blocks_type_eval(&db, acc));
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
     }
 }
