@@ -1860,3 +1860,30 @@ fn target_root_abilities_effect_type() {
     let errors = root_diagnostics(Target::Gpu, "fn probe() uses (x: u64) {}");
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_entry_row() {
+    let source = r#"
+use std::root::U64
+trait Handles { uses E }
+struct Stage {}
+impl Handles for Stage { uses E = (U64) }
+#[test]
+fn probe() uses (<Stage as Handles>::E) {}
+"#;
+    let errors = root_diagnostics(Target::Gpu, source);
+    assert!(errors.contains("error[8-0153]"), "{errors}");
+    let native = root_diagnostics(Target::Native, source);
+    assert!(native.is_empty(), "{native}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_trait_effect_type() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        "trait Request<T> {}\nfn probe() uses (r: Request<u64>) {}",
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

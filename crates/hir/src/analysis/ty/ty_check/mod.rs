@@ -913,10 +913,20 @@ pub(crate) fn effect_key_wf_diag<'db>(
     report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
-    if let ResolvedEffectKey::Type(schema) = key
-        && normalize_ty(db, schema.carrier, scope, solve_cx.assumptions())
+    let denied = |ty| {
+        normalize_ty(db, ty, scope, solve_cx.assumptions())
             .contains_denied_primitive(db, Some(scope))
-    {
+    };
+    if match key {
+        ResolvedEffectKey::Type(schema) => denied(schema.carrier),
+        ResolvedEffectKey::Trait(schema) => schema
+            .args_no_self
+            .iter()
+            .copied()
+            .chain(schema.assoc_bindings.iter().map(|(_, ty)| *ty))
+            .any(denied),
+        _ => false,
+    } {
         return Some(
             TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability { span: span.into() })
                 .into(),
@@ -2374,31 +2384,46 @@ impl<'db> TyChecker<'db> {
                 // The root provides a trait it implements, and a type key
                 // only as its own type: on a native target, `Host` is no
                 // `Evm`.
-                let provided = match key {
-                    ResolvedEffectKey::Trait(schema) => matches!(
+                use crate::core::semantic::EffectRequirementKey;
+                let db = self.db;
+                let supplies = |key: &EffectRequirementKey<'db>| match key {
+                    EffectRequirementKey::Trait(inst) => matches!(
                         is_goal_satisfiable(
-                            self.db,
-                            TraitSolveCx::new(self.db, func.scope()),
-                            instantiate_trait_self(
-                                self.db,
-                                schema.into_trait_inst(self.db),
-                                root_ty
-                            ),
+                            db,
+                            TraitSolveCx::new(db, func.scope()),
+                            instantiate_trait_self(db, *inst, root_ty)
                         ),
                         GoalSatisfiability::Satisfied(_)
                     ),
-                    ResolvedEffectKey::Type(schema) => {
-                        normalize_ty(
-                            self.db,
-                            schema.carrier,
-                            func.scope(),
-                            self.env.assumptions(),
-                        ) == root_ty
+                    EffectRequirementKey::Type(ty) => {
+                        normalize_ty(db, *ty, func.scope(), self.env.assumptions()) == root_ty
                     }
-                    ResolvedEffectKey::Row(_)
-                    | ResolvedEffectKey::AmbiguousRow(_)
-                    | ResolvedEffectKey::Invalid
-                    | ResolvedEffectKey::Other => true,
+                    EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
+                };
+                let requirement = key.into_requirement_key(db);
+                let provided = if matches!(requirement, EffectRequirementKey::Row(_)) {
+                    func.effect_requirements(db, None)
+                        .iter()
+                        .find(|req| req.binding_idx as usize == idx)
+                        .is_some_and(|req| {
+                            if req.key != requirement {
+                                return false;
+                            }
+                            let rows = super::effects::rows::expand_rows(
+                                db,
+                                std::slice::from_ref(req),
+                                func.scope(),
+                                self.env.assumptions(),
+                            );
+                            !rows.instantiation_failed
+                                && rows.abstract_rows.is_empty()
+                                && rows
+                                    .components
+                                    .iter()
+                                    .all(|part| supplies(&part.requirement.key))
+                        })
+                } else {
+                    supplies(&requirement)
                 };
                 if !provided {
                     self.push_diag(BodyDiag::EntryEffectNotProvided {
