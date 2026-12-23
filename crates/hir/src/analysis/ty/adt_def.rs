@@ -287,6 +287,7 @@ pub(crate) fn runtime_shape<'db>(
     }
 }
 
+const MAX_TOTAL_ADT_EXPANSIONS: usize = 16_384;
 const MAX_ADT_REENTRIES: usize = 512;
 const MAX_TOTAL_ADT_REENTRIES: usize = 4096;
 const MAX_ACTIVE_ADT_INSTANTIATIONS: usize = 64;
@@ -297,7 +298,7 @@ enum ScanOutcome {
     NotFound { truncated: bool },
 }
 
-// A recursive ADT built entirely from parameters and fixed runtime
+// An ADT built entirely from parameters and fixed runtime
 // constructors can only propagate leaves from its held arguments. Check
 // the finite graph of field templates once, without expanding substitutions.
 // Projections, computed types and applied parameters need the full scan.
@@ -335,6 +336,7 @@ fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>
 struct CompileTimeScan<'db> {
     budget_exceeded: bool,
     structural: FxHashMap<AdtDef<'db>, bool>,
+    total_expansions: usize,
     total_reentries: usize,
     reentries: FxHashMap<AdtDef<'db>, usize>,
     active_tys: FxHashSet<TyId<'db>>,
@@ -421,18 +423,29 @@ impl<'db> CompileTimeScan<'db> {
                 if args.len() > params.len() {
                     return NotFound { truncated };
                 }
+                let held_projection = args.iter().enumerate().any(|(idx, &arg)| {
+                    held.get(idx).copied().unwrap_or(true)
+                        && !arg.is_const_ty(db)
+                        && arg.has_projection(db)
+                });
+                if !held_projection
+                    && *self
+                        .structural
+                        .entry(*adt)
+                        .or_insert_with(|| has_only_structural_fields(db, *adt))
+                {
+                    return NotFound { truncated };
+                }
+                // Even an acyclic graph can generate exponentially many instantiations.
+                if self.total_expansions >= MAX_TOTAL_ADT_EXPANSIONS {
+                    self.budget_exceeded = true;
+                    return NotFound { truncated: true };
+                }
                 // Nested ADTs get fresh local budgets but share the scan-wide limit.
                 let depth = self.active_counts.entry(*adt).or_default();
                 let prev_reentries = if *depth == 0 {
                     Some(self.reentries.insert(*adt, 0).unwrap_or(0))
                 } else {
-                    if *self
-                        .structural
-                        .entry(*adt)
-                        .or_insert_with(|| has_only_structural_fields(db, *adt))
-                    {
-                        return NotFound { truncated };
-                    }
                     if *depth >= MAX_ACTIVE_ADT_INSTANTIATIONS
                         || self.reentries.get(adt).copied().unwrap_or(0) >= MAX_ADT_REENTRIES
                         || self.total_reentries >= MAX_TOTAL_ADT_REENTRIES
@@ -444,6 +457,7 @@ impl<'db> CompileTimeScan<'db> {
                     self.total_reentries += 1;
                     None
                 };
+                self.total_expansions += 1;
                 *depth += 1;
                 // Keep unapplied parameters symbolic while resolving known fields.
                 let partial;
@@ -922,6 +936,100 @@ impl Project for Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<u8>>>>>> { type Out = Type }
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    fn branching_adts(depth: usize, leaf: &str) -> String {
+        let mut source = String::new();
+        for i in 0..depth {
+            let next = i + 1;
+            source.push_str(&format!(
+                "struct D{i}<T> {{ a: *[D{next}<(T, bool)>; 0], b: *[D{next}<(T, u8)>; 0] }}\n"
+            ));
+        }
+        source.push_str(leaf);
+        source
+    }
+
+    #[test]
+    fn acyclic_branching_structural_adts_stay_representable_and_fast() {
+        let source = branching_adts(25, "struct D25<T> {}");
+        // With an empty leaf, T is phantom throughout. Also exercise a held T.
+        for (source, expected) in [
+            (source.clone(), RuntimeShape::Representable),
+            (
+                source.replacen("a:", "value: T, a:", 1),
+                RuntimeShape::CompileTimeOnly,
+            ),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("structural.fe".into(), &source);
+            let (module, _) = db.top_mod(file);
+            let root = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+            let shape = |arg| {
+                runtime_shape(
+                    &db,
+                    TyId::app(&db, root, arg),
+                    PredicateListId::new(&db, vec![]),
+                )
+            };
+            assert_eq!(shape(TyId::u8(&db)), RuntimeShape::Representable);
+            assert_eq!(shape(TyId::type_ty(&db)), expected);
+        }
+    }
+
+    #[test]
+    fn acyclic_branching_projected_adts_hit_expansion_limit() {
+        let mut db = HirAnalysisTestDb::default();
+        let source = branching_adts(
+            20,
+            r#"
+trait Project { type Out }
+impl<A, B> Project for (A, B) { type Out = u8 }
+struct D20<T: Project> { x: <T as Project>::Out }
+"#,
+        );
+        let file = db.new_stand_alone("projected.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let root = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        let ty = TyId::app(&db, root, TyId::u8(&db));
+        assert_eq!(
+            runtime_shape(&db, ty, PredicateListId::new(&db, vec![])),
+            RuntimeShape::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn projected_held_argument_in_structural_adt_is_compile_time_only() {
+        use crate::analysis::ty::trait_def::TraitInstId;
+
+        let mut db = HirAnalysisTestDb::default();
+        let source = format!(
+            "{}\n{}",
+            branching_adts(25, "struct D25<T> {}"),
+            r#"
+trait Project { type Out }
+impl Project for bool { type Out = Type }
+struct Wrap<T> { value: T }
+"#
+        );
+        let file = db.new_stand_alone("projected_arg.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let project = module.all_traits(&db)[0];
+        let structs = module.all_structs(&db);
+        let d0 = TyId::adt(&db, AdtRef::Struct(structs[0]).as_adt(&db));
+        let wrap = TyId::adt(&db, AdtRef::Struct(*structs.last().unwrap()).as_adt(&db));
+        let inst = TraitInstId::new_simple(&db, project, vec![TyId::bool(&db)]);
+        let assoc_name = project.assoc_types(&db).next().unwrap().name(&db).unwrap();
+        let assoc = TyId::assoc_ty(&db, inst.trait_ref(&db), assoc_name);
+        let empty = PredicateListId::new(&db, vec![]);
+        assert_eq!(
+            runtime_shape(&db, TyId::app(&db, wrap, assoc), empty),
+            RuntimeShape::CompileTimeOnly
+        );
+        assert_eq!(
+            runtime_shape(&db, TyId::app(&db, d0, assoc), empty),
+            RuntimeShape::Representable
+        );
     }
 
     #[test]
