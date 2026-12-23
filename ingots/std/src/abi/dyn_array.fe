@@ -22,6 +22,7 @@ use core::default::Default
 use core::iter::{Bidirectional, Collection}
 use ingot::abi::Sol
 use core::mem::forget
+use core::num::max
 use core::ptr::{self, MemArray, MemBuffer, MemSlice, MemSpan, MemVec}
 use core::ops::{Drop, Index, Len, WrappingAdd, WrappingSub}
 use core::option::Option
@@ -321,10 +322,6 @@ impl<A: Abi, T> AbiSpan<A> for DynArray<T>
     }
 }
 
-fn max_u256(a: u256, b: u256) -> u256 {
-    if a >= b { a } else { b }
-}
-
 fn payload_end_scan_with_input_len<A: Abi, T, I>(_ input: I, elems_base: u256, head_end: u256, elem_count: u256, input_len: u256) -> u256
     where T: AbiSpan<A> + AbiSize,
           I: ByteInput
@@ -333,7 +330,7 @@ fn payload_end_scan_with_input_len<A: Abi, T, I>(_ input: I, elems_base: u256, h
     var end = head_end
     var i: u256 = 0
     while i < elem_count {
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T, I>(input, base: elems_base, pos: head_pos, input_len))
+        end = max(end, abi_field_end_with_input_len<A, T, I>(input, base: elems_base, pos: head_pos, input_len))
         head_pos += abi_field_head_size<T>()
         i += 1
     }
@@ -383,7 +380,7 @@ fn payload_end_with_input_len<A: Abi, T, I>(_ input: I, tail_at: u256, elem_coun
         i += 1
     }
 
-    max_u256(a: head_end, b: prev_end)
+    max(head_end, prev_end)
 }
 
 /// An element by position, decoded into a temporary.

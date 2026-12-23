@@ -542,6 +542,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     fn alloc_entry_binding_local(&mut self, binding: LocalBinding<'db>) -> SLocalId {
         let local = self.alloc_binding_local(binding);
         if !self.entry_locals.contains(&local) {
+            // Entry is already a definition, even when it has no snapshot or
+            // backing. Merge later writes with that initial fact so an earlier
+            // read cannot depend on a value defined by a later assignment.
+            self.assigned_snapshots[local.index()] = true;
+            self.assigned_layout_backing_sources[local.index()] = true;
             self.entry_locals.push(local);
         }
         local

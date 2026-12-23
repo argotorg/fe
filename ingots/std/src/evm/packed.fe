@@ -47,7 +47,8 @@
 use core::Copy
 use core::abi::{ByteInput, ByteSource, BytesView}
 use core::abi::{Bytes, ptr_offset, store_word}
-use core::num::{IntDowncast, to_be}
+use core::bytes::{PackedBytes, WordPrefix}
+use core::num::{IntDowncast, div_ceil, next_multiple_of, to_be}
 use core::ptr::{self, MemSpan}
 use core::result::Result
 use ingot::abi::FixedBytes
@@ -301,7 +302,7 @@ impl Packed {
     /// allocation: length word + zero-padded payload words).
     pub fn as_bytes(self) -> Bytes {
         let len = self.len()
-        let padded = (len + 31) / 32 * 32
+        let padded = next_multiple_of(len, 32)
         let data = ptr::alloc_bytes(32 + padded)
         unsafe { store_word(ptr: data, value: len as u256) }
         if padded != 0 {
@@ -652,6 +653,50 @@ impl<const N: usize> EncodePacked for FixedBytes<N> {
             ops::revert_empty()
         }
         write_word_prefix(dest, self.val, N as u256, room)
+    }
+}
+
+impl<const N: usize> EncodePacked for WordPrefix<N> {
+    #[inline(always)]
+    fn packed_width(self) -> u256 { N as u256 }
+    fn pack_into(own self, var _ p: own Packed) -> Packed {
+        p.append_word(value: self.to_uint(), width: N as u256)
+        p
+    }
+    #[inline(always)]
+    unsafe fn write_packed(own self, _ dest: *u8, room: u256) -> u256 {
+        check_room(width: N as u256, room)
+        store_word(ptr: dest, value: self.word_unmasked())
+        N as u256
+    }
+}
+
+impl<const N: usize> EncodePacked for PackedBytes<N> {
+    #[inline(always)]
+    fn packed_width(self) -> u256 { N as u256 }
+    fn pack_into(own self, var _ p: own Packed) -> Packed {
+        var i: usize = 0
+        while i < N / 32 {
+            p.append_word(value: self.word(i), width: 32)
+            i += 1
+        }
+        let rem = N % 32
+        if rem != 0 {
+            p.append_word(value: self.word(i) >> (((32 - rem) * 8) as u256), width: rem as u256)
+        }
+        p
+    }
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn write_packed(own self, _ dest: *u8, room: u256) -> u256 {
+        check_room(width: N as u256, room)
+        let words = div_ceil(N, 32)
+        var i: usize = 0
+        while i < words {
+            store_word(ptr: ptr::offset_bytes(dest, i * 32), value: self.word(i))
+            i += 1
+        }
+        N as u256
     }
 }
 

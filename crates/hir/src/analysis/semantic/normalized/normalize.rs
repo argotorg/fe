@@ -3200,6 +3200,39 @@ mod tests {
     }
 
     #[test]
+    fn reassigning_an_input_does_not_change_its_entry_backing() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "input_backing.fe".into(),
+            r#"
+use core::Option
+
+fn step(_ x: u32) -> Option<u32> {
+    if x == 0 { return Option::None }
+    Option::Some(x - 1)
+}
+
+fn once(var x: own u32) -> Option<u32> {
+    x = step(x)?
+    Option::Some(x)
+}
+
+fn twice(var x: own u32) -> Option<u32> {
+    for _ in 0 .. 2 {
+        x = step(x)?
+    }
+    Option::Some(x)
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["once", "twice"] {
+            let artifacts = normalized_func(&db, top_mod, name);
+            verify_normalized_body(&db, &artifacts.body).expect("entry value must normalize");
+        }
+    }
+
+    #[test]
     fn function_item_values_normalize_without_constant_folding() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(

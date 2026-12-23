@@ -1,11 +1,95 @@
 use super::intrinsic
 use super::marker::Copy
-use super::num::IntDowncast
+use super::num::{IntDowncast, div_ceil}
 use super::ops::{Eq, Index}
 
 /// Number of words needed for a fixed-width byte sequence, without rounding overflow.
 const fn word_len(_ n: usize) -> usize {
-    n / 32 + if n % 32 == 0 { 0 } else { 1 }
+    div_ceil(n, 32)
+}
+
+const fn prefix_shift(_ n: usize) -> u256 {
+    assert!(n > 0 && n <= 32)
+    ((32 - n) * 8) as u256
+}
+
+/// A left-aligned `N`-byte value (`1 <= N <= 32`) held in the high `N` bytes of
+/// a `u256`.
+///
+/// The low `32 - N` slack bytes are unspecified so callers can wrap raw word
+/// loads or hash outputs without masking on every step. `Eq` compares only the
+/// top `N` bytes; `to_word`, `to_uint`, `to_packed`, and `AsBytes` ignore or
+/// clear the slack.
+pub struct WordPrefix<const N: usize> {
+    word: u256,
+}
+
+impl<const N: usize> Copy for WordPrefix<N> {}
+
+impl<const N: usize> WordPrefix<N> {
+    const SHIFT: u256 = prefix_shift(N)
+
+    /// Wraps a word whose top `N` bytes hold the value, keeping any low slack
+    /// bytes intact.
+    #[inline(always)]
+    pub const fn from_word(_ word: u256) -> Self {
+        let _ = Self::SHIFT
+        Self { word }
+    }
+
+    /// Wraps the low `N` bytes of a right-aligned integer.
+    #[inline(always)]
+    pub const fn from_uint(_ value: u256) -> Self {
+        Self { word: value << Self::SHIFT }
+    }
+
+    /// Returns the left-aligned word with the low `32 - N` slack bytes zeroed.
+    #[inline(always)]
+    pub const fn to_word(self) -> u256 {
+        (self.word >> Self::SHIFT) << Self::SHIFT
+    }
+
+    /// Returns the `N` bytes right-aligned in the low `N` bytes of a `u256`.
+    #[inline(always)]
+    pub const fn to_uint(self) -> u256 {
+        self.word >> Self::SHIFT
+    }
+
+    /// Returns the raw backing word without clearing low slack bytes.
+    #[inline(always)]
+    pub const fn word_unmasked(self) -> u256 {
+        let _ = Self::SHIFT
+        self.word
+    }
+
+    /// Converts into a zero-padded `PackedBytes<N>`.
+    #[inline(always)]
+    pub const fn to_packed(self) -> PackedBytes<N> {
+        var out = PackedBytes<N>::zeroed()
+        out.set_word(0, self.word)
+        out
+    }
+}
+
+impl<const N: usize> Eq for WordPrefix<N> {
+    #[inline(always)]
+    const fn eq(self, _ other: Self) -> bool {
+        ((self.word ^ other.word) >> Self::SHIFT) == 0
+    }
+
+    #[inline(always)]
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const N: usize> AsBytes for WordPrefix<N> {
+    const N: usize = N
+
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_word(self.to_uint(), width: N)
+    }
 }
 
 /// An owned, fixed-width byte sequence stored in big-endian numeric words.
@@ -17,8 +101,21 @@ impl<const N: usize> Copy for PackedBytes<N> {}
 
 impl<const N: usize> PackedBytes<N> {
     #[inline(always)]
-    pub(ingot) const fn zero() -> Self {
+    pub const fn zeroed() -> Self {
         Self { words: [0; word_len(N)] }
+    }
+
+    /// Construct from big-endian numeric words, clearing any unused tail bytes
+    /// in the final word.
+    #[inline(always)]
+    pub const fn from_words(_ words: [u256; word_len(N)]) -> Self {
+        var out = words
+        if N % 32 != 0 {
+            let shift: u256 = ((32 - N % 32) * 8) as u256
+            let last = word_len(N) - 1
+            out[last] = (out[last] >> shift) << shift
+        }
+        Self { words: out }
     }
 
     #[inline(always)]
@@ -31,6 +128,54 @@ impl<const N: usize> PackedBytes<N> {
     pub const fn word(self, _ index: usize) -> u256 {
         self.words[index]
     }
+
+    /// Replaces word `index`, clearing any unused tail bytes if `index` is the
+    /// final partial word.
+    #[inline(always)]
+    pub const fn set_word(mut self, _ index: usize, _ value: u256) {
+        let masked = if N % 32 != 0 && index == word_len(N) - 1 {
+            let shift: u256 = ((32 - N % 32) * 8) as u256
+            (value >> shift) << shift
+        } else {
+            value
+        }
+        self.words[index] = masked
+    }
+
+    /// Replaces word `index` without tail masking. Callers must only use this
+    /// for complete 32-byte words or already-masked final words.
+    #[inline(always)]
+    pub(ingot) const fn set_word_raw(mut self, _ index: usize, _ value: u256) {
+        self.words[index] = value
+    }
+
+    /// Extracts an MSB-first unsigned bitfield of `width` bits (`0..=256`)
+    /// starting at bit `offset`.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub const fn bits(self, offset: usize, width: usize) -> u256 {
+        assert!(width <= 256)
+        assert!(offset <= N * 8 && width <= N * 8 - offset)
+        if width == 0 {
+            return 0
+        }
+        let word_idx = offset / 256
+        let bit_in_word = offset % 256
+        let raw = if bit_in_word + width <= 256 {
+            self.words[word_idx] >> ((256 - bit_in_word - width) as u256)
+        } else {
+            let spill = bit_in_word + width - 256
+            (self.words[word_idx] << (spill as u256))
+                | (self.words[word_idx + 1] >> ((256 - spill) as u256))
+        }
+        let mask: u256 = if width == 256 {
+            !(0 as u256)
+        } else {
+            !(0 as u256) >> ((256 - width) as u256)
+        }
+        raw & mask
+    }
+
     pub const fn from_array(_ bytes: [u8; N]) -> Self {
         var out = ByteWriter<N>::new()
         out.push_array(bytes)
@@ -83,7 +228,7 @@ pub struct ByteWriter<const M: usize> { bytes: PackedBytes<M>, len: usize }
 impl<const M: usize> ByteWriter<M> {
     #[inline(always)]
     pub(ingot) const fn new() -> Self {
-        Self { bytes: PackedBytes<M>::zero(), len: 0 }
+        Self { bytes: PackedBytes<M>::zeroed(), len: 0 }
     }
 
     #[inline(always)]
@@ -205,11 +350,113 @@ impl<const LEN: usize> AsBytes for String<LEN> {
     }
 }
 
+impl AsBytes for bool {
+    const N: usize = 1
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_byte(if self { 1 } else { 0 })
+    }
+}
+
+impl AsBytes for u8 {
+    const N: usize = 1
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_byte(self)
+    }
+}
+
+impl AsBytes for u16 {
+    const N: usize = 2
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_word(self as u256, width: 2)
+    }
+}
+
+impl AsBytes for u32 {
+    const N: usize = 4
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_word(self as u256, width: 4)
+    }
+}
+
+impl AsBytes for u64 {
+    const N: usize = 8
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_word(self as u256, width: 8)
+    }
+}
+
+impl AsBytes for u128 {
+    const N: usize = 16
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_word(self as u256, width: 16)
+    }
+}
+
 impl AsBytes for u256 {
     const N: usize = 32
     #[inline(always)]
     const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
         out.push_word(self, width: 32)
+    }
+}
+
+impl AsBytes for i8 {
+    const N: usize = 1
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        let bits: u8 = self.downcast_truncate()
+        out.push_byte(bits)
+    }
+}
+
+impl AsBytes for i16 {
+    const N: usize = 2
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        let bits: u16 = self.downcast_truncate()
+        out.push_word(bits as u256, width: 2)
+    }
+}
+
+impl AsBytes for i32 {
+    const N: usize = 4
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        let bits: u32 = self.downcast_truncate()
+        out.push_word(bits as u256, width: 4)
+    }
+}
+
+impl AsBytes for i64 {
+    const N: usize = 8
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        let bits: u64 = self.downcast_truncate()
+        out.push_word(bits as u256, width: 8)
+    }
+}
+
+impl AsBytes for i128 {
+    const N: usize = 16
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        let bits: u128 = self.downcast_truncate()
+        out.push_word(bits as u256, width: 16)
+    }
+}
+
+impl AsBytes for i256 {
+    const N: usize = 32
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        let bits: u256 = self.downcast_truncate()
+        out.push_word(bits, width: 32)
     }
 }
 
