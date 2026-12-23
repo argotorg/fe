@@ -4923,9 +4923,8 @@ impl<'db> TyChecker<'db> {
             .extend(lowering_cx.take_const_dependencies());
 
         if let Some((path, deriv_span)) = invisible {
-            let span = span.clone().segment(path.segment_index(self.db)).ident();
-            let ident = path.ident(self.db);
-            let diag = PathResDiag::Invisible(span.into(), ident.unwrap(), deriv_span);
+            let span = span.clone().segment(path.segment_index(self.db));
+            let diag = PathResDiag::invisible_segment(db, path, span, deriv_span);
             self.diags.push(diag.into());
         }
 
@@ -5026,6 +5025,11 @@ impl<'db> TyChecker<'db> {
         cand: ProbedMethod<'db>,
         receiver_ty: TyId<'db>,
     ) -> TyId<'db> {
+        let receiver_ty = if receiver_ty.contains_type_eval(self.db) {
+            self.normalize_ty(receiver_ty)
+        } else {
+            receiver_ty
+        };
         let bound = cand.extract(&mut self.table);
         self.register_effect_provider_args(cand.def, bound.func_ty);
         let snapshot = self.table.snapshot();
@@ -5096,6 +5100,14 @@ impl<'db> TyChecker<'db> {
                 self.effect_provider_keys
                     .extend(inference_keys(self.db, arg));
             }
+        }
+    }
+
+    fn normalize_nominal_receiver(&mut self, ty: TyId<'db>) -> TyId<'db> {
+        if ty.contains_type_eval(self.db) {
+            self.normalize_ty(ty)
+        } else {
+            ty
         }
     }
 
@@ -6142,8 +6154,11 @@ impl<'db> TypedBody<'db> {
             let unlowerable_root = !sub_pats.contains(&pat) && self.pattern_root(pat).is_none();
             let out_of_range_int = match pat_data {
                 Partial::Present(Pat::Lit(Partial::Present(LitKind::Int(int)))) => {
-                    let pat_ty =
-                        crate::analysis::place::projectable_place_ty(db, self.pat_ty(db, pat));
+                    let pat_ty = crate::analysis::place::projectable_place_ty(
+                        db,
+                        body.scope(),
+                        self.pat_ty(db, pat),
+                    );
                     pat_ty.as_prim(db).is_some_and(|prim| {
                         prim.is_integral()
                             && !int_literal_fits_prim(target, prim, int.data(db), false)

@@ -1222,24 +1222,27 @@ impl DiagnosticVoucher for PathResDiag<'_> {
             }
 
             Self::Invisible(prim_span, ident, span) => {
-                let ident = ident.data(db);
+                let subject = ident.map_or_else(
+                    || "computed type".to_owned(),
+                    |id| format!("`{}`", id.data(db)),
+                );
 
                 let mut sub_diagnostics = vec![SubDiagnostic {
                     style: LabelStyle::Primary,
-                    message: format!("`{ident}` is not visible"),
+                    message: format!("{subject} is not visible"),
                     span: prim_span.resolve(db),
                 }];
                 if let Some(span) = span {
                     sub_diagnostics.push(SubDiagnostic {
                         style: LabelStyle::Secondary,
-                        message: format!("`{ident}` is defined here"),
+                        message: format!("{subject} is defined here"),
                         span: span.resolve(db),
                     });
                 }
 
                 CompleteDiagnostic {
                     severity,
-                    message: format!("`{ident}` is not visible"),
+                    message: format!("{subject} is not visible"),
                     sub_diagnostics,
                     notes: vec![],
                     error_code,
@@ -1359,6 +1362,16 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                         let ty = type_.pretty_print(db);
                         let trait_name = trait_.pretty_print(db);
                         format!("<{ty} as {trait_name}>")
+                    }
+                    PathKind::Type(type_) => {
+                        let printed = type_.pretty_print(db);
+                        if matches!(type_.data(db), crate::hir_def::TypeKind::Expr(_, _))
+                            && (printed.starts_with("if ") || printed.starts_with("match "))
+                        {
+                            format!("({printed})")
+                        } else {
+                            printed
+                        }
                     }
                 };
                 let mut labels = vec![SubDiagnostic {

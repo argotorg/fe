@@ -943,3 +943,112 @@ fn tree_sitter_agrees_on_record_initializers_in_conditions() {
     }
     assert_eq!(failures, 0, "\n{}", rows.join("\n"));
 }
+
+#[test]
+fn tree_sitter_agrees_on_computed_type_receivers() {
+    let mut parser = new_parser();
+    for (expr, valid) in [
+        ("(lift()::First)::make()", true),
+        ("((lift(), A))::make()", true),
+        ("([lift()::First; 2])::make()", true),
+        ("(ref *lift())::make()", true),
+        (
+            "((if cond { A } else { B }, match x { _ => A }))::make()",
+            true,
+        ),
+        ("lift<Choice>()::First", true),
+        ("lift<Choice>()<u256>::make()", true),
+        ("(lift<Choice>())::First", true),
+        ("(if cond { A } else { B })::make()", true),
+        ("(match x { _ => A })::make()", true),
+        ("(x + 1)::make()", false),
+        ("(42)::make()", false),
+    ] {
+        let source = format!("fn f() {{ {expr} }}");
+        let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), valid, "compiler: {source}: {errors:?}");
+        let errors = parse_errors(&mut parser, &source);
+        assert_eq!(
+            errors.is_empty(),
+            valid,
+            "tree-sitter: {source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_parses_kind_and_conditional_arguments() {
+    let mut parser = new_parser();
+    for source in [
+        "fn f(_ h: Type<* -> *>) {}",
+        "fn f(_ h: Type<*>) {}",
+        "fn f(_ h: Type<(* -> *) -> * -> *>) {}",
+        "fn f(_ h: Option<*u8>) {}",
+        "type WrappedCond = Leaf<if BIG { u256 } else { u64 }>",
+        "type Wrapped = Leaf<if A && B { u256 } else { u64 }>",
+        "type Wrapped = Leaf<if check(Box<{1}>::FLAG) && B { u256 } else { u64 }>",
+        "type Wrapped = Outer<Leaf<if Box<{1}>::FLAG && B { u256 } else { u64 }>>",
+        "type Wrapped = Outer<Leaf<if Box<if C { u8 } else { u16 }>::FLAG && B { u256 } else { u64 }>>",
+        "type Wrapped = Outer<Leaf<if C { u8 } else if Box<if D { u8 } else { u16 }>::FLAG { u256 } else { u64 }>>",
+        "type Wrapped = Outer<Leaf<if a < b && B { u256 } else { u64 }>>",
+        "type WrappedOr = Leaf<if A || B { u256 } else { u64 }>",
+        "type WrappedLt = Leaf<if A < B { u256 } else { u64 }>",
+        "type WrappedGt = Leaf<if A > B { u256 } else { u64 }>",
+        "type WrappedNested = Leaf<if Box<T>::FLAG { u256 } else if A && B { u128 } else { u64 }>",
+        "type WrappedShift = Leaf<if A << 2 <= B { u256 } else { u64 }>",
+        "type WrappedMatch = Leaf<match X { 0 => u8, _ => u16 }>",
+        "type Nested = Outer<Leaf<match X { 0 => u8, _ => u16 }>>",
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        assert_eq!(
+            root.to_sexp().contains("kind_generic_arg"),
+            source.contains("Type<"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_keeps_comparisons_before_control_flow_bodies() {
+    let mut parser = new_parser();
+    for (source, comparisons) in [
+        ("fn f() { if a < b { } }", 1),
+        ("fn f() { if a < b { }\nif a > b { } }", 2),
+        ("fn f() { match a < b { _ => 0 } }", 1),
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let sexp = root.to_sexp();
+        assert!(!root.has_error(), "{source}: {sexp}");
+        assert_eq!(
+            sexp.matches("binary_expression").count(),
+            comparisons,
+            "{source}: {sexp}"
+        );
+        assert!(!sexp.contains("generic_arg_list"), "{source}: {sexp}");
+    }
+}
+
+#[test]
+fn tree_sitter_parses_computed_pattern_paths() {
+    let mut parser = new_parser();
+    for source in [
+        r#"fn f() {
+    let pick(1)::Pair { a, b } = value
+    match value {
+        (if true { Choice } else { Choice })::One => 1,
+        pick(1)::One => 2,
+        pick(1)::Pair(x, y) => x,
+        Choice::Pair(x, ..) => pick(x),
+        ((x, y), Some(z)) => y,
+        name => name,
+    }
+}"#,
+        include_str!("../../uitest/fixtures/ty_check/const_eval/ctfe_computed_receiver.fe"),
+    ] {
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+}

@@ -88,8 +88,8 @@ use crate::analysis::ty::{
         TyFlags, TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
     ty_error::{
-        WrittenPath, diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags,
-        written_path_diags,
+        WrittenPath, diag_from_invalid_cause, emit_invalid_ty_error, first_invalid_ty_cause,
+        generic_arg_list_diags, written_path_diags,
     },
     unify::UnificationTable,
 };
@@ -1252,6 +1252,18 @@ impl<'db> TyChecker<'db> {
             };
         }
 
+        if prop.ty.contains_type_eval(self.db) {
+            prop.ty = self.normalize_ty(prop.ty);
+            if prop.ty.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, prop.ty, lhs.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+        }
+
         let base_ty = prop.ty.base_ty(self.db);
         if base_ty.is_ty_var(self.db) {
             self.report_type_must_be_known(prop.ty, lhs.span(self.body()).into());
@@ -1698,7 +1710,11 @@ impl<'db> TyChecker<'db> {
                 let Some(name) = field.name(self.db) else {
                     continue;
                 };
-                self.push_diag(PathResDiag::Invisible(span, name, scope.name_span(self.db)));
+                self.push_diag(PathResDiag::Invisible(
+                    span,
+                    Some(name),
+                    scope.name_span(self.db),
+                ));
                 return false;
             }
         }
@@ -1829,6 +1845,19 @@ impl<'db> TyChecker<'db> {
                 self.check_expr(rhs_expr, key_ty);
                 self.env.record_place_entry(expr);
                 return ExprProp::new(output_ty, lhs.is_mut);
+            }
+        }
+
+        let mut lhs = lhs;
+        if lhs.ty.contains_type_eval(self.db) {
+            lhs.ty = self.normalize_ty(lhs.ty);
+            if lhs.ty.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, lhs.ty, lhs_expr.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
             }
         }
 
@@ -2248,7 +2277,18 @@ impl<'db> TyChecker<'db> {
     ) -> ExprProp<'db> {
         let call_span = expr.span(self.body()).into_call_expr();
         let callee_span: DynLazySpan<'db> = callee.span(self.body()).into();
-        let callee_ty = callee_prop.ty;
+        let callee_ty = if callee_prop.ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(callee_prop.ty);
+            if normalized.has_invalid(self.db) {
+                if let Some(diag) = emit_invalid_ty_error(self.db, normalized, callee_span) {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+            normalized
+        } else {
+            callee_prop.ty
+        };
         let canonical = Canonicalized::new(self.db, callee_ty);
         let candidate = match select_callable_value_method(
             self.db,
@@ -4429,6 +4469,19 @@ impl<'db> TyChecker<'db> {
         // have as inherent methods is typed by the signature they share. The
         // context decides the type, else the default.
         let mut selected_receiver_ty = receiver_prop.ty;
+        if selected_receiver_ty.contains_type_eval(self.db) {
+            selected_receiver_ty = self.normalize_ty(selected_receiver_ty);
+            if selected_receiver_ty.has_invalid(self.db) {
+                if let Some(diag) = emit_invalid_ty_error(
+                    self.db,
+                    selected_receiver_ty,
+                    receiver.span(self.body()).into(),
+                ) {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+        }
         let mut literal_trait = None;
         let mut args_typed = false;
         let method_span: DynLazySpan<'db> = call_span.clone().method_name().into();
@@ -5186,6 +5239,17 @@ impl<'db> TyChecker<'db> {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::FunctionItem);
                         ExprProp::new(self.instantiate_to_term(ctor_ty), true)
+                    } else if ty.has_invalid(self.db) {
+                        // Guards already-invalid instantiations in value position so they
+                        // report their const-eval fault instead of a spurious `NotValue`.
+                        if first_invalid_ty_cause(self.db, ty)
+                            .is_some_and(|cause| cause.const_eval_fault().is_some())
+                            && let Some(diag) =
+                                emit_invalid_ty_error(self.db, ty, path_expr_span.clone().into())
+                        {
+                            self.push_diag(diag);
+                        }
+                        ExprProp::invalid(self.db)
                     } else {
                         let diag = if ty.is_struct(self.db) {
                             let record_like = RecordLike::from_ty(ty);
@@ -5537,7 +5601,14 @@ impl<'db> TyChecker<'db> {
         };
 
         match reso {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+            PathRes::Ty(original) | PathRes::TyAlias(_, original, _) => {
+                let ty = self.normalize_nominal_receiver(original);
+                if ty.has_invalid(self.db) && original.contains_type_eval(self.db) {
+                    if let Some(diag) = emit_invalid_ty_error(self.db, ty, span.path().into()) {
+                        self.push_diag(diag);
+                    }
+                    return ExprProp::invalid(self.db);
+                }
                 // Use the expected type to constrain the record's generic args
                 // before checking fields.
                 let snapshot = self.snapshot_state();
@@ -5688,7 +5759,9 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
-        if let Some(resolved_field) = resolve_place_field(self.db, lhs_place_ty, *field) {
+        if let Some(resolved_field) =
+            resolve_place_field(self.db, self.env.scope(), lhs_place_ty, *field)
+        {
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
             // An access part of a product parameter is as writable as its
             // access.
@@ -5721,7 +5794,7 @@ impl<'db> TyChecker<'db> {
                             // Check the visibility of the field.
                             let diag = PathResDiag::Invisible(
                                 expr.span(self.body()).into_field_expr().accessor().into(),
-                                label,
+                                Some(label),
                                 scope.name_span(self.db),
                             );
 
@@ -6194,6 +6267,21 @@ impl<'db> TyChecker<'db> {
             return unit;
         }
 
+        let lhs_place_ty = if lhs_place_ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(lhs_place_ty);
+            if normalized.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, normalized, lhs.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return unit;
+            }
+            normalized
+        } else {
+            lhs_place_ty
+        };
+
         // `x op= y` on an integer or `bool` writes the built-in operation's
         // result back.
         let bin_op = BinOp::Arith(*op);
@@ -6239,6 +6327,21 @@ impl<'db> TyChecker<'db> {
         op: &dyn TraitOps,
         rhs_expr: Option<ExprId>,
     ) -> ExprProp<'db> {
+        let lhs_ty = if lhs_ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(lhs_ty);
+            if normalized.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, normalized, expr.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+            normalized
+        } else {
+            lhs_ty
+        };
+
         let Some(trait_def) =
             resolve_core_trait(self.db, self.env.scope(), &op.trait_path_segments())
         else {
@@ -6409,8 +6512,7 @@ impl<'db> TyChecker<'db> {
                 }
             }
         } else {
-            let selected_lhs_ty = lhs_ty;
-            let c_lhs_ty = Canonicalized::new(self.db, selected_lhs_ty);
+            let c_lhs_ty = Canonicalized::new(self.db, lhs_ty);
             let method_candidate = select_method_candidate(
                 self.db,
                 &c_lhs_ty,
@@ -6435,8 +6537,7 @@ impl<'db> TyChecker<'db> {
                         });
                     }
 
-                    let func_ty =
-                        self.instantiate_trait_method_to_term(cand.method, selected_lhs_ty, inst);
+                    let func_ty = self.instantiate_trait_method_to_term(cand.method, lhs_ty, inst);
                     (func_ty, inst)
                 }
                 Err(MethodSelectionError::AmbiguousTraitMethod(_)) => {
@@ -6824,7 +6925,7 @@ pub(super) fn body_diag_from_method_selection_err<'db>(
         }
 
         MethodSelectionError::InvisibleInherentMethod(func) => {
-            PathResDiag::Invisible(method.span, method.data, func.name_span().into()).into()
+            PathResDiag::Invisible(method.span, Some(method.data), func.name_span().into()).into()
         }
 
         MethodSelectionError::InvisibleTraitMethod(traits) => BodyDiag::InvisibleAmbiguousTrait {

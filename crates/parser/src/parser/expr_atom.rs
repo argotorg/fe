@@ -67,6 +67,9 @@ pub(super) fn parse_expr_atom<S: TokenStream>(
             }
         }
         Some(LBrace) => parser.parse_cp(BlockExprScope::default(), None),
+        Some(LParen) if path::is_paren_type_path(parser) => {
+            parser.parse_cp(PathExprScope::new(allow_record_init), None)
+        }
         Some(LParen) => parser.parse_cp(ParenScope::default(), None),
         Some(LBracket) => parser.parse_cp(ArrayScope::default(), None),
         Some(kind) if lit::is_lit(kind) => Ok(parser
@@ -382,7 +385,7 @@ impl super::Parse for PathExprScope {
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.or_recover(|p| {
-            p.parse(path::PathScope::new(true)).map_err(|_| {
+            p.parse(path::PathScope::new(true, false)).map_err(|_| {
                 crate::ParseError::Msg(
                     "expected an expression".into(),
                     TextRange::empty(p.end_of_prev_token),

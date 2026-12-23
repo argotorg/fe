@@ -1497,7 +1497,15 @@ fn expression_const_bodies<'db>(
                 }
             }
             Expr::MethodCall(receiver, Partial::Present(name), _, _) => {
-                let receiver_ty = typed.expr_ty(db, *receiver);
+                let mut receiver_ty = typed.expr_ty(db, *receiver);
+                if receiver_ty.contains_type_eval(db) {
+                    receiver_ty = crate::analysis::ty::normalize::normalize_ty(
+                        db,
+                        receiver_ty,
+                        body.scope(),
+                        typed.assumptions(),
+                    );
+                }
                 if receiver_ty.has_invalid(db) {
                     return None;
                 }
@@ -2375,7 +2383,10 @@ fn collect_written<'db>(
                 for segment in
                     std::iter::successors(Some(path), |path| path.parent(db)).filter(|segment| {
                         segment.parent(db).is_some_and(|parent| {
-                            matches!(parent.kind(db), PathKind::QualifiedType { .. })
+                            matches!(
+                                parent.kind(db),
+                                PathKind::QualifiedType { .. } | PathKind::Type(_)
+                            )
                         })
                     })
                 {

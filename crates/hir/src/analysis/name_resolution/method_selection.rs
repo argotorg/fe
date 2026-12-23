@@ -264,12 +264,10 @@ struct CandidateAssembler<'db, 'a> {
     candidates: AssembledCandidates<'db>,
 }
 
-fn receiver_is_ty_param_like<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
-    let receiver_ty = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
-    matches!(
-        receiver_ty.base_ty(db).data(db),
-        TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_)
-    )
+fn receiver_base<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+    ty.as_capability(db)
+        .map_or(ty, |(_, inner)| inner)
+        .base_ty(db)
 }
 
 impl<'db, 'a> CandidateAssembler<'db, 'a> {
@@ -308,34 +306,6 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
         // are the ones a candidate's check seeds its table with.
         for inst in callable_insts(self.db, self.receiver.canonical().value()) {
             self.insert_assumption_trait_method_cand(inst);
-        }
-
-        // When the receiver is a type parameter (e.g. `D` in `fn f<D: Trait>(d: D)`),
-        // we don't know its concrete type yet, so probing impls would pull in many
-        // unrelated candidates and frequently lead to spurious ambiguity.
-        //
-        // In that case, rely on in-scope bounds (`assumptions`) to provide method
-        // candidates.
-        let receiver_is_ty_param = receiver_is_ty_param_like(self.db, self.receiver.original());
-
-        if !receiver_is_ty_param {
-            let search_ingots = [
-                Some(scope_ingot),
-                self.receiver
-                    .original()
-                    .ingot(self.db)
-                    .filter(|&ingot| ingot != scope_ingot),
-            ];
-            for ingot in search_ingots.into_iter().flatten() {
-                let implementors = if let TraitFilter::Trait(trait_def) = self.filter {
-                    impls_for_trait_and_ty(self.db, ingot, trait_def, self.receiver.canonical())
-                } else {
-                    impls_for_ty(self.db, ingot, self.receiver.canonical())
-                };
-                for &imp in implementors {
-                    self.insert_impl_trait_method_cand(imp);
-                }
-            }
         }
 
         self.receiver.with_materialized(self.db, |cx| {
@@ -470,6 +440,31 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                 }
             }
         });
+
+        // Abstract receivers rely on bounds. For a neutral computation, fall
+        // back to proven impls only when no bound supplies this method.
+        match receiver_base(self.db, self.receiver.original()).data(self.db) {
+            TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_) => return,
+            TyData::TypeEval(_) if !self.candidates.traits.is_empty() => return,
+            _ => {}
+        }
+        let search_ingots = [
+            Some(scope_ingot),
+            self.receiver
+                .original()
+                .ingot(self.db)
+                .filter(|&ingot| ingot != scope_ingot),
+        ];
+        for ingot in search_ingots.into_iter().flatten() {
+            let implementors = if let TraitFilter::Trait(trait_def) = self.filter {
+                impls_for_trait_and_ty(self.db, ingot, trait_def, self.receiver.canonical())
+            } else {
+                impls_for_ty(self.db, ingot, self.receiver.canonical())
+            };
+            for &imp in implementors {
+                self.insert_impl_trait_method_cand(imp);
+            }
+        }
     }
 
     fn allow_trait(&self, trait_def: Trait<'db>) -> bool {
@@ -807,6 +802,20 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         &self,
         checked: Vec<(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)>,
     ) -> Vec<(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)> {
+        // A neutral computation cannot be refined to satisfy an impl.
+        // Drop speculative impls before visibility and ambiguity checks.
+        if matches!(
+            receiver_base(self.db, self.receiver.original()).data(self.db),
+            TyData::TypeEval(_)
+        ) {
+            return checked
+                .into_iter()
+                .filter(|(cand, check)| {
+                    matches!(cand, AssembledTraitMethodCand::Assumption { .. })
+                        || matches!(check, TraitCandidateCheck::Confirmed(_))
+                })
+                .collect();
+        }
         if checked.len() <= 1 || self.receiver.original().has_var(self.db) {
             return checked;
         }

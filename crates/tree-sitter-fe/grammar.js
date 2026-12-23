@@ -55,6 +55,20 @@ module.exports = grammar({
   ],
 
   conflicts: $ => [
+    // Keep tuple and constructor patterns viable until a following ::
+    // distinguishes a computed receiver from a completed pattern.
+    [$.tuple_type, $.tuple_pattern],
+    [$.path_type, $._pattern_path],
+    [$.path_type, $._pattern_path, $._path],
+    [$._type, $._pattern_path],
+    [$._pattern_path, $._path],
+    [$.path_type, $._expression, $._condition_atom_no_let, $._path],
+    [$.path_type, $._expression],
+    [$.path_type, $._expression, $._path],
+    [$.path_type, $._path],
+    [$.call_type],
+    [$._type, $.call_type],
+    [$._type, $._expression],
     [$._expression, $._condition_atom_no_let, $._path],
     [$._expression, $._condition_atom_no_let, $._path, $.path_segment],
     [$.where_clause],
@@ -65,11 +79,15 @@ module.exports = grammar({
     [$.tuple_type, $.tuple_expression],
     // Self type vs self path segment vs expression
     [$.self_type, $.path_segment],
+    [$.self_type, $._path, $.path_segment],
     [$.self_type, $._expression, $.path_segment],
     // `Fn(..)` callable shape vs a path in a where-clause bound
     [$.fn_shape, $.path_segment],
+    [$.fn_shape, $._path, $.path_segment],
+    // Parenthesized Constraint can begin a kind or a type path.
+    [$._kind_expression, $.path_segment],
     // `Step<ref> = ..` vs a generic type argument `Step<T>`, until the `=`
-    [$.assoc_type_generic_arg, $.path_segment],
+    [$.assoc_type_generic_arg, $._path, $.path_segment],
     // recv arm pattern
     [$.recv_arm_pattern],
     // _condition variants use the same terminals as expressions.
@@ -668,7 +686,10 @@ module.exports = grammar({
       '>',
     ),
 
+    kind_generic_arg: $ => $.kind_bound,
+
     _generic_arg: $ => choice(
+      $.kind_generic_arg,
       $.assoc_type_generic_arg,
       $.mode_generic_arg,
       $.infer_generic_arg,
@@ -718,6 +739,9 @@ module.exports = grammar({
 
     _type: $ => choice(
       $.path_type,
+      $.call_type,
+      $.if_expression,
+      $.match_expression,
       $.trait_family_type,
       $.tuple_type,
       $.array_type,
@@ -746,10 +770,10 @@ module.exports = grammar({
       repeat1(seq('::', field('name', $._contextual_identifier))),
     )),
 
-    path_type: $ => prec.right(PREC.PATH + 5, seq(
-      $.path,
-      optional($.generic_arg_list),
-    )),
+    path_type: $ => choice(
+      prec.right(PREC.PATH + 5, seq($.path, optional($.generic_arg_list))),
+      seq($.scoped_path, optional($.generic_arg_list)),
+    ),
 
     tuple_type: $ => seq(
       '(',
@@ -766,7 +790,7 @@ module.exports = grammar({
     ),
 
     pointer_type: $ => seq(
-      '*',
+      choice('*', '**'),
       $._type,
     ),
 
@@ -1026,9 +1050,10 @@ module.exports = grammar({
       ']',
     )),
 
-    // scoped_path: used in both expression and type contexts
+    // scoped_path: used in expressions, types, and patterns
     // Left side uses _path for recursive qualification.
-    // Also supports generic args on intermediate segments: Foo<T>::method
+    // Also supports generic args on intermediate segments: Foo<T>::method,
+    // and computed type roots: rpow(Pair, 3)::fft, (if cond { A } else { B })::new
     scoped_path: $ => choice(
       prec(1, seq(
         field('path', $._path),
@@ -1042,17 +1067,40 @@ module.exports = grammar({
         '::',
         field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
       )),
+      // Computed call path root: rpow(Pair, 3)::fft, rpow(Pair, 1)<u256>::make
+      prec(1, seq(
+        field('path', $._path),
+        optional(field('callee_type_arguments', $.generic_arg_list)),
+        field('arguments', $.call_arg_list),
+        optional(field('type_arguments', $.generic_arg_list)),
+        '::',
+        field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
+      )),
+      // Parenthesized computed type root: (if cond { A } else { B })::new
+      prec(1, seq(
+        field('path', $.paren_type_root),
+        '::',
+        field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
+      )),
     ),
 
-    record_expression: $ => prec.dynamic(-1, seq(
-      field('type', $.path),
+    paren_type_root: $ => seq('(', $._type, ')'),
+
+    call_type: $ => seq(
+      choice($.path_type, $.qualified_path_type),
+      $.call_arg_list,
+      optional($.generic_arg_list),
+    ),
+
+    record_expression: $ => prec.dynamic(-1, prec(-1, seq(
+      field('type', choice($.path, $.scoped_path)),
       optional(field('type_arguments', $.generic_arg_list)),
       choice(
         $._record_brace,
         seq($._record_brace_misplaced, '}'),
       ),
       field('body', $.record_field_list),
-    )),
+    ))),
 
     record_field_list: $ => seq(
       '{',
@@ -1472,7 +1520,12 @@ module.exports = grammar({
 
     // A pattern's path starts as any path does, a qualified type included:
     // `<T as Trait>::Out { x }`.
-    _pattern_path: $ => choice($.path, $.qualified_path_type),
+    _pattern_path: $ => choice(
+      // Match path_type precedence so ((a, b), _) can still reduce as a pattern.
+      prec(PREC.PATH + 5, $.path),
+      $.scoped_path,
+      prec.left($.qualified_path_type),
+    ),
 
     path_tuple_pattern: $ => prec(2, seq(
       $._pattern_path,

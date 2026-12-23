@@ -113,7 +113,7 @@ impl<'db> UnsafeChecker<'db, '_> {
             Partial::Present(Expr::Field(base, Partial::Present(field))) => {
                 let base_ty = self.typed_body.expr_ty(self.db, *base);
                 if self.is_state_pointer(base_ty)
-                    && resolve_place_field(self.db, base_ty, *field)
+                    && resolve_place_field(self.db, self.body.scope(), base_ty, *field)
                         .is_some_and(|resolved| resolved.implicit_deref_ty.is_some())
                 {
                     Some(expr)
@@ -197,6 +197,7 @@ impl<'db> UnsafeChecker<'db, '_> {
                 if let FieldIndex::Ident(name) = field
                     && let Some(resolved) = resolve_place_field(
                         self.db,
+                        self.body.scope(),
                         self.typed_body.expr_ty(self.db, *base),
                         *field,
                     )
@@ -483,7 +484,7 @@ impl<'db> UnsafeChecker<'db, '_> {
                 self.check_expr(*inner);
                 let inner_ty = self.typed_body.expr_ty(self.db, *inner);
                 if let Some(field) = field.to_opt()
-                    && resolve_place_field(self.db, inner_ty, field)
+                    && resolve_place_field(self.db, self.body.scope(), inner_ty, field)
                         .is_some_and(|resolved| resolved.implicit_deref_ty.is_some())
                 {
                     self.report_deref(expr);

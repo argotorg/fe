@@ -3013,6 +3013,16 @@ pub(crate) fn unify_inherent_impl_receiver<'db>(
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
 ) -> Option<Vec<TyId<'db>>> {
+    let receiver_ty = if receiver_ty.contains_type_eval(db) {
+        crate::analysis::ty::normalize::normalize_ty(
+            db,
+            receiver_ty,
+            impl_.scope(),
+            PredicateListId::empty_list(db),
+        )
+    } else {
+        receiver_ty
+    };
     let impl_ty = impl_.admissible_inherent_impl_ty(db)?;
     let mut bound: Vec<TyId<'db>> = collect_generic_params(db, impl_.into()).params(db).to_vec();
     bound.push(impl_ty);

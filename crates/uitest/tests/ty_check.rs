@@ -852,3 +852,23 @@ fn check(_ x: own Out) -> Wrap<u16> { x }
     let errors = diagnostics(&mut DriverDataBase::default(), path, &valid);
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn private_computed_receiver() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/private_computed_receiver.fe");
+    for root in ["vault::choose()", "(vault::choose())"] {
+        let source = format!(
+            "mod vault {{
+    struct Private {{}}
+    pub const fn choose() -> Type {{ Private }}
+}}
+
+fn test_private() {{
+    {root}::missing()
+}}"
+        );
+        let diags = diagnostics(&mut DriverDataBase::default(), path, &source);
+        let label = format!("{} computed type is not visible", "^".repeat(root.len()));
+        assert!(diags.contains(&label), "{diags}");
+    }
+}

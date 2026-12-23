@@ -1160,6 +1160,20 @@ impl ToDoc for ast::PathSegment {
             let mut doc = if let Some(kind) = self.kind() {
                 match kind {
                     ast::PathSegmentKind::QualifiedType(q) => q.to_doc(ctx),
+                    ast::PathSegmentKind::Type(ty) => {
+                        let has_parens = self
+                            .syntax()
+                            .children_with_tokens()
+                            .any(|child| child.kind() == SyntaxKind::LParen);
+                        if has_parens {
+                            alloc
+                                .text("(")
+                                .append(ty.to_doc(ctx))
+                                .append(alloc.text(")"))
+                        } else {
+                            ty.to_doc(ctx)
+                        }
+                    }
                     _ => self
                         .ident()
                         .map_or_else(|| alloc.nil(), |ident| alloc.text(ctx.token(&ident))),
@@ -1184,6 +1198,9 @@ impl ToDoc for ast::PathSegment {
                 if let Some(qualified) = ast::QualifiedType::cast(node.clone()) {
                     return Some(TokenPiece::new(qualified.to_doc(ctx)));
                 }
+                if let Some(ty) = ast::Type::cast(node.clone()) {
+                    return Some(TokenPiece::new(ty.to_doc(ctx)));
+                }
                 ast::GenericArgList::cast(node).map(|args| TokenPiece::new(args.to_doc(ctx)))
             },
             |token| match token.kind() {
@@ -1191,7 +1208,9 @@ impl ToDoc for ast::PathSegment {
                 | SyntaxKind::SuperKw
                 | SyntaxKind::SelfKw
                 | SyntaxKind::SelfTypeKw
-                | SyntaxKind::IngotKw => Some(TokenPiece::new(alloc.text(ctx.token(&token)))),
+                | SyntaxKind::IngotKw
+                | SyntaxKind::LParen
+                | SyntaxKind::RParen => Some(TokenPiece::new(alloc.text(ctx.token(&token)))),
                 _ => None,
             },
         )

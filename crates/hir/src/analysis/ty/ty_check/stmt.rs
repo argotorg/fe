@@ -570,10 +570,24 @@ impl<'db> TyChecker<'db> {
         base: (ExprId, TyId<'db>),
         mutates: bool,
     ) -> Option<ForLoopPlan<'db>> {
-        let (expr, ty) = base;
+        let (expr, mut ty) = base;
+        if ty.contains_type_eval(self.db) {
+            ty = self.normalize_ty(ty);
+            if ty.has_invalid(self.db) {
+                if let Some(diag) = crate::analysis::ty::ty_error::emit_invalid_ty_error(
+                    self.db,
+                    ty,
+                    expr.span(self.body()).into(),
+                ) {
+                    self.push_diag(diag);
+                }
+                return None;
+            }
+        }
         if ty.has_invalid(self.db) {
             return None;
         }
+        let base = (expr, ty);
         if ty.is_never(self.db) || ty.base_ty(self.db).is_ty_var(self.db) {
             self.push_diag(BodyDiag::TypeMustBeKnown(expr.span(self.body()).into()));
             return None;
@@ -790,6 +804,15 @@ impl<'db> TyChecker<'db> {
         method: &str,
         base_ty: Option<TyId<'db>>,
     ) -> Option<TraitInstId<'db>> {
+        let receiver_ty = if receiver_ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(receiver_ty);
+            if normalized.has_invalid(self.db) {
+                return None;
+            }
+            normalized
+        } else {
+            receiver_ty
+        };
         let canonical = Canonicalized::new(self.db, receiver_ty);
         let (cand, confirm) = match select_method_candidate(
             self.db,

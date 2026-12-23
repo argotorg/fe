@@ -13,7 +13,7 @@ use super::body::SmirLowerCtxt;
 
 impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     pub(super) fn projectable_place_ty(&self, ty: TyId<'db>) -> TyId<'db> {
-        projectable_place_ty(self.db, ty)
+        projectable_place_ty(self.db, self.body.scope(), ty)
     }
 
     pub(super) fn lower_place(&mut self, expr: ExprId) -> SPlace<'db> {

@@ -1980,6 +1980,12 @@ where
                 |ctxt| visitor.visit_trait_ref(ctxt, trait_),
             );
         }
+        PathKind::Type(type_) => {
+            ctxt.with_new_ctxt(
+                |span| span.segment(idx).ty(),
+                |ctxt| visitor.visit_ty(ctxt, type_),
+            );
+        }
     }
     let generic_args = path.generic_args(ctxt.db);
     ctxt.with_new_ctxt(

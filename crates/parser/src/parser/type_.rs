@@ -5,7 +5,7 @@ use super::{
     expr::{parse_const_generic_expr, parse_expr},
     param::{CallArgListScope, GenericArgListScope, TraitRefScope},
     parse_list,
-    path::{PathScope, is_path_segment},
+    path::{PathScope, is_paren_type_path, is_path_segment},
     token_stream::TokenStream,
 };
 use crate::{ExpectedKind, ParseError, SyntaxKind};
@@ -21,6 +21,9 @@ pub fn parse_type<S: TokenStream>(
         Some(
             SyntaxKind::MutKw | SyntaxKind::MaybeMutKw | SyntaxKind::RefKw | SyntaxKind::OwnKw,
         ) => parser.parse_cp(ModeTypeScope::new(false), checkpoint),
+        Some(SyntaxKind::LParen) if is_paren_type_path(parser) => {
+            parser.parse_cp(PathTypeScope::default(), checkpoint)
+        }
         Some(SyntaxKind::LParen) => parser.parse_cp(TupleTypeScope::default(), checkpoint),
         Some(SyntaxKind::LBracket) => parser.parse_cp(ArrayTypeScope::default(), checkpoint),
         Some(SyntaxKind::TraitKw) => parser.parse_cp(TraitFamilyTypeScope::default(), checkpoint),
@@ -138,14 +141,15 @@ impl super::Parse for ModeTypeScope {
     }
 }
 
-define_scope!(pub(crate) PathTypeScope , PathType);
+define_scope!(pub(crate) PathTypeScope { no_computed_root: bool }, PathType);
 impl super::Parse for PathTypeScope {
     type Error = Recovery<ErrProof>;
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
 
+        let path_scope = PathScope::new(false, self.no_computed_root);
         parser.or_recover(|p| {
-            p.parse(PathScope::default()).map_err(|_| {
+            p.parse(path_scope).map_err(|_| {
                 ParseError::expected(&[SyntaxKind::PathType], None, p.end_of_prev_token)
             })
         })?;
@@ -157,7 +161,7 @@ impl super::Parse for PathTypeScope {
     }
 }
 
-define_scope!(CallTypeScope, CallType);
+define_scope!(pub(crate) CallTypeScope, CallType);
 impl super::Parse for CallTypeScope {
     type Error = Recovery<ErrProof>;
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {

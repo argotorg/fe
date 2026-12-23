@@ -113,7 +113,8 @@ impl<'tc, 'db, 'a> RecordInitChecker<'tc, 'db, 'a> {
         if is_scope_visible_from(self.tc.db, field_scope, self.tc.env.scope()) {
             Ok(ty)
         } else {
-            let diag = PathResDiag::Invisible(field_span, label, field_scope.name_span(self.tc.db));
+            let diag =
+                PathResDiag::Invisible(field_span, Some(label), field_scope.name_span(self.tc.db));
 
             self.invalid_field_given = true;
             Err(diag.into())

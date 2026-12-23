@@ -516,12 +516,33 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
         int bracket_depth = 0;
         int brace_depth = 0;
         bool is_generic = false;
-        // Track last non-whitespace char at top level (all depths 0) to
-        // distinguish `Foo<T, {expr}>` ('{' after ',') from `if x < y {` ('{' after identifier).
+        // Only keywords seen after this '<' can introduce a type body.
+        // In 'if a < b {' the scanner starts at '<' and never sees 'if'.
+        // A conditional in a generic argument can nest inside another header.
+        int32_t pending_angles[64];
+        int pending_len = 0;
         int32_t last_top_char = '<';  // Starts as '<' since we just consumed it.
 
         while (!lexer->eof(lexer)) {
           int32_t c = lexer->lookahead;
+
+          bool at_top = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
+          if (at_top && (c == 'i' || c == 'm' || c == 'e') &&
+              (last_top_char == '<' || last_top_char == ',' || last_top_char == '}')) {
+            const char *keyword = c == 'i' ? "if" : c == 'm' ? "match" : "else";
+            while (*keyword && lexer->lookahead == *keyword) {
+              advance(lexer);
+              keyword++;
+            }
+            int32_t next = lexer->lookahead;
+            if (!*keyword && next != '_' && !(next >= '0' && next <= '9') &&
+                !(next >= 'a' && next <= 'z') && !(next >= 'A' && next <= 'Z')) {
+              if (pending_len == 64) goto not_generic;
+              pending_angles[pending_len++] = angle_depth;
+            }
+            last_top_char = c;
+            continue;
+          }
 
           switch (c) {
             case '(':
@@ -543,19 +564,25 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               advance(lexer);
               continue;
             case '{':
-              // At top level (brace_depth 0), '{' is only valid in generics
-              // when it starts a const-generic block expression, i.e. after
-              // '<' or ','.  If it follows an identifier/)/] it's a block body
-              // (e.g. `if x < y { ... }`).
-              if (brace_depth == 0 && last_top_char != '<' && last_top_char != ',') {
-                goto not_generic;
+              if (at_top) {
+                if (last_top_char == '<' || last_top_char == ',') {
+                  // A const generic argument can occur inside a conditional
+                  // header, as in `if Box<{1}>::FLAG && B { ... }`.
+                } else if (pending_len > 0) {
+                  // Discard unmatched '<' comparisons from the condition.
+                  angle_depth = pending_angles[--pending_len];
+                } else {
+                  goto not_generic;
+                }
               }
               brace_depth++;
               advance(lexer);
               continue;
             case '}':
               if (brace_depth == 0) goto not_generic;
-              brace_depth--;
+              if (--brace_depth == 0 && paren_depth == 0 && bracket_depth == 0) {
+                last_top_char = '}';
+              }
               advance(lexer);
               continue;
             case ';':
@@ -566,15 +593,11 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '|':
               advance(lexer);
-              // || at top level is a boolean operator -- can't be in generics
-              if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
-                  lexer->lookahead == '|') goto not_generic;
+              if (pending_len == 0 && at_top && lexer->lookahead == '|') goto not_generic;
               continue;
             case '&':
               advance(lexer);
-              // && at top level is a boolean operator -- can't be in generics
-              if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
-                  lexer->lookahead == '&') goto not_generic;
+              if (pending_len == 0 && at_top && lexer->lookahead == '&') goto not_generic;
               continue;
             case '=':
               advance(lexer);
@@ -585,16 +608,14 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '.':
               advance(lexer);
-              // .. at top level is a range operator -- can't be in generics
-              if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
-                  lexer->lookahead == '.') goto not_generic;
+              if (pending_len == 0 && at_top && lexer->lookahead == '.') goto not_generic;
               continue;
             case '<':
               if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) {
                 angle_depth++;
                 last_top_char = '<';
                 advance(lexer);
-                if (lexer->lookahead == '<') goto not_generic;
+                if (pending_len == 0 && lexer->lookahead == '<') goto not_generic;
               } else {
                 advance(lexer);
               }
@@ -607,6 +628,11 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '>':
               if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) {
+                // A comparison cannot close the generic enclosing the header.
+                if (pending_len > 0 && angle_depth <= pending_angles[pending_len - 1]) {
+                  advance(lexer);
+                  continue;
+                }
                 angle_depth--;
                 if (angle_depth == 0) {
                   // In an expression both are valid, so apply the compiler's

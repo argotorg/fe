@@ -22,6 +22,25 @@ mod tests {
     }
 
     #[test]
+    fn trait_qualified_call_types() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        for source in [
+            "fn f(_ x: <S as Make>::choose(0)) {}",
+            "fn g() { (<S as Make>::choose(0))::new() }",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let parsed = root.to_sexp();
+            assert!(!root.has_error(), "{source}: {parsed}");
+            assert!(
+                parsed.contains("(call_type (qualified_path_type "),
+                "{source}: {parsed}"
+            );
+        }
+    }
+
+    #[test]
     fn callable_family_arguments_in_expression_paths() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();
@@ -109,6 +128,29 @@ fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn computed_type_path_roots() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&super::LANGUAGE.into())
+            .expect("Error loading Fe parser");
+        for source in [
+            "fn f() -> u32 { rpow(Pair, 3)::fft(5) }",
+            "fn g() -> Pair<u256> { rpow(Pair, 1)<u256>::make(1, 2) }",
+            "fn h() -> u32 { (if cond { A } else { B })::new() }",
+            "fn item() -> Choice { pick(1)::Item { value: 1 } }",
+            "fn check() { if pick(1)::FLAG { run() } }",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            assert!(
+                !root.has_error(),
+                "tree-sitter-fe failed to parse `{source}`:\n{}",
+                root.to_sexp()
+            );
+        }
     }
 
     #[test]

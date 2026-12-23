@@ -29,7 +29,11 @@ pub enum PathResDiag<'db> {
     },
 
     /// The resolved name is not visible.
-    Invisible(DynLazySpan<'db>, IdentId<'db>, Option<DynLazySpan<'db>>),
+    Invisible(
+        DynLazySpan<'db>,
+        Option<IdentId<'db>>,
+        Option<DynLazySpan<'db>>,
+    ),
 
     /// The resolved name is ambiguous.
     Ambiguous(
@@ -110,6 +114,21 @@ pub enum PathResDiag<'db> {
 }
 
 impl<'db> PathResDiag<'db> {
+    pub(crate) fn invisible_segment(
+        db: &'db dyn HirAnalysisDb,
+        path: PathId<'db>,
+        span: crate::span::path::LazyPathSegmentSpan<'db>,
+        definition: Option<DynLazySpan<'db>>,
+    ) -> Self {
+        let ident = path.ident(db).to_opt();
+        let primary = if ident.is_some() {
+            span.ident()
+        } else {
+            span.into_atom()
+        };
+        Self::Invisible(primary.into(), ident, definition)
+    }
+
     /// Returns the top-level module where the diagnostic is located.
     pub fn top_mod(&self, db: &'db dyn HirAnalysisDb) -> TopLevelMod<'db> {
         match self {

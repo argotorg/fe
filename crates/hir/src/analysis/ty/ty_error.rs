@@ -95,9 +95,8 @@ fn invisible_segment_diag<'db>(
     path_span: &LazyPathSpan<'db>,
 ) -> Option<TyDiagCollection<'db>> {
     let (p, deriv_span) = invisible?;
-    let ident = p.ident(db).to_opt()?;
-    let span = path_span.clone().segment(p.segment_index(db)).ident();
-    Some(PathResDiag::Invisible(span.into(), ident, deriv_span).into())
+    let span = path_span.clone().segment(p.segment_index(db));
+    Some(PathResDiag::invisible_segment(db, p, span, deriv_span).into())
 }
 
 fn expected_trait_diag<'db>(
@@ -687,6 +686,10 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 &mut VisitorCtxt::new(db, scope, span.trait_qualifier()),
                 trait_,
             );
+        }
+        if let PathKind::Type(type_) = path.kind(db) {
+            let span = path_span.clone().segment(path.segment_index(db)).ty();
+            self.visit_ty(&mut VisitorCtxt::new(db, scope, span), type_);
         }
         for (arg, span) in path_generic_args(db, path, path_span) {
             if family_ancestor && matches!(arg, GenericArg::AssocType(_)) {
