@@ -2,7 +2,7 @@
 source: crates/fe/tests/packed_string_abi.rs
 expression: report
 ---
-runtime bytes: 303
+runtime bytes: 295
 name() gas: 543
 symbol() gas: 565
 empty() gas: 528
