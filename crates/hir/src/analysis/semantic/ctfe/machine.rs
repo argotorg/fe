@@ -3551,12 +3551,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .into());
         }
         self.validate_type_kind(*kind_ty, origin)?;
-        let type_name = match ty.adt_ref(self.db) {
-            Some(adt_ref) => adt_ref.name(self.db).map_or_else(
-                || ty.pretty_print(self.db).to_string(),
-                |n| n.data(self.db).to_string(),
-            ),
-            None => ty.pretty_print(self.db).to_string(),
+        let type_name = if let Some(name) = ty.adt_ref(self.db).and_then(|adt| adt.name(self.db)) {
+            name.data(self.db).to_string()
+        } else {
+            let max_len =
+                crate::analysis::semantic::consts::fixed_string_capacity_bytes(self.db, *name_ty)
+                    .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "expected fixed string for reflected name".into(),
+                })?;
+            let mut out = String::new();
+            if write_reflected_name(self.db, ty, max_len, &mut out).is_err() {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: format!("reflected name `{out}...` exceeds MAX_NAME_LEN ({max_len})"),
+                }
+                .into());
+            }
+            out
         };
         let kind_tag = self.classify_type_kind(ty);
         let size = self.reflect_type_size_bytes(ty, origin)?;
@@ -4804,6 +4816,58 @@ struct ResolvedPlace {
     path: Vec<CtfePathElem>,
 }
 
+/// Stream concrete type applications into the descriptor. Even a small
+/// interned tuple graph can have an exponentially long spelling.
+fn write_reflected_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    max_len: usize,
+    out: &mut String,
+) -> std::fmt::Result {
+    use crate::analysis::ty::ty_def::{PrimTy, ShapeCon};
+    let push = |out: &mut String, text: &str| {
+        let remaining = max_len - out.len();
+        if text.len() > remaining {
+            out.push_str(&text[..text.floor_char_boundary(remaining)]);
+            return Err(std::fmt::Error);
+        }
+        out.push_str(text);
+        Ok(())
+    };
+    let (base, args) = ty.decompose_ty_app(db);
+    let Some(&first) = args.first() else {
+        return push(out, base.pretty_print(db));
+    };
+    let (open, separator, close) = match base.data(db) {
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_)) | TyBase::Shape(ShapeCon::Params(_))) => {
+            ("(", ", ", ")")
+        }
+        TyData::TyBase(TyBase::Prim(PrimTy::Array)) => ("[", "; ", "]"),
+        TyData::TyBase(
+            TyBase::Prim(PrimTy::View) | TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier),
+        ) => return write_reflected_name(db, first, max_len, out),
+        TyData::TyBase(TyBase::Prim(PrimTy::BorrowMut)) => ("mut ", "", ""),
+        TyData::TyBase(TyBase::Prim(PrimTy::BorrowRef)) => ("ref ", "", ""),
+        TyData::TyBase(TyBase::Prim(PrimTy::Ptr(AddressSpace::Memory))) => ("*", "", ""),
+        TyData::TyBase(TyBase::Shape(_)) => {
+            push(out, base.pretty_print(db))?;
+            (" ", "", "")
+        }
+        _ => {
+            push(out, base.pretty_print(db))?;
+            ("<", ", ", ">")
+        }
+    };
+    push(out, open)?;
+    for (i, &arg) in args.iter().enumerate() {
+        if i > 0 {
+            push(out, separator)?;
+        }
+        write_reflected_name(db, arg, max_len, out)?;
+    }
+    push(out, close)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5244,7 +5308,8 @@ const CHECK: bool uses (Reflect) = ignore(field_type(S<ARG>, 0))
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(
             "shared.fe".into(),
-            &r#"use core::reflect::{Reflect, TypeKind, kind_of}
+            &r#"use core::reflect::{Reflect, TypeKind, TypeDesc, kind_of, type_eq, size_of, describe}
+type Pair<T> = (T, T)
 struct Node<L, R> {
     pub left: L,
     pub right: R,
@@ -5257,6 +5322,15 @@ fn tree(_ t: Type, _ depth: usize) -> Type {
 }
 const WARM: TypeKind uses (Reflect) = kind_of(u8)
 const K: TypeKind uses (Reflect) = kind_of(tree(u8, DEPTH))
+const EQ: bool uses (Reflect) = type_eq(tree(u8, DEPTH), tree(u8, DEPTH))
+const SIZE: usize uses (Reflect) = size_of(tree(u8, DEPTH))
+fn tuple_tree(_ t: Type, _ depth: usize) -> Type {
+    if depth == 0 { t } else {
+        let sub = tuple_tree(t, depth - 1)
+        Pair<sub>
+    }
+}
+const DESC: TypeDesc uses (Reflect) = describe(tuple_tree(u8, DEPTH))
 "#
             .replace("DEPTH", &depth.to_string()),
         );
@@ -5300,6 +5374,46 @@ const K: TypeKind uses (Reflect) = kind_of(tree(u8, DEPTH))
         );
         let visits = REFLECTION_VISITS.get();
         assert!((1..=1 + 6 * depth).contains(&visits), "{visits} visits");
+
+        let mut evaluate = |label: &str| {
+            let start = std::time::Instant::now();
+            let outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(constants.next().unwrap()),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            eprintln!("{label} depth {depth} took {:?}", start.elapsed());
+            outcome
+        };
+        for (label, expected) in [
+            ("type_eq", SemConstScalar::Bool(true)),
+            (
+                "size_of",
+                SemConstScalar::Int {
+                    value: BigInt::from(1u8) << depth,
+                },
+            ),
+        ] {
+            let outcome = evaluate(label);
+            let EvalOutcome::Ready(val) = outcome else {
+                panic!("{label}: {outcome:?}")
+            };
+            assert!(
+                matches!(val.value(&db), SemConstValue::Scalar { value, .. } if *value == expected)
+            );
+        }
+        let outcome = evaluate("describe");
+        let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
+            panic!("expected name overflow, got {outcome:?}");
+        };
+        while let CtfeError::CalleeError { source, .. } = error {
+            error = *source;
+        }
+        assert!(
+            matches!(error, CtfeError::InvalidOperation { ref message, .. } if message.contains("exceeds MAX_NAME_LEN (31)")),
+            "{error:?}"
+        );
     }
 
     #[test]
