@@ -1967,7 +1967,13 @@ pub(crate) fn evaluate_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    evaluate_const_ty_with_assumptions(db, const_ty, expected_ty, PredicateListId::empty_list(db))
+    evaluate_const_ty_with_assumptions(
+        db,
+        const_ty,
+        expected_ty,
+        PredicateListId::empty_list(db),
+        None,
+    )
 }
 
 pub(super) fn evaluate_const_ty_with_assumptions<'db>(
@@ -1975,6 +1981,7 @@ pub(super) fn evaluate_const_ty_with_assumptions<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
     assumptions: PredicateListId<'db>,
+    normalization_scope: Option<ScopeId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     let caller_policy = match const_ty.data(db) {
         ConstTyData::UnEvaluated { policy, .. } => Some(*policy),
@@ -2008,8 +2015,13 @@ pub(super) fn evaluate_const_ty_with_assumptions<'db>(
         }
         _ => (const_ty, expected_ty),
     };
-    let (evaluated, origin) =
-        evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, assumptions);
+    let (evaluated, origin) = evaluate_const_ty_tracked(
+        db,
+        key_const_ty,
+        key_expected_ty,
+        assumptions,
+        normalization_scope,
+    );
     if evaluated == key_const_ty {
         (const_ty, origin)
     } else if let Some(policy) = caller_policy
@@ -2050,9 +2062,17 @@ fn evaluate_const_ty_tracked<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
     assumptions: PredicateListId<'db>,
+    normalization_scope: Option<ScopeId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     let mut origin = ArgumentFailureOrigin::Application;
-    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, assumptions, &mut origin);
+    let evaluated = evaluate_const_ty_impl(
+        db,
+        const_ty,
+        expected_ty,
+        assumptions,
+        normalization_scope,
+        &mut origin,
+    );
     (evaluated, origin)
 }
 
@@ -2061,10 +2081,17 @@ fn evaluate_const_ty_impl<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
     assumptions: PredicateListId<'db>,
+    normalization_scope: Option<ScopeId<'db>>,
     origin: &mut ArgumentFailureOrigin,
 ) -> ConstTyId<'db> {
     let evaluate = |value, expected, origin: &mut _| {
-        let (value, source) = evaluate_const_ty_with_assumptions(db, value, expected, assumptions);
+        let (value, source) = evaluate_const_ty_with_assumptions(
+            db,
+            value,
+            expected,
+            assumptions,
+            normalization_scope,
+        );
         *origin = source;
         value
     };
@@ -2405,7 +2432,12 @@ fn evaluate_const_ty_impl<'db>(
         owner,
         capture.generic_subst(db),
         EffectProviderSubst::empty(db),
-        ImplEnv::new(db, owner.scope(), assumptions, vec![]),
+        ImplEnv::new(
+            db,
+            normalization_scope.unwrap_or_else(|| owner.scope()),
+            assumptions,
+            vec![],
+        ),
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
@@ -2742,6 +2774,7 @@ fn evaluate_const_ty_cycle_initial<'db>(
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
     _assumptions: PredicateListId<'db>,
+    _normalization_scope: Option<ScopeId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     (const_ty, ArgumentFailureOrigin::Application)
 }
@@ -2768,6 +2801,7 @@ fn evaluate_const_ty_cycle_fn<'db>(
     _const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
     _assumptions: PredicateListId<'db>,
+    _normalization_scope: Option<ScopeId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
         *last

@@ -1139,6 +1139,7 @@ pub(crate) fn eval_type_eval<'db>(
                 const_ty,
                 Some(expected),
                 assumptions,
+                Some(scope),
             )
             .0;
             match evaluated.data(db) {

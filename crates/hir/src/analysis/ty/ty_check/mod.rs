@@ -9296,4 +9296,31 @@ const N: usize uses (Copy) = 1
         assert_eq!(diags.len(), 1, "{text}");
         assert!(text.contains("does not provide `Copy`"), "{text}");
     }
+
+    #[test]
+    fn inline_alias_uses_caller_boolean_premises() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "premises.fe".into(),
+            r#"trait Flag { const OK: bool }
+struct Bounded<U: Flag> where U::OK { value: U }
+fn make(_ t: Type) -> Type { Bounded<t> }
+type Out<T: Flag, const B: bool> = if B { make(T) } else { u8 }
+fn valid<T: Flag>(_ x: own Out<T, true>) -> T where T::OK { x.value }
+fn skipped<T: Flag>(_ x: own Out<T, false>) -> u8 { x }
+fn missing<T: Flag>(_ x: own Out<T, true>) -> T { x.value }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        for (name, expected) in [("valid", "Bounded<T>"), ("skipped", "u8"), ("missing", "")] {
+            let func = crate::test_db::find_func(&db, module, name);
+            let ty = func.arg_tys(&db)[0].instantiate_identity();
+            let result = super::normalize_ty(&db, ty, func.scope(), func.assumptions(&db));
+            if name == "missing" {
+                assert!(result.has_invalid(&db), "{}", result.pretty_print(&db));
+            } else {
+                assert_eq!(result.pretty_print(&db), expected, "{name}");
+            }
+        }
+    }
 }
