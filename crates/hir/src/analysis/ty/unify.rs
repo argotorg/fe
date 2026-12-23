@@ -1584,7 +1584,17 @@ fn expr_bodies_structurally_equal<'db>(
                                 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
                                 && pat_eq(db, b1, b2, (typed1, typed2), bindings, p1, p2)
                         }
-                        (Some(Stmt::Expr(x1)), Some(Stmt::Expr(x2))) => {
+                        (Some(Stmt::While(c1, x1)), Some(Stmt::While(c2, x2))) => {
+                            let start = bindings.locals.len();
+                            let equal = cond_eq(db, b1, b2, (typed1, typed2), bindings, c1, c2)
+                                && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2);
+                            bindings.locals.truncate(start);
+                            equal
+                        }
+                        (Some(Stmt::Break), Some(Stmt::Break))
+                        | (Some(Stmt::Continue), Some(Stmt::Continue)) => true,
+                        (Some(Stmt::Loop(x1)), Some(Stmt::Loop(x2)))
+                        | (Some(Stmt::Expr(x1)), Some(Stmt::Expr(x2))) => {
                             expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
                         }
                         _ => false,

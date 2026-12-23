@@ -9245,4 +9245,35 @@ impl<T> Wrapper<T> {
             "{text}"
         );
     }
+
+    #[test]
+    fn deferred_while_equality_checks_condition_and_body() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "loops.fe".into(),
+            r#"fn same<const B: bool>(_ x: own if B { while B { break }
+    u8 } else { u16 })
+    -> if B { while B { break }
+    u8 } else { u16 } { x }
+fn condition<const B: bool>(_ x: own if B { while B { break }
+    u8 } else { u16 })
+    -> if B { while !B { break }
+    u8 } else { u16 } { x }
+fn body<const B: bool>(_ x: own if B { while B { break }
+    u8 } else { u16 })
+    -> if B { while B { continue }
+    u8 } else { u16 } { x }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 2, "{text}");
+        assert!(
+            text.contains("loops.fe:8:")
+                && text.contains("loops.fe:12:")
+                && text.matches("type mismatch").count() == 2,
+            "{text}"
+        );
+    }
 }
