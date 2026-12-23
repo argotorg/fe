@@ -1887,3 +1887,37 @@ fn target_root_abilities_trait_effect_type() {
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_result() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+fn helper<T: UnsignedAbs>(_ x: T) { let _ = x.unsigned_abs() }
+#[test]
+fn probe() { helper<i64>(1) }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0102]") && errors.contains("x.unsigned_abs()"),
+        "{errors}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_capability_row() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use std::root::U64
+trait Handles { uses E }
+struct Stage {}
+impl Handles for Stage { uses E = (U64) }
+fn helper(_ x: u64) -> u64 uses (<Stage as Handles>::E) { x }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

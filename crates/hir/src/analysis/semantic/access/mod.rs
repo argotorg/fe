@@ -1056,6 +1056,24 @@ fn emit_runtime_type_diags<'db>(
     // provider until the call is instantiated.
     let typed = instance.key(db).typed_body(db);
     if !crate::analysis::ty::is_builtin_ingot(body.scope().ingot(db).kind(db)) {
+        if !crate::analysis::ty::scope_allows_all_primitives(db, owner.scope()) {
+            for (id, expr) in body.exprs(db).iter() {
+                if !expr.is_present() {
+                    continue;
+                }
+                let ty = crate::analysis::ty::normalize::normalize_ty(
+                    db,
+                    typed.expr_ty(db, id),
+                    owner.scope(),
+                    instance.assumptions(db),
+                );
+                if ty.contains_denied_primitive(db, Some(owner.scope())) {
+                    diags.push(Box::new(TyLowerDiag::GpuU64RequiresCapability {
+                        span: id.span(body).into(),
+                    }));
+                }
+            }
+        }
         for id in typed.ordinary_value_exprs(db, body) {
             let ty = match typed.expr_binding(id) {
                 Some(binding @ LocalBinding::EffectParam { .. }) => {

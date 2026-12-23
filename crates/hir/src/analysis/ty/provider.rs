@@ -447,15 +447,28 @@ pub fn scope_has_target_prim_capability<'db>(
     let Some(ItemKind::Func(func)) = item else {
         return false;
     };
-    crate::core::semantic::EffectEnvView::new(EffectParamSite::Func(func, None))
-        .requirements(db)
-        .into_iter()
-        .any(|req| match req.key {
-            crate::core::semantic::EffectRequirementKey::Trait(trait_inst) => {
-                implies_registered_trait(db, trait_inst.def(db), &[spec.capability])
-            }
-            _ => false,
-        })
+    use crate::core::semantic::EffectRequirementKey;
+    let requirements = func.effect_requirements(db, None);
+    let supplies = |key: &EffectRequirementKey<'db>| {
+        matches!(key, EffectRequirementKey::Trait(inst)
+        if implies_registered_trait(db, inst.def(db), &[spec.capability]))
+    };
+    if requirements.iter().any(|req| supplies(&req.key)) {
+        return true;
+    }
+    let rows = super::effects::rows::expand_rows(
+        db,
+        requirements,
+        func.scope(),
+        crate::semantic::func_body_assumptions(db, func)
+            .at_mode(db, None)
+            .extend_all_bounds(db),
+    );
+    !rows.instantiation_failed
+        && rows
+            .components
+            .iter()
+            .any(|part| !rows.is_abstract(part.path.entry) && supplies(&part.requirement.key))
 }
 
 #[salsa::tracked]
