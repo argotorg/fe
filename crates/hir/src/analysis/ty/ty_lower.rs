@@ -499,7 +499,7 @@ fn probe_type_expr_result<'db>(
 ) -> Option<TyId<'db>> {
     // Follow result positions only. The body checker unifies all branches.
     let probe = |expr| probe_type_expr_result(db, body, expr);
-    let callee = match expr.data(db, body) {
+    let (callee, args) = match expr.data(db, body) {
         Partial::Present(Expr::Block(stmts, _)) => {
             let Partial::Present(Stmt::Expr(tail)) = stmts.last()?.data(db, body) else {
                 return None;
@@ -526,7 +526,7 @@ fn probe_type_expr_result<'db>(
             };
             return Some(TyId::type_of_kind(db, ty.kind(db).clone()));
         }
-        Partial::Present(Expr::Call(callee, _)) => callee,
+        Partial::Present(Expr::Call(callee, args)) => (callee, args),
         _ => return None,
     };
     let Partial::Present(Expr::Path(Partial::Present(callee_path))) = callee.data(db, body) else {
@@ -596,6 +596,21 @@ fn probe_type_expr_result<'db>(
             && ret_ty.is_type_val(db).is_some()
         {
             return Some(ret_ty);
+        }
+        // A missing result parameter can be inferred from a value argument
+        // of that same parameter type. The body checker still checks all
+        // arguments against each other and the resulting expectation.
+        if matches!(ret_ty.data(db), TyData::TyParam(_))
+            && params
+                .params(db)
+                .iter()
+                .skip(offset + written.len())
+                .any(|&p| p == ret_ty)
+        {
+            return args.iter().enumerate().find_map(|(index, arg)| {
+                let formal = func.arg_ty(db, index)?.instantiate_identity();
+                (formal == ret_ty).then(|| probe(arg.expr)).flatten()
+            });
         }
     }
     None

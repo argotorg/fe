@@ -9323,4 +9323,24 @@ fn missing<T: Flag>(_ x: own Out<T, true>) -> T { x.value }
             }
         }
     }
+
+    #[test]
+    fn higher_kind_from_inferred_call_argument() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "inferred.fe".into(),
+            r#"struct Wrapper<T> { value: T }
+fn id<T>(_ x: own T) -> T { x }
+fn ctor() -> Type<* -> *> { Wrapper }
+type Applied = id(ctor())<u8>
+fn valid(_ x: own Applied) -> Wrapper<u8> { x }
+type Wrong = id(ctor())<Wrapper>
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 1, "{text}");
+        assert!(text.contains("type Wrong"), "{text}");
+    }
 }
