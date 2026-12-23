@@ -1041,12 +1041,15 @@ pub(super) fn resolve_const_effects<'db>(
             let provided = match key {
                 ResolvedEffectKey::Trait(schema) => {
                     let goal = instantiate_trait_self(db, schema.into_trait_inst(db), root_ty);
-                    reflects |= Some(goal.def(db)) == reflect;
-                    super::trait_resolution::goal_holds(
-                        db,
-                        TraitSolveCx::new(db, const_.scope()),
-                        goal,
-                    )
+                    // Implementing a marker such as Copy does not make it a root capability.
+                    let is_reflect = Some(goal.def(db)) == reflect;
+                    reflects |= is_reflect;
+                    is_reflect
+                        && super::trait_resolution::goal_holds(
+                            db,
+                            TraitSolveCx::new(db, const_.scope()),
+                            goal,
+                        )
                 }
                 ResolvedEffectKey::Type(schema) => {
                     let matches_root =
@@ -9275,5 +9278,22 @@ fn body<const B: bool>(_ x: own if B { while B { break }
                 && text.matches("type mismatch").count() == 2,
             "{text}"
         );
+    }
+
+    #[test]
+    fn const_root_rejects_unsupported_trait_before_evaluation() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "effects.fe".into(),
+            r#"use core::reflect::Reflect
+const GOOD: usize uses (Reflect) = 1
+const N: usize uses (Copy) = 1
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 1, "{text}");
+        assert!(text.contains("does not provide `Copy`"), "{text}");
     }
 }
