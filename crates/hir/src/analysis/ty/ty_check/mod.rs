@@ -204,6 +204,31 @@ pub fn check_func_body<'db>(
     (diags, typed)
 }
 
+fn receives_target_root<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
+    func.is_test(db)
+        || func.is_main_entry(db)
+        || func.is_exported(db)
+        || func.manual_contract_root_attr(db).is_some()
+}
+
+fn restricted_effect_binding<'db>(
+    db: &'db dyn HirAnalysisDb,
+    site: EffectParamSite<'db>,
+    idx: usize,
+) -> bool {
+    use crate::core::semantic::{EffectEnvView, EffectRequirementKey};
+    if let EffectParamSite::Func(func, _) = site
+        && receives_target_root(db, func)
+        && let Ok(root) = super::provider::required_root(db, site)
+        && super::is_restricted_root_provider_ty(db, root)
+    {
+        return true;
+    }
+    EffectEnvView::new(site).requirements(db).iter().any(|req| {
+        req.binding_idx as usize == idx && matches!(req.key, EffectRequirementKey::Trait(inst) if super::is_root_only_trait(db, inst.def(db)))
+    })
+}
+
 #[salsa::tracked]
 pub fn check_const_body<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -2281,11 +2306,7 @@ impl<'db> TyChecker<'db> {
     ) {
         // An entry has no caller: the target's root effect supplies its
         // effects.
-        let is_entry = func.is_test(self.db)
-            || func.is_main_entry(self.db)
-            || func.is_exported(self.db)
-            || func.manual_contract_root_attr(self.db).is_some();
-        let root_ty = if is_entry && !effects.data(self.db).is_empty() {
+        let root_ty = if receives_target_root(self.db, func) && !effects.data(self.db).is_empty() {
             match super::provider::required_root(self.db, EffectParamSite::Func(func, None)) {
                 Ok(root) => Some(root),
                 Err(reason) => {
@@ -8816,35 +8837,38 @@ impl<'db> TyCheckerFinalizer<'db> {
         }
         // Effect access consumes a binding directly. Every other expression
         // produces an ordinary value, including discarded aggregates and captures.
-        let mut access = rustc_hash::FxHashSet::default();
+        let mut receivers = rustc_hash::FxHashSet::default();
+        let mut bindings = rustc_hash::FxHashSet::default();
         for (_, expr) in body.exprs(db).iter() {
             match expr {
                 Partial::Present(Expr::MethodCall(receiver, ..)) => {
-                    access.insert(*receiver);
+                    receivers.insert(*receiver);
                 }
-                Partial::Present(Expr::With(bindings, _)) => {
-                    access.extend(bindings.iter().map(|binding| binding.value));
+                Partial::Present(Expr::With(entries, _)) => {
+                    bindings.extend(entries.iter().map(|entry| entry.value));
                 }
                 _ => {}
             }
         }
         for (id, expr) in body.exprs(db).iter() {
-            if !expr.is_present()
-                || (access.contains(&id)
-                    && matches!(
-                        self.body.expr_binding(id),
-                        Some(LocalBinding::EffectParam { .. })
-                    ))
-            {
+            if !expr.is_present() {
                 continue;
             }
-            let ty = normalize_ty(db, self.body.expr_ty(db, id), scope, assumptions);
             let sealed_binding = match self.body.expr_binding(id) {
-                Some(LocalBinding::EffectParam { site, idx, .. }) =>
-                    crate::core::semantic::EffectEnvView::new(site).requirements(db).iter().any(|req|
-                        req.binding_idx as usize == idx && matches!(req.key, crate::core::semantic::EffectRequirementKey::Trait(inst) if super::is_root_only_trait(db, inst.def(db)))),
+                Some(LocalBinding::EffectParam { site, idx, .. }) => {
+                    if receivers.contains(&id) || bindings.contains(&id) {
+                        continue;
+                    }
+                    restricted_effect_binding(db, site, idx)
+                }
+                Some(LocalBinding::Param {
+                    site: ParamSite::Func(func),
+                    idx: 0,
+                    ..
+                }) if receivers.contains(&id) && func.is_method(db) => continue,
                 _ => false,
             };
+            let ty = normalize_ty(db, self.body.expr_ty(db, id), scope, assumptions);
             if sealed_binding || ty.contains_root_only_provider(db) {
                 self.diags.push(
                     TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {

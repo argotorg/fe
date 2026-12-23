@@ -1758,3 +1758,47 @@ fn target_root_abilities_implied_capability() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_ordinary_entry_provider() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+trait Ping {}
+impl Ping for Host {}
+fn consume<T>(_ x: T) {}
+#[test]
+fn probe() uses (p: Ping) { consume(p) }
+"#,
+    );
+    assert!(errors.contains("error[3-0101]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_delegate_self() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+use std::root::WideningMul
+trait Delegate { fn run(self) -> (u32, u32) }
+impl Delegate for Host {
+    fn run(self) -> (u32, u32) { self.mul_wide(1, 2) }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_const_generics() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        "struct Buffer<const N: u64> {}\nfn probe<const N: u64>() {}",
+    );
+    assert_eq!(errors.matches("error[3-0102]").count(), 2, "{errors}");
+}

@@ -2515,6 +2515,23 @@ impl<'db> GenericParamOwner<'db> {
                     TyData::Invalid(cause) => Some(cause.clone()),
                     TyData::ConstTy(ct) => match ct.ty(db).data(db) {
                         TyData::Invalid(cause) => Some(cause.clone()),
+                        _ if !ty::scope_has_u64_capability(db, self.scope())
+                            && ty::normalize::normalize_ty(
+                                db,
+                                ct.ty(db),
+                                self.scope(),
+                                generic_param_owner_assumptions(db, self.scope()),
+                            )
+                            .contains_u64(db) =>
+                        {
+                            out.push(
+                                TyLowerDiag::GpuU64RequiresCapability {
+                                    span: span.clone().into(),
+                                }
+                                .into(),
+                            );
+                            None
+                        }
                         _ => None,
                     },
                     _ => None,
