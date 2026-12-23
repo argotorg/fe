@@ -15,7 +15,7 @@ use crate::{
                 SemanticDiagnostic, SemanticDiagnosticId, SemanticDiagnosticKind,
                 SemanticDiagnosticLabel, SemanticDiagnosticSpan, checker_name,
             },
-            effect_param_site,
+            effect_param_site, effect_param_site_with_db,
             lower::{BindingRoleMode, lower_to_smir, lower_to_smir_with_call_sites},
             owner_effect_bindings, runtime_size_bytes, verify_semantic_body,
         },
@@ -1353,7 +1353,7 @@ impl<'db> SemanticInstance<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> Vec<EffectRequirement<'db>> {
         let key = self.key(db);
-        effect_param_site(key.owner(db))
+        effect_param_site_with_db(db, key.owner(db))
             .map(|site| EffectEnvView::new(site).requirements(db))
             .unwrap_or_default()
             .into_iter()
@@ -2312,10 +2312,12 @@ pub(crate) fn provisional_provider_idx_for_requirement<'db>(
     requirement_idx: u32,
 ) -> Option<u32> {
     match site {
-        EffectParamSite::Func(..) => effect_resolutions_for_site(db, site)
-            .iter()
-            .find(|resolution| resolution.requirement_idx == requirement_idx)
-            .map(|resolution| resolution.provider_idx),
+        EffectParamSite::Func(..) | EffectParamSite::Const(_) => {
+            effect_resolutions_for_site(db, site)
+                .iter()
+                .find(|resolution| resolution.requirement_idx == requirement_idx)
+                .map(|resolution| resolution.provider_idx)
+        }
         EffectParamSite::Contract(contract)
         | EffectParamSite::ContractInit { contract }
         | EffectParamSite::ContractRecvArm { contract, .. } => {
@@ -2375,7 +2377,7 @@ fn provisional_provider_binding_for_effect<'db>(
             }
             provisional_root_provider_binding(db, key, site, provider_idx)
         }
-        EffectParamSite::Func(..) | EffectParamSite::Closure(_) => {
+        EffectParamSite::Func(..) | EffectParamSite::Const(_) | EffectParamSite::Closure(_) => {
             provider_bindings_for_site(db, site)
                 .iter()
                 .find(|provider| provider.provider_idx == provider_idx)
@@ -2624,7 +2626,7 @@ pub fn row_expansion_for_key<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
 ) -> RowExpansion<'db> {
-    let Some(site) = effect_param_site(key.owner(db)) else {
+    let Some(site) = effect_param_site_with_db(db, key.owner(db)) else {
         return RowExpansion::default();
     };
     let Ok(requirements) = EffectEnvView::new(site)
@@ -2651,7 +2653,7 @@ fn instantiate_effect_env_data_for_key<'db>(
     key: SemanticInstanceKey<'db>,
 ) -> Result<Option<InstantiatedEffectEnvData<'db>>, SemanticEffectEnvInstantiationError<'db>> {
     let owner = key.owner(db);
-    let Some(site) = effect_param_site(owner) else {
+    let Some(site) = effect_param_site_with_db(db, owner) else {
         return Ok(None);
     };
     let base_assumptions = semantic_instance_base_assumptions_for_key(db, key);

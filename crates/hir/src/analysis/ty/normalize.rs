@@ -612,7 +612,7 @@ impl<'db> TypeNormalizer<'db> {
                         capture: self.fold_const_capture(db, capture),
                     },
                 };
-                let folded_eval = TypeEvalId::new(db, data, kind);
+                let folded_eval = TypeEvalId::new(db, data, kind, eval.profile(db));
                 if self.resolve_impls
                     && let Some(reduced) =
                         eval_type_eval(db, folded_eval, self.scope, self.assumptions)
@@ -1024,6 +1024,7 @@ pub(crate) fn eval_type_eval<'db>(
     use crate::analysis::ty::evidence::EvidenceList;
     use crate::hir_def::{CallableDef, Partial};
 
+    let profile = eval.profile(db);
     match eval.data(db) {
         TypeEvalData::Call {
             callee,
@@ -1048,7 +1049,9 @@ pub(crate) fn eval_type_eval<'db>(
                         if arg_ty.has_invalid(db) {
                             return Some(*arg_ty);
                         }
-                        if blocks_type_eval(db, *arg_ty) {
+                        if blocks_type_eval(db, *arg_ty)
+                            || (profile.is_inspecting() && arg_ty.has_var(db))
+                        {
                             return None;
                         }
                         let sem_val = type_const(db, *arg_ty);
@@ -1090,7 +1093,11 @@ pub(crate) fn eval_type_eval<'db>(
                 scope,
                 SemOrigin::Body(owner),
             );
-            match describe_const_computation(db, request, CtfeConfig::default()) {
+            let config = CtfeConfig {
+                profile,
+                ..CtfeConfig::default()
+            };
+            match describe_const_computation(db, request, config) {
                 EvalOutcome::Ready(desc) => match desc.repr() {
                     ConstRepr::Value(verified) => match verified.value().value(db) {
                         SemConstValue::Type(result_ty) => Some(*result_ty),

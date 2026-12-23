@@ -11,6 +11,17 @@ pub const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/highlights.scm");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn const_uses_clause() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let source = "const WORD: usize uses (Reflect) = size_of(u256)";
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{}", root.to_sexp());
+        assert!(root.to_sexp().contains("(uses_clause "));
+    }
+
+    #[test]
     fn callable_family_arguments_in_expression_paths() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();

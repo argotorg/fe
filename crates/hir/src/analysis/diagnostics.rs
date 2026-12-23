@@ -2991,6 +2991,20 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::ConstEvalCapabilityDenied { span, required } => primary_diag(
+                Severity::Error,
+                format!(
+                    "compile-time capability `{}` required",
+                    required.name()
+                ),
+                format!(
+                    "requires `{}` capability profile (opt in with `uses (Reflect)`)",
+                    required.name()
+                ),
+                span.resolve(db),
+                error_code,
+            ),
+
             Self::ConstEvalDivisionByZero(span) => primary_diag(
                 Severity::Error,
                 "division by zero in const context",
@@ -3514,7 +3528,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let effect = owner.effects(db).data(db).get(idx);
                 let is_labeled = effect.and_then(|e| e.name).is_some();
                 let is_contract_scoped_uses = match owner {
-                    EffectParamOwner::Contract(_) | EffectParamOwner::ImplTraitRow { .. } => false,
+                    EffectParamOwner::Const(_)
+                    | EffectParamOwner::Contract(_)
+                    | EffectParamOwner::ImplTraitRow { .. } => false,
                     EffectParamOwner::ContractInit { .. } => true,
                     EffectParamOwner::ContractRecvArm { .. } => true,
                     EffectParamOwner::Func(func) => matches!(
@@ -3635,6 +3651,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 root_ty,
             } => {
                 let root = root_ty.pretty_print(db);
+                let note = match owner {
+                    EffectParamOwner::Const(_) => format!(
+                        "a `const` item receives its effects from the compile-time root effect, `{root}`"
+                    ),
+                    _ => format!(
+                        "a test or `main` receives its effects from the target's root effect, `{root}`"
+                    ),
+                };
                 CompleteDiagnostic {
                     severity,
                     message: "unsupported entry effect".to_string(),
@@ -3646,9 +3670,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: owner.effect_param_ty_span(db, *idx).resolve(db),
                     }],
-                    notes: vec![format!(
-                        "a test or `main` receives its effects from the target's root effect, `{root}`"
-                    )],
+                    notes: vec![note],
                     error_code,
                 }
             }
@@ -3686,8 +3708,10 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 func,
                 key,
                 mode,
-                in_drop,
+                site,
+                compile_time_only,
             } => {
+                use crate::analysis::ty::diagnostics::MissingEffectSite;
                 let func_name = func
                     .name(db)
                     .to_opt().map_or_else(|| "<unknown>".to_string(), |n| n.data(db).to_string());
@@ -3703,16 +3727,45 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: primary.resolve(db),
                     }],
-                    notes: if *in_drop {
-                        vec![
-                            "a `drop` declares no effects: it runs where no call is written, so no caller provides one"
-                                .to_string(),
+                    notes: match site {
+                        MissingEffectSite::AnonConst => {
+                            let mut notes = vec![
+                                "type-level constant expressions cannot inherit effects from the enclosing item".to_string(),
+                            ];
+                            if *compile_time_only {
+                                notes.push(format!(
+                                    "compute the value in a named constant with `const NAME: ... uses ({key_str}) = ...` and use `NAME` here"
+                                ));
+                            }
+                            notes
+                        }
+                        MissingEffectSite::Const if *compile_time_only => vec![
+                            format!("only the compile-time root can provide `{key_str}`"),
+                            format!("request it on this constant with `uses ({key_str})` before `=`"),
+                        ],
+                        MissingEffectSite::Const => vec![format!(
+                            "provide a local `{key_str}` in the constant initializer with `with (provider) {{ .. }}`"
+                        )],
+                        MissingEffectSite::Function if *compile_time_only => vec![
+                            format!("only the compile-time root can provide `{key_str}`"),
                             format!(
-                                "provide it to a block of this `drop` with `with ({key_str} = value) {{ .. }}`"
+                                "require it in this function's signature with `uses {}`",
+                                effect_clause(db, *func, *key, *mode)
                             ),
-                        ]
-                    } else {
-                        vec![
+                        ],
+                        MissingEffectSite::Drop => {
+                            let mut notes = vec![
+                                "a `drop` declares no effects: it runs where no call is written, so no caller provides one"
+                                    .to_string(),
+                            ];
+                            if !compile_time_only {
+                                notes.push(format!(
+                                    "provide it to a block of this `drop` with `with ({key_str} = value) {{ .. }}`"
+                                ));
+                            }
+                            notes
+                        }
+                        MissingEffectSite::Function => vec![
                             format!(
                                 "require it in this function's signature with `uses {}`, so that its callers provide it",
                                 effect_clause(db, *func, *key, *mode)
@@ -3720,7 +3773,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             format!(
                                 "or provide it to a block of this function with `with ({key_str} = value) {{ .. }}`"
                             ),
-                        ]
+                        ],
                     },
                     error_code,
                 }
@@ -6284,6 +6337,13 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
 
+            BodyDiag::ConstItemMutableEffect(primary) => primary_diag(
+                severity,
+                "mutable effect in a `const` item",
+                "compile-time root effects cannot be requested mutably",
+                primary.resolve(db),
+                error_code,
+            ),
             BodyDiag::ConstFnEffectsNotAllowed(primary) => primary_diag(
                 severity,
                 "unsupported effects in a `const fn`",
@@ -6303,6 +6363,40 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         SubDiagnostic::new(
                             LabelStyle::Primary,
                             format!("`{name}` cannot be called in const context"),
+                            primary.resolve(db),
+                        ),
+                        SubDiagnostic::new(
+                            LabelStyle::Secondary,
+                            "callee defined here".to_string(),
+                            callee.name_span().resolve(db),
+                        ),
+                    ],
+                    vec![],
+                    error_code,
+                )
+            }
+
+            BodyDiag::ConstFnCapabilityDenied {
+                primary,
+                callee,
+                required,
+            } => {
+                let name = callee
+                    .name(db)
+                    .map_or("<unknown>", |n| n.data(db).as_str());
+                CompleteDiagnostic::new(
+                    severity,
+                    format!(
+                        "compile-time capability `{}` required",
+                        required.name()
+                    ),
+                    vec![
+                        SubDiagnostic::new(
+                            LabelStyle::Primary,
+                            format!(
+                                "`{name}` requires `{}` capability profile (opt in with `uses (Reflect)`)",
+                                required.name()
+                            ),
                             primary.resolve(db),
                         ),
                         SubDiagnostic::new(

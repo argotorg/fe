@@ -1,0 +1,171 @@
+use super::marker::Copy
+use super::ops::Eq
+
+struct Private {}
+impl Copy for Private {}
+
+/// Internal seal preventing external types from implementing compile-time
+/// capability traits.
+pub(ingot) trait CtfeCapabilitySeal {}
+
+/// Sealed compile-time root capability provider supplied to `const ... uses (...)`
+/// items. Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct CompileTime {
+    unsafe seal: Private,
+}
+
+impl Copy for CompileTime {}
+impl CtfeCapabilitySeal for CompileTime {}
+
+/// Maximum byte length of inline reflected names (`String<31>`).
+pub const MAX_NAME_LEN: usize = 31
+
+/// Maximum number of visible fields carried in a `TypeDesc`.
+pub const MAX_FIELDS: usize = 16
+
+/// Maximum number of variants carried in a `TypeDesc`.
+pub const MAX_VARIANTS: usize = 16
+
+/// Structural category of a finished compile-time `Type`.
+pub enum TypeKind {
+    Unit,
+    Bool,
+    Int,
+    String,
+    Tuple,
+    Array,
+    Struct,
+    Enum,
+    Contract,
+    Func,
+    Never,
+    Other,
+}
+
+impl Copy for TypeKind {}
+
+impl TypeKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            TypeKind::Unit => 0,
+            TypeKind::Bool => 1,
+            TypeKind::Int => 2,
+            TypeKind::String => 3,
+            TypeKind::Tuple => 4,
+            TypeKind::Array => 5,
+            TypeKind::Struct => 6,
+            TypeKind::Enum => 7,
+            TypeKind::Contract => 8,
+            TypeKind::Func => 9,
+            TypeKind::Never => 10,
+            TypeKind::Other => 11,
+        }
+    }
+}
+
+impl Eq for TypeKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Ordinary level-0 descriptor for a single visible field of a reflected type.
+pub struct FieldDesc {
+    pub name: String<31>,
+    pub index: usize,
+    pub size: usize,
+    pub kind: TypeKind,
+    pub is_public: bool,
+}
+
+impl Copy for FieldDesc {}
+
+/// Ordinary level-0 descriptor for a single variant of a reflected enum.
+pub struct VariantDesc {
+    pub name: String<31>,
+    pub index: usize,
+    pub field_count: usize,
+}
+
+impl Copy for VariantDesc {}
+
+/// Ordinary level-0 structural descriptor returned by `describe(t)`.
+///
+/// Only fields visible to the calling module are populated in
+/// `fields[0..field_count]`.
+pub struct TypeDesc {
+    pub name: String<31>,
+    pub kind: TypeKind,
+    pub size: usize,
+    pub field_count: usize,
+    pub fields: [FieldDesc; 16],
+    pub variant_count: usize,
+    pub variants: [VariantDesc; 16],
+}
+
+impl Copy for TypeDesc {}
+
+/// Sealed compile-time reflection capability trait.
+pub trait Reflect: CtfeCapabilitySeal {
+    fn type_eq(self, _ a: Type, _ b: Type) -> bool
+    fn size_of(self, _ t: Type) -> usize
+    fn kind_of(self, _ t: Type) -> TypeKind
+    fn describe(self, _ t: Type) -> TypeDesc
+    fn field_type(self, _ t: Type, _ index: usize) -> Type
+}
+
+extern {
+    const fn __reflect_type_eq(_ a: Type, _ b: Type) -> bool
+    const fn __reflect_size_of(_ t: Type) -> usize
+    const fn __reflect_kind_of(_ t: Type) -> TypeKind
+    const fn __reflect_describe(_ t: Type) -> TypeDesc
+    const fn __reflect_field_type(_ t: Type, _ index: usize) -> Type
+}
+
+impl Reflect for CompileTime {
+    fn type_eq(self, _ a: Type, _ b: Type) -> bool {
+        __reflect_type_eq(a, b)
+    }
+
+    fn size_of(self, _ t: Type) -> usize {
+        __reflect_size_of(t)
+    }
+
+    fn kind_of(self, _ t: Type) -> TypeKind {
+        __reflect_kind_of(t)
+    }
+
+    fn describe(self, _ t: Type) -> TypeDesc {
+        __reflect_describe(t)
+    }
+
+    fn field_type(self, _ t: Type, _ index: usize) -> Type {
+        __reflect_field_type(t, index)
+    }
+}
+
+/// Returns `true` when two finished types are structurally equal.
+pub fn type_eq(_ a: Type, _ b: Type) -> bool uses (r: Reflect) {
+    r.type_eq(a, b)
+}
+
+/// Returns the memory size in bytes of a finished type.
+pub fn size_of(_ t: Type) -> usize uses (r: Reflect) {
+    r.size_of(t)
+}
+
+/// Returns the structural category of a finished type.
+pub fn kind_of(_ t: Type) -> TypeKind uses (r: Reflect) {
+    r.kind_of(t)
+}
+
+/// Returns a visibility-scoped level-0 descriptor for a finished type.
+pub fn describe(_ t: Type) -> TypeDesc uses (r: Reflect) {
+    r.describe(t)
+}
+
+/// Returns the compile-time `Type` of the `index`-th visible field of a
+/// finished struct or tuple type.
+pub fn field_type(_ t: Type, _ index: usize) -> Type uses (r: Reflect) {
+    r.field_type(t, index)
+}

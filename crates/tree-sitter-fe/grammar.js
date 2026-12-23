@@ -176,6 +176,7 @@ module.exports = grammar({
       field('name', $._contextual_identifier),
       ':',
       field('type', $._type),
+      optional($.uses_clause),
       '=',
       field('value', $._expression),
       $._terminator,

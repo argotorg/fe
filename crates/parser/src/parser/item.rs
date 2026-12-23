@@ -967,6 +967,9 @@ impl super::Parse for ConstScope {
         }
 
         parser.set_newline_as_trivia(true);
+        if parser.current_kind() == Some(SyntaxKind::UsesKw) {
+            parser.parse(super::func::UsesClauseScope::default())?;
+        }
         if parser.find_and_pop(SyntaxKind::Eq, ExpectedKind::Unspecified)? {
             parser.bump();
             parse_expr(parser)?;

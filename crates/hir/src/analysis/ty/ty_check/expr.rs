@@ -3237,6 +3237,14 @@ impl<'db> TyChecker<'db> {
             effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode());
         let in_drop = self.env.in_drop();
         let diag_start = self.diags.len();
+        use crate::analysis::ty::{diagnostics::MissingEffectSite, effects::EffectRequirementKey};
+        let db = self.db;
+        let site = match self.env.owner() {
+            BodyOwner::Const(_) => MissingEffectSite::Const,
+            BodyOwner::AnonConstBody { .. } => MissingEffectSite::AnonConst,
+            _ if in_drop => MissingEffectSite::Drop,
+            _ => MissingEffectSite::Function,
+        };
         let missing_start = self.missing_effects.len();
         let mut failed_provider_vars: Vec<TyId<'db>> = Vec::new();
         let mut requested = 0;
@@ -3257,7 +3265,19 @@ impl<'db> TyChecker<'db> {
                     func,
                     key: key_ty,
                     mode,
-                    in_drop,
+                    site,
+                    compile_time_only: match &req.key {
+                        EffectRequirementKey::Type(key) => {
+                            key.carrier.is_core_compile_time_root(db)
+                        }
+                        EffectRequirementKey::Trait(key) => {
+                            crate::analysis::ty::corelib::resolve_core_trait(
+                                db,
+                                func.scope(),
+                                &["reflect", "Reflect"],
+                            ) == Some(key.def)
+                        }
+                    },
                 };
                 // A `mut?` call at `ref` may be raised, so its missing effect is
                 // reported once its mode is final.

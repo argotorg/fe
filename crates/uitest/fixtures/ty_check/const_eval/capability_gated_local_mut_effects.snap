@@ -27,5 +27,4 @@ error[8-0036]: missing effect `Counter` required by `bump_counter`
 140 │     bump_counter(1)
     │     ^^^^^^^^^^^^^^^ `bump_counter` requires effect `Counter` to be in scope
     │
-    = require it in this function's signature with `uses (c: mut Counter)`, so that its callers provide it
-    = or provide it to a block of this function with `with (Counter = value) { .. }`
+    = provide a local `Counter` in the constant initializer with `with (provider) { .. }`

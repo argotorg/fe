@@ -576,6 +576,7 @@ pub(super) fn build_stuck_type_eval<'db>(
     use crate::hir_def::{Expr, LitKind};
 
     let expected_kind = expected.is_type_val(db).unwrap_or(Kind::Star);
+    let profile = super::const_check::requested_eval_profile_for_body(db, body);
     let owner = BodyOwner::AnonConstBody { body, expected };
     let (_, typed_body) = infer_body(db, owner);
     let root_expr = body.expr(db);
@@ -628,7 +629,7 @@ pub(super) fn build_stuck_type_eval<'db>(
             }
         }
         if all_extracted {
-            let eval_ty = TyId::type_eval(
+            let eval_ty = TyId::type_eval_with_profile(
                 db,
                 TypeEvalData::Call {
                     callee: callable.callable_def(),
@@ -636,6 +637,7 @@ pub(super) fn build_stuck_type_eval<'db>(
                     args: extracted_args,
                 },
                 expected_kind,
+                profile,
             );
             return match capture {
                 ConstCaptureEnv::Bound(subst) => {
@@ -647,7 +649,12 @@ pub(super) fn build_stuck_type_eval<'db>(
         }
     }
 
-    TyId::type_eval(db, TypeEvalData::Expr { body, capture }, expected_kind)
+    TyId::type_eval_with_profile(
+        db,
+        TypeEvalData::Expr { body, capture },
+        expected_kind,
+        profile,
+    )
 }
 
 fn lower_type_expr_body_cycle_initial<'db>(

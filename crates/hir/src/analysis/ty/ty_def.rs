@@ -239,7 +239,19 @@ impl<'db> TyId<'db> {
     }
 
     pub fn type_eval(db: &'db dyn HirAnalysisDb, data: TypeEvalData<'db>, kind: Kind<'db>) -> Self {
-        Self::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+        Self::type_eval_with_profile(db, data, kind, super::const_check::EvalProfile::PureType)
+    }
+
+    pub fn type_eval_with_profile(
+        db: &'db dyn HirAnalysisDb,
+        data: TypeEvalData<'db>,
+        kind: Kind<'db>,
+        profile: super::const_check::EvalProfile,
+    ) -> Self {
+        Self::new(
+            db,
+            TyData::TypeEval(TypeEvalId::new(db, data, kind, profile)),
+        )
     }
 
     /// Returns `true` if `self` structurally contains any neutral `TyData::TypeEval` node.
@@ -982,6 +994,27 @@ impl<'db> TyId<'db> {
 
         base.ingot(db)
             .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+    }
+
+    /// Returns `true` if this type is the sealed compile-time root capability
+    /// type `core::reflect::CompileTime`.
+    pub fn is_core_compile_time_root(self, db: &'db dyn HirAnalysisDb) -> bool {
+        let ty = self.as_capability(db).map_or(self, |(_, inner)| inner);
+        let base = ty.base_ty(db);
+        let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+            return false;
+        };
+        let adt_ref = adt.adt_ref(db);
+        let Some(name) = adt_ref.name(db) else {
+            return false;
+        };
+        if name.data(db) != "CompileTime" {
+            return false;
+        }
+
+        base.ingot(db)
+            .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+            && adt_ref.scope().top_mod(db).name(db).data(db) == "reflect"
     }
 
     pub(crate) fn is_param(self, db: &dyn HirAnalysisDb) -> bool {
@@ -1812,12 +1845,15 @@ pub enum TyData<'db> {
     Invalid(InvalidCause<'db>),
 }
 
-/// A stuck compile-time `Type -> Type` evaluation paired with its static kind.
+/// A stuck compile-time `Type -> Type` evaluation paired with its static kind
+/// and the capability profile requested by the enclosing item.
 #[salsa::interned]
 #[derive(Debug)]
 pub struct TypeEvalId<'db> {
     pub data: TypeEvalData<'db>,
     pub kind: Kind<'db>,
+    #[returns(copy)]
+    pub profile: super::const_check::EvalProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -2090,6 +2126,12 @@ pub enum InvalidCause<'db> {
         expr: ExprId,
     },
 
+    ConstEvalCapabilityDenied {
+        body: Body<'db>,
+        expr: ExprId,
+        required: super::const_check::EvalProfile,
+    },
+
     ConstEvalDivisionByZero {
         body: Body<'db>,
         expr: ExprId,
@@ -2233,6 +2275,18 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 "unsupported call in const context".to_string(),
             )),
+            InvalidCause::ConstEvalCapabilityDenied {
+                body,
+                expr,
+                required,
+            } => Some((
+                *body,
+                *expr,
+                format!(
+                    "reflection query requires `{}` capability profile",
+                    required.name()
+                ),
+            )),
             InvalidCause::ConstEvalDivisionByZero { body, expr } => Some((
                 *body,
                 *expr,
@@ -2373,6 +2427,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalUnsupported { .. } => "ConstEvalUnsupported".into(),
             InvalidCause::ConstEvalAssertionFailed { .. } => "ConstEvalAssertionFailed".into(),
             InvalidCause::ConstEvalNonConstCall { .. } => "ConstEvalNonConstCall".into(),
+            InvalidCause::ConstEvalCapabilityDenied { .. } => "ConstEvalCapabilityDenied".into(),
             InvalidCause::ConstEvalDivisionByZero { .. } => "ConstEvalDivisionByZero".into(),
             InvalidCause::ConstEvalOutOfBounds { .. } => "ConstEvalOutOfBounds".into(),
             InvalidCause::ConstEvalInvalidOperation { .. } => "ConstEvalInvalidOperation".into(),

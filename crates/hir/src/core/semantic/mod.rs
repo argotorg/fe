@@ -2364,12 +2364,72 @@ enum ContractResolutionSource {
     Unresolved,
 }
 
+fn const_effect_requirements_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<EffectRequirement<'db>> {
+    let assumptions = PredicateListId::empty_list(db);
+    const_
+        .effects(db)
+        .data(db)
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, effect)| {
+            let key_syntax = effect.key_ty.to_opt()?;
+            let binding_name = effect
+                .name
+                .or_else(|| key_syntax.as_path(db)?.ident(db).to_opt())
+                .unwrap_or_else(|| IdentId::new(db, "_effect".to_string()));
+            let key = match resolve_effect_key(db, key_syntax, const_.scope(), assumptions)
+                .into_requirement_key(db)
+            {
+                EffectRequirementKey::Trait(trait_inst) => EffectRequirementKey::Trait(
+                    canonicalize_effect_binding_trait_inst(db, trait_inst),
+                ),
+                key => key,
+            };
+            Some(EffectRequirement {
+                binding_name,
+                key,
+                is_mut: matches!(effect.mode, ModeMarker::Mut),
+                binding_site: EffectParamSite::Const(const_),
+                binding_idx: idx as u32,
+                binding_ty: key_syntax,
+            })
+        })
+        .collect()
+}
+
+fn const_provider_bindings_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<ProviderBinding<'db>> {
+    registered_root_providers(db, EffectParamSite::Const(const_))
+        .iter()
+        .cloned()
+        .map(|registration| {
+            let provider_ty = registration.provider_ty;
+            ProviderBinding {
+                provider_idx: registration.idx,
+                provider_ty,
+                is_mut: false,
+                source: ProviderSource::RootProvider {
+                    scope: RootProviderScope::Const(const_),
+                    registration,
+                },
+                semantics: provider_semantics(db, provider_ty),
+            }
+        })
+        .collect()
+}
+
 pub fn effect_requirements_for_site<'db>(
     db: &'db dyn HirAnalysisDb,
     site: EffectParamSite<'db>,
 ) -> Vec<EffectRequirement<'db>> {
     match site {
         EffectParamSite::Func(func, mode) => func.effect_requirements(db, mode).clone(),
+        EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_),
         EffectParamSite::Contract(contract) => contract.effect_requirements(db).clone(),
         EffectParamSite::ContractInit { contract } => contract.init_effect_requirements(db).clone(),
         EffectParamSite::ContractRecvArm {
@@ -2450,6 +2510,7 @@ fn provider_bindings_for_site_query<'db>(
     let site = site.site(db);
     match site {
         EffectParamSite::Func(func, mode) => func_provider_bindings_canonical(db, func, mode),
+        EffectParamSite::Const(const_) => const_provider_bindings_canonical(db, const_),
         EffectParamSite::Contract(contract)
         | EffectParamSite::ContractInit { contract }
         | EffectParamSite::ContractRecvArm { contract, .. } => {
@@ -2479,6 +2540,13 @@ fn effect_resolutions_for_site_query<'db>(
     let site = site.site(db);
     match site {
         EffectParamSite::Func(func, mode) => func_effect_resolutions_canonical(db, func, mode),
+        EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_)
+            .iter()
+            .map(|requirement| ResolvedEffectBinding {
+                requirement_idx: requirement.binding_idx,
+                provider_idx: 0,
+            })
+            .collect(),
         EffectParamSite::Contract(contract) => {
             contract_effect_resolutions_canonical(db, contract, site, contract.effects(db))
         }
@@ -6184,6 +6252,10 @@ impl<'db> FieldView<'db> {
     pub fn name(self, db: &'db dyn HirDb) -> Option<IdentId<'db>> {
         let list = self.parent.fields_list(db);
         list.data(db)[self.idx].name.to_opt()
+    }
+
+    pub fn vis(self, db: &dyn HirDb) -> Visibility {
+        self.parent.fields_list(db).data(db)[self.idx].vis
     }
 
     /// Whether this is an `unsafe` field, whose value its type's safe

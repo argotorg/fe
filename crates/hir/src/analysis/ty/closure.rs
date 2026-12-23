@@ -224,10 +224,8 @@ pub(crate) fn callable_implementor<'db>(
     ))
 }
 
-/// The structural `Copy` implementor of `goal` when its self type is a callable
-/// value, with one `Copy` subgoal per captured type for a closure and none for
-/// a function item.
-pub(crate) fn callable_copy_implementor<'db>(
+/// Functions and type values are unconditionally Copy. Closures require Copy captures.
+pub(crate) fn structural_copy_implementor<'db>(
     db: &'db dyn HirAnalysisDb,
     goal: TraitInstId<'db>,
 ) -> Option<(ImplementorId<'db>, Vec<TraitInstId<'db>>)> {
@@ -235,9 +233,11 @@ pub(crate) fn callable_copy_implementor<'db>(
     if goal.def(db) != copy_trait {
         return None;
     }
-    let components = match CallableValue::of(db, goal.self_ty(db))? {
-        CallableValue::Func(..) => Vec::new(),
-        CallableValue::Closure(closure) => closure
+    let components = match CallableValue::of(db, goal.self_ty(db)) {
+        Some(CallableValue::Func(..)) => Vec::new(),
+        None if goal.self_ty(db).is_type_val(db).is_some() => Vec::new(),
+        None => return None,
+        Some(CallableValue::Closure(closure)) => closure
             .captures(db)
             .iter()
             .copied()

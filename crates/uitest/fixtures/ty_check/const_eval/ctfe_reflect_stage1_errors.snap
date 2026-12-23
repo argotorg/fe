@@ -1,0 +1,101 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage1_errors.fe
+---
+error[3-0037]: recursive constant definition
+    ┌─ src/reflect.fe:131:9
+    │
+131 │         __reflect_size_of(t)
+    │         ^^^^^^^^^^^^^^^^^^^^ this constant requires its own value
+
+error[3-0073]: recursive constant definition
+    ┌─ ctfe_reflect_stage1_errors.fe:48:41
+    │
+ 48 │ const SELF_SIZE: usize uses (Reflect) = size_of(SelfRef)
+    │                                         ^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/reflect.fe:131:9
+    │
+131 │         __reflect_size_of(t)
+    │         -------------------- this constant requires its own value
+
+error[3-0099]: `CompileTime` is a compile-time-only type
+   ┌─ ctfe_reflect_stage1_errors.fe:27:13
+   │
+27 │     pub ct: CompileTime,
+   │             ^^^^^^^^^^^ a compile-time-only type cannot be a field
+
+error[6-0002]: not all trait methods are implemented
+   ┌─ ctfe_reflect_stage1_errors.fe:32:18
+   │
+32 │ impl Reflect for FakeCap {
+   │                  ^^^^^^^ missing implementations: describe, field_type
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ ctfe_reflect_stage1_errors.fe:32:18
+   │
+32 │ impl Reflect for FakeCap {
+   │                  ^^^^^^^ `FakeCap` doesn't implement `CtfeCapabilitySeal`
+
+error[8-0036]: missing effect `Reflect` required by `type_eq`
+  ┌─ ctfe_reflect_stage1_errors.fe:8:22
+  │
+8 │ const BAD_EQ: bool = type_eq(u256, u256)
+  │                      ^^^^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
+  │
+  = only the compile-time root can provide `Reflect`
+  = request it on this constant with `uses (Reflect)` before `=`
+
+error[8-0036]: missing effect `Reflect` required by `size_of`
+  ┌─ ctfe_reflect_stage1_errors.fe:9:25
+  │
+9 │ const BAD_SIZE: usize = size_of(u256)
+  │                         ^^^^^^^^^^^^^ `size_of` requires effect `Reflect` to be in scope
+  │
+  = only the compile-time root can provide `Reflect`
+  = request it on this constant with `uses (Reflect)` before `=`
+
+error[8-0036]: missing effect `Reflect` required by `kind_of`
+   ┌─ ctfe_reflect_stage1_errors.fe:10:28
+   │
+10 │ const BAD_KIND: TypeKind = kind_of(u256)
+   │                            ^^^^^^^^^^^^^ `kind_of` requires effect `Reflect` to be in scope
+   │
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
+
+error[8-0036]: missing effect `Reflect` required by `reflect_helper`
+   ┌─ ctfe_reflect_stage1_errors.fe:13:27
+   │
+13 │ const NO_ESCALATE: bool = reflect_helper(u256)
+   │                           ^^^^^^^^^^^^^^^^^^^^ `reflect_helper` requires effect `Reflect` to be in scope
+   │
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
+
+error[8-0036]: missing effect `Reflect` required by `type_eq`
+   ┌─ ctfe_reflect_stage1_errors.fe:17:5
+   │
+17 │     type_eq(t, u256)
+   │     ^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
+   │
+   = only the compile-time root can provide `Reflect`
+   = require it in this function's signature with `uses (r: Reflect)`
+
+error[8-0036]: missing effect `Reflect` required by `size_of`
+   ┌─ ctfe_reflect_stage1_errors.fe:21:28
+   │
+21 │ pub fn bad_array() -> [u8; size_of(u8)] {
+   │                            ^^^^^^^^^^^ `size_of` requires effect `Reflect` to be in scope
+   │
+   = type-level constant expressions cannot inherit effects from the enclosing item
+   = compute the value in a named constant with `const NAME: ... uses (Reflect) = ...` and use `NAME` here
+
+error[8-0153]: unsupported entry effect
+   ┌─ ctfe_reflect_stage1_errors.fe:45:31
+   │
+45 │ const BAD_EFFECT: usize uses (u256) = 1
+   │                               ^^^^ the root effect `CompileTime` does not provide `u256`
+   │
+   = a `const` item receives its effects from the compile-time root effect, `CompileTime`

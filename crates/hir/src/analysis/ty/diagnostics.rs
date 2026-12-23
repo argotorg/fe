@@ -317,6 +317,10 @@ pub enum TyLowerDiag<'db> {
         abort: ConstAbort<'db>,
     },
     ConstEvalNonConstCall(DynLazySpan<'db>),
+    ConstEvalCapabilityDenied {
+        span: DynLazySpan<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstEvalDivisionByZero(DynLazySpan<'db>),
     ConstEvalOutOfBounds(DynLazySpan<'db>),
     ConstEvalInvalidOperation {
@@ -504,6 +508,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalAssertionFailed { .. } => 36,
             Self::ConstEvalAborted { .. } => 72,
             Self::ConstEvalNonConstCall(_) => 24,
+            Self::ConstEvalCapabilityDenied { .. } => 100,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
             Self::ConstEvalInvalidOperation { .. } => 52,
@@ -617,6 +622,14 @@ pub enum MarkerPosition {
     Initializer,
     /// A `for` loop's base.
     LoopBase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum MissingEffectSite {
+    Const,
+    AnonConst,
+    Drop,
+    Function,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -744,7 +757,8 @@ pub enum BodyDiag<'db> {
         func: Func<'db>,
         key: HirTypeId<'db>,
         mode: ModeMarker,
-        in_drop: bool,
+        site: MissingEffectSite,
+        compile_time_only: bool,
     },
 
     /// A call needs an abstract row, which only the caller's own can supply.
@@ -1475,10 +1489,16 @@ pub enum BodyDiag<'db> {
     },
 
     // Const fn / const-check diagnostics -----------------------------------
+    ConstItemMutableEffect(DynLazySpan<'db>),
     ConstFnEffectsNotAllowed(DynLazySpan<'db>),
     ConstFnNonConstCall {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
+    },
+    ConstFnCapabilityDenied {
+        primary: DynLazySpan<'db>,
+        callee: CallableDef<'db>,
+        required: super::const_check::EvalProfile,
     },
     ConstFnEffectfulCall {
         primary: DynLazySpan<'db>,
@@ -1788,8 +1808,10 @@ impl<'db> BodyDiag<'db> {
             Self::RecvFallbackOnlyInBareBlock { .. } => 78,
             Self::RecvDuplicateFallback { .. } => 79,
             Self::RecvFallbackReturnTypeNotAllowed { .. } => 80,
+            Self::ConstItemMutableEffect(_) => 166,
             Self::ConstFnEffectsNotAllowed(_) => 55,
             Self::ConstFnNonConstCall { .. } => 62,
+            Self::ConstFnCapabilityDenied { .. } => 167,
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,

@@ -14,10 +14,12 @@ use crate::{
         },
     },
     core::semantic::param_env,
-    hir_def::{Contract, Func, IdentId, ImplTrait, scope_graph::ScopeId},
+    hir_def::{Const, Contract, Func, IdentId, ImplTrait, scope_graph::ScopeId},
 };
 
-use super::{resolve_contract_root_effect_ty, resolve_func_root_effect_ty};
+use super::{
+    resolve_const_root_effect_ty, resolve_contract_root_effect_ty, resolve_func_root_effect_ty,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]
 pub enum AddressSpace {
@@ -64,6 +66,7 @@ pub struct ProviderSemantics<'db> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum RootProviderSiteKind {
     Func,
+    Const,
     Contract,
     ContractInit,
     ContractRecvArm,
@@ -78,6 +81,7 @@ pub enum RootProviderSiteKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum RootProviderScope<'db> {
     Func(Func<'db>),
+    Const(Const<'db>),
     Contract(Contract<'db>),
 }
 
@@ -85,10 +89,13 @@ impl<'db> RootProviderScope<'db> {
     pub fn of_site(site: EffectParamSite<'db>) -> Self {
         match site {
             EffectParamSite::Func(func, _) => Self::Func(func),
+            EffectParamSite::Const(const_) => Self::Const(const_),
             EffectParamSite::Contract(contract)
             | EffectParamSite::ContractInit { contract }
             | EffectParamSite::ContractRecvArm { contract, .. } => Self::Contract(contract),
-            EffectParamSite::Closure(_) => unreachable!("a closure has no root providers"),
+            EffectParamSite::Closure(_) => {
+                unreachable!("closures have no root providers")
+            }
         }
     }
 }
@@ -114,6 +121,9 @@ pub fn registered_root_providers<'db>(
 ) -> &'db [RootProviderRegistration<'db>] {
     match site {
         EffectParamSite::Func(func, _) => registered_root_providers_for_func(db, func).as_slice(),
+        EffectParamSite::Const(const_) => {
+            registered_root_providers_for_const(db, const_).as_slice()
+        }
         EffectParamSite::Closure(_) => &[],
         EffectParamSite::Contract(contract) => {
             registered_root_providers_for_contract(db, contract, RootProviderSiteKind::Contract)
@@ -143,6 +153,14 @@ fn registered_root_providers_for_func<'db>(
 }
 
 #[salsa::tracked]
+fn registered_root_providers_for_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<RootProviderRegistration<'db>> {
+    registered_root_providers_for_scope(db, RootProviderSiteKind::Const, const_.scope())
+}
+
+#[salsa::tracked]
 fn registered_root_providers_for_contract<'db>(
     db: &'db dyn HirAnalysisDb,
     contract: Contract<'db>,
@@ -159,6 +177,7 @@ fn registered_root_providers_for_scope<'db>(
     let assumptions = PredicateListId::empty_list(db);
     let provider_ty = match site_kind {
         RootProviderSiteKind::Func => resolve_func_root_effect_ty(db, scope, assumptions),
+        RootProviderSiteKind::Const => resolve_const_root_effect_ty(db, scope, assumptions),
         RootProviderSiteKind::Contract
         | RootProviderSiteKind::ContractInit
         | RootProviderSiteKind::ContractRecvArm => {

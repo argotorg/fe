@@ -22,7 +22,9 @@ use crate::analysis::{
         struct_const, tuple_const,
     },
     ty::{
-        const_check::{CalleeAdmission, EvalProfile, InstanceEffects},
+        const_check::{
+            CalleeAdmission, EvalProfile, InstanceEffects, requested_eval_profile_for_owner,
+        },
         const_expr::{ConstExpr, ConstExprId, ConstInvocation},
         const_ty::{
             ConstTyData, ConstTyId, const_ty_from_assoc_const_use,
@@ -456,18 +458,21 @@ fn admit_term_graph<'db>(
     if depth_limit == 0 || work_limit == 0 {
         return Ok(false);
     }
-    let mut pending = vec![(root, origin, 0, frontier)];
+    let mut pending = vec![((root, config.profile), origin, 0, frontier)];
     let mut seen = FxHashSet::default();
     if frontier.is_empty() {
-        seen.insert(root);
+        seen.insert((root, config.profile));
     }
     let mut admitted = true;
-    while let Some((key, origin, depth, frontier)) = pending.pop() {
+    while let Some(((key, profile), origin, depth, frontier)) = pending.pop() {
         let owner = key.owner(db);
         if let BodyOwner::Func(func, mode) = owner {
-            match config.profile.admit_func(db, func, mode) {
+            match profile.admit_func(db, func, mode) {
                 CalleeAdmission::DisallowedExtern => {
                     return Err(CtfeError::NonConstCall { origin });
+                }
+                CalleeAdmission::CapabilityDenied { required } => {
+                    return Err(CtfeError::CapabilityDenied { origin, required });
                 }
                 CalleeAdmission::UnsupportedEffects => {
                     return Err(CtfeError::NotConstEvaluable { origin });
@@ -478,7 +483,7 @@ fn admit_term_graph<'db>(
             }
         }
         if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
-            match config.profile.admit_instance_effects(db, key) {
+            match profile.admit_instance_effects(db, key) {
                 InstanceEffects::Pure | InstanceEffects::MemoryProviders => {}
                 InstanceEffects::Unsupported => {
                     return Err(CtfeError::NotConstEvaluable { origin });
@@ -536,9 +541,13 @@ fn admit_term_graph<'db>(
                 let callee_frontier = std::mem::take(&mut nested);
                 if let SStmtKind::Assign { expr, .. } = &stmt.kind {
                     let (child, origin) = match expr {
-                        SExpr::Call { callee, .. } => (callee.key, root_origin(stmt.origin)),
+                        SExpr::Call { callee, .. } => {
+                            ((callee.key, profile), root_origin(stmt.origin))
+                        }
                         SExpr::Const(SConst::Ref(reference)) => {
-                            (reference.instance(db), root_origin(reference.origin(db)))
+                            let key = reference.instance(db);
+                            let profile = requested_eval_profile_for_owner(db, key.owner(db));
+                            ((key, profile), root_origin(reference.origin(db)))
                         }
                         SExpr::CodeRegionRef { .. }
                         | SExpr::CodeRegionLen { .. }
@@ -551,7 +560,7 @@ fn admit_term_graph<'db>(
                     };
                     if callee_frontier
                         .last()
-                        .is_some_and(|frame| frame.key == child)
+                        .is_some_and(|frame| frame.key == child.0)
                     {
                         pending.push((child, origin, depth + 1, callee_frontier));
                         continue;

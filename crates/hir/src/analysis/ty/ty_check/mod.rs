@@ -179,7 +179,8 @@ pub fn check_func_body<'db>(
             func: callee,
             key,
             mode: ModeMarker::Mut,
-            in_drop,
+            site,
+            compile_time_only,
         }) = &diag
             && let Some(FuncBodyDiag::Body(BodyDiag::MissingEffect { mode, .. })) =
                 diags.iter_mut().find(|other| {
@@ -189,7 +190,8 @@ pub fn check_func_body<'db>(
                             func: *callee,
                             key: *key,
                             mode: ModeMarker::None,
-                            in_drop: *in_drop,
+                            site: *site,
+                            compile_time_only: *compile_time_only,
                         })
                 })
         {
@@ -247,6 +249,18 @@ pub(crate) fn const_type_diag<'db>(
             return Some(TyLowerDiag::NormalTypeExpected { span, given: ty }.into());
         }
         return Some(TyLowerDiag::ExpectedStarKind(span).into());
+    }
+    let shape = ty.runtime_shape(db, PredicateListId::empty_list(db));
+    if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+        return Some(
+            TyLowerDiag::CompileTimeOnlyType {
+                span,
+                shape,
+                ty,
+                position: "the type of a `const`",
+            }
+            .into(),
+        );
     }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
         return Some(
@@ -934,6 +948,133 @@ pub(crate) fn effect_key_wf_diag<'db>(
     wf.diag(db, span.into(), true).map(FuncBodyDiag::Ty)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub(super) struct ConstEffects<'db> {
+    pub(super) diags: Vec<FuncBodyDiag<'db>>,
+    pub(super) reflects: bool,
+}
+
+// Resolve against the concrete root without assuming the effects being checked.
+#[salsa::tracked]
+pub(super) fn resolve_const_effects<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> ConstEffects<'db> {
+    let mut diags = Vec::new();
+    if !const_.has_effects(db) {
+        return ConstEffects {
+            diags,
+            reflects: false,
+        };
+    }
+    let effects = const_.effects(db);
+    let assumptions = PredicateListId::empty_list(db);
+    let reflect = super::corelib::resolve_core_trait(db, const_.scope(), &["reflect", "Reflect"]);
+    let mut valid = true;
+    let mut reflects = false;
+    let root_ty = registered_root_providers(db, EffectParamSite::Const(const_))
+        .first()
+        .map(|registration| registration.provider_ty);
+    for (idx, effect) in effects.data(db).iter().enumerate() {
+        if effect.mode == ModeMarker::MaybeMut {
+            diags.push(
+                BodyDiag::MaybeMutWithoutMode {
+                    primary: EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(db, idx)
+                        .into(),
+                }
+                .into(),
+            );
+        } else if effect.mode == ModeMarker::Mut {
+            diags.push(
+                BodyDiag::ConstItemMutableEffect(
+                    EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(db, idx)
+                        .into(),
+                )
+                .into(),
+            );
+        }
+        let Some(key_ty) = effect.key_ty.to_opt() else {
+            valid = false;
+            continue;
+        };
+        let key = resolve_effect_key(db, key_ty, const_.scope(), assumptions);
+        if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+            diags.push(
+                BodyDiag::AmbiguousEffectRow {
+                    owner: EffectParamOwner::Const(const_),
+                    key: key_ty,
+                    idx,
+                    candidates,
+                }
+                .into(),
+            );
+        } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+            valid = false;
+            for diag in invalid_effect_key_diags(
+                db,
+                EffectParamOwner::Const(const_),
+                idx,
+                key_ty,
+                const_.scope(),
+                assumptions,
+            ) {
+                diags.push(diag);
+            }
+        } else if EffectParamOwner::Const(const_).key_is_ill_formed(db, key_ty) {
+            valid = false; // Reported with the const's written types.
+        } else if let Some(diag) = effect_key_wf_diag(
+            db,
+            EffectParamOwner::Const(const_),
+            idx,
+            key_ty,
+            &key,
+            (
+                const_.scope(),
+                TraitSolveCx::new(db, const_.scope()).with_assumptions(assumptions),
+            ),
+            |diag| diags.push(diag),
+        ) {
+            diags.push(diag);
+        } else if let Some(root_ty) = root_ty {
+            let provided = match key {
+                ResolvedEffectKey::Trait(schema) => {
+                    let goal = instantiate_trait_self(db, schema.into_trait_inst(db), root_ty);
+                    reflects |= Some(goal.def(db)) == reflect;
+                    super::trait_resolution::goal_holds(
+                        db,
+                        TraitSolveCx::new(db, const_.scope()),
+                        goal,
+                    )
+                }
+                ResolvedEffectKey::Type(schema) => {
+                    let matches_root =
+                        normalize_ty(db, schema.carrier, const_.scope(), assumptions) == root_ty;
+                    reflects |= matches_root;
+                    matches_root
+                }
+                _ => false,
+            };
+            if !provided {
+                diags.push(
+                    BodyDiag::EntryEffectNotProvided {
+                        owner: EffectParamOwner::Const(const_),
+                        key: key_ty,
+                        idx,
+                        root_ty,
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    ConstEffects {
+        reflects: valid && diags.is_empty() && reflects,
+        diags,
+    }
+}
+
 fn check_effect_key_at<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: EffectParamOwner<'db>,
@@ -1467,7 +1608,11 @@ fn const_body_ctfe_diags_with_context<'db>(
             EvidenceList::none(db),
         );
         let request = const_computation_for_instance(db, key, Vec::new());
-        match describe_const_computation(db, request, CtfeConfig::default()) {
+        let config = CtfeConfig {
+            profile: crate::analysis::ty::const_check::requested_eval_profile_for_body(db, body),
+            ..CtfeConfig::default()
+        };
+        match describe_const_computation(db, request, config) {
             EvalOutcome::Failed(failure) => Ok(EvalOutcome::Failed(failure)),
             EvalOutcome::Ready(_) | EvalOutcome::Blocked(_) => return diags,
         }
@@ -1589,6 +1734,12 @@ fn const_body_ctfe_diags_with_context<'db>(
             InvalidCause::ConstEvalRecursiveConst { .. } => "depends recursively on itself".into(),
             InvalidCause::ConstEvalNonConstCall { .. } => {
                 "called a function not supported in const context".into()
+            }
+            InvalidCause::ConstEvalCapabilityDenied { required, .. } => {
+                format!(
+                    "required `{}` compile-time capability profile",
+                    required.name()
+                )
             }
             InvalidCause::ConstEvalInvariant { message, .. } => {
                 format!("hit a compiler invariant: {message}")
@@ -2051,7 +2202,10 @@ impl<'db> TyChecker<'db> {
             BodyOwner::Func(func, _) => {
                 self.check_free_func_effect_list(func, func.effects(self.db))
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => self
+                .diags
+                .extend_from_slice(&resolve_const_effects(self.db, const_).diags),
+            BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
             owner @ BodyOwner::ContractInit { contract } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
             }

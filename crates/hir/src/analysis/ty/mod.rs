@@ -212,7 +212,7 @@ fn copy_goal_has_possible_impl<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: trait_def::TraitInstId<'db>,
 ) -> bool {
-    if closure::callable_copy_implementor(db, inst).is_some() {
+    if closure::structural_copy_implementor(db, inst).is_some() {
         return true;
     }
     let Some(self_base) = concrete_copy_candidate_base(db, inst.self_ty(db)) else {
@@ -1001,6 +1001,16 @@ pub fn resolve_func_root_effect_ty<'db>(
         Target::Evm => resolve_contract_root_effect_ty(db, scope, assumptions),
         Target::Wasm => resolve_ty_path(db, WASM_ROOT_EFFECT_TY_PATH, scope, assumptions),
     }
+}
+
+/// The compile-time root capability provider supplied to `const ... uses (...)`
+/// items: `core::reflect::CompileTime`.
+pub fn resolve_const_root_effect_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    _assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    corelib::resolve_lib_type_path(db, scope, "core::reflect::CompileTime")
 }
 
 fn resolve_ty_path<'db>(
