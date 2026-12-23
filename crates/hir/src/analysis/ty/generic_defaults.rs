@@ -290,6 +290,33 @@ pub(crate) fn type_default_diags<'db>(
             ConstBodyLowering::Deferred,
         );
         if errors.is_empty()
+            && let Ok(Some(GenericDefault::Type { ty, .. })) = generic_default(db, owner, view.idx)
+        {
+            let ty = super::normalize::normalize_ty(
+                db,
+                ty.instantiate_identity(),
+                owner.scope(),
+                default_assumptions(db, owner),
+            );
+            if ty.contains_root_only_provider(db) {
+                errors.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: span.clone().into(),
+                        ty,
+                        position: "a generic type default",
+                    }
+                    .into(),
+                );
+            } else if !super::scope_has_u64_capability(db, owner.scope()) && ty.contains_u64(db) {
+                errors.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: span.clone().into(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        if errors.is_empty()
             && let Err(error) = generic_default(db, owner, view.idx)
         {
             if let Some(name) = error.forward_ref(db) {

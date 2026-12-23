@@ -1052,6 +1052,26 @@ fn emit_runtime_compile_time_only_diags<'db>(
     let Some(body) = owner.body(db) else {
         return;
     };
+    // An ordinary trait can be supplied by a restricted host several calls
+    // upstream. Only the instantiated effect environment identifies that host.
+    let typed = instance.typed_body(db);
+    if !crate::analysis::ty::is_builtin_ingot(body.scope().ingot(db).kind(db))
+        && !instance.effect_bindings(db).is_empty()
+    {
+        for id in typed.ordinary_value_exprs(db, body) {
+            let Some(binding @ LocalBinding::EffectParam { .. }) = typed.expr_binding(id) else {
+                continue;
+            };
+            let ty = instance.binding_ty(db, binding);
+            if ty.contains_root_only_provider(db) {
+                diags.push(Box::new(TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: id.span(body).into(),
+                    ty,
+                    position: "a value expression",
+                }));
+            }
+        }
+    }
     let Ok(artifacts) = normalize_semantic_body(db, instance) else {
         return;
     };

@@ -1802,3 +1802,34 @@ fn target_root_abilities_const_generics() {
     );
     assert_eq!(errors.matches("error[3-0102]").count(), 2, "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_forwarded_provider() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+trait Ping {}
+impl Ping for Host {}
+fn consume<T>(_ x: T) {}
+fn helper() uses (p: Ping) { consume(p) }
+#[test]
+fn probe() uses (p: Ping) { helper() }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0101]") && errors.contains("consume(p)"),
+        "{errors}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_generic_default() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        "fn width<T = u64>() -> usize { core::ptr::size_of<T>() }\nfn probe() -> usize { width() }",
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

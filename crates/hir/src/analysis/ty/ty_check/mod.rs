@@ -8078,6 +8078,49 @@ impl<'db> TypedBody<'db> {
         Some(binding.def_span_in_body(db, body))
     }
 
+    pub(crate) fn ordinary_value_exprs(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+    ) -> Vec<ExprId> {
+        // Effect access consumes a binding directly. Every other expression
+        // produces an ordinary value, including discarded aggregates and captures.
+        let mut receivers = rustc_hash::FxHashSet::default();
+        let mut bindings = rustc_hash::FxHashSet::default();
+        for (_, expr) in body.exprs(db).iter() {
+            match expr {
+                Partial::Present(Expr::MethodCall(receiver, ..)) => {
+                    receivers.insert(*receiver);
+                }
+                Partial::Present(Expr::With(entries, _)) => {
+                    bindings.extend(entries.iter().map(|entry| entry.value));
+                }
+                _ => {}
+            }
+        }
+        body.exprs(db)
+            .iter()
+            .filter_map(|(id, expr)| {
+                if !expr.is_present() {
+                    return None;
+                }
+                match self.expr_binding(id) {
+                    Some(LocalBinding::EffectParam { .. })
+                        if receivers.contains(&id) || bindings.contains(&id) =>
+                    {
+                        None
+                    }
+                    Some(LocalBinding::Param {
+                        site: ParamSite::Func(func),
+                        idx: 0,
+                        ..
+                    }) if receivers.contains(&id) && func.is_method(db) => None,
+                    _ => Some(id),
+                }
+            })
+            .collect()
+    }
+
     /// Get the binding kind for an expression that references a local binding.
     ///
     /// Returns the identity of the binding (param index, pattern id, or effect param ident).
@@ -8835,39 +8878,8 @@ impl<'db> TyCheckerFinalizer<'db> {
         if crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
             return;
         }
-        // Effect access consumes a binding directly. Every other expression
-        // produces an ordinary value, including discarded aggregates and captures.
-        let mut receivers = rustc_hash::FxHashSet::default();
-        let mut bindings = rustc_hash::FxHashSet::default();
-        for (_, expr) in body.exprs(db).iter() {
-            match expr {
-                Partial::Present(Expr::MethodCall(receiver, ..)) => {
-                    receivers.insert(*receiver);
-                }
-                Partial::Present(Expr::With(entries, _)) => {
-                    bindings.extend(entries.iter().map(|entry| entry.value));
-                }
-                _ => {}
-            }
-        }
-        for (id, expr) in body.exprs(db).iter() {
-            if !expr.is_present() {
-                continue;
-            }
-            let sealed_binding = match self.body.expr_binding(id) {
-                Some(LocalBinding::EffectParam { site, idx, .. }) => {
-                    if receivers.contains(&id) || bindings.contains(&id) {
-                        continue;
-                    }
-                    restricted_effect_binding(db, site, idx)
-                }
-                Some(LocalBinding::Param {
-                    site: ParamSite::Func(func),
-                    idx: 0,
-                    ..
-                }) if receivers.contains(&id) && func.is_method(db) => continue,
-                _ => false,
-            };
+        for id in self.body.ordinary_value_exprs(db, body) {
+            let sealed_binding = matches!(self.body.expr_binding(id), Some(LocalBinding::EffectParam { site, idx, .. }) if restricted_effect_binding(db, site, idx));
             let ty = normalize_ty(db, self.body.expr_ty(db, id), scope, assumptions);
             if sealed_binding || ty.contains_root_only_provider(db) {
                 self.diags.push(
