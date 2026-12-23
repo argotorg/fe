@@ -9215,3 +9215,34 @@ fn target() -> u256 {
         );
     }
 }
+
+#[cfg(test)]
+mod type_value_tests {
+    use crate::test_db::{HirAnalysisTestDb, format_diagnostics};
+
+    #[test]
+    fn applied_self_is_not_a_type_constructor() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "self_kind.fe".into(),
+            r#"struct Wrapper<T> { value: T }
+impl Wrapper<u8> {
+    fn concrete() -> Type { Self }
+    fn constructor() -> Type<* -> *> { Wrapper }
+    fn invalid() -> Type<* -> *> { Self }
+}
+impl<T> Wrapper<T> {
+    fn generic() -> Type { Self }
+    fn also_invalid() -> Type<* -> *> { Self }
+}"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 2, "{text}");
+        assert!(
+            text.contains("fn invalid") && text.contains("fn also_invalid"),
+            "{text}"
+        );
+    }
+}
