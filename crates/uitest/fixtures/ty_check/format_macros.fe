@@ -57,3 +57,11 @@ fn not_a_buffer() {
 fn no_buffer() {
     write!()
 }
+
+fn untyped_integer_after_text() uses (out: mut Stdout) {
+    println!("x =", 51)
+}
+
+fn untyped_integer_sum() -> MemBuffer {
+    format!(1 + 2)
+}

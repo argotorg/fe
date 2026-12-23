@@ -5843,6 +5843,12 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             "no default type is provided for an integer type. consider giving integer type".to_string()
                         }
                         TyData::TyVar(_) => "consider giving `: Type` here".to_string(),
+                        // A function's type can't be written, but its integer's can.
+                        TyData::TyBase(TyBase::Func(_))
+                            if ty.generic_args(db).iter().any(|arg| arg.is_integral_var(db)) =>
+                        {
+                            "consider giving the integer a type, as in `0 as u256`".to_string()
+                        }
                         _ => format!("consider giving `: {}` here", ty.pretty_print(db)),
                     };
                     ("type annotation is needed".to_string(), hint)
