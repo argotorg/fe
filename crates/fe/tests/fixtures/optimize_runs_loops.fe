@@ -1,0 +1,20 @@
+use core::hint::black_box
+use std::abi::sol
+
+msg RunMsg {
+    #[selector = sol("run(uint256)")]
+    Run { seed: u256 } -> u256,
+}
+
+pub contract AutoLoop {
+    recv RunMsg {
+        Run { seed } -> u256 {
+            var acc: u256 = seed
+            for i in 0..12 {
+                let mixed: u256 = (acc << 3) ^ (acc >> 5) ^ ((i as u256) + 17)
+                acc = black_box(mixed)
+            }
+            acc
+        }
+    }
+}

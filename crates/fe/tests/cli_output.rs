@@ -2217,6 +2217,29 @@ fn test_cli_build_emit_metadata_settings_reflect_optimize_and_arithmetic() {
     assert_eq!(value["settings"]["dependencyArithmetic"], "defer");
 }
 
+fn build_optimizer_artifacts(
+    dir: &Path,
+    contract: &str,
+    out: &str,
+    args: &[&str],
+) -> (Value, Vec<u8>, String) {
+    let mut command = vec![
+        "build",
+        "--emit",
+        "runtime-bytecode,metadata",
+        "--out-dir",
+        out,
+    ];
+    command.extend_from_slice(args);
+    let (output, code) = run_fe_main_in_dir(&command, dir);
+    assert_eq!(code, 0, "{command:?}: {output}");
+
+    let artifacts = dir.join(out);
+    let meta = fs::read(artifacts.join(format!("{contract}.metadata.json"))).unwrap();
+    let runtime = fs::read(artifacts.join(format!("{contract}.runtime.bin"))).unwrap();
+    (serde_json::from_slice(&meta).unwrap(), runtime, output)
+}
+
 #[test]
 fn test_cli_build_optimize_runs_round_trip() {
     // A shifted constant gives the backend a choice between a short sequence and PUSH32.
@@ -2239,20 +2262,7 @@ pub contract Foo {
     )
     .unwrap();
     let build = |out: &str, args: &[&str]| {
-        let mut command = vec![
-            "build",
-            "--emit",
-            "runtime-bytecode,metadata",
-            "--out-dir",
-            out,
-        ];
-        command.extend_from_slice(args);
-        let (output, code) = run_fe_main_in_dir(&command, dir);
-        assert_eq!(code, 0, "{command:?}: {output}");
-        let meta: Value =
-            serde_json::from_slice(&fs::read(dir.join(out).join("Foo.metadata.json")).unwrap())
-                .unwrap();
-        let runtime = fs::read(dir.join(out).join("Foo.runtime.bin")).unwrap();
+        let (meta, runtime, output) = build_optimizer_artifacts(dir, "Foo", out, args);
         (meta["settings"]["optimizer"].clone(), runtime, output)
     };
     let (settings, small, _) = build("small", &["foo.fe", "--optimize-runs", "0"]);
@@ -2295,6 +2305,97 @@ pub contract Foo {
     );
     assert_eq!(settings, settings2);
     assert_eq!(rebuilt, small);
+}
+
+#[test]
+fn test_cli_build_optimize_runs_controls_loop_unrolling() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("loop.fe"),
+        include_str!("fixtures/optimize_runs_loops.fe"),
+    )
+    .unwrap();
+
+    let build = |runs: u64| {
+        let out = format!("runs-{runs}");
+        let (meta, runtime, _) = build_optimizer_artifacts(
+            dir,
+            "AutoLoop",
+            &out,
+            &[
+                "loop.fe",
+                "-O2",
+                &format!("--optimize-runs={runs}"),
+                "--emit=ir",
+            ],
+        );
+        assert_eq!(meta["settings"]["optimizer"]["runs"], runs);
+        let ir = fs::read_to_string(dir.join(&out).join("loop.sona")).unwrap();
+
+        let from = format!("{out}/AutoLoop.metadata.json");
+        let (replayed, rebuilt, _) = build_optimizer_artifacts(
+            dir,
+            "AutoLoop",
+            &format!("replay-{runs}"),
+            &["--from-metadata", &from],
+        );
+        assert_eq!(
+            replayed["settings"]["optimizer"],
+            meta["settings"]["optimizer"]
+        );
+        assert_eq!(rebuilt, runtime, "replaying runs={runs}");
+        (ir, runtime.len())
+    };
+
+    // Each iteration calls black_box once. Count copies to distinguish full
+    // unrolling from partial unrolling.
+    let (rolled, small) = build(1);
+    let (unrolled, large) = build(10_000);
+    assert!(rolled.contains("phi "), "{rolled}");
+    assert_eq!(rolled.matches("black_box ").count(), 1, "{rolled}");
+    assert!(!unrolled.contains("phi "), "{unrolled}");
+    assert_eq!(unrolled.matches("black_box ").count(), 12, "{unrolled}");
+    assert!(large > small, "the unrolled runtime should grow");
+}
+
+#[test]
+fn test_cli_build_optimize_runs_rejects_invalid_metadata() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("foo.fe"),
+        include_str!("fixtures/cli_output/build/simple_contract.fe"),
+    )
+    .unwrap();
+    let (mut metadata, ..) = build_optimizer_artifacts(dir, "Foo", "original", &["foo.fe"]);
+
+    // Only omission selects the default policy. An explicit null is malformed.
+    assert!(metadata["settings"]["optimizer"].get("runs").is_none());
+    let out = dir.join("invalid");
+    let args = [
+        "build",
+        "--from-metadata",
+        "-",
+        "--out-dir",
+        out.to_str().unwrap(),
+    ];
+    for runs in [
+        Value::Null,
+        (-1).into(),
+        1.5.into(),
+        false.into(),
+        "200".into(),
+    ] {
+        metadata["settings"]["optimizer"]["runs"] = runs;
+        let (output, code) = run_fe_main_with_stdin(&args, &metadata.to_string());
+        assert_ne!(code, 0, "accepted {}", metadata["settings"]["optimizer"]);
+        assert!(
+            output.contains("metadata optimizer runs must be a non-negative integer or `max`"),
+            "{output}"
+        );
+        assert!(!out.join("Foo.runtime.bin").exists());
+    }
 }
 
 #[test]
