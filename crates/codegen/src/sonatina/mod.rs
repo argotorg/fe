@@ -384,7 +384,7 @@ fn merged_section_observability<'db>(
         objects_by_name: &HashMap<String, mir::RuntimeObject<'db>>,
         artifacts_by_name: &HashMap<&str, &ObjectArtifact>,
         section_artifact: &SectionArtifact,
-        section: &mir::RuntimeSection<'db>,
+        embeds: &[mir::RuntimeEmbed],
         path: &mut FxHashSet<(String, mir::RuntimeSectionName)>,
         external_embeds: ExternalEmbeds,
     ) -> Result<Option<SectionObservability>, LowerError> {
@@ -400,15 +400,15 @@ fn merged_section_observability<'db>(
                     merged.section.0
                 ))
             })?;
-        let expected_section_bytes =
-            embed_cursor
-                .checked_add(merged.embed_bytes)
-                .ok_or_else(|| {
-                    LowerError::Internal(format!(
-                        "observability section `{}` embed layout overflows",
-                        merged.section.0
-                    ))
-                })?;
+        let expected_section_bytes = embed_cursor
+            .checked_add(merged.embed_bytes)
+            .and_then(|total| total.checked_add(merged.trailer_bytes))
+            .ok_or_else(|| {
+                LowerError::Internal(format!(
+                    "observability section `{}` embed layout overflows",
+                    merged.section.0
+                ))
+            })?;
         if expected_section_bytes != merged.section_bytes {
             return Err(LowerError::Internal(format!(
                 "observability section `{}` layout describes {expected_section_bytes} bytes but reports {}",
@@ -416,7 +416,7 @@ fn merged_section_observability<'db>(
             )));
         }
 
-        for embed in &section.embeds {
+        for embed in embeds {
             if external_embeds == ExternalEmbeds::Data
                 && matches!(embed.source, mir::RuntimeSectionRef::External { .. })
             {
@@ -438,7 +438,7 @@ fn merged_section_observability<'db>(
                     objects_by_name,
                     artifacts_by_name,
                     embedded_artifact,
-                    &embedded_section,
+                    &embedded_section.embeds,
                     path,
                     external_embeds,
                 )?,
@@ -465,10 +465,11 @@ fn merged_section_observability<'db>(
             path.remove(&embed_key);
         }
 
-        if embed_cursor != merged.section_bytes {
+        let embed_end = merged.section_bytes - merged.trailer_bytes;
+        if embed_cursor != embed_end {
             return Err(LowerError::Internal(format!(
-                "observability section `{}` merged embeds end at {embed_cursor} but section size is {}",
-                merged.section.0, merged.section_bytes
+                "observability section `{}` merged embeds end at {embed_cursor} but embed region ends at {embed_end}",
+                merged.section.0
             )));
         }
 
@@ -485,7 +486,7 @@ fn merged_section_observability<'db>(
         objects_by_name,
         artifacts_by_name,
         section_artifact,
-        section,
+        &section.embeds,
         &mut path,
         external_embeds,
     )
@@ -573,7 +574,7 @@ fn merge_embedded_pc_map(
                 "observability embed {embed_key:?} symbol range overflows"
             ))
         })?;
-    if symbol_end > merged.section_bytes {
+    if symbol_end > merged.section_bytes.saturating_sub(merged.trailer_bytes) {
         return Err(LowerError::Internal(format!(
             "observability embed {embed_key:?} symbol range [{}, {symbol_end}) exceeds section size {}",
             symbol_def.offset, merged.section_bytes
@@ -585,6 +586,15 @@ fn merge_embedded_pc_map(
             embedded.section_bytes, symbol_def.size
         )));
     }
+    let child_pc_bound = embedded
+        .section_bytes
+        .checked_sub(embedded.trailer_bytes)
+        .ok_or_else(|| {
+            LowerError::Internal(format!(
+                "observability embed {embed_key:?} trailer {} exceeds section size {}",
+                embedded.trailer_bytes, embedded.section_bytes
+            ))
+        })?;
     for mut entry in embedded.pc_map {
         if entry.pc_end < entry.pc_start {
             return Err(LowerError::Internal(format!(
@@ -592,10 +602,10 @@ fn merge_embedded_pc_map(
                 entry.pc_start, entry.pc_end
             )));
         }
-        if entry.pc_end > symbol_def.size {
+        if entry.pc_end > child_pc_bound {
             return Err(LowerError::Internal(format!(
-                "observability embed {embed_key:?} range [{}, {}) exceeds symbol size {}",
-                entry.pc_start, entry.pc_end, symbol_def.size
+                "observability embed {embed_key:?} range [{}, {}) exceeds symbol size {child_pc_bound}",
+                entry.pc_start, entry.pc_end
             )));
         }
         entry.pc_start = entry
@@ -777,6 +787,7 @@ fn all_unmapped_observability(
         code_bytes,
         data_bytes: 0,
         embed_bytes: section_bytes.saturating_sub(code_bytes),
+        trailer_bytes: 0,
         mapped_code_bytes: 0,
         unmapped_code_bytes: code_bytes,
         unmapped_reason_coverage,
@@ -2374,6 +2385,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             code_bytes: 0,
             data_bytes: 0,
             embed_bytes: section_bytes,
+            trailer_bytes: 0,
             mapped_code_bytes: 0,
             unmapped_code_bytes: 0,
             unmapped_reason_coverage: Default::default(),
@@ -2554,6 +2566,43 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
         )
         .unwrap_err();
         assert!(err.to_string().contains("disagrees with expected"));
+    }
+
+    #[test]
+    fn merged_observability_accounts_for_section_trailer() {
+        let embed_key = ("embedded".to_string(), mir::RuntimeSectionName::Runtime);
+        let mut with_trailer = test_embed_observability(12, &[]);
+        with_trailer.embed_bytes = 6;
+        with_trailer.trailer_bytes = 6;
+
+        merge_embedded_pc_map(
+            &mut with_trailer,
+            test_embed_observability(6, &[(0, 2)]),
+            SymbolDef { offset: 0, size: 6 },
+            &embed_key,
+        )
+        .expect("embed ending before trailer should succeed");
+
+        let err = merge_embedded_pc_map(
+            &mut with_trailer,
+            test_embed_observability(8, &[]),
+            SymbolDef { offset: 0, size: 8 },
+            &embed_key,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds section size"));
+
+        let mut child_with_trailer = test_embed_observability(6, &[(4, 6)]);
+        child_with_trailer.embed_bytes = 4;
+        child_with_trailer.trailer_bytes = 2;
+        let err = merge_embedded_pc_map(
+            &mut with_trailer,
+            child_with_trailer,
+            SymbolDef { offset: 0, size: 6 },
+            &embed_key,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds symbol size 4"));
     }
 
     #[test]
