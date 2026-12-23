@@ -1,5 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/const_range_non_const_collection.fe
 ---
@@ -14,55 +15,3 @@ error[6-0003]: trait bound is not satisfied
    │     │
    │     `Range<DropBound, DropBound>` doesn't implement `Copy`
    │     trait bound `DropBound::Repr: Copy` is not satisfied
-
-error[8-0062]: non-const call in `const fn`
-   ┌─ const_range_non_const_collection.fe:46:5
-   │
-46 │ ╭     for i in b {
-47 │ │         total += i
-48 │ │     }
-   │ ╰─────^ `start` is not a `const fn`
-   │
-   ┌─ src/iter.fe:23:8
-   │
-23 │     fn start(self) -> Self::Cursor uses E
-   │        ----- callee defined here
-
-error[8-0062]: non-const call in `const fn`
-   ┌─ const_range_non_const_collection.fe:46:5
-   │
-46 │ ╭     for i in b {
-47 │ │         total += i
-48 │ │     }
-   │ ╰─────^ `has` is not a `const fn`
-   │
-   ┌─ src/iter.fe:26:8
-   │
-26 │     fn has(self, _ c: Self::Cursor) -> bool uses E
-   │        --- callee defined here
-
-error[8-0062]: non-const call in `const fn`
-   ┌─ const_range_non_const_collection.fe:46:5
-   │
-46 │ ╭     for i in b {
-47 │ │         total += i
-48 │ │     }
-   │ ╰─────^ `next` is not a `const fn`
-   │
-   ┌─ src/iter.fe:30:8
-   │
-30 │     fn next(self, _ c: Self::Cursor) -> Self::Cursor uses E
-   │        ---- callee defined here
-
-error[8-0062]: non-const call in `const fn`
-   ┌─ const_range_non_const_collection.fe:46:5
-   │
-46 │ ╭     for i in b {
-47 │ │         total += i
-48 │ │     }
-   │ ╰─────^ `at` is not a `const fn`
-   │
-   ┌─ src/iter.fe:34:8
-   │
-34 │     fn at(mut? self, _ c: Self::Cursor) -> mut? Self::Item uses E
-   │        -- callee defined here

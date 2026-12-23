@@ -401,3 +401,66 @@ fn size_equalities_compose_only_through_shared_paths() {
         ["error[8-0093]: const requirement is not satisfied"; 5]
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ctfe_admission_generic_drop() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/generic_drop.fe");
+    let source = r#"
+use core::ops::Drop
+
+fn len<T, const N: usize>() -> usize {
+    let unused = Option<T>::None
+    N
+}
+
+fn accept<T, const N: usize>(_ bytes: [u8; len<T, N>()]) {}
+
+fn check() {
+    accept<u8, 4>([0; 4])
+}
+
+struct Token { id: u256 }
+impl Drop for Token {
+    fn drop(own self) {}
+}
+"#;
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+    let source = format!("{source}type Bad = [u8; len<Token, 4>()]\n");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, &source);
+    assert_eq!(
+        errors,
+        ["error[16-0017]: compile-time destructor in `fn len`"]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ctfe_admission_code_region() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/code_region.fe");
+    let source = r#"
+use std::evm::{code_region_len, code_region_offset}
+
+#[contract_runtime(Foo)]
+fn runtime() {}
+
+fn size(_ n: usize) -> usize {
+    let unused = unsafe { code_region_len(runtime) }
+    n
+}
+
+fn offset(_ n: usize) -> usize {
+    let unused = unsafe { code_region_offset(runtime) }
+    n
+}
+
+fn bad_size<const N: usize>(_ bytes: [u8; size(N)]) {}
+fn bad_offset<const N: usize>(_ bytes: [u8; offset(N)]) {}
+"#;
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[3-0024]: unsupported call in const context"; 2]
+    );
+}

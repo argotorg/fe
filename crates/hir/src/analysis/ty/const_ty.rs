@@ -1618,7 +1618,12 @@ pub(crate) fn validate_unevaluated_const_arg<'db>(
             db, *body, typed_body,
         )));
     }
-    if let Some(cause) = const_body_language_failure(db, *body, typed_body) {
+    if let Some(cause) = const_body_language_failure(
+        db,
+        *body,
+        typed_body,
+        super::const_check::body_supports_const_closures(db, *body),
+    ) {
         return Err(if const_def.is_some() {
             ArgumentFailure::Forwarded(cause)
         } else {

@@ -1,0 +1,28 @@
+extern {
+    fn non_const_host(_ n: usize) -> usize
+    fn non_const_zero() -> usize
+    const fn sym_host(_ n: usize) -> usize
+}
+
+fn wrap_non_const(_ n: usize) -> usize {
+    unsafe { non_const_host(n) }
+}
+
+fn wrap_zero() -> usize {
+    unsafe { non_const_zero() }
+}
+
+fn wrap_sym(_ n: usize) -> usize {
+    unsafe { sym_host(n) }
+}
+
+type BadWrapConcrete = [u8; wrap_non_const(1)]
+type BadWrapZero = [u8; wrap_zero()]
+
+fn ok_sym<const N: usize>(_ x: [u8; wrap_sym(N)]) -> [u8; sym_host(N)] {
+    x
+}
+
+fn generic_no_leak<const N: usize>(_ x: [u8; wrap_non_const(N)]) -> [u8; 1] {
+    x
+}

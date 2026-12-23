@@ -1,0 +1,9 @@
+fn reciprocal(_ n: usize) -> usize { 1 / (n + n) }
+
+fn array<const N: usize>() -> [u8; reciprocal(N)] {
+    array<N>()
+}
+
+fn by_zero() -> [u8; 1] {
+    array<0>()
+}

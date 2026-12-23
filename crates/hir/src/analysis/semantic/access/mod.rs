@@ -42,8 +42,8 @@ use crate::{
             VariantIndex, const_eval_failure_diagnostic, contract_init_decode_key,
             core_method_callee_key,
             diagnostics::{
-                BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
-                SemanticNormalizationFailure,
+                BlockedSemanticBody, SemanticDiagnostic, SemanticDiagnosticId,
+                SemanticDiagnosticKind, SemanticDiagnosticSpan, SemanticNormalizationFailure,
             },
             eval_const_ref, generated_callee_key, identity_semantic_instance_key,
             normalized::{
@@ -2099,6 +2099,79 @@ impl DiagnosticVoucher for ReachedConstEvalFailure<'_> {
             )
         })
     }
+}
+
+/// A definite destructor takes priority over any unresolved part. Return
+/// the first type still needed to prove trivial destruction, if any.
+pub(crate) fn check_const_drops<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    drops: &DropElaboration,
+) -> Result<Option<TyId<'db>>, SemanticDiagnosticId<'db>> {
+    if drops.drops.iter().all(|(_, parts)| parts.is_empty()) {
+        return Ok(None);
+    }
+    let body = &normalize_semantic_body(db, instance)
+        .expect("body already passed access checking")
+        .body;
+    let owner = instance.key(db).owner(db);
+    let assumptions = instance.assumptions(db);
+    let mut unresolved = None;
+    for statement in body.blocks.iter().flat_map(|block| &block.statements) {
+        let NStatementKind::Drop { target } = &statement.kind else {
+            continue;
+        };
+        let ty = match target {
+            NDropTarget::Place(place) => place.ty,
+            NDropTarget::Value(value) => body.values[value.index()].ty,
+        };
+        for part in drops.parts(statement.id) {
+            let part_ty = instance.normalized_ty(db, drop_part_ty(db, instance, ty, &part.path));
+            match ty_destructor_status(db, owner.scope(), assumptions, part_ty) {
+                DestructorStatus::Trivial => continue,
+                DestructorStatus::Unresolved => {
+                    unresolved.get_or_insert(part_ty);
+                    continue;
+                }
+                DestructorStatus::HasDrop => {}
+            }
+            let fallback_origin = match statement.origin {
+                SemOrigin::Synthetic => match target {
+                    NDropTarget::Place(place) => match place.origin {
+                        SemOrigin::Synthetic => match place.base {
+                            NPlaceBase::Root(root) => body.roots[root.index()].origin,
+                            _ => SemOrigin::Body(owner),
+                        },
+                        origin => origin,
+                    },
+                    NDropTarget::Value(value) => body.values[value.index()].origin,
+                },
+                origin => origin,
+            };
+            let origin = if matches!(fallback_origin, SemOrigin::Synthetic) {
+                SemOrigin::Body(owner)
+            } else {
+                fallback_origin
+            };
+            return Err(SemanticDiagnosticId::new(
+                db,
+                SemanticDiagnostic::new(
+                    instance,
+                    SemanticDiagnosticKind::ConstDestructor,
+                    format!(
+                        "destroying `{}` may run a `Drop` implementation, which compile-time code cannot",
+                        ty.pretty_print(db)
+                    ),
+                    SemanticDiagnosticSpan::OriginWithTemplateFallback {
+                        owner,
+                        template_owner: body.template_owner,
+                        origin,
+                    },
+                ),
+            ));
+        }
+    }
+    Ok(unresolved)
 }
 
 #[cfg(test)]

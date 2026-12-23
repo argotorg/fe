@@ -1822,3 +1822,184 @@ const fn check_concrete() -> usize {
     };
     assert_eq!(value.to_usize(), Some(123));
 }
+
+#[test]
+fn optional_fold_preserves_unmarked_runtime_call_while_const_context_evaluates_it() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "optional_fold_unmarked.fe".into(),
+        r#"
+fn bump(_ x: u256) -> u256 {
+    x + 1
+}
+
+const CTFE_VAL: u256 = bump(1)
+
+fn runtime_caller() -> u256 {
+    bump(1)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let caller = find_func(&db, top_mod, "runtime_caller");
+    let runtime_instance = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(caller, None)),
+    );
+    let folded_body = canonicalize_semantic_consts(&db, runtime_instance).unwrap();
+    assert!(
+        folded_body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .any(|stmt| matches!(
+                &stmt.kind,
+                SStmtKind::Assign {
+                    expr: SExpr::Call { .. },
+                    ..
+                }
+            )),
+        "unmarked runtime call must not be opportunistically folded away:\n{folded_body:#?}"
+    );
+
+    let ctfe_const = top_mod
+        .all_items(&db)
+        .iter()
+        .copied()
+        .filter_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .find(|c| matches!(c.name(&db), Partial::Present(name) if name.data(&db) == "CTFE_VAL"))
+        .expect("expected CTFE_VAL const");
+    let owner = BodyOwner::Const(ctfe_const);
+    let value =
+        match eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])) {
+            EvalOutcome::Ready(value) => value,
+            outcome => panic!("{outcome:?}"),
+        };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = value.value(&db)
+    else {
+        panic!("expected scalar");
+    };
+    assert_eq!(value.to_usize(), Some(2));
+}
+
+#[test]
+fn optional_fold_preserves_const_fn_call_with_mut_effect() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "optional_fold_mut_effect.fe".into(),
+        r#"
+struct Counter {
+    value: u256,
+}
+
+const fn inc() uses (c: mut Counter) {
+    c.value += 1
+}
+
+fn runtime_caller() -> u256 {
+    var c = Counter { value: 1 }
+    with (Counter = mut c) {
+        inc()
+    }
+    c.value
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let caller = find_func(&db, top_mod, "runtime_caller");
+    let runtime_instance = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(caller, None)),
+    );
+    let folded_body = canonicalize_semantic_consts(&db, runtime_instance).unwrap();
+    assert!(
+        folded_body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .any(|stmt| matches!(
+                &stmt.kind,
+                SStmtKind::Assign {
+                    expr: SExpr::Call { .. },
+                    ..
+                }
+            )),
+        "mutating const fn call must not be opportunistically folded away:\n{folded_body:#?}"
+    );
+}
+
+#[test]
+fn const_ref_uses_own_step_budget_and_charges_caller_one_step() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "const_ref_step_budget.fe".into(),
+        r#"
+fn spin(_ n: u256) -> u256 {
+    var i: u256 = 0
+    while i < n {
+        i += 1
+    }
+    i
+}
+
+const HEAVY: u256 = spin(30000)
+const TWICE: u256 = HEAVY + spin(30000)
+const THRICE: u256 = HEAVY + HEAVY + HEAVY
+const HEAVY_A: u256 = spin(30000)
+const HEAVY_B: u256 = spin(30000)
+const BOTH_HEAVY: u256 = HEAVY_A + HEAVY_B + spin(30000)
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    for (name, expected) in [
+        ("HEAVY", 30_000usize),
+        ("TWICE", 60_000),
+        ("THRICE", 90_000),
+        ("BOTH_HEAVY", 90_000),
+    ] {
+        let const_def = top_mod
+            .all_items(&db)
+            .iter()
+            .copied()
+            .filter_map(|item| match item {
+                ItemKind::Const(const_) => Some(const_),
+                _ => None,
+            })
+            .find(|item| {
+                matches!(
+                    item.name(&db),
+                    Partial::Present(ident) if ident.data(&db) == name
+                )
+            })
+            .expect("const item should exist");
+        let owner = BodyOwner::Const(const_def);
+        let value = match eval_body_owner_const(
+            &db,
+            owner,
+            GenericSubst::for_body_owner(&db, owner, vec![]),
+        ) {
+            EvalOutcome::Ready(value) => value,
+            outcome => panic!("{name} failed: {outcome:?}"),
+        };
+        let SemConstValue::Scalar {
+            value: SemConstScalar::Int { value },
+            ..
+        } = value.value(&db)
+        else {
+            panic!("expected scalar for {name}");
+        };
+        assert_eq!(value.to_usize(), Some(expected), "{name} value mismatch");
+    }
+}

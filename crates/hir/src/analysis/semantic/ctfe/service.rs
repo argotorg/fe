@@ -11,20 +11,23 @@ use crate::analysis::{
     HirAnalysisDb,
     semantic::{
         BinaryOp, EffectProviderSubst, ImplEnv, SConst, SExpr, SLocalId, SStmt, SStmtKind,
-        STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticBody,
-        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, UnaryOp, array_const, bool_const,
+        STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
+        SemanticAccessCheckResult, SemanticBody, SemanticInstance, SemanticInstanceKey,
+        SemanticLocalRole, UnaryOp,
+        access::{body_check, check_const_drops},
+        array_const, bool_const,
         consts::{instantiate_const_template, retype_verified_sem_const},
         enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
         int_const, int_ty_shape, normalize_int_to_shape, sem_const_from_ty, sem_const_ty,
         struct_const, tuple_const,
     },
     ty::{
+        const_check::{CalleeAdmission, EvalProfile, InstanceEffects},
         const_expr::{ConstExpr, ConstExprId, ConstInvocation},
         const_ty::{
             ConstTyData, ConstTyId, const_ty_from_assoc_const_use,
             const_ty_from_inherent_const_use, const_ty_from_sem_const,
         },
-        corelib::ctfe_extern_intrinsic_kind,
         evidence::EvidenceList,
         subst::instantiate_scoped_into,
         ty_check::BodyOwner,
@@ -238,14 +241,26 @@ pub fn describe_const_computation<'db>(
     config: CtfeConfig,
 ) -> EvalOutcome<'db, ConstDesc<'db>> {
     let mut cx = ForceContext::new(config);
-    let extracted = extract_whole_const_term(db, computation, &config);
+    // Admission applies even when explicit inputs prevent whole-term extraction.
+    let admission = match computation.entry(db) {
+        ConstEntry::Resolved(key) => admit_term_graph(db, key, &config).map(|ok| ok.then_some(key)),
+        ConstEntry::Associated(_) | ConstEntry::Inherent(_) => Ok(None),
+    };
+    let extracted = match admission {
+        Ok(Some(key)) if computation.inputs(db).is_empty() => {
+            extract_whole_const_term(db, key, computation.result_ty(db), &config)
+        }
+        _ => None,
+    };
     if let Some(provenance) = extracted.as_ref()
         && let ConstTyData::Abstract(expr, _) = provenance.term.data(db)
         && let ConstExpr::Invocation(invocation) = expr.data(db)
-        && let BodyOwner::Func(func, _) = invocation.key.owner(db)
-        && func.is_extern(db)
+        && let BodyOwner::Func(func, mode) = invocation.key.owner(db)
         && func.body(db).is_none()
-        && ctfe_extern_intrinsic_kind(db, func).is_none()
+        && matches!(
+            config.profile.admit_func(db, func, mode),
+            CalleeAdmission::SymbolicExtern
+        )
     {
         for (index, arg) in invocation.args.iter().copied().enumerate() {
             let child = match term_child_provenance(
@@ -292,7 +307,12 @@ pub fn describe_const_computation<'db>(
         EvalOutcome::Ready(value) => {
             EvalOutcome::Ready(ConstDesc::value(db, value, computation.parameter_owner(db)))
         }
-        EvalOutcome::Blocked(_) => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
+        // Concrete execution takes precedence for closed faults and untaken branches.
+        // A generic operand can block it before it reaches a rejected call.
+        EvalOutcome::Blocked(_) => match admission {
+            Err(error) => EvalOutcome::Failed(EvalFailure::Ctfe(error)),
+            Ok(_) => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
+        },
         EvalOutcome::Failed(failure) => EvalOutcome::Failed(failure),
     }
 }
@@ -303,31 +323,154 @@ pub fn describe_const_computation<'db>(
 /// would erase.
 fn extract_whole_const_term<'db>(
     db: &'db dyn HirAnalysisDb,
-    computation: ConstComputationId<'db>,
+    key: SemanticInstanceKey<'db>,
+    result_ty: TyId<'db>,
     config: &CtfeConfig,
 ) -> Option<TermProvenance<'db>> {
-    let ConstEntry::Resolved(key) = computation.entry(db) else {
-        return None;
-    };
-    if !computation.inputs(db).is_empty() {
-        return None;
-    }
     let mut extraction = TermExtraction {
+        profile: config.profile,
         next_order: 0,
-        remaining: config.step_limit.min(256),
-        depth_limit: config.recursion_limit.min(64),
+        remaining: config.step_limit.min(TERM_WORK_LIMIT),
+        depth_limit: config.recursion_limit.min(TERM_DEPTH_LIMIT),
     };
     let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction)?;
     let mut observed = 0;
-    (term.term.ty(db) == computation.result_ty(db)
+    (term.term.ty(db) == result_ty
         && term.preserves_source_order(&mut observed)
         && observed == extraction.next_order)
         .then_some(term)
 }
 
+const TERM_WORK_LIMIT: usize = 256;
+const TERM_DEPTH_LIMIT: usize = 64;
+
+/// Check reachable instances independently of the single-use term walk.
+/// A definite rejection survives blocked execution. Incomplete admission
+/// requires retaining the original computation.
+fn admit_term_graph<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: SemanticInstanceKey<'db>,
+    config: &CtfeConfig,
+) -> Result<bool, CtfeError<'db>> {
+    let depth_limit = config.recursion_limit;
+    let work_limit = config.step_limit.min(TERM_WORK_LIMIT);
+    let origin = SemOrigin::Body(root.owner(db));
+    if depth_limit == 0 || work_limit == 0 {
+        return Ok(false);
+    }
+    let mut pending = vec![(root, origin, 0)];
+    let mut seen = FxHashSet::default();
+    seen.insert(root);
+    let mut admitted = true;
+    while let Some((key, origin, depth)) = pending.pop() {
+        let owner = key.owner(db);
+        if let BodyOwner::Func(func, mode) = owner {
+            match config.profile.admit_func(db, func, mode) {
+                CalleeAdmission::DisallowedExtern => {
+                    return Err(CtfeError::NonConstCall { origin });
+                }
+                CalleeAdmission::UnsupportedEffects => {
+                    return Err(CtfeError::NotConstEvaluable { origin });
+                }
+                CalleeAdmission::SymbolicExtern => continue,
+                CalleeAdmission::Executable if func.is_extern(db) => continue,
+                CalleeAdmission::Executable => {}
+            }
+        }
+        if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
+            match config.profile.admit_instance_effects(db, key) {
+                InstanceEffects::Pure | InstanceEffects::MemoryProviders => {}
+                InstanceEffects::Unsupported => {
+                    return Err(CtfeError::NotConstEvaluable { origin });
+                }
+                InstanceEffects::Blocked(_) => admitted = false,
+            }
+        }
+        let instance = SemanticInstance::new(db, key);
+        let Ok(body) = instance.admitted_body(db) else {
+            admitted = false;
+            continue;
+        };
+        let diagnostic = match body_check(db, instance) {
+            SemanticAccessCheckResult::Ok { drops, .. } => {
+                match check_const_drops(db, instance, drops) {
+                    Ok(dependency) => {
+                        admitted &= dependency.is_none();
+                        None
+                    }
+                    Err(diag) => Some(diag),
+                }
+            }
+            SemanticAccessCheckResult::Err(diag) => Some(*diag),
+            SemanticAccessCheckResult::Blocked(_) => {
+                admitted = false;
+                None
+            }
+        };
+        if let Some(diagnostic) = diagnostic {
+            return Err(CtfeError::BodyCheckFailed {
+                origin: SemOrigin::Body(owner),
+                diagnostic,
+            });
+        }
+        let mut blocks = vec![0];
+        let mut visited = FxHashSet::default();
+        while let Some(index) = blocks.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            let Some(block) = body.blocks.get(index) else {
+                return Ok(false);
+            };
+            // Expression IDs are local to a body. Report nested rejections
+            // at the call in the root computation.
+            let root_origin = |site| if key == root { site } else { origin };
+            for stmt in &block.stmts {
+                if let SStmtKind::Assign { expr, .. } = &stmt.kind {
+                    let (child, origin) = match expr {
+                        SExpr::Call { callee, .. } => (callee.key, root_origin(stmt.origin)),
+                        SExpr::Const(SConst::Ref(reference)) => {
+                            (reference.instance(db), root_origin(reference.origin(db)))
+                        }
+                        SExpr::CodeRegionRef { .. }
+                        | SExpr::CodeRegionLen { .. }
+                        | SExpr::CodeRegionOffset { .. } => {
+                            return Err(CtfeError::NonConstCall {
+                                origin: root_origin(stmt.origin),
+                            });
+                        }
+                        _ => continue,
+                    };
+                    if seen.contains(&child) {
+                        continue;
+                    }
+                    // Bound the queue too. Finish checking scheduled siblings
+                    // so a definite rejection takes priority over a cutoff.
+                    if depth + 1 >= depth_limit || seen.len() >= work_limit {
+                        admitted = false;
+                    } else {
+                        seen.insert(child);
+                        pending.push((child, origin, depth + 1));
+                    }
+                }
+            }
+            blocks.extend(
+                block
+                    .terminator
+                    .kind
+                    .successors()
+                    .into_iter()
+                    .map(|b| b.index()),
+            );
+        }
+    }
+    Ok(admitted)
+}
+
 // Extraction is an optional description optimization. A bounded attempt falls
 // back to the original computation; only the executor reports resource faults.
 struct TermExtraction {
+    profile: EvalProfile,
     next_order: usize,
     remaining: usize,
     depth_limit: usize,
@@ -360,17 +503,23 @@ fn extract_pure_body_term<'db>(
     frames: &[TermCallFrame<'db>],
     extraction: &mut TermExtraction,
 ) -> Option<TermProvenance<'db>> {
-    // Execution rejects a non-const function, so a term must not erase it.
+    let owner = key.owner(db);
     if stack.len() >= extraction.depth_limit
-        || stack.contains(&key.owner(db))
-        || matches!(key.owner(db), BodyOwner::Func(func, _) if !func.is_const(db))
+        || stack.contains(&owner)
+        || (matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. })
+            && !matches!(
+                extraction.profile.admit_instance_effects(db, key),
+                InstanceEffects::Pure
+            ))
+        || matches!(owner, BodyOwner::Func(func, _) if func.is_extern(db))
     {
         return None;
     }
     extraction.remaining = extraction.remaining.checked_sub(1)?;
     let mut stack = stack.to_vec();
-    stack.push(key.owner(db));
-    let body = SemanticInstance::new(db, key).admitted_body(db).ok()?;
+    stack.push(owner);
+    let instance = SemanticInstance::new(db, key);
+    let body = instance.admitted_body(db).ok()?;
     if body.entry_locals.len() != inputs.len() || body.blocks.is_empty() {
         return None;
     }
@@ -970,10 +1119,16 @@ impl<'db> BodyTermWalk<'_, 'db> {
                     callee: callee.key,
                 });
                 let saved_order = self.extraction.next_order;
-                let inlined = if !func.is_extern(db)
-                    && !func.is_associated_func(db)
+                let can_invoke = !func.is_associated_func(db)
                     && callee.key.effect_providers(db).providers(db).is_empty()
-                {
+                    && (func.is_extern(db)
+                        || matches!(
+                            self.extraction
+                                .profile
+                                .admit_instance_effects(db, callee.key),
+                            InstanceEffects::Pure
+                        ));
+                let inlined = if !func.is_extern(db) && can_invoke {
                     extract_pure_body_term(
                         db,
                         callee.key,
@@ -987,9 +1142,7 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 };
                 let term = if let Some(term) = inlined {
                     term
-                } else if !func.is_associated_func(db)
-                    && callee.key.effect_providers(db).providers(db).is_empty()
-                {
+                } else if can_invoke {
                     self.extraction.next_order = saved_order;
                     let term = ConstTyId::new(
                         db,
@@ -1066,6 +1219,7 @@ impl ForceContext {
         let config = CtfeConfig {
             step_limit: self.config.step_limit.saturating_sub(self.steps),
             recursion_limit: self.config.recursion_limit.saturating_sub(self.depth),
+            ..self.config
         };
         let (outcome, steps) = force_const_computation_with_cost(db, computation, config);
         self.steps = self.steps.saturating_add(steps);
@@ -1510,7 +1664,8 @@ fn force_const_term<'db>(
             scope,
             origin,
         );
-        let wraps_callee = matches!(invocation.key.owner(db), BodyOwner::Func(func, _) if func.is_const(db) && !func.is_extern(db));
+        let wraps_callee =
+            matches!(invocation.key.owner(db), BodyOwner::Func(func, _) if !func.is_extern(db));
         return match cx.force_computation(db, request) {
             EvalOutcome::Ready(value) => Ok(value.value()),
             EvalOutcome::Blocked(mut info) => {
@@ -1916,5 +2071,53 @@ fn force_selected_const_ty<'db>(
                 origin,
             ))
         }
+    }
+}
+
+#[test]
+fn blocked_explicit_input_and_body_call_both_reject_forbidden_extern() {
+    use crate::{
+        analysis::semantic::identity_semantic_instance_key, hir_def::Partial,
+        test_db::HirAnalysisTestDb,
+    };
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "blocked_input.fe".into(),
+        r#"
+extern {
+    fn host(_ n: usize) -> usize
+}
+fn wrap(_ n: usize) -> usize { unsafe { host(n) } }
+fn input<const N: usize>() -> usize { N }
+fn caller<const N: usize>() -> usize { wrap(N) }
+"#,
+    );
+    let (module, _) = db.top_mod(file);
+    let request = |name: &str, inputs| {
+        let func = module
+            .all_funcs(&db)
+            .iter()
+            .copied()
+            .find(|func| matches!(func.name(&db), Partial::Present(id) if id.data(&db) == name))
+            .unwrap();
+        let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+        const_computation_for_instance(&db, key, inputs)
+    };
+    let config = CtfeConfig::default();
+    let input = describe_const_computation(&db, request("input", vec![]), config)
+        .into_ready()
+        .unwrap();
+    for computation in [request("wrap", vec![input]), request("caller", vec![])] {
+        let forced = force_const_computation(&db, computation, config);
+        assert!(matches!(forced, EvalOutcome::Blocked(_)), "{forced:?}");
+        let outcome = describe_const_computation(&db, computation, config);
+        assert!(
+            matches!(
+                outcome,
+                EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::NonConstCall { .. }))
+            ),
+            "{outcome:?}"
+        );
     }
 }

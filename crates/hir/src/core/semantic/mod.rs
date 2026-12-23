@@ -3038,10 +3038,10 @@ fn selector_signature_from_expr<'db>(
                 }
             }
 
-            // Follow const fn calls
+            // Follow selector helpers regardless of their const qualifier.
             if let Some(callable) = typed_body.callable_expr(expr_id)
                 && let crate::hir_def::CallableDef::Func(func) = callable.callable_def
-                && func.is_const(db)
+                && !func.is_extern(db)
                 && visited.funcs.insert(func)
             {
                 let (_, func_typed_body) = crate::analysis::ty::ty_check::check_func_body(db, func);

@@ -1095,10 +1095,19 @@ pub contract Foo {
 
     #[test]
     fn selector_const_fn_preserves_signature() {
+        assert_selector_helper("const fn ping_selector() -> u32 { sol(\"ping()\") }");
+    }
+
+    #[test]
+    fn selector_ordinary_fn_preserves_signature() {
+        assert_selector_helper("fn ping_selector() -> u32 { sol(\"ping()\") }");
+    }
+
+    fn assert_selector_helper(helper: &str) {
         let code = r#"
 use std::abi::sol
 
-const fn ping_selector() -> u32 { sol("ping()") }
+$helper
 
 msg FooMsg {
     #[selector = ping_selector()]
@@ -1112,7 +1121,9 @@ pub contract Foo {
 }
 "#;
 
-        let entries = abi_entries(code, "Foo");
+        let result = generate_test_abi_result(&code.replace("$helper", helper), "Foo").unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let entries: Vec<Value> = serde_json::from_str(&result.json).unwrap();
         let function = entries
             .iter()
             .find(|entry| entry["type"] == "function")

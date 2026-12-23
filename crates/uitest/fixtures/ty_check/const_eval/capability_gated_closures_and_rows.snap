@@ -1,0 +1,31 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/capability_gated_closures_and_rows.fe
+---
+error[3-0024]: unsupported call in const context
+    ┌─ capability_gated_closures_and_rows.fe:120:63
+    │
+120 │ const BAD_CLOSURE_EXTERN: u256 = apply(|x: u256| x + unsafe { host_tick() }, 1)
+    │                                                               ^^^^^^^^^^^ cannot be called in const context
+
+error[3-0073]: compile-time destructor in `fn <closure>`
+    ┌─ capability_gated_closures_and_rows.fe:108:32
+    │
+108 │   const BAD_CLOSURE_DROP: u256 = apply(
+    │ ╭────────────────────────────────^
+109 │ │     |x: u256| {
+110 │ │         let t = Token { id: x }
+    │ │             - destroying `Token` may run a `Drop` implementation, which compile-time code cannot
+111 │ │         t.id
+112 │ │     },
+113 │ │     1,
+114 │ │ )
+    │ ╰─^ while evaluating this
+
+error[8-0108]: closures cannot be used in constant contexts
+    ┌─ capability_gated_closures_and_rows.fe:124:17
+    │
+124 │         let f = |x: usize| x
+    │                 ^^^^^^^^^^^^ constant evaluation cannot evaluate a closure

@@ -2960,8 +2960,8 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
 
             Self::ConstEvalNonConstCall(span) => primary_diag(
                 Severity::Error,
-                "non-const function call in const context",
-                "calls in const context must be `const fn`",
+                "unsupported call in const context",
+                "cannot be called in const context",
                 span.resolve(db),
                 error_code,
             ),
@@ -6254,7 +6254,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             BodyDiag::ConstFnEffectsNotAllowed(primary) => primary_diag(
                 severity,
                 "unsupported effects in a `const fn`",
-                "a `const fn` may only use immutable trait providers",
+                "a `const fn` may only use memory-backed effect providers",
                 primary.resolve(db),
                 error_code,
             ),
@@ -6265,11 +6265,11 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     .map_or("<unknown>", |n| n.data(db).as_str());
                 CompleteDiagnostic::new(
                     severity,
-                    "non-const call in `const fn`".to_string(),
+                    "unsupported call in `const fn`".to_string(),
                     vec![
                         SubDiagnostic::new(
                             LabelStyle::Primary,
-                            format!("`{name}` is not a `const fn`"),
+                            format!("`{name}` cannot be called in const context"),
                             primary.resolve(db),
                         ),
                         SubDiagnostic::new(
@@ -6293,7 +6293,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     vec![
                         SubDiagnostic::new(
                             LabelStyle::Primary,
-                            format!("`{name}` needs effects other than immutable trait providers"),
+                            format!("`{name}` needs effects not supported in const context"),
                             primary.resolve(db),
                         ),
                         SubDiagnostic::new(

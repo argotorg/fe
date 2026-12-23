@@ -1,0 +1,35 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/capability_gated_generic_extern.fe
+---
+error[3-0024]: unsupported call in const context
+  ┌─ capability_gated_generic_extern.fe:9:39
+  │
+9 │ fn identity<const N: usize>(_ x: [u8; wrap(N)]) -> [u8; wrap(N)] {
+  │                                       ^^^^^^^ cannot be called in const context
+
+error[3-0024]: unsupported call in const context
+  ┌─ capability_gated_generic_extern.fe:9:57
+  │
+9 │ fn identity<const N: usize>(_ x: [u8; wrap(N)]) -> [u8; wrap(N)] {
+  │                                                         ^^^^^^^ cannot be called in const context
+
+error[3-0024]: unsupported call in const context
+   ┌─ capability_gated_generic_extern.fe:17:39
+   │
+17 │ fn repeated<const N: usize>(_ x: [u8; twice(N)]) -> [u8; twice(N)] {
+   │                                       ^^^^^^^^ cannot be called in const context
+
+error[3-0024]: unsupported call in const context
+   ┌─ capability_gated_generic_extern.fe:17:58
+   │
+17 │ fn repeated<const N: usize>(_ x: [u8; twice(N)]) -> [u8; twice(N)] {
+   │                                                          ^^^^^^^^ cannot be called in const context
+
+error[16-0017]: compile-time destructor in `fn with_drop`
+   ┌─ capability_gated_generic_extern.fe:32:9
+   │
+32 │     let t = Token { id: 1 }
+   │         ^ destroying `Token` may run a `Drop` implementation, which compile-time code cannot
