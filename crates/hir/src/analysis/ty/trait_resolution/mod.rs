@@ -2448,6 +2448,20 @@ fn expand_independent_equalities<'db>(
     }
 }
 
+fn is_binding_consequence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+    edge: TraitInstId<'db>,
+) -> bool {
+    match edge.self_ty(db).data(db) {
+        TyData::AssocTy(assoc) => inst
+            .assoc_type_bindings(db)
+            .keys()
+            .any(|key| key.name == assoc.name),
+        _ => true,
+    }
+}
+
 // Keep projections of the synthetic receiver local until normalization
 // exposes a bound on an actual argument.
 fn emit_binding_consequences<'db>(
@@ -2462,12 +2476,7 @@ fn emit_binding_consequences<'db>(
         let owner = inst.def(db);
         let evidence = PredicateListId::new(db, vec![inst]);
         for edge in trait_direct_expansion_edges(db, owner) {
-            if let TyData::AssocTy(assoc) = edge.self_ty(db).data(db)
-                && !inst
-                    .assoc_type_bindings(db)
-                    .keys()
-                    .any(|key| key.name == assoc.name)
-            {
+            if !is_binding_consequence(db, inst, edge) {
                 continue;
             }
             let bound = normalize_from_assumptions(
@@ -2498,16 +2507,31 @@ fn trait_equality_depends_on_self<'db>(
     trait_def: crate::hir_def::Trait<'db>,
 ) -> bool {
     let mut visited = FxHashSet::default();
-    let mut stack = vec![trait_def];
-    while let Some(trait_) = stack.pop() {
-        if !visited.insert(trait_) {
+    // Before an equality, follow paths to bindings. After one, inspect
+    // transferred bounds even if they lead to no further equality. Different
+    // incoming bindings can expose different associated types on the same trait.
+    let mut stack = vec![(trait_def, None)];
+    while let Some((trait_, incoming)) = stack.pop() {
+        if !visited.insert((trait_, incoming)) {
             continue;
         }
         let mut subtys = FxHashSet::default();
         for edge in trait_direct_expansion_edges(db, trait_) {
-            let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
-            if edge.assoc_type_bindings(db).is_empty() && !reaches_binding {
-                continue;
+            if let Some(inst) = incoming {
+                if !is_binding_consequence(db, inst, edge) {
+                    continue;
+                }
+                stack.push((edge.def(db), Some(edge)));
+            } else {
+                let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
+                if !edge.assoc_type_bindings(db).is_empty() {
+                    stack.push((edge.def(db), Some(edge)));
+                } else if !reaches_binding {
+                    continue;
+                }
+                if reaches_binding {
+                    stack.push((edge.def(db), None));
+                }
             }
             for &ty in edge.args(db)[1..]
                 .iter()
@@ -2517,9 +2541,6 @@ fn trait_equality_depends_on_self<'db>(
             }
             if subtys.contains(&trait_.params(db)[0]) {
                 return true;
-            }
-            if reaches_binding {
-                stack.push(edge.def(db));
             }
         }
     }

@@ -2592,3 +2592,30 @@ fn check<A, B, C, D, E, F, G, H, T: R<A, B, C, D, E, F, G, H{root}>>() {{}}
         db.assert_no_diags(top_mod);
     }
 }
+
+#[test]
+fn equality_transfers_bounds_with_the_projected_receiver() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "projected_receiver.fe".into(),
+        r#"
+trait Marker {}
+trait Link<Target> { fn link(self) -> u8 }
+trait Sub { type Elem: Link<Self> + Marker }
+trait R<U> { type Out: Sub<Elem = U> }
+trait Outer<U> { type Inner: R<U> }
+trait Deep<U> { type Next: Outer<U> }
+trait Root<U> { type First: Deep<U> }
+
+fn need_link<U, X>(_ u: U) -> u8 where U: Link<X> { u.link() }
+fn check<U, T: Outer<U>>(_ u: U) -> u8 {
+    need_link<U, T::Inner::Out>(u)
+}
+fn check_deep<U, T: Root<U>>(_ u: U) -> u8 {
+    need_link<U, T::First::Next::Inner::Out>(u)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
