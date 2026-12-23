@@ -549,6 +549,28 @@ impl RootProviderRegistration<'_> {
     }
 }
 
+pub(crate) fn required_root<'db>(
+    db: &'db dyn HirAnalysisDb,
+    site: EffectParamSite<'db>,
+) -> Result<TyId<'db>, &'static str> {
+    if matches!(
+        site,
+        EffectParamSite::Contract(_)
+            | EffectParamSite::ContractInit { .. }
+            | EffectParamSite::ContractRecvArm { .. }
+    ) && db.compilation_settings().target(db) != Target::Evm
+    {
+        return Err("contracts require the EVM target");
+    }
+    match registered_root_providers(db, site) {
+        [root] if matches!(root.provider_ty.data(db), TyData::TyBase(TyBase::Adt(_))) => {
+            Ok(root.provider_ty)
+        }
+        [] | [_] => Err("cannot resolve the root provider"),
+        _ => Err("multiple root providers registered for this site"),
+    }
+}
+
 pub fn registered_root_providers<'db>(
     db: &'db dyn HirAnalysisDb,
     site: EffectParamSite<'db>,

@@ -748,7 +748,11 @@ pub enum BodyDiag<'db> {
         trait_req: TraitInstId<'db>,
     },
 
-    ContractRootEffectTypeNotZeroSized {
+    RootUnavailable {
+        primary: DynLazySpan<'db>,
+        reason: &'static str,
+    },
+    ContractRootEffectTypeMismatch {
         owner: EffectParamOwner<'db>,
         key: HirTypeId<'db>,
         idx: usize,
@@ -1706,7 +1710,8 @@ impl<'db> BodyDiag<'db> {
             Self::InvalidEffectKey { .. } => 51,
             Self::AmbiguousEffectRow { .. } => 165,
             Self::ContractRootEffectTraitNotImplemented { .. } => 53,
-            Self::ContractRootEffectTypeNotZeroSized { .. } => 54,
+            Self::RootUnavailable { .. } => 170,
+            Self::ContractRootEffectTypeMismatch { .. } => 54,
             Self::EntryEffectNotProvided { .. } => 153,
             Self::MissingEffect { .. } => 36,
             Self::EffectMutabilityMismatch { .. } => 37,

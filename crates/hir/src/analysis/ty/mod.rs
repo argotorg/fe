@@ -757,12 +757,17 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
 
             // 2. Validate contract-level effects (`contract Foo uses (ctx: Ctx)`).
             let assumptions = PredicateListId::empty_list(db);
-            let root_effect_ty = registered_root_providers(
-                db,
-                crate::analysis::ty::ty_check::EffectParamSite::Contract(contract),
-            )
-            .first()
-            .map(|registration| registration.provider_ty);
+            let root_effect_ty =
+                match provider::required_root(db, ty_check::EffectParamSite::Contract(contract)) {
+                    Ok(root) => root,
+                    Err(reason) => {
+                        diags.push(Box::new(BodyDiag::RootUnavailable {
+                            primary: contract.span().into(),
+                            reason,
+                        }));
+                        continue;
+                    }
+                };
             for (idx, effect) in contract.effects(db).data(db).iter().enumerate() {
                 // A contract has no mode.
                 if effect.mode == crate::hir_def::ModeMarker::MaybeMut {
@@ -796,10 +801,6 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                 }
                 match key {
                     ResolvedEffectKey::Trait(schema) => {
-                        let Some(root_effect_ty) = root_effect_ty else {
-                            continue;
-                        };
-
                         let trait_req =
                             instantiate_trait_self(db, schema.into_trait_inst(db), root_effect_ty);
                         if !matches!(
@@ -827,8 +828,8 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                             contract.scope(),
                             assumptions,
                         );
-                        if !given.is_zero_sized(db) {
-                            diags.push(Box::new(BodyDiag::ContractRootEffectTypeNotZeroSized {
+                        if given != root_effect_ty {
+                            diags.push(Box::new(BodyDiag::ContractRootEffectTypeMismatch {
                                 owner: EffectParamOwner::Contract(contract),
                                 key: key_ty,
                                 idx,
@@ -975,7 +976,11 @@ pub fn resolve_contract_root_effect_ty<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    resolve_target_root_provider_ty(db, Target::Evm, scope, assumptions)
+    let target = db.compilation_settings().target(db);
+    if target != Target::Evm {
+        return None;
+    }
+    resolve_target_root_provider_ty(db, target, scope, assumptions)
 }
 
 /// The type entries take their target capabilities from, resolved via the

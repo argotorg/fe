@@ -1660,13 +1660,17 @@ fn direct_projection_arg_ok() {
 fn root_diagnostics(target: Target, source: &str) -> String {
     let mut db = DriverDataBase::default();
     db.compilation_settings().set_target(&mut db).to(target);
-    diagnostics(&mut db, concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/root_boundary.fe"), source)
+    diagnostics(
+        &mut db,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/root_boundary.fe"),
+        source,
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn target_root_abilities_deep_gated_leaf() {
-    for depth in [63,64,65] {
+    for depth in [63, 64, 65] {
         let ty = format!("{}u64{}", "[".repeat(depth), "; 1]".repeat(depth));
         let errors = root_diagnostics(Target::Gpu, &format!("fn deep(_ value: {ty}) {{}}"));
         assert!(errors.contains("error[3-0102]"), "{depth}: {errors}");
@@ -1677,7 +1681,12 @@ fn target_root_abilities_deep_gated_leaf() {
 #[test]
 fn target_root_abilities_discarded_values() {
     for expr in ["[h; 0]", "[h; 1]", "[h; 2]", "[h]", "(h,)", "h", "{ h }"] {
-        let errors = root_diagnostics(Target::Native, &format!("use std::native::Host\n#[test]\nfn probe() uses (h: Host) {{\n{expr}\n()\n}}"));
+        let errors = root_diagnostics(
+            Target::Native,
+            &format!(
+                "use std::native::Host\n#[test]\nfn probe() uses (h: Host) {{\n{expr}\n()\n}}"
+            ),
+        );
         assert!(errors.contains("error[3-0101]"), "{expr}: {errors}");
     }
 }
@@ -1686,7 +1695,36 @@ fn target_root_abilities_discarded_values() {
 #[test]
 fn target_root_abilities_contract_policy() {
     let errors = root_diagnostics(Target::Gpu, "contract WrongTarget {}");
-    assert!(errors.contains("contracts require the EVM target"), "{errors}");
-    let errors = root_diagnostics(Target::Evm, "struct Empty {}\ncontract C uses (e: Empty) {}");
+    assert!(
+        errors.contains("contracts require the EVM target"),
+        "{errors}"
+    );
+    let errors = root_diagnostics(
+        Target::Evm,
+        "struct Empty {}\ncontract C uses (e: Empty) {}",
+    );
     assert!(errors.contains("error[8-0054]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_missing_provider() {
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Native);
+    db.workspace().update(
+        &mut db,
+        Url::parse("builtin-std:/src/native.fe").unwrap(),
+        String::new(),
+    );
+    let errors = diagnostics(
+        &mut db,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/missing_root.fe"),
+        "trait Request {}\n#[test]\nfn probe() uses (r: Request) {}",
+    );
+    assert!(
+        errors.contains("cannot resolve the root provider"),
+        "{errors}"
+    );
 }

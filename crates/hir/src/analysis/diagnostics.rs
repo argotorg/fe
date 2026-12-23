@@ -3704,7 +3704,11 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
 
-            Self::ContractRootEffectTypeNotZeroSized {
+            Self::RootUnavailable { primary, reason } => primary_diag(
+                severity, (*reason).to_owned(), "no root provider is available here".to_owned(),
+                primary.resolve(db), error_code,
+            ),
+            Self::ContractRootEffectTypeMismatch {
                 owner,
                 key,
                 idx,
@@ -3721,12 +3725,12 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
                         message: format!(
-                            "contract-scoped type effects must be zero-sized, but `{key_str}` resolves to `{given_str}`"
+                            "contract type effects must match the target root provider, but `{key_str}` resolves to `{given_str}`"
                         ),
                         span,
                     }],
                     notes: vec![
-                        "use a trait effect (implemented by the target `RootEffect`) or use a zero-sized type".to_string(),
+                        "use a trait effect (implemented by the target `RootEffect`) or request the root provider itself".to_string(),
                     ],
                     error_code,
                 }

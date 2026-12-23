@@ -308,11 +308,21 @@ impl<'db> TyId<'db> {
     }
 
     pub fn contains_root_only_provider(self, db: &'db dyn HirAnalysisDb) -> bool {
-        super::adt_def::structural_search(db, self, PredicateListId::empty_list(db), super::adt_def::Leaf::Root) != super::adt_def::Search::Absent
+        super::adt_def::structural_search(
+            db,
+            self,
+            PredicateListId::empty_list(db),
+            super::adt_def::Leaf::Root,
+        ) != super::adt_def::Search::Absent
     }
 
     pub fn contains_u64(self, db: &'db dyn HirAnalysisDb) -> bool {
-        super::adt_def::structural_search(db, self, PredicateListId::empty_list(db), super::adt_def::Leaf::GatedPrimitive) != super::adt_def::Search::Absent
+        super::adt_def::structural_search(
+            db,
+            self,
+            PredicateListId::empty_list(db),
+            super::adt_def::Leaf::GatedPrimitive,
+        ) != super::adt_def::Search::Absent
     }
 
     /// Returns `true` if the type is a never type.

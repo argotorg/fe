@@ -311,8 +311,10 @@ pub(super) enum Leaf {
 impl Leaf {
     fn matches<'db>(self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
         match self {
-            Self::CompileTime => ty.is_core_compile_time_root(db) ||
-                matches!(ty.base_ty(db).data(db), TyData::TyBase(TyBase::TypeVal(_))),
+            Self::CompileTime => {
+                ty.is_core_compile_time_root(db)
+                    || matches!(ty.base_ty(db).data(db), TyData::TyBase(TyBase::TypeVal(_)))
+            }
             Self::Root => super::is_restricted_root_provider_ty(db, ty),
             Self::GatedPrimitive => matches!(ty.base_ty(db).data(db),
                 TyData::TyBase(TyBase::Prim(prim)) if super::active_gated_prim_spec(db, *prim).is_some()),
@@ -321,7 +323,11 @@ impl Leaf {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
-pub(super) enum Search { Found, Absent, Unknown }
+pub(super) enum Search {
+    Found,
+    Absent,
+    Unknown,
+}
 
 #[salsa::tracked(returns(copy), cycle_initial = structural_cycle)]
 pub(super) fn structural_search<'db>(
@@ -330,7 +336,10 @@ pub(super) fn structural_search<'db>(
     assumptions: PredicateListId<'db>,
     leaf: Leaf,
 ) -> Search {
-    let mut scan = StructuralScan { leaf, ..Default::default() };
+    let mut scan = StructuralScan {
+        leaf,
+        ..Default::default()
+    };
     match scan.scan_type(db, ty, assumptions) {
         ScanOutcome::Found => Search::Found,
         ScanOutcome::NotFound { .. } if scan.budget_exceeded => Search::Unknown,
@@ -353,14 +362,20 @@ enum ScanOutcome {
 // constructors can only propagate leaves from its held arguments. Check
 // the finite graph of field templates once, without expanding substitutions.
 // Projections, computed types and applied parameters need the full scan.
-fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>, leaf: Leaf) -> bool {
+fn has_only_structural_fields<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: AdtDef<'db>,
+    leaf: Leaf,
+) -> bool {
     let mut pending = vec![TyId::adt(db, root)];
     let mut seen = FxHashSet::default();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;
         }
-        if leaf.matches(db, ty) { return false; }
+        if leaf.matches(db, ty) {
+            return false;
+        }
         let (base, args) = ty.decompose_ty_app(db);
         match base.data(db) {
             TyData::TyBase(TyBase::Adt(adt)) => {
@@ -444,16 +459,15 @@ impl<'db> StructuralScan<'db> {
             return self.scan_type(db, target, assumptions);
         }
         let mut truncated = false;
-        let mut visit =
-            |scan: &mut Self, child| match scan.scan_type(db, child, assumptions) {
-                Found => true,
-                NotFound {
-                    truncated: child_truncated,
-                } => {
-                    truncated |= child_truncated;
-                    false
-                }
-            };
+        let mut visit = |scan: &mut Self, child| match scan.scan_type(db, child, assumptions) {
+            Found => true,
+            NotFound {
+                truncated: child_truncated,
+            } => {
+                truncated |= child_truncated;
+                false
+            }
+        };
         let (base, args) = ty.decompose_ty_app(db);
         let found = match base.data(db) {
             TyData::TyBase(TyBase::TypeVal(_)) => false,

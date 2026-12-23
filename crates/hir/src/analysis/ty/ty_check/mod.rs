@@ -142,7 +142,6 @@ use crate::analysis::ty::{
     pattern_ir::{
         ConstructorKind, PatternAnalysisStatus, PatternStore, ValidatedPatId, ValidatedPatKind,
     },
-    registered_root_providers,
     ty_error::{
         WrittenPath, check_written_path, check_written_ty, diag_from_invalid_cause,
         emit_invalid_ty_error, written_path_diags,
@@ -1001,9 +1000,22 @@ pub(super) fn resolve_const_effects<'db>(
     let reflect = super::corelib::resolve_core_trait(db, const_.scope(), &["reflect", "Reflect"]);
     let mut valid = true;
     let mut reflects = false;
-    let root_ty = registered_root_providers(db, EffectParamSite::Const(const_))
-        .first()
-        .map(|registration| registration.provider_ty);
+    let root_ty = match super::provider::required_root(db, EffectParamSite::Const(const_)) {
+        Ok(root) => root,
+        Err(reason) => {
+            diags.push(
+                BodyDiag::RootUnavailable {
+                    primary: const_.span().into(),
+                    reason,
+                }
+                .into(),
+            );
+            return ConstEffects {
+                diags,
+                reflects: false,
+            };
+        }
+    };
     for (idx, effect) in effects.data(db).iter().enumerate() {
         if effect.mode == ModeMarker::MaybeMut {
             diags.push(
@@ -1066,7 +1078,7 @@ pub(super) fn resolve_const_effects<'db>(
             |diag| diags.push(diag),
         ) {
             diags.push(diag);
-        } else if let Some(root_ty) = root_ty {
+        } else {
             let provided = match key {
                 ResolvedEffectKey::Trait(schema) => {
                     let goal = instantiate_trait_self(db, schema.into_trait_inst(db), root_ty);
@@ -2269,11 +2281,21 @@ impl<'db> TyChecker<'db> {
     ) {
         // An entry has no caller: the target's root effect supplies its
         // effects.
-        let is_entry = func.is_test(self.db) || func.is_main_entry(self.db);
-        let root_ty = if is_entry {
-            registered_root_providers(self.db, EffectParamSite::Func(func, None))
-                .first()
-                .map(|registration| registration.provider_ty)
+        let is_entry = func.is_test(self.db)
+            || func.is_main_entry(self.db)
+            || func.is_exported(self.db)
+            || func.manual_contract_root_attr(self.db).is_some();
+        let root_ty = if is_entry && !effects.data(self.db).is_empty() {
+            match super::provider::required_root(self.db, EffectParamSite::Func(func, None)) {
+                Ok(root) => Some(root),
+                Err(reason) => {
+                    self.push_diag(BodyDiag::RootUnavailable {
+                        primary: func.span().into(),
+                        reason,
+                    });
+                    return;
+                }
+            }
         } else {
             None
         };
@@ -2406,13 +2428,12 @@ impl<'db> TyChecker<'db> {
         let view = crate::core::semantic::EffectEnvView::new(site);
 
         let assumptions = PredicateListId::empty_list(self.db);
-        let root_effect_ty = crate::analysis::ty::registered_root_providers(
-            self.db,
-            EffectParamSite::Contract(contract),
-        )
-        .first()
-        .map(|registration| registration.provider_ty);
-
+        let Ok(root_effect_ty) =
+            super::provider::required_root(self.db, EffectParamSite::Contract(contract))
+        else {
+            // The contract analysis pass reports the error at the declaration.
+            return;
+        };
         for (idx, effect) in effects.data(self.db).iter().enumerate() {
             // A contract's bodies have no mode.
             if effect.mode == ModeMarker::MaybeMut {
@@ -2448,9 +2469,6 @@ impl<'db> TyChecker<'db> {
                 }
                 match key {
                     ResolvedEffectKey::Trait(schema) => {
-                        let Some(root_effect_ty) = root_effect_ty else {
-                            continue;
-                        };
                         let trait_req = instantiate_trait_self(
                             self.db,
                             schema.into_trait_inst(self.db),
@@ -2475,8 +2493,8 @@ impl<'db> TyChecker<'db> {
                     ResolvedEffectKey::Type(schema) => {
                         let given =
                             normalize_ty(self.db, schema.carrier, contract.scope(), assumptions);
-                        if !given.is_zero_sized(self.db) {
-                            self.push_diag(BodyDiag::ContractRootEffectTypeNotZeroSized {
+                        if given != root_effect_ty {
+                            self.push_diag(BodyDiag::ContractRootEffectTypeMismatch {
                                 owner,
                                 key: key_ty,
                                 idx,
@@ -8796,65 +8814,40 @@ impl<'db> TyCheckerFinalizer<'db> {
         if crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
             return;
         }
-        for (_, expr_partial) in body.exprs(db).iter() {
-            let Partial::Present(expr) = expr_partial else {
-                continue;
-            };
+        // Effect access consumes a binding directly. Every other expression
+        // produces an ordinary value, including discarded aggregates and captures.
+        let mut access = rustc_hash::FxHashSet::default();
+        for (_, expr) in body.exprs(db).iter() {
             match expr {
-                Expr::Call(_, args) | Expr::MethodCall(_, _, _, args) => {
-                    for arg in args {
-                        let ty =
-                            normalize_ty(db, self.body.expr_ty(db, arg.expr), scope, assumptions);
-                        if ty.contains_root_only_provider(db) {
-                            self.diags.push(
-                                TyDiagCollection::from(
-                                    TyLowerDiag::RootEffectTypeInValuePosition {
-                                        span: arg.expr.span(body).into(),
-                                        ty,
-                                        position: "a function argument",
-                                    },
-                                )
-                                .into(),
-                            );
-                        }
-                    }
+                Partial::Present(Expr::MethodCall(receiver, ..)) => {
+                    access.insert(*receiver);
                 }
-                Expr::Tuple(elems) | Expr::Array(elems) => {
-                    for &elem in elems {
-                        let ty = normalize_ty(db, self.body.expr_ty(db, elem), scope, assumptions);
-                        if ty.contains_root_only_provider(db) {
-                            self.diags.push(
-                                TyDiagCollection::from(
-                                    TyLowerDiag::RootEffectTypeInValuePosition {
-                                        span: elem.span(body).into(),
-                                        ty,
-                                        position: "a value expression",
-                                    },
-                                )
-                                .into(),
-                            );
-                        }
-                    }
-                }
-                Expr::RecordInit(_, fields) => {
-                    for field in fields {
-                        let ty =
-                            normalize_ty(db, self.body.expr_ty(db, field.expr), scope, assumptions);
-                        if ty.contains_root_only_provider(db) {
-                            self.diags.push(
-                                TyDiagCollection::from(
-                                    TyLowerDiag::RootEffectTypeInValuePosition {
-                                        span: field.expr.span(body).into(),
-                                        ty,
-                                        position: "a field initializer",
-                                    },
-                                )
-                                .into(),
-                            );
-                        }
-                    }
+                Partial::Present(Expr::With(bindings, _)) => {
+                    access.extend(bindings.iter().map(|binding| binding.value));
                 }
                 _ => {}
+            }
+        }
+        for (id, expr) in body.exprs(db).iter() {
+            if !expr.is_present()
+                || (access.contains(&id)
+                    && matches!(
+                        self.body.expr_binding(id),
+                        Some(LocalBinding::EffectParam { .. })
+                    ))
+            {
+                continue;
+            }
+            let ty = normalize_ty(db, self.body.expr_ty(db, id), scope, assumptions);
+            if ty.contains_root_only_provider(db) {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: id.span(body).into(),
+                        ty,
+                        position: "a value expression",
+                    })
+                    .into(),
+                );
             }
         }
     }
