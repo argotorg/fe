@@ -87,3 +87,91 @@ mod wasm {
         db.mir_diagnostics_for_top_mod(top_mod);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn root_diagnostics(target: Target, source: &str) -> String {
+    let mut db = DriverDataBase::default();
+    db.compilation_settings().set_target(&mut db).to(target);
+    diagnostics(
+        &mut db,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/root_boundary.fe"),
+        source,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_forwarded_provider() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+trait Ping {}
+impl Ping for Host {}
+fn consume<T>(_ x: T) {}
+fn helper() uses (p: Ping) { consume(p) }
+#[test]
+fn probe() uses (p: Ping) { helper() }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0101]") && errors.contains("consume(p)"),
+        "{errors}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_generic_receiver() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+trait Leak { fn leak(self) }
+fn consume<T>(_ x: T) {}
+impl<T> Leak for T { fn leak(self) { consume(self) } }
+#[test]
+fn probe() uses (h: Host) { h.leak() }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0101]") && errors.contains("consume(self)"),
+        "{errors}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_result() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+fn helper<T: UnsignedAbs>(_ x: T) { let _ = x.unsigned_abs() }
+#[test]
+fn probe() { helper<i64>(1) }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0102]") && errors.contains("x.unsigned_abs()"),
+        "{errors}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_argument() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+fn width<T: UnsignedAbs>() -> usize { core::ptr::size_of<T::Output>() }
+#[test]
+fn probe() { let _ = width<i64>() }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0102]") && errors.contains("size_of<T::Output>"),
+        "{errors}"
+    );
+}

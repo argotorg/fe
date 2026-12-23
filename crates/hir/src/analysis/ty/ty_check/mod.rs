@@ -917,16 +917,34 @@ pub(crate) fn effect_key_wf_diag<'db>(
         normalize_ty(db, ty, scope, solve_cx.assumptions())
             .contains_denied_primitive(db, Some(scope))
     };
-    if match key {
-        ResolvedEffectKey::Type(schema) => denied(schema.carrier),
-        ResolvedEffectKey::Trait(schema) => schema
-            .args_no_self
+    use crate::core::semantic::EffectRequirementKey;
+    let denied_key = |key: &EffectRequirementKey<'db>| match key {
+        EffectRequirementKey::Type(ty) => denied(*ty),
+        EffectRequirementKey::Trait(inst) => inst
+            .args(db)
             .iter()
+            .skip(1)
             .copied()
-            .chain(schema.assoc_bindings.iter().map(|(_, ty)| *ty))
+            .chain(inst.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
             .any(denied),
-        _ => false,
-    } {
+        EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
+    };
+    if !super::scope_allows_all_primitives(db, scope)
+        && match (owner, key) {
+            (EffectParamOwner::Func(func), ResolvedEffectKey::Row(_)) => {
+                let rows = super::effects::rows::expand_rows(
+                    db,
+                    func.effect_requirements(db, None),
+                    scope,
+                    solve_cx.assumptions(),
+                );
+                rows.components.iter().any(|part| {
+                    part.path.entry as usize == idx && denied_key(&part.requirement.key)
+                })
+            }
+            _ => denied_key(&key.clone().into_requirement_key(db)),
+        }
+    {
         return Some(
             TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability { span: span.into() })
                 .into(),

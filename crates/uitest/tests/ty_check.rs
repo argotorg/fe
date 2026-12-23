@@ -1805,53 +1805,12 @@ fn target_root_abilities_const_generics() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn target_root_abilities_forwarded_provider() {
-    let errors = root_diagnostics(
-        Target::Native,
-        r#"
-use std::native::Host
-trait Ping {}
-impl Ping for Host {}
-fn consume<T>(_ x: T) {}
-fn helper() uses (p: Ping) { consume(p) }
-#[test]
-fn probe() uses (p: Ping) { helper() }
-"#,
-    );
-    assert!(
-        errors.contains("error[3-0101]") && errors.contains("consume(p)"),
-        "{errors}"
-    );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
 fn target_root_abilities_generic_default() {
     let errors = root_diagnostics(
         Target::Gpu,
         "fn width<T = u64>() -> usize { core::ptr::size_of<T>() }\nfn probe() -> usize { width() }",
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn target_root_abilities_generic_receiver() {
-    let errors = root_diagnostics(
-        Target::Native,
-        r#"
-use std::native::Host
-trait Leak { fn leak(self) }
-fn consume<T>(_ x: T) {}
-impl<T> Leak for T { fn leak(self) { consume(self) } }
-#[test]
-fn probe() uses (h: Host) { h.leak() }
-"#,
-    );
-    assert!(
-        errors.contains("error[3-0101]") && errors.contains("consume(self)"),
-        "{errors}"
-    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1890,24 +1849,6 @@ fn target_root_abilities_trait_effect_type() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn target_root_abilities_specialized_result() {
-    let errors = root_diagnostics(
-        Target::Gpu,
-        r#"
-use core::num::UnsignedAbs
-fn helper<T: UnsignedAbs>(_ x: T) { let _ = x.unsigned_abs() }
-#[test]
-fn probe() { helper<i64>(1) }
-"#,
-    );
-    assert!(
-        errors.contains("error[3-0102]") && errors.contains("x.unsigned_abs()"),
-        "{errors}"
-    );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
 fn target_root_abilities_capability_row() {
     let errors = root_diagnostics(
         Target::Gpu,
@@ -1920,4 +1861,19 @@ fn helper(_ x: u64) -> u64 uses (<Stage as Handles>::E) { x }
 "#,
     );
     assert!(errors.is_empty(), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_row_argument() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+trait Handles { uses E }
+struct Stage<T> {}
+impl<T> Handles for Stage<T> { uses E = (x: T) }
+fn helper() uses (<Stage<u64> as Handles>::E) {}
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
 }

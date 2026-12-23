@@ -1061,13 +1061,20 @@ fn emit_runtime_type_diags<'db>(
                 if !expr.is_present() {
                     continue;
                 }
-                let ty = crate::analysis::ty::normalize::normalize_ty(
-                    db,
-                    typed.expr_ty(db, id),
-                    owner.scope(),
-                    instance.assumptions(db),
-                );
-                if ty.contains_denied_primitive(db, Some(owner.scope())) {
+                let denied = |ty: TyId<'db>| {
+                    crate::analysis::ty::normalize::normalize_ty(
+                        db,
+                        ty,
+                        owner.scope(),
+                        instance.assumptions(db),
+                    )
+                    .contains_denied_primitive(db, Some(owner.scope()))
+                };
+                if denied(typed.expr_ty(db, id))
+                    || typed
+                        .callable_expr(id)
+                        .is_some_and(|call| call.generic_args().iter().copied().any(denied))
+                {
                     diags.push(Box::new(TyLowerDiag::GpuU64RequiresCapability {
                         span: id.span(body).into(),
                     }));
