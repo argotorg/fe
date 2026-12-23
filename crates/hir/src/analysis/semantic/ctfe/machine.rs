@@ -172,6 +172,10 @@ impl<'db> CtfeError<'db> {
         cause: InvalidCause<'db>,
     ) -> Self {
         match cause {
+            InvalidCause::ConstEvalAssertionFailed { message, .. } => Self::AssertionFailed {
+                origin,
+                message: message.clone(),
+            },
             InvalidCause::ConstEvalDivisionByZero { .. } => Self::DivisionByZero { origin },
             InvalidCause::ConstEvalArithmeticOverflow { .. } => Self::ArithmeticOverflow { origin },
             InvalidCause::ConstEvalNegativeExponent { .. } => Self::NegativeExponent { origin },
@@ -4523,6 +4527,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             .impl_env(self.db)
                             .normalization_scope(self.db)
                     });
+                let is_alias = matches!(base, TypeConstructor::Alias(_));
                 let application = match base {
                     TypeConstructor::Base(ty) => {
                         use crate::analysis::ty::{
@@ -4571,7 +4576,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "invalid compile-time type application".into(),
                     });
                 };
-                for form in forms {
+                let normalize_checked = |form| {
                     use crate::analysis::ty::ty_error::{
                         demanded_ground_const_cause, first_invalid_ty_cause,
                     };
@@ -4581,6 +4586,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     {
                         return Err(CtfeError::from_invalid_type(self.db, origin, cause));
                     }
+                    Ok(form)
+                };
+                for form in forms {
+                    let form = normalize_checked(form)?;
                     if !crate::analysis::ty::ty_check::constructed_type_is_valid(
                         self.db,
                         form,
@@ -4595,6 +4604,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         });
                     }
                 }
+                // The alias RHS can fault independently of its operands, even
+                // when the constructed type value is never read.
+                let acc = if is_alias {
+                    normalize_checked(acc)?
+                } else {
+                    acc
+                };
                 let expected_kind = expected_ty.is_type_val(self.db).unwrap_or(Kind::Star);
                 if !acc.kind(self.db).does_match(&expected_kind) {
                     return Err(CtfeError::InvalidOperation {
@@ -5589,6 +5605,53 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)
             "{GROWING_PROJECTION}struct Outer {{ a: Wrapper<A>, b: Wrapper<B> }}\n\
              const K: TypeKind uses (Reflect) = kind_of(Outer)\n"
         ));
+    }
+
+    #[test]
+    fn discarded_computed_alias_preserves_assertion() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "discard.fe".into(),
+            r#"fn checked(_ n: usize) -> Type {
+    assert!(n > 0)
+    u8
+}
+type A<const N: usize> = checked(N)
+fn discard(_ n: usize) -> Type {
+    let t: Type = A<n>
+    u8
+}
+const K: Type = discard(0)
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let owner = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(BodyOwner::Const(c)),
+                _ => None,
+            })
+            .expect("expected K");
+        let outcome = execute_resolved_const_computation(
+            &db,
+            identity_semantic_instance_key(&db, owner),
+            vec![],
+            CtfeConfig {
+                profile: EvalProfile::PureType,
+                ..CtfeConfig::default()
+            },
+            SemOrigin::Body(owner),
+        );
+        let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
+            panic!("expected assertion failure, got {outcome:?}");
+        };
+        while let CtfeError::CalleeError { source, .. } = error {
+            error = *source;
+        }
+        assert!(
+            matches!(error, CtfeError::AssertionFailed { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]
