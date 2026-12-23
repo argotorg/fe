@@ -913,7 +913,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
     report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
-    let denied = |ty| {
+    let denied = |ty: TyId<'db>| {
         normalize_ty(db, ty, scope, solve_cx.assumptions())
             .contains_denied_primitive(db, Some(scope))
     };
