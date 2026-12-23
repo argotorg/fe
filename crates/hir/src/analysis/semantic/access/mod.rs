@@ -496,7 +496,7 @@ fn collect_semantic_access_with_blocked<'db>(
         }
         let owner = instance.key(db).owner(db);
         if first_runtime_visit {
-            emit_runtime_compile_time_only_diags(db, instance, &mut diags);
+            emit_runtime_type_diags(db, instance, &mut diags);
         }
         if first_visit
             && let (Some(trust), Some(call)) = (&trust, &call)
@@ -1037,7 +1037,7 @@ fn collect_runtime_const_eval_failures<'db>(
     diags
 }
 
-fn emit_runtime_compile_time_only_diags<'db>(
+fn emit_runtime_type_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     diags: &mut Vec<Box<dyn DiagnosticVoucher + 'db>>,
@@ -1052,17 +1052,17 @@ fn emit_runtime_compile_time_only_diags<'db>(
     let Some(body) = owner.body(db) else {
         return;
     };
-    // An ordinary trait can be supplied by a restricted host several calls
-    // upstream. Only the instantiated effect environment identifies that host.
+    // Both forwarded effects and generic receivers can hide a restricted
+    // provider until the call is instantiated.
     let typed = instance.key(db).typed_body(db);
-    if !crate::analysis::ty::is_builtin_ingot(body.scope().ingot(db).kind(db))
-        && !instance.effect_bindings(db).is_empty()
-    {
+    if !crate::analysis::ty::is_builtin_ingot(body.scope().ingot(db).kind(db)) {
         for id in typed.ordinary_value_exprs(db, body) {
-            let Some(binding @ LocalBinding::EffectParam { .. }) = typed.expr_binding(id) else {
-                continue;
+            let ty = match typed.expr_binding(id) {
+                Some(binding @ LocalBinding::EffectParam { .. }) => {
+                    instance.binding_ty(db, binding)
+                }
+                _ => typed.expr_ty(db, id),
             };
-            let ty = instance.binding_ty(db, binding);
             if ty.contains_root_only_provider(db) {
                 diags.push(Box::new(TyLowerDiag::RootEffectTypeInValuePosition {
                     span: id.span(body).into(),

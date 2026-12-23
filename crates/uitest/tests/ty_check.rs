@@ -1833,3 +1833,30 @@ fn target_root_abilities_generic_default() {
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_generic_receiver() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+trait Leak { fn leak(self) }
+fn consume<T>(_ x: T) {}
+impl<T> Leak for T { fn leak(self) { consume(self) } }
+#[test]
+fn probe() uses (h: Host) { h.leak() }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0101]") && errors.contains("consume(self)"),
+        "{errors}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_effect_type() {
+    let errors = root_diagnostics(Target::Gpu, "fn probe() uses (x: u64) {}");
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

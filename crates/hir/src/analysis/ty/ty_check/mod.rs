@@ -919,6 +919,15 @@ pub(crate) fn effect_key_wf_diag<'db>(
     report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
+    if let ResolvedEffectKey::Type(schema) = key
+        && !super::scope_has_u64_capability(db, scope)
+        && normalize_ty(db, schema.carrier, scope, solve_cx.assumptions()).contains_u64(db)
+    {
+        return Some(
+            TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability { span: span.into() })
+                .into(),
+        );
+    }
     if let ResolvedEffectKey::Row(row) = key
         && let TypeKind::Path(Partial::Present(path)) = key_ty.data(db)
         && let Some(parent) = path.parent(db)

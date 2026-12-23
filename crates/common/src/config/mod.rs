@@ -297,7 +297,7 @@ impl Display for ConfigDiagnostic {
             ),
             Self::InvalidTarget { field, value } => write!(
                 f,
-                "Invalid target \"{value}\" in field {field}; expected \"evm\", \"native\" or \"wasm\""
+                "Invalid target \"{value}\" in field {field}; expected \"evm\", \"native\", \"wasm\" or \"gpu\""
             ),
             Self::InvalidDependencyArithmeticMode { field, value } => write!(
                 f,
