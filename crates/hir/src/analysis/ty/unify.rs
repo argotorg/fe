@@ -297,6 +297,78 @@ where
                 // Associated types should be resolved before unification
                 Err(UnificationError::TypeMismatch)
             }
+            (TyData::TypeEval(e1), TyData::TypeEval(e2)) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData};
+                if e1 == e2 {
+                    return Ok(());
+                }
+                match (e1.data(self.db), e2.data(self.db)) {
+                    (
+                        TypeEvalData::Call {
+                            callee: c1,
+                            generic_args: g1,
+                            args: a1,
+                        },
+                        TypeEvalData::Call {
+                            callee: c2,
+                            generic_args: g2,
+                            args: a2,
+                        },
+                    ) if c1 == c2 && g1.len() == g2.len() && a1.len() == a2.len() => {
+                        for (&t1, &t2) in g1.iter().zip(g2.iter()) {
+                            self.unify_ty(t1, t2)?;
+                        }
+                        for (arg1, arg2) in a1.iter().zip(a2.iter()) {
+                            match (arg1, arg2) {
+                                (TypeEvalArg::Type(t1), TypeEvalArg::Type(t2)) => {
+                                    self.unify_ty(*t1, *t2)?;
+                                }
+                                (TypeEvalArg::Const(k1), TypeEvalArg::Const(k2)) => {
+                                    self.unify_ty(
+                                        TyId::const_ty(self.db, *k1),
+                                        TyId::const_ty(self.db, *k2),
+                                    )?;
+                                }
+                                _ => return Err(UnificationError::TypeMismatch),
+                            }
+                        }
+                        Ok(())
+                    }
+                    (
+                        TypeEvalData::Expr {
+                            body: b1,
+                            capture: cap1,
+                        },
+                        TypeEvalData::Expr {
+                            body: b2,
+                            capture: cap2,
+                        },
+                    ) => {
+                        let mut bindings = Bindings {
+                            captures: (cap1, cap2),
+                            locals: Vec::new(),
+                            constraints: Vec::new(),
+                        };
+                        if !expr_bodies_structurally_equal(
+                            self.db,
+                            *b1,
+                            *b2,
+                            TyId::type_of_kind(self.db, e1.kind(self.db).clone()),
+                            &mut bindings,
+                        ) {
+                            return Err(UnificationError::TypeMismatch);
+                        }
+                        bindings
+                            .constraints
+                            .into_iter()
+                            .try_for_each(|(x, y)| self.unify_ty(x, y))
+                    }
+                    _ => Err(UnificationError::TypeMismatch),
+                }
+            }
+            (TyData::TypeEval(_), _) | (_, TyData::TypeEval(_)) => {
+                Err(UnificationError::TypeMismatch)
+            }
 
             _ => Err(UnificationError::TypeMismatch),
         }
@@ -1048,6 +1120,576 @@ where
         }
         capture.fold_ranges(db, self)
     }
+}
+
+struct Bindings<'a, 'db> {
+    captures: (&'a ConstCaptureEnv<'db>, &'a ConstCaptureEnv<'db>),
+    locals: Vec<(
+        super::ty_check::LocalBinding<'db>,
+        super::ty_check::LocalBinding<'db>,
+    )>,
+    constraints: Vec<(TyId<'db>, TyId<'db>)>,
+}
+
+/// Compares two inline type-expression bodies by resolved structure so two
+/// textually/semantically identical inline conditionals (e.g. `if B { u256 } else { u64 }`)
+/// in different source positions unify as the same neutral type.
+fn expr_bodies_structurally_equal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    b1: crate::hir_def::Body<'db>,
+    b2: crate::hir_def::Body<'db>,
+    expected: TyId<'db>,
+    bindings: &mut Bindings<'_, 'db>,
+) -> bool {
+    use crate::analysis::ty::ty_check::{BodyOwner, infer_body};
+    use crate::hir_def::{Expr, ExprId, Partial, Stmt};
+
+    let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
+    let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
+
+    // Compare references in the caller's environment, including nested generic arguments.
+    let typed1 = bindings.captures.0.specialize(db, typed1.clone());
+    let typed2 = bindings.captures.1.specialize(db, typed2.clone());
+    use super::ty_check::{LocalBinding, TypeConstructArg, TypeConstructLowering, TypedBody};
+    use crate::analysis::name_resolution::{PathRes, resolve_path};
+
+    fn fields_eq<K: Ord, V>(
+        left: impl Iterator<Item = Option<(K, V)>>,
+        right: impl Iterator<Item = Option<(K, V)>>,
+        mut equal: impl FnMut(V, V) -> bool,
+    ) -> bool {
+        fn indexed<K: Ord, V>(
+            fields: impl Iterator<Item = Option<(K, V)>>,
+        ) -> Option<std::collections::BTreeMap<K, V>> {
+            let mut map = std::collections::BTreeMap::new();
+            for field in fields {
+                let (key, value) = field?;
+                if map.insert(key, value).is_some() {
+                    return None;
+                }
+            }
+            Some(map)
+        }
+        let (Some(left), Some(mut right)) = (indexed(left), indexed(right)) else {
+            return false;
+        };
+        left.len() == right.len()
+            && left
+                .into_iter()
+                .all(|(key, x)| right.remove(&key).is_some_and(|y| equal(x, y)))
+    }
+
+    // PatIds only identify nodes within their own body.
+    fn pat_eq<'db>(
+        db: &'db dyn HirAnalysisDb,
+        b1: crate::hir_def::Body<'db>,
+        b2: crate::hir_def::Body<'db>,
+        (typed1, typed2): (&TypedBody<'db>, &TypedBody<'db>),
+        bindings: &mut Bindings<'_, 'db>,
+        p1: crate::hir_def::PatId,
+        p2: crate::hir_def::PatId,
+    ) -> bool {
+        use crate::hir_def::{Partial::Present, Pat};
+        let same_constructor = |x, y| {
+            typed1.pat_ty(db, p1) == typed2.pat_ty(db, p2)
+                && match (
+                    resolve_path(db, x, b1.scope(), typed1.assumptions(), true),
+                    resolve_path(db, y, b2.scope(), typed2.assumptions(), true),
+                ) {
+                    (Ok(PathRes::EnumVariant(a)), Ok(PathRes::EnumVariant(b))) => {
+                        a.variant == b.variant
+                    }
+                    (
+                        Ok(PathRes::Ty(a) | PathRes::TyAlias(_, a, _)),
+                        Ok(PathRes::Ty(b) | PathRes::TyAlias(_, b, _)),
+                    ) => a == b,
+                    _ => false,
+                }
+        };
+        let mut child_eq = |x, y| pat_eq(db, b1, b2, (typed1, typed2), bindings, x, y);
+        match (b1.pats(db).get(p1), b2.pats(db).get(p2)) {
+            (Some(Present(Pat::WildCard)), Some(Present(Pat::WildCard)))
+            | (Some(Present(Pat::Rest)), Some(Present(Pat::Rest))) => true,
+            (Some(Present(Pat::Lit(Present(x)))), Some(Present(Pat::Lit(Present(y))))) => x == y,
+            (Some(Present(Pat::Path(Present(x), m))), Some(Present(Pat::Path(Present(y), n))))
+                if m == n =>
+            {
+                match (typed1.pat_binding(p1), typed2.pat_binding(p2)) {
+                    (
+                        Some(l @ LocalBinding::Local { is_mut: a, .. }),
+                        Some(r @ LocalBinding::Local { is_mut: b, .. }),
+                    ) => {
+                        if a != b
+                            || x.as_ident(db).is_none()
+                            || y.as_ident(db).is_none()
+                            || typed1.pat_binding_mode(p1) != typed2.pat_binding_mode(p2)
+                        {
+                            return false;
+                        }
+                        bindings.locals.push((l, r));
+                        true
+                    }
+                    (None, None) => match (
+                        resolve_path(db, *x, b1.scope(), typed1.assumptions(), true),
+                        resolve_path(db, *y, b2.scope(), typed2.assumptions(), true),
+                    ) {
+                        (Ok(PathRes::EnumVariant(a)), Ok(PathRes::EnumVariant(b))) => {
+                            a.variant == b.variant && typed1.pat_ty(db, p1) == typed2.pat_ty(db, p2)
+                        }
+                        (
+                            Ok(
+                                a @ (PathRes::Const(..)
+                                | PathRes::TraitConst(..)
+                                | PathRes::InherentConst(..)),
+                            ),
+                            Ok(b),
+                        ) => a == b,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            (Some(Present(Pat::Tuple(xs))), Some(Present(Pat::Tuple(ys)))) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| child_eq(x, y))
+            }
+            (
+                Some(Present(Pat::PathTuple(Present(x), xs))),
+                Some(Present(Pat::PathTuple(Present(y), ys))),
+            ) => {
+                same_constructor(*x, *y)
+                    && xs.len() == ys.len()
+                    && xs.iter().zip(ys).all(|(&x, &y)| child_eq(x, y))
+            }
+            (
+                Some(Present(Pat::Record(Present(x), xs))),
+                Some(Present(Pat::Record(Present(y), ys))),
+            ) => {
+                // Reserve the unnamed key for the rest pattern alone.
+                let key =
+                    |body, pat: crate::hir_def::PatId, label| match (pat.data(db, body), label) {
+                        (Present(Pat::Rest), None) => Some((None, pat)),
+                        (Present(Pat::Rest), _) => None,
+                        (_, Some(name)) => Some((Some(name), pat)),
+                        _ => None,
+                    };
+                same_constructor(*x, *y)
+                    && fields_eq(
+                        xs.iter().map(|f| key(b1, f.pat, f.label(db, b1))),
+                        ys.iter().map(|f| key(b2, f.pat, f.label(db, b2))),
+                        child_eq,
+                    )
+            }
+            (Some(Present(Pat::Or(x, y))), Some(Present(Pat::Or(u, v)))) => {
+                child_eq(*x, *u) && child_eq(*y, *v)
+            }
+            _ => false,
+        }
+    }
+
+    fn cond_eq<'db>(
+        db: &'db dyn HirAnalysisDb,
+        b1: crate::hir_def::Body<'db>,
+        b2: crate::hir_def::Body<'db>,
+        typed: (&TypedBody<'db>, &TypedBody<'db>),
+        bindings: &mut Bindings<'_, 'db>,
+        c1: crate::hir_def::CondId,
+        c2: crate::hir_def::CondId,
+    ) -> bool {
+        use crate::hir_def::{Cond, LogicalBinOp, Partial::Present};
+        match (b1.conds(db).get(c1), b2.conds(db).get(c2)) {
+            (Some(Present(Cond::Expr(x))), Some(Present(Cond::Expr(y)))) => {
+                expr_eq(db, b1, b2, typed, bindings, *x, *y)
+            }
+            (Some(Present(Cond::Let(p1, x))), Some(Present(Cond::Let(p2, y)))) => {
+                expr_eq(db, b1, b2, typed, bindings, *x, *y)
+                    && pat_eq(db, b1, b2, typed, bindings, *p1, *p2)
+            }
+            (Some(Present(Cond::Bin(l1, r1, op1))), Some(Present(Cond::Bin(l2, r2, op2)))) => {
+                // Only && can extend the binding scope. The parser rejects let under ||.
+                let start = bindings.locals.len();
+                let valid_scope = |bindings: &Bindings<'_, 'db>| {
+                    *op1 == LogicalBinOp::And || bindings.locals.len() == start
+                };
+                op1 == op2
+                    && cond_eq(db, b1, b2, typed, bindings, *l1, *l2)
+                    && valid_scope(bindings)
+                    && cond_eq(db, b1, b2, typed, bindings, *r1, *r2)
+                    && valid_scope(bindings)
+            }
+            _ => false,
+        }
+    }
+
+    fn binding_eq<'db>(
+        bindings: &Bindings<'_, 'db>,
+        l: LocalBinding<'db>,
+        r: LocalBinding<'db>,
+    ) -> bool {
+        // The innermost mapping involving either binding must pair both.
+        for &(left, right) in bindings.locals.iter().rev() {
+            if l == left || r == right {
+                return l == left && r == right;
+            }
+        }
+        false
+    }
+
+    fn effect_args_eq<'db>(
+        bindings: &Bindings<'_, 'db>,
+        left: Option<&[super::ty_check::ResolvedEffectArg<'db>]>,
+        right: Option<&[super::ty_check::ResolvedEffectArg<'db>]>,
+    ) -> bool {
+        use super::ty_check::EffectArg;
+
+        let (Some(left), Some(right)) = (left, right) else {
+            return left.is_none() && right.is_none();
+        };
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(l, r)| {
+                l.target == r.target
+                    && l.key == r.key
+                    && l.required_mut == r.required_mut
+                    && l.key_kind == r.key_kind
+                    && l.instantiated_key_ty == r.instantiated_key_ty
+                    && l.provider_target_ty == r.provider_target_ty
+                    && l.provider == r.provider
+                    && match (l.arg, r.arg) {
+                        (EffectArg::Binding(a), EffectArg::Binding(b)) => {
+                            binding_eq(bindings, a, b)
+                        }
+                        // With captures are body-local and have no established mapping.
+                        _ => false,
+                    }
+            })
+    }
+
+    fn local_len<'db>(typed: &TypedBody<'db>, expr: ExprId) -> Option<LocalBinding<'db>> {
+        match typed.type_construct_lowering(expr)? {
+            TypeConstructLowering::Array {
+                len: TypeConstructArg::Local(binding),
+            } => Some(*binding),
+            _ => None,
+        }
+    }
+
+    fn expr_eq<'db>(
+        db: &'db dyn HirAnalysisDb,
+        b1: crate::hir_def::Body<'db>,
+        b2: crate::hir_def::Body<'db>,
+        (typed1, typed2): (&TypedBody<'db>, &TypedBody<'db>),
+        bindings: &mut Bindings<'_, 'db>,
+        e1: ExprId,
+        e2: ExprId,
+    ) -> bool {
+        let Some(d1) = b1.exprs(db).get(e1).and_then(|e| e.clone().to_opt()) else {
+            return false;
+        };
+        let Some(d2) = b2.exprs(db).get(e2).and_then(|e| e.clone().to_opt()) else {
+            return false;
+        };
+        use crate::hir_def::{ArithBinOp, BinOp, UnOp};
+
+        let callable_eq = |bindings: &Bindings<'_, 'db>| {
+            let (Some(c1), Some(c2)) = (typed1.callable_expr(e1), typed2.callable_expr(e2)) else {
+                return false;
+            };
+            c1.trait_inst() == c2.trait_inst()
+                && c1.callable_def() == c2.callable_def()
+                && c1.generic_args() == c2.generic_args()
+                && c1.effect_providers() == c2.effect_providers()
+                && effect_args_eq(
+                    bindings,
+                    typed1.call_effect_args(e1),
+                    typed2.call_effect_args(e2),
+                )
+        };
+        let operator_eq = |bindings: &Bindings<'_, 'db>, intrinsic: bool| {
+            let resolved = |ty: TyId<'db>| !ty.has_invalid(db) && !ty.has_var(db);
+            if !resolved(typed1.expr_ty(db, e1)) || !resolved(typed2.expr_ty(db, e2)) {
+                return false;
+            }
+            match (
+                typed1.builtin_op(e1),
+                typed2.builtin_op(e2),
+                typed1.callable_expr(e1),
+                typed2.callable_expr(e2),
+            ) {
+                (Some(a), Some(b), None, None) => a == b,
+                (None, None, Some(c), Some(_)) => {
+                    callable_eq(bindings)
+                        && c.generic_args().iter().copied().all(resolved)
+                        && c.trait_inst()
+                            .is_some_and(|inst| inst.args(db).iter().copied().all(resolved))
+                }
+                (None, None, None, None) => intrinsic,
+                _ => false,
+            }
+        };
+        let operands_eq = |bindings: &mut Bindings<'_, 'db>, l1, r1, l2, r2| {
+            expr_eq(db, b1, b2, (typed1, typed2), bindings, l1, l2)
+                && expr_eq(db, b1, b2, (typed1, typed2), bindings, r1, r2)
+        };
+        match (d1, d2) {
+            (Expr::Lit(l1), Expr::Lit(l2)) => l1 == l2,
+            (Expr::Path(_), Expr::Path(_)) => {
+                use crate::analysis::ty::ty_check::{ValuePathRef, canonical_size_equality_const};
+                match (typed1.expr_binding(e1), typed2.expr_binding(e2)) {
+                    (Some(l), Some(r)) => return binding_eq(bindings, l, r),
+                    (None, None) => {}
+                    _ => return false,
+                }
+                match (typed1.expr_const_ref(e1), typed2.expr_const_ref(e2)) {
+                    (Some(x), Some(y)) => return x == y,
+                    (None, None) => {}
+                    _ => return false,
+                }
+                match (
+                    typed1.type_construct_lowering(e1),
+                    typed2.type_construct_lowering(e2),
+                ) {
+                    (
+                        Some(TypeConstructLowering::Apply { base: l, args: xs }),
+                        Some(TypeConstructLowering::Apply { base: r, args: ys }),
+                    ) => {
+                        use super::ty_check::TypeConstructor;
+                        // TypedBody specialization already folded the base and static arguments.
+                        match (l, r) {
+                            (TypeConstructor::Base(a), TypeConstructor::Base(b)) => {
+                                bindings.constraints.push((*a, *b));
+                            }
+                            (TypeConstructor::Alias(a), TypeConstructor::Alias(b)) if a == b => {
+                                // The handle is shared, but its template still names outer parameters.
+                                use super::generic_defaults::{GenericDefault, generic_default};
+                                let mut templates = a.formed_types(db).to_vec();
+                                templates.push(a.alias_to(db).instantiate_identity());
+                                for index in xs.len()..a.param_set.explicit_param_count(db) {
+                                    if let Ok(Some(GenericDefault::Type { ty, formed_types })) =
+                                        generic_default(db, a.alias.into(), index)
+                                    {
+                                        templates.push(ty.instantiate_identity());
+                                        templates
+                                            .extend(formed_types.clone().instantiate_identity());
+                                    }
+                                }
+                                for template in templates {
+                                    bindings.constraints.push((
+                                        bindings.captures.0.specialize(db, template),
+                                        bindings.captures.1.specialize(db, template),
+                                    ));
+                                }
+                            }
+                            _ => return false,
+                        }
+                        return xs.len() == ys.len()
+                            && xs.iter().zip(ys).all(|(x, y)| match (x, y) {
+                                (TypeConstructArg::Local(a), TypeConstructArg::Local(b)) => {
+                                    binding_eq(bindings, *a, *b)
+                                }
+                                (TypeConstructArg::Static(a), TypeConstructArg::Static(b)) => {
+                                    bindings.constraints.push((*a, *b));
+                                    true
+                                }
+                                _ => false,
+                            });
+                    }
+                    (None, None) => {}
+                    _ => return false,
+                }
+                match (typed1.value_path_ref(e1), typed2.value_path_ref(e2)) {
+                    (Some(ValuePathRef::TypeConst(t1)), Some(ValuePathRef::TypeConst(t2))) => {
+                        let norm = |b: crate::hir_def::Body<'db>, t: TyId<'db>| match t.data(db) {
+                            TyData::ConstTy(c) => {
+                                TyId::const_ty(db, canonical_size_equality_const(db, b.scope(), *c))
+                            }
+                            _ => t,
+                        };
+                        // TypedBody folding deliberately leaves TypeConst paths formal.
+                        bindings.constraints.push((
+                            bindings.captures.0.specialize(db, norm(b1, t1)),
+                            bindings.captures.1.specialize(db, norm(b2, t2)),
+                        ));
+                        true
+                    }
+                    (Some(ValuePathRef::TypeValue(t1)), Some(ValuePathRef::TypeValue(t2))) => {
+                        bindings.constraints.push((t1, t2));
+                        true
+                    }
+                    (r1 @ Some(_), r2) => r1 == r2,
+                    _ => false,
+                }
+            }
+            (Expr::Field(x1, Partial::Present(f1)), Expr::Field(x2, Partial::Present(f2))) => {
+                f1 == f2 && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+            }
+            (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
+                // Logical operations, ranges and direct place indexing do not
+                // record a builtin or a trait call.
+                let intrinsic = match op1 {
+                    BinOp::Logical(_) | BinOp::Arith(ArithBinOp::Range) => true,
+                    BinOp::Index => {
+                        (typed1.is_place_entry(e1) && typed2.is_place_entry(e2))
+                            || (typed1.expr_ty(db, l1).is_array(db)
+                                && typed2.expr_ty(db, l2).is_array(db))
+                    }
+                    _ => false,
+                };
+                op1 == op2
+                    && operator_eq(bindings, intrinsic)
+                    && operands_eq(bindings, l1, r1, l2, r2)
+            }
+            (Expr::Un(x1, op1), Expr::Un(x2, op2)) => {
+                op1 == op2
+                    && operator_eq(
+                        bindings,
+                        matches!(op1, UnOp::Plus | UnOp::Mut | UnOp::Ref | UnOp::Deref),
+                    )
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+            }
+            (Expr::If(c1, t1, el1), Expr::If(c2, t2, el2)) => {
+                let start = bindings.locals.len();
+                let equal = cond_eq(db, b1, b2, (typed1, typed2), bindings, c1, c2)
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, t1, t2);
+                bindings.locals.truncate(start);
+                equal
+                    && match (el1, el2) {
+                        (Some(a), Some(b)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (Expr::Cast(x1, _), Expr::Cast(x2, _)) => {
+                let target = typed1.expr_ty(db, e1);
+                !target.has_invalid(db)
+                    && target == typed2.expr_ty(db, e2)
+                    && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+            }
+            (Expr::Block(s1, k1), Expr::Block(s2, k2)) => {
+                if k1 != k2 || s1.len() != s2.len() {
+                    return false;
+                }
+                let start = bindings.locals.len();
+                let equal = s1.iter().zip(s2.iter()).all(|(&st1, &st2)| {
+                    match (
+                        b1.stmts(db).get(st1).and_then(|s| s.clone().to_opt()),
+                        b2.stmts(db).get(st2).and_then(|s| s.clone().to_opt()),
+                    ) {
+                        (
+                            Some(Stmt::Let(p1, t1, Some(x1), None)),
+                            Some(Stmt::Let(p2, t2, Some(x2), None)),
+                        ) => {
+                            let ty = typed1.pat_ty(db, p1);
+                            t1.is_some() == t2.is_some()
+                                && !ty.has_invalid(db)
+                                && ty == typed2.pat_ty(db, p2)
+                                && expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+                                && pat_eq(db, b1, b2, (typed1, typed2), bindings, p1, p2)
+                        }
+                        (Some(Stmt::Expr(x1)), Some(Stmt::Expr(x2))) => {
+                            expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2)
+                        }
+                        _ => false,
+                    }
+                });
+                bindings.locals.truncate(start);
+                equal
+            }
+            // TypedBody does not retain each binding's resolved key. Even identical
+            // written keys can select different providers across scopes.
+            (Expr::With(..), Expr::With(..)) => false,
+            (Expr::Assign(l1, r1), Expr::Assign(l2, r2)) => operands_eq(bindings, l1, r1, l2, r2),
+            (Expr::AugAssign(l1, r1, op1), Expr::AugAssign(l2, r2, op2)) => {
+                op1 == op2
+                    && typed1.assigns_operator_result(e1) == typed2.assigns_operator_result(e2)
+                    && operator_eq(bindings, false)
+                    && operands_eq(bindings, l1, r1, l2, r2)
+            }
+            (Expr::Array(t1), Expr::Array(t2)) | (Expr::Tuple(t1), Expr::Tuple(t2)) => {
+                t1.len() == t2.len()
+                    && t1
+                        .iter()
+                        .zip(t2.iter())
+                        .all(|(&x1, &x2)| expr_eq(db, b1, b2, (typed1, typed2), bindings, x1, x2))
+            }
+            (
+                Expr::RecordInit(Partial::Present(_), xs),
+                Expr::RecordInit(Partial::Present(_), ys),
+            ) => {
+                let ty = typed1.expr_ty(db, e1);
+                !ty.has_invalid(db)
+                    && ty == typed2.expr_ty(db, e2)
+                    && typed1.record_init_lowering(e1).is_some()
+                    && typed1.record_init_lowering(e1) == typed2.record_init_lowering(e2)
+                    && xs.len() == ys.len()
+                    && if xs.iter().all(|f| {
+                        matches!(
+                            b1.exprs(db).get(f.expr),
+                            Some(Partial::Present(Expr::Lit(_)))
+                        )
+                    }) {
+                        // Matching literals cannot observe a change in evaluation order.
+                        fields_eq(
+                            xs.iter().map(|f| Some((f.label_eagerly(db, b1)?, f.expr))),
+                            ys.iter().map(|f| Some((f.label_eagerly(db, b2)?, f.expr))),
+                            |x, y| expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),
+                        )
+                    } else {
+                        xs.iter().zip(ys.iter()).all(|(x, y)| {
+                            x.label_eagerly(db, b1)
+                                .is_some_and(|label| Some(label) == y.label_eagerly(db, b2))
+                                && expr_eq(db, b1, b2, (typed1, typed2), bindings, x.expr, y.expr)
+                        })
+                    }
+            }
+            (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
+                expr_eq(db, b1, b2, (typed1, typed2), bindings, v1, v2)
+                    && match (local_len(typed1, e1), local_len(typed2, e2)) {
+                        (Some(l), Some(r)) => binding_eq(bindings, l, r),
+                        (None, None) => l1.to_opt().zip(l2.to_opt()).is_some_and(|(a, b)| {
+                            expr_bodies_structurally_equal(db, a, b, TyId::usize(db), bindings)
+                        }),
+                        _ => false,
+                    }
+            }
+            (Expr::Call(_, a1), Expr::Call(_, a2))
+            | (Expr::MethodCall(_, _, _, a1), Expr::MethodCall(_, _, _, a2)) => {
+                callable_eq(bindings)
+                    && a1.len() == a2.len()
+                    && match (typed1.call_receiver(db, e1), typed2.call_receiver(db, e2)) {
+                        (Some(x), Some(y)) => expr_eq(db, b1, b2, (typed1, typed2), bindings, x, y),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                    && a1.iter().zip(a2.iter()).all(|(x1, x2)| {
+                        expr_eq(db, b1, b2, (typed1, typed2), bindings, x1.expr, x2.expr)
+                    })
+            }
+            (
+                Expr::Match(sc1, Partial::Present(arms1)),
+                Expr::Match(sc2, Partial::Present(arms2)),
+            ) => {
+                expr_eq(db, b1, b2, (typed1, typed2), bindings, sc1, sc2)
+                    && arms1.len() == arms2.len()
+                    && arms1.iter().zip(arms2.iter()).all(|(a1, a2)| {
+                        let start = bindings.locals.len();
+                        let equal = pat_eq(db, b1, b2, (typed1, typed2), bindings, a1.pat, a2.pat)
+                            && expr_eq(db, b1, b2, (typed1, typed2), bindings, a1.body, a2.body);
+                        bindings.locals.truncate(start);
+                        equal
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    expr_eq(
+        db,
+        b1,
+        b2,
+        (&typed1, &typed2),
+        bindings,
+        b1.expr(db),
+        b2.expr(db),
+    )
 }
 
 #[cfg(test)]

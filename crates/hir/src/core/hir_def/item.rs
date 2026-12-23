@@ -711,7 +711,7 @@ pub struct Func<'db> {
     #[returns(copy)]
     pub(crate) declared_effects: EffectParamListId<'db>,
     #[returns(copy)]
-    pub(in crate::core) ret_type_ref: Option<TypeId<'db>>,
+    pub(crate) ret_type_ref: Option<TypeId<'db>>,
     #[returns(copy)]
     pub(in crate::core) modifiers: FuncModifiers,
     /// The body when it is lowered with the module: a generated body, or one

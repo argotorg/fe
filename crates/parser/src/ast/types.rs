@@ -10,6 +10,8 @@ ast_node! {
     SK::PtrType
     | SK::ModeType
     | SK::PathType
+    | SK::CallType
+    | SK::ExprType
     | SK::TraitFamilyType
     | SK::SelfType
     | SK::TupleType
@@ -22,6 +24,8 @@ impl Type {
             SK::PtrType => TypeKind::Ptr(AstNode::cast(self.syntax().clone()).unwrap()),
             SK::ModeType => TypeKind::Mode(AstNode::cast(self.syntax().clone()).unwrap()),
             SK::PathType => TypeKind::Path(AstNode::cast(self.syntax().clone()).unwrap()),
+            SK::CallType => TypeKind::Call(AstNode::cast(self.syntax().clone()).unwrap()),
+            SK::ExprType => TypeKind::Expr(AstNode::cast(self.syntax().clone()).unwrap()),
             SK::TraitFamilyType => {
                 TypeKind::TraitFamily(AstNode::cast(self.syntax().clone()).unwrap())
             }
@@ -171,12 +175,44 @@ impl TraitFamilyType {
     }
 }
 
+ast_node! {
+    /// A call expression in type position, e.g., `Tree(u256, 3)` or `rpow(Pair, 2)<u32>`.
+    pub struct CallType,
+    SK::CallType,
+}
+impl CallType {
+    pub fn callee(&self) -> Option<PathType> {
+        support::child(self.syntax())
+    }
+
+    pub fn args(&self) -> Option<super::CallArgList> {
+        support::child(self.syntax())
+    }
+
+    pub fn generic_args(&self) -> Option<super::GenericArgList> {
+        support::child(self.syntax())
+    }
+}
+
+ast_node! {
+    /// A compile-time expression in type position, e.g., `if BIG { u256 } else { u64 }`.
+    pub struct ExprType,
+    SK::ExprType,
+}
+impl ExprType {
+    pub fn expr(&self) -> Option<super::Expr> {
+        support::child(self.syntax())
+    }
+}
+
 /// A specific kind of type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From, derive_more::TryInto)]
 pub enum TypeKind {
     Ptr(PtrType),
     Mode(ModeType),
     Path(PathType),
+    Call(CallType),
+    Expr(ExprType),
     TraitFamily(TraitFamilyType),
     Tuple(TupleType),
     Array(ArrayType),

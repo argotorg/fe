@@ -11,7 +11,7 @@ use super::{
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
-    subst::ParameterSubst,
+    subst::{ParameterSubst, substitute_complete},
     trait_def::TraitInstId,
     trait_resolution::{
         PredicateListId, constraint::collect_candidate_constraints, explicit_trait_path_arg_count,
@@ -317,6 +317,7 @@ pub(crate) fn type_default_diags<'db>(
 #[derive(Clone, Copy)]
 pub(crate) enum DefaultApplication<'a, 'db> {
     StructuralMetadata(&'a LoweringContext<'db>),
+    ConstructedAlias(&'a CompleteSubst<'db>),
     CheckedMetadata(&'a LoweringContext<'db>),
     Evaluate(&'a LoweringContext<'db>),
     Identity,
@@ -328,7 +329,7 @@ impl<'a, 'db> DefaultApplication<'a, 'db> {
             Self::StructuralMetadata(lowering_cx)
             | Self::CheckedMetadata(lowering_cx)
             | Self::Evaluate(lowering_cx) => Some(lowering_cx),
-            Self::Identity => None,
+            Self::Identity | Self::ConstructedAlias(_) => None,
         }
     }
 
@@ -488,9 +489,29 @@ impl<'db> GenericParamTypeSet<'db> {
                             panic!("invalid const parameter type for {owner:?}: {error:?}")
                         });
                 let from_default = source_param_idx >= provided.len();
-                let arg = match provided.get(source_param_idx) {
-                    Some(&arg) => Some(arg),
-                    None => {
+                let arg = match (provided.get(source_param_idx), application) {
+                    (Some(&arg), _) => Some(arg),
+                    (None, DefaultApplication::ConstructedAlias(enclosing)) => {
+                        // Build the default with symbolic prefix slots so the enclosing
+                        // substitution never visits operands from the caller.
+                        let identity = CompleteSubst::with_prefix(db, domain, &[]);
+                        let Some(template) = default_arg(db, owner, index, &identity, application)?
+                        else {
+                            break;
+                        };
+                        Some(
+                            substitute_complete(db, template, enclosing)
+                                .and_then(|ty| substitute_complete(db, ty, &subst))
+                                .map_err(|_| GenericArgError {
+                                    index: source_param_idx,
+                                    from_default: true,
+                                    origin: ArgumentFailureOrigin::Application,
+                                    cause: InvalidCause::Other,
+                                    diagnostic_owner: None,
+                                })?,
+                        )
+                    }
+                    (None, _) => {
                         if let GenericParamOwner::Trait(trait_) = owner
                             && offset == 1
                             && trait_default_is_closed_and_self_free(db, trait_, source_param_idx)

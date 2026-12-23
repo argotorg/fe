@@ -464,3 +464,391 @@ fn bad_offset<const N: usize>(_ bytes: [u8; offset(N)]) {}
         ["error[3-0024]: unsupported call in const context"; 2]
     );
 }
+
+#[test]
+fn computed_type_default() {
+    let source = r#"
+fn pick() -> Type { u8 }
+struct Holder<T = pick()> {
+    value: T,
+}
+fn accept(_ x: own Holder) -> Holder<u8> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/computed_type_default.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+
+    // An invalid default can suppress mismatches, so check the inferred type too.
+    let wrong = source.replace("Holder<u8>", "Holder<u16>");
+    let result = diagnostics(&mut DriverDataBase::default(), path, &wrong);
+    assert!(result.contains("Holder<u8>"), "{result}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_erased_defaults() {
+    let source = r#"
+type Erase<T> = u8
+struct S<const N: usize, T = Erase<[u8; 1 / N]>> {}
+type A<const N: usize, T = Erase<[u8; 1 / N]>> = T
+
+fn make(_ n: usize) -> Type { S<n> }
+fn alias(_ n: usize) -> Type { A<n> }
+
+type Bad = make(0)
+type BadAlias = alias(0)
+fn good(_ x: own make(1)) -> S<1, u8> { x }
+fn good_alias(_ x: alias(1)) -> u8 { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/defaults.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[3-0025]: division by zero in const context"; 2]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deep_projection_alone_and_with_sibling() {
+    let source = r#"
+trait Has {
+    type Item
+}
+
+struct Tag {}
+impl Has for Tag {
+    type Item = Type
+}
+
+struct Cell<T: Has> {
+    item: T::Item,
+}
+
+struct Next<T> {}
+impl<T: Has> Has for Next<T> {
+    type Item = Cell<T>
+}
+
+type N1 = Next<Tag>
+type Eight<T> = Next<Next<Next<Next<Next<Next<Next<Next<T>>>>>>>>
+type N64 = Eight<Eight<Eight<Eight<Eight<Eight<Eight<Eight<Tag>>>>>>>>
+
+fn reflect_deep() -> Type { Cell<N64> }
+fn reflect_shared_tree() -> Type { (Cell<N64>, Cell<N1>) }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/deep.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    let deep = format!(
+        "error[3-0099]: runtime shape traversal limit exceeded for `Cell<{}Tag{}>`",
+        "Next<".repeat(64),
+        ">".repeat(64)
+    );
+    assert_eq!(
+        errors,
+        [
+            deep.clone(),
+            deep.clone(),
+            "error[3-0099]: `Cell<Next<Tag>>` is a compile-time-only type".into()
+        ]
+    );
+    let runtime = source.replace("type Item = Type", "type Item = u8");
+    assert_eq!(
+        error_headlines(&mut DriverDataBase::default(), path, &runtime),
+        [deep.clone(), deep]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_alias_capture() {
+    let source = r#"
+type Pick<T, const B: bool> = if B {
+    type A<U> = (T, U)
+    let t: Type = u8
+    A<t>
+} else { u8 }
+fn wrong<const B: bool>(_ x: own Pick<u8, B>) -> Pick<u16, B> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/capture.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(errors, ["error[8-0000]: type mismatch"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_computed_default() {
+    let source = r#"
+fn checked(_ n: usize) -> Type {
+    assert(n > 0)
+    u8
+}
+type Erase<const N: usize, T = checked(N)> = u8
+fn erase(_ n: usize) -> Type { Erase<n> }
+type Bad = erase(0)
+struct Record<const N: usize, T = checked(N)> { value: T }
+fn record(_ n: usize) -> Type { Record<n> }
+type BadRecord = record(0)
+fn good(_ x: erase(1)) -> u8 { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/computed.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[3-0052]: invalid operation in const context"; 2]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_caller_premise() {
+    let source = r#"
+trait Flag { const OK: bool }
+struct Bounded<T: Flag> where T::OK { value: T }
+fn make(_ t: Type) -> Type { Bounded<t> }
+fn caller<T: Flag>(_ x: own make(T)) -> Bounded<T> where T::OK { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/premise.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn neutral_with_distinguishes_effect_providers() {
+    let source = r#"
+pub trait Flag { fn enabled(ref self) -> bool }
+pub trait Other {}
+pub struct Switch { pub on: bool }
+impl Flag for Switch {
+    fn enabled(ref self) -> bool { self.on }
+}
+impl Other for Switch {}
+pub fn pick() -> Type uses (f: Flag) {
+    if f.enabled() { u8 } else { u16 }
+}
+
+mod left {
+    use super::Flag as First
+    use super::Other as Second
+    use super::Switch
+    use super::pick
+    pub type Pick<const B: bool> = if B {
+        with (First = Switch { on: true }, Second = Switch { on: false }) { pick() }
+    } else { u32 }
+}
+mod right {
+    use super::Other as First
+    use super::Flag as Second
+    use super::Switch
+    use super::pick
+    pub type Pick<const B: bool> = if B {
+        with (First = Switch { on: true }, Second = Switch { on: false }) { pick() }
+    } else { u32 }
+}
+fn wrong<const B: bool>(_ x: own left::Pick<B>) -> right::Pick<B> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/providers.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(errors, ["error[8-0000]: type mismatch"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn computed_impl_header() {
+    let source = r#"
+struct Item {}
+trait Marker {}
+fn selected() -> Type { Item }
+impl Marker for selected() {}
+fn require_marker<T: Marker>() {}
+fn check() { require_marker<Item>() }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/computed_impl.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_adt_defaults() {
+    let source = r#"
+struct Box<T = u8> { value: T }
+struct Pair<T, U = u8> { first: T, second: U }
+fn make(_ t: Type) -> Type { Box<t> }
+fn make_pair(_ t: Type) -> Type { Pair<t> }
+type Wrapped<T = u8> = Box<T>
+fn wrap(_ t: Type) -> Type { Wrapped<t> }
+fn check_alias(_ x: own wrap(u16)) -> Box<u16> { x }
+fn check_box(_ x: own make(u16)) -> Box<u16> { x }
+fn check_pair(_ x: own make_pair(u16)) -> Pair<u16, u8> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/dynamic_defaults.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+    let excess = source.replace("Box<t>", "Box<t, u8>");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, &excess);
+    assert!(!errors.is_empty());
+
+    let source = r#"
+struct Unit {}
+struct Pair<T, U = u8> { first: T, second: U }
+struct Arr<T, const L: usize> { values: [T; L] }
+const N: usize = 2
+fn make(_ t: Type, _ n: usize) -> Type { Arr<t, N> }
+"#;
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+    for (app, code) in [
+        ("Pair<t, 1>", "3-0013"),
+        ("Pair<t, N>", "3-0013"),
+        ("Pair<t, n>", "8-0000"),
+        ("Arr<t, bool>", "3-0012"),
+        ("Arr<t, true>", "3-0011"),
+        ("Unit<t>", "2-0011"),
+    ] {
+        let invalid = source.replace("Arr<t, N>", app);
+        let errors = error_headlines(&mut DriverDataBase::default(), path, &invalid);
+        assert_eq!(errors.len(), 1, "{app}: {errors:?}");
+        assert!(
+            errors[0].starts_with(&format!("error[{code}]")),
+            "{app}: {errors:?}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recursive_computed_impl_alias() {
+    let source = r#"
+trait Marker {}
+type Loop = selected()
+fn selected() -> Type { Loop }
+impl Marker for Loop {}
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/recursive_impl.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert!(!errors.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resolved_type_constant_runtime_boundary() {
+    let source = r#"
+fn one(_ t: Type) -> u256 { 1 }
+const ONE: u256 = one(u8)
+
+#[test]
+fn check() { let _ = ONE }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/constant_runtime.fe");
+    let check = |content: &str| {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::from_file_path(path).unwrap(),
+            Some(content.to_string()),
+        );
+        let module = db.top_mod(file);
+        let hir = db.run_on_top_mod(module);
+        assert!(!hir.has_errors(&db), "{}", hir.format_diags(&db));
+        db.format_complete_diagnostics(&db.mir_diagnostics_for_top_mod(module))
+    };
+    let valid = check(source);
+    assert!(valid.is_empty(), "{valid}");
+    let direct = check(&source.replace("let _ = ONE", "let _ = one(u8)"));
+    assert!(
+        direct.contains("`Type` is a compile-time-only type"),
+        "{direct}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resolved_type_inherent_return_kind() {
+    let source = r#"
+struct Factory<T> {}
+impl<T> Factory<T> {
+    fn id(_ x: own T) -> T { x }
+}
+struct Wrapper<T> { value: T }
+type Out = Factory<Type<* -> *>>::id(Wrapper)<u8>
+fn check(_ x: own Out) -> Wrapper<u8> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/inherent_kind.fe");
+    let errors = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn neutral_operator_modes() {
+    let source = r#"
+pub struct Flag {}
+pub const X: Flag = Flag {}
+impl core::ops::Neg for Flag {
+    type Output = bool
+    fn neg(own self) -> bool { true }
+}
+impl core::ops::WrappingNeg for Flag {
+    type Output = bool
+    fn wrapping_neg(own self) -> bool { false }
+}
+impl core::ops::Add for Flag {
+    type Output = bool
+    fn add(own self, _ other: own Flag) -> bool { true }
+}
+impl core::ops::WrappingAdd for Flag {
+    type Output = bool
+    fn wrapping_add(own self, _ other: own Flag) -> bool { false }
+}
+mod left {
+    use super::X
+    pub type Pick<const B: bool> = if B { if X + X { u8 } else { u16 } } else { u32 }
+}
+#[arithmetic(unchecked)]
+mod right {
+    use super::X
+    pub type Pick<const B: bool> = if B { if X + X { u8 } else { u16 } } else { u32 }
+}
+fn wrong<const B: bool>(_ x: own left::Pick<B>) -> right::Pick<B> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/operators.fe");
+    for condition in [
+        "X + X",
+        "-X",
+        "(255 as u8) + 1 == 0",
+        "{ var n: u8 = 255\n n += 1\n n == 0 }",
+    ] {
+        let case = source.replace("X + X", condition);
+        let errors = error_headlines(&mut DriverDataBase::default(), path, &case);
+        assert_eq!(errors, ["error[8-0000]: type mismatch"], "{condition}");
+        let checked = case.replace("#[arithmetic(unchecked)]", "");
+        let errors = diagnostics(&mut DriverDataBase::default(), path, &checked);
+        assert!(errors.is_empty(), "{condition}: {errors}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn constructor_argument_preserves_fixed_alias() {
+    let source = r#"
+struct Wrap<T> { value: T }
+type Filled = Wrap<u8>
+fn id(_ x: Type<* -> *>) -> Type<* -> *> { x }
+type Out = id(Filled)<u16>
+fn check(_ x: own Out) -> Wrap<u16> { x }
+"#;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/constructor.fe");
+    for alias in ["Filled = Wrap<u8>", "Filled<T = u8> = Wrap<T>"] {
+        let case = source.replace("Filled = Wrap<u8>", alias);
+        let errors = diagnostics(&mut DriverDataBase::default(), path, &case);
+        assert!(
+            errors.contains("expected `Type<(* -> *)>` type here, but `Type` is given"),
+            "{errors}"
+        );
+    }
+    let valid = source.replace("id(Filled)", "id(Wrap)");
+    let errors = diagnostics(&mut DriverDataBase::default(), path, &valid);
+    assert!(errors.is_empty(), "{errors}");
+}

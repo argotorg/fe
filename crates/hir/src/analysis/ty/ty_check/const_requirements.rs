@@ -121,6 +121,123 @@ fn sizes_connected<'db>(
     false
 }
 
+/// Computes the `#2180` size-equality representative map for `caller`, mapping
+/// each `usize` const parameter to the lowest-index parameter in its equivalence
+/// class.
+#[salsa::tracked(returns(ref), cycle_initial = size_equality_representatives_cycle_initial)]
+fn size_equality_representatives<'db>(
+    db: &'db dyn HirAnalysisDb,
+    caller: GenericParamOwner<'db>,
+) -> FxHashMap<ConstTyId<'db>, ConstTyId<'db>> {
+    let Ok(premises) = caller_premises(db, caller) else {
+        return FxHashMap::default();
+    };
+    let mut edges = FxHashMap::<SizePath<'db>, Vec<SizePath<'db>>>::default();
+    for (premise, premise_subst) in premises {
+        let Some(premise_typed) = check_predicate_formation(db, premise).well_formed() else {
+            continue;
+        };
+        let Ok(Some(premise_key)) = predicate_key(db, premise, premise_typed, &premise_subst)
+        else {
+            continue;
+        };
+        if let Some((a, b)) = premise_key.size_equality(db) {
+            edges.entry(a).or_default().push(b);
+            edges.entry(b).or_default().push(a);
+        }
+    }
+    if edges.is_empty() {
+        return FxHashMap::default();
+    }
+    let mut reps = FxHashMap::default();
+    let mut visited = FxHashSet::default();
+    for &start in edges.keys() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut pending = vec![start];
+        let mut component_params: Vec<(usize, ConstTyId<'db>)> = Vec::new();
+        while let Some(path) = pending.pop() {
+            if let SizePath::Param(ty) = path
+                && let TyData::ConstTy(cid) = ty.data(db)
+                && let ConstTyData::TyParam(p, _) = cid.data(db)
+            {
+                component_params.push((p.idx, *cid));
+            }
+            if let Some(neighbors) = edges.get(&path) {
+                for &next in neighbors {
+                    if visited.insert(next) {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        if let Some(&(_, best)) = component_params.iter().min_by_key(|(idx, _)| *idx) {
+            for &(_, cid) in &component_params {
+                if cid != best {
+                    reps.insert(cid, best);
+                }
+            }
+        }
+    }
+    reps
+}
+
+fn size_equality_representatives_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: GenericParamOwner<'db>,
+) -> FxHashMap<ConstTyId<'db>, ConstTyId<'db>> {
+    FxHashMap::default()
+}
+
+/// Canonicalizes a `usize` const-parameter path to the lowest-index parameter
+/// in its `#2180` `where` size-equality equivalence class for `scope`.
+pub(crate) fn canonical_size_equality_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    const_ty: ConstTyId<'db>,
+) -> ConstTyId<'db> {
+    let ConstTyData::TyParam(param, _) = const_ty.data(db) else {
+        return const_ty;
+    };
+    // Keep external item headers/signatures in their declared parameter names
+    // so callers can infer each const parameter independently before checking
+    // the callee's `where` equalities. Bodies and module-level trait-solver
+    // scopes apply the representative quotient.
+    if matches!(
+        scope,
+        ScopeId::Item(
+            ItemKind::Func(_)
+                | ItemKind::Impl(_)
+                | ItemKind::ImplTrait(_)
+                | ItemKind::Struct(_)
+                | ItemKind::Enum(_)
+                | ItemKind::TypeAlias(_)
+        )
+    ) {
+        return const_ty;
+    }
+    let caller = match premise_owner_in_scope(db, scope) {
+        Some(caller) => caller,
+        // `table_solver` normalizes goals under a module scope rather than the
+        // body scope; only fall back to the parameter's owner from module
+        // scopes (never from `where`-clause predicate bodies where
+        // `premise_owner_in_scope` intentionally refused to avoid cycles).
+        None if matches!(scope.item(), ItemKind::Mod(_) | ItemKind::TopMod(_)) => {
+            let Some(caller) = premise_owner_in_scope(db, param.owner) else {
+                return const_ty;
+            };
+            caller
+        }
+        None => return const_ty,
+    };
+    size_equality_representatives(db, caller)
+        .get(&const_ty)
+        .copied()
+        .unwrap_or(const_ty)
+}
+
 // A declaration's full parameter schema also resolves the parameters that
 // lexical lookup keeps owned by an enclosing impl, so one simultaneous
 // substitution instantiates a method's requirement with its callable arguments.
@@ -1456,6 +1573,9 @@ fn expression_const_bodies<'db>(
 
     let mut found: Vec<(Body<'db>, TyId<'db>)> = Vec::new();
     for (expr, data) in body.exprs(db).iter() {
+        if typed.type_construct_lowering(expr).is_some() {
+            continue;
+        }
         let entries = match data.borrowed().to_opt() {
             Some(Expr::ArrayRep(_, len)) => {
                 len.to_opt().zip(array_length_ty(db)).into_iter().collect()
@@ -1633,6 +1753,80 @@ pub(super) struct TypeRequirementFailure<'db> {
     failure: RequirementFailure<'db>,
 }
 
+pub(crate) fn instantiate_constructed_alias<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
+    enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
+    args: &[TyId<'db>],
+    scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
+    if args.len() > alias.param_set.explicit_param_count(db) {
+        return None;
+    }
+    use crate::analysis::ty::generic_defaults::DefaultApplication;
+
+    let owner = alias.alias.into();
+    let mut ty = alias.alias_to(db).instantiate_identity();
+    let mut forms = alias.formed_types(db).to_vec();
+    let mut bounds = collect_constraints(db, owner).instantiate_identity();
+    // Like the RHS, erased default operands must see the enclosing
+    // substitution before the alias arguments are inserted.
+    use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
+    for index in args.len()..alias.param_set.explicit_param_count(db) {
+        if let Some(GenericDefault::Type { formed_types, .. }) =
+            generic_default(db, owner, index).as_ref().ok()?
+        {
+            forms.extend(formed_types.clone().instantiate_identity());
+        }
+    }
+    let lowering = LoweringContext::new();
+    let application = if let Some(enclosing) = enclosing {
+        // These templates still contain the alias's own parameters. The
+        // enclosing substitution must never see the caller's operands.
+        ty = substitute_complete(db, ty, enclosing).ok()?;
+        forms = substitute_complete(db, forms, enclosing).ok()?;
+        bounds = substitute_complete(db, bounds, enclosing).ok()?;
+        DefaultApplication::ConstructedAlias(enclosing)
+    } else {
+        DefaultApplication::StructuralMetadata(&lowering)
+    };
+    let args = alias
+        .param_set
+        .complete_args(db, &[], args, application)
+        .ok()?;
+    let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
+    let ty = substitute_complete(db, ty, &subst).ok()?;
+    let forms = substitute_complete(db, forms, &subst).ok()?;
+    let bounds = substitute_complete(db, bounds, &subst).ok()?;
+    let args = subst.values();
+    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    (check_goals_wf(db, cx, bounds.list(db)).is_wf()
+        // A computed default can itself fault even if the RHS erases it
+        // and none of its nested forms have requirements.
+        && args.iter().all(|&arg| {
+            use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
+            let arg = normalize_ty(db, arg, scope, assumptions);
+            first_invalid_ty_cause(db, arg).is_none()
+                && demanded_ground_const_cause(db, arg).is_none()
+                && constructed_type_is_valid(db, arg, scope, premise_scope, assumptions)
+        }))
+    .then_some((ty, forms))
+}
+
+pub(crate) fn constructed_type_is_valid<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    check_ty_wf(db, solve_cx, ty).is_wf()
+        && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
+}
+
 /// Returns the first unmet requirement in `ty`. Failures of the
 /// applications in `reported` were already reported where those types
 /// entered, so the search continues past them.
@@ -1642,9 +1836,22 @@ fn check_type_requirements<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
+    check_type_requirements_inner(db, ty, scope, reported, &mut FxHashSet::default())
+}
+
+fn check_type_requirements_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    reported: &FxHashSet<TyId<'db>>,
+    seen: &mut FxHashSet<TyId<'db>>,
+) -> Option<TypeRequirementFailure<'db>> {
+    if !seen.insert(ty) {
+        return None;
+    }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(db, arg, scope, reported) {
+        if let Some(failure) = check_type_requirements_inner(db, arg, scope, reported, seen) {
             return Some(failure);
         }
     }
@@ -2906,4 +3113,38 @@ fn written_const_args<'db>(
         }
         _ => Vec::new(),
     }
+}
+
+#[test]
+fn recursive_call_preserves_swapped_alias_operand() {
+    let mut db = crate::test_db::HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "swap.fe".into(),
+        "fn swap<T, U>(_ t: Type, _ done: bool) -> Type {
+            type Pair<X, Y = (U, X)> = (T, X, Y)
+            if done { Pair<t> } else { swap<U, T>(U, true) }
+        }",
+    );
+    let (module, _) = db.top_mod(file);
+    let func = module.all_funcs(&db)[0];
+    let &[t, u] = collect_generic_params(&db, func.into()).params(&db) else {
+        panic!()
+    };
+    let alias = lower_type_alias(&db, module.all_type_aliases(&db)[0]);
+    let swapped = CompleteSubst::for_owner(&db, func.into(), vec![u, t]).unwrap();
+    // In the recursive call, the callee's T has already evaluated to U.
+    let actual = instantiate_constructed_alias(
+        &db,
+        alias,
+        Some(&swapped),
+        &[u],
+        func.scope(),
+        func.scope(),
+        PredicateListId::empty_list(&db),
+    );
+    let default = TyId::tuple_with_elems(&db, &[t, u]);
+    assert_eq!(
+        actual.map(|(ty, _)| ty),
+        Some(TyId::tuple_with_elems(&db, &[u, u, default]))
+    );
 }

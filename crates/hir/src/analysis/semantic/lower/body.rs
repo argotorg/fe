@@ -1450,6 +1450,10 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             );
         }
 
+        if let Some(lowering) = self.typed_body.type_construct_lowering(expr).cloned() {
+            return self.lower_type_construct(expr, expr_data, origin, ty, lowering);
+        }
+
         match expr_data {
             Expr::Lit(lit) => self.lower_leaf_literal(expr, lit),
             Expr::Path(_) => self.lower_path_expr(expr),
@@ -1835,6 +1839,110 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         panic!("const ref should resolve to a semantic instance: {const_ref:?}");
     }
 
+    fn lower_type_construct(
+        &mut self,
+        expr: ExprId,
+        expr_data: &Expr<'db>,
+        origin: SemOrigin<'db>,
+        ty: TyId<'db>,
+        lowering: crate::analysis::ty::ty_check::TypeConstructLowering<'db>,
+    ) -> SValueId {
+        use crate::analysis::semantic::{TypeConstructOp, type_const};
+        use crate::analysis::ty::ty_check::{TypeConstructArg, TypeConstructLowering};
+
+        let lower_arg = |this: &mut Self, arg: TypeConstructArg<'db>| -> SOperand {
+            let local = match arg {
+                TypeConstructArg::Local(binding) => {
+                    let binding_ty = this
+                        .instance
+                        .normalized_ty(this.db, this.typed_body.binding_ty(this.db, binding));
+                    this.lower_binding_read(expr, binding, binding_ty, None)
+                }
+                TypeConstructArg::Static(arg_ty) => {
+                    if let TyData::ConstTy(template) = arg_ty.data(this.db) {
+                        let instantiated =
+                            instantiate_const_template(this.db, this.instance, *template);
+                        let const_ty = TyId::const_ty(this.db, instantiated);
+                        let value = sem_const_from_ty(this.db, const_ty).unwrap_or_else(|| {
+                            SemConstId::new(this.db, SemConstValue::Description(instantiated))
+                        });
+                        let val_ty = instantiated.ty(this.db);
+                        this.emit_expr_with_origin(
+                            origin,
+                            val_ty,
+                            SExpr::Const(SConst::from_trusted_source(this.db, value)),
+                        )
+                    } else {
+                        let arg_ty = this.instance.normalized_ty(this.db, arg_ty);
+                        this.emit_expr_with_origin(
+                            origin,
+                            TyId::type_of_kind(this.db, arg_ty.kind(this.db).clone()),
+                            SExpr::Const(SConst::from_trusted_source(
+                                this.db,
+                                type_const(this.db, arg_ty),
+                            )),
+                        )
+                    }
+                }
+            };
+            SOperand::expr(local, expr)
+        };
+
+        match lowering {
+            TypeConstructLowering::Apply { base, args } => {
+                use crate::analysis::ty::ty_check::TypeConstructor;
+                let base = match base {
+                    TypeConstructor::Base(ty) => {
+                        TypeConstructor::Base(self.instance.normalized_ty(self.db, ty))
+                    }
+                    alias => alias,
+                };
+                let lowered_args = args
+                    .into_iter()
+                    .map(|arg| lower_arg(self, arg))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                self.emit_expr_with_origin(
+                    origin,
+                    ty,
+                    SExpr::ConstructType {
+                        op: TypeConstructOp::Apply { base },
+                        args: lowered_args,
+                    },
+                )
+            }
+            TypeConstructLowering::Tuple => {
+                let Expr::Tuple(elems) = expr_data else {
+                    unreachable!("tuple type construct lowering on non-tuple expr");
+                };
+                let args = self.lower_expr_operands(elems).into_boxed_slice();
+                self.emit_expr_with_origin(
+                    origin,
+                    ty,
+                    SExpr::ConstructType {
+                        op: TypeConstructOp::Tuple,
+                        args,
+                    },
+                )
+            }
+            TypeConstructLowering::Array { len } => {
+                let Expr::ArrayRep(elem, _) = expr_data else {
+                    unreachable!("array type construct lowering on non-array-rep expr");
+                };
+                let elem_op = self.lower_expr_operand(*elem);
+                let len_op = lower_arg(self, len);
+                self.emit_expr_with_origin(
+                    origin,
+                    ty,
+                    SExpr::ConstructType {
+                        op: TypeConstructOp::Array,
+                        args: Box::new([elem_op, len_op]),
+                    },
+                )
+            }
+        }
+    }
+
     fn lower_path_expr(&mut self, expr: ExprId) -> SValueId {
         if let Some(binding) = self.typed_body.expr_binding(expr) {
             let semantics = self
@@ -1904,6 +2012,17 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                         ty.data(self.db),
                     )
                 }
+            }
+            Some(ValuePathRef::TypeValue(ty)) => {
+                let ty = self.instance.normalized_ty(self.db, ty);
+                self.emit_expr_with_origin(
+                    SemOrigin::Expr(expr),
+                    self.expr_ty(expr),
+                    SExpr::Const(SConst::from_trusted_source(
+                        self.db,
+                        crate::analysis::semantic::type_const(self.db, ty),
+                    )),
+                )
             }
             Some(ValuePathRef::FunctionItem) => {
                 let ty = self.expr_ty(expr);

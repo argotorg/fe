@@ -1,0 +1,288 @@
+struct Leaf<T> {
+    pub value: T,
+}
+
+struct Node<L, R> {
+    pub left: L,
+    pub right: R,
+}
+
+fn tree(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        Leaf<t>
+    } else {
+        let sub = tree(t, n - 1)
+        Node<sub, sub>
+    }
+}
+
+// Q3 (probe p4): two textually identical inline conditional types at different sites.
+fn same_if<const B: bool>(_ x: own if B { u256 } else { u64 }) -> if B { u256 } else { u64 } {
+    x
+}
+
+// Probe p4: nested congruence under size equality.
+fn nested_eq<T, const N: usize, const M: usize>(_ x: own Leaf<tree(T, N)>) -> Leaf<tree(T, M)>
+where
+    N == M,
+{
+    x
+}
+
+// B.1 #4 (probe p10b): inference independent of parameter order.
+fn tree_first<T, const N: usize>(_ a: own tree(T, N), _ b: [u8; N]) -> u256 {
+    1
+}
+
+fn len_first<T, const N: usize>(_ b: [u8; N], _ a: own tree(T, N)) -> u256 {
+    1
+}
+
+fn use_len_first() -> u256 {
+    let z: [u8; 0] = []
+    let v: u256 = 1
+    len_first(z, Leaf { value: v })
+}
+
+fn use_tree_first() -> u256 {
+    let z: [u8; 0] = []
+    let v: u256 = 1
+    tree_first(Leaf { value: v }, z)
+}
+
+// B.5 / Q5 (probes p11, p12): uniform size-equality quotient across all constant positions.
+type Pick<const N: usize> = if N == 0 { u256 } else { u64 }
+
+fn pick_eq<const N: usize, const M: usize>(_ x: own Pick<N>) -> Pick<M>
+where
+    N == M,
+{
+    x
+}
+
+fn arr_eq<const N: usize, const M: usize>(_ x: own [u8; N]) -> [u8; M]
+where
+    N == M,
+{
+    x
+}
+
+fn needs_eq<const N: usize, const M: usize>(_ x: own [u8; N], _ y: own [u8; M]) -> u256
+where
+    N == M,
+{
+    1
+}
+
+fn call_ok() -> u256 {
+    let a: [u8; 2] = [0; 2]
+    let b: [u8; 2] = [0; 2]
+    needs_eq(a, b)
+}
+
+// [P2] #9: inline conditional types with #2180 size-equality canonicalization.
+fn inline_size_eq<const N: usize, const M: usize>(
+    _ x: own if N == 0 { u256 } else { u64 },
+) -> if M == 0 { u256 } else { u64 }
+where
+    N == M,
+{
+    x
+}
+
+// [P1] #6: higher-kinded type call inside generic arg list + capture preservation.
+struct Id<A> {
+    val: A,
+}
+
+struct Pair<A> {
+    fst: A,
+    snd: A,
+}
+
+struct Comp<F: * -> *, G: * -> *, A> {
+    inner: F<G<A>>,
+}
+
+fn rpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Id
+    } else {
+        let prev = rpow(h, n - 1)
+        Comp<h, prev>
+    }
+}
+
+struct Wrap<T> {
+    v: T,
+}
+
+type WrappedRpow = Wrap<rpow(Pair, 1)<u256>>
+
+struct TreeWrap<const N: usize> {
+    x: Wrap<tree(u256, N)>,
+}
+
+fn use_tree_wrap_symbolic<const M: usize>(_ tw: own TreeWrap<M>) -> Wrap<tree(u256, M)> {
+    tw.x
+}
+
+fn use_wrapped() -> u256 {
+    let w: WrappedRpow = Wrap {
+        v: Comp {
+            inner: Pair {
+                fst: Id { val: 1 },
+                snd: Id { val: 2 },
+            },
+        },
+    }
+    let tw: TreeWrap<0> = TreeWrap {
+        x: Wrap { v: Leaf { value: 3 } },
+    }
+    w.v.inner.fst.val + tw.x.v.value
+}
+
+// [P1] #5: deferred trait solving on tree(T, ?N): Sum.
+trait Sum {
+    fn sum(self) -> u256
+}
+
+impl Sum for Leaf<u256> {
+    fn sum(self) -> u256 {
+        self.value
+    }
+}
+
+impl<L, R> Sum for Node<L, R>
+where
+    L: Sum,
+    R: Sum,
+{
+    fn sum(self) -> u256 {
+        self.left.sum() + self.right.sum()
+    }
+}
+
+fn check_sum<T, const N: usize>(_ x: own tree(T, N), _ y: [u8; N]) -> u256
+where
+    tree(T, N): Sum,
+{
+    x.sum()
+}
+
+fn use_deferred_sum() -> u256 {
+    let z: [u8; 0] = []
+    let v: u256 = 5
+    check_sum(Leaf { value: v }, z)
+}
+
+fn deep(_ t: Type<(((((((*)))))))>) -> Type {
+    t
+}
+
+fn same_match<const B: bool>(
+    _ x: own match (B, true) { (true, _) => u256, _ => u64 }
+) -> match (B, true) { (true, _) => u256, _ => u64 } {
+    x
+}
+
+fn same<const B: bool>(
+    _ x: own match (B, true) { (true, flag) => u256, _ => u64 }
+) -> match (B, true) { (true, flag) => u256, _ => u64 } {
+    x
+}
+
+fn same_reference<const B: bool>(
+    _ x: own match (B, true) { (flag, _) => if flag { u256 } else { u64 } }
+) -> match (B, true) { (flag, _) => if flag { u256 } else { u64 } } {
+    x
+}
+
+enum Choice {
+    Left,
+    Right
+}
+
+fn same_variant<const B: bool>(
+    _ x: own match (B, Choice::Left) { (true, Choice::Left) => u256, _ => u64 }
+) -> match (B, Choice::Left) { (true, Choice::Left) => u256, _ => u64 } {
+    x
+}
+
+enum Payload {
+    Left(bool),
+    Right(bool)
+}
+
+struct Flags {
+    a: bool,
+    b: bool
+}
+
+const fn flags() -> Flags {
+    Flags { a: true, b: false }
+}
+
+fn same_payload<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(_)) => u256, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Left(_)) => u256, _ => u64 } {
+    x
+}
+
+fn same_payload_binding<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(flag)) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Left(flag)) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn same_record<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, flags()) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+const FLAGS: Flags = Flags { a: true, b: false }
+
+fn same_record_const<const B: bool>(
+    _ x: own match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, FLAGS) { (true, Flags { a: other, .. }) => if other { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn reordered_pattern<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: flag, b: _ }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, flags()) { (true, Flags { b: _, a: flag }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn same_inline_record<const B: bool>(
+    _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn reordered_inline_record<const B: bool>(
+    _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Flags { b: false, a: true }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn renamed<const B: bool>(
+    _ x: own match (B, true) { (true, flag) => u256, _ => u64 }
+) -> match (B, true) { (true, other) => u256, _ => u64 } {
+    x
+}
+
+fn same_field<const B: bool>(
+    _ x: own if B && FLAGS.a { u256 } else { u64 }
+) -> if B && FLAGS.a { u256 } else { u64 } {
+    x
+}
+
+fn compose_id(_ h: Type<* -> *>) -> Type<* -> *> {
+    Comp<Id, h>
+}
+
+fn check_compose_id(_ x: own compose_id(Pair)<u8>) -> Comp<Id, Pair, u8> {
+    x
+}

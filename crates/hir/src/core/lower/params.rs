@@ -182,6 +182,9 @@ impl<'db> GenericArg<'db> {
                 TypeMode::Ref
             }),
             ast::GenericArgKind::Infer(_) => Self::Infer,
+            ast::GenericArgKind::Kind(kind_arg) => {
+                Self::Kind(KindBound::lower_ast_opt(ctxt, kind_arg.kind_bound()))
+            }
         }
     }
 }

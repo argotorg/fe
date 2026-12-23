@@ -358,3 +358,29 @@ mod wasm {
         assert_eq!(normalize_newlines(fixture.content()), cst.to_string());
     }
 }
+
+#[test]
+fn kind_and_type_arguments() {
+    for (arg, expected) in [
+        ("* -> *", true),
+        ("Constraint -> *", true),
+        ("(Constraint) -> *", true),
+        ("((Constraint)) -> *", true),
+        ("((Constraint -> *) -> *)", true),
+        ("Constraint", false),
+        ("(Constraint)", false),
+        ("(((((((*)))))))", true),
+        ("(((((((*u8)))))))", false),
+    ] {
+        let source = format!("fn f(_ x: Type<{arg}>) {{}}");
+        let (green, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let root = SyntaxNode::new_root(green);
+        assert_eq!(
+            root.descendants()
+                .any(|node| node.kind() == SyntaxKind::KindGenericArg),
+            expected,
+            "{source}"
+        );
+    }
+}

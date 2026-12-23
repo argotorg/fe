@@ -118,7 +118,7 @@ pub enum CallableInputOrigin {
 
 /// Whether lowering evaluates anonymous const bodies now or keeps them as
 /// typed-later metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ConstBodyLowering {
     Eager,
     Deferred,
@@ -127,6 +127,9 @@ pub(crate) enum ConstBodyLowering {
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
+    /// Only the stripped final segment skips default application. Parent
+    /// segments still resolve with their own arguments and defaults.
+    pub(crate) constructor_head: Option<PathId<'db>>,
     const_bodies: ConstBodyLowering,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
@@ -156,6 +159,7 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            constructor_head: None,
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,
@@ -505,11 +509,14 @@ pub fn demand_concrete_array_length<'db>(
     }
 }
 
+// Deferred const captures can share entire constructed type subgraphs.
+#[salsa::tracked(returns(copy))]
 pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     match ty.data(db) {
         TyData::TyVar(_)
         | TyData::TyParam(_)
         | TyData::AssocTy(_)
+        | TyData::TypeEval(_)
         | TyData::QualifiedTy(_)
         | TyData::Invalid(_) => false,
         TyData::TyApp(abs, arg) => ty_is_fully_ground(db, *abs) && ty_is_fully_ground(db, *arg),
@@ -535,6 +542,7 @@ fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId
 fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
     match value.value(db) {
         SemConstValue::Unit => true,
+        SemConstValue::Type(ty) => ty_is_fully_ground(db, *ty),
         SemConstValue::Scalar { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Description(term) => const_ty_is_fully_ground(db, *term),
         SemConstValue::Tuple { ty, elems } | SemConstValue::Array { ty, elems } => {
@@ -1286,6 +1294,7 @@ fn canonicalize_sem_const_for_mode<'db>(
     };
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
+        SemConstValue::Type(ty) => SemConstValue::Type(canonicalize(*ty)),
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: canonicalize(*ty),
             value: value.clone(),
@@ -1363,6 +1372,49 @@ pub fn canonicalize_ty_for_mode<'db>(
                 db,
                 canonicalize_trait_inst_for_mode(db, *trait_inst, env, mode),
             ),
+            TyData::TypeEval(eval) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&arg| canonicalize_ty_impl(db, arg, env, mode, true, memo))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(t) => TypeEvalArg::Type(canonicalize_ty_impl(
+                                    db, *t, env, mode, true, memo,
+                                )),
+                                TypeEvalArg::Const(c) => TypeEvalArg::Const(
+                                    canonicalize_const_ty_for_mode(db, *c, env, mode),
+                                ),
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: match capture {
+                            ConstCaptureEnv::Bound(subst) => ConstCaptureEnv::from_subst(
+                                db,
+                                subst.map_values(|t| {
+                                    canonicalize_ty_impl(db, t, env, mode, true, memo)
+                                }),
+                            ),
+                            ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => {
+                                capture.clone()
+                            }
+                        },
+                    },
+                };
+                TyId::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+            }
             TyData::TyVar(_)
             | TyData::TyParam(_)
             | TyData::TyBase(_)
@@ -1912,6 +1964,15 @@ pub(crate) fn evaluate_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    evaluate_const_ty_with_assumptions(db, const_ty, expected_ty, PredicateListId::empty_list(db))
+}
+
+pub(super) fn evaluate_const_ty_with_assumptions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    assumptions: PredicateListId<'db>,
+) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     let caller_policy = match const_ty.data(db) {
         ConstTyData::UnEvaluated { policy, .. } => Some(*policy),
         _ => None,
@@ -1944,7 +2005,8 @@ pub(crate) fn evaluate_const_ty<'db>(
         }
         _ => (const_ty, expected_ty),
     };
-    let (evaluated, origin) = evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty);
+    let (evaluated, origin) =
+        evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, assumptions);
     if evaluated == key_const_ty {
         (const_ty, origin)
     } else if let Some(policy) = caller_policy
@@ -1984,9 +2046,10 @@ fn evaluate_const_ty_tracked<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
+    assumptions: PredicateListId<'db>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     let mut origin = ArgumentFailureOrigin::Application;
-    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, &mut origin);
+    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, assumptions, &mut origin);
     (evaluated, origin)
 }
 
@@ -1994,10 +2057,11 @@ fn evaluate_const_ty_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
+    assumptions: PredicateListId<'db>,
     origin: &mut ArgumentFailureOrigin,
 ) -> ConstTyId<'db> {
     let evaluate = |value, expected, origin: &mut _| {
-        let (value, source) = evaluate_const_ty(db, value, expected);
+        let (value, source) = evaluate_const_ty_with_assumptions(db, value, expected, assumptions);
         *origin = source;
         value
     };
@@ -2338,7 +2402,7 @@ fn evaluate_const_ty_impl<'db>(
         owner,
         capture.generic_subst(db),
         EffectProviderSubst::empty(db),
-        ImplEnv::empty(db, owner.scope()),
+        ImplEnv::new(db, owner.scope(), assumptions, vec![]),
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
@@ -2664,6 +2728,7 @@ fn evaluate_const_ty_cycle_initial<'db>(
     _: salsa::Id,
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
+    _assumptions: PredicateListId<'db>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     (const_ty, ArgumentFailureOrigin::Application)
 }
@@ -2689,6 +2754,7 @@ fn evaluate_const_ty_cycle_fn<'db>(
     value: (ConstTyId<'db>, ArgumentFailureOrigin),
     _const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
+    _assumptions: PredicateListId<'db>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
         *last
@@ -3358,6 +3424,10 @@ pub struct ConstCaptureDomain<'db> {
 impl<'db> ConstCaptureDomain<'db> {
     pub(super) fn owner(self) -> GenericParamOwner<'db> {
         self.owner
+    }
+
+    pub(super) fn is_default(self) -> bool {
+        self.before.is_some()
     }
 
     fn full(owner: GenericParamOwner<'db>, basis: ParamBasis) -> Self {

@@ -43,8 +43,8 @@ use super::{
         sem_const_dependency,
     },
     outcome::{
-        BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome, EvalResult,
-        EvalStop,
+        BlockedFrame, BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome,
+        EvalResult, EvalStop,
     },
     request::{
         ConstComputationId, ConstDesc, ConstEntry, ConstRepr, TermCallFrame, TermProvenance,
@@ -243,7 +243,9 @@ pub fn describe_const_computation<'db>(
     let mut cx = ForceContext::new(config);
     // Admission applies even when explicit inputs prevent whole-term extraction.
     let admission = match computation.entry(db) {
-        ConstEntry::Resolved(key) => admit_term_graph(db, key, &config).map(|ok| ok.then_some(key)),
+        ConstEntry::Resolved(key) => {
+            admit_term_graph(db, key, &config, &[]).map(|ok| ok.then_some(key))
+        }
         ConstEntry::Associated(_) | ConstEntry::Inherent(_) => Ok(None),
     };
     let extracted = match admission {
@@ -309,10 +311,18 @@ pub fn describe_const_computation<'db>(
         }
         // Concrete execution takes precedence for closed faults and untaken branches.
         // A generic operand can block it before it reaches a rejected call.
-        EvalOutcome::Blocked(_) => match admission {
-            Err(error) => EvalOutcome::Failed(EvalFailure::Ctfe(error)),
-            Ok(_) => EvalOutcome::Ready(ConstDesc::deferred(db, computation)),
-        },
+        EvalOutcome::Blocked(info) => {
+            if let Err(error) = admission {
+                let Some(root) = info.frontier.last() else {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+                };
+                // Only the unexecuted suffix can still reach a rejected call.
+                if let Err(error) = admit_term_graph(db, root.key, &config, &info.frontier) {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+                }
+            }
+            EvalOutcome::Ready(ConstDesc::deferred(db, computation))
+        }
         EvalOutcome::Failed(failure) => EvalOutcome::Failed(failure),
     }
 }
@@ -344,6 +354,93 @@ fn extract_whole_const_term<'db>(
 const TERM_WORK_LIMIT: usize = 256;
 const TERM_DEPTH_LIMIT: usize = 64;
 
+// Follow local copies back to a literal in this block. Stop at potential
+// mutations and leave unknown conditions to the conservative graph walk.
+fn known_successor<'db>(
+    db: &'db dyn HirAnalysisDb,
+    stmts: &[SStmt<'db>],
+    term: &STerminatorKind<'db>,
+) -> Option<usize> {
+    let mut local = match term {
+        STerminatorKind::Branch { cond, .. } => cond.value,
+        STerminatorKind::SwitchInt { value, .. } | STerminatorKind::MatchEnum { value, .. } => {
+            value.value
+        }
+        _ => return None,
+    };
+    for stmt in stmts.iter().rev() {
+        let expr = match &stmt.kind {
+            SStmtKind::Assign { dst, expr } if *dst == local => expr,
+            SStmtKind::Store { .. }
+            | SStmtKind::Assign {
+                expr: SExpr::Call { .. },
+                ..
+            } => return None,
+            _ => continue,
+        };
+        let value = match expr {
+            SExpr::Forward(op) | SExpr::UseValue(op) => {
+                local = op.value;
+                continue;
+            }
+            SExpr::Const(SConst::Value(v)) => v.value().value(db),
+            SExpr::Const(SConst::Description(v) | SConst::Evidence(v)) => v.value(db),
+            SExpr::EnumMake { variant, .. } => {
+                let STerminatorKind::MatchEnum { cases, default, .. } = term else {
+                    return None;
+                };
+                return cases
+                    .iter()
+                    .find(|(tag, _)| tag == variant)
+                    .map(|(_, bb)| *bb)
+                    .or(*default)
+                    .map(|bb| bb.index());
+            }
+            _ => return None,
+        };
+        return match (term, value) {
+            (
+                STerminatorKind::Branch {
+                    then_bb, else_bb, ..
+                },
+                SemConstValue::Scalar {
+                    value: SemConstScalar::Bool(b),
+                    ..
+                },
+            ) => Some(if *b { then_bb } else { else_bb }.index()),
+            (
+                STerminatorKind::SwitchInt {
+                    ty, cases, default, ..
+                },
+                SemConstValue::Scalar {
+                    value: SemConstScalar::Int { value },
+                    ..
+                },
+            ) => {
+                let (bits, signed) = int_ty_shape(db, *ty)?;
+                let n = normalize_int_to_shape(value.clone(), bits, signed);
+                let target = cases.iter().find(|(key, _)| {
+                    matches!(key.value(db), SemConstValue::Scalar {
+                        value: SemConstScalar::Int { value }, ..
+                    } if *value == n)
+                });
+                Some(target.map_or(*default, |(_, bb)| *bb).index())
+            }
+            (
+                STerminatorKind::MatchEnum { cases, default, .. },
+                SemConstValue::Enum { variant, .. },
+            ) => cases
+                .iter()
+                .find(|(tag, _)| tag == variant)
+                .map(|(_, bb)| *bb)
+                .or(*default)
+                .map(|bb| bb.index()),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Check reachable instances independently of the single-use term walk.
 /// A definite rejection survives blocked execution. Incomplete admission
 /// requires retaining the original computation.
@@ -351,6 +448,7 @@ fn admit_term_graph<'db>(
     db: &'db dyn HirAnalysisDb,
     root: SemanticInstanceKey<'db>,
     config: &CtfeConfig,
+    frontier: &[BlockedFrame<'db>],
 ) -> Result<bool, CtfeError<'db>> {
     let depth_limit = config.recursion_limit;
     let work_limit = config.step_limit.min(TERM_WORK_LIMIT);
@@ -358,11 +456,13 @@ fn admit_term_graph<'db>(
     if depth_limit == 0 || work_limit == 0 {
         return Ok(false);
     }
-    let mut pending = vec![(root, origin, 0)];
+    let mut pending = vec![(root, origin, 0, frontier)];
     let mut seen = FxHashSet::default();
-    seen.insert(root);
+    if frontier.is_empty() {
+        seen.insert(root);
+    }
     let mut admitted = true;
-    while let Some((key, origin, depth)) = pending.pop() {
+    while let Some((key, origin, depth, frontier)) = pending.pop() {
         let owner = key.owner(db);
         if let BodyOwner::Func(func, mode) = owner {
             match config.profile.admit_func(db, func, mode) {
@@ -413,10 +513,15 @@ fn admit_term_graph<'db>(
                 diagnostic,
             });
         }
-        let mut blocks = vec![0];
+        let (start, skip, mut nested) = match frontier.split_last() {
+            Some((frame, rest)) => (frame.block, frame.statement, rest),
+            None => (0, 0, &[][..]),
+        };
+        // A back edge must revisit the entire block, including its prefix.
+        let mut blocks = vec![(start, skip)];
         let mut visited = FxHashSet::default();
-        while let Some(index) = blocks.pop() {
-            if !visited.insert(index) {
+        while let Some((index, skip)) = blocks.pop() {
+            if skip == 0 && !visited.insert(index) {
                 continue;
             }
             let Some(block) = body.blocks.get(index) else {
@@ -425,7 +530,10 @@ fn admit_term_graph<'db>(
             // Expression IDs are local to a body. Report nested rejections
             // at the call in the root computation.
             let root_origin = |site| if key == root { site } else { origin };
-            for stmt in &block.stmts {
+            for stmt in block.stmts.iter().skip(skip) {
+                // Only the statement where execution stopped can resume a
+                // partially executed callee. Later calls start at entry.
+                let callee_frontier = std::mem::take(&mut nested);
                 if let SStmtKind::Assign { expr, .. } = &stmt.kind {
                     let (child, origin) = match expr {
                         SExpr::Call { callee, .. } => (callee.key, root_origin(stmt.origin)),
@@ -441,6 +549,13 @@ fn admit_term_graph<'db>(
                         }
                         _ => continue,
                     };
+                    if callee_frontier
+                        .last()
+                        .is_some_and(|frame| frame.key == child)
+                    {
+                        pending.push((child, origin, depth + 1, callee_frontier));
+                        continue;
+                    }
                     if seen.contains(&child) {
                         continue;
                     }
@@ -450,9 +565,13 @@ fn admit_term_graph<'db>(
                         admitted = false;
                     } else {
                         seen.insert(child);
-                        pending.push((child, origin, depth + 1));
+                        pending.push((child, origin, depth + 1, &[]));
                     }
                 }
+            }
+            if let Some(next) = known_successor(db, &block.stmts, &block.terminator.kind) {
+                blocks.push((next, 0));
+                continue;
             }
             blocks.extend(
                 block
@@ -460,7 +579,7 @@ fn admit_term_graph<'db>(
                     .kind
                     .successors()
                     .into_iter()
-                    .map(|b| b.index()),
+                    .map(|b| (b.index(), 0)),
             );
         }
     }
@@ -1429,7 +1548,9 @@ fn force_immutable_description<'db>(
         }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems,
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => fields,
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => return Ok(value),
+        SemConstValue::Unit | SemConstValue::Type(_) | SemConstValue::Scalar { .. } => {
+            return Ok(value);
+        }
     };
     let fields = fields
         .iter()

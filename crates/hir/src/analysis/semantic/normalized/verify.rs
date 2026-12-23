@@ -551,7 +551,7 @@ fn verify_expr<'db>(
             }
             Ok(())
         }
-        NExpr::Forward { .. } | NExpr::CodeRegionRef { .. } => Ok(()),
+        NExpr::Forward { .. } | NExpr::CodeRegionRef { .. } | NExpr::ConstructType { .. } => Ok(()),
     }
 }
 
@@ -1027,7 +1027,8 @@ fn value_has_mutable_view_origin<'db>(
         | NExpr::IsEnumVariant { .. }
         | NExpr::Call { .. }
         | NExpr::CodeRegionOffset { .. }
-        | NExpr::CodeRegionLen { .. } => None,
+        | NExpr::CodeRegionLen { .. }
+        | NExpr::ConstructType { .. } => None,
     };
     source.is_some_and(|source| value_has_mutable_view_origin(db, body, source, visiting))
 }

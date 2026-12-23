@@ -312,6 +312,8 @@ pub enum SyntaxKind {
     ModeGenericArg,
     /// `_`: a generic argument a call infers, `f<_, u8>(x)`
     InferGenericArg,
+    /// `*` or `* -> *`: a kind argument, `Type<* -> *>`
+    KindGenericArg,
     /// `FOO::Bar`
     PathExpr,
     /// `Foo { x: 1, y: "String"` }`
@@ -481,6 +483,10 @@ pub enum SyntaxKind {
     ModeType,
     /// `foo::Type<T, U + 2>`
     PathType,
+    /// `Tree(u256, 3)`
+    CallType,
+    /// `if BIG { u256 } else { u64 }`
+    ExprType,
     /// `trait Decode<Sol>`
     TraitFamilyType,
     /// `Self`
@@ -769,6 +775,7 @@ impl SyntaxKind {
             SyntaxKind::AssocTypeGenericArg => "associated type argument",
             SyntaxKind::ModeGenericArg => "mode argument",
             SyntaxKind::InferGenericArg => "inferred generic argument",
+            SyntaxKind::KindGenericArg => "kind argument",
             SyntaxKind::PathExpr => "path",
             SyntaxKind::RecordInitExpr => "record initialization expression",
             SyntaxKind::RecordFieldList => "record field list",
@@ -849,6 +856,8 @@ impl SyntaxKind {
             SyntaxKind::TupleType => "tuple type definition",
             SyntaxKind::NeverType => "never type",
             SyntaxKind::ArrayType => "array type definition",
+            SyntaxKind::CallType => "type call expression",
+            SyntaxKind::ExprType => "type expression",
             SyntaxKind::Path => "path",
             SyntaxKind::Attr => "attribute",
             SyntaxKind::AttrArgList => "attribute argument list",

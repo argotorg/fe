@@ -82,7 +82,9 @@ fn format_kind_mismatch<'db>(
 
 fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId<'db>) -> String {
     match ty.data(db) {
-        TyData::TyVar(_) | TyData::TyParam(_) => ty.pretty_print(db).to_string(),
+        TyData::TyVar(_) | TyData::TyParam(_) | TyData::TypeEval(_) => {
+            ty.pretty_print(db).to_string()
+        }
         TyData::AssocTy(assoc_ty) => {
             let self_ty = pretty_print_ty_for_mismatch(db, assoc_ty.trait_.self_ty(db));
             format!(
@@ -106,9 +108,11 @@ fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId
                 .scope()
                 .pretty_path(db)
                 .unwrap_or_else(|| ty.pretty_print(db).to_string()),
-            TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => {
-                ty.pretty_print(db).to_string()
-            }
+            TyBase::Prim(_)
+            | TyBase::Func(_)
+            | TyBase::Closure(_)
+            | TyBase::Shape(_)
+            | TyBase::TypeVal(_) => ty.pretty_print(db).to_string(),
             TyBase::TraitFamily(family) => family.render(db, &family_path(db, *family), &[]),
         },
         TyData::ConstTy(_) => ty.pretty_print(db).to_string(),
@@ -1775,6 +1779,20 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::CompileTimeOnlyType { span, ty, shape: crate::analysis::ty::adt_def::RuntimeShape::LimitExceeded, .. } => primary_diag(
+                Severity::Error,
+                format!("runtime shape traversal limit exceeded for `{}`", ty.pretty_print(db)),
+                "could not verify the runtime representation of this type".to_string(),
+                span.resolve(db), error_code,
+            ),
+            Self::CompileTimeOnlyType { span, ty, position, .. } => primary_diag(
+                Severity::Error,
+                format!("`{}` is a compile-time-only type", ty.pretty_print(db)),
+                format!("a compile-time-only type cannot be {position}"),
+                span.resolve(db),
+                error_code,
+            ),
+
             Self::StateOnlyValue {
                 span,
                 ty,
@@ -1836,6 +1854,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::KindArgOutsideType(span) => primary_diag(
+                Severity::Error,
+                "kind arguments are only allowed on `Type`",
+                "use a kind argument in `Type<K>`",
+                span.resolve(db),
+                error_code,
+            ),
             Self::InferArgOutsideCall(span) => primary_diag(
                 Severity::Error,
                 "`_` is only allowed as a call's generic argument",
@@ -4292,6 +4317,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 db,
                 fault,
                 "in the return type of this call",
+                call,
+                error_code,
+            ),
+
+            Self::CallParamTypeConstFault { call, fault } => revealed_const_fault(
+                db,
+                fault,
+                "in a parameter type of this call",
                 call,
                 error_code,
             ),

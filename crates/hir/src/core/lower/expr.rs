@@ -652,7 +652,7 @@ impl MatchArm {
 }
 
 impl<'db> CallArg<'db> {
-    fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
+    pub(super) fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
         let label = ast
             .label()
             .map(|label| IdentId::lower_token(ctxt.f_ctxt, label));

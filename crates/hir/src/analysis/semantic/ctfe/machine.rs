@@ -29,8 +29,8 @@ use crate::{
             consts::instantiate_const_template,
             enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
             int_const, int_in_range, int_ty_shape, normalize_int_to_shape, runtime_size_bytes,
-            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, unit_const,
-            wrapping_pow,
+            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, type_const,
+            unit_const, wrapping_pow,
         },
         ty::{
             const_check::{CalleeAdmission, EvalProfile, InstanceEffects},
@@ -42,6 +42,7 @@ use crate::{
             evidence::EvidenceList,
             normalize::normalize_ty,
             provider::AddressSpace,
+            trait_resolution::PredicateListId,
             ty_check::{
                 BodyOwner, EffectParamSite, LocalBinding, ParamSite, infer_body,
                 inference_met_lowering_cycle,
@@ -55,7 +56,7 @@ use crate::{
 };
 
 use super::{
-    outcome::{EvalResult, EvalStop, FoldAttempt, FoldMissReason},
+    outcome::{BlockedFrame, EvalResult, EvalStop, FoldAttempt, FoldMissReason},
     request::VerifiedConstValueId,
     service::force_const_term_value_with_steps,
 };
@@ -155,6 +156,22 @@ pub enum CtfeError<'db> {
 }
 
 impl<'db> CtfeError<'db> {
+    fn from_invalid_type(
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        cause: InvalidCause<'db>,
+    ) -> Self {
+        match cause {
+            InvalidCause::ConstEvalDivisionByZero { .. } => Self::DivisionByZero { origin },
+            InvalidCause::ConstEvalArithmeticOverflow { .. } => Self::ArithmeticOverflow { origin },
+            InvalidCause::ConstEvalNegativeExponent { .. } => Self::NegativeExponent { origin },
+            cause => Self::InvalidOperation {
+                origin,
+                message: cause.pretty_print(db),
+            },
+        }
+    }
+
     /// Whether the root error (through any `CalleeError` chain) is a
     /// recursive-const error.
     pub fn root_is_recursive_const(&self) -> bool {
@@ -426,6 +443,7 @@ struct CtfeFrame<'db, 'body> {
     body: &'body SemanticBody<'db>,
     locals: Vec<CtfeSlot<'db>>,
     current: usize,
+    statement: usize,
     /// A projection frame that yielded and waits for its caller to end the
     /// session; `current` is the slide's first block.
     suspended: bool,
@@ -442,6 +460,7 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
             body,
             locals,
             current: 0,
+            statement: 0,
             suspended: false,
             finished: false,
             sessions: FxHashMap::default(),
@@ -470,6 +489,7 @@ struct CtfeConstValue<'db> {
 enum CtfeConstKind<'db> {
     Interned(VerifiedConstValueId<'db>),
     Unit,
+    Type(TyId<'db>),
     Bool(bool),
     Int {
         ty: TyId<'db>,
@@ -576,6 +596,7 @@ impl<'db> CtfeConstValue<'db> {
     fn concrete(db: &'db dyn HirAnalysisDb, value: VerifiedConstValueId<'db>) -> Self {
         let kind = match value.value().value(db) {
             SemConstValue::Unit => CtfeConstKind::Unit,
+            SemConstValue::Type(ty) => CtfeConstKind::Type(*ty),
             SemConstValue::Scalar {
                 value: SemConstScalar::Bool(value),
                 ..
@@ -609,6 +630,7 @@ impl<'db> CtfeConstValue<'db> {
     ) -> Self {
         let kind = match value.value().value(db) {
             SemConstValue::Unit => CtfeConstKind::Unit,
+            SemConstValue::Type(ty) => CtfeConstKind::Type(*ty),
             SemConstValue::Scalar {
                 value: SemConstScalar::Bool(value),
                 ..
@@ -673,6 +695,7 @@ impl<'db> CtfeConstValue<'db> {
         match &self.kind {
             CtfeConstKind::Interned(value) => value.value(),
             CtfeConstKind::Unit => unit_const(db),
+            CtfeConstKind::Type(ty) => type_const(db, *ty),
             CtfeConstKind::Bool(value) => bool_const(db, *value),
             CtfeConstKind::Int { ty, value } => int_const(db, *ty, value.to_bigint()),
             CtfeConstKind::Bytes { ty, bytes } => bytes_const(db, *ty, bytes.to_vec()),
@@ -724,6 +747,7 @@ impl<'db> CtfeConstValue<'db> {
         match &self.kind {
             CtfeConstKind::Interned(value) => sem_const_ty(db, value.value()),
             CtfeConstKind::Unit => TyId::unit(db),
+            CtfeConstKind::Type(ty) => TyId::type_of_kind(db, ty.kind(db).clone()),
             CtfeConstKind::Bool(_) => TyId::bool(db),
             CtfeConstKind::Int { ty, .. }
             | CtfeConstKind::Bytes { ty, .. }
@@ -898,7 +922,7 @@ pub(super) fn sem_const_dependency<'db>(
             .iter()
             .copied()
             .find_map(|field| sem_const_dependency(db, field)),
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => None,
+        SemConstValue::Unit | SemConstValue::Type(_) | SemConstValue::Scalar { .. } => None,
     }
 }
 
@@ -1113,11 +1137,72 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(value)
     }
 
+    // A Type operand may name a caller's parameter. Suspended projection
+    // sessions outlive their calls and cannot supply proofs to siblings.
+    fn active_assumptions(&self) -> PredicateListId<'db> {
+        self.frames
+            .iter()
+            .filter(|frame| !frame.suspended && !frame.finished)
+            .map(|frame| {
+                let key = frame.body.owner.key(self.db);
+                key.instantiate_typed_body(self.db)
+                    .assumptions()
+                    .merge(self.db, key.impl_env(self.db).assumptions(self.db))
+            })
+            .reduce(|a, b| a.merge(self.db, b))
+            .unwrap_or_else(|| PredicateListId::empty_list(self.db))
+    }
+
     fn load_sem_const(
         &mut self,
         value: SemConstId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
+        if let SemConstValue::Type(ty) = value.value(self.db) {
+            if ty.has_invalid(self.db) {
+                match ty.invalid_cause(self.db) {
+                    Some(
+                        crate::analysis::ty::ty_def::InvalidCause::AliasCycle(_)
+                        | crate::analysis::ty::ty_def::InvalidCause::TypeLoweringCycle
+                        | crate::analysis::ty::ty_def::InvalidCause::ConstEvalRecursiveConst {
+                            ..
+                        },
+                    ) => {
+                        return Err(CtfeError::RecursiveConst { origin }.into());
+                    }
+                    Some(crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
+                        message,
+                        ..
+                    }) => {
+                        return Err(CtfeError::AssertionFailed {
+                            origin,
+                            message: message.clone(),
+                        }
+                        .into());
+                    }
+                    _ => {
+                        return Err(CtfeError::InvalidBody { origin }.into());
+                    }
+                }
+            }
+            if ty.contains_type_eval(self.db) {
+                return Err(EvalStop::Blocked(BlockedInfo::new(
+                    ConstDemandKind::Value,
+                    ConstDependency::Type(*ty),
+                    origin,
+                )));
+            }
+            if let Some(message) = ty
+                .runtime_shape(self.db, self.active_assumptions())
+                .type_value_error()
+            {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: message.into(),
+                }
+                .into());
+            }
+        }
         if sem_const_dependency(self.db, value).is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));
             let value = self.force_term(term, ConstDemandKind::Value, origin)?;
@@ -1404,7 +1489,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let frame_idx = self.frames.len();
         self.frames.push(CtfeFrame::new(body, locals));
-        let result = self.run_frame(frame_idx).and_then(|value| {
+        let mut result = self.run_frame(frame_idx).and_then(|value| {
             // A projection's frame outlives the call: its caller's `end`
             // runs the slide, and the yield may name the frame's locals.
             if self.frames[frame_idx].suspended {
@@ -1438,6 +1523,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Ok(value)
             }
         });
+        if let Err(EvalStop::Blocked(info)) = &mut result {
+            let frame = &self.frames[frame_idx];
+            info.frontier.push(BlockedFrame {
+                key: instance.key(self.db),
+                block: frame.current,
+                statement: frame.statement,
+            });
+        }
         if !(result.is_ok() && self.frames[frame_idx].suspended) {
             self.frames.truncate(frame_idx);
         }
@@ -1467,6 +1560,41 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         key: SemanticInstanceKey<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, ()> {
+        if let Some(mapping) = key.subst(self.db).mapping(self.db) {
+            for &arg_ty in mapping.values() {
+                if arg_ty.has_invalid(self.db) {
+                    match arg_ty.invalid_cause(self.db) {
+                        Some(
+                            crate::analysis::ty::ty_def::InvalidCause::AliasCycle(_)
+                            | crate::analysis::ty::ty_def::InvalidCause::TypeLoweringCycle
+                            | crate::analysis::ty::ty_def::InvalidCause::ConstEvalRecursiveConst {
+                                ..
+                            },
+                        ) => return Err(CtfeError::RecursiveConst { origin }.into()),
+                        Some(
+                            crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
+                                message,
+                                ..
+                            },
+                        ) => {
+                            return Err(CtfeError::AssertionFailed {
+                                origin,
+                                message: message.clone(),
+                            }
+                            .into());
+                        }
+                        _ => return Err(CtfeError::InvalidBody { origin }.into()),
+                    }
+                }
+                if arg_ty.contains_type_eval(self.db) {
+                    return Err(EvalStop::Blocked(BlockedInfo::new(
+                        ConstDemandKind::Value,
+                        ConstDependency::Type(arg_ty),
+                        origin,
+                    )));
+                }
+            }
+        }
         match self.config.profile.admit_instance_effects(self.db, key) {
             InstanceEffects::Pure | InstanceEffects::MemoryProviders => Ok(()),
             InstanceEffects::Unsupported => Err(CtfeError::NotConstEvaluable { origin }.into()),
@@ -1556,9 +1684,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     fn run_frame(&mut self, frame_idx: usize) -> EvalResult<'db, CtfeValue<'db>> {
         loop {
             let block = self.frames[frame_idx].body.blocks[self.frames[frame_idx].current].clone();
+            self.frames[frame_idx].statement = 0;
             for stmt in block.stmts {
                 self.bump(stmt.origin)?;
                 self.exec_stmt(frame_idx, stmt)?;
+                self.frames[frame_idx].statement += 1;
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
@@ -1843,6 +1973,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             SExpr::AggregateMake { fields, .. } => {
                 let fields = self.eval_value_args(frame_idx, &fields, origin)?;
                 Ok(self.make_aggregate_value(result_ty, fields))
+            }
+            SExpr::ConstructType { op, args } => {
+                let args = self.eval_value_args(frame_idx, &args, origin)?;
+                Ok(self.eval_construct_type(
+                    self.frames[frame_idx].body.owner,
+                    result_ty,
+                    op,
+                    args,
+                    origin,
+                )?)
             }
             SExpr::ArrayRepeat { ty, value } => {
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
@@ -2427,19 +2567,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                     message: "concrete type size could not be determined".to_string(),
                 },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalDivisionByZero { .. }) => {
-                    CtfeError::DivisionByZero { origin }
+                RuntimeSizeError::InvalidType(cause) => {
+                    CtfeError::from_invalid_type(self.db, origin, cause)
                 }
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalArithmeticOverflow {
-                    ..
-                }) => CtfeError::ArithmeticOverflow { origin },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalNegativeExponent {
-                    ..
-                }) => CtfeError::NegativeExponent { origin },
-                RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
-                    origin,
-                    message: cause.pretty_print(self.db),
-                },
             })?
             // Only a type that still names a parameter has no size yet.
             .ok_or_else(|| {
@@ -3192,6 +3322,218 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let value = execute_scalar_cast(self.db, result_ty, value.materialize(self.db))
             .map_err(|fault| primitive_error(origin, fault))?;
         self.load_sem_const(value, origin)
+    }
+
+    fn eval_construct_type(
+        &self,
+        instance: SemanticInstance<'db>,
+        expected_ty: TyId<'db>,
+        op: crate::analysis::semantic::TypeConstructOp<'db>,
+        args: Vec<CtfeConstValue<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeValue<'db>, CtfeError<'db>> {
+        use crate::analysis::semantic::TypeConstructOp;
+        use crate::analysis::ty::ty_def::{Kind, PrimTy, TyBase, TyData};
+
+        let ty = match op {
+            TypeConstructOp::Apply { base } => {
+                use crate::analysis::ty::ty_check::{
+                    TypeConstructor, instantiate_constructed_alias,
+                };
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    let arg_ty = match arg.kind {
+                        CtfeConstKind::Type(ty) => ty,
+                        _ => {
+                            let sem_const = arg.materialize(self.db);
+                            let verified =
+                                VerifiedConstValueId::from_complete_execution(self.db, sem_const)
+                                    .map_err(|message| CtfeError::InvalidOperation {
+                                    origin,
+                                    message: message.into(),
+                                })?;
+                            let const_ty = ConstTyId::new(self.db, ConstTyData::Value(verified));
+                            TyId::const_ty(self.db, const_ty)
+                        }
+                    };
+                    operands.push(arg_ty);
+                }
+                let key = instance.key(self.db);
+                let scope = key.owner(self.db).scope();
+                let assumptions = self.active_assumptions();
+                // Generic operands are expressed in the outer caller's parameter space.
+                let premise_scope = self
+                    .frames
+                    .iter()
+                    .find(|frame| !frame.suspended && !frame.finished)
+                    .map_or(scope, |frame| {
+                        frame
+                            .body
+                            .owner
+                            .key(self.db)
+                            .impl_env(self.db)
+                            .normalization_scope(self.db)
+                    });
+                let application = match base {
+                    TypeConstructor::Base(ty) => {
+                        use crate::analysis::ty::{
+                            const_ty::LoweringContext, generic_defaults::DefaultApplication,
+                        };
+                        let lowering = LoweringContext::new().recording_formed_types();
+                        let (adt_base, prefix_args) = ty.decompose_ty_app(self.db);
+                        operands.splice(..0, prefix_args.iter().copied());
+                        if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db) {
+                            operands = adt
+                                .param_set(self.db)
+                                .complete_args(
+                                    self.db,
+                                    &[],
+                                    &operands,
+                                    DefaultApplication::StructuralMetadata(&lowering),
+                                )
+                                .map_err(|_| CtfeError::InvalidOperation {
+                                    origin,
+                                    message: "invalid compile-time ADT arguments".into(),
+                                })?;
+                        }
+                        let mut forms = lowering.take_formed_types();
+                        forms.extend_from_slice(&operands);
+                        Some((
+                            operands
+                                .into_iter()
+                                .fold(adt_base, |ty, arg| TyId::app(self.db, ty, arg)),
+                            forms,
+                        ))
+                    }
+                    TypeConstructor::Alias(alias) => instantiate_constructed_alias(
+                        self.db,
+                        &alias,
+                        key.subst(self.db).mapping(self.db).as_ref(),
+                        &operands,
+                        scope,
+                        premise_scope,
+                        assumptions,
+                    ),
+                };
+                let Some((acc, forms)) = application.filter(|(ty, _)| !ty.has_invalid(self.db))
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "invalid compile-time type application".into(),
+                    });
+                };
+                for form in forms {
+                    use crate::analysis::ty::ty_error::{
+                        demanded_ground_const_cause, first_invalid_ty_cause,
+                    };
+                    let form = normalize_ty(self.db, form, scope, assumptions);
+                    if let Some(cause) = first_invalid_ty_cause(self.db, form)
+                        .or_else(|| demanded_ground_const_cause(self.db, form))
+                    {
+                        return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                    }
+                    if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                        self.db,
+                        form,
+                        scope,
+                        premise_scope,
+                        assumptions,
+                    ) {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "invalid type formed during compile-time type application"
+                                .into(),
+                        });
+                    }
+                }
+                let expected_kind = expected_ty.is_type_val(self.db).unwrap_or(Kind::Star);
+                if !acc.kind(self.db).does_match(&expected_kind) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "incomplete compile-time type application".into(),
+                    });
+                }
+                if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                    self.db,
+                    acc,
+                    scope,
+                    premise_scope,
+                    assumptions,
+                ) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "compile-time type application does not satisfy its declaration requirements".into(),
+                    });
+                }
+                acc
+            }
+            TypeConstructOp::Tuple => {
+                let mut elem_tys = Vec::with_capacity(args.len());
+                for arg in args {
+                    let CtfeConstKind::Type(ty) = arg.kind else {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "tuple type construction expects `Type` operands".into(),
+                        });
+                    };
+                    elem_tys.push(ty);
+                }
+                TyId::tuple_with_elems(self.db, &elem_tys)
+            }
+            TypeConstructOp::Array => {
+                if args.len() != 2 {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type construction expects element type and length".into(),
+                    });
+                }
+                let CtfeConstKind::Type(elem_ty) = args[0].kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type construction expects a `Type` element".into(),
+                    });
+                };
+                let CtfeConstKind::Int { value: ref len, .. } = args[1].kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type construction expects an integer length".into(),
+                    });
+                };
+                let len_bigint = len.to_bigint();
+                if len_bigint.sign() == Sign::Minus {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type length cannot be negative".into(),
+                    });
+                }
+                let len_const = ConstTyId::integer(self.db, TyId::usize(self.db), len_bigint);
+                let array_base = TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::Array)));
+                let array_ty = TyId::app(
+                    self.db,
+                    TyId::app(self.db, array_base, elem_ty),
+                    TyId::const_ty(self.db, len_const),
+                );
+                if array_ty.has_invalid(self.db) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "invalid compile-time array type".into(),
+                    });
+                }
+                array_ty
+            }
+        };
+        if let Some(message) = ty
+            .runtime_shape(self.db, self.active_assumptions())
+            .type_value_error()
+        {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: message.into(),
+            });
+        }
+        Ok(CtfeValue::Value(CtfeConstValue {
+            kind: CtfeConstKind::Type(ty),
+        }))
     }
 
     fn make_aggregate_value(

@@ -2,8 +2,8 @@ use std::convert::Infallible;
 
 use super::{
     Checkpoint, ErrProof, Parser, Recovery, define_scope,
-    expr::parse_expr,
-    param::{GenericArgListScope, TraitRefScope},
+    expr::{parse_const_generic_expr, parse_expr},
+    param::{CallArgListScope, GenericArgListScope, TraitRefScope},
     parse_list,
     path::{PathScope, is_path_segment},
     token_stream::TokenStream,
@@ -24,10 +24,20 @@ pub fn parse_type<S: TokenStream>(
         Some(SyntaxKind::LParen) => parser.parse_cp(TupleTypeScope::default(), checkpoint),
         Some(SyntaxKind::LBracket) => parser.parse_cp(ArrayTypeScope::default(), checkpoint),
         Some(SyntaxKind::TraitKw) => parser.parse_cp(TraitFamilyTypeScope::default(), checkpoint),
+        Some(SyntaxKind::IfKw | SyntaxKind::MatchKw) => {
+            parser.parse_cp(ExprTypeScope::default(), checkpoint)
+        }
         Some(SyntaxKind::Not) => parser
             .parse_cp(NeverTypeScope::default(), checkpoint)
             .map_err(|e| e.into()),
-        _ => parser.parse_cp(PathTypeScope::default(), checkpoint),
+        _ => {
+            let cp = parser.parse_cp(PathTypeScope::default(), checkpoint)?;
+            if parser.current_kind() == Some(SyntaxKind::LParen) {
+                parser.parse_cp(CallTypeScope::default(), Some(cp))
+            } else {
+                Ok(cp)
+            }
+        }
     }
 }
 
@@ -53,7 +63,9 @@ pub(crate) fn is_type_start(kind: SyntaxKind) -> bool {
         | SyntaxKind::SelfTypeKw
         | SyntaxKind::LParen
         | SyntaxKind::LBracket
-        | SyntaxKind::TraitKw => true,
+        | SyntaxKind::TraitKw
+        | SyntaxKind::IfKw
+        | SyntaxKind::MatchKw => true,
         SyntaxKind::MutKw | SyntaxKind::MaybeMutKw | SyntaxKind::RefKw | SyntaxKind::OwnKw => true,
         kind if is_path_segment(kind) => true,
         _ => false,
@@ -141,6 +153,29 @@ impl super::Parse for PathTypeScope {
         if parser.current_kind() == Some(SyntaxKind::Lt) {
             parser.parse(GenericArgListScope::default())?;
         }
+        Ok(())
+    }
+}
+
+define_scope!(CallTypeScope, CallType);
+impl super::Parse for CallTypeScope {
+    type Error = Recovery<ErrProof>;
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.set_newline_as_trivia(false);
+        parser.parse(CallArgListScope::default())?;
+        if parser.current_kind() == Some(SyntaxKind::Lt) {
+            parser.parse(GenericArgListScope::default())?;
+        }
+        Ok(())
+    }
+}
+
+define_scope!(ExprTypeScope, ExprType);
+impl super::Parse for ExprTypeScope {
+    type Error = Recovery<ErrProof>;
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.set_newline_as_trivia(false);
+        parse_const_generic_expr(parser)?;
         Ok(())
     }
 }

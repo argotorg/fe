@@ -509,7 +509,7 @@ pub fn mentions_mode<'db>(db: &'db dyn HirAnalysisDb, ty: HirTyId<'db>) -> bool 
                 })
             })
         }),
-        TypeKind::Never | TypeKind::TraitFamily(_) => false,
+        TypeKind::Never | TypeKind::TraitFamily(_) | TypeKind::Expr(..) => false,
     }
 }
 
@@ -1076,7 +1076,8 @@ fn sum_type_args<'db>(db: &'db dyn HirAnalysisDb, path: PathId<'db>) -> Option<V
             GenericArg::Const(_)
             | GenericArg::AssocType(_)
             | GenericArg::Mode(_)
-            | GenericArg::Infer => None,
+            | GenericArg::Infer
+            | GenericArg::Kind(_) => None,
         })
         .collect()
 }

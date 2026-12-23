@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_type_to_type_missing.fe
+---
+error[2-0002]: `missing` is not found
+  ┌─ ctfe_type_to_type_missing.fe:1:10
+  │
+1 │ type T = missing::tree(u256, 0)
+  │          ^^^^^^^^^^^^^ `missing` is not found

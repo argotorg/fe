@@ -13,6 +13,7 @@ use crate::{
         walk_type,
     },
 };
+use rustc_hash::FxHashSet;
 
 use crate::analysis::{
     HirAnalysisDb,
@@ -308,6 +309,7 @@ pub(crate) fn path_arg_diags<'db>(
                     }
                 }
                 GenericArg::Const(_) => Vec::new(),
+                GenericArg::Kind(_) => vec![TyLowerDiag::KindArgOutsideType(span.into()).into()],
                 GenericArg::Mode(_) => vec![TyLowerDiag::ModeArgNotShape(span.into()).into()],
                 GenericArg::Infer => vec![TyLowerDiag::InferArgOutsideCall(span.into()).into()],
             }
@@ -533,6 +535,40 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             self.lowering_cx.const_bodies(),
         );
 
+        // Type expressions have no separate body check. Preserve name errors
+        // from inference before reporting a generic CTFE failure.
+        if let TypeKind::Expr(Partial::Present(body), _) = hir_ty.data(self.db)
+            && matches!(
+                ty.invalid_cause(self.db),
+                Some(InvalidCause::ConstEvalUnsupported { .. })
+            )
+        {
+            use super::{
+                diagnostics::FuncBodyDiag,
+                ty_check::{BodyOwner, infer_body},
+            };
+            let expected = super::ty_lower::infer_type_expr_expected_ty(self.db, *body);
+            let (diags, _) = infer_body(
+                self.db,
+                BodyOwner::AnonConstBody {
+                    body: *body,
+                    expected,
+                },
+            );
+            let before = self.diags.len();
+            self.diags
+                .extend(diags.iter().filter_map(|diag| match diag {
+                    FuncBodyDiag::NameRes(path)
+                    | FuncBodyDiag::Ty(TyDiagCollection::PathRes(path)) => {
+                        Some(path.clone().into())
+                    }
+                    _ => None,
+                }));
+            if self.diags.len() > before {
+                return;
+            }
+        }
+
         // This will report errors with nested types that are fundamental to the nested type,
         // but will not catch cases where the nested type is fine on its own, but incompatible
         // with the current type we're visiting. An invalid nested type makes the current type
@@ -752,7 +788,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             let mut slot_idx = 0usize;
             for (arg, arg_span) in path_generic_args(db, path, path_span) {
                 match arg {
-                    GenericArg::Infer | GenericArg::Mode(_) => slot_idx += 1,
+                    GenericArg::Infer | GenericArg::Mode(_) | GenericArg::Kind(_) => slot_idx += 1,
                     GenericArg::Type(_) | GenericArg::Const(_) => {
                         let param = match params {
                             Some(params) => params
@@ -811,6 +847,9 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                     GenericArg::Infer => self
                         .diags
                         .push(TyLowerDiag::InferArgOutsideCall(arg_span.into()).into()),
+                    GenericArg::Kind(_) => self
+                        .diags
+                        .push(TyLowerDiag::KindArgOutsideType(arg_span.into()).into()),
                 }
             }
         }
@@ -1513,6 +1552,7 @@ pub(crate) fn first_invalid_ty_cause<'db>(
     ty: TyId<'db>,
 ) -> Option<InvalidCause<'db>> {
     struct InvalidCauseVisitor<'db> {
+        seen: FxHashSet<TyId<'db>>,
         db: &'db dyn HirAnalysisDb,
         first: Option<InvalidCause<'db>>,
         reportable: Option<InvalidCause<'db>>,
@@ -1520,6 +1560,11 @@ pub(crate) fn first_invalid_ty_cause<'db>(
     impl<'db> TyVisitor<'db> for InvalidCauseVisitor<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.seen.insert(ty) {
+                walk_ty(self, ty);
+            }
         }
         fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
             self.first.get_or_insert_with(|| cause.clone());
@@ -1541,6 +1586,7 @@ pub(crate) fn first_invalid_ty_cause<'db>(
     }
 
     let mut visitor = InvalidCauseVisitor {
+        seen: FxHashSet::default(),
         db,
         first: None,
         reportable: None,
@@ -1557,6 +1603,7 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     ty: TyId<'db>,
 ) -> Option<InvalidCause<'db>> {
     struct GroundConstDemand<'db> {
+        seen: FxHashSet<TyId<'db>>,
         db: &'db dyn HirAnalysisDb,
         cause: Option<InvalidCause<'db>>,
     }
@@ -1565,7 +1612,7 @@ pub(crate) fn demanded_ground_const_cause<'db>(
             self.db
         }
         fn visit_ty(&mut self, ty: TyId<'db>) {
-            if self.cause.is_some() {
+            if self.cause.is_some() || !self.seen.insert(ty) {
                 return;
             }
             let (head, args) = ty.decompose_ty_app(self.db);
@@ -1600,7 +1647,11 @@ pub(crate) fn demanded_ground_const_cause<'db>(
         }
     }
 
-    let mut visitor = GroundConstDemand { db, cause: None };
+    let mut visitor = GroundConstDemand {
+        seen: FxHashSet::default(),
+        db,
+        cause: None,
+    };
     visitor.visit_ty(ty);
     visitor.cause
 }
@@ -1678,6 +1729,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::ModeArgNotShape => TyLowerDiag::ModeArgNotShape(span).into(),
 
         InvalidCause::InferArgOutsideCall => TyLowerDiag::InferArgOutsideCall(span).into(),
+        InvalidCause::KindArgOutsideType => TyLowerDiag::KindArgOutsideType(span).into(),
 
         InvalidCause::AssocBindingNotOnTrait => TyLowerDiag::AssocBindingNotOnTrait(span).into(),
 

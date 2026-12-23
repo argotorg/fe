@@ -77,8 +77,9 @@ fn raw_impl_self_key<'db>(
             HirTyKind::Mode(TypeMode::Own, inner) => lower(db, inner.to_opt()?, scope),
             HirTyKind::Path(path) => match resolve_type_path_definition(db, path.to_opt()?, scope)?
             {
-                NameResKind::Prim(prim) => match TyBase::from(prim) {
+                NameResKind::Prim(prim) => match TyBase::from_hir_prim_ty(db, prim) {
                     TyBase::Prim(prim) => Some(ImplSelfKey::Prim(prim)),
+                    TyBase::TypeVal(_) => None,
                     TyBase::Adt(_)
                     | TyBase::Contract(_)
                     | TyBase::Func(_)
@@ -95,7 +96,7 @@ fn raw_impl_self_key<'db>(
             },
             HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
             HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
-            HirTyKind::Never | HirTyKind::TraitFamily(_) => None,
+            HirTyKind::Never | HirTyKind::TraitFamily(_) | HirTyKind::Expr(..) => None,
         }
     }
 
@@ -630,7 +631,7 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     report_invalid_type_arg: impl FnOnce(usize),
 ) -> Result<TraitInstId<'db>, TraitArgError<'db>> {
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, t, lowering_cx);
-    // A trait takes no mode or `_`, which is reported where it is written.
+    // Modes, `_`, and kinds are diagnosed where they are written.
     if parts.has_non_arguments {
         return Err(TraitArgError::Ignored);
     }
@@ -667,7 +668,7 @@ pub(crate) struct TraitRefParts<'db> {
     /// First non-shape associated-type binding whose lowered value kind does
     /// not match the trait's declared kind for that associated type.
     pub assoc_kind_err: Option<(Kind<'db>, TyId<'db>)>,
-    /// Whether a mode or `_` is written among the arguments, which are no
+    /// Whether a mode, `_`, or kind was written. These are not
     /// arguments of a trait and are left out of `explicit`.
     pub has_non_arguments: bool,
 }
@@ -696,7 +697,7 @@ pub(crate) fn lower_trait_ref_parts<'db>(
     for (arg, lowered) in generic_args.data(db).iter().zip(lowered) {
         match arg {
             GenericArg::Type(_) | GenericArg::Const(_) => parts.explicit.push(lowered),
-            GenericArg::Mode(_) | GenericArg::Infer => {
+            GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {
                 parts.has_non_arguments = true;
                 return parts;
             }

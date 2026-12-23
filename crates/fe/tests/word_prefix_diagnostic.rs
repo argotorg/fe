@@ -27,9 +27,11 @@ fn word_prefix_out_of_range_const_lengths_fail_compile() {
             !output.status.success(),
             "expected WordPrefix<{len}> to fail compilation, got stdout:\n{stdout}\nstderr:\n{stderr}"
         );
+        let combined = format!("{stdout}\n{stderr}");
         assert!(
-            stdout.contains("AssertionFailed") || stderr.contains("AssertionFailed"),
-            "expected CTFE AssertionFailed for WordPrefix<{len}>, got stdout:\n{stdout}\nstderr:\n{stderr}"
+            combined.contains("assertion failed in const context")
+                && combined.contains("assert!(n > 0 && n <= 32)"),
+            "expected structured const assertion failure for WordPrefix<{len}>, got stdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }

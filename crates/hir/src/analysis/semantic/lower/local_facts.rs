@@ -124,7 +124,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::GetEnumTag { .. }
             | SExpr::IsEnumVariant { .. }
             | SExpr::CodeRegionOffset { .. }
-            | SExpr::CodeRegionLen { .. } => ordinary_direct_value_role(),
+            | SExpr::CodeRegionLen { .. }
+            | SExpr::ConstructType { .. } => ordinary_direct_value_role(),
         }
     }
 
@@ -165,7 +166,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::GetEnumTag { .. }
             | SExpr::IsEnumVariant { .. }
             | SExpr::CodeRegionOffset { .. }
-            | SExpr::CodeRegionLen { .. } => None,
+            | SExpr::CodeRegionLen { .. }
+            | SExpr::ConstructType { .. } => None,
         }
     }
 
@@ -253,7 +255,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::GetEnumTag { .. }
             | SExpr::IsEnumVariant { .. }
             | SExpr::CodeRegionOffset { .. }
-            | SExpr::CodeRegionLen { .. } => Vec::new(),
+            | SExpr::CodeRegionLen { .. }
+            | SExpr::ConstructType { .. } => Vec::new(),
         }
     }
 

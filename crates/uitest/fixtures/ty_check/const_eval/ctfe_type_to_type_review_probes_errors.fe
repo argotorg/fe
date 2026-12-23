@@ -1,0 +1,251 @@
+struct Leaf<T> {
+    pub value: T,
+}
+
+// B.1 #1 (probes p18, p19): neutral type call argument must not be dropped when ignored.
+fn positive(_ t: Type, _ n: usize) -> Type {
+    assert!(n > 0)
+    t
+}
+
+fn ignore(_ t: Type) -> Type {
+    u256
+}
+
+type Pos<const N: usize> = positive(u64, N)
+
+fn generic<const N: usize>(_ x: own ignore(Pos<N>)) -> u256 {
+    x
+}
+
+fn generic_id<const N: usize>(_ x: own ignore(Pos<N>)) -> ignore(Pos<N>) {
+    x
+}
+
+fn use_generic() -> u256 {
+    let _ = generic<0>(7)
+    generic_id<0>(7)
+}
+
+fn concrete(_ x: own ignore(Pos<0>)) -> u256 {
+    x
+}
+
+// B.1 #3 / Q1 (probe p2): Type is stratified and not a value of type Type.
+fn type_of_types() -> Type {
+    Type
+}
+
+fn ty_arg(_ t: Type) -> Type {
+    Leaf<t>
+}
+
+type T1 = ty_arg(Type)
+
+// B.1 #2 (probe p3): runtime-reachable function with Type local refused in fe check.
+fn id<T>(_ x: own T) -> T {
+    x
+}
+
+fn runtime_holds_type() -> u256 {
+    let t: Type = u256
+    let _u = id(t)
+    7
+}
+
+msg M {
+    #[selector = 0x01000001]
+    Check -> u256,
+}
+
+pub contract C {
+    recv M {
+        Check -> u256 {
+            runtime_holds_type()
+        }
+    }
+}
+
+// B.5 / Q5 (probe p12 negative): unequal concrete sizes still rejected.
+fn needs_eq<const N: usize, const M: usize>(_ x: own [u8; N], _ y: own [u8; M]) -> u256
+where
+    N == M,
+{
+    1
+}
+
+fn call_bad() -> u256 {
+    let a: [u8; 2] = [0; 2]
+    let b: [u8; 3] = [0; 3]
+    needs_eq(a, b)
+}
+
+// [P1] #2: generic_args in eval_type_eval must reject neutral/invalid Type args.
+fn ignore_gen<T>() -> Type {
+    u256
+}
+
+fn use_ignore_gen<const N: usize>(_ x: own ignore_gen<Pos<N>>()) -> u256 {
+    7
+}
+
+fn call_ignore_gen_zero() -> u256 {
+    use_ignore_gen<0>(7)
+}
+
+fn use_ignore_gen_inferred<const N: usize>(_ x: own ignore_gen<Pos<N>>(), _ z: [u8; N]) -> u256 {
+    7
+}
+
+fn call_ignore_gen_inferred_zero() -> u256 {
+    let z: [u8; 0] = [0; 0]
+    use_ignore_gen_inferred(7, z)
+}
+
+fn use_ignore_arg_inferred<const N: usize>(_ x: own ignore(Pos<N>), _ z: [u8; N]) -> u256 {
+    7
+}
+
+fn call_ignore_arg_inferred_zero() -> u256 {
+    let z: [u8; 0] = [0; 0]
+    use_ignore_arg_inferred(7, z)
+}
+
+// [P1] #3: ADT with TypeKind::Expr field must conservatively hold its type params.
+fn id_ty(_ t: Type) -> Type {
+    t
+}
+
+struct Boxed<T> {
+    x: id_ty(T),
+}
+
+struct OuterBad {
+    b: Boxed<Type>,
+}
+
+type IdAlias<T> = id_ty(T)
+
+struct BoxedAlias<T> {
+    x: IdAlias<T>,
+}
+
+struct OuterAliasBad {
+    b: BoxedAlias<Type>,
+}
+
+// [P1] #4: stratification enforced in CTFE type construction and verification.
+fn lift<T>() -> Type {
+    T
+}
+
+fn lift_pair<T>() -> Type {
+    (T, u256)
+}
+
+type Leaked = lift<Type>()
+type LeakedPair = lift_pair<Type>()
+
+// [P1] #6: preserve real CTFE assertion failure in generic type arg position.
+fn fail_ty() -> Type {
+    assert!(false)
+    u256
+}
+
+type BadLeaf = Leaf<fail_ty()>
+
+fn convert<const B: bool>(
+    _ x: own match (B, true) { (true, _) => u256, _ => u64 }
+) -> match (B, true) { (false, _) => u256, _ => u64 } {
+    x
+}
+
+fn different_projection<const B: bool>(
+    _ x: own if B && FLAGS.a { u256 } else { u64 }
+) -> if B && FLAGS.b { u256 } else { u64 } {
+    x
+}
+
+fn different_reference<const B: bool>(
+    _ x: own match (B, true) { (a, b) => if a { u256 } else { u64 } }
+) -> match (B, true) { (a, b) => if b { u256 } else { u64 } } {
+    x
+}
+
+enum Choice {
+    Left,
+    Right
+}
+
+fn different_variant<const B: bool>(
+    _ x: own match (B, Choice::Left) { (true, Choice::Left) => u256, _ => u64 }
+) -> match (B, Choice::Left) { (true, Choice::Right) => u256, _ => u64 } {
+    x
+}
+
+mod first {
+    pub const FLAG: bool = true
+}
+
+mod second {
+    pub const FLAG: bool = false
+}
+
+fn different_const<const B: bool>(
+    _ x: own match B { first::FLAG => u256, _ => u64 }
+) -> match B { second::FLAG => u256, _ => u64 } {
+    x
+}
+
+enum Payload {
+    Left(bool),
+    Right(bool)
+}
+
+struct Flags {
+    a: bool,
+    b: bool
+}
+
+const fn flags() -> Flags {
+    Flags { a: true, b: false }
+}
+
+fn different_payload<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(true)) => u256, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Left(false)) => u256, _ => u64 } {
+    x
+}
+
+fn different_constructor<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(_)) => u256, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Right(_)) => u256, _ => u64 } {
+    x
+}
+
+fn different_field<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: true, .. }) => u256, _ => u64 }
+) -> match (B, flags()) { (true, Flags { b: true, .. }) => u256, _ => u64 } {
+    x
+}
+
+fn different_field_pattern<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: true, .. }) => u256, _ => u64 }
+) -> match (B, flags()) { (true, Flags { a: false, .. }) => u256, _ => u64 } {
+    x
+}
+
+const FLAGS: Flags = Flags { a: true, b: false }
+const OTHER_FLAGS: Flags = Flags { a: false, b: false }
+
+fn different_record_const<const B: bool>(
+    _ x: own match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, OTHER_FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn different_inline_record<const B: bool>(
+    _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Flags { a: false, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}

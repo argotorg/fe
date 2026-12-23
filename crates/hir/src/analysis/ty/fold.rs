@@ -206,6 +206,44 @@ impl<'db> TyFoldable<'db> for TyId<'db> {
                 )
             }
 
+            TyData::TypeEval(eval) => {
+                use crate::analysis::ty::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&ty| folder.fold_ty(db, ty))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(ty) => TypeEvalArg::Type(folder.fold_ty(db, *ty)),
+                                TypeEvalArg::Const(c) => {
+                                    let folded = folder.fold_ty(db, TyId::const_ty(db, *c));
+                                    match folded.data(db) {
+                                        TyData::ConstTy(c) => TypeEvalArg::Const(*c),
+                                        _ => TypeEvalArg::Const(ConstTyId::new(
+                                            db,
+                                            ConstTyData::Invalid(folded),
+                                        )),
+                                    }
+                                }
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: folder.fold_const_capture(db, capture),
+                    },
+                };
+                TyId::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+            }
             TyVar(_) | TyParam(_) | TyBase(_) | Never | Invalid(_) => self,
         }
     }
@@ -236,6 +274,7 @@ where
     }
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
+        SemConstValue::Type(ty) => SemConstValue::Type(folder.fold_ty(db, *ty)),
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: folder.fold_ty(db, *ty),
             value: value.clone(),

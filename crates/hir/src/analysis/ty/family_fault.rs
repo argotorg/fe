@@ -325,8 +325,10 @@ pub enum FamilyFault<'db> {
     InferArg { arg: usize },
     /// A mode written as a trait argument.
     ModeArg { arg: usize },
+    /// A kind written as a trait argument.
+    KindArg { arg: usize },
     /// The path writes more arguments than the trait takes or fewer than it
-    /// requires, with `_` and a mode counted as written.
+    /// requires, with `_`, modes, and kinds counted as written.
     ArgNum {
         ident: IdentId<'db>,
         expected: usize,
@@ -389,6 +391,7 @@ impl<'db> FamilyFault<'db> {
             },
             Self::InferArg { .. } => "`_` as an argument of a trait".to_string(),
             Self::ModeArg { .. } => "a mode as an argument of a trait".to_string(),
+            Self::KindArg { .. } => "a kind as an argument of a trait".to_string(),
             Self::ArgNum {
                 ident,
                 expected,
@@ -443,6 +446,9 @@ impl<'db> FamilyFault<'db> {
                 TyLowerDiag::InferArgOutsideCall(span(FaultSite::Arg(arg))).into()
             }
             Self::ModeArg { arg } => TyLowerDiag::ModeArgNotShape(span(FaultSite::Arg(arg))).into(),
+            Self::KindArg { arg } => {
+                TyLowerDiag::KindArgOutsideType(span(FaultSite::Arg(arg))).into()
+            }
             Self::ArgNum {
                 ident,
                 expected,
@@ -533,6 +539,10 @@ pub(crate) fn family_faults<'db>(
             }
             GenericArg::Type(_) | GenericArg::Const(_) => written += 1,
             GenericArg::AssocType(_) => {}
+            GenericArg::Kind(_) => {
+                written += 1;
+                faults.push(FamilyFault::KindArg { arg });
+            }
         }
     }
 

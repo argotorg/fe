@@ -335,7 +335,8 @@ fn collect_local_roots(body: &SemanticBody<'_>) -> LocalRoots {
                         | SExpr::GetEnumTag { .. }
                         | SExpr::IsEnumVariant { .. }
                         | SExpr::CodeRegionOffset { .. }
-                        | SExpr::CodeRegionLen { .. } => Vec::new(),
+                        | SExpr::CodeRegionLen { .. }
+                        | SExpr::ConstructType { .. } => Vec::new(),
                     };
                     (*dst, sources, address, writes)
                 }
@@ -523,7 +524,7 @@ fn canonicalize_const_value<'db>(
     value: SemConstId<'db>,
 ) -> SemConstId<'db> {
     match value.value(db) {
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => value,
+        SemConstValue::Unit | SemConstValue::Type(_) | SemConstValue::Scalar { .. } => value,
         SemConstValue::Description(term) => {
             let evaluated = evaluate_type_level_const_ty(db, *term, Some(term.ty(db)));
             let Some(evaluated) = sem_const_from_ty(db, TyId::const_ty(db, evaluated)) else {

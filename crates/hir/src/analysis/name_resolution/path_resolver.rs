@@ -551,7 +551,10 @@ impl<'db> PathResError<'db> {
                             arg.into_assoc_type_arg().ty(),
                             TypePosition::Type,
                         ),
-                        GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer => {
+                        GenericArg::Const(_)
+                        | GenericArg::Mode(_)
+                        | GenericArg::Infer
+                        | GenericArg::Kind(_) => {
                             return None;
                         }
                     };
@@ -1502,6 +1505,27 @@ fn find_written_path<'db, R>(
             let path_span = span.map(|span| span.into_trait_family_type().trait_ref().path());
             find_segment_written_path(db, path, path_span, walk, true, visit)
         }
+        TypeKind::Expr(_, generic_args) => {
+            let args_span = span.map(|s| s.into_call_type().generic_args());
+            generic_args
+                .data(db)
+                .iter()
+                .enumerate()
+                .find_map(|(idx, arg)| {
+                    let arg_span = args_span.clone().map(|s| s.arg(idx));
+                    match arg {
+                        GenericArg::Type(ty_arg) => find_written_path(
+                            db,
+                            ty_arg.ty.to_opt()?,
+                            TypePosition::Type,
+                            arg_span.map(|s| s.into_type_arg().ty()),
+                            walk,
+                            visit,
+                        ),
+                        _ => None,
+                    }
+                })
+        }
         TypeKind::Never | TypeKind::TraitFamily(_) => None,
     }
 }
@@ -1587,7 +1611,9 @@ fn trait_arg_path_error<'db>(
     let (ty, position) = match arg {
         GenericArg::Type(ty_arg) => (ty_arg.ty, TypePosition::GenericArg),
         GenericArg::AssocType(binding) => (binding.ty, TypePosition::Type),
-        GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer => return None,
+        GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {
+            return None;
+        }
     };
     let mut visited = 0;
     find_written_path(
@@ -3330,12 +3356,29 @@ fn resolve_name_res_reporting<'db>(
     let res = match nameres.kind {
         NameResKind::Prim(prim) => {
             let ty = TyId::from_hir_prim_ty(db, prim);
+            if ty.is_type_val(db).is_some() {
+                let raw_args = path.generic_args(db).data(db);
+                if raw_args.len() == 1
+                    && let GenericArg::Kind(kind_bound) = &raw_args[0]
+                {
+                    let ty = match kind_bound {
+                        Partial::Present(kb) => {
+                            TyId::type_of_kind(db, crate::analysis::ty::ty_lower::lower_kind(kb))
+                        }
+                        Partial::Absent => TyId::invalid(db, InvalidCause::ParseError),
+                    };
+                    return Ok(PathRes::Ty(ty));
+                }
+            }
             PathRes::Ty(apply(ty, &args()))
         }
         NameResKind::Scope(scope_id) => match scope_id {
             ScopeId::Item(item) => match item {
                 ItemKind::Struct(_) | ItemKind::Enum(_) => {
                     let adt_ref = AdtRef::try_from_item(item).unwrap();
+                    if lowering_cx.constructor_head == Some(path) {
+                        return Ok(PathRes::Ty(TyId::adt(db, adt_ref.as_adt(db))));
+                    }
                     PathRes::Ty(ty_from_adtref(
                         db,
                         path,
@@ -3379,6 +3422,13 @@ fn resolve_name_res_reporting<'db>(
                         ConstBodyLowering::Eager => lower_type_alias(db, type_alias),
                         ConstBodyLowering::Deferred => lower_type_alias_deferred(db, type_alias),
                     };
+                    if lowering_cx.constructor_head == Some(path) {
+                        return Ok(PathRes::TyAlias(
+                            alias.clone(),
+                            alias.alias_to(db).instantiate_identity(),
+                            None,
+                        ));
+                    }
                     let expected = alias.params(db).len();
                     let given = path.generic_args(db).len(db);
                     if given > expected {

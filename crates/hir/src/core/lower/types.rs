@@ -37,6 +37,23 @@ impl<'db> TypeId<'db> {
                 TypeKind::Path(path)
             }
 
+            ast::TypeKind::Call(call_ty) => {
+                let body = Body::lower_call_type(ctxt, &call_ty);
+                let generic_args = match call_ty.generic_args() {
+                    Some(args) => GenericArgListId::lower_ast(ctxt, args),
+                    None => GenericArgListId::none(ctxt.db()),
+                };
+                TypeKind::Expr(Partial::Present(body), generic_args)
+            }
+
+            ast::TypeKind::Expr(expr_ty) => {
+                let body = expr_ty
+                    .expr()
+                    .map(|expr| Body::lower_ast_nameless(ctxt, expr))
+                    .into();
+                TypeKind::Expr(body, GenericArgListId::none(ctxt.db()))
+            }
+
             ast::TypeKind::Tuple(ty) => TypeKind::Tuple(TupleTypeId::lower_ast(ctxt, ty)),
 
             ast::TypeKind::Array(ty) => {

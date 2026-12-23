@@ -19,6 +19,7 @@ use hir::analysis::{
         panic_payload_revert_key, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
     },
     ty::{
+        adt_def::RuntimeShape,
         const_expr::ConstExpr,
         const_ty::ConstTyData,
         corelib::{
@@ -121,6 +122,21 @@ pub fn lower_to_rmir<'db>(
         .chain(normalized_body.normalized.roots.iter().map(|root| root.ty))
         .chain(normalized_body.locals.iter().map(|local| local.ty))
     {
+        match ty.runtime_shape(db, semantic.assumptions(db)) {
+            RuntimeShape::Representable => {}
+            RuntimeShape::CompileTimeOnly => {
+                return Err(LowerError::Unsupported(format!(
+                    "compile-time-only type `{}` cannot be lowered to runtime code",
+                    ty.pretty_print(db)
+                )));
+            }
+            RuntimeShape::LimitExceeded => {
+                return Err(LowerError::Unsupported(format!(
+                    "runtime shape traversal limit exceeded for `{}`",
+                    ty.pretty_print(db)
+                )));
+            }
+        }
         validate_runtime_array_extents_in_env(db, type_env, ty)?;
     }
     check_runtime_body_supported(db, semantic.key(db), &normalized_body)?;
@@ -375,7 +391,8 @@ fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
         | NExpr::GetEnumTag { .. }
         | NExpr::IsEnumVariant { .. }
         | NExpr::CodeRegionOffset { .. }
-        | NExpr::CodeRegionLen { .. } => false,
+        | NExpr::CodeRegionLen { .. }
+        | NExpr::ConstructType { .. } => false,
     }
 }
 
@@ -1003,7 +1020,8 @@ impl<'db> RmirEmitter<'db> {
                 | NExpr::IsEnumVariant { .. }
                 | NExpr::Call { .. }
                 | NExpr::CodeRegionOffset { .. }
-                | NExpr::CodeRegionLen { .. } => false,
+                | NExpr::CodeRegionLen { .. }
+                | NExpr::ConstructType { .. } => false,
             };
             if self.value_class(temp) == Some(&slot_class)
                 && !stored_by_normalized_root
@@ -1368,6 +1386,9 @@ impl<'db> RmirEmitter<'db> {
                     },
                 );
             }
+            NExpr::ConstructType { .. } => {
+                unreachable!("compile-time type construction cannot reach runtime MIR lowering")
+            }
         }
     }
 
@@ -1574,7 +1595,10 @@ impl<'db> RmirEmitter<'db> {
             | SemConstValue::Enum { .. } => {
                 self.lower_non_scalar_const_as_class(bb, value, ty, &aggregate)
             }
-            SemConstValue::Unit | SemConstValue::Scalar { .. } | SemConstValue::Description(..) => {
+            SemConstValue::Unit
+            | SemConstValue::Type(_)
+            | SemConstValue::Scalar { .. }
+            | SemConstValue::Description(..) => {
                 panic!("semantic const should lower as a natural runtime value: {value:?}")
             }
         }
@@ -1981,7 +2005,10 @@ impl<'db> RmirEmitter<'db> {
                 self.lower_enum_values(bb, dst, layout, *variant, &field_values);
                 dst
             }
-            SemConstValue::Unit | SemConstValue::Scalar { .. } | SemConstValue::Description(..) => {
+            SemConstValue::Unit
+            | SemConstValue::Type(_)
+            | SemConstValue::Scalar { .. }
+            | SemConstValue::Description(..) => {
                 panic!("expected non-scalar semantic const, found {value:?}")
             }
         }
@@ -5080,7 +5107,8 @@ impl<'db> RmirEmitter<'db> {
             | NExpr::IsEnumVariant { .. }
             | NExpr::Call { .. }
             | NExpr::CodeRegionOffset { .. }
-            | NExpr::CodeRegionLen { .. } => false,
+            | NExpr::CodeRegionLen { .. }
+            | NExpr::ConstructType { .. } => false,
         }
     }
 

@@ -41,11 +41,20 @@ pub enum ConstDependency<'db> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(super) struct BlockedFrame<'db> {
+    pub key: SemanticInstanceKey<'db>,
+    pub block: usize,
+    pub statement: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct BlockedInfo<'db> {
     pub demand: ConstDemandKind,
     pub first_dependency: ConstDependency<'db>,
     pub other_dependencies: Vec<ConstDependency<'db>>,
     pub origin: SemOrigin<'db>,
+    // Innermost first. Admission resumes at the blocked statement.
+    pub(super) frontier: Vec<BlockedFrame<'db>>,
     pub trace: Vec<SemanticInstanceKey<'db>>,
 }
 
@@ -60,6 +69,7 @@ impl<'db> BlockedInfo<'db> {
             first_dependency: dependency,
             other_dependencies: Vec::new(),
             origin,
+            frontier: Vec::new(),
             trace: Vec::new(),
         }
     }

@@ -1748,7 +1748,7 @@ pub fn walk_generic_arg<'db, V>(
             }
         }
 
-        GenericArg::Mode(_) | GenericArg::Infer => {}
+        GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {}
     }
 }
 
@@ -2059,6 +2059,18 @@ pub fn walk_type<'db, V>(
                 }
             },
         ),
+
+        TypeKind::Expr(body, generic_args) => {
+            if let Some(body) = body.to_opt() {
+                visitor.visit_body(&mut VisitorCtxt::with_body(ctxt.db, body), body);
+            }
+            if !generic_args.data(ctxt.db).is_empty() {
+                ctxt.with_new_ctxt(
+                    |span| span.into_call_type().generic_args(),
+                    |ctxt| visitor.visit_generic_arg_list(ctxt, *generic_args),
+                );
+            }
+        }
 
         TypeKind::TraitFamily(reference) => {
             if let Some(reference) = reference.to_opt() {

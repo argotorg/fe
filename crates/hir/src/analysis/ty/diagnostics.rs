@@ -86,6 +86,7 @@ pub enum TyLowerDiag<'db> {
     ModeArgNotShape(DynLazySpan<'db>),
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall(DynLazySpan<'db>),
+    KindArgOutsideType(DynLazySpan<'db>),
     /// An associated type binding as a generic argument of anything but a
     /// trait.
     AssocBindingNotOnTrait(DynLazySpan<'db>),
@@ -203,6 +204,13 @@ pub enum TyLowerDiag<'db> {
         span: DynLazySpan<'db>,
         ty: TyId<'db>,
         collection: TyId<'db>,
+        position: &'static str,
+    },
+    /// A compile-time-only type (such as `Type`) used in a runtime position.
+    CompileTimeOnlyType {
+        shape: super::adt_def::RuntimeShape,
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
         position: &'static str,
     },
     InvalidTypeArgKind {
@@ -451,6 +459,7 @@ impl TyLowerDiag<'_> {
             Self::ModeOnProduct { .. } => 82,
             Self::ModeArgNotShape(_) => 83,
             Self::InferArgOutsideCall(_) => 94,
+            Self::KindArgOutsideType(_) => 100,
             Self::AssocBindingNotOnTrait(_) => 89,
             Self::ShapeWithoutMode(_) => 84,
             Self::ProductReceiver(_) => 74,
@@ -473,6 +482,7 @@ impl TyLowerDiag<'_> {
             Self::FamilyNonPlainConstParam { .. } => 98,
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
+            Self::CompileTimeOnlyType { .. } => 99,
             Self::InvalidTypeArgKind { .. } => 1,
             Self::RecursiveType { .. } => 2,
             Self::GrowingRecursiveType(_) => 57,
@@ -867,6 +877,12 @@ pub enum BodyDiag<'db> {
     /// arguments of this call, as `S<{N - 5}>` does at `N = 2`. `fault` is the
     /// evaluation failure, reported at the constant.
     CallReturnTypeConstFault {
+        call: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
+    /// A constant or compile-time type expression in a callee's parameter type
+    /// fails to evaluate for the generic arguments of this call.
+    CallParamTypeConstFault {
         call: DynLazySpan<'db>,
         fault: Box<TyDiagCollection<'db>>,
     },
@@ -1665,7 +1681,7 @@ impl<'db> BodyDiag<'db> {
             Self::RuntimeParameterInConst { .. } => 158,
             Self::ConstDependencyMustBeKnown { .. } => 90,
             Self::ConstEvaluationFailed { .. } => 89,
-            Self::CallReturnTypeConstFault { .. } => 96,
+            Self::CallReturnTypeConstFault { .. } | Self::CallParamTypeConstFault { .. } => 96,
             Self::FieldTypeConstFault { .. } => 163,
             Self::WhereConstPredicateFailed(..) => 91,
             Self::GenericConstPredicateUnsupported(..) => 92,

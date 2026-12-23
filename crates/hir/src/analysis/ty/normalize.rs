@@ -140,6 +140,7 @@ struct TypeNormalizer<'db> {
     /// Whether a projection resolved through an impl whose definition
     /// diverges is marked so (see [`impl_assoc_ty_diverges`]).
     mark_divergent: bool,
+    folded: FxHashMap<TyId<'db>, TyId<'db>>,
     /// State for normalizing a single top-level projection inside
     /// [`normalize_projection`]. When `None`, each projection encountered
     /// calls [`normalize_projection`] as a Salsa query with a fresh budget.
@@ -196,6 +197,7 @@ impl<'db> TypeNormalizer<'db> {
             assumptions,
             resolve_impls,
             mark_divergent: true,
+            folded: FxHashMap::default(),
             state: None,
         }
     }
@@ -256,6 +258,7 @@ fn normalize_projection<'db>(
         assumptions: query.assumptions(db),
         resolve_impls: query.resolve_impls(db),
         mark_divergent: query.mark_divergent(db),
+        folded: FxHashMap::default(),
         state: Some(ProjectionState {
             budget: PROJECTION_DEPTH_LIMIT,
             work: 0,
@@ -485,6 +488,32 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
     }
 
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+        if let Some(state) = &self.state {
+            // Failure is sticky. The enclosing projection discards its result.
+            if state.work > PROJECTION_WORK_LIMIT {
+                return ty;
+            }
+            if matches!(ty.data(db), TyData::AssocTy(_) | TyData::ConstTy(_)) {
+                return self.fold_uncached(db, ty);
+            }
+        }
+        if let Some(&result) = self.folded.get(&ty) {
+            return result;
+        }
+        let result = self.fold_uncached(db, ty);
+        if self
+            .state
+            .as_ref()
+            .is_none_or(|s| s.work <= PROJECTION_WORK_LIMIT)
+        {
+            self.folded.insert(ty, result);
+        }
+        result
+    }
+}
+
+impl<'db> TypeNormalizer<'db> {
+    fn fold_uncached(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         match ty.data(self.db) {
             TyData::TyParam(p @ TyParam { owner, .. }) if p.is_trait_self() => {
                 if let Some(impl_) = owner.resolve_to::<ImplTrait>(self.db) {
@@ -544,6 +573,74 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                     )
                 })
             }
+            TyData::ConstTy(const_ty) if matches!(const_ty.data(db), ConstTyData::TyParam(..)) => {
+                let canon =
+                    super::ty_check::canonical_size_equality_const(db, self.scope, *const_ty);
+                TyId::const_ty(db, canon)
+            }
+            TyData::TypeEval(eval) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&ty| self.fold_ty(db, ty))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(ty) => TypeEvalArg::Type(self.fold_ty(db, *ty)),
+                                TypeEvalArg::Const(c) => {
+                                    let folded = self.fold_ty(db, TyId::const_ty(db, *c));
+                                    let c = match folded.data(db) {
+                                        TyData::ConstTy(c) => *c,
+                                        _ => ConstTyId::new(db, ConstTyData::Invalid(folded)),
+                                    };
+                                    TypeEvalArg::Const(c)
+                                }
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: self.fold_const_capture(db, capture),
+                    },
+                };
+                let folded_eval = TypeEvalId::new(db, data, kind);
+                if self.resolve_impls
+                    && let Some(reduced) =
+                        eval_type_eval(db, folded_eval, self.scope, self.assumptions)
+                {
+                    if let Some(state) = &mut self.state {
+                        state.work += 1;
+                        if state.work > PROJECTION_WORK_LIMIT || state.budget == 0 {
+                            return TyId::invalid(db, InvalidCause::TypeNormalizationLimit);
+                        }
+                        state.budget -= 1;
+                    }
+                    // Isolate structural memoization across budget reductions so an
+                    // outer sibling cannot bypass this frame's decremented budget.
+                    let outer = self
+                        .state
+                        .is_some()
+                        .then(|| std::mem::take(&mut self.folded));
+                    let result = self.fold_ty(db, reduced);
+                    if let Some(outer) = outer {
+                        self.folded = outer;
+                    }
+                    if let Some(state) = &mut self.state {
+                        state.budget += 1;
+                    }
+                    return result;
+                }
+                TyId::new(db, TyData::TypeEval(folded_eval))
+            }
             _ => ty.super_fold_with(db, self),
         }
     }
@@ -560,7 +657,13 @@ impl<'db> TypeNormalizer<'db> {
         limit: impl FnOnce() -> TyId<'db>,
     ) -> TyId<'db> {
         let outcome = if self.state.is_some() {
-            self.fold_projection_inner(db, ty)
+            // Structural folds are reusable only within one projection frame.
+            // Its fixed hits and maximum depth already include the first fold,
+            // and its budget is unchanged between siblings.
+            let outer = std::mem::take(&mut self.folded);
+            let outcome = self.fold_projection_inner(db, ty);
+            self.folded = outer;
+            outcome
         } else {
             // Normalization depends only on the originating ingot, not the
             // enclosing item or block scope.
@@ -735,7 +838,10 @@ impl<'db> TypeNormalizer<'db> {
                                     if folded_ty != ty {
                                         state.fixed.push((folded_ty, origin.is_some()));
                                     }
+                                    // Target folds predate the new fixed spellings.
+                                    self.folded.clear();
                                     let value = self.fold_ty(db, replacement);
+                                    self.folded.clear();
                                     let state = self.state.as_mut().unwrap();
                                     state.fixed.truncate(entry_depth);
                                     let hit = state.min_fixed_hit;
@@ -848,19 +954,280 @@ impl<'db> TypeNormalizer<'db> {
     }
 }
 
+/// Returns whether a type argument blocks evaluation of a neutral call.
+///
+/// Plain type inference variables (`?T`) are kept parametric in both argument lists
+/// so calls like `tree(?T, 0)` can reduce to `Leaf<?T>` and infer `?T` from the
+/// call argument, whereas unresolved const inference variables inside compound
+/// type arguments (such as `Pos<?N>`) must defer until `?N` is known so const
+/// assertions are not dropped prematurely.
+fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    // The projection flag also covers nested TypeEval nodes.
+    if ty.has_projection(db) {
+        return true;
+    }
+    if !ty.has_var(db) {
+        return false;
+    }
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        visited: FxHashSet<TyId<'db>>,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.found || !ty.has_var(self.db) || !self.visited.insert(ty) {
+                return;
+            }
+            walk_ty(self, ty);
+        }
+
+        fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if TyId::const_ty(self.db, *const_ty).has_var(self.db) {
+                self.found = true;
+            }
+        }
+    }
+    let mut finder = Finder {
+        db,
+        visited: FxHashSet::default(),
+        found: false,
+    };
+    finder.visit_ty(ty);
+    finder.found
+}
+
+/// Evaluates a stuck `TyData::TypeEval` node under `EvalProfile::PureType`
+/// once its control-flow inputs are concrete. Returns `None` if evaluation is
+/// still blocked on generic parameters or inference variables.
+#[salsa::tracked(returns(copy), cycle_initial = eval_type_eval_cycle_initial)]
+pub(crate) fn eval_type_eval<'db>(
+    db: &'db dyn HirAnalysisDb,
+    eval: super::ty_def::TypeEvalId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    use super::const_ty::{
+        ConstCaptureEnv, UnevaluatedConstPolicy, invalid_cause_from_eval_failure,
+    };
+    use super::ty_check::BodyOwner;
+    use super::ty_def::{TypeEvalArg, TypeEvalData};
+    use crate::analysis::semantic::{
+        ConstComputationId, ConstDesc, ConstEntry, ConstRepr, CtfeConfig, EffectProviderSubst,
+        EvalOutcome, GenericSubst, ImplEnv, SemConstValue, SemOrigin, SemanticInstanceKey,
+        VerifiedConstValueId, describe_const_computation, type_const,
+    };
+    use crate::analysis::ty::evidence::EvidenceList;
+    use crate::hir_def::{CallableDef, Partial};
+
+    match eval.data(db) {
+        TypeEvalData::Call {
+            callee,
+            generic_args,
+            args,
+        } => {
+            for &arg in generic_args {
+                if arg.has_invalid(db) {
+                    return Some(arg);
+                }
+                if blocks_type_eval(db, arg) {
+                    return None;
+                }
+            }
+            let CallableDef::Func(func) = *callee else {
+                return None;
+            };
+            let mut inputs = Vec::with_capacity(args.len());
+            for arg in args {
+                match arg {
+                    TypeEvalArg::Type(arg_ty) => {
+                        if arg_ty.has_invalid(db) {
+                            return Some(*arg_ty);
+                        }
+                        if blocks_type_eval(db, *arg_ty) {
+                            return None;
+                        }
+                        let sem_val = type_const(db, *arg_ty);
+                        let verified =
+                            VerifiedConstValueId::from_complete_execution(db, sem_val).ok()?;
+                        inputs.push(ConstDesc::value(db, verified, func.scope()));
+                    }
+                    TypeEvalArg::Const(const_ty) => {
+                        if TyId::const_ty(db, *const_ty).has_var(db) {
+                            return None;
+                        }
+                        let evaluated = const_ty.evaluate(db, None);
+                        match evaluated.data(db) {
+                            ConstTyData::Value(verified) => {
+                                inputs.push(ConstDesc::value(db, *verified, func.scope()));
+                            }
+                            ConstTyData::Invalid(invalid_ty) => return Some(*invalid_ty),
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            let owner = BodyOwner::Func(func, None);
+            let subst = GenericSubst::for_body_owner(db, owner, generic_args.clone());
+            let key = SemanticInstanceKey::of(
+                db,
+                owner,
+                subst,
+                EffectProviderSubst::empty(db),
+                ImplEnv::new(db, scope, assumptions, vec![]),
+                EvidenceList::none(db),
+            );
+            let expected_ty = TyId::type_of_kind(db, eval.kind(db).clone());
+            let request = ConstComputationId::new(
+                db,
+                ConstEntry::Resolved(key),
+                inputs,
+                expected_ty,
+                scope,
+                SemOrigin::Body(owner),
+            );
+            match describe_const_computation(db, request, CtfeConfig::default()) {
+                EvalOutcome::Ready(desc) => match desc.repr() {
+                    ConstRepr::Value(verified) => match verified.value().value(db) {
+                        SemConstValue::Type(result_ty) => Some(*result_ty),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                EvalOutcome::Blocked(_) => None,
+                EvalOutcome::Failed(failure) => Some(TyId::invalid(
+                    db,
+                    invalid_cause_from_eval_failure(db, owner, failure),
+                )),
+            }
+        }
+        TypeEvalData::Expr { body, capture } => {
+            let expected = TyId::type_of_kind(db, eval.kind(db).clone());
+            // Defaults retain their expression until their prefix is substituted.
+            // Use the same neutral as ordinary lowering when evaluation stalls.
+            let neutral_call = || {
+                let neutral =
+                    super::ty_lower::build_stuck_type_eval(db, *body, expected, capture.clone());
+                (neutral != TyId::new(db, TyData::TypeEval(eval))).then_some(neutral)
+            };
+            if let ConstCaptureEnv::Bound(subst) = capture
+                && subst.values().iter().any(|&arg| blocks_type_eval(db, arg))
+            {
+                return neutral_call();
+            }
+            let const_ty = ConstTyId::unevaluated(
+                db,
+                Partial::Present(*body),
+                Some(expected),
+                Some(expected),
+                capture.clone(),
+                UnevaluatedConstPolicy::Evaluate,
+            );
+            let evaluated = super::const_ty::evaluate_const_ty_with_assumptions(
+                db,
+                const_ty,
+                Some(expected),
+                assumptions,
+            )
+            .0;
+            match evaluated.data(db) {
+                ConstTyData::Value(verified) => match verified.value().value(db) {
+                    SemConstValue::Type(result_ty) => Some(*result_ty),
+                    _ => None,
+                },
+                ConstTyData::Invalid(invalid_ty) => Some(*invalid_ty),
+                _ => neutral_call(),
+            }
+        }
+    }
+}
+
+fn eval_type_eval_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: super::ty_def::TypeEvalId<'db>,
+    _: ScopeId<'db>,
+    _: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
     use common::indexmap::IndexMap;
 
-    use super::{normalize_from_assumptions, normalize_ty};
+    use super::{blocks_type_eval, normalize_from_assumptions, normalize_ty};
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_resolution::PredicateListId,
-        ty_def::{ShapeMode, TyId},
+        ty_def::{Kind, ShapeMode, TyId, TyVarSort},
+        unify::UnificationTable,
     };
     use crate::hir_def::{CallableDef, IdentId, ItemKind, ModeMarker};
     use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn shared_dag_inside_projection() {
+        use crate::analysis::ty::trait_def::AssocBinding;
+        use crate::analysis::ty::{adt_def::AdtRef, ty_def::InvalidCause};
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "projection.fe".into(),
+            "struct Node<A, B> { left: A, right: B }\ntrait Project { type Output\n type Other }",
+        );
+        let (module, _) = db.top_mod(file);
+        let node = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
+        let project = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Trait(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let leaf = TyId::u8(&db);
+        let inst = TraitInstId::new_simple(&db, project, vec![leaf]);
+        let output = IdentId::new(&db, "Output");
+        let other = IdentId::new(&db, "Other");
+        let projection = TyId::assoc_ty(&db, inst.trait_ref(&db), output);
+        let dag =
+            |depth, base| (0..depth).fold(base, |t, _| TyId::app(&db, TyId::app(&db, node, t), t));
+        for base in [leaf, TyId::assoc_ty(&db, inst.trait_ref(&db), other)] {
+            for depth in [8, 40] {
+                let bound = TraitInstId::new(
+                    &db,
+                    project,
+                    vec![leaf],
+                    [
+                        (AssocBinding::of(output), dag(depth, base)),
+                        (AssocBinding::of(other), leaf),
+                    ]
+                    .into_iter()
+                    .collect::<IndexMap<_, _>>(),
+                    ModeMarker::None,
+                );
+                let assumptions = PredicateListId::new(&db, vec![bound]);
+                let scope = module.scope();
+                let start = std::time::Instant::now();
+                let result = normalize_ty(&db, projection, scope, assumptions);
+                let elapsed = start.elapsed();
+                // Depth 8 also warms the test database before timing the large DAG.
+                if depth == 40 {
+                    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+                }
+                let expected = if depth == 8 {
+                    dag(depth, leaf)
+                } else {
+                    TyId::invalid(&db, InvalidCause::TypeNormalizationLimit)
+                };
+                assert_eq!(result, expected);
+            }
+        }
+    }
 
     /// An associated shape normalizes to its impl's value at the mode it is
     /// named at, `ref` and `mut` independently, and a nested family keeps its
@@ -1046,5 +1413,20 @@ impl Tr for B {
         let (top_mod, _) = db.top_mod(file);
         let diags = crate::test_db::format_diagnostics(&db, &db.run_on_top_mod(top_mod));
         assert_eq!(diags.matches("error[3-0058]").count(), 2, "{diags}");
+    }
+
+    #[test]
+    fn blocks_type_eval_memoizes_shared_type_dag_with_type_var() {
+        let db = HirAnalysisTestDb::default();
+        let mut table = UnificationTable::new(&db);
+        let var = table.new_var(TyVarSort::General, &Kind::Star);
+        let mut acc = var;
+        for _ in 0..40 {
+            acc = TyId::tuple_with_elems(&db, &[acc, acc]);
+        }
+        let start = std::time::Instant::now();
+        assert!(!blocks_type_eval(&db, acc));
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
     }
 }

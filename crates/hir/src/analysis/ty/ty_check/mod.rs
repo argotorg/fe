@@ -2,7 +2,10 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
+pub(crate) use const_requirements::{
+    canonical_size_equality_const, check_declared_type_requirements, constructed_type_is_valid,
+    instantiate_constructed_alias, written_type_bounds,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
@@ -1708,6 +1711,7 @@ fn typed_body_for_bodyless_func<'db>(
         covered_providers: FxHashSet::default(),
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
+        type_construct_lowerings: BTreeMap::new(),
         semantic_expr_lowering: BTreeMap::new(),
         record_init_lowering: SecondaryMap::new(),
         closure_infos: SecondaryMap::new(),
@@ -1851,7 +1855,7 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
                         | ConstTyData::Computation { .. }
                         | ConstTyData::UnEvaluated { .. }
                 ),
-                TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+                TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => true,
                 _ => false,
             };
             if !self.found {
@@ -1995,6 +1999,16 @@ impl<'db> TyChecker<'db> {
                         assumptions,
                     );
                     let span: DynLazySpan<'db> = ty_span.into();
+                    let shape = ty.runtime_shape(self.db, assumptions);
+                    if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+                        self.push_diag(TyDiagCollection::from(TyLowerDiag::CompileTimeOnlyType {
+                            shape,
+                            span,
+                            ty,
+                            position: "a contract `init` parameter",
+                        }));
+                        continue;
+                    }
                     let source = normalize_ty(
                         self.db,
                         lower_hir_ty_deferred(self.db, hir_ty, scope, assumptions),
@@ -2882,8 +2896,16 @@ impl<'db> TyChecker<'db> {
             equality.actual = equality.actual.fold_with(self.db, &mut prober);
             equality.expected = equality.expected.fold_with(self.db, &mut prober);
         }
+        let expected_had_type_eval = equality.expected.contains_type_eval(self.db);
         equality.actual = self.normalize_ty(equality.actual);
         equality.expected = self.normalize_ty(equality.expected);
+        if expected_had_type_eval {
+            self.report_instantiated_param_const_fault(
+                equality.expected,
+                TyId::invalid(self.db, InvalidCause::Other),
+                equality.span.clone(),
+            );
+        }
         match self.table.unify(equality.actual, equality.expected) {
             Ok(()) => true,
             Err(UnificationError::TypeMismatch) => !self.retain_or_report_mismatch(equality),
@@ -4698,9 +4720,13 @@ impl<'db> TyChecker<'db> {
         let mut requirements = PathRequirements::default();
         let mut observe_segment =
             |segment: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
+                // The stripped constructor head has no operands yet. Its bounds
+                // and expansion are checked with the actual arguments in CTFE.
+                let constructor = !resolve_tail_as_value && segment == path;
                 // An alias named without all its arguments infers the rest, as a
                 // generic type named without its arguments does.
-                if let PathRes::TyAlias(alias, ty, args) = reso
+                if !constructor
+                    && let PathRes::TyAlias(alias, ty, args) = reso
                     && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
                 {
                     let given = lower_generic_arg_list(
@@ -4719,7 +4745,9 @@ impl<'db> TyChecker<'db> {
                         })
                     });
                 }
-                requirements.add(db, segment, reso, || segment != path);
+                if !constructor {
+                    requirements.add(db, segment, reso, || segment != path);
+                }
                 if invisible.is_some() {
                     return;
                 }
@@ -4788,6 +4816,9 @@ impl<'db> TyChecker<'db> {
             .extend(lowering_cx.take_formed_types());
         self.env
             .register_path_requirements(site_node, site, requirements);
+        if !resolve_tail_as_value {
+            return Ok(res);
+        }
         Ok(match res {
             // The receiver of a trait constant is the trait's `Self`, so it is
             // applied only as far as that `Self` is. A container-kinded trait
@@ -5226,6 +5257,7 @@ mod typed_body_tables {
         pub(super) covered_providers: FxHashSet<ExprId>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
+        pub(super) type_construct_lowerings: BTreeMap<ExprId, TypeConstructLowering<'db>>,
         pub(super) semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
         pub(super) closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
@@ -5381,7 +5413,33 @@ fn call_like_expr_args(expr: &Expr<'_>, value_call: bool) -> Option<Vec<ExprId>>
 pub enum ValuePathRef<'db> {
     UnitVariant(ResolvedVariant<'db>),
     TypeConst(TyId<'db>),
+    /// A static compile-time `Type` value (e.g., `u256`, `Leaf<u256>`, `T`).
+    TypeValue(TyId<'db>),
     FunctionItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+pub enum TypeConstructArg<'db> {
+    Static(TyId<'db>),
+    Local(LocalBinding<'db>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TypeConstructor<'db> {
+    Base(TyId<'db>),
+    Alias(crate::analysis::ty::ty_lower::TyAlias<'db>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+pub enum TypeConstructLowering<'db> {
+    Apply {
+        base: TypeConstructor<'db>,
+        args: Vec<TypeConstructArg<'db>>,
+    },
+    Tuple,
+    Array {
+        len: TypeConstructArg<'db>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -5486,8 +5544,68 @@ impl<'db> TyVisitable<'db> for ValuePathRef<'db> {
     {
         match self {
             Self::UnitVariant(variant) => variant.ty.visit_with(visitor),
-            Self::TypeConst(ty) => ty.visit_with(visitor),
+            Self::TypeConst(ty) | Self::TypeValue(ty) => ty.visit_with(visitor),
             Self::FunctionItem => {}
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for TypeConstructLowering<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
+    {
+        match self {
+            Self::Apply { base, args } => {
+                if let TypeConstructor::Base(ty) = base {
+                    ty.visit_with(visitor);
+                }
+                for arg in args {
+                    if let TypeConstructArg::Static(ty) = arg {
+                        ty.visit_with(visitor);
+                    }
+                }
+            }
+            Self::Tuple => {}
+            Self::Array { len } => {
+                if let TypeConstructArg::Static(ty) = len {
+                    ty.visit_with(visitor);
+                }
+            }
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for TypeConstructLowering<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: crate::analysis::ty::fold::TyFolder<'db>,
+    {
+        match self {
+            Self::Apply { base, args } => Self::Apply {
+                base: match base {
+                    TypeConstructor::Base(ty) => TypeConstructor::Base(ty.fold_with(db, folder)),
+                    alias => alias,
+                },
+                args: args
+                    .into_iter()
+                    .map(|arg| match arg {
+                        TypeConstructArg::Static(ty) => {
+                            TypeConstructArg::Static(ty.fold_with(db, folder))
+                        }
+                        TypeConstructArg::Local(binding) => TypeConstructArg::Local(binding),
+                    })
+                    .collect(),
+            },
+            Self::Tuple => Self::Tuple,
+            Self::Array { len } => Self::Array {
+                len: match len {
+                    TypeConstructArg::Static(ty) => {
+                        TypeConstructArg::Static(ty.fold_with(db, folder))
+                    }
+                    TypeConstructArg::Local(binding) => TypeConstructArg::Local(binding),
+                },
+            },
         }
     }
 }
@@ -5510,6 +5628,7 @@ impl<'db> TyFoldable<'db> for ValuePathRef<'db> {
             // Folding it here would retain only the actual value and erase
             // which formal const parameter the expression referenced.
             Self::TypeConst(ty) => Self::TypeConst(ty),
+            Self::TypeValue(ty) => Self::TypeValue(ty.fold_with(db, folder)),
             Self::FunctionItem => Self::FunctionItem,
         }
     }
@@ -5625,6 +5744,9 @@ impl<'db> TypedBody<'db> {
         for value_path in self.tables.value_path_refs.values().flatten() {
             value_path.visit_with(visitor);
         }
+        for lowering in self.tables.type_construct_lowerings.values() {
+            lowering.visit_with(visitor);
+        }
         for lowering in self.tables.semantic_expr_lowering.values() {
             lowering.visit_with(visitor);
         }
@@ -5692,6 +5814,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .values_mut()
             .flatten()
             .for_each(|path| *path = (*path).fold_with(db, folder));
+        this.type_construct_lowerings
+            .values_mut()
+            .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
         this.semantic_expr_lowering
             .values_mut()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
@@ -6176,6 +6301,10 @@ impl<'db> TypedBody<'db> {
 
     pub fn value_path_ref(&self, expr: ExprId) -> Option<ValuePathRef<'db>> {
         self.tables.value_path_refs[expr]
+    }
+
+    pub fn type_construct_lowering(&self, expr: ExprId) -> Option<&TypeConstructLowering<'db>> {
+        self.tables.type_construct_lowerings.get(&expr)
     }
 
     pub fn expr_code_region_ref(
@@ -7784,6 +7913,7 @@ impl<'db> TypedBody<'db> {
             covered_providers: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
+            type_construct_lowerings: BTreeMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),

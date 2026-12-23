@@ -289,6 +289,59 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
             {
                 self.normalize_trait_consts(ty)
             }
+            TyData::ConstTy(const_ty) if matches!(const_ty.data(db), ConstTyData::TyParam(..)) => {
+                let canon = crate::analysis::ty::ty_check::canonical_size_equality_const(
+                    db, self.scope, *const_ty,
+                );
+                TyId::const_ty(db, canon)
+            }
+            TyData::TypeEval(eval) => {
+                use crate::analysis::ty::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&ty| self.fold_ty(db, ty))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(ty) => TypeEvalArg::Type(self.fold_ty(db, *ty)),
+                                TypeEvalArg::Const(c) => {
+                                    let folded = self.fold_ty(db, TyId::const_ty(db, *c));
+                                    let c = match folded.data(db) {
+                                        TyData::ConstTy(c) => *c,
+                                        _ => ConstTyId::new(db, ConstTyData::Invalid(folded)),
+                                    };
+                                    TypeEvalArg::Const(c)
+                                }
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: self.fold_const_capture(db, capture),
+                    },
+                };
+                let folded_eval = TypeEvalId::new(db, data, kind);
+                if self.resolve_impls
+                    && let Some(reduced) = crate::analysis::ty::normalize::eval_type_eval(
+                        db,
+                        folded_eval,
+                        self.scope,
+                        self.assumptions,
+                    )
+                {
+                    return self.fold_ty(db, reduced);
+                }
+                TyId::new(db, TyData::TypeEval(folded_eval))
+            }
             _ => ty.super_fold_with(db, self),
         }
     }
@@ -1869,7 +1922,7 @@ impl<'db> TraitResolutionContext<'db> {
                 || ty.has_var(self.db)
                 || matches!(
                     ty.data(self.db),
-                    TyData::AssocTy(_) | TyData::QualifiedTy(_)
+                    TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
                 )
         })
     }
@@ -4609,6 +4662,34 @@ pub(crate) fn ty_depth_impl<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> u
             let lhs_depth = ty_depth_impl(db, *lhs);
             let rhs_depth = ty_depth_impl(db, *rhs);
             std::cmp::max(lhs_depth, rhs_depth) + 1
+        }
+        TyData::TypeEval(eval) => {
+            let max_child = match eval.data(db) {
+                crate::analysis::ty::ty_def::TypeEvalData::Call {
+                    generic_args, args, ..
+                } => generic_args
+                    .iter()
+                    .copied()
+                    .chain(args.iter().map(|arg| match arg {
+                        crate::analysis::ty::ty_def::TypeEvalArg::Type(t) => *t,
+                        crate::analysis::ty::ty_def::TypeEvalArg::Const(c) => c.ty(db),
+                    }))
+                    .map(|arg| ty_depth_impl(db, arg))
+                    .max()
+                    .unwrap_or(0),
+                crate::analysis::ty::ty_def::TypeEvalData::Expr { capture, .. } => capture
+                    .complete(db)
+                    .map(|s| {
+                        s.values()
+                            .iter()
+                            .copied()
+                            .map(|arg| ty_depth_impl(db, arg))
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0),
+            };
+            max_child + 1
         }
     }
 }

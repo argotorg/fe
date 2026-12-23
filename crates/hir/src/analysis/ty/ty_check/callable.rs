@@ -860,11 +860,12 @@ impl<'db> Callable<'db> {
             let expected_hint = self
                 .compile_time_string_literal_arg_expected(tc, hir_arg.expr, param_ty)
                 .or_else(|| {
-                    matches!(
+                    let norm_param = tc.normalize_ty(param_ty);
+                    (matches!(
                         self.callable_def,
                         CallableDef::VariantCtor(_) | CallableDef::StructCtor(_)
-                    )
-                    .then(|| tc.normalize_ty(param_ty))
+                    ) || norm_param.is_type_val(db).is_some())
+                    .then_some(norm_param)
                 });
             if !already_typed
                 && matches!(
@@ -933,8 +934,17 @@ impl<'db> Callable<'db> {
 
             // A concrete caller knows a shape the callee names opaquely:
             // `take<Pair>(p.at())` passes `Pair`'s step.
+            let had_type_eval = param.shape.erased_ty(db).contains_type_eval(db);
             let shape = param.shape.map_tys(db, &mut |ty| tc.normalize_ty(ty));
             let expected = tc.normalize_ty(shape.erased_ty(db));
+            if expected.has_invalid(db) && had_type_eval {
+                let norm_ret = tc.normalize_ty(self.ret_ty(db));
+                tc.report_instantiated_param_const_fault(
+                    expected,
+                    norm_ret,
+                    given.expr_span.clone(),
+                );
+            }
             let mut actual = given.expr_prop.ty;
 
             let is_receiver = has_receiver && i == 0;

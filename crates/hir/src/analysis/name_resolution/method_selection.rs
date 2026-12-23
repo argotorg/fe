@@ -358,22 +358,46 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                 // `*`-kind receivers need a fully applied self type before
                 // bound unification, otherwise abstract constructors can never
                 // match the concrete receiver term.
-                let self_ty = if receiver.is_star_kind(self.db) {
-                    cx.materialize_to_term(pred.self_ty(self.db))
+                let norm_pred = if pred.self_ty(self.db).has_projection(self.db) {
+                    let norm_args: Vec<_> = pred
+                        .args(self.db)
+                        .iter()
+                        .map(|&arg| {
+                            crate::analysis::ty::normalize::normalize_ty(
+                                self.db,
+                                arg,
+                                self.scope,
+                                self.assumptions,
+                            )
+                        })
+                        .collect();
+                    TraitInstId::new(
+                        self.db,
+                        pred.def(self.db),
+                        norm_args,
+                        pred.assoc_type_bindings(self.db).clone(),
+                        pred.mode(self.db),
+                    )
                 } else {
-                    cx.materialize(pred.self_ty(self.db))
+                    pred
+                };
+                let pred_self = norm_pred.self_ty(self.db);
+                let self_ty = if receiver.is_star_kind(self.db) {
+                    cx.materialize_to_term(pred_self)
+                } else {
+                    cx.materialize(pred_self)
                 };
 
                 if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok() {
                     let norm_pred = normalize_from_assumptions(
                         self.db,
-                        pred,
+                        norm_pred,
                         self.scope,
                         norm_assumptions,
                     );
                     self.insert_assumption_trait_method_cand(norm_pred);
-                    for super_trait in pred.def(self.db).super_traits(self.db) {
-                        let super_trait = super_trait.instantiate(self.db, pred.args(self.db));
+                    for super_trait in norm_pred.def(self.db).super_traits(self.db) {
+                        let super_trait = super_trait.instantiate(self.db, norm_pred.args(self.db));
                         let super_trait = normalize_from_assumptions(
                             self.db,
                             super_trait,

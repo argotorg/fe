@@ -4958,7 +4958,8 @@ impl<'db> ImplTrait<'db> {
             | TyBase::Func(_)
             | TyBase::Closure(_)
             | TyBase::Shape(_)
-            | TyBase::TraitFamily(_) => false,
+            | TyBase::TraitFamily(_)
+            | TyBase::TypeVal(_) => false,
         })
     }
 
@@ -6350,6 +6351,19 @@ impl<'db> FieldView<'db> {
                     span: span.clone(),
                     ty,
                     mode: "a field",
+                }
+                .into(),
+            );
+            return out;
+        }
+        let shape = ty.runtime_shape(db, constraints_for(db, owner_item));
+        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+            out.push(
+                TyLowerDiag::CompileTimeOnlyType {
+                    shape,
+                    span: span.clone(),
+                    ty,
+                    position: "a field",
                 }
                 .into(),
             );

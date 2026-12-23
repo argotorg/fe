@@ -294,7 +294,8 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             | SExpr::IsEnumVariant { .. }
                             | SExpr::ExtractEnumField { .. }
                             | SExpr::CodeRegionOffset { .. }
-                            | SExpr::CodeRegionLen { .. } => {}
+                            | SExpr::CodeRegionLen { .. }
+                            | SExpr::ConstructType { .. } => {}
                         }
                         if let SExpr::ReadPlace { place } = expr
                             && self.normalized_local_ty(*dst).as_view(self.db).is_some()
@@ -862,6 +863,18 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             SExpr::Const(value) => {
                 self.normalize_constant(block, origin, dst, dst_ty, value.clone())?
             }
+            SExpr::ConstructType { op, args } => {
+                let normalized_args = args
+                    .iter()
+                    .copied()
+                    .map(|arg| self.read_scalar_operand(block, origin, arg, None))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_boxed_slice();
+                NExpr::ConstructType {
+                    op: op.clone(),
+                    args: normalized_args,
+                }
+            }
             SExpr::Unary { op, value } => NExpr::Unary {
                 op: *op,
                 value: self.read_scalar_operand(block, origin, *value, None)?,
@@ -1253,7 +1266,10 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             SemConstValue::Enum {
                 variant, fields, ..
             } => (Some(*variant), fields),
-            SemConstValue::Scalar { .. } | SemConstValue::Unit | SemConstValue::Description(..) => {
+            SemConstValue::Scalar { .. }
+            | SemConstValue::Unit
+            | SemConstValue::Type(_)
+            | SemConstValue::Description(..) => {
                 return Err(NormalizeError::UnresolvedCapabilityConst(ty));
             }
         };
