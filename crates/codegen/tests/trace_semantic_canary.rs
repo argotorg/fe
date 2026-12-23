@@ -24,6 +24,7 @@ fn snapshot(source: &str, file_url: &Url, opt_level: OptLevel) -> TraceSnapshot 
             source_text: source,
             opt_level,
             contract: None,
+            trailers: &Default::default(),
         },
     )
     .expect("semantic canary should compile");

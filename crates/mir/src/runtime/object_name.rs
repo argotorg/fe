@@ -161,7 +161,24 @@ pub struct IngotContract<'db> {
     pub(crate) id: ObjectId<'db>,
 }
 
+/// A contract, as the key of what belongs to it in every package: a
+/// `contract` item, or the manual roots of one module.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct ContractKey<'db>(ObjectId<'db>);
+
+impl<'db> ContractKey<'db> {
+    /// The key of the contract the object `id` is built from, if any.
+    pub(crate) fn of_object(id: &ObjectId<'db>) -> Option<Self> {
+        matches!(id, ObjectId::Contract(_) | ObjectId::ManualContract { .. })
+            .then(|| Self(id.clone()))
+    }
+}
+
 impl<'db> IngotContract<'db> {
+    pub fn key(&self) -> ContractKey<'db> {
+        ContractKey(self.id.clone())
+    }
+
     /// The `contract` item, or `None` for a contract made of manual roots.
     pub fn contract(&self) -> Option<Contract<'db>> {
         match self.id {

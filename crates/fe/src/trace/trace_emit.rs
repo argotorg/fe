@@ -174,6 +174,7 @@ fn emit_standalone_trace_bundle(
             source_text: &content,
             opt_level,
             contract: None,
+            trailers: &crate::build::metadata_trailers(&db, top_mod.ingot(&db), opt_level).trailers,
         },
     )
     .map_err(|err| trace_facts_error(&db, top_mod.ingot(&db), input_path.as_str(), &err))?;
@@ -235,7 +236,8 @@ fn emit_ingot_trace_bundle(
         canonical.as_str(),
     )?;
     ensure_dependencies_compile(&db, &ingot_url, canonical.as_str())?;
-    let facts = codegen::trace::emit_observable_ingot_trace_facts(&db, ingot, opt_level)
+    let trailers = crate::build::metadata_trailers(&db, ingot, opt_level).trailers;
+    let facts = codegen::trace::emit_observable_ingot_trace_facts(&db, ingot, opt_level, &trailers)
         .map_err(|err| trace_facts_error(&db, ingot, canonical.as_str(), &err))?;
     let metadata = trace_facts::TraceMetadata::compiler_emitted(
         super::compiler_commit(),

@@ -8,6 +8,9 @@ use contract_harness::{Address, ExecutionOptions, RuntimeInstance, U256};
 use tempfile::tempdir;
 use tiny_keccak::{Hasher, Keccak};
 
+/// The CBOR metadata hash at the end of runtime code, with its length.
+const METADATA_TRAILER_LEN: usize = 51;
+
 fn keccak256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Keccak::v256();
     hasher.update(bytes);
@@ -108,16 +111,20 @@ fn embedded_child_matches_standalone_artifact() {
         }
         let lib_path = test_package.path().join("src/lib.fe");
         let mut lib = fs::read_to_string(&lib_path).unwrap();
+        // The test changes the ingot's sources, and so the metadata hash that
+        // ends Child's code, so it compares the code before that hash.
+        let child_code = &child_init[..child_init.len() - METADATA_TRAILER_LEN];
         lib.push_str(&format!(r#"
 use std::evm::{{Contract, Evm, RawOps}}
 #[test]
 fn embedded_child_matches_build() uses (evm: mut Evm) {{
-    var buffer = core::ptr::MemBuffer::new(child::Child::init_code_len().downcast_unchecked())
-    evm.codecopy(dest: mut buffer, dest_offset: 0, src_offset: child::Child::init_code_offset(), len: child::Child::init_code_len())
+    let len = child::Child::init_code_len() - {METADATA_TRAILER_LEN}
+    var buffer = core::ptr::MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(dest: mut buffer, dest_offset: 0, src_offset: child::Child::init_code_offset(), len)
     assert(std::evm::keccak256(buffer.span()) == 0x{})
     assert(shared::mix(7, 0) == 7)
 }}
-"#, hex::encode(keccak256(&child_init))));
+"#, hex::encode(keccak256(child_code))));
         fs::write(&lib_path, lib).unwrap();
         let tests = Command::new(env!("CARGO_BIN_EXE_fe"))
             .args(["test", "-O", opt_level])

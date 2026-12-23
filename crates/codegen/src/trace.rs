@@ -38,6 +38,8 @@ pub struct ObservableModuleTraceInput<'a> {
     pub source_text: &'a str,
     pub opt_level: OptLevel,
     pub contract: Option<&'a str>,
+    /// Appended to contracts' runtime code, as in the build.
+    pub trailers: &'a crate::RuntimeTrailers<'a>,
 }
 
 pub fn emit_observable_module_trace_facts(
@@ -55,6 +57,7 @@ pub fn emit_observable_module_trace_facts(
         input.source_display_name,
         input.source_text,
         input.opt_level,
+        input.trailers,
     )
 }
 
@@ -67,6 +70,7 @@ pub fn emit_observable_ingot_trace_facts(
     db: &DriverDataBase,
     ingot: common::ingot::Ingot<'_>,
     opt_level: OptLevel,
+    trailers: &crate::RuntimeTrailers,
 ) -> Result<Vec<TraceFact>, crate::LowerError> {
     let mut facts = Vec::new();
     let mut seen = BTreeSet::new();
@@ -96,6 +100,7 @@ pub fn emit_observable_ingot_trace_facts(
             display_name,
             source_text,
             opt_level,
+            trailers,
         )?;
         traced_any_module = true;
         for fact in module_facts {
@@ -124,6 +129,7 @@ fn emit_observable_package_trace_facts(
     source_display_name: impl Into<String>,
     source_text: &str,
     opt_level: OptLevel,
+    trailers: &crate::RuntimeTrailers,
 ) -> Result<Vec<TraceFact>, crate::LowerError> {
     let mut facts = mir::trace::emit_mir_facts(db, package);
     let source_file = trace_source_file_key(input_owner_key);
@@ -142,6 +148,7 @@ fn emit_observable_package_trace_facts(
         &package,
         opt_level,
         &sonatina_owner,
+        trailers,
     )?;
     for (contract_name, traced) in traced {
         let crate::sonatina::TracedContractBytecode {

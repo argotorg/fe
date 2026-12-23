@@ -13,7 +13,7 @@ impl SonatinaContractBytecode {
     /// observability:
     ///
     /// ```text
-    /// runtime: 1203 bytes (1171 code, 32 data, 0 embedded)
+    /// runtime: 1254 bytes (1171 code, 32 data, 0 embedded, 51 trailer)
     ///      840 contract_runtime_root_Counter
     ///      331 increment
     /// ```
