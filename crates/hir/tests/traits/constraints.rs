@@ -2619,3 +2619,130 @@ fn check_deep<U, T: Root<U>>(_ u: U) -> u8 {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn permutation_cutoff_preserves_unused_equality_exits() {
+    for bindings in ["", ", S = Self, Turn = Self, End = Self"] {
+        let root = bindings.replace("Self", "T");
+        let src = format!(
+            r#"
+trait Marker {{ fn mark(self) -> u8 }}
+trait Sub {{ type Elem: Marker }}
+trait R<A, B, C, D, E> {{
+    type S: R<B, A, C, D, E{bindings}>
+    type Turn: R<C, D, E, A, B{bindings}>
+    type End: R<A, E, C, D, B{bindings}>
+    type Out: Sub<Elem = (A, B, C, D, E)>
+}}
+fn check<A, B, C, D, E, T: R<A, B, C, D, E{root}>>(_ x: (C, D, E, B, A)) -> u8 {{
+    x.mark()
+}}
+"#
+        );
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("unused_exit.fe".into(), &src);
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+}
+
+#[test]
+fn distinct_swaps_bound_permutation_expansion() {
+    for bindings in [
+        "",
+        ", S1 = Self, S2 = Self, S3 = Self, S4 = Self, S5 = Self, S6 = Self, S7 = Self",
+    ] {
+        let root = bindings.replace("Self", "T");
+        let src = format!(
+            r#"
+trait Marker {{}}
+trait Sub {{ type Elem: Marker }}
+trait R<A, B, C, D, E, F, G, H> {{
+    type S1: R<B, A, C, D, E, F, G, H{bindings}>
+    type S2: R<C, B, A, D, E, F, G, H{bindings}>
+    type S3: R<D, B, C, A, E, F, G, H{bindings}>
+    type S4: R<E, B, C, D, A, F, G, H{bindings}>
+    type S5: R<F, B, C, D, E, A, G, H{bindings}>
+    type S6: R<G, B, C, D, E, F, A, H{bindings}>
+    type S7: R<H, B, C, D, E, F, G, A{bindings}>
+    type Out: Sub<Elem = (A, B, C, D, E, F, G, H)>
+}}
+fn check<A, B, C, D, E, F, G, H, T: R<A, B, C, D, E, F, G, H{root}>>() {{}}
+"#
+        );
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("distinct_swaps.fe".into(), &src);
+        let (top_mod, _) = db.top_mod(file);
+        let check = top_mod.all_funcs(&db)[0];
+        let env = param_env(&db, ItemKind::Func(check));
+        assert!(env.list(&db).len() < 512, "{bindings}");
+        let predicates = env.list(&db);
+        let root_args = predicates
+            .iter()
+            .find(|p| p.def(&db).name(&db).unwrap().data(&db) == "R")
+            .unwrap()
+            .args(&db)[1..]
+            .to_vec();
+        let swapped_first_two = [
+            root_args[1],
+            root_args[0],
+            root_args[2],
+            root_args[3],
+            root_args[4],
+            root_args[5],
+            root_args[6],
+            root_args[7],
+        ];
+        let mut r_count = 0usize;
+        let mut saw_swapped_first_two = false;
+        for pred in predicates
+            .iter()
+            .filter(|p| p.def(&db).name(&db).unwrap().data(&db) == "R")
+        {
+            r_count += 1;
+            let r_args = &pred.args(&db)[1..];
+            saw_swapped_first_two |= r_args == swapped_first_two.as_slice();
+            assert!(
+                predicates.iter().any(|p| {
+                    p.def(&db).name(&db).unwrap().data(&db) == "Marker"
+                        && p.self_ty(&db).is_tuple(&db)
+                        && p.self_ty(&db).decompose_ty_app(&db).1 == r_args
+                }),
+                "missing Marker for {pred:?} with bindings {bindings}"
+            );
+        }
+        assert!(r_count > 1, "expected derived permutations: {bindings}");
+        assert!(
+            saw_swapped_first_two,
+            "missing S1 swapped tuple Marker: {bindings}"
+        );
+        db.assert_no_diags(top_mod);
+    }
+}
+
+#[test]
+fn ancestor_receiver_guarantees_shape_access() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "ancestor_shape.fe".into(),
+        r#"
+trait Base { shape Step }
+trait R {
+    type Value: Base
+    fn get(self) -> Self::Value::Step<ref>
+}
+trait Mid { type Out: R }
+trait Outer { type Inner: Mid }
+trait Returns: Base { fn at(self) -> Self::Step<ref> }
+struct Wrap<T: Outer> { value: T::Inner::Out }
+impl<T: Outer> Base for Wrap<T> {
+    shape Step = T::Inner::Out::Value::Step
+}
+impl<T: Outer> Returns for Wrap<T> {
+    fn at(self) -> Self::Step<ref> { self.value.get() }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}

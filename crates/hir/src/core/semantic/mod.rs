@@ -5577,20 +5577,25 @@ pub(crate) fn has_access_in_every_impl<'db>(
             }
 
             // Pure bounds on nested projections are omitted from the environment.
-            // Instantiate only the receiver's declared bounds and their supertraits.
-            let TyData::AssocTy(receiver) = assoc.trait_.self_ty(db).data(db) else {
-                return false;
-            };
-            let owner = receiver.trait_.def(db);
-            assoc_type_implied_supertrait_bounds(db, owner, receiver.name)
-                .list(db)
-                .iter()
-                .map(|&bound| {
+            // Any ancestor can return the target through its associated types.
+            // Walk the original, finite projection chain, normalizing only bounds.
+            let mut subject = assoc.trait_.self_ty(db);
+            let mut checked: FxHashSet<_> = assumptions.list(db).iter().copied().collect();
+            while let TyData::AssocTy(receiver) = subject.data(db) {
+                let owner = receiver.trait_.def(db);
+                for &bound in
+                    assoc_type_implied_supertrait_bounds(db, owner, receiver.name).list(db)
+                {
                     let bound =
                         Binder::bind(owner.into(), bound).instantiate(db, receiver.trait_.args(db));
-                    normalize_from_assumptions(db, bound, owner.scope(), assumptions)
-                })
-                .any(returns_target)
+                    let bound = normalize_from_assumptions(db, bound, owner.scope(), assumptions);
+                    if checked.insert(bound) && returns_target(bound) {
+                        return true;
+                    }
+                }
+                subject = receiver.trait_.self_ty(db);
+            }
+            false
         }
     }
 }

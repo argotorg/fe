@@ -1754,7 +1754,9 @@ impl<'db> PredicateListId<'db> {
                 );
                 // Member lookup follows only supertraits. The worklist bounds cycles
                 // while preserving finite repeated projections in arguments.
-                work.derive(db, idx, inst);
+                if work.allows_edge(db, idx, inst) {
+                    work.derive(db, idx, inst, None);
+                }
             }
         }
 
@@ -1835,7 +1837,9 @@ impl<'db> PredicateListId<'db> {
                     continue;
                 };
 
-                work.derive(db, idx, inst);
+                if work.allows_edge(db, idx, inst) {
+                    work.derive(db, idx, inst, None);
+                }
             }
 
             // 2. Collect depth-1 associated type bounds (when `pred`'s subject
@@ -1850,6 +1854,7 @@ impl<'db> PredicateListId<'db> {
             // Only share deeper equality searches. Roots need their own depth-1
             // bounds and explicit bindings can change the projected subject.
             if subject_is_assoc_ty
+                && !work.direct_exits_only[idx]
                 && pred.assoc_type_bindings(db).is_empty()
                 && !*self_dependencies
                     .entry(hir_trait)
@@ -1860,7 +1865,7 @@ impl<'db> PredicateListId<'db> {
                     pred,
                     &mut seen_self_independent_traits,
                     |bound| {
-                        work.derive(db, idx, bound);
+                        work.derive(db, idx, bound, None);
                     },
                 );
                 continue;
@@ -1887,6 +1892,9 @@ impl<'db> PredicateListId<'db> {
                 let assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_ty_name);
 
                 for bound in assoc_ty.assoc_type_bounds(db, trait_type) {
+                    if !work.allows_edge(db, idx, bound) {
+                        continue;
+                    }
                     if (exit_only || (subject_is_assoc_ty && !explicitly_bound))
                         && bound.assoc_type_bindings(db).is_empty()
                     {
@@ -1920,7 +1928,7 @@ impl<'db> PredicateListId<'db> {
                     if predicate_is_concrete(db, trait_inst) {
                         continue;
                     }
-                    work.derive(db, idx, trait_inst);
+                    work.derive(db, idx, trait_inst, Some(bound));
                 }
             }
         }
@@ -1934,9 +1942,12 @@ impl<'db> PredicateListId<'db> {
 struct PredicateWorklist<'db> {
     predicates: IndexSet<TraitInstId<'db>>,
     parents: Vec<Option<usize>>,
+    incoming: Vec<Option<TraitInstId<'db>>>,
     embed_depth: Vec<u8>,
     path_depth: Vec<u8>,
     expanded: Vec<bool>,
+    direct_exits_only: Vec<bool>,
+    pending_direct: Vec<usize>,
     pending_zero: Vec<usize>,
     pending_one: Vec<usize>,
     pending_exits: Vec<usize>,
@@ -1950,9 +1961,12 @@ impl<'db> PredicateWorklist<'db> {
         let n = predicates.len();
         Self {
             parents: vec![None; n],
+            incoming: vec![None; n],
             embed_depth: vec![0; n],
             path_depth: vec![0; n],
             expanded: vec![false; n],
+            direct_exits_only: vec![false; n],
+            pending_direct: Vec::new(),
             pending_zero: (0..n).collect(),
             pending_one: Vec::new(),
             pending_exits: Vec::new(),
@@ -1971,7 +1985,8 @@ impl<'db> PredicateWorklist<'db> {
                 .or_else(|| match expansion {
                     Expansion::SupertraitsOnly => None,
                     Expansion::AllBounds => self.pending_exits.pop(),
-                })?;
+                })
+                .or_else(|| self.pending_direct.pop())?;
             // A promotion to depth zero leaves a stale entry at depth one.
             if !self.expanded[idx] {
                 self.expanded[idx] = true;
@@ -1980,18 +1995,34 @@ impl<'db> PredicateWorklist<'db> {
         }
     }
 
-    fn derive(&mut self, db: &'db dyn HirAnalysisDb, parent: usize, inst: TraitInstId<'db>) {
+    fn allows_edge(&self, db: &'db dyn HirAnalysisDb, idx: usize, edge: TraitInstId<'db>) -> bool {
+        !self.direct_exits_only[idx]
+            || (edge.def(db) != self.predicates[idx].def(db)
+                && !edge.assoc_type_bindings(db).is_empty())
+    }
+
+    fn derive(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        parent: usize,
+        inst: TraitInstId<'db>,
+        incoming: Option<TraitInstId<'db>>,
+    ) {
         let (derived, inserted) = self.predicates.insert_full(inst);
         // Path depth never decreases along edges, so expanded depths are final.
         // Only expanded nodes are parents, making reparenting cycle-free.
         if !inserted && self.expanded[derived] {
             return;
         }
+        // A normalized predicate can hide the projection that produced it.
+        // Compare the original declarations along this derivation path.
+        let mut repeated = incoming.is_none();
         let mut permutation = false;
         let mut embed_depth = 0u8;
         let mut next = Some(parent);
         while let Some(idx) = next {
             next = self.parents[idx];
+            repeated |= self.incoming[idx] == incoming;
             let anc = self.predicates[idx];
             if anc.def(db) != inst.def(db) {
                 continue;
@@ -2048,24 +2079,38 @@ impl<'db> PredicateWorklist<'db> {
             _ => None,
         };
         if inserted {
-            let stop = permutation && self.permutations.exhausted(inst.def(db), inst.args(db));
+            let stop = permutation
+                && self
+                    .permutations
+                    .exhausted(db, inst.def(db), inst.args(db), repeated);
             self.parents.push(Some(parent));
+            self.incoming.push(incoming);
             self.embed_depth.push(embed_depth);
-            self.path_depth
-                .push(if stop { u8::MAX } else { path_depth });
+            self.path_depth.push(path_depth);
+            self.direct_exits_only.push(stop);
             self.expanded.push(false);
-            // Keep the direct predicate even when we stop deriving its children.
+            // Defer direct equalities until normal paths have had a chance
+            // to promote this predicate. Their consequences inherit its depth.
             if stop {
+                if queue_tier.is_some() {
+                    self.pending_direct.push(derived);
+                }
                 return;
             }
-        } else if path_depth < self.path_depth[derived] {
-            if self.path_depth[derived] == u8::MAX && queue_tier.is_none() {
+        } else if self.direct_exits_only[derived] || path_depth < self.path_depth[derived] {
+            if self.direct_exits_only[derived] && queue_tier.is_none() {
                 return;
             }
-            if permutation && self.permutations.exhausted(inst.def(db), inst.args(db)) {
+            if permutation
+                && self
+                    .permutations
+                    .exhausted(db, inst.def(db), inst.args(db), repeated)
+            {
                 return;
             }
+            self.direct_exits_only[derived] = false;
             self.parents[derived] = Some(parent);
+            self.incoming[derived] = incoming;
             self.embed_depth[derived] = embed_depth;
             self.path_depth[derived] = path_depth;
         } else {
@@ -2256,16 +2301,46 @@ type EqualityNode<'db> = (crate::hir_def::Trait<'db>, Vec<TyId<'db>>);
 // Exact deduplication alone allows n! orderings. Limit recursive expansion
 // separately for each trait and multiset, leaving unrelated arguments alone.
 #[derive(Default)]
-struct Permutations<'db>(FxHashMap<EqualityNode<'db>, usize>);
+struct Permutations<'db>(FxHashMap<EqualityNode<'db>, PermutationVisits>);
+
+#[derive(Default)]
+struct PermutationVisits {
+    limit: u8,
+    total: u8,
+    repeated: u8,
+}
 
 impl<'db> Permutations<'db> {
-    fn exhausted(&mut self, trait_: crate::hir_def::Trait<'db>, args: &[TyId<'db>]) -> bool {
+    fn exhausted(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        trait_: crate::hir_def::Trait<'db>,
+        args: &[TyId<'db>],
+        repeated: bool,
+    ) -> bool {
         use salsa::plumbing::AsId;
         let mut key = args.to_vec();
         key.sort_unstable_by_key(|arg| arg.as_id());
-        let visits = self.0.entry((trait_, key)).or_default();
-        *visits += 1;
-        *visits > 64
+        // Each recursive edge can retain a distinct cutoff predicate and
+        // its equality consequences. Budget for the width of that frontier.
+        let visits = self.0.entry((trait_, key)).or_insert_with(|| {
+            let width = trait_direct_expansion_edges(db, trait_)
+                .iter()
+                .filter(|edge| edge.def(db) == trait_)
+                .count();
+            PermutationVisits {
+                limit: (64 / width.clamp(1, 64)) as u8,
+                ..Default::default()
+            }
+        });
+        // Reserve half the budget for paths taking a new declaration.
+        if visits.total >= visits.limit || (repeated && visits.repeated >= visits.limit.div_ceil(2))
+        {
+            return true;
+        }
+        visits.total += 1;
+        visits.repeated += u8::from(repeated);
+        false
     }
 }
 
@@ -2354,15 +2429,13 @@ fn expand_independent_equalities<'db>(
         }
         let trait_ = node.0;
         let args = &node.1;
-        if active_stack.iter().any(|anc| {
+        let same_multiset_anc = active_stack.iter().any(|anc| {
             anc.node.0 == trait_
                 && anc.node.1.iter().all(|arg| args.contains(arg))
                 && args.iter().all(|arg| anc.node.1.contains(arg))
-        }) && permutations.exhausted(trait_, args)
-        {
-            active_stack.last_mut().unwrap().budget_pruned = true;
-            continue;
-        }
+        });
+        let repeated = active_stack.iter().any(|frame| frame.incoming == incoming);
+        let at_limit = same_multiset_anc && permutations.exhausted(db, trait_, args, repeated);
         let grows_from = |old_args: &[TyId<'db>]| {
             let mut subtys = FxHashSet::default();
             for &arg in old_args {
@@ -2406,7 +2479,7 @@ fn expand_independent_equalities<'db>(
             incoming,
             lowlink: depth,
             min_pruned_anc: usize::MAX,
-            budget_pruned: false,
+            budget_pruned: at_limit,
             scc_start: scc_stack.len(),
         });
         pending.push(None);
@@ -2419,7 +2492,8 @@ fn expand_independent_equalities<'db>(
             if !inst.assoc_type_bindings(db).is_empty() {
                 emit_binding_consequences(db, inst, formal_self, &mut emit);
             }
-            if !reaches_binding {
+            // A cutoff node still contributes its direct bindings above.
+            if at_limit || !reaches_binding {
                 continue;
             }
             // Compare declaration edges before substitution. Growth blocks only
@@ -2476,7 +2550,7 @@ fn emit_binding_consequences<'db>(
         let owner = inst.def(db);
         let evidence = PredicateListId::new(db, vec![inst]);
         for edge in trait_direct_expansion_edges(db, owner) {
-            if !is_binding_consequence(db, inst, edge) {
+            if !work.allows_edge(db, idx, edge) || !is_binding_consequence(db, inst, edge) {
                 continue;
             }
             let bound = normalize_from_assumptions(
@@ -2494,7 +2568,7 @@ fn emit_binding_consequences<'db>(
             if !collect_predicate_subtys(db, bound).contains(&formal_self) {
                 emit(bound);
             } else if !bound.assoc_type_bindings(db).is_empty() {
-                work.derive(db, idx, bound);
+                work.derive(db, idx, bound, Some(edge));
             }
         }
     }
