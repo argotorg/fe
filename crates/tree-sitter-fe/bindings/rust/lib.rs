@@ -11,6 +11,26 @@ pub const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/highlights.scm");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn manifest_constant_uses_clause() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let tree = parser
+            .parse(
+                "pub const N: usize uses (Assets) = len(open(\"data.txt\"))\n",
+                None,
+            )
+            .unwrap();
+        let root = tree.root_node();
+        let item = root.named_child(0).unwrap();
+        assert!(!root.has_error(), "{}", root.to_sexp());
+        assert_eq!(item.kind(), "const_definition");
+        assert!(
+            item.named_children(&mut item.walk())
+                .any(|node| node.kind() == "uses_clause")
+        );
+    }
+
+    #[test]
     fn comparisons_before_block_condition() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();

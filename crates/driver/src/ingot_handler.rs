@@ -2161,6 +2161,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
         }
 
         if !config_probe.has_config() {
+            self.db
+                .workspace()
+                .reconcile_assets(self.db, &ingot_url, &[]);
             self.resolution_error_count += 1;
             self.failed_ingots.insert(ingot_url.clone());
             if matches!(&origin, IngotOrigin::Remote { .. }) {
@@ -2195,6 +2198,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
         let config = match self.config_from_db_or_disk(&ingot_url) {
             Ok(config) => config,
             Err(error) => {
+                self.db
+                    .workspace()
+                    .reconcile_assets(self.db, &ingot_url, &[]);
                 self.resolution_error_count += 1;
                 self.failed_ingots.insert(ingot_url.clone());
                 match &origin {
@@ -2253,6 +2259,14 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
             }
         };
 
+        let declarations = match &config {
+            Config::Ingot(config) => config.assets.as_slice(),
+            _ => &[],
+        };
+        self.db
+            .workspace()
+            .reconcile_assets(self.db, &ingot_url, declarations);
+
         if let Config::Workspace(workspace_config) = config {
             if self.dependency_contexts.contains_key(descriptor) {
                 return Err(resolver::ingot::IngotResolutionError::Selection(Box::new(
@@ -2308,18 +2322,65 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
         diagnostics.extend(dependency_diagnostics);
 
         if !diagnostics.is_empty() {
-            match &origin {
-                IngotOrigin::Local => self.report_warn(IngotInitDiagnostics::ConfigDiagnostics {
-                    ingot_url: ingot_url.clone(),
-                    diagnostics,
-                }),
-                IngotOrigin::Remote { .. } => {
-                    self.report_warn(IngotInitDiagnostics::RemoteConfigDiagnostics {
+            let (asset_errors, other_diagnostics): (Vec<_>, Vec<_>) =
+                diagnostics.into_iter().partition(|diag| match diag {
+                    ConfigDiagnostic::InvalidAssetPath { .. }
+                    | ConfigDiagnostic::DuplicateAssetPath { .. }
+                    | ConfigDiagnostic::DuplicateAssetsField => true,
+                    ConfigDiagnostic::UnexpectedTomlData { field, .. } => {
+                        field == "assets" || field == "ingot.assets"
+                    }
+                    _ => false,
+                });
+            if !asset_errors.is_empty() {
+                let diag = match &origin {
+                    IngotOrigin::Local => IngotInitDiagnostics::ConfigDiagnostics {
                         ingot_url: ingot_url.clone(),
-                        diagnostics,
-                    })
+                        diagnostics: asset_errors,
+                    },
+                    IngotOrigin::Remote { .. } => IngotInitDiagnostics::RemoteConfigDiagnostics {
+                        ingot_url: ingot_url.clone(),
+                        diagnostics: asset_errors,
+                    },
+                };
+                self.report_error(diag);
+            }
+            if !other_diagnostics.is_empty() {
+                let diag = match &origin {
+                    IngotOrigin::Local => IngotInitDiagnostics::ConfigDiagnostics {
+                        ingot_url: ingot_url.clone(),
+                        diagnostics: other_diagnostics,
+                    },
+                    IngotOrigin::Remote { .. } => IngotInitDiagnostics::RemoteConfigDiagnostics {
+                        ingot_url: ingot_url.clone(),
+                        diagnostics: other_diagnostics,
+                    },
+                };
+                self.report_warn(diag);
+            }
+        }
+
+        for asset_path in &config.assets {
+            match common::config::join_asset_url(&ingot_url, asset_path.as_str()) {
+                Some(asset_url) => {
+                    if let Err(err) =
+                        crate::files::refresh_asset(self.db, &ingot_url, asset_path, asset_url)
+                    {
+                        self.report_error(IngotInitDiagnostics::AssetLoadError {
+                            ingot_url: ingot_url.clone(),
+                            path: asset_path.clone(),
+                            reason: err.to_string(),
+                        });
+                    }
                 }
-            };
+                None => {
+                    self.report_error(IngotInitDiagnostics::AssetLoadError {
+                        ingot_url: ingot_url.clone(),
+                        path: asset_path.clone(),
+                        reason: "invalid asset URL".to_string(),
+                    });
+                }
+            }
         }
 
         self.ensure_phantom_lib_file(&ingot_url);

@@ -201,6 +201,13 @@ pub async fn initialize(
 ) -> Result<InitializeResult, ResponseError> {
     info!("initializing language server!");
 
+    backend.relative_watch_patterns = message
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|ws| ws.did_change_watched_files.as_ref())
+        .and_then(|watch| watch.relative_pattern_support)
+        .unwrap_or(false);
     backend.definition_link_support = message
         .capabilities
         .text_document
@@ -331,6 +338,8 @@ pub async fn initialized(
         }
     }
 
+    sync_asset_watchers(backend, FxHashSet::default()).await;
+
     // Get all files from the workspace and emit diagnostics requests for one
     // representative `.fe` file per ingot in the opened workspace root.
     //
@@ -384,10 +393,126 @@ pub async fn handle_exit(_backend: &Backend, _message: ()) -> Result<(), Respons
     Ok(())
 }
 
+fn asset_urls(backend: &Backend) -> FxHashSet<Url> {
+    backend
+        .db
+        .workspace()
+        .asset_locations(&backend.db)
+        .map(|(url, _, _)| url)
+        .collect()
+}
+
+/// Watch the manifest entries, including missing files so creation recovers
+/// their inputs. Keep the normal source watchers active across manifest edits.
+async fn sync_asset_watchers(backend: &Backend, previous: FxHashSet<Url>) {
+    use async_lsp::lsp_types::{
+        DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern, OneOf,
+        Registration, RegistrationParams, RelativePattern, Unregistration, UnregistrationParams,
+    };
+    const METHOD: &str = "workspace/didChangeWatchedFiles";
+    let current = asset_urls(backend);
+    let mut client = backend.client.clone();
+    let id = |url: &Url| format!("fe-asset-{url}");
+    let removed: Vec<_> = previous
+        .difference(&current)
+        .map(|url| Unregistration {
+            id: id(url),
+            method: METHOD.into(),
+        })
+        .collect();
+    if !removed.is_empty()
+        && let Err(err) = client
+            .unregister_capability(UnregistrationParams {
+                unregisterations: removed,
+            })
+            .await
+    {
+        warn!("Failed to remove asset watchers: {err:?}");
+    }
+    let registrations: Vec<_> = current
+        .difference(&previous)
+        .filter_map(|url| {
+            let path = url.to_file_path().ok()?;
+            let base = Url::from_directory_path(path.parent()?).ok()?;
+            let mut pattern = String::new();
+            for ch in path.file_name()?.to_str()?.chars() {
+                if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}') {
+                    pattern.extend(['[', ch, ']']);
+                } else {
+                    pattern.push(ch);
+                }
+            }
+            let watcher = FileSystemWatcher {
+                glob_pattern: if backend.relative_watch_patterns {
+                    GlobPattern::Relative(RelativePattern {
+                        base_uri: OneOf::Right(base),
+                        pattern,
+                    })
+                } else {
+                    // Older clients accept only workspace-wide glob strings.
+                    // Filter matches against exact declared paths on receipt.
+                    GlobPattern::String(format!("**/{pattern}"))
+                },
+                kind: None,
+            };
+            Some(Registration {
+                id: id(url),
+                method: METHOD.into(),
+                register_options: Some(
+                    serde_json::to_value(DidChangeWatchedFilesRegistrationOptions {
+                        watchers: vec![watcher],
+                    })
+                    .expect("serializable watcher"),
+                ),
+            })
+        })
+        .collect();
+    if !registrations.is_empty()
+        && let Err(err) = client
+            .register_capability(RegistrationParams { registrations })
+            .await
+    {
+        warn!("Failed to register asset watchers: {err:?}");
+    }
+}
+
+fn refresh_watched_assets<'a>(backend: &mut Backend, uris: impl Iterator<Item = &'a Url>) -> bool {
+    // URI spellings can differ (for example "+" and "%2B"). Match by
+    // local path but always use the manifest URL as the Salsa key.
+    let changed: FxHashSet<_> = uris.filter_map(|uri| uri.to_file_path().ok()).collect();
+    let sources: Vec<_> = backend
+        .db
+        .workspace()
+        .asset_locations(&backend.db)
+        .filter(|(url, _, _)| url.to_file_path().is_ok_and(|path| changed.contains(&path)))
+        .map(|(url, root, path)| (url, root.clone(), path.to_owned()))
+        .collect();
+    if sources.is_empty() {
+        return false;
+    }
+    let mut failed = FxHashSet::default();
+    for (uri, root, path) in sources {
+        if !failed.contains(&uri)
+            && let Err(err) =
+                driver::files::refresh_asset(&mut backend.db, &root, &path, uri.clone())
+        {
+            warn!("Failed to refresh asset {uri}: {err}");
+            failed.insert(uri);
+        }
+    }
+    emit_workspace_diagnostics(backend);
+    true
+}
+
 pub async fn handle_did_change_watched_files(
     backend: &mut Backend,
     message: async_lsp::lsp_types::DidChangeWatchedFilesParams,
 ) -> Result<(), ResponseError> {
+    if refresh_watched_assets(backend, message.changes.iter().map(|event| &event.uri))
+        && backend.doc_reload_tx.is_some()
+    {
+        let _ = backend.client.emit(DocReloadRequest);
+    }
     for event in message.changes {
         let kind = match event.typ {
             FileChangeType::CHANGED => ChangeKind::Edit(None),
@@ -398,7 +523,10 @@ pub async fn handle_did_change_watched_files(
                 continue;
             }
         };
-        if let Err(error) = apply_file_change(backend, event.uri, kind) {
+        if !event.uri.path().ends_with(".fe") && !event.uri.path().ends_with("/fe.toml") {
+            continue;
+        }
+        if let Err(error) = apply_file_change(backend, event.uri, kind).await {
             warn!("could not apply a watched file change: {}", error.message);
         }
     }
@@ -415,6 +543,7 @@ pub async fn handle_did_open_text_document(
         message.text_document.uri,
         ChangeKind::Open(message.text_document.text),
     )
+    .await
 }
 
 pub async fn handle_did_change_text_document(
@@ -441,6 +570,7 @@ pub async fn handle_did_change_text_document(
         message.text_document.uri,
         ChangeKind::Edit(Some(last.text.clone())),
     )
+    .await
 }
 
 pub async fn handle_did_save_text_document(
@@ -448,8 +578,9 @@ pub async fn handle_did_save_text_document(
     message: async_lsp::lsp_types::DidSaveTextDocumentParams,
 ) -> Result<(), ResponseError> {
     debug!("file saved: {:?}", message.text_document.uri);
+    refresh_watched_assets(backend, std::iter::once(&message.text_document.uri));
     let applied = if message.text_document.uri.path().ends_with("/fe.toml") {
-        apply_file_change(backend, message.text_document.uri, ChangeKind::Edit(None))
+        apply_file_change(backend, message.text_document.uri, ChangeKind::Edit(None)).await
     } else {
         Ok(())
     };
@@ -459,11 +590,23 @@ pub async fn handle_did_save_text_document(
     applied
 }
 
-fn apply_file_change(
+async fn apply_file_change(
     backend: &mut Backend,
     uri: Url,
     kind: ChangeKind,
 ) -> Result<(), ResponseError> {
+    let previous = uri
+        .path()
+        .ends_with("/fe.toml")
+        .then(|| asset_urls(backend));
+    let result = update_source(backend, uri, kind);
+    if let Some(previous) = previous {
+        sync_asset_watchers(backend, previous).await;
+    }
+    result
+}
+
+fn update_source(backend: &mut Backend, uri: Url, kind: ChangeKind) -> Result<(), ResponseError> {
     if backend.is_virtual_uri(&uri) {
         if matches!(kind, ChangeKind::Edit(_)) && backend.readonly_warnings.insert(uri.clone()) {
             let _ = backend.client.clone().show_message(ShowMessageParams {
@@ -568,6 +711,10 @@ fn apply_file_change(
             // imports will now fail in other members).
             if is_fe_toml {
                 if let Ok(ingot_url) = Url::from_directory_path(path.parent().unwrap_or(&path)) {
+                    backend
+                        .db
+                        .workspace()
+                        .reconcile_assets(&mut backend.db, &ingot_url, &[]);
                     let workspace_root = backend
                         .db
                         .dependency_graph()

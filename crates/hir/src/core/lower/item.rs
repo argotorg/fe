@@ -1098,8 +1098,7 @@ impl<'db> Impl<'db> {
                         return;
                     }
                     if let Some(c) = ast::Const::cast(child.clone()) {
-                        let constant = AssocConstDef::lower_quoted(ctxt, c);
-                        consts.push(constant);
+                        consts.extend(AssocConstDef::lower_quoted(ctxt, c));
                     } else {
                         ctxt.report_generation_error(
                             "item is not valid in this associated item list",
@@ -1190,7 +1189,21 @@ impl<'db> Trait<'db> {
                         return;
                     }
                     if let Some(c) = ast::Const::cast(child.clone()) {
-                        let constant = AssocConstDef::lower_quoted(ctxt, c);
+                        if c.pub_kw().is_some() {
+                            ctxt.report_generation_error(
+                                "visibility modifiers are not allowed on trait associated consts",
+                            );
+                            return;
+                        }
+                        validate_assoc_item_attrs(
+                            ctxt,
+                            c.attr_list(),
+                            "const",
+                            c.name().map(|n| n.text().to_string()),
+                        );
+                        let Some(constant) = AssocConstDef::lower_quoted(ctxt, c) else {
+                            return;
+                        };
                         consts.push(AssocConstDecl {
                             attributes: constant.attributes,
                             name: constant.name,
@@ -1198,6 +1211,18 @@ impl<'db> Trait<'db> {
                             default: constant.value.to_opt().map(Partial::Present),
                         });
                     } else if let Some(t) = ast::TypeAlias::cast(child) {
+                        if t.pub_kw().is_some() {
+                            ctxt.report_generation_error(
+                                "visibility modifiers are not allowed on trait associated types",
+                            );
+                            return;
+                        }
+                        validate_assoc_item_attrs(
+                            ctxt,
+                            t.attr_list(),
+                            "type",
+                            t.alias().map(|n| n.text().to_string()),
+                        );
                         let Some(alias) = AssocTyDef::lower_quoted(ctxt, t) else {
                             return;
                         };
@@ -1216,6 +1241,12 @@ impl<'db> Trait<'db> {
                 };
                 match impl_item.kind() {
                     ast::TraitItemKind::Func(func) => {
+                        if func.pub_kw().is_some() {
+                            ctxt.report_generation_error(
+                                "visibility modifiers are not allowed on trait methods",
+                            );
+                            return;
+                        }
                         validate_func_attrs(
                             ctxt,
                             func.attr_list(),
@@ -1388,8 +1419,7 @@ impl<'db> ImplTrait<'db> {
                         return;
                     }
                     if let Some(c) = ast::Const::cast(child.clone()) {
-                        let constant = AssocConstDef::lower_quoted(ctxt, c);
-                        consts.push(constant);
+                        consts.extend(AssocConstDef::lower_quoted(ctxt, c));
                     } else if let Some(t) = ast::TypeAlias::cast(child) {
                         let Some(alias) = AssocTyDef::lower_quoted(ctxt, t) else {
                             return;

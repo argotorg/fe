@@ -1009,7 +1009,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub(super) struct ConstEffects<'db> {
     pub(super) diags: Vec<FuncBodyDiag<'db>>,
-    pub(super) reflects: bool,
+    pub(super) caps: super::const_check::EvalCaps,
 }
 
 // Resolve against the concrete root without assuming the effects being checked.
@@ -1018,18 +1018,18 @@ pub(super) fn resolve_const_effects<'db>(
     db: &'db dyn HirAnalysisDb,
     const_: Const<'db>,
 ) -> ConstEffects<'db> {
+    use super::const_check::{EvalCaps, root_effect_caps};
     let mut diags = Vec::new();
     if !const_.has_effects(db) {
         return ConstEffects {
             diags,
-            reflects: false,
+            caps: EvalCaps::NONE,
         };
     }
     let effects = const_.effects(db);
     let assumptions = PredicateListId::empty_list(db);
-    let reflect = super::corelib::resolve_core_trait(db, const_.scope(), &["reflect", "Reflect"]);
     let mut valid = true;
-    let mut reflects = false;
+    let mut caps = EvalCaps::NONE;
     let root_ty = match super::provider::required_root(db, EffectParamSite::Const(const_)) {
         Ok(root) => root,
         Err(reason) => {
@@ -1042,7 +1042,7 @@ pub(super) fn resolve_const_effects<'db>(
             );
             return ConstEffects {
                 diags,
-                reflects: false,
+                caps: EvalCaps::NONE,
             };
         }
     };
@@ -1108,43 +1108,28 @@ pub(super) fn resolve_const_effects<'db>(
             |diag| diags.push(diag),
         ) {
             diags.push(diag);
+        } else if let Some(grant) =
+            root_effect_caps(db, const_.scope(), root_ty, key.into_requirement_key(db))
+        {
+            caps = caps.merge(grant);
         } else {
-            let provided = match key {
-                ResolvedEffectKey::Trait(schema) => {
-                    let goal = instantiate_trait_self(db, schema.into_trait_inst(db), root_ty);
-                    // Implementing a marker such as Copy does not make it a root capability.
-                    let is_reflect = Some(goal.def(db)) == reflect;
-                    reflects |= is_reflect;
-                    is_reflect
-                        && super::trait_resolution::goal_holds(
-                            db,
-                            TraitSolveCx::new(db, const_.scope()),
-                            goal,
-                        )
+            diags.push(
+                BodyDiag::EntryEffectNotProvided {
+                    owner: EffectParamOwner::Const(const_),
+                    key: key_ty,
+                    idx,
+                    root_ty,
                 }
-                ResolvedEffectKey::Type(schema) => {
-                    let matches_root =
-                        normalize_ty(db, schema.carrier, const_.scope(), assumptions) == root_ty;
-                    reflects |= matches_root;
-                    matches_root
-                }
-                _ => false,
-            };
-            if !provided {
-                diags.push(
-                    BodyDiag::EntryEffectNotProvided {
-                        owner: EffectParamOwner::Const(const_),
-                        key: key_ty,
-                        idx,
-                        root_ty,
-                    }
-                    .into(),
-                );
-            }
+                .into(),
+            );
         }
     }
     ConstEffects {
-        reflects: valid && diags.is_empty() && reflects,
+        caps: if valid && diags.is_empty() {
+            caps
+        } else {
+            EvalCaps::NONE
+        },
         diags,
     }
 }

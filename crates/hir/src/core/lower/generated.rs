@@ -943,11 +943,13 @@ impl<'db> FileLowerCtxt<'db> {
         visit: &mut impl FnMut(&mut Self, parser::SyntaxNode),
     ) {
         self.visit_templates(code, &mut |ctxt, quote| {
-            let Some(list) = quote.item_list() else {
+            if let Some(list) = quote.item_list() {
+                ctxt.visit_item_list(list.syntax(), visit);
+            } else if let Some(list) = crate::core::meta::item_splice_list(&quote) {
+                ctxt.visit_item_list(&list, visit);
+            } else {
                 ctxt.report_generation_error("expected an item list in Code<Item>");
-                return;
-            };
-            ctxt.visit_item_list(list.syntax(), visit);
+            }
         });
     }
 
@@ -1008,7 +1010,7 @@ impl<'db> FileLowerCtxt<'db> {
                             "const",
                             c.name().map(|n| n.text().to_string()),
                         );
-                        constant = Some(AssocConstDef::lower_quoted(ctxt, c))
+                        constant = AssocConstDef::lower_quoted(ctxt, c)
                     }
                     _ => ctxt.report_generation_error("item is not an associated member"),
                 }
@@ -2184,8 +2186,12 @@ impl<'db> AssocTyDef<'db> {
 }
 
 impl<'db> AssocConstDef<'db> {
-    pub(super) fn lower_quoted(ctxt: &mut FileLowerCtxt<'db>, c: ast::Const) -> Self {
-        AssocConstDef {
+    pub(super) fn lower_quoted(ctxt: &mut FileLowerCtxt<'db>, c: ast::Const) -> Option<Self> {
+        if c.uses_clause().is_some() {
+            ctxt.report_generation_error("associated constants cannot declare effects");
+            return None;
+        }
+        Some(AssocConstDef {
             attributes: crate::hir_def::AttrListId::lower_ast_opt(ctxt, c.attr_list()),
             vis: super::lower_visibility(&c),
             name: super::item::lower_declared_name(ctxt, c.name(), c.name_hole()),
@@ -2194,6 +2200,6 @@ impl<'db> AssocConstDef<'db> {
                 .value()
                 .map(|val| Body::lower_ast_nameless(ctxt, val))
                 .into(),
-        }
+        })
     }
 }
