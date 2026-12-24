@@ -44,15 +44,34 @@ where
     ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
 }
 
+#[derive(Default)]
+pub(crate) struct NormalizationTrace<'db> {
+    pub goals: Vec<super::trait_resolution::SolverGoal<'db>>,
+    pub witnesses: Vec<(TraitInstId<'db>, ImplTrait<'db>)>,
+}
+
+pub(crate) fn normalize_with_trace<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    trace: &mut NormalizationTrace<'db>,
+) -> TyId<'db> {
+    let mut normalizer = TypeNormalizer::new(db, scope, assumptions, true);
+    normalizer.trace = Some(std::mem::take(trace));
+    let ty = ty.fold_with(db, &mut normalizer);
+    *trace = normalizer.trace.expect("traced normalization");
+    ty
+}
+
 pub(crate) fn normalize_reflection_input<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
 ) -> (TyId<'db>, Vec<(TraitInstId<'db>, ImplTrait<'db>)>) {
-    let mut normalizer = TypeNormalizer::new(db, scope, PredicateListId::empty_list(db), true);
-    normalizer.witnesses = Some(Vec::new());
-    let ty = ty.fold_with(db, &mut normalizer);
-    (ty, normalizer.witnesses.expect("traced normalization"))
+    let mut trace = NormalizationTrace::default();
+    let ty = normalize_with_trace(db, ty, scope, PredicateListId::empty_list(db), &mut trace);
+    (ty, trace.witnesses)
 }
 
 /// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
@@ -143,7 +162,7 @@ pub(crate) const PROJECTION_WORK_LIMIT: usize = 65536;
 /// Folds a value, normalizing each projection in it with
 /// [`normalize_projection`].
 struct TypeNormalizer<'db> {
-    witnesses: Option<Vec<(TraitInstId<'db>, ImplTrait<'db>)>>,
+    trace: Option<NormalizationTrace<'db>>,
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
@@ -210,7 +229,7 @@ impl<'db> TypeNormalizer<'db> {
             resolve_impls,
             mark_divergent: true,
             folded: FxHashMap::default(),
-            witnesses: None,
+            trace: None,
             state: None,
         }
     }
@@ -271,10 +290,10 @@ fn normalize_projection<'db>(
 fn normalize_projection_inner<'db>(
     db: &'db dyn HirAnalysisDb,
     query: ProjectionQuery<'db>,
-    witnesses: &mut Option<Vec<(TraitInstId<'db>, ImplTrait<'db>)>>,
+    trace: &mut Option<NormalizationTrace<'db>>,
 ) -> NormalizedProjection<'db> {
     let mut normalizer = TypeNormalizer {
-        witnesses: witnesses.take(),
+        trace: trace.take(),
         db,
         scope: query.scope(db),
         assumptions: query.assumptions(db),
@@ -292,7 +311,7 @@ fn normalize_projection_inner<'db>(
         }),
     };
     let result = normalizer.fold_projection_inner(db, query.ty(db));
-    *witnesses = normalizer.witnesses;
+    *trace = normalizer.trace;
     result
 }
 
@@ -700,8 +719,8 @@ impl<'db> TypeNormalizer<'db> {
                 self.resolve_impls,
                 self.mark_divergent,
             );
-            if self.witnesses.is_some() {
-                normalize_projection_inner(db, query, &mut self.witnesses)
+            if self.trace.is_some() {
+                normalize_projection_inner(db, query, &mut self.trace)
             } else {
                 normalize_projection(db, query)
             }
@@ -815,6 +834,7 @@ impl<'db> TypeNormalizer<'db> {
                             &folded_assoc,
                             self.scope,
                             self.resolve_impls,
+                            self.trace.as_mut().map(|trace| &mut trace.goals),
                         ) {
                             ProjectionStep::Limit => None,
                             ProjectionStep::Unresolved => Some(folded_ty),
@@ -822,8 +842,8 @@ impl<'db> TypeNormalizer<'db> {
                                 ty: replacement,
                                 origin,
                             } => {
-                                if let (Some(item), Some(trace)) = (origin, &mut self.witnesses) {
-                                    trace.push((target.as_predicate(db), item));
+                                if let (Some(item), Some(trace)) = (origin, &mut self.trace) {
+                                    trace.witnesses.push((target.as_predicate(db), item));
                                 }
                                 if let Some(impl_) = origin
                                     && self.mark_divergent

@@ -121,6 +121,33 @@ fn is_shape_eval_head<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     )
 }
 
+pub(crate) fn header_ty_may_unify<'db>(
+    db: &'db dyn HirAnalysisDb,
+    header: TyId<'db>,
+    goal: TyId<'db>,
+) -> bool {
+    match (header.data(db), goal.data(db)) {
+        (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
+            header_ty_may_unify(db, *header_abs, *goal_abs)
+                && header_ty_may_unify(db, *header_arg, *goal_arg)
+        }
+        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
+            header == goal
+        }
+        // Concrete impl headers cannot unify with a rigid type parameter
+        // in the goal, except shape evaluations whose reduction can yield
+        // a parameter or variable.
+        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
+            if !is_shape_eval_head(db, header)
+                && (!param.is_trait_self()
+                    || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Whether the impl `header` can match the `goal`, checked before the header
 /// is instantiated and normalized.
 fn impl_header_may_match<'db>(
@@ -128,28 +155,6 @@ fn impl_header_may_match<'db>(
     header: ImplementorId<'db>,
     goal: TraitInstId<'db>,
 ) -> bool {
-    fn may_unify<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
-        match (header.data(db), goal.data(db)) {
-            (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
-                may_unify(db, *header_abs, *goal_abs) && may_unify(db, *header_arg, *goal_arg)
-            }
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
-                header == goal
-            }
-            // Concrete impl headers cannot unify with a rigid type parameter
-            // in the goal, except shape evaluations whose reduction can yield
-            // a parameter or variable.
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
-                if !is_shape_eval_head(db, header)
-                    && (!param.is_trait_self()
-                        || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
-            {
-                false
-            }
-            _ => true,
-        }
-    }
-
     let inst = header.trait_(db);
     inst.args(db)
         .iter()
@@ -160,7 +165,7 @@ fn impl_header_may_match<'db>(
             .args(db)
             .iter()
             .zip(goal.args(db))
-            .all(|(&header, &goal)| may_unify(db, header, goal))
+            .all(|(&header, &goal)| header_ty_may_unify(db, header, goal))
 }
 
 /// Lightweight structural pre-normalization for use inside `tablesolve`.

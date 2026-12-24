@@ -33,8 +33,8 @@ use crate::analysis::ty::diagnostics::{ContractFieldLayoutIssue, ImplDiag, TyLow
 use crate::analysis::ty::effects::rows::RowKey;
 use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::normalize::{
-    impl_assoc_ty_diverges, normalize_from_assumptions, normalize_ty,
-    normalize_ty_preserving_validity,
+    NormalizationTrace, impl_assoc_ty_diverges, normalize_from_assumptions, normalize_ty,
+    normalize_ty_preserving_validity, normalize_with_trace,
 };
 use crate::analysis::ty::shape::{
     Shape, assoc_tys, check_param_product, check_return_shape, check_shape_value, is_param_product,
@@ -4860,7 +4860,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, false)
+        self.trait_inst_result_in_mode(db, false, None, None)
     }
 
     /// Candidate signatures retain anonymous const bodies without checking
@@ -4870,14 +4870,27 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, true)
+        self.trait_inst_result_in_mode(db, true, None, None)
+    }
+
+    pub(crate) fn candidate_header_trace(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        goal: Option<TraitInstId<'db>>,
+    ) -> NormalizationTrace<'db> {
+        let mut trace = NormalizationTrace::default();
+        let _ = self.trait_inst_result_in_mode(db, true, Some(&mut trace), goal);
+        trace
     }
 
     fn trait_inst_result_in_mode(
         self,
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
+        mut trace: Option<&mut NormalizationTrace<'db>>,
+        goal: Option<TraitInstId<'db>>,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+        use crate::analysis::ty::trait_resolution::header_ty_may_unify;
         let assumptions = if defer_const_bodies {
             collect_candidate_constraints(db, self.into()).instantiate_identity()
         } else {
@@ -4889,7 +4902,16 @@ impl<'db> ImplTrait<'db> {
                 .to_opt()
                 .ok_or(TraitRefLowerError::Ignored)?;
             let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+            if goal.is_some_and(|goal| !header_ty_may_unify(db, ty, goal.self_ty(db))) {
+                return Err(TraitRefLowerError::Ignored);
+            }
+            if let Some(trace) = trace.as_deref_mut()
+                && ty.has_projection(db)
+            {
+                normalize_with_trace(db, ty, self.scope(), assumptions, trace)
+            } else {
+                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+            }
         } else {
             self.ty(db)
         };
@@ -4913,6 +4935,21 @@ impl<'db> ImplTrait<'db> {
         } else {
             lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
         };
+        // Discard dependencies only for a rigid mismatch in the original
+        // arguments. Normalized projections can change as derives settle.
+        if let Some(goal) = goal
+            && trait_inst
+                .args(db)
+                .iter()
+                .zip(goal.args(db))
+                .skip(1)
+                .any(|(&arg, &target)| !header_ty_may_unify(db, arg, target))
+        {
+            if let Some(trace) = trace {
+                *trace = NormalizationTrace::default();
+            }
+            return Err(TraitRefLowerError::Ignored);
+        }
         let trait_inst = if trait_inst
             .args(db)
             .get(1..)
@@ -4921,7 +4958,11 @@ impl<'db> ImplTrait<'db> {
             let mut args = trait_inst.args(db).clone();
             for arg in &mut args[1..] {
                 if arg.has_projection(db) {
-                    *arg = normalize_ty_preserving_validity(db, *arg, self.scope(), assumptions);
+                    *arg = if let Some(trace) = trace.as_deref_mut() {
+                        normalize_with_trace(db, *arg, self.scope(), assumptions, trace)
+                    } else {
+                        normalize_ty_preserving_validity(db, *arg, self.scope(), assumptions)
+                    };
                 }
             }
             TraitInstId::new(

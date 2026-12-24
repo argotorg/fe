@@ -38,7 +38,7 @@ use salsa::SalsaValue;
 pub(crate) mod constraint;
 mod table_solver;
 
-pub(crate) use table_solver::answering_assumption;
+pub(crate) use table_solver::{answering_assumption, header_ty_may_unify};
 
 pub(crate) const TRAIT_SOLVER_ROOT_ANSWER_LIMIT: usize = 2;
 
@@ -514,6 +514,7 @@ pub(crate) fn normalize_projection_step<'db>(
     assoc: &AssocTy<'db>,
     scope: ScopeId<'db>,
     resolve_impls: bool,
+    goals: Option<&mut Vec<SolverGoal<'db>>>,
 ) -> ProjectionStep<'db> {
     let assumptions = if resolve_impls {
         solve_cx.assumptions().extend_all_bounds(db)
@@ -528,6 +529,9 @@ pub(crate) fn normalize_projection_step<'db>(
         assumptions,
         resolve_impls,
     };
+    if let Some(goals) = goals {
+        goals.push(SolverGoal::NormalizesTo(query));
+    }
     let canonicalized = Canonicalized::new(db, query);
     let sol =
         normalize_projection_step_query(db, solve_cx.origin_view(), canonicalized.canonical());

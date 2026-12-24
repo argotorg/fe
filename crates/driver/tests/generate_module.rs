@@ -3660,10 +3660,7 @@ pub mod probe with (Probe)
     }
 }
 
-#[test]
-fn implements_pending_associated_binding() {
-    let url = Url::parse("file:///pending_associated_binding.fe").unwrap();
-    let source = r#"
+const PENDING_ASSOCIATED_BINDING: &str = r#"
 use core::derive::Derive
 use core::meta::{Code, Generate, Item}
 use core::reflect::{Reflect, implements}
@@ -3688,7 +3685,64 @@ impl Generate for Probe {
 }
 pub mod probe with (Probe)
 "#;
+
+fn projected_header_query() -> String {
+    PENDING_ASSOCIATED_BINDING
+        .replace("type Item }", "type Item = u256 }")
+        .replace("quote { type Item = u256 }", "quote { type Item = bool }")
+        .replace(
+            "pub struct Probe {}",
+            "pub trait Mark {}\nimpl Mark for <Target as HasItem>::Item {}\npub struct Probe {}",
+        )
+        .replace(
+            "implements<trait HasItem<Item = u256>>(Target)",
+            "implements<trait Mark>(bool)",
+        )
+}
+
+fn projected_argument_query() -> String {
+    projected_header_query()
+        .replace("trait Mark {}", "trait Mark<T> {}")
+        .replace(
+            "impl Mark for <Target as HasItem>::Item",
+            "impl Mark<<Target as HasItem>::Item> for Target",
+        )
+        .replace(
+            "implements<trait Mark>(bool)",
+            "implements<trait Mark<bool>>(Target)",
+        )
+}
+
+#[test]
+fn implements_disjoint_projected_header() {
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///disjoint_header.fe").unwrap();
+    let source = projected_argument_query().replace("Mark<bool>>(Target)", "Mark<bool>>(u256)");
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_selected_projected_header() {
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///selected_header.fe").unwrap();
+    let source = projected_header_query().replace("Mark>(bool)", "Mark>(u256)");
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(
+        errors.contains("unsettled") && errors.contains("derive"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn implements_pending_associated_binding() {
+    let url = Url::parse("file:///pending_associated_binding.fe").unwrap();
+    let source = PENDING_ASSOCIATED_BINDING;
     for source in [
+        projected_argument_query(),
+        projected_header_query(),
         source
             .replace(
                 "pub struct Probe {}",

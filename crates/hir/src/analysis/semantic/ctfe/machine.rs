@@ -4440,9 +4440,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     self.reflected_ingots.push(trait_ingot);
                 }
                 let solve_cx = TraitSolveCx::new(self.db, solve_scope);
-                let solve_ingot = solve_scope.ingot(self.db);
-                let solve_stage = solve_scope.top_mod(self.db).stage(self.db);
-                let solve_view = crate::hir_def::IngotView::new(self.db, solve_ingot, solve_stage);
                 let (answer, evidence) = reflected_goal(self.db, solve_cx, goal);
                 match answer {
                     GoalSatisfiability::Satisfied(_) => {
@@ -4450,39 +4447,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         Ok(CtfeConstValue::bool(true))
                     }
                     GoalSatisfiability::UnSat(_) => {
-                        use crate::analysis::ty::trait_resolution::SolverGoal;
-                        for &dependency in &evidence.goals {
-                            let projection =
-                                |q: crate::analysis::ty::trait_resolution::NormalizeQuery<'db>| {
-                                    (q.trait_ref.as_predicate(self.db), Some(q.name))
-                                };
-                            let goals = match dependency {
-                                SolverGoal::Trait(q) => [Some((q.goal, None)), None],
-                                SolverGoal::NormalizesTo(q) => [Some(projection(q)), None],
-                                SolverGoal::NormalizeEither(a, b) => {
-                                    [Some(projection(a)), Some(projection(b))]
-                                }
-                            };
-                            for (inst, name) in goals.into_iter().flatten() {
-                                self.bump(origin)?;
-                                if crate::core::meta_pending::binding_depends_on_pending_derive(
-                                    self.db, solve_view, name, inst,
-                                ) {
-                                    return Err(CtfeError::PendingDependency {
-                                    origin,
-                                    message: "cannot decide negative `implements` query with an unsettled derive interface".into(),
-                                }.into());
-                                }
-                                if crate::core::meta_pending::goal_depends_on_pending_module(
-                                    self.db, solve_view, inst,
-                                ) {
-                                    return Err(CtfeError::PendingDependency {
-                                    origin,
-                                    message: "cannot decide negative `implements` query while generated modules are pending".into(),
-                                }.into());
-                                }
-                            }
-                        }
+                        self.check_negative_impl_dependencies(solve_cx, evidence, origin)?;
                         Ok(CtfeConstValue::bool(false))
                     }
                     GoalSatisfiability::NeedsConfirmation { .. } => {
@@ -6001,13 +5966,75 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(ty)
     }
 
+    fn check_negative_impl_dependencies(
+        &mut self,
+        solve_cx: crate::analysis::ty::trait_resolution::TraitSolveCx<'db>,
+        evidence: &crate::analysis::ty::trait_resolution::ProofEvidence<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        use crate::analysis::ty::trait_def::{ImplementorOrigin, impls_for_trait_def};
+        use crate::analysis::ty::trait_resolution::SolverGoal;
+        let solve_view = solve_cx.origin_view();
+        let mut work = evidence.goals.clone();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(dependency) = work.pop() {
+            let projection = |q: crate::analysis::ty::trait_resolution::NormalizeQuery<'db>| {
+                (q.trait_ref.as_predicate(self.db), Some(q.name))
+            };
+            let goals = match dependency {
+                SolverGoal::Trait(q) => [Some((q.goal, None)), None],
+                SolverGoal::NormalizesTo(q) => [Some(projection(q)), None],
+                SolverGoal::NormalizeEither(a, b) => [Some(projection(a)), Some(projection(b))],
+            };
+            for (inst, name) in goals.into_iter().flatten() {
+                self.bump(origin)?;
+                if crate::core::meta_pending::binding_depends_on_pending_derive(
+                    self.db, solve_view, name, inst,
+                ) {
+                    return Err(CtfeError::PendingDependency {
+                        origin,
+                        message: "cannot decide negative `implements` query with an unsettled derive interface".into(),
+                    }.into());
+                }
+                if crate::core::meta_pending::goal_depends_on_pending_module(
+                    self.db, solve_view, inst,
+                ) {
+                    return Err(CtfeError::PendingDependency {
+                        origin,
+                        message: "cannot decide negative `implements` query while generated modules are pending".into(),
+                    }.into());
+                }
+                // A rejected header may match after a projection settles.
+                // Visit each candidate set once, even for cyclic dependencies.
+                let (primary, secondary) = solve_cx.search_ingots_for_trait_inst(self.db, inst);
+                for view in std::iter::once(primary).chain(secondary) {
+                    if !seen.insert((view, inst)) {
+                        continue;
+                    }
+                    for candidate in impls_for_trait_def(self.db, view, inst.def(self.db)) {
+                        if let ImplementorOrigin::Hir(item) = candidate.origin(self.db) {
+                            self.bump(origin)?;
+                            work.extend(item.candidate_header_trace(self.db, Some(inst)).goals);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn record_impl_proof(
         &mut self,
         evidence: &crate::analysis::ty::trait_resolution::ProofEvidence<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<(), CtfeError<'db>> {
         let db = self.db;
-        for &item in &evidence.witnesses {
+        let mut work = evidence.witnesses.clone();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(item) = work.pop() {
+            if !seen.insert(item) {
+                continue;
+            }
             self.bump(origin)?;
             if item.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
                 && item.derive_request_key(db).is_some()
@@ -6023,6 +6050,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "cannot decide `implements` query while a selected authored implementation depends on a pending generated module".into(),
                     });
             }
+            // A selected header can itself depend on other projected headers.
+            work.extend(
+                item.candidate_header_trace(db, None)
+                    .witnesses
+                    .into_iter()
+                    .map(|(_, selected)| selected),
+            );
             let ingot = item.top_mod(db).ingot(db);
             if !self.impl_ingots.contains(&ingot) {
                 self.impl_ingots.push(ingot);
