@@ -1145,3 +1145,40 @@ fn quote_regression_const_default_signature() {
         }
     }
 }
+
+#[test]
+fn quote_regression_const_predicate_signature() {
+    // Check the generation pass in isolation. Trait predicate admission is
+    // diagnosed separately from interface/implementation agreement.
+    for predicate in ["N > 0", "N > 1"] {
+        let source = VALID_V1
+            .replace(
+                "fn answer(self) -> u256",
+                "fn answer<const N: usize>(self) -> u256 where N > 0",
+            )
+            .replace(".answer()", ".answer<7>()")
+            .replace(
+                "    fn derive(",
+                &format!(
+                    r#"    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        let _ = subject
+        quote {{ fn answer<const N: usize>(self) -> u256 where {predicate} }}
+    }}
+    fn derive("#
+                ),
+            );
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///predicate_signature.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let diags = file_gen_diags(&db, file);
+        let errors = db.format_complete_diagnostics(&diags);
+        if predicate == "N > 0" {
+            assert!(diags.is_empty(), "{errors}");
+        } else {
+            assert!(
+                errors.contains("incompatible derived signature"),
+                "{errors}"
+            );
+        }
+    }
+}

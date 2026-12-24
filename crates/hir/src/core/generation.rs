@@ -708,7 +708,9 @@ fn matches_derived_interface<'db>(
                         )
                 })
             }
-            (WhereClausePredicate::Const(a), WhereClausePredicate::Const(b)) => a == b,
+            (WhereClausePredicate::Const(a), WhereClausePredicate::Const(b)) => {
+                same_const_body(db, *a, *b, crate::analysis::ty::ty_def::TyId::bool(db))
+            }
             _ => false,
         })
     {
