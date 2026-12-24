@@ -4860,7 +4860,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, false, None, None)
+        self.trait_inst_result_in_mode(db, false)
     }
 
     /// Candidate signatures retain anonymous const bodies without checking
@@ -4870,7 +4870,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, true, None, None)
+        self.trait_inst_result_in_mode(db, true)
     }
 
     pub(crate) fn candidate_header_trace(
@@ -4878,8 +4878,79 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         goal: Option<TraitInstId<'db>>,
     ) -> NormalizationTrace<'db> {
+        use crate::analysis::ty::trait_resolution::header_ty_may_unify;
         let mut trace = NormalizationTrace::default();
-        let _ = self.trait_inst_result_in_mode(db, true, Some(&mut trace), goal);
+        let (Some(hir_ty), Some(trait_ref)) =
+            (self.type_ref(db).to_opt(), self.trait_ref(db).to_opt())
+        else {
+            return trace;
+        };
+        let assumptions = collect_candidate_constraints(db, self.into()).instantiate_identity();
+        let scope = self.scope();
+        let lowering = LoweringContext::deferred().recording_const_dependencies();
+        let ty = lower_hir_ty_with_minter(db, hir_ty, scope, assumptions, &lowering);
+        let Ok(header) = crate::analysis::ty::trait_lower::lower_trait_ref_with_minter(
+            db,
+            ty,
+            trait_ref,
+            scope,
+            assumptions,
+            None,
+            &lowering,
+        ) else {
+            return trace;
+        };
+
+        // Match the structure before normalization. A deferred length can be
+        // the reason selection failed, so it must not roll back bindings
+        // learned from other components or trait arguments.
+        let params = collect_generic_params(db, self.into()).params(db);
+        let mut args = params.to_vec();
+        if let Some(goal) = goal {
+            let mut work: Vec<_> = header
+                .args(db)
+                .iter()
+                .copied()
+                .zip(goal.args(db).iter().copied())
+                .collect();
+            let mut seen = FxHashSet::default();
+            while let Some((pattern, actual)) = work.pop() {
+                if !seen.insert((pattern, actual)) {
+                    continue;
+                }
+                if let (TyData::TyApp(p, a), TyData::TyApp(q, b)) =
+                    (pattern.data(db), actual.data(db))
+                {
+                    work.extend([(*p, *q), (*a, *b)]);
+                } else if let Some(index) = params.iter().position(|&param| param == pattern) {
+                    if !actual.has_var(db) && !actual.has_invalid(db) {
+                        if args[index] != pattern && !header_ty_may_unify(db, args[index], actual) {
+                            return trace;
+                        }
+                        args[index] = actual;
+                    }
+                } else if !header_ty_may_unify(db, pattern, actual) {
+                    return trace;
+                }
+            }
+        }
+        for term in lowering.take_const_dependencies() {
+            let term = Binder::bind(self.into(), term).instantiate(db, &args);
+            crate::analysis::ty::const_ty::trace_type_constants(db, term, &mut trace);
+        }
+        for inst in std::iter::once(&header).chain(assumptions.list(db)) {
+            for &input in inst
+                .args(db)
+                .iter()
+                .chain(inst.assoc_type_bindings(db).values())
+            {
+                let input = Binder::bind(self.into(), input).instantiate(db, &args);
+                crate::analysis::ty::const_ty::trace_type_constants(db, input, &mut trace);
+                if input.has_projection(db) {
+                    normalize_with_trace(db, input, scope, assumptions, &mut trace);
+                }
+            }
+        }
         trace
     }
 
@@ -4887,10 +4958,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
-        mut trace: Option<&mut NormalizationTrace<'db>>,
-        goal: Option<TraitInstId<'db>>,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        use crate::analysis::ty::trait_resolution::header_ty_may_unify;
         let assumptions = if defer_const_bodies {
             collect_candidate_constraints(db, self.into()).instantiate_identity()
         } else {
@@ -4902,19 +4970,7 @@ impl<'db> ImplTrait<'db> {
                 .to_opt()
                 .ok_or(TraitRefLowerError::Ignored)?;
             let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            if goal.is_some_and(|goal| !header_ty_may_unify(db, ty, goal.self_ty(db))) {
-                return Err(TraitRefLowerError::Ignored);
-            }
-            if let Some(trace) = trace.as_deref_mut() {
-                crate::analysis::ty::const_ty::trace_type_constants(db, ty, trace);
-            }
-            if let Some(trace) = trace.as_deref_mut()
-                && ty.has_projection(db)
-            {
-                normalize_with_trace(db, ty, self.scope(), assumptions, trace)
-            } else {
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-            }
+            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
         } else {
             self.ty(db)
         };
@@ -4938,32 +4994,6 @@ impl<'db> ImplTrait<'db> {
         } else {
             lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
         };
-        // Discard dependencies only for a rigid mismatch in the original
-        // arguments. Normalized projections can change as derives settle.
-        if let Some(goal) = goal
-            && trait_inst
-                .args(db)
-                .iter()
-                .zip(goal.args(db))
-                .skip(1)
-                .any(|(&arg, &target)| !header_ty_may_unify(db, arg, target))
-        {
-            if let Some(trace) = trace {
-                *trace = NormalizationTrace::default();
-            }
-            return Err(TraitRefLowerError::Ignored);
-        }
-        if let Some(trace) = trace.as_deref_mut() {
-            for inst in std::iter::once(&trait_inst).chain(assumptions.list(db)) {
-                for &arg in inst
-                    .args(db)
-                    .iter()
-                    .chain(inst.assoc_type_bindings(db).values())
-                {
-                    crate::analysis::ty::const_ty::trace_type_constants(db, arg, trace);
-                }
-            }
-        }
         let trait_inst = if trait_inst
             .args(db)
             .get(1..)
@@ -4972,11 +5002,7 @@ impl<'db> ImplTrait<'db> {
             let mut args = trait_inst.args(db).clone();
             for arg in &mut args[1..] {
                 if arg.has_projection(db) {
-                    *arg = if let Some(trace) = trace.as_deref_mut() {
-                        normalize_with_trace(db, *arg, self.scope(), assumptions, trace)
-                    } else {
-                        normalize_ty_preserving_validity(db, *arg, self.scope(), assumptions)
-                    };
+                    *arg = normalize_ty_preserving_validity(db, *arg, self.scope(), assumptions);
                 }
             }
             TraitInstId::new(

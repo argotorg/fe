@@ -6523,7 +6523,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "cannot decide `implements` query while a selected authored implementation depends on a pending generated module".into(),
                     });
             }
-            let mut trace = item.candidate_header_trace(db, None);
+            use crate::analysis::ty::trait_resolution::SolverGoal;
+            let inst = witness.goal.map(|goal| match goal {
+                SolverGoal::Trait(query) => query.goal,
+                SolverGoal::NormalizesTo(query) => query.trait_ref.as_predicate(db),
+                SolverGoal::NormalizeEither(..) => unreachable!("proof records the selected side"),
+            });
+            let mut trace = item.candidate_header_trace(db, inst);
             if let Some(goal) = witness.goal {
                 trace.record_binding_sources(db, item, goal);
             }

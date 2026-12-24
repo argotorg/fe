@@ -4607,3 +4607,26 @@ pub fn give<const N: usize>() -> Type { [u8; N] }"#,
         );
     assert_pending_header(&source);
 }
+
+#[test]
+fn implements_bare_constant_header() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            "pub struct Slot<const N: usize> {}\nimpl Mark for Slot<Target::N> {}",
+        )
+        .replace("Mark>([u8; 1])", "Mark>(Slot<1>)");
+    assert_pending_header(&source);
+    assert_pending_header(&source.replace("Mark>(Slot<1>)", "Mark>(Slot<2>)"));
+}
+
+#[test]
+fn implements_rejected_generic_constant_header() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            "impl<T: HasItem> Mark for (T, [u8; T::N]) {}",
+        )
+        .replace("Mark>([u8; 1])", "Mark>((Target, [u8; 2]))");
+    assert_pending_header(&source);
+}

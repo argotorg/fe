@@ -992,7 +992,7 @@ pub(crate) fn lower_type_position_path<'db>(
     )?;
     Ok(match res {
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
-        res => lower_non_type_path_resolution(db, res, scope, assumptions, position),
+        res => lower_non_type_path_resolution(db, res, scope, assumptions, position, lowering_cx),
     })
 }
 
@@ -1005,6 +1005,7 @@ fn lower_non_type_path_resolution<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
+    lowering_cx: &LoweringContext<'db>,
 ) -> TyId<'db> {
     match res {
         PathRes::Const(const_def, ty) => {
@@ -1035,6 +1036,18 @@ fn lower_non_type_path_resolution<'db>(
                 .map(|b| b.instantiate(db, inst.args(db)))
             {
                 let assoc = AssocConstUse::new(scope, assumptions, inst, name);
+                // A bare path has no anonymous body. Retain the original use
+                // before evaluation or type application can replace it with a value.
+                if lowering_cx.const_bodies() == ConstBodyLowering::Deferred {
+                    lowering_cx.record_const_dependencies(|terms| {
+                        let term = super::const_ty::abstract_const_ty_from_assoc_const_use(
+                            db,
+                            assoc,
+                            expected_ty,
+                        );
+                        terms.push(TyId::const_ty(db, term));
+                    });
+                }
                 if let Some(const_ty) = super::const_ty::const_ty_or_abstract_from_assoc_const_use(
                     db,
                     assoc,
