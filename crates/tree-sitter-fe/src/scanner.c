@@ -522,6 +522,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
         // In 'if a < b {' the scanner starts at '<' and never sees 'if'.
         // A conditional in a generic argument can nest inside another header.
         int32_t pending_angles[64];
+        int32_t shift_angles[64];
         int pending_len = 0;
         enum { TYPE_MODE = -1, ELSE_HEADER = -2, TYPE_GROUP = -3 };
         int type_parens = 0;
@@ -538,7 +539,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
           bool ambiguous_operand = valid_symbols[COMPARISON_LT] && at_top && pending_len == 0;
           // A block can be the condition itself or an operand within it.
           // Whitespace and comments do not consume the operand slot.
-          bool block_condition = expects_condition && c == '{';
+          bool operand_start = expects_condition;
           if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '/') {
             expects_condition = at_top && pending_len && c > 0 && c < 128 &&
                                 strchr("=!~+-*%&|^", (int)c) != NULL;
@@ -547,7 +548,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                             last_top_char == '-' || last_top_char == '=' ||
                             last_top_char == '*' || last_top_char == TYPE_MODE ||
                             last_top_char == TYPE_GROUP;
-          if (at_top && (type_start || last_top_char == '}' || last_top_char == ELSE_HEADER) &&
+          if (at_top && (type_start || operand_start || last_top_char == '}' || last_top_char == ELSE_HEADER) &&
               (c == 'i' || c == 'm' || c == 'e' || c == 'r' || c == 'o')) {
             // Keep one character beyond the longest keyword to reject prefixes.
             char word[7] = {0};
@@ -568,6 +569,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               // An else-if continues the pending else at the same angle depth.
               if (!else_if) {
                 if (pending_len == 64) goto not_generic;
+                shift_angles[pending_len] = -1;
                 pending_angles[pending_len++] = angle_depth;
               }
               expects_condition = c != 'e';
@@ -606,7 +608,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '{':
               if (at_top) {
-                if (block_condition || last_top_char == '<' || last_top_char == ',') {
+                if (operand_start || last_top_char == '<' || last_top_char == ',') {
                   // A const generic argument can occur inside a conditional
                   // header, as in `if Box<{1}>::FLAG && B { ... }`.
                 } else if (pending_len > 0) {
@@ -638,6 +640,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                 // A short-circuit boundary ends the previous comparison.
                 // Its unmatched '<' cannot pair with '>' in the next operand.
                 angle_depth = pending_angles[pending_len - 1];
+                shift_angles[pending_len - 1] = -1;
                 advance(lexer);
                 continue;
               }
@@ -681,9 +684,16 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '<':
               if (at_top) {
-                angle_depth++;
                 last_top_char = '<';
                 advance(lexer);
+                if (pending_len && lexer->lookahead == '<') {
+                  // Remember the depth independently of any earlier comparison.
+                  shift_angles[pending_len - 1] = angle_depth;
+                  advance(lexer);
+                  expects_condition = true;
+                  continue;
+                }
+                angle_depth++;
                 // A tuple element may contain a qualified argument: Wrap<<T as Tr>::Out>.
                 if (type_parens == 0 && pending_len == 0 && lexer->lookahead == '<') goto not_generic;
               } else {
@@ -700,9 +710,20 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
             case '>':
               if (at_top) {
                 // A comparison cannot close the generic enclosing the header.
-                if (pending_len > 0 && angle_depth <= pending_angles[pending_len - 1]) {
-                  expects_condition = true;
+                if (pending_len > 0 && (angle_depth <= pending_angles[pending_len - 1] ||
+                                        angle_depth == shift_angles[pending_len - 1])) {
+                  shift_angles[pending_len - 1] = -1;
                   advance(lexer);
+                  // As in scan_qualified_path_after_lshift, > followed by ::
+                  // identifies the inner path in F<<T as Tr>::Out>. Its
+                  // outer argument list still needs one closing angle.
+                  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') advance(lexer);
+                  if (lexer->lookahead == ':') {
+                    advance(lexer);
+                    if (lexer->lookahead == ':') angle_depth++;
+                  } else {
+                    expects_condition = true;
+                  }
                   continue;
                 }
                 // A shift or comparison inside parentheses cannot close
