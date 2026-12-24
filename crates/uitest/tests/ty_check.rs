@@ -1877,3 +1877,20 @@ fn helper() uses (<Stage<u64> as Handles>::E) {}
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_phantom_and_impl() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        "struct Marker<T> {}\nfn probe(_ x: Marker<u64>) {}\ntrait Tag {}\nimpl Tag for u64 {}",
+    );
+    for site in ["fn probe", "impl Tag"] {
+        assert!(
+            diag_blocks(&errors)
+                .iter()
+                .any(|block| block.starts_with("error[3-0102]") && block.contains(site)),
+            "{errors}"
+        );
+    }
+}

@@ -371,7 +371,8 @@ fn has_only_structural_fields<'db>(
             TyData::TyBase(TyBase::Adt(adt)) => {
                 let held = adt_field_params(db, *adt, Hold::Possible);
                 pending.extend(args.iter().enumerate().filter_map(|(idx, &arg)| {
-                    held.get(idx).copied().unwrap_or(true).then_some(arg)
+                    (matches!(leaf, Leaf::Primitive(_)) || held.get(idx).copied().unwrap_or(true))
+                        .then_some(arg)
                 }));
                 pending.extend(
                     adt.fields(db)
@@ -454,10 +455,15 @@ impl<'db> StructuralScan<'db> {
                 }
                 TyData::TyBase(TyBase::Adt(adt)) => {
                     let held = adt_field_params(db, *adt, Hold::Definite);
+                    // Primitive availability governs naming a type, including
+                    // phantom arguments. Runtime representation only follows
+                    // arguments actually stored by the ADT.
+                    let all_args = matches!(self.leaf, Leaf::Primitive(_));
                     let push_held = |pending: &mut Vec<Work<'db>>| {
                         pending.extend(args.iter().enumerate().rev().filter_map(|(idx, &arg)| {
-                            (held.get(idx).copied().unwrap_or(false) && !arg.is_const_ty(db))
-                                .then_some(Work::Visit(arg))
+                            ((all_args || held.get(idx).copied().unwrap_or(false))
+                                && !arg.is_const_ty(db))
+                            .then_some(Work::Visit(arg))
                         }));
                     };
                     let params = adt.params(db);

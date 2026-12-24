@@ -1082,6 +1082,22 @@ impl<'db> Impl<'db> {
         if has_non_visibility_written_ty_error(&out) || self.ty(db).is_func(db) {
             return out;
         }
+        if !ty::scope_allows_all_primitives(db, self.scope())
+            && ty::normalize::normalize_ty(
+                db,
+                self.ty(db),
+                self.scope(),
+                constraints_for(db, self.into()),
+            )
+            .contains_denied_primitive(db, Some(self.scope()))
+        {
+            out.push(
+                TyLowerDiag::GpuU64RequiresCapability {
+                    span: self.span().target_ty().into(),
+                }
+                .into(),
+            );
+        }
         match self.inherent_impl_admissibility(db) {
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>
@@ -2900,6 +2916,22 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
         let (implementor_opt, validity_diags) = self.diags_implementor_validity(db);
         out.extend(validity_diags);
         if let Some(implementor) = implementor_opt {
+            if !ty::scope_allows_all_primitives(db, self.scope())
+                && ty::normalize::normalize_ty(
+                    db,
+                    implementor.self_ty(db),
+                    self.scope(),
+                    constraints_for(db, self.into()),
+                )
+                .contains_denied_primitive(db, Some(self.scope()))
+            {
+                out.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: self.span().ty().into(),
+                    }
+                    .into(),
+                );
+            }
             // The effects of a `drop` are diagnosed as such, not as bounds the
             // trait's method lacks.
             match self.drop_with_effects(db, implementor) {
