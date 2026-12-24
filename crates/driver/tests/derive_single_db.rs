@@ -1221,3 +1221,38 @@ fn quote_regression_trait_effect_signature() {
         }
     }
 }
+
+#[test]
+fn quote_regression_neutral_type_signature() {
+    for branch in ["u256", "u128"] {
+        let source = VALID_V1
+            .replace(
+                "fn answer(self) -> u256",
+                "fn answer<const B: bool>(self) -> if B { u256 } else { u64 }",
+            )
+            .replace("static_assert(S {}.answer() == 42)", "")
+            .replace(
+                "    fn derive(",
+                &format!(
+                    r#"    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        let _ = subject
+        quote {{ fn answer<const B: bool>(self) -> if B {{ {branch} }} else {{ u64 }} }}
+    }}
+    fn derive("#
+                ),
+            );
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///branch_signature.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let diags = file_gen_diags(&db, file);
+        let errors = db.format_complete_diagnostics(&diags);
+        if branch == "u256" {
+            assert!(diags.is_empty(), "{errors}");
+        } else {
+            assert!(
+                errors.contains("incompatible derived signature"),
+                "{errors}"
+            );
+        }
+    }
+}

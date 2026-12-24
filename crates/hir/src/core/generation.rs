@@ -639,13 +639,21 @@ fn matches_derived_interface<'db>(
     func: crate::hir_def::Func<'db>,
     expected: crate::hir_def::item::DerivedSignature<'db>,
 ) -> bool {
-    use crate::analysis::ty::unify::same_const_body;
+    use crate::analysis::ty::unify::{UnificationTable, same_const_body};
     use crate::analysis::ty::{trait_resolution::PredicateListId, ty_lower::lower_hir_ty};
     let assumptions = PredicateListId::empty_list(db);
     let same_type = |left, right| {
         let a = lower_hir_ty(db, left, func.scope(), assumptions);
         let b = lower_hir_ty(db, right, func.scope(), assumptions);
-        !a.has_invalid(db) && a == b
+        // The shared binder keeps parameters rigid. Only compare closed
+        // inference state so this check cannot assign fresh variables.
+        !a.has_invalid(db)
+            && !b.has_invalid(db)
+            && (a == b
+                || (!a.has_var(db)
+                    && !b.has_var(db)
+                    && (a.contains_type_eval(db) || b.contains_type_eval(db))
+                    && UnificationTable::new(db).unify(a, b).is_ok()))
     };
     use crate::analysis::ty::{trait_lower::lower_trait_ref, ty_lower::collect_generic_params};
     use crate::hir_def::{GenericParam, GenericParamOwner, TypeBound, WhereClausePredicate};
