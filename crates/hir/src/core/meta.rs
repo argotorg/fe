@@ -2590,7 +2590,9 @@ pub fn resolve_derive_provider<'db>(
         *crate::analysis::ty::trait_resolution::constraint::collect_constraints(db, param_owner)
             .skip_binder();
 
-    if crate::analysis::ty::trait_resolution::constraint::decl_bounds_pending(db, param_owner) {
+    if crate::analysis::ty::trait_resolution::constraint::decl_bounds_pending(db, param_owner)
+        .is_some()
+    {
         return Err(HookEvalDiag::pending_dependency());
     }
     let provider_ty = checked_provider_ty(

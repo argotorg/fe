@@ -1567,7 +1567,12 @@ fn infer_body_cycle_fn<'db>(
     value: (Vec<FuncBodyDiag<'db>>, TypedBody<'db>),
     _key: BodyInferenceKey<'db>,
 ) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
-    if cycle.iteration() >= 8 && !last.0.is_empty() && !inference_met_lowering_cycle(db, last) {
+    if last.1.pending_dependency().is_some()
+        || (value.1.pending_dependency().is_none()
+            && cycle.iteration() >= 8
+            && !last.0.is_empty()
+            && !inference_met_lowering_cycle(db, last))
+    {
         last.clone()
     } else {
         value
@@ -5059,6 +5064,7 @@ impl<'db> TyChecker<'db> {
                 let given = lower_generic_arg_list(
                     db,
                     segment.generic_args(db),
+                    Some(alias.alias.into()),
                     scope,
                     assumptions,
                     lowering_cx,

@@ -27,7 +27,7 @@ use crate::analysis::{
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
         assoc_const::{AssocConstUse, InherentConstUse},
-        const_ty::{instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure},
+        const_ty::invalid_cause_from_eval_failure,
         diagnostics::{BodyDiag, RevealedBy, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable,
         pattern_ir::{
@@ -684,13 +684,9 @@ impl<'db> TyChecker<'db> {
             }
 
             Ok(PathRes::InherentConst(recv_ty, impl_, name)) => {
-                if let Some(ty) = instantiate_inherent_const_decl_ty(
-                    self.db,
-                    &mut self.table,
-                    impl_,
-                    recv_ty,
-                    name,
-                ) {
+                if let Some(ty) =
+                    self.check_inherent_const(impl_, recv_ty, name, span.clone().into())
+                {
                     let cref = ConstRef::InherentConst(InherentConstUse::new(
                         self.env.scope(),
                         self.env.assumptions(),

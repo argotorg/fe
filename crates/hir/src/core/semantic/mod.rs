@@ -4935,7 +4935,14 @@ impl<'db> ImplTrait<'db> {
             trait_inst
         };
 
-        if defer_const_bodies && ty.has_pending(db) {
+        if defer_const_bodies
+            && (ty.has_pending(db)
+                || crate::analysis::ty::trait_resolution::constraint::candidate_bounds_pending(
+                    db,
+                    self.into(),
+                )
+                .is_some())
+        {
             return Ok(trait_inst);
         }
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
@@ -4997,8 +5004,11 @@ impl<'db> ImplTrait<'db> {
             return false;
         }
 
-        Self::marker_impls(db, marker)
-            .all(|impl_| Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot))
+        Self::marker_impls(db, marker).all(|impl_| {
+            (impl_.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+                && impl_.ty(db).has_pending(db))
+                || Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot)
+        })
     }
 
     /// Impls of `marker` in its own ingot. The raw trait index narrows the

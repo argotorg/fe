@@ -151,8 +151,14 @@ fn lower_hir_ty_impl<'db>(
             if generic_args.data(db).is_empty() {
                 base
             } else {
-                let args =
-                    lower_generic_arg_list(db, *generic_args, scope, assumptions, lowering_cx);
+                let args = lower_generic_arg_list(
+                    db,
+                    *generic_args,
+                    None,
+                    scope,
+                    assumptions,
+                    lowering_cx,
+                );
                 // An applied neutral needs its constructor kind before foldl.
                 // Keep unapplied structural scans independent of call resolution.
                 let base = if lowering_cx.const_bodies() == ConstBodyLowering::Deferred
@@ -590,6 +596,7 @@ fn probe_type_expr_result<'db>(
         let written = lower_generic_arg_list(
             db,
             callee_path.generic_args(db),
+            Some(owner),
             body.scope(),
             super::const_ty::assumptions_for_body(db, body),
             &cx,
@@ -918,8 +925,14 @@ fn lower_trait_family<'db>(
     }
     // Never form a family on a trait whose const parameter type is invalid,
     // whatever its cause and regardless of how many arguments are written.
-    if first_invalid_const_param(db, trait_).is_some() {
-        return TyId::invalid(db, InvalidCause::Other);
+    if let Some((param, _)) = first_invalid_const_param(db, trait_) {
+        let formal = trait_.original_params(db)[param.param_idx];
+        let expected = formal.const_ty_ty(db).unwrap_or(formal);
+        let cause = super::visitor::pending_reason(db, expected)
+            .map_or(InvalidCause::Other, |reason| {
+                InvalidCause::PendingDependency(reason, None)
+            });
+        return TyId::invalid(db, cause);
     }
     let TraitRefParts {
         explicit: mut args,
@@ -1571,21 +1584,24 @@ impl<'db> TyAlias<'db> {
 pub(crate) fn lower_generic_arg_list<'db>(
     db: &'db dyn HirAnalysisDb,
     args: GenericArgListId<'db>,
+    owner: Option<GenericParamOwner<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyId<'db>> {
-    lower_generic_arg_list_reporting(db, args, scope, assumptions, lowering_cx, |_, _| {})
+    lower_generic_arg_list_reporting(db, args, owner, scope, assumptions, lowering_cx, |_, _| {})
 }
 
 pub(crate) fn lower_generic_arg_list_reporting<'db>(
     db: &'db dyn HirAnalysisDb,
     args: GenericArgListId<'db>,
+    owner: Option<GenericParamOwner<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
     mut report: impl FnMut(usize, &InvalidCause<'db>),
 ) -> Vec<TyId<'db>> {
+    let mut params = owner.into_iter().flat_map(|owner| owner.params(db));
     let mut invalid_argument = |index, cause| {
         report(index, &cause);
         TyId::invalid(db, cause)
@@ -1593,24 +1609,48 @@ pub(crate) fn lower_generic_arg_list_reporting<'db>(
     args.data(db)
         .iter()
         .enumerate()
-        .map(|(index, arg)| match arg {
-            GenericArg::Type(ty_arg) => {
-                lower_type_arg(db, ty_arg.ty, scope, assumptions, lowering_cx)
-            }
-            GenericArg::Mode(_) => invalid_argument(index, InvalidCause::ModeArgNotShape),
-            // A call infers `_` itself, and nothing else takes it.
-            GenericArg::Infer => TyId::invalid(db, InvalidCause::InferArgOutsideCall),
-            GenericArg::Const(const_arg) => TyId::const_ty(
-                db,
-                lower_opt_const_body(db, const_arg.value, scope, assumptions, lowering_cx),
-            ),
+        .map(|(index, arg)| {
+            // Associated bindings do not consume positional parameters.
+            let param = if matches!(arg, GenericArg::AssocType(_)) {
+                None
+            } else {
+                params.next()
+            };
+            match arg {
+                // A declared type slot (e.g. K in Code<K>) looks up a type
+                // first. A pending value import cannot displace that type.
+                GenericArg::Type(ty_arg)
+                    if param.is_some_and(|view| matches!(view.param, GenericParam::Type(_)))
+                        && let Some(HirTyKind::Path(path)) =
+                            ty_arg.ty.to_opt().map(|ty| ty.data(db)) =>
+                {
+                    lower_path_impl(
+                        db,
+                        scope,
+                        *path,
+                        assumptions,
+                        TypePosition::Type,
+                        lowering_cx,
+                    )
+                }
+                GenericArg::Type(ty_arg) => {
+                    lower_type_arg(db, ty_arg.ty, scope, assumptions, lowering_cx)
+                }
+                GenericArg::Mode(_) => invalid_argument(index, InvalidCause::ModeArgNotShape),
+                // A call infers `_` itself, and nothing else takes it.
+                GenericArg::Infer => TyId::invalid(db, InvalidCause::InferArgOutsideCall),
+                GenericArg::Const(const_arg) => TyId::const_ty(
+                    db,
+                    lower_opt_const_body(db, const_arg.value, scope, assumptions, lowering_cx),
+                ),
 
-            // A trait path lowers its bindings itself.
-            GenericArg::AssocType(_) => {
-                invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
+                // A trait path lowers its bindings itself.
+                GenericArg::AssocType(_) => {
+                    invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
+                }
+                // Kind arguments are only valid on `Type<K>`, handled in path resolution.
+                GenericArg::Kind(_) => invalid_argument(index, InvalidCause::KindArgOutsideType),
             }
-            // Kind arguments are only valid on `Type<K>`, handled in path resolution.
-            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::KindArgOutsideType),
         })
         .collect()
 }

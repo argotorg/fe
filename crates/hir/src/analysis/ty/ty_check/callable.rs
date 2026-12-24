@@ -301,16 +301,22 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     // stays the inference variable the callee was instantiated with, as does
     // an omitted parameter without a default; one with a default takes it.
     let inferred = &callable.generic_args[offset..];
-    let mut provided: Vec<_> =
-        lower_generic_arg_list(db, args, tc.env.scope(), tc.env.assumptions(), &lowering_cx)
-            .into_iter()
-            .zip(given)
-            .zip(inferred)
-            .map(|((lowered, arg), &var)| match arg {
-                GenericArg::Infer => var,
-                _ => lowered,
-            })
-            .collect();
+    let mut provided: Vec<_> = lower_generic_arg_list(
+        db,
+        args,
+        Some(callable.callable_def.generic_owner()),
+        tc.env.scope(),
+        tc.env.assumptions(),
+        &lowering_cx,
+    )
+    .into_iter()
+    .zip(given)
+    .zip(inferred)
+    .map(|((lowered, arg), &var)| match arg {
+        GenericArg::Infer => var,
+        _ => lowered,
+    })
+    .collect();
     let completed_args = match callable.callable_def {
         CallableDef::Func(func) => {
             let param_set = collect_generic_params(db, func.into());

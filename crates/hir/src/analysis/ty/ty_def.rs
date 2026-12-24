@@ -56,6 +56,13 @@ pub(crate) enum ArgumentFailure<'db> {
 }
 
 impl<'db> ArgumentFailure<'db> {
+    fn invalid_expectation(db: &'db dyn HirAnalysisDb, expected: TyId<'db>) -> Self {
+        match super::visitor::pending_reason(db, expected) {
+            Some(reason) => Self::Forwarded(InvalidCause::PendingDependency(reason, None)),
+            None => Self::Unavailable(InvalidCause::Other),
+        }
+    }
+
     pub(crate) fn origin(&self) -> ArgumentFailureOrigin {
         match self {
             Self::Local(_) => ArgumentFailureOrigin::Application,
@@ -1375,7 +1382,7 @@ impl<'db> TyId<'db> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    return Err(ArgumentFailure::Unavailable(InvalidCause::Other));
+                    return Err(ArgumentFailure::invalid_expectation(db, expected_const_ty));
                 }
                 if matches!(
                     const_ty.data(db),
@@ -1406,7 +1413,7 @@ impl<'db> TyId<'db> {
             (Some(_), TyData::Invalid(cause)) => Err(ArgumentFailure::Forwarded(cause.clone())),
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
+                    Err(ArgumentFailure::invalid_expectation(db, expected_const_ty))
                 } else {
                     Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,
@@ -1543,7 +1550,7 @@ impl<'db> TyId<'db> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
+                    Err(ArgumentFailure::invalid_expectation(db, expected_const_ty))
                 } else {
                     let (evaluated_const_ty, origin) =
                         super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
@@ -1561,7 +1568,7 @@ impl<'db> TyId<'db> {
 
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
+                    Err(ArgumentFailure::invalid_expectation(db, expected_const_ty))
                 } else {
                     Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,

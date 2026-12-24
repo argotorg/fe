@@ -579,13 +579,7 @@ impl<'db> GenericParamTypeSet<'db> {
                     Err(GenericArgError {
                         cause: cause @ InvalidCause::PendingDependency(..),
                         ..
-                    }) if matches!(
-                        owner,
-                        GenericParamOwner::Trait(_)
-                            | GenericParamOwner::Struct(_)
-                            | GenericParamOwner::Enum(_)
-                    ) =>
-                    {
+                    }) if retains_pending_slot(owner) => {
                         if arg.has_pending(db) {
                             arg
                         } else {
@@ -653,6 +647,13 @@ impl<'db> GenericParamTypeSet<'db> {
     }
 }
 
+fn retains_pending_slot(owner: GenericParamOwner<'_>) -> bool {
+    matches!(
+        owner,
+        GenericParamOwner::Trait(_) | GenericParamOwner::Struct(_) | GenericParamOwner::Enum(_)
+    )
+}
+
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
 /// of the arguments preceding it. A failure retrieving the declaration
 /// carries its diagnostic owner into the application.
@@ -673,6 +674,15 @@ fn default_arg<'db>(
         generic_default(db, owner, index.0)
             .as_ref()
             .map(Option::as_ref)
+    };
+    let default = match default {
+        Err(error)
+            if retains_pending_slot(owner)
+                && matches!(error.cause(db), InvalidCause::PendingDependency(..)) =>
+        {
+            return Ok(Some(TyId::invalid(db, error.cause(db).clone())));
+        }
+        other => other,
     };
     let default = default.map_err(|error| {
         let cause = error.cause(db).clone();

@@ -490,6 +490,14 @@ fn resolve_trait_impl_instance_query<'db>(
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
     match solve_cx.select_impl(db, inst) {
+        // A unique proof can still bind a caller's inference variables.
+        // Instance construction has no caller table to commit those bindings.
+        Selection::Unique(_)
+            if super::visitor::collect_flags(db, inst)
+                .contains(super::ty_def::TyFlags::HAS_VAR) =>
+        {
+            ImplSelection::Ambiguous
+        }
         Selection::Unique(selected) => complete_selected_impl(db, selected)
             .and_then(|selected| instantiate_selected_impl(db, selected, inst))
             .map_or(ImplSelection::NotFound, ImplSelection::Unique),
@@ -995,6 +1003,19 @@ impl<'db> ImplementorId<'db> {
 
     pub(crate) fn is_pending_derive(self, db: &'db dyn HirAnalysisDb) -> bool {
         matches!(self.origin(db), ImplementorOrigin::Hir(item) if item.is_pending_derive(db))
+    }
+
+    pub(crate) fn pending_dependency(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<super::trait_resolution::PendingReason> {
+        if self.is_pending_derive(db) {
+            Some(super::trait_resolution::PendingReason::Derive)
+        } else if let ImplementorOrigin::Hir(item) = self.origin(db) {
+            super::trait_resolution::constraint::candidate_bounds_pending(db, item.into())
+        } else {
+            None
+        }
     }
 
     pub(crate) fn hir_impl_trait(self, db: &'db dyn HirAnalysisDb) -> ImplTrait<'db> {

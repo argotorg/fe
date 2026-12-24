@@ -212,7 +212,10 @@ fn collect_pending_imports_in_mod<'db>(
     out
 }
 
-fn is_builtin_or_primitive_name(name: &str) -> bool {
+fn is_builtin_or_primitive_name(name: &str, domain: NameDomain) -> bool {
+    if domain == NameDomain::VALUE {
+        return matches!(name, "self" | "true" | "false");
+    }
     matches!(
         name,
         "u8" | "u16"
@@ -236,8 +239,6 @@ fn is_builtin_or_primitive_name(name: &str) -> bool {
             | "ingot"
             | "core"
             | "std"
-            | "true"
-            | "false"
     )
 }
 
@@ -406,32 +407,19 @@ pub(crate) fn pending_name<'db>(
     {
         return Some(m);
     }
-    if is_builtin_or_primitive_name(ident.data(db).as_str())
-        || is_generic_param_in_scope(db, scope, ident, domain)
-    {
+    if is_generic_param_in_scope(db, scope, ident, domain) {
         return None;
     }
     let mod_scope = enclosing_mod_scope(db, scope)?;
-    // A value-position path can denote a type (including a generic argument).
-    // Check explicit bindings in the same domain that the resolver selects.
-    let domain = if domain == NameDomain::VALUE {
-        let query = EarlyNameQueryId::new(db, ident, scope, QueryDirective::for_scope(db, scope));
-        let names = resolve_query(db, query);
-        if names.pick(NameDomain::VALUE).is_err() && names.pick(NameDomain::TYPE).is_ok() {
-            NameDomain::TYPE
-        } else {
-            domain
-        }
-    } else {
-        domain
-    };
+    // A settled type cannot shadow a glob-imported value in value position.
     let cx = &mut CheckCx::default();
     collect_pending_imports_in_mod(db, mod_scope, cx)
         .into_iter()
         .find(|imp| match imp.bound_name {
             Some(bound) => bound == ident,
             None => {
-                !has_explicit_settled_binding_in_mod(db, mod_scope, ident, domain, cx)
+                !is_builtin_or_primitive_name(ident.data(db).as_str(), domain)
+                    && !has_explicit_settled_binding_in_mod(db, mod_scope, ident, domain, cx)
                     && !resolves_to_builtin_prelude(db, mod_scope, ident, domain)
             }
         })

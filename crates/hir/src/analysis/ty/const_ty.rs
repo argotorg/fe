@@ -1908,10 +1908,14 @@ fn eval_int_expr<'db>(
                     const_ty_from_trait_const(db, solve_cx, inst, name)
                         .ok_or(ConstIntError::NotIntExpr)?
                 }
-                PathRes::InherentConst(recv_ty, impl_, name) => {
-                    const_ty_from_inherent_const(db, impl_, recv_ty, name)
-                        .ok_or(ConstIntError::NotIntExpr)?
-                }
+                PathRes::InherentConst(recv_ty, impl_, name) => const_ty_from_inherent_const(
+                    db,
+                    TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions),
+                    impl_,
+                    recv_ty,
+                    name,
+                )
+                .ok_or(ConstIntError::NotIntExpr)?,
                 _ => return Err(ConstIntError::NotIntExpr),
             };
             let Some(value) = const_ty.evaluate(db, None).integer_value(db) else {
@@ -2328,7 +2332,13 @@ fn evaluate_const_ty_impl<'db>(
                         ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
                     };
 
-                    if let Some(const_ty) = const_ty_from_inherent_const(db, impl_, recv_ty, name) {
+                    if let Some(const_ty) = const_ty_from_inherent_const(
+                        db,
+                        TraitSolveCx::new(db, use_scope).with_assumptions(assumptions),
+                        impl_,
+                        recv_ty,
+                        name,
+                    ) {
                         let evaluated = evaluate(const_ty, expected_ty, origin);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
@@ -3109,6 +3119,18 @@ pub(crate) fn unify_inherent_impl_receiver<'db>(
     Some(inst.iter().map(|&ty| ty.fold_with(db, table)).collect())
 }
 
+fn inherent_const_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: crate::hir_def::Impl<'db>,
+    args: &[TyId<'db>],
+) -> Result<PredicateListId<'db>, super::trait_resolution::PendingReason> {
+    use super::trait_resolution::constraint::{collect_decl_constraints, decl_bounds_pending};
+    if let Some(reason) = decl_bounds_pending(db, impl_.into()) {
+        return Err(reason);
+    }
+    Ok(collect_decl_constraints(db, impl_.into()).instantiate(db, args))
+}
+
 /// The declared type of an inherent const, instantiated for `receiver_ty`
 /// within the given unification table (so inference vars stay connected to
 /// the caller's inference context).
@@ -3118,11 +3140,17 @@ pub(crate) fn instantiate_inherent_const_decl_ty<'db>(
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
-) -> Option<TyId<'db>> {
+) -> Option<(
+    TyId<'db>,
+    Result<PredicateListId<'db>, super::trait_resolution::PendingReason>,
+)> {
     let impl_args = unify_inherent_impl_receiver(db, table, impl_, receiver_ty)?;
     let decl_ty = inherent_const_decl_ty(db, impl_, name)?;
     let decl_ty = super::binder::Binder::bind(impl_.into(), decl_ty).instantiate(db, &impl_args);
-    Some(table.instantiate_to_term(decl_ty))
+    Some((
+        table.instantiate_to_term(decl_ty),
+        inherent_const_bounds(db, impl_, &impl_args),
+    ))
 }
 
 /// Looks up the HIR body for an associated const defined in an inherent
@@ -3165,13 +3193,36 @@ pub(crate) fn inherent_const_expected_ty<'db>(
         .map(|ty| super::binder::Binder::bind(impl_.into(), ty).instantiate(db, &impl_args))
 }
 
-pub(crate) fn const_ty_from_inherent_const<'db>(
+fn const_ty_from_inherent_const<'db>(
     db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
 ) -> Option<ConstTyId<'db>> {
     let (body, impl_args) = inherent_const_body_and_impl_args(db, impl_, receiver_ty, name)?;
+    use super::trait_resolution::{GoalSatisfiability, is_goal_satisfiable};
+    let bounds = match inherent_const_bounds(db, impl_, &impl_args) {
+        Ok(bounds) => bounds,
+        Err(reason) => {
+            return Some(ConstTyId::invalid(
+                db,
+                InvalidCause::PendingDependency(reason, None),
+            ));
+        }
+    };
+    for &goal in bounds.list(db) {
+        let result = is_goal_satisfiable(db, solve_cx, goal);
+        if let GoalSatisfiability::PendingDependency(reason) = result {
+            return Some(ConstTyId::invalid(
+                db,
+                InvalidCause::PendingDependency(reason, None),
+            ));
+        }
+        if !result.proves(db, goal) {
+            return Some(ConstTyId::invalid(db, InvalidCause::Other));
+        }
+    }
     let template_ty = inherent_const_decl_ty(db, impl_, name);
     let declared_ty = template_ty
         .map(|ty| super::binder::Binder::bind(impl_.into(), ty).instantiate(db, &impl_args));
@@ -3189,7 +3240,13 @@ pub(crate) fn const_ty_from_inherent_const_use<'db>(
     db: &'db dyn HirAnalysisDb,
     use_: super::assoc_const::InherentConstUse<'db>,
 ) -> Option<ConstTyId<'db>> {
-    const_ty_from_inherent_const(db, use_.impl_(), use_.receiver_ty(), use_.name())
+    const_ty_from_inherent_const(
+        db,
+        TraitSolveCx::new(db, use_.origin_scope()).with_assumptions(use_.assumptions()),
+        use_.impl_(),
+        use_.receiver_ty(),
+        use_.name(),
+    )
 }
 
 /// Like [`const_ty_or_abstract_from_assoc_const_use`], but for inherent-impl
@@ -3230,6 +3287,11 @@ pub(crate) fn check_const_argument_type<'db>(
         return Err(ArgumentFailure::Forwarded(cause));
     }
 
+    if let Some(reason) = super::visitor::pending_reason(db, const_ty_ty) {
+        return Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(
+            reason, None,
+        )));
+    }
     if const_ty_ty.has_invalid(db) {
         return Err(ArgumentFailure::Forwarded(InvalidCause::Other));
     }
@@ -3238,14 +3300,22 @@ pub(crate) fn check_const_argument_type<'db>(
         return Ok(const_ty_ty);
     };
 
-    if table.unify(expected_ty, const_ty_ty).is_ok() {
-        Ok(expected_ty)
-    } else {
-        let invalid = InvalidCause::ConstTyMismatch {
-            expected: expected_ty,
-            given: const_ty_ty,
-        };
-        Err(ArgumentFailure::Local(invalid))
+    match table.unify(expected_ty, const_ty_ty) {
+        Ok(()) => Ok(expected_ty),
+        Err(super::unify::UnificationError::PendingDependency) => {
+            let reason = super::visitor::pending_reason(db, expected_ty)
+                .unwrap_or(super::trait_resolution::PendingReason::Input);
+            Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(
+                reason, None,
+            )))
+        }
+        Err(_) => {
+            let invalid = InvalidCause::ConstTyMismatch {
+                expected: expected_ty,
+                given: const_ty_ty,
+            };
+            Err(ArgumentFailure::Local(invalid))
+        }
     }
 }
 

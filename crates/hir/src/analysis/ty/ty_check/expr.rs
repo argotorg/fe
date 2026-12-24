@@ -78,7 +78,7 @@ use crate::analysis::ty::{
     trait_lower::{complete_impl_trait, lower_impl_trait},
     trait_resolution::{
         GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx,
-        explicit_trait_path_arg_count, goal_holds, is_goal_satisfiable,
+        explicit_trait_path_arg_count, is_goal_satisfiable,
     },
     ty_check::callable::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
@@ -97,7 +97,7 @@ use crate::analysis::{
     HirAnalysisDb, Spanned,
     name_resolution::{
         EarlyNameQueryId, ExpectedPathKind, NameDomain, NameResBucket, NameResolutionError,
-        PathRes, QueryDirective,
+        PathRes, PathResError, PathResErrorKind, QueryDirective,
         diagnostics::PathResDiag,
         is_scope_visible_from,
         method_selection::{
@@ -273,6 +273,30 @@ fn keyed_effect_evidence<'db>(matched: MatchedKeyedEntry<'db>) -> EffectEvidence
 }
 
 impl<'db> TyChecker<'db> {
+    pub(super) fn check_inherent_const(
+        &mut self,
+        impl_: crate::hir_def::Impl<'db>,
+        recv_ty: TyId<'db>,
+        name: IdentId<'db>,
+        span: DynLazySpan<'db>,
+    ) -> Option<TyId<'db>> {
+        let (ty, bounds) =
+            instantiate_inherent_const_decl_ty(self.db, &mut self.table, impl_, recv_ty, name)?;
+        match bounds {
+            Err(reason) => self.env.defer_for(reason),
+            Ok(bounds) => {
+                for &goal in bounds.list(self.db) {
+                    self.env.register_trait_obligation(TraitObligation {
+                        goal,
+                        origin: TraitObligationOrigin::GenericConfirmation,
+                        span: span.clone(),
+                    });
+                }
+            }
+        }
+        Some(ty)
+    }
+
     fn code_region_intrinsic_kind(
         &self,
         callable_def: CallableDef<'db>,
@@ -2251,6 +2275,13 @@ impl<'db> TyChecker<'db> {
                             Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => {
                                 crate::analysis::ty::is_restricted_root_provider_ty(self.db, ty)
                             }
+                            Err(PathResError {
+                                kind: PathResErrorKind::PendingDependency(module),
+                                ..
+                            }) => {
+                                self.defer_path(key_path, module);
+                                continue;
+                            }
                             _ => false,
                         };
                         if is_root_only_key {
@@ -3989,10 +4020,13 @@ impl<'db> TyChecker<'db> {
         }
         let instantiated = instantiate_trait_pattern_in(self.db, &mut self.table, query);
         let trait_goal = instantiate_trait_self(self.db, instantiated, provider_ty);
-        let GoalSatisfiability::Satisfied(solution) =
-            self.trait_effect_goal_satisfiability(trait_goal)
-        else {
-            return None;
+        let solution = match self.trait_effect_goal_satisfiability(trait_goal) {
+            GoalSatisfiability::Satisfied(solution) => solution,
+            GoalSatisfiability::PendingDependency(reason) => {
+                self.env.defer_for(reason);
+                return None;
+            }
+            _ => return None,
         };
         Some(EffectEvidence {
             provider,
@@ -4424,17 +4458,14 @@ impl<'db> TyChecker<'db> {
                             && !ty.has_invalid(self.db)
                             && !ty.has_projection(self.db)
                     });
-                let specialized = if fixed_key
-                    && goal_holds(
-                        self.db,
-                        TraitSolveCx::new(self.db, scope).with_assumptions(assumptions),
-                        trait_goal,
-                    ) {
+                let result =
+                    self.trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal);
+                let specialized = if let GoalSatisfiability::PendingDependency(reason) = result {
+                    self.env.defer_for(reason);
+                    return Err(Box::new(EffectPatternKey::Trait(pattern)));
+                } else if fixed_key && result.proves(self.db, trait_goal) {
                     trait_goal
-                } else if !fixed_key
-                    && let GoalSatisfiability::Satisfied(solution) = self
-                        .trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal)
-                {
+                } else if !fixed_key && let GoalSatisfiability::Satisfied(solution) = result {
                     let canonical_goal = Canonicalized::new(self.db, trait_goal);
                     let solved = canonical_goal.extract_solution(&mut table, solution);
                     let solved_inst = complete_impl_trait(self.db, solved.implementor)
@@ -5768,9 +5799,8 @@ impl<'db> TyChecker<'db> {
                             inst,
                         )
                     });
-                    if matches!(resolution, Some(GoalSatisfiability::PendingDependency(_))) {
-                        self.env
-                            .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    if let Some(GoalSatisfiability::PendingDependency(reason)) = resolution {
+                        self.env.defer_for(reason);
                     }
                     if matches!(resolution, Some(GoalSatisfiability::UnSat(_))) {
                         self.push_diag(TyDiagCollection::from(
@@ -5814,12 +5844,11 @@ impl<'db> TyChecker<'db> {
                     }
                 }
                 PathRes::InherentConst(recv_ty, impl_, name) => {
-                    if let Some(ty) = instantiate_inherent_const_decl_ty(
-                        self.db,
-                        &mut self.table,
+                    if let Some(ty) = self.check_inherent_const(
                         impl_,
                         recv_ty,
                         name,
+                        path_expr_span.clone().into(),
                     ) {
                         self.env.register_const_ref(
                             expr,

@@ -2892,13 +2892,7 @@ impl<'db> TraitResolutionContext<'db> {
         if let CandidateKind::TraitImpl { selected_impl, .. }
         | CandidateKind::NormalizeImpl { selected_impl, .. } = &kind
         {
-            let pending = if selected_impl.is_pending_derive(self.db) {
-                Some(super::PendingReason::Derive)
-            } else if let ImplementorOrigin::Hir(item) = selected_impl.origin(self.db) {
-                super::constraint::candidate_bounds_pending(self.db, item.into())
-            } else {
-                None
-            };
+            let pending = selected_impl.pending_dependency(self.db);
             if let Some(reason) = pending {
                 reason.record(&mut self.saw_pending);
                 return Transition::Reject;

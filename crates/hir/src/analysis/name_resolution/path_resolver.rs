@@ -2530,8 +2530,14 @@ fn resolve_type_member<'db>(
         if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path, report_application) {
             return Ok(PathRes::Ty(res?));
         }
-        let seg_args =
-            lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
+        let seg_args = lower_generic_arg_list(
+            db,
+            path.generic_args(db),
+            None,
+            scope,
+            assumptions,
+            lowering_cx,
+        );
         let mut faults = Vec::new();
         let assoc_ty = TyId::foldl_reporting_operands(
             db,
@@ -2805,8 +2811,14 @@ fn resolve_type_member<'db>(
     // Deduplicate by normalized type, but preserve and return the original
     // (unnormalized) candidate to avoid prematurely collapsing projections
     // like `T::IntoIter::Item` into `T::Item`.
-    let seg_args =
-        lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
+    let seg_args = lower_generic_arg_list(
+        db,
+        path.generic_args(db),
+        None,
+        scope,
+        assumptions,
+        lowering_cx,
+    );
     let evidence = assoc_ty_candidate_evidence(db, lookup_ty, assumptions);
     let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
     let record_operands = lowering_cx.records_const_dependencies();
@@ -3070,15 +3082,17 @@ fn select_inherent_const_candidate<'db>(
 
             // Conditional inherent impls (`impl<T> Foo<T> where T: Default`)
             // only provide the const when their constraints hold for the
-            // receiver. `NeedsConfirmation` is rejected: nothing downstream
-            // registers the obligation for a later recheck.
+            // receiver. Keep a pending candidate visible so type checking
+            // and evaluation can defer on its instantiated bounds.
             let constraints = collect_constraints(db, impl_.into())
                 .instantiate(db, &fresh_args)
                 .fold_with(db, &mut table);
             let satisfied = constraints.list(db).iter().all(|&constraint| {
                 matches!(
                     is_goal_satisfiable(db, solve_cx, constraint),
-                    GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid
+                    GoalSatisfiability::Satisfied(_)
+                        | GoalSatisfiability::PendingDependency(_)
+                        | GoalSatisfiability::ContainsInvalid
                 )
             });
             if satisfied {
@@ -3871,9 +3885,14 @@ fn resolve_name_res_reporting<'db>(
     // are then rejected or ignored repeats the whole nested lowering whenever a
     // caller resolves the path again in another namespace.
     let args = || {
+        let owner = match nameres.kind {
+            NameResKind::Scope(ScopeId::Item(item)) => GenericParamOwner::from_item_opt(item),
+            _ => None,
+        };
         lower_generic_arg_list_reporting(
             db,
             path.generic_args(db),
+            owner,
             scope,
             assumptions,
             lowering_cx,

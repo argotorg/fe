@@ -24,7 +24,6 @@ use super::{
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
     trait_resolution::PredicateListId,
     ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyBase, TyId},
-    ty_error::first_invalid_ty_cause,
     ty_lower::{lower_generic_arg_list, lower_hir_ty_with_minter},
 };
 use crate::analysis::{
@@ -295,9 +294,10 @@ fn lower_impl_assoc_ty_cycle_initial<'db>(
 /// Self::A)`, would grow each round, so it is the cycle, which then
 /// converges.
 fn without_cycle<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-    match first_invalid_ty_cause(db, ty) {
-        Some(InvalidCause::TypeLoweringCycle) => TyId::invalid(db, InvalidCause::TypeLoweringCycle),
-        _ => ty,
+    if ty.has_invalid(db) && super::visitor::has_lowering_cycle(db, ty) {
+        TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+    } else {
+        ty
     }
 }
 
@@ -708,9 +708,14 @@ pub(crate) fn lower_trait_ref_parts<'db>(
     lowering_cx: &LoweringContext<'db>,
 ) -> TraitRefParts<'db> {
     let generic_args = path.generic_args(db);
-    // Lower provided explicit args (excluding Self) as a type's generic args
-    // are: a path among them is the constant it names, if it names one.
-    let lowered = lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx);
+    let lowered = lower_generic_arg_list(
+        db,
+        generic_args,
+        Some(t.into()),
+        scope,
+        assumptions,
+        lowering_cx,
+    );
     let mut parts = TraitRefParts {
         explicit: Vec::new(),
         bindings: IndexMap::new(),
@@ -803,11 +808,16 @@ fn complete_trait_args_reporting<'db>(
         // A default that faults for the trait's own parameters faults at
         // its declaration, which reports it; otherwise only applying it
         // to this reference's arguments reveals the fault.
-        cause if cause.const_eval_fault().is_some() => TraitArgError::InvalidArg {
-            arg: TyId::invalid(db, cause),
-            applied_default: error.from_default
-                && complete(trait_.self_param(db), &trait_params[1..=explicit.len()]).is_ok(),
-        },
+        cause
+            if matches!(cause, InvalidCause::PendingDependency(..))
+                || cause.const_eval_fault().is_some() =>
+        {
+            TraitArgError::InvalidArg {
+                arg: TyId::invalid(db, cause),
+                applied_default: error.from_default
+                    && complete(trait_.self_param(db), &trait_params[1..=explicit.len()]).is_ok(),
+            }
+        }
         InvalidCause::KindMismatch {
             expected: Some(expected),
             given,

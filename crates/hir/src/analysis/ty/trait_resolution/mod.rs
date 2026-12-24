@@ -691,14 +691,20 @@ pub fn goal_holds<'db>(
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
 ) -> bool {
-    match is_goal_satisfiable(db, solve_cx, goal) {
-        GoalSatisfiability::Satisfied(_) => true,
-        GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
-            !solutions.is_empty() && !goal.args(db).iter().any(|ty| ty.has_var(db))
+    is_goal_satisfiable(db, solve_cx, goal).proves(db, goal)
+}
+
+impl<'db> GoalSatisfiability<'db> {
+    pub(crate) fn proves(&self, db: &'db dyn HirAnalysisDb, goal: TraitInstId<'db>) -> bool {
+        match self {
+            GoalSatisfiability::Satisfied(_) => true,
+            GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
+                !solutions.is_empty() && !goal.args(db).iter().any(|ty| ty.has_var(db))
+            }
+            GoalSatisfiability::PendingDependency(_)
+            | GoalSatisfiability::ContainsInvalid
+            | GoalSatisfiability::UnSat(_) => false,
         }
-        GoalSatisfiability::PendingDependency(_)
-        | GoalSatisfiability::ContainsInvalid
-        | GoalSatisfiability::UnSat(_) => false,
     }
 }
 

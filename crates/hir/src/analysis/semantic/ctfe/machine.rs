@@ -190,6 +190,20 @@ pub enum CtfeError<'db> {
 }
 
 impl<'db> CtfeError<'db> {
+    pub(super) fn check_pending(
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        ty: TyId<'db>,
+    ) -> Result<(), Self> {
+        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, ty) {
+            return Err(Self::PendingDependency {
+                origin,
+                message: reason.message().into(),
+            });
+        }
+        Ok(())
+    }
+
     fn from_invalid_type(
         db: &'db dyn HirAnalysisDb,
         origin: SemOrigin<'db>,
@@ -1542,6 +1556,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
         if let SemConstValue::Type(ty) = value.value(self.db) {
+            CtfeError::check_pending(self.db, origin, *ty)?;
             if ty.has_invalid(self.db) {
                 match ty.invalid_cause(self.db) {
                     Some(
@@ -2030,6 +2045,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> EvalResult<'db, ()> {
         if let Some(mapping) = key.subst(self.db).mapping(self.db) {
             for &arg_ty in mapping.values() {
+                CtfeError::check_pending(self.db, origin, arg_ty)?;
                 if arg_ty.has_invalid(self.db) {
                     match arg_ty.invalid_cause(self.db) {
                         Some(
@@ -2584,6 +2600,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
                     return Err(CtfeError::InvalidBorrow { origin }.into());
                 };
+                CtfeError::check_pending(self.db, origin, ty)?;
                 if !ty.is_array(self.db) || ty.has_invalid(self.db) {
                     return Err(CtfeError::InvalidBody { origin }.into());
                 }
@@ -4470,6 +4487,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )?;
                 let applied = TyId::app(self.db, pred_ty, ty);
+                CtfeError::check_pending(self.db, origin, applied)?;
                 if applied.has_invalid(self.db) {
                     return Err(CtfeError::InvalidOperation {
                         origin,
@@ -4477,7 +4495,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
-                let Some(Ok(goal)) = family_goal(self.db, applied) else {
+                let result = family_goal(self.db, applied);
+                if let Some(Err(crate::analysis::ty::trait_lower::TraitArgError::InvalidArg {
+                    arg,
+                    ..
+                })) = result
+                {
+                    CtfeError::check_pending(self.db, origin, *arg)?;
+                }
+                let Some(Ok(goal)) = result else {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "`implements` requires a concrete unary trait predicate".into(),
@@ -6204,13 +6230,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             assumptions,
         );
         self.record_impl_proof(&proof, origin)?;
-        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, ty) {
-            return Err(CtfeError::PendingDependency {
-                origin,
-                message: reason.message().into(),
-            }
-            .into());
-        }
+        CtfeError::check_pending(self.db, origin, ty)?;
         Ok(ty)
     }
 
@@ -7736,6 +7756,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         assumptions,
                     ),
                 };
+                if let Some((ty, _)) = &application {
+                    CtfeError::check_pending(self.db, origin, *ty)?;
+                }
                 let Some((acc, forms)) = application.filter(|(ty, _)| !ty.has_invalid(self.db))
                 else {
                     return Err(CtfeError::InvalidOperation {
@@ -7748,6 +7771,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         demanded_ground_const_cause, first_invalid_ty_cause,
                     };
                     let form = normalize_ty(self.db, form, scope, assumptions);
+                    CtfeError::check_pending(self.db, origin, form)?;
                     if let Some(cause) = first_invalid_ty_cause(self.db, form)
                         .or_else(|| demanded_ground_const_cause(self.db, form))
                     {
@@ -7845,6 +7869,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     TyId::app(self.db, array_base, elem_ty),
                     TyId::const_ty(self.db, len_const),
                 );
+                CtfeError::check_pending(self.db, origin, array_ty)?;
                 if array_ty.has_invalid(self.db) {
                     return Err(CtfeError::InvalidOperation {
                         origin,

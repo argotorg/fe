@@ -645,12 +645,14 @@ impl<'db> TyChecker<'db> {
                 IndexMap::new(),
                 ModeMarker::None,
             );
-            matches!(
-                is_goal_satisfiable(self.db, solve_cx, inst),
-                GoalSatisfiability::Satisfied(_)
-            )
-            .then(|| inst.project_assoc_ty(self.db, base))
-            .flatten()
+            match is_goal_satisfiable(self.db, solve_cx, inst) {
+                GoalSatisfiability::Satisfied(_) => inst.project_assoc_ty(self.db, base),
+                GoalSatisfiability::PendingDependency(reason) => {
+                    self.env.defer_for(reason);
+                    None
+                }
+                _ => None,
+            }
         })?;
         Some(self.normalize_ty(projection))
     }
@@ -682,10 +684,14 @@ impl<'db> TyChecker<'db> {
                     IndexMap::from_iter([(base, receiver_ty)]),
                     ModeMarker::None,
                 );
-                !matches!(
-                    is_goal_satisfiable(self.db, solve_cx, goal),
-                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
-                )
+                match is_goal_satisfiable(self.db, solve_cx, goal) {
+                    GoalSatisfiability::PendingDependency(reason) => {
+                        self.env.defer_for(reason);
+                        false
+                    }
+                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => false,
+                    _ => true,
+                }
             });
             if drives {
                 return Some((receiver, receiver_ty));
@@ -845,9 +851,8 @@ impl<'db> TyChecker<'db> {
         );
         if base_ty.is_some() {
             match self.trait_effect_goal_satisfiability(goal) {
-                GoalSatisfiability::PendingDependency(_) => {
-                    self.env
-                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                GoalSatisfiability::PendingDependency(reason) => {
+                    self.env.defer_for(reason);
                     return None;
                 }
                 GoalSatisfiability::Satisfied(solution) => {

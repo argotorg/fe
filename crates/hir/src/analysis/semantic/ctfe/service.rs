@@ -2032,6 +2032,9 @@ fn force_const_computation_in_context<'db>(
     cx: &mut ForceContext,
 ) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
     let origin = computation.origin(db);
+    if let Err(error) = CtfeError::check_pending(db, origin, computation.result_ty(db)) {
+        return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+    }
     if computation.result_ty(db).has_invalid(db) {
         return EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::InvalidBody { origin }));
     }
@@ -2160,6 +2163,9 @@ fn force_selected_const_ty<'db>(
     cx: &mut ForceContext,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
+    if let Err(error) = CtfeError::check_pending(db, origin, const_ty.ty(db)) {
+        return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+    }
     if const_ty.ty(db).has_invalid(db) {
         return EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::InvalidBody { origin }));
     }

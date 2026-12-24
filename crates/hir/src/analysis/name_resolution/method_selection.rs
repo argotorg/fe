@@ -912,7 +912,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         }
 
         let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
-        let mut needs_confirmation = false;
+        let mut needs_confirmation = implementor.pending_dependency(self.db).is_some();
         let mut unsatisfied = false;
         for &constraint in implementor.constraints(self.db).list(self.db) {
             let constraint = constraint.fold_with(self.db, &mut table);

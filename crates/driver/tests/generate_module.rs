@@ -5184,3 +5184,138 @@ fn pending_helper_bounds() {
         assert!(pending.contains("19-0000"), "{call}: {pending}");
     }
 }
+
+#[test]
+fn generation_waits_for_method_impl() {
+    let source = assoc_const_query()
+        .replace("const N: usize = 1", "const fn size(self) -> usize { 1 }")
+        .replace("const N: usize = 2", "const fn size(self) -> usize { 2 }")
+        .replace("<Target as HasItem>::N", "Target {}.size()");
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn generation_waits_for_inherent_const_bounds() {
+    for body in [
+        "let _ = Helper<u256>::N",
+        "let _ = match 1 { Helper<u256>::N => true, _ => false }",
+    ] {
+        let extra = "pub trait Gate {}\nimpl Gate for u256 {}\nstruct Helper<T> {}\nimpl<T: generated::Gate> Helper<T> { pub const N: usize = 1 }";
+        let settled = pending_lexical_errors(body, &extra.replace("generated::Gate", "Gate"));
+        assert!(settled.is_empty(), "{body}: {settled}");
+        let errors = pending_lexical_errors(body, extra);
+        assert!(errors.contains("19-0000"), "{body}: {errors}");
+    }
+}
+
+#[test]
+fn generation_waits_for_bound_projection() {
+    let source = projected_header_query()
+        .replace("pub trait Mark {}", "struct Holder<T> {}\nimpl<T: HasItem<Item = u256>> Holder<T> { pub const N: usize = 1 }\npub trait Mark {}")
+        .replace("<Target as HasItem>::Item", "[u8; Holder<Target>::N]")
+        .replace("Mark>(bool)", "Mark>([u8; 1])");
+    let errors = header_diagnostics(&source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    ));
+    assert!(errors.is_empty(), "{errors}");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn generation_waits_for_glob_value_despite_local_type() {
+    let errors = pending_lexical_errors(
+        "let _ = VALUE",
+        "use generated::*\nstruct VALUE { x: u256 }",
+    );
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn generation_waits_for_const_parameter_type() {
+    let body = "let _ = core::reflect::size_of(Buf<1>)";
+    let extra = "struct Buf<const N: generated::IntTy> { x: u256 }";
+    let settled = pending_lexical_errors(body, &extra.replace("generated::IntTy", "usize"));
+    assert!(settled.is_empty(), "{settled}");
+    let errors = pending_lexical_errors(body, extra);
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn generation_waits_for_trait_default() {
+    let body = "let _ = core::reflect::implements<trait Check>(u256)";
+    let extra = "trait Check<const N: generated::IntTy = 1> {}";
+    let settled = pending_lexical_errors(body, &extra.replace("generated::IntTy", "usize"));
+    assert!(settled.is_empty(), "{settled}");
+    let errors = pending_lexical_errors(body, extra);
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn generation_waits_for_effect_key() {
+    let errors = pending_lexical_errors("with (generated::Eff = 1) { true }", "");
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn generation_waits_cycle_sibling() {
+    let errors = pending_lexical_errors(
+        "let _ = core::reflect::size_of(<S as Tr>::A)",
+        "trait Tr { type A }\nstruct S {}\nimpl Tr for S { type A = (generated::G, Self::A) }",
+    );
+    assert!(errors.contains("cyclic const evaluation"), "{errors}");
+}
+
+#[test]
+fn generation_waits_for_blanket_impl_anchor() {
+    let body = "let _ = core::reflect::implements<trait core::Default>(Local)";
+    for anchor in [
+        "impl<T: generated::Marker> core::Default for T { fn default() -> Self { loop {} } }",
+        "impl Marker for generated::Other {}\nimpl<T: Marker> core::Default for T { fn default() -> Self { loop {} } }",
+    ] {
+        let extra = format!("struct Local {{}}\ntrait Marker {{}}\n{anchor}");
+        let settled = pending_lexical_errors(
+            body,
+            &extra
+                .replace("generated::Marker", "Marker")
+                .replace("generated::Other", "Local"),
+        );
+        assert!(settled.is_empty(), "{anchor}: {settled}");
+        let errors = pending_lexical_errors(body, &extra);
+        assert!(errors.contains("19-0000"), "{anchor}: {errors}");
+    }
+}
+
+#[test]
+fn generation_waits_for_value_with_builtin_type_spelling() {
+    for import in ["VALUE as String", "*"] {
+        let errors = pending_lexical_errors(
+            "let _ = helpers::String",
+            &format!("mod helpers {{ pub use super::generated::{import} }}"),
+        );
+        assert!(errors.contains("19-0000"), "{import}: {errors}");
+    }
+}
+
+#[test]
+fn pending_glob_preserves_declared_type_arguments() {
+    let errors = pending_lexical_errors(
+        "let _ = core::reflect::implements<trait Check<helpers::Local>>(Subject)\nlet _ = helper<helpers::Local>()",
+        r#"
+mod helpers {
+    pub use super::generated::*
+    pub struct Local {}
+}
+struct Subject {}
+trait Check<T> {}
+const fn helper<T>() -> bool { true }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

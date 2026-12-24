@@ -316,8 +316,8 @@ pub(crate) fn decl_constraint_pairs<'db>(
 pub(crate) fn decl_bounds_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-) -> bool {
-    decl_bounds(db, owner).pending.is_some()
+) -> Option<super::PendingReason> {
+    decl_bounds(db, owner).pending
 }
 
 #[salsa::tracked(cycle_initial=bounds_initial)]
@@ -360,7 +360,7 @@ fn candidate_decl_constraint_pairs<'db>(
     }
 }
 
-pub(super) fn candidate_bounds_pending<'db>(
+pub(crate) fn candidate_bounds_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
 ) -> Option<super::PendingReason> {
