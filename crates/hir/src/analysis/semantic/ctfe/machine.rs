@@ -4849,13 +4849,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ty: TyId<'db>,
         caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
     ) -> Vec<(String, TyId<'db>, bool)> {
-        use crate::analysis::name_resolution::is_scope_visible_from;
         use crate::analysis::ty::adt_def::AdtRef;
         use crate::hir_def::{FieldParent, Visibility, scope_graph::ScopeId};
 
-        let ty = ty.as_view(self.db).unwrap_or(ty);
-        if let Some(AdtRef::Struct(struct_)) = ty.adt_ref(self.db) {
-            let field_tys = ty.field_types(self.db);
+        let unwrapped = ty.as_view(self.db).unwrap_or(ty);
+        if let Some(AdtRef::Struct(struct_)) = unwrapped.adt_ref(self.db) {
+            let field_tys = unwrapped.field_types(self.db);
             let mut visible = Vec::new();
             for (idx, (field_view, &field_ty)) in FieldParent::Struct(struct_)
                 .fields(self.db)
@@ -4863,7 +4862,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .enumerate()
             {
                 let field_scope = ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
-                if !is_scope_visible_from(self.db, field_scope, caller_scope) {
+                if !self.is_field_visible_for_ty(ty, field_scope, caller_scope) {
                     continue;
                 }
                 let name = field_view
@@ -4873,8 +4872,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 visible.push((name, field_ty, is_public));
             }
             visible
-        } else if ty.is_tuple(self.db) {
-            ty.field_types(self.db)
+        } else if unwrapped.is_tuple(self.db) {
+            unwrapped
+                .field_types(self.db)
                 .into_iter()
                 .map(|elem_ty| (String::new(), elem_ty, true))
                 .collect()

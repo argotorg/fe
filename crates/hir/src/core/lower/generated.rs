@@ -189,87 +189,14 @@ impl<'db> FileLowerCtxt<'db> {
     pub(super) fn param_shadows(
         &mut self,
         params: Option<crate::hir_def::FuncParamListId<'db>>,
-        syntax: Option<ast::FuncParamList>,
     ) -> Vec<(CaptureDomain, String)> {
         let db = self.db();
-        let mut out: Vec<_> = params
+        params
             .into_iter()
             .flat_map(|list| list.data(db))
             .filter_map(|p| p.name())
             .map(|name| (CaptureDomain::Value, name.data(db).to_string()))
-            .collect();
-        if let Some(list) = syntax {
-            self.visit_params(&list, &mut |_, param| {
-                if let Some(pat) = param.pat() {
-                    Self::collect_ast_pat_binding_shadows_into(pat, &mut out);
-                }
-            });
-        }
-        out
-    }
-
-    pub(super) fn collect_ast_pat_binding_shadows(
-        pat: Option<ast::Pat>,
-    ) -> Vec<(CaptureDomain, String)> {
-        let mut out = Vec::new();
-        if let Some(pat) = pat {
-            Self::collect_ast_pat_binding_shadows_into(pat, &mut out);
-        }
-        out
-    }
-
-    fn collect_ast_pat_binding_shadows_into(pat: ast::Pat, out: &mut Vec<(CaptureDomain, String)>) {
-        use parser::ast::GenericArgsOwner;
-        match pat.kind() {
-            ast::PatKind::Path(path_pat) => {
-                if let Some(path) = path_pat.path() {
-                    let mut segs = path.into_iter();
-                    if let (Some(seg), None) = (segs.next(), segs.next())
-                        && seg.generic_args().is_none()
-                        && let Some(ast::PathSegmentKind::Ident(tok)) = seg.kind()
-                    {
-                        out.push((CaptureDomain::Value, tok.text().to_string()));
-                    }
-                }
-            }
-            ast::PatKind::Tuple(tup) => {
-                if let Some(elems) = tup.elems() {
-                    for elem in elems {
-                        Self::collect_ast_pat_binding_shadows_into(elem, out);
-                    }
-                }
-            }
-            ast::PatKind::PathTuple(pt) => {
-                if let Some(elems) = pt.elems() {
-                    for elem in elems {
-                        Self::collect_ast_pat_binding_shadows_into(elem, out);
-                    }
-                }
-            }
-            ast::PatKind::Record(rec) => {
-                if let Some(fields) = rec.fields() {
-                    for field in fields {
-                        if let Some(sub) = field.pat() {
-                            Self::collect_ast_pat_binding_shadows_into(sub, out);
-                        } else if let Some(name) = field.name() {
-                            out.push((CaptureDomain::Value, name.text().to_string()));
-                        }
-                    }
-                }
-            }
-            ast::PatKind::Or(or) => {
-                if let Some(lhs) = or.lhs() {
-                    Self::collect_ast_pat_binding_shadows_into(lhs, out);
-                }
-                if let Some(rhs) = or.rhs() {
-                    Self::collect_ast_pat_binding_shadows_into(rhs, out);
-                }
-            }
-            ast::PatKind::WildCard(_)
-            | ast::PatKind::Rest(_)
-            | ast::PatKind::Lit(_)
-            | ast::PatKind::QuoteHole(_) => {}
-        }
+            .collect()
     }
 
     pub(super) fn is_quote_capture_shadowed(&self, name: &str, domain: CaptureDomain) -> bool {
@@ -1571,6 +1498,33 @@ impl<'db> BodyCtxt<'_, 'db> {
         }
     }
 
+    pub(super) fn pattern_shadows(&self, pat: PatId) -> Vec<(CaptureDomain, String)> {
+        let db = self.f_ctxt.db();
+        let mut shadows = Vec::new();
+        let mut stack = vec![pat];
+        while let Some(id) = stack.pop() {
+            match &self.pats[id] {
+                Partial::Present(Pat::Path(Partial::Present(path), _)) => {
+                    if let Some(name) = path.as_ident(db) {
+                        shadows.push((CaptureDomain::Value, name.data(db).to_string()));
+                    }
+                }
+                Partial::Present(Pat::Tuple(items) | Pat::PathTuple(_, items)) => {
+                    stack.extend(items)
+                }
+                Partial::Present(Pat::Record(_, fields)) => {
+                    stack.extend(fields.iter().map(|field| field.pat))
+                }
+                Partial::Present(Pat::Or(left, right)) => stack.extend([*left, *right]),
+                Partial::Absent
+                | Partial::Present(
+                    Pat::Path(Partial::Absent, _) | Pat::WildCard | Pat::Rest | Pat::Lit(_),
+                ) => {}
+            }
+        }
+        shadows
+    }
+
     pub(super) fn lower_statement_list(
         &mut self,
         list: &parser::SyntaxNode,
@@ -1578,15 +1532,7 @@ impl<'db> BodyCtxt<'_, 'db> {
     ) {
         for child in list.children() {
             if let Some(stmt) = ast::Stmt::cast(child.clone()) {
-                let bindings = if !self.f_ctxt.quote_frames.is_empty()
-                    && let ast::StmtKind::Let(binding) = stmt.kind()
-                {
-                    FileLowerCtxt::collect_ast_pat_binding_shadows(binding.pat())
-                } else {
-                    Vec::new()
-                };
                 self.lower_stmt_or_splice(stmt, out);
-                self.f_ctxt.add_quote_capture_shadows(bindings);
             } else if matches!(
                 child.kind(),
                 SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr

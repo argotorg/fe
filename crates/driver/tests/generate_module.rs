@@ -2491,7 +2491,7 @@ fn quote_regression_spliced_import() {
         let alias = ident_of([87])
         quote {
             pub use super::${name} as ${alias}
-            pub const RESULT: u256 = ${alias}
+            pub const RESULT: u256 = W
         }
     "#,
         "pub const V: u256 = 7\nstatic_assert(generated::W == 7)\nstatic_assert(generated::RESULT == 7)",
@@ -2523,6 +2523,33 @@ fn quote_regression_primitive_not_rebound() {
         }
     "#,
         "static_assert(generated::RESULT == 7)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_spliced_pattern_capture() {
+    let errors = check_generated(
+        r#"
+        let name = ident_of([120])
+        quote { pub const fn test() -> u256 { let ${name}: u256 = 5
+            x } }
+    "#,
+        "static_assert(generated::test() == 5)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_spliced_var() {
+    let errors = check_generated(
+        r#"
+        let name = ident_of([118])
+        quote { pub const fn test() -> u256 { var ${name}: u256 = 5
+            v = 7
+            v } }
+    "#,
+        "static_assert(generated::test() == 7)",
     );
     assert!(errors.is_empty(), "{errors}");
 }

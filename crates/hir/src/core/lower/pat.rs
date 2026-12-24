@@ -116,28 +116,26 @@ impl<'db> Pat<'db> {
         let Some(ast) = ast else {
             return ctxt.push_missing_pat();
         };
-        if let ast::PatKind::Path(path_ast) = ast.kind()
-            && (is_var || path_ast.mut_token().is_some())
-        {
-            let is_single_ident = path_ast.path().is_some_and(|p| {
-                let mut segs = p.into_iter();
-                matches!(
-                    (segs.next(), segs.next()),
-                    (Some(seg), None)
-                        if seg.generic_args().is_none()
-                            && matches!(seg.kind(), Some(ast::PathSegmentKind::Ident(_)))
-                )
-            });
-            if is_single_ident {
-                ctxt.f_ctxt.quote_capture_paused += 1;
+        let mark_var =
+            is_var || matches!(ast.kind(), ast::PatKind::Path(p) if p.mut_token().is_some());
+        let spliced = matches!(ast.kind(), ast::PatKind::QuoteHole(_));
+        let id = Pat::lower_ast(ctxt, ast);
+        if mark_var {
+            use crate::hir_def::Partial;
+            let db = ctxt.f_ctxt.db();
+            match &mut ctxt.pats[id] {
+                Partial::Present(Pat::Path(Partial::Present(path), marker))
+                    if !spliced || path.as_ident(db).is_some() =>
+                {
+                    *marker = BindingMarker::Var
+                }
+                _ if spliced => ctxt
+                    .f_ctxt
+                    .report_generation_error("var requires a single binding name"),
+                _ => {}
             }
-            let path = PathId::lower_ast_partial(ctxt.f_ctxt, path_ast.path());
-            if is_single_ident {
-                ctxt.f_ctxt.quote_capture_paused -= 1;
-            }
-            return ctxt.push_pat(Pat::Path(path, BindingMarker::Var), HirOrigin::raw(&ast));
         }
-        Pat::lower_ast(ctxt, ast)
+        id
     }
 
     pub(super) fn lower_ast_opt(ctxt: &mut BodyCtxt<'_, 'db>, ast: Option<ast::Pat>) -> PatId {

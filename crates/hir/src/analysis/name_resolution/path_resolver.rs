@@ -780,8 +780,16 @@ pub(crate) fn name_res_matches_quote_frame<'db>(
     res: &NameRes<'db>,
     frame_id: usize,
 ) -> bool {
-    res.scope()
-        .is_some_and(|s| s.data(db).quote_frame_id == Some(frame_id))
+    use super::name_resolver::NameDerivation;
+    // An import introduces a binding in its own fragment, even when the
+    // imported declaration comes from an authored module.
+    let binding = match res.derivation.origin() {
+        NameDerivation::NamedImported(use_) | NameDerivation::GlobImported(use_) => {
+            Some(ScopeId::from_item((*use_).into()))
+        }
+        _ => res.scope(),
+    };
+    binding.is_some_and(|s| s.data(db).quote_frame_id == Some(frame_id))
 }
 
 fn quote_head_matches_generated_mod<'db>(

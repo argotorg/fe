@@ -727,7 +727,7 @@ impl<'db> Func<'db> {
         // their imports and collects their impls. Other bodies are lowered when
         // first needed (`Func::body`).
         if pushed_shadows {
-            let mut param_shadows = ctxt.param_shadows(params.to_opt(), sig.params());
+            let mut param_shadows = ctxt.param_shadows(params.to_opt());
             param_shadows.extend(
                 effects
                     .data(ctxt.db())

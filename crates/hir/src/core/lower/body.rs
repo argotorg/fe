@@ -211,6 +211,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
                 if quoted {
                     self.f_ctxt.quote_frames.pop();
                 }
+                if quoted {
+                    self.f_ctxt
+                        .add_quote_capture_shadows(self.pattern_shadows(pat));
+                }
                 let name = FuncParamName::destructured(self.f_ctxt.db(), idx);
                 let ptr = SyntaxNodePtr::new(param.syntax());
                 let source = self.push_expr(

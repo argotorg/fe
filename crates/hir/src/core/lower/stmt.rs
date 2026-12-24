@@ -19,6 +19,10 @@ impl<'db> Stmt<'db> {
                     .else_block()
                     .and_then(|block| ast::Expr::cast(block.syntax().clone()))
                     .map(|block| Expr::lower_ast(ctxt, block));
+                if !ctxt.f_ctxt.quote_frames.is_empty() {
+                    ctxt.f_ctxt
+                        .add_quote_capture_shadows(ctxt.pattern_shadows(pat));
+                }
                 (Stmt::Let(pat, ty, init, else_), HirOrigin::raw(&ast))
             }
             ast::StmtKind::For(for_) => {
@@ -27,7 +31,7 @@ impl<'db> Stmt<'db> {
                 let iter = Expr::push_to_body_opt(ctxt, for_.iterable());
                 let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
                 if pushed_shadow {
-                    let shadows = super::FileLowerCtxt::collect_ast_pat_binding_shadows(for_.pat());
+                    let shadows = ctxt.pattern_shadows(bind);
                     ctxt.f_ctxt.push_quote_capture_shadows(shadows);
                 }
                 let body = Expr::push_to_body_opt(

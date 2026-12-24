@@ -52,12 +52,12 @@ impl<'db> Expr<'db> {
                 let ret_ty = closure
                     .ret_ty()
                     .map(|ret_ty| TypeId::lower_ast(ctxt.f_ctxt, ret_ty));
-                let lets = ctxt.lower_param_lets(closure.params());
                 let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
                 if pushed_shadow {
-                    let shadows = ctxt.f_ctxt.param_shadows(Some(params), closure.params());
+                    let shadows = ctxt.f_ctxt.param_shadows(Some(params));
                     ctxt.f_ctxt.push_quote_capture_shadows(shadows);
                 }
+                let lets = ctxt.lower_param_lets(closure.params());
                 let body = Self::lower_ast_after(ctxt, closure.body(), lets);
                 if pushed_shadow {
                     ctxt.f_ctxt.pop_quote_capture_shadows();
@@ -639,9 +639,8 @@ impl Cond {
                 let pat = Pat::lower_ast_opt(ctxt, let_expr.pat());
                 let scrutinee = Expr::push_to_body_opt(ctxt, let_expr.expr());
                 if !ctxt.f_ctxt.quote_frames.is_empty() {
-                    ctxt.f_ctxt.add_quote_capture_shadows(
-                        super::FileLowerCtxt::collect_ast_pat_binding_shadows(let_expr.pat()),
-                    );
+                    ctxt.f_ctxt
+                        .add_quote_capture_shadows(ctxt.pattern_shadows(pat));
                 }
                 Self::Let(pat, scrutinee)
             }
@@ -747,7 +746,7 @@ impl MatchArm {
         let pat = Pat::lower_ast_opt(ctxt, ast.pat());
         let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
         if pushed_shadow {
-            let shadows = super::FileLowerCtxt::collect_ast_pat_binding_shadows(ast.pat());
+            let shadows = ctxt.pattern_shadows(pat);
             ctxt.f_ctxt.push_quote_capture_shadows(shadows);
         }
         let body = Expr::push_to_body_opt(ctxt, ast.body());
