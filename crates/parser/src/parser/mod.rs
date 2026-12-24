@@ -90,10 +90,14 @@ pub(crate) enum ProbeKind {
     ParenTypePath,
     /// A call-shaped computed type path root (`f(...)::...`).
     CallTypePath,
+    CallTypeSuffix,
     /// A generic argument list, as opposed to a comparison. `expr_path`
     /// marks a segment of an expression's path (see
     /// `path::PathSegmentScope`).
-    GenericArgList { is_expr: bool, expr_path: bool },
+    GenericArgList {
+        is_expr: bool,
+        expr_path: bool,
+    },
 }
 
 impl<S: TokenStream> Parser<S> {

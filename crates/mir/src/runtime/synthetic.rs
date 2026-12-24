@@ -15,6 +15,7 @@ use hir::{
     },
 };
 
+use crate::runtime::package::guard_value_at_dispatch;
 use crate::{
     db::MirDb,
     instance::{
@@ -135,10 +136,12 @@ pub(crate) fn lower_synthetic_runtime_body<'db>(
             ..
         } => builder.build_contract_init_root(contract, init_abi, runtime_region),
         RuntimeSyntheticSpec::ContractRuntimeRoot {
-            dispatch, default, ..
-        } => builder.build_dispatch_root(&dispatch, default),
+            contract,
+            dispatch,
+            default,
+        } => builder.build_dispatch_root(&dispatch, default, guard_value_at_dispatch(db, contract)),
         RuntimeSyntheticSpec::TestSuiteRoot { dispatch } => {
-            builder.build_dispatch_root(&dispatch, DispatchDefault::RevertEmpty)
+            builder.build_dispatch_root(&dispatch, DispatchDefault::RevertEmpty, false)
         }
     }
     let mut body = builder.finish();
@@ -573,7 +576,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
         plan: ContractRecvAbiPlan<'db>,
     ) -> Result<(), LowerError> {
         let zero = self.push_const_word(RBlockId::from_u32(0), 0);
-        let cont_bb = if plan.payable {
+        let cont_bb = if plan.payable || guard_value_at_dispatch(self.db, plan.contract) {
             RBlockId::from_u32(0)
         } else {
             self.emit_nonpayable_guard(zero)
@@ -850,8 +853,15 @@ impl<'db> SyntheticBodyBuilder<'db> {
         &mut self,
         dispatch: &[crate::runtime::DispatchArm<'db>],
         default: DispatchDefault<'db>,
+        guard_value: bool,
     ) {
         let entry = RBlockId::from_u32(0);
+        let entry = if guard_value {
+            let zero = self.push_const_word(entry, 0);
+            self.emit_nonpayable_guard(zero)
+        } else {
+            entry
+        };
         // CALLDATALOAD right-pads short inputs with zeros. A prefix shorter
         // than four bytes can only match a selector whose final byte is zero.
         // Otherwise the switch itself sends every short call to the default.

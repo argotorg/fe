@@ -153,6 +153,17 @@ fn lower_hir_ty_impl<'db>(
             } else {
                 let args =
                     lower_generic_arg_list(db, *generic_args, scope, assumptions, lowering_cx);
+                // An applied neutral needs its constructor kind before foldl.
+                // Keep unapplied structural scans independent of call resolution.
+                let base = if lowering_cx.const_bodies() == ConstBodyLowering::Deferred
+                    && let TyData::TypeEval(eval) = base.data(db)
+                    && let Some(body) = body.to_opt()
+                    && let Some(kind) = infer_type_expr_expected_ty(db, body).is_type_val(db)
+                {
+                    TyId::type_eval_with_profile(db, eval.data(db).clone(), kind, eval.profile(db))
+                } else {
+                    base
+                };
                 TyId::foldl(db, base, &args)
             }
         }
@@ -499,7 +510,7 @@ fn probe_type_expr_result<'db>(
 ) -> Option<TyId<'db>> {
     // Follow result positions only. The body checker unifies all branches.
     let probe = |expr| probe_type_expr_result(db, body, expr);
-    let callee = match expr.data(db, body) {
+    let (callee, args) = match expr.data(db, body) {
         Partial::Present(Expr::Block(stmts, _)) => {
             let Partial::Present(Stmt::Expr(tail)) = stmts.last()?.data(db, body) else {
                 return None;
@@ -526,19 +537,41 @@ fn probe_type_expr_result<'db>(
             };
             return Some(TyId::type_of_kind(db, ty.kind(db).clone()));
         }
-        Partial::Present(Expr::Call(callee, _)) => callee,
+        Partial::Present(Expr::Call(callee, args)) => (callee, args),
         _ => return None,
     };
     let Partial::Present(Expr::Path(Partial::Present(callee_path))) = callee.data(db, body) else {
         return None;
     };
-    if let Ok(res) = resolve_path(
+    let res = resolve_path(
         db,
         *callee_path,
         body.scope(),
         super::const_ty::assumptions_for_body(db, body),
         true,
-    ) && let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
+    )
+    .ok()?;
+    if matches!(
+        res,
+        PathRes::Const(..) | PathRes::TraitConst(..) | PathRes::InherentConst(..)
+    ) {
+        use super::ty_check::{BodyOwner, infer_body};
+        // A value call obtains its output from the selected Fn implementation.
+        let owner = BodyOwner::AnonConstBody {
+            body,
+            expected: TyId::type_ty(db),
+        };
+        let (_, typed) = infer_body(db, owner);
+        let ret = typed.callable_expr(expr)?.ret_ty(db);
+        let ret = normalize_ty(
+            db,
+            ret,
+            body.scope(),
+            super::const_ty::assumptions_for_body(db, body),
+        );
+        return ret.is_type_val(db).map(|_| ret);
+    }
+    if let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
         && let Some(hir_ret_ty) = func.ret_type_ref(db)
     {
         let ret_ty = lower_hir_ty(
@@ -596,6 +629,25 @@ fn probe_type_expr_result<'db>(
             && ret_ty.is_type_val(db).is_some()
         {
             return Some(ret_ty);
+        }
+        // A missing result parameter can be inferred from a value argument
+        // of that same parameter type. The body checker still checks all
+        // arguments against each other and the resulting expectation.
+        if matches!(ret_ty.data(db), TyData::TyParam(_))
+            && let Some(index) = params
+                .params(db)
+                .iter()
+                .skip(offset)
+                .position(|&p| p == ret_ty)
+            && matches!(
+                callee_path.generic_args(db).data(db).get(index),
+                None | Some(GenericArg::Infer)
+            )
+        {
+            return args.iter().enumerate().find_map(|(index, arg)| {
+                let formal = func.arg_ty(db, index)?.instantiate_identity();
+                (formal == ret_ty).then(|| probe(arg.expr)).flatten()
+            });
         }
     }
     None

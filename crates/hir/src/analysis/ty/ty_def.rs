@@ -261,6 +261,7 @@ impl<'db> TyId<'db> {
         }
         struct Finder<'db> {
             db: &'db dyn HirAnalysisDb,
+            seen: FxHashSet<TyId<'db>>,
             found: bool,
         }
         impl<'db> super::visitor::TyVisitor<'db> for Finder<'db> {
@@ -268,17 +269,23 @@ impl<'db> TyId<'db> {
                 self.db
             }
             fn visit_ty(&mut self, ty: TyId<'db>) {
-                if self.found || !ty.has_projection(self.db) {
+                if self.found || !ty.has_projection(self.db) || !self.seen.insert(ty) {
                     return;
                 }
                 if matches!(ty.data(self.db), TyData::TypeEval(_)) {
                     self.found = true;
                     return;
                 }
+                #[cfg(test)]
+                tests::TYPE_EVAL_VISITS.set(tests::TYPE_EVAL_VISITS.get() + 1);
                 super::visitor::walk_ty(self, ty);
             }
         }
-        let mut finder = Finder { db, found: false };
+        let mut finder = Finder {
+            db,
+            seen: FxHashSet::default(),
+            found: false,
+        };
         super::visitor::TyVisitable::visit_with(&self, &mut finder);
         finder.found
     }
@@ -3970,6 +3977,32 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
 mod tests {
     use super::*;
     use crate::test_db::HirAnalysisTestDb;
+
+    thread_local! {
+        pub(super) static TYPE_EVAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn contains_type_eval_visits_shared_projections_once() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("shared.fe".into(), "trait Marker {}");
+        let (module, _) = db.top_mod(file);
+        let inst = TraitInstId::new(
+            &db,
+            module.all_traits(&db)[0],
+            vec![TyId::u8(&db)],
+            common::indexmap::IndexMap::new(),
+            ModeMarker::None,
+        );
+        let mut ty = TyId::qualified_ty(&db, inst);
+        for depth in 1..=32 {
+            ty = TyId::tuple_with_elems(&db, &[ty, ty]);
+            TYPE_EVAL_VISITS.set(0);
+            assert!(!ty.contains_type_eval(&db));
+            // Each pair adds two applications above the shared projection.
+            assert_eq!(TYPE_EVAL_VISITS.get(), 2 * depth + 1);
+        }
+    }
 
     #[test]
     fn params_shape_terms() {

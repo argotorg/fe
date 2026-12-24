@@ -19,13 +19,26 @@ impl super::Parse for PathScope {
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
-        parser.parse(PathSegmentScope::new(
-            self.is_expr,
-            self.is_expr,
-            !self.no_computed_root,
-        ))?;
+        let start = parser.parse_cp(
+            PathSegmentScope::new(self.is_expr, self.is_expr, !self.no_computed_root),
+            None,
+        )?;
         while parser.bump_if(SyntaxKind::Colon2) {
             parser.parse(PathSegmentScope::new(false, self.is_expr, false))?;
+            if !self.no_computed_root && is_call_type_suffix(parser) {
+                // In a()::b()::Item the path through b is itself the callee
+                // of the next computed root. Reuse its already parsed prefix.
+                parser.enter::<PathScope>(Some(start));
+                parser.leave(start);
+                parser.enter::<PathTypeScope>(Some(start));
+                parser.leave(start);
+                parser.enter::<PathSegmentScope>(Some(start));
+                let call = parser.parse_cp(CallTypeScope::default(), Some(start));
+                parser.leave(start);
+                call.map_err(|_| {
+                    ParseError::expected(&[SyntaxKind::PathSegment], None, parser.end_of_prev_token)
+                })?;
+            }
         }
         Ok(())
     }
@@ -253,12 +266,17 @@ pub(super) fn is_paren_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool
 
 fn is_call_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     parser.probe(ProbeKind::CallTypePath, |parser| {
-        parser.parses_without_error(PathTypeScope::new(true))
-            && parser.current_kind() == Some(SyntaxKind::LParen)
-            && parser.parses_without_error(CallTypeScope::default())
-            && parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
-            && parser.peek_two() != (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt))
+        parser.parses_without_error(PathTypeScope::new(true)) && is_call_type_suffix(parser)
     })
+}
+
+fn is_call_type_suffix<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.current_kind() == Some(SyntaxKind::LParen)
+        && parser.probe(ProbeKind::CallTypeSuffix, |parser| {
+            parser.parses_without_error(CallTypeScope::default())
+                && parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
+                && parser.peek_two() != (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt))
+        })
 }
 
 pub(super) fn is_path_segment(kind: SyntaxKind) -> bool {
