@@ -933,6 +933,7 @@ fn single_hole_expect(node: &parser::SyntaxNode) -> QuoteHoleExpect {
         SyntaxKind::QuoteHolePat => QuoteHoleExpect::Pat,
         SyntaxKind::QuoteHoleArm => QuoteHoleExpect::Arm,
         SyntaxKind::QuoteHole => match parent_kind {
+            Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
             Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
             Some(
                 SyntaxKind::QuoteItemList
@@ -1149,9 +1150,7 @@ pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
             _ => {}
         }
     }
-    // Unmarked `{ ... }` block: expression by default, or item if guided
-    // by expected type.
-    &[CodeKind::Expr, CodeKind::Item]
+    &[CodeKind::Expr]
 }
 
 // Append spines are flattened iteratively. Every other nested code edge

@@ -2553,3 +2553,33 @@ fn quote_regression_spliced_var() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_whole_where() {
+    let errors = check_generated(
+        r#"
+        let bounds: Code<Where> = quote { where T: Required }
+        let copy: Code<Where> = quote { where ${bounds} }
+        quote {
+            pub trait Required { fn answer(self) -> u256 }
+            pub fn test<T>(_ value: T) -> u256 where ${copy} {
+                value.answer()
+            }
+        }
+    "#,
+        "",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_expression_item() {
+    let errors = check_generated(
+        r#"
+        let invalid: Code<Item> = quote { 1 + 2 }
+        quote { pub struct Ok {} }
+    "#,
+        "",
+    );
+    assert!(errors.contains("Code<Item>"), "{errors}");
+}
