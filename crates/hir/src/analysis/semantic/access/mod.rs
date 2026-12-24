@@ -495,8 +495,11 @@ fn collect_semantic_access_with_blocked<'db>(
             continue;
         }
         let owner = instance.key(db).owner(db);
+        if first_visit {
+            emit_target_type_diags(db, instance, &mut diags);
+        }
         if first_runtime_visit {
-            emit_runtime_compile_time_only_diags(db, instance, &mut diags);
+            emit_runtime_type_diags(db, instance, &mut diags);
         }
         if first_visit
             && let Some(trust) = &trust
@@ -1043,7 +1046,141 @@ fn collect_runtime_const_eval_failures<'db>(
     diags
 }
 
-fn emit_runtime_compile_time_only_diags<'db>(
+fn emit_target_type_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    diags: &mut Vec<Box<dyn DiagnosticVoucher + 'db>>,
+) {
+    use crate::analysis::ty::diagnostics::TyLowerDiag;
+    use crate::analysis::ty::ty_check::LocalBinding;
+    use crate::analysis::ty::ty_def::TyId;
+    use crate::hir_def::CallableDef;
+    use crate::span::DynLazySpan;
+
+    let owner = instance.key(db).owner(db);
+    let Some(body) = owner.body(db) else {
+        return;
+    };
+    if crate::analysis::ty::is_builtin_ingot(owner.scope().ingot(db).kind(db)) {
+        return;
+    }
+    let typed = instance.key(db).typed_body(db);
+    let scope = owner.scope();
+    let assumptions = instance.assumptions(db);
+    // Closures share the expression arena with their enclosing function, but
+    // number their effect slots independently. Only look up a specialized
+    // provider in the instance that owns the slot.
+    let site = crate::analysis::semantic::effect_param_site_with_db(db, owner);
+    let value_ty = |id| match typed.expr_binding(id) {
+        Some(
+            binding @ LocalBinding::EffectParam {
+                site: binding_site, ..
+            },
+        ) if Some(binding_site) == site => instance.binding_ty(db, binding),
+        _ => typed.expr_ty(db, id),
+    };
+    for (_, expr) in body.exprs(db).iter() {
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::With(entries, _)) = expr else {
+            continue;
+        };
+        for entry in entries {
+            if entry.key_path.is_some() {
+                continue;
+            }
+            let ty = instance.normalized_ty(db, value_ty(entry.value));
+            if crate::analysis::ty::denies_unkeyed_provider(db, scope, assumptions, ty) {
+                diags.push(Box::new(
+                    crate::analysis::ty::diagnostics::BodyDiag::WithRootOnlyEffect {
+                        primary: entry.value.span(body).into(),
+                        key: None,
+                        given: ty,
+                    },
+                ));
+            }
+        }
+    }
+    if !crate::analysis::ty::scope_allows_all_primitives(db, scope)
+        && (body
+            .exprs(db)
+            .iter()
+            .any(|(id, _)| typed.associated_receiver_denied(db, id, scope, assumptions))
+            || typed
+                .const_refs()
+                .any(|reference| reference.receiver_denied(db, scope, assumptions))
+            || instance
+                .effect_requirements(db)
+                .iter()
+                .any(|req| req.key.contains_denied_primitive(db, scope, assumptions))
+            || typed
+                .signature()
+                .list(db)
+                .iter()
+                .any(|inst| inst.contains_denied_primitive(db, scope, assumptions, true)))
+    {
+        diags.push(Box::new(TyLowerDiag::GpuU64RequiresCapability {
+            span: body.span().into(),
+        }));
+    }
+    if let BodyOwner::Func(func, _) = owner {
+        let args = instance.key(db).subst(db).generic_args(db);
+        if !args.is_empty() {
+            for diag in func.target_signature_diags(db, |ty| {
+                let ty = crate::analysis::ty::binder::Binder::bind(func.into(), ty)
+                    .instantiate(db, args);
+                crate::analysis::ty::normalize::normalize_ty(db, ty, scope, assumptions)
+            }) {
+                diags.push(Box::new(diag));
+            }
+        }
+    }
+    let mut check = |ty: TyId<'db>, span: DynLazySpan<'db>, position| {
+        let ty = crate::analysis::ty::normalize::normalize_ty(db, ty, scope, assumptions);
+        if ty.contains_denied_primitive(db, Some(scope)) {
+            diags.push(Box::new(TyLowerDiag::GpuU64RequiresCapability {
+                span: span.clone(),
+            }));
+        }
+        if ty.contains_root_only_provider(db) {
+            diags.push(Box::new(TyLowerDiag::RootEffectTypeInValuePosition {
+                span,
+                ty,
+                position,
+            }));
+        }
+    };
+    for (ty, span) in typed.written_target_types() {
+        check(*ty, span.clone(), "a type annotation or argument");
+    }
+    for (id, pat) in body.pats(db).iter() {
+        if pat.is_present() {
+            check(
+                typed.pat_ty(db, id),
+                id.span(body).into(),
+                "a local variable",
+            );
+        }
+    }
+    for id in typed.ordinary_value_exprs(db, body) {
+        check(value_ty(id), id.span(body).into(), "a value expression");
+        if let Some(call) = typed.callable_expr(id)
+            && let CallableDef::Func(func) = call.callable_def
+        {
+            // Hidden provider parameters and the method receiver are not
+            // source generic arguments.
+            let params = crate::analysis::ty::ty_lower::collect_generic_params(db, func.into());
+            let start = params.offset_to_explicit_params_position(db);
+            for &arg in call.generic_args().iter().skip(start).take(
+                crate::hir_def::GenericParamOwner::Func(func)
+                    .params(db)
+                    .count(),
+            ) {
+                check(arg, id.span(body).into(), "a generic argument");
+            }
+        }
+    }
+}
+
+fn emit_runtime_type_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     diags: &mut Vec<Box<dyn DiagnosticVoucher + 'db>>,
@@ -2268,6 +2405,47 @@ pub(crate) fn check_const_drops<'db>(
 mod tests {
     use super::*;
     use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    fn native_target_diags(source: &str) -> String {
+        use common::InputDb;
+        use salsa::Setter;
+
+        let mut db = HirAnalysisTestDb::default();
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Native);
+        let file = db.new_stand_alone("closure_effects.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let diags = collect_semantic_access_diagnostic_vouchers(&db, module);
+        crate::test_db::format_diagnostics(&db, &diags)
+    }
+
+    #[test]
+    fn target_closure_ordinary_effect_does_not_alias_outer_host() {
+        let diags = native_target_diags(
+            "use std::native::Host\nfn helper() uses (h: Host, n: u32) { let f = || n }",
+        );
+        assert!(diags.is_empty(), "{diags}");
+    }
+
+    #[test]
+    fn target_closure_unkeyed_provider_uses_its_own_effect_row() {
+        let diags = native_target_diags(
+            "use std::native::Host\nfn helper() uses (h: Host, n: u32) { let f = || with (n) { 1u32 } }",
+        );
+        assert!(diags.is_empty(), "{diags}");
+    }
+
+    #[test]
+    fn target_closure_host_cannot_be_used_as_a_value() {
+        let diags = native_target_diags(
+            "use std::native::Host\nfn helper() uses (n: u32, h: Host) { let f = || h }",
+        );
+        assert!(
+            diags.contains("error[3-0101]") && diags.contains("a value expression"),
+            "{diags}"
+        );
+    }
 
     #[test]
     fn cold_executable_flow_for_recursive_projection() {

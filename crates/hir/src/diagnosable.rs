@@ -192,6 +192,17 @@ impl<'db> WherePredicateView<'db> {
         );
         let span = self.span().ty().into();
 
+        if !ty::scope_allows_all_primitives(db, owner_item.scope())
+            && ty::normalize::normalize_ty(db, subject, owner_item.scope(), assumptions)
+                .contains_denied_primitive(db, Some(owner_item.scope()))
+        {
+            out.push(
+                TyLowerDiag::GpuU64RequiresCapability {
+                    span: self.span().ty().into(),
+                }
+                .into(),
+            );
+        }
         if subject.is_const_ty(db) {
             out.push(TraitConstraintDiag::ConstTyBound(span, subject).into());
             return out;
@@ -677,6 +688,87 @@ impl<'db> Func<'db> {
             .collect()
     }
 
+    /// Target root provider types (`std::{native,wasm,gpu}::Host`,
+    /// `std::evm::effects::Evm`) cannot appear as non-`self` function
+    /// parameters or return types.
+    pub fn diags_root_effect_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        self.target_signature_diags(db, |ty| {
+            ty::normalize::normalize_ty(db, ty, self.scope(), self.assumptions(db))
+        })
+    }
+
+    pub(crate) fn target_signature_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        normalize: impl Fn(TyId<'db>) -> TyId<'db>,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut out = Vec::new();
+        for (arg, span) in ty::ty_error::written_signature_args(db, self) {
+            let ty = normalize(*arg);
+            if ty.contains_root_only_provider(db) {
+                out.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: span.clone(),
+                        ty,
+                        position: "a signature argument",
+                    }
+                    .into(),
+                );
+            } else if ty.contains_denied_primitive(db, Some(self.scope())) {
+                out.push(TyLowerDiag::GpuU64RequiresCapability { span: span.clone() }.into());
+            }
+        }
+        for param in self.params(db) {
+            if param.is_self_param(db) {
+                continue;
+            }
+            let ty = normalize(param.ty(db));
+            if ty.contains_root_only_provider(db) {
+                out.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: param.span().into(),
+                        ty,
+                        position: "a function parameter",
+                    }
+                    .into(),
+                );
+            }
+        }
+        let ret_ty = normalize(self.return_ty(db));
+        if ret_ty.contains_root_only_provider(db) {
+            out.push(
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: self.span().ret_ty().into(),
+                    ty: ret_ty,
+                    position: "a function return type",
+                }
+                .into(),
+            );
+        }
+        if !ty::scope_allows_all_primitives(db, self.scope()) {
+            for param in self.params(db) {
+                let param_ty = normalize(param.ty(db));
+                if param_ty.contains_denied_primitive(db, Some(self.scope())) {
+                    out.push(
+                        TyLowerDiag::GpuU64RequiresCapability {
+                            span: param.span().into(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+            if ret_ty.contains_denied_primitive(db, Some(self.scope())) {
+                out.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: self.span().ret_ty().into(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        out
+    }
+
     /// Diagnostics for function parameter types:
     /// - For all params: star kind required and reject const types
     /// - For self param: enforce exact `Self` type shape
@@ -700,6 +792,35 @@ impl<'db> Diagnosable<'db> for TypeAlias<'db> {
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.ty_errors(db);
         out.extend(GenericParamOwner::TypeAlias(self).diags(db));
+        if out.is_empty()
+            && !ty::ingot_exempt_from_target_prim_gate(self.scope().ingot(db).kind(db))
+        {
+            let normalized = ty::normalize::normalize_ty(
+                db,
+                self.ty(db),
+                self.scope(),
+                constraints_for(db, self.into()),
+            );
+            if !normalized.has_invalid(db) {
+                if normalized.contains_root_only_provider(db) {
+                    out.push(
+                        TyLowerDiag::RootEffectTypeInValuePosition {
+                            span: self.span().ty().into(),
+                            ty: normalized,
+                            position: "a type alias",
+                        }
+                        .into(),
+                    );
+                } else if normalized.contains_denied_primitive(db, Some(self.scope())) {
+                    out.push(
+                        TyLowerDiag::GpuU64RequiresCapability {
+                            span: self.span().ty().into(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
         out
     }
 }
@@ -995,6 +1116,22 @@ impl<'db> Impl<'db> {
         if has_non_visibility_written_ty_error(&out) || self.ty(db).is_func(db) {
             return out;
         }
+        if !ty::scope_allows_all_primitives(db, self.scope())
+            && ty::normalize::normalize_ty(
+                db,
+                self.ty(db),
+                self.scope(),
+                constraints_for(db, self.into()),
+            )
+            .contains_denied_primitive(db, Some(self.scope()))
+        {
+            out.push(
+                TyLowerDiag::GpuU64RequiresCapability {
+                    span: self.span().target_ty().into(),
+                }
+                .into(),
+            );
+        }
         match self.inherent_impl_admissibility(db) {
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>
@@ -1146,10 +1283,11 @@ impl<'db> Impl<'db> {
                 if !errors.is_empty() {
                     diags.extend(errors);
                 } else if let Some(ty) = impl_const.ty(db) {
+                    let normalized = ty::normalize::normalize_ty(db, ty, self.scope(), assumptions);
                     diags.extend(ty::ty_check::const_type_diag(
                         db,
                         impl_const.span().ty().into(),
-                        ty,
+                        normalized,
                     ));
                 }
             }
@@ -1829,10 +1967,12 @@ impl<'db> ImplTrait<'db> {
                 }
                 continue;
             }
+            let normalized_header_ty =
+                ty::normalize::normalize_ty(db, impl_header_ty, self.scope(), assumptions);
             diags.extend(ty::ty_check::const_type_diag(
                 db,
                 impl_const.span().ty().into(),
-                impl_header_ty,
+                normalized_header_ty,
             ));
 
             let Some(trait_const) = trait_hir.const_(db, name) else {
@@ -2214,14 +2354,40 @@ impl<'db> VariantView<'db> {
                 );
                 continue;
             }
-            let shape = ty.runtime_shape(db, assumptions);
+            let normalized_ty = ty::normalize::normalize_ty(
+                db,
+                ty,
+                self.owner.scope(),
+                constraints_for(db, self.owner.into()),
+            );
+            let shape = normalized_ty.runtime_shape(db, assumptions);
             if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
                 out.push(
                     TyLowerDiag::CompileTimeOnlyType {
                         shape,
                         span: span.clone().into(),
-                        ty,
+                        ty: normalized_ty,
                         position: "a field",
+                    }
+                    .into(),
+                );
+                continue;
+            }
+            if normalized_ty.contains_root_only_provider(db) {
+                out.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: span.clone().into(),
+                        ty: normalized_ty,
+                        position: "a field",
+                    }
+                    .into(),
+                );
+                continue;
+            }
+            if normalized_ty.contains_denied_primitive(db, Some(self.owner.scope())) {
+                out.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: span.clone().into(),
                     }
                     .into(),
                 );
@@ -2395,6 +2561,22 @@ impl<'db> GenericParamOwner<'db> {
                     TyData::Invalid(cause) => Some(cause.clone()),
                     TyData::ConstTy(ct) => match ct.ty(db).data(db) {
                         TyData::Invalid(cause) => Some(cause.clone()),
+                        _ if ty::normalize::normalize_ty(
+                            db,
+                            ct.ty(db),
+                            self.scope(),
+                            generic_param_owner_assumptions(db, self.scope()),
+                        )
+                        .contains_denied_primitive(db, Some(self.scope())) =>
+                        {
+                            out.push(
+                                TyLowerDiag::GpuU64RequiresCapability {
+                                    span: span.clone().into(),
+                                }
+                                .into(),
+                            );
+                            None
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -2659,6 +2841,7 @@ impl<'db> Diagnosable<'db> for Func<'db> {
         out.extend(self.diags_variadic(db));
         out.extend(self.diags_view_types(db));
         out.extend(self.diags_state_only_types(db));
+        out.extend(self.diags_root_effect_types(db));
 
         for pred in WhereClauseOwner::Func(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));
@@ -2718,10 +2901,11 @@ impl<'db> Diagnosable<'db> for Trait<'db> {
                 if !ty_diags.is_empty() {
                     out.extend(ty_diags);
                 } else if let Some(ty) = assoc.ty(db) {
+                    let normalized = ty::normalize::normalize_ty(db, ty, self.scope(), assumptions);
                     out.extend(ty::ty_check::const_type_diag(
                         db,
                         assoc.span().ty().into(),
-                        ty,
+                        normalized,
                     ));
                 }
             }
@@ -2766,6 +2950,22 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
         let (implementor_opt, validity_diags) = self.diags_implementor_validity(db);
         out.extend(validity_diags);
         if let Some(implementor) = implementor_opt {
+            if !ty::scope_allows_all_primitives(db, self.scope())
+                && ty::normalize::normalize_ty(
+                    db,
+                    implementor.self_ty(db),
+                    self.scope(),
+                    constraints_for(db, self.into()),
+                )
+                .contains_denied_primitive(db, Some(self.scope()))
+            {
+                out.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: self.span().ty().into(),
+                    }
+                    .into(),
+                );
+            }
             // The effects of a `drop` are diagnosed as such, not as bounds the
             // trait's method lacks.
             match self.drop_with_effects(db, implementor) {

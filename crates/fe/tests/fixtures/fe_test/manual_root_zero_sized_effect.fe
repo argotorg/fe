@@ -2,8 +2,7 @@ use core::abi::{load_word, store_word}
 use core::ptr
 use std::evm::{Call, Create, Evm, RawOps}
 
-// A manual contract root has no caller to provide `z`. `Z` is zero-sized, so
-// the root stands for it.
+// A manual root must supply user-defined effects even when they are zero-sized.
 struct Z {}
 
 trait Tick { fn tick(mut self) -> u256 }
@@ -30,7 +29,12 @@ fn init() uses (evm: mut Evm) {
 }
 
 #[contract_runtime(M)]
-fn runtime() uses (evm: mut Evm, z: mut Z) {
+fn runtime() uses (evm: mut Evm) {
+    var z = Z {}
+    with (Z = mut z) { run() }
+}
+
+fn run() uses (evm: mut Evm, z: mut Z) {
     let ticks: u256 = with (Tick = z) { tick_twice() }
     let looks: u256 = with (Look = z) { look_through() }
     let direct: u256 = read() + write() + z.tick() + rekeyed()
@@ -40,7 +44,7 @@ fn runtime() uses (evm: mut Evm, z: mut Z) {
 }
 
 #[test]
-fn manual_root_stands_for_zero_sized_effect() uses (evm: mut Evm) {
+fn manual_root_supplies_zero_sized_effect() uses (evm: mut Evm) {
     let len = evm.code_region_len(init)
     let offset = evm.code_region_offset(init)
     var code = ptr::MemBuffer::new(len.downcast_unchecked())

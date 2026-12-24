@@ -2229,6 +2229,32 @@ impl<'db> TyChecker<'db> {
                         );
                         self.diags.extend(diags.into_iter().map(FuncBodyDiag::Ty));
                         let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
+                        let is_root_only_key = match crate::analysis::name_resolution::resolve_path(
+                            self.db,
+                            key_path,
+                            self.env.scope(),
+                            self.env.assumptions(),
+                            false,
+                        ) {
+                            Ok(PathRes::Trait(trait_inst)) => {
+                                crate::analysis::ty::is_root_only_trait(
+                                    self.db,
+                                    trait_inst.def(self.db),
+                                )
+                            }
+                            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => {
+                                crate::analysis::ty::is_restricted_root_provider_ty(self.db, ty)
+                            }
+                            _ => false,
+                        };
+                        if is_root_only_key {
+                            self.push_diag(BodyDiag::WithRootOnlyEffect {
+                                primary: params.clone().param(idx).path().into(),
+                                key: Some(key_path),
+                                given: folded_provider_ty,
+                            });
+                            continue;
+                        }
                         match self.validate_keyed_with(
                             key_path,
                             ProvidedEffect {
@@ -2277,7 +2303,21 @@ impl<'db> TyChecker<'db> {
                     }
                 }
                 None => {
-                    self.env.effect_env_mut().insert_unkeyed(provided);
+                    let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
+                    if crate::analysis::ty::denies_unkeyed_provider(
+                        self.db,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        folded_provider_ty,
+                    ) {
+                        self.push_diag(BodyDiag::WithRootOnlyEffect {
+                            primary: binding.value.span(self.body()).into(),
+                            key: None,
+                            given: folded_provider_ty,
+                        });
+                    } else {
+                        self.env.effect_env_mut().insert_unkeyed(provided);
+                    }
                 }
             }
         }

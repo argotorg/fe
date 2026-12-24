@@ -142,7 +142,6 @@ use crate::analysis::ty::{
     pattern_ir::{
         ConstructorKind, PatternAnalysisStatus, PatternStore, ValidatedPatId, ValidatedPatKind,
     },
-    registered_root_providers,
     ty_error::{
         WrittenPath, check_written_path, check_written_ty, diag_from_invalid_cause,
         emit_invalid_ty_error, written_path_diags,
@@ -205,6 +204,31 @@ pub fn check_func_body<'db>(
     (diags, typed)
 }
 
+fn receives_target_root<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
+    func.is_test(db)
+        || func.is_main_entry(db)
+        || func.is_exported(db)
+        || func.manual_contract_root_attr(db).is_some()
+}
+
+fn restricted_effect_binding<'db>(
+    db: &'db dyn HirAnalysisDb,
+    site: EffectParamSite<'db>,
+    idx: usize,
+) -> bool {
+    use crate::core::semantic::{EffectEnvView, EffectRequirementKey};
+    if let EffectParamSite::Func(func, _) = site
+        && receives_target_root(db, func)
+        && let Ok(root) = super::provider::required_root(db, site)
+        && super::is_restricted_root_provider_ty(db, root)
+    {
+        return true;
+    }
+    EffectEnvView::new(site).requirements(db).iter().any(|req| {
+        req.binding_idx as usize == idx && matches!(req.key, EffectRequirementKey::Trait(inst) if super::is_root_only_trait(db, inst.def(db)))
+    })
+}
+
 #[salsa::tracked]
 pub fn check_const_body<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -224,7 +248,17 @@ pub fn check_const_body<'db>(
         );
         if errors.is_empty() {
             diags.extend(
-                const_type_diag(db, const_.span().ty().into(), const_.ty(db)).map(Into::into),
+                const_type_diag(
+                    db,
+                    const_.span().ty().into(),
+                    normalize_ty(
+                        db,
+                        const_.ty(db),
+                        const_.scope(),
+                        PredicateListId::empty_list(db),
+                    ),
+                )
+                .map(Into::into),
             );
         }
         diags.extend(errors.into_iter().map(Into::into));
@@ -261,6 +295,19 @@ pub(crate) fn const_type_diag<'db>(
             }
             .into(),
         );
+    }
+    if ty.contains_root_only_provider(db) {
+        return Some(
+            TyLowerDiag::RootEffectTypeInValuePosition {
+                span,
+                ty,
+                position: "the type of a `const`",
+            }
+            .into(),
+        );
+    }
+    if ty.contains_denied_primitive(db, span.top_mod(db).map(|module| module.scope())) {
+        return Some(TyLowerDiag::GpuU64RequiresCapability { span }.into());
     }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
         return Some(
@@ -866,6 +913,17 @@ pub(crate) fn effect_key_wf_diag<'db>(
     report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
+    if !super::scope_allows_all_primitives(db, scope)
+        && key
+            .clone()
+            .into_requirement_key(db)
+            .contains_denied_primitive(db, scope, solve_cx.assumptions())
+    {
+        return Some(
+            TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability { span: span.into() })
+                .into(),
+        );
+    }
     if let ResolvedEffectKey::Row(row) = key
         && let TypeKind::Path(Partial::Present(path)) = key_ty.data(db)
         && let Some(parent) = path.parent(db)
@@ -972,9 +1030,22 @@ pub(super) fn resolve_const_effects<'db>(
     let reflect = super::corelib::resolve_core_trait(db, const_.scope(), &["reflect", "Reflect"]);
     let mut valid = true;
     let mut reflects = false;
-    let root_ty = registered_root_providers(db, EffectParamSite::Const(const_))
-        .first()
-        .map(|registration| registration.provider_ty);
+    let root_ty = match super::provider::required_root(db, EffectParamSite::Const(const_)) {
+        Ok(root) => root,
+        Err(reason) => {
+            diags.push(
+                BodyDiag::RootUnavailable {
+                    primary: const_.span().into(),
+                    reason,
+                }
+                .into(),
+            );
+            return ConstEffects {
+                diags,
+                reflects: false,
+            };
+        }
+    };
     for (idx, effect) in effects.data(db).iter().enumerate() {
         if effect.mode == ModeMarker::MaybeMut {
             diags.push(
@@ -1037,7 +1108,7 @@ pub(super) fn resolve_const_effects<'db>(
             |diag| diags.push(diag),
         ) {
             diags.push(diag);
-        } else if let Some(root_ty) = root_ty {
+        } else {
             let provided = match key {
                 ResolvedEffectKey::Trait(schema) => {
                     let goal = instantiate_trait_self(db, schema.into_trait_inst(db), root_ty);
@@ -1868,6 +1939,7 @@ fn typed_body_for_bodyless_func<'db>(
     }
     let bindings = func_param_bindings(db, func, mode);
     TypedBodyTables {
+        written_target_types: Vec::new(),
         body: None,
         result_ty,
         signature: assumptions,
@@ -2187,6 +2259,22 @@ impl<'db> TyChecker<'db> {
                         }));
                         continue;
                     }
+                    if ty.contains_root_only_provider(self.db) {
+                        self.push_diag(TyDiagCollection::from(
+                            TyLowerDiag::RootEffectTypeInValuePosition {
+                                span,
+                                ty,
+                                position: "a contract `init` parameter",
+                            },
+                        ));
+                        continue;
+                    }
+                    if ty.contains_denied_primitive(self.db, Some(scope)) {
+                        self.push_diag(TyDiagCollection::from(
+                            TyLowerDiag::GpuU64RequiresCapability { span },
+                        ));
+                        continue;
+                    }
                     let source = normalize_ty(
                         self.db,
                         lower_hir_ty_deferred(self.db, hir_ty, scope, assumptions),
@@ -2249,11 +2337,20 @@ impl<'db> TyChecker<'db> {
     ) {
         // An entry has no caller: the target's root effect supplies its
         // effects.
-        let is_entry = func.is_test(self.db) || func.is_main_entry(self.db);
-        let root_ty = if is_entry {
-            registered_root_providers(self.db, EffectParamSite::Func(func, None))
-                .first()
-                .map(|registration| registration.provider_ty)
+        let root_ty = if receives_target_root(self.db, func)
+            && (!effects.data(self.db).is_empty()
+                || func.manual_contract_root_attr(self.db).is_some())
+        {
+            match super::provider::required_root(self.db, EffectParamSite::Func(func, None)) {
+                Ok(root) => Some(root),
+                Err(reason) => {
+                    self.push_diag(BodyDiag::RootUnavailable {
+                        primary: func.span().into(),
+                        reason,
+                    });
+                    return;
+                }
+            }
         } else {
             None
         };
@@ -2310,31 +2407,35 @@ impl<'db> TyChecker<'db> {
                 // The root provides a trait it implements, and a type key
                 // only as its own type: on a native target, `Host` is no
                 // `Evm`.
-                let provided = match key {
-                    ResolvedEffectKey::Trait(schema) => !matches!(
-                        is_goal_satisfiable(
-                            self.db,
-                            TraitSolveCx::new(self.db, func.scope()),
-                            instantiate_trait_self(
-                                self.db,
-                                schema.into_trait_inst(self.db),
-                                root_ty
-                            ),
-                        ),
-                        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
-                    ),
-                    ResolvedEffectKey::Type(schema) => {
-                        normalize_ty(
-                            self.db,
-                            schema.carrier,
-                            func.scope(),
-                            self.env.assumptions(),
-                        ) == root_ty
-                    }
-                    ResolvedEffectKey::Row(_)
-                    | ResolvedEffectKey::AmbiguousRow(_)
-                    | ResolvedEffectKey::Invalid
-                    | ResolvedEffectKey::Other => true,
+                use crate::core::semantic::EffectRequirementKey;
+                let db = self.db;
+                let supplies = |key: &EffectRequirementKey<'db>| {
+                    super::provider::root_supplies(db, func, self.env.assumptions(), root_ty, key)
+                };
+                let requirement = key.into_requirement_key(db);
+                let provided = if matches!(requirement, EffectRequirementKey::Row(_)) {
+                    func.effect_requirements(db, None)
+                        .iter()
+                        .find(|req| req.binding_idx as usize == idx)
+                        .is_some_and(|req| {
+                            if req.key != requirement {
+                                return false;
+                            }
+                            let rows = super::effects::rows::expand_rows(
+                                db,
+                                std::slice::from_ref(req),
+                                func.scope(),
+                                self.env.assumptions(),
+                            );
+                            !rows.instantiation_failed
+                                && rows.abstract_rows.is_empty()
+                                && rows
+                                    .components
+                                    .iter()
+                                    .all(|part| supplies(&part.requirement.key))
+                        })
+                } else {
+                    supplies(&requirement)
                 };
                 if !provided {
                     self.push_diag(BodyDiag::EntryEffectNotProvided {
@@ -2386,13 +2487,12 @@ impl<'db> TyChecker<'db> {
         let view = crate::core::semantic::EffectEnvView::new(site);
 
         let assumptions = PredicateListId::empty_list(self.db);
-        let root_effect_ty = crate::analysis::ty::registered_root_providers(
-            self.db,
-            EffectParamSite::Contract(contract),
-        )
-        .first()
-        .map(|registration| registration.provider_ty);
-
+        let Ok(root_effect_ty) =
+            super::provider::required_root(self.db, EffectParamSite::Contract(contract))
+        else {
+            // The contract analysis pass reports the error at the declaration.
+            return;
+        };
         for (idx, effect) in effects.data(self.db).iter().enumerate() {
             // A contract's bodies have no mode.
             if effect.mode == ModeMarker::MaybeMut {
@@ -2428,21 +2528,18 @@ impl<'db> TyChecker<'db> {
                 }
                 match key {
                     ResolvedEffectKey::Trait(schema) => {
-                        let Some(root_effect_ty) = root_effect_ty else {
-                            continue;
-                        };
                         let trait_req = instantiate_trait_self(
                             self.db,
                             schema.into_trait_inst(self.db),
                             root_effect_ty,
                         );
-                        if matches!(
+                        if !matches!(
                             is_goal_satisfiable(
                                 self.db,
                                 TraitSolveCx::new(self.db, contract.scope()),
                                 trait_req
                             ),
-                            GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                            GoalSatisfiability::Satisfied(_)
                         ) {
                             self.push_diag(BodyDiag::ContractRootEffectTraitNotImplemented {
                                 owner,
@@ -2455,8 +2552,8 @@ impl<'db> TyChecker<'db> {
                     ResolvedEffectKey::Type(schema) => {
                         let given =
                             normalize_ty(self.db, schema.carrier, contract.scope(), assumptions);
-                        if !given.is_zero_sized(self.db) {
-                            self.push_diag(BodyDiag::ContractRootEffectTypeNotZeroSized {
+                        if given != root_effect_ty {
+                            self.push_diag(BodyDiag::ContractRootEffectTypeMismatch {
                                 owner,
                                 key: key_ty,
                                 idx,
@@ -5208,6 +5305,23 @@ pub enum ConstRef<'db> {
 }
 
 impl<'db> ConstRef<'db> {
+    pub(crate) fn receiver_denied(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        match self {
+            Self::Const(_) => false,
+            Self::TraitConst { use_, .. } => {
+                use_.inst()
+                    .contains_denied_primitive(db, scope, assumptions, true)
+            }
+            Self::InherentConst(use_) => normalize_ty(db, use_.receiver_ty(), scope, assumptions)
+                .contains_denied_primitive(db, Some(scope)),
+        }
+    }
+
     /// A trait constant's defining body, its declared type, the substitution
     /// over the body's owner, and the evidence the body's instance receives:
     /// from the implementation the checker selected, or, for a use the
@@ -5409,6 +5523,9 @@ mod typed_body_tables {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TypedBodyTables<'db> {
         pub(super) body: Option<Body<'db>>,
+        /// Written annotations and arguments survive specialization even
+        /// when the enclosing operation erases them from its result type.
+        pub(super) written_target_types: Vec<(TyId<'db>, DynLazySpan<'db>)>,
         pub(super) result_ty: TyId<'db>,
         /// The prefix of `assumptions` the body's owner declares; see
         /// `TypedBody::signature`.
@@ -5922,6 +6039,9 @@ impl<'db> TypedBody<'db> {
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
         self.tables.result_ty.visit_with(visitor);
+        for (ty, _) in &self.tables.written_target_types {
+            ty.visit_with(visitor);
+        }
         for ty in self.tables.pat_ty.values().flatten() {
             ty.visit_with(visitor);
         }
@@ -5985,6 +6105,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         // another `TypedBody` still shares them.
         let mut this = Arc::unwrap_or_clone(self.tables);
         this.result_ty = this.result_ty.fold_with(db, folder);
+        for (ty, _) in &mut this.written_target_types {
+            *ty = ty.fold_with(db, folder);
+        }
         this.signature = this.signature.fold_with(db, folder);
         this.assumptions = this.assumptions.fold_with(db, folder);
         this.pat_ty
@@ -6066,6 +6189,10 @@ impl<'db> From<TypedBodyTables<'db>> for TypedBody<'db> {
 }
 
 impl<'db> TypedBody<'db> {
+    pub(crate) fn written_target_types(&self) -> &[(TyId<'db>, DynLazySpan<'db>)] {
+        &self.tables.written_target_types
+    }
+
     /// The tables for writing, copied first if another `TypedBody` shares
     /// them.
     fn tables_mut(&mut self) -> &mut TypedBodyTables<'db> {
@@ -6577,6 +6704,33 @@ impl<'db> TypedBody<'db> {
             .copied()
             .flatten()
             .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other))
+    }
+
+    pub(crate) fn associated_receiver_denied(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        expr: ExprId,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        let (def, args) = if let Some(call) = self.callable_expr(expr) {
+            (call.callable_def, call.generic_args())
+        } else {
+            let (base, args) = self.expr_ty(db, expr).decompose_ty_app(db);
+            let TyData::TyBase(TyBase::Func(def)) = base.data(db) else {
+                return false;
+            };
+            (*def, args)
+        };
+        let CallableDef::Func(func) = def else {
+            return false;
+        };
+        let Some(receiver) = func.expected_self_ty(db) else {
+            return false;
+        };
+        let ty =
+            crate::analysis::ty::binder::Binder::bind(func.into(), receiver).instantiate(db, args);
+        normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
     }
 
     pub fn callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {
@@ -8031,6 +8185,57 @@ impl<'db> TypedBody<'db> {
         Some(binding.def_span_in_body(db, body))
     }
 
+    pub(crate) fn ordinary_value_exprs(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+    ) -> Vec<ExprId> {
+        // Effect access consumes a binding directly. Every other expression
+        // produces an ordinary value, including discarded aggregates and captures.
+        let mut receivers = rustc_hash::FxHashSet::default();
+        let mut bindings = rustc_hash::FxHashSet::default();
+        for (id, expr) in body.exprs(db).iter() {
+            match expr {
+                Partial::Present(Expr::Call(_, args))
+                    if let Some(call) = self.callable_expr(id)
+                        && let CallableDef::Func(func) = call.callable_def
+                        && func.is_method(db)
+                        && let Some(receiver) = args.first() =>
+                {
+                    receivers.insert(receiver.expr);
+                }
+                Partial::Present(Expr::MethodCall(receiver, ..)) => {
+                    receivers.insert(*receiver);
+                }
+                Partial::Present(Expr::With(entries, _)) => {
+                    bindings.extend(entries.iter().map(|entry| entry.value));
+                }
+                _ => {}
+            }
+        }
+        body.exprs(db)
+            .iter()
+            .filter_map(|(id, expr)| {
+                if !expr.is_present() {
+                    return None;
+                }
+                match self.expr_binding(id) {
+                    Some(LocalBinding::EffectParam { .. })
+                        if receivers.contains(&id) || bindings.contains(&id) =>
+                    {
+                        None
+                    }
+                    Some(LocalBinding::Param {
+                        site: ParamSite::Func(func),
+                        idx: 0,
+                        ..
+                    }) if receivers.contains(&id) && func.is_method(db) => None,
+                    _ => Some(id),
+                }
+            })
+            .collect()
+    }
+
     /// Get the binding kind for an expression that references a local binding.
     ///
     /// Returns the identity of the binding (param index, pattern id, or effect param ident).
@@ -8100,6 +8305,7 @@ impl<'db> TypedBody<'db> {
 
     fn empty(db: &'db dyn HirAnalysisDb) -> Self {
         TypedBodyTables {
+            written_target_types: Vec::new(),
             body: None,
             result_ty: TyId::unit(db),
             signature: PredicateListId::empty_list(db),
@@ -8753,7 +8959,118 @@ impl<'db> TyCheckerFinalizer<'db> {
         self.check_written_tys();
         self.check_unknown_types();
         self.check_path_bounds();
+        self.check_root_provider_locals();
+        self.check_target_primitive_uses();
         (self.diags, self.body)
+    }
+
+    /// Rejects local variable bindings and non-effect value expressions (such
+    /// as generic call arguments or composite literals) whose type contains a
+    /// restricted target root provider (`std::{native,wasm,gpu}::Host`, or
+    /// `std::evm::effects::Evm` on non-EVM targets).
+    fn check_root_provider_locals(&mut self) {
+        let Some(body) = self.body.body() else {
+            return;
+        };
+        let db = self.db;
+        let scope = body.scope();
+        let assumptions = self.assumptions;
+        for (pat_id, pat_partial) in body.pats(db).iter() {
+            if !pat_partial.is_present() {
+                continue;
+            }
+            let ty = normalize_ty(db, self.body.pat_ty(db, pat_id), scope, assumptions);
+            if ty.contains_root_only_provider(db) {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: pat_id.span(body).into(),
+                        ty,
+                        position: "a local variable",
+                    })
+                    .into(),
+                );
+            }
+        }
+        if crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+            return;
+        }
+        for id in self.body.ordinary_value_exprs(db, body) {
+            let sealed_binding = matches!(self.body.expr_binding(id), Some(LocalBinding::EffectParam { site, idx, .. }) if restricted_effect_binding(db, site, idx));
+            let ty = normalize_ty(db, self.body.expr_ty(db, id), scope, assumptions);
+            if sealed_binding || ty.contains_root_only_provider(db) {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: id.span(body).into(),
+                        ty,
+                        position: "a value expression",
+                    })
+                    .into(),
+                );
+            }
+        }
+    }
+
+    /// On `Target::Gpu`, rejects bare `u64` across all expressions and pattern
+    /// bindings unless the enclosing function declares `std::root::U64`.
+    fn check_target_primitive_uses(&mut self) {
+        let Some(body) = self.body.body() else {
+            return;
+        };
+        if crate::analysis::ty::scope_allows_all_primitives(self.db, body.scope()) {
+            return;
+        }
+        let db = self.db;
+        let scope = body.scope();
+        let assumptions = self.assumptions;
+        for (expr_id, expr_partial) in body.exprs(db).iter() {
+            let Partial::Present(expr) = expr_partial else {
+                continue;
+            };
+            let expr_ty = normalize_ty(db, self.body.expr_ty(db, expr_id), scope, assumptions);
+            let is_denied = expr_ty.contains_denied_primitive(db, Some(scope))
+                || self
+                    .body
+                    .expr_const_ref(expr_id)
+                    .is_some_and(|reference| reference.receiver_denied(db, scope, assumptions))
+                || self
+                    .body
+                    .associated_receiver_denied(db, expr_id, scope, assumptions)
+                || match expr {
+                    Expr::Cast(inner, _) | Expr::Un(inner, _) => {
+                        normalize_ty(db, self.body.expr_ty(db, *inner), scope, assumptions)
+                            .contains_denied_primitive(db, Some(scope))
+                    }
+                    Expr::Bin(lhs, rhs, _) | Expr::AugAssign(lhs, rhs, _) => {
+                        normalize_ty(db, self.body.expr_ty(db, *lhs), scope, assumptions)
+                            .contains_denied_primitive(db, Some(scope))
+                            || normalize_ty(db, self.body.expr_ty(db, *rhs), scope, assumptions)
+                                .contains_denied_primitive(db, Some(scope))
+                    }
+                    _ => false,
+                };
+            if is_denied {
+                self.diags.push(
+                    BodyDiag::GpuU64RequiresCapability {
+                        primary: expr_id.span(body).into(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        for (pat_id, pat_partial) in body.pats(db).iter() {
+            if !pat_partial.is_present() {
+                continue;
+            }
+            let pat_ty = normalize_ty(db, self.body.pat_ty(db, pat_id), scope, assumptions);
+            if pat_ty.contains_denied_primitive(db, Some(scope)) {
+                self.diags.push(
+                    BodyDiag::GpuU64RequiresCapability {
+                        primary: pat_id.span(body).into(),
+                    }
+                    .into(),
+                );
+            }
+        }
     }
 
     /// Checks the well-formedness of each type written in the body where it is
@@ -8787,6 +9104,70 @@ impl<'db> TyCheckerFinalizer<'db> {
                     }
                 }
                 self.diags.push(diag.into());
+            }
+        }
+        // Check written type annotations and explicit generic type arguments
+        // inside the body (e.g. `size_of<u64>()`, `Option::<u64>::None`,
+        // `size_of<Host>()`, and const bodies). Entries nested inside an
+        // enclosing projection (such as `NativeHost` in
+        // `<NativeHost as WideningMul>::Provider`) are skipped so substitution
+        // transparency holds on the normalized projection result.
+        let mut enclosed_by_projection = vec![false; entries.len()];
+        let mut raw_tys: Vec<Option<TyId<'db>>> = vec![None; entries.len()];
+        for (idx, entry) in entries.iter().enumerate() {
+            let const_requirements::WrittenEntry::Type(written) = entry else {
+                continue;
+            };
+            if written.ty_span.is_none() {
+                continue;
+            }
+            let raw = written.lower_in_position(db, assumptions);
+            if matches!(raw.base_ty(db).data(db), TyData::AssocTy(_)) {
+                for slot in &mut enclosed_by_projection[written.nested_from..idx] {
+                    *slot = true;
+                }
+            }
+            raw_tys[idx] = Some(raw);
+        }
+        for (idx, entry) in entries.iter().enumerate() {
+            if enclosed_by_projection[idx] {
+                continue;
+            }
+            let const_requirements::WrittenEntry::Type(written) = entry else {
+                continue;
+            };
+            let Some(raw) = raw_tys[idx] else {
+                continue;
+            };
+            let ty = normalize_ty(db, raw, written.scope, assumptions);
+            if ty.has_invalid(db) {
+                continue;
+            }
+            if ty.has_param(db) || ty.has_projection(db) {
+                self.body
+                    .tables_mut()
+                    .written_target_types
+                    .push((ty, written.span.clone()));
+            }
+            if ty.contains_denied_primitive(db, Some(written.scope)) {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability {
+                        span: written.span.clone(),
+                    })
+                    .into(),
+                );
+            }
+            if !crate::analysis::ty::is_builtin_ingot(written.scope.ingot(db).kind(db))
+                && ty.contains_root_only_provider(db)
+            {
+                self.diags.push(
+                    TyDiagCollection::from(TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: written.span.clone(),
+                        ty,
+                        position: "a type annotation or argument",
+                    })
+                    .into(),
+                );
             }
         }
         // Normalization resolves a projection without proving its trait
