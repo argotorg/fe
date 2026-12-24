@@ -2898,6 +2898,16 @@ fn walk_const_body_refs<'db>(
                     continue;
                 };
                 let mut args = call.generic_args().to_vec();
+                // Replay the declared goals after specialization. Bound evidence
+                // alone can omit closed goals or refer to a caller assumption.
+                if let Ok(subst) = CompleteSubst::for_owner(db, func.into(), args.clone()) {
+                    let mode = BodyOwner::func_at(db, func, call.mode()).mode();
+                    for &bound in super::ty_check::func_declared_bounds(db, func, mode).list(db) {
+                        if let Ok(goal) = substitute_complete(db, bound, &subst) {
+                            record_const_selection(db, cx, goal, trace);
+                        }
+                    }
+                }
                 if let Some(goal) = call.trait_inst()
                     && let Some(method) = call.selected_method(db, cx)
                 {
@@ -3031,8 +3041,15 @@ fn record_assoc_selection<'db>(
     assoc: AssocConstUse<'db>,
     trace: &mut super::normalize::NormalizationTrace<'db>,
 ) {
-    let solve_cx = assoc.solve_cx(db);
-    let goal = assoc.inst();
+    record_const_selection(db, assoc.solve_cx(db), assoc.inst(), trace);
+}
+
+fn record_const_selection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    trace: &mut super::normalize::NormalizationTrace<'db>,
+) {
     if let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal)
         && let super::trait_def::ImplementorOrigin::Hir(selected) = resolved.selected().origin(db)
     {

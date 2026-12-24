@@ -4630,3 +4630,16 @@ fn implements_rejected_generic_constant_header() {
         .replace("Mark>([u8; 1])", "Mark>((Target, [u8; 2]))");
     assert_pending_header(&source);
 }
+
+#[test]
+fn implements_header_const_fn_bound() {
+    let source = projected_header_query()
+        .replace(
+            "impl Mark for <Target as HasItem>::Item {}",
+            r#"
+const fn length<T: HasItem<Item = u256>>() -> usize { 1 }
+impl Mark for [u8; length<Target>()] {}"#,
+        )
+        .replace("Mark>(bool)", "Mark>([u8; 1])");
+    assert_pending_header(&source);
+}
