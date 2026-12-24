@@ -1958,3 +1958,17 @@ fn target_root_abilities_associated_constant_receiver() {
     );
     assert!(errors.contains("error[8-0169]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_associated_function_receiver() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+trait Tag { fn tag() -> u32 }
+impl<T> Tag for T { fn tag() -> u32 { 0 } }
+fn probe() -> u32 { u64::tag() }
+"#,
+    );
+    assert!(errors.contains("error[8-0169]"), "{errors}");
+}

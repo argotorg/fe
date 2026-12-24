@@ -1062,9 +1062,13 @@ fn emit_target_type_diags<'db>(
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
     if !crate::analysis::ty::scope_allows_all_primitives(db, scope)
-        && (typed
-            .const_refs()
-            .any(|reference| reference.receiver_denied(db, scope, assumptions))
+        && (body
+            .exprs(db)
+            .iter()
+            .any(|(id, _)| typed.associated_receiver_denied(db, id, scope, assumptions))
+            || typed
+                .const_refs()
+                .any(|reference| reference.receiver_denied(db, scope, assumptions))
             || instance
                 .effect_requirements(db)
                 .iter()
@@ -1106,6 +1110,16 @@ fn emit_target_type_diags<'db>(
             }));
         }
     };
+    if let BodyOwner::Func(func, _) = owner {
+        let args = instance.key(db).subst(db).generic_args(db);
+        if !args.is_empty() {
+            for (ty, span) in crate::analysis::ty::ty_error::written_signature_args(db, func) {
+                let ty = crate::analysis::ty::binder::Binder::bind(func.into(), *ty)
+                    .instantiate(db, args);
+                check(ty, span.clone(), "a signature argument");
+            }
+        }
+    }
     for (ty, span) in typed.written_target_types() {
         check(*ty, span.clone(), "a type annotation or argument");
     }

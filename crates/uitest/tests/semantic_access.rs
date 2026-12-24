@@ -309,3 +309,19 @@ fn probe() { let _ = width<i32, i64>() }
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_signature_alias() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+type Ignore<T> = u8
+fn helper<T: UnsignedAbs>(_ x: Ignore<T::Output>) {}
+#[test]
+fn probe() { helper<i64>(0) }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

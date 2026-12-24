@@ -97,6 +97,68 @@ pub(crate) fn trait_ref_arg_diags<'db>(
     })
 }
 
+/// Retain the written arguments that may disappear when a signature alias
+/// expands. The enclosing function supplies their substitution at each use.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn written_signature_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: crate::hir_def::Func<'db>,
+) -> Vec<(TyId<'db>, DynLazySpan<'db>)> {
+    struct Arguments<'db> {
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+        types: Vec<(TyId<'db>, DynLazySpan<'db>)>,
+    }
+
+    impl<'db> Visitor<'db> for Arguments<'db> {
+        fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, hir: TypeId<'db>) {
+            let ty = super::ty_lower::lower_hir_ty(self.db, hir, ctxt.scope(), self.assumptions);
+            if !matches!(ty.base_ty(self.db).data(self.db), TyData::AssocTy(_)) {
+                walk_type(self, ctxt, hir);
+            }
+        }
+
+        fn visit_generic_arg(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyGenericArgSpan<'db>>,
+            arg: &GenericArg<'db>,
+        ) {
+            if let GenericArg::Type(type_arg) = arg
+                && let Some(hir) = type_arg.ty.to_opt()
+                && let Some(span) = ctxt.span()
+            {
+                let ty =
+                    super::ty_lower::lower_hir_ty(self.db, hir, ctxt.scope(), self.assumptions);
+                if !ty.has_invalid(self.db) {
+                    self.types.push((ty, span.into()));
+                }
+                walk_generic_arg(self, ctxt, arg);
+            }
+        }
+    }
+
+    let mut visitor = Arguments {
+        db,
+        assumptions: func.assumptions(db),
+        types: Vec::new(),
+    };
+    for param in func.params(db) {
+        if let Some(hir) = param.hir(db).and_then(|p| p.ty.to_opt()) {
+            visitor.visit_ty(
+                &mut VisitorCtxt::new(db, func.scope(), param.span().ty()),
+                hir,
+            );
+        }
+    }
+    if let Some(hir) = func.ret_type_ref(db) {
+        visitor.visit_ty(
+            &mut VisitorCtxt::new(db, func.scope(), func.span().ret_ty()),
+            hir,
+        );
+    }
+    visitor.types
+}
+
 fn path_arg_target_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,

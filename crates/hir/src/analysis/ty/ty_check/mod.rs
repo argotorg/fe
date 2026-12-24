@@ -6687,6 +6687,27 @@ impl<'db> TypedBody<'db> {
             .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other))
     }
 
+    pub(crate) fn associated_receiver_denied(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        expr: ExprId,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        let Some(call) = self.callable_expr(expr) else {
+            return false;
+        };
+        let CallableDef::Func(func) = call.callable_def else {
+            return false;
+        };
+        let Some(receiver) = func.expected_self_ty(db) else {
+            return false;
+        };
+        let ty = crate::analysis::ty::binder::Binder::bind(func.into(), receiver)
+            .instantiate(db, call.generic_args());
+        normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
+    }
+
     pub fn callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {
         match self.semantic_expr_lowering(expr)? {
             SemanticExprLowering::Call { callable }
@@ -8966,6 +8987,9 @@ impl<'db> TyCheckerFinalizer<'db> {
                     .body
                     .expr_const_ref(expr_id)
                     .is_some_and(|reference| reference.receiver_denied(db, scope, assumptions))
+                || self
+                    .body
+                    .associated_receiver_denied(db, expr_id, scope, assumptions)
                 || match expr {
                     Expr::Cast(inner, _) | Expr::Un(inner, _) => {
                         normalize_ty(db, self.body.expr_ty(db, *inner), scope, assumptions)
