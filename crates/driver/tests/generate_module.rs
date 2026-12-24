@@ -2738,3 +2738,29 @@ fn quote_regression_nested_type_list() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_extern_associated_item() {
+    let errors = check_generated(
+        r#"
+        let items: Code<Item> = quote { type X }
+        quote { extern { ${..items} } }
+    "#,
+        "",
+    );
+    assert!(errors.contains("only function declarations"), "{errors}");
+}
+
+#[test]
+fn quote_regression_inner_attributes() {
+    let errors = check_generated(
+        r#"
+        quote { pub mod inner {
+            #![arithmetic(unchecked)]
+            pub const N: u256 = 8
+        } }
+    "#,
+        "static_assert(generated::inner::N == 8)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

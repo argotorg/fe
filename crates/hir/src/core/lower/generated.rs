@@ -2029,78 +2029,27 @@ impl<'db> FileLowerCtxt<'db> {
 
     /// Lowers a `FrozenCode` of `CodeKind::Item` spliced inside an `extern { ... }` block.
     pub(super) fn lower_frozen_extern_items(&mut self, code: &FrozenCode) {
-        match code {
-            FrozenCode::Empty { .. } => {}
-            FrozenCode::Concat { parts, .. } => {
-                for part in parts {
-                    self.lower_frozen_extern_items(part);
-                }
+        self.visit_items(code, &mut |ctxt, child| {
+            let Some(ast::ItemKind::Func(func)) =
+                ast::Item::cast(child).and_then(|item| item.kind())
+            else {
+                ctxt.report_generation_error(
+                    "only function declarations are allowed inside an `extern` block",
+                );
+                return;
+            };
+            super::item::validate_func_attrs(
+                ctxt,
+                func.attr_list(),
+                super::item::FuncKind::Extern,
+                func.sig().name().map(|name| name.text().to_string()),
+            );
+            if func.body().is_some() {
+                ctxt.report_generation_error("extern function cannot have a body");
+                return;
             }
-            FrozenCode::BindScoped { binder, body } => {
-                self.enter_scoped_binding(*binder);
-                self.lower_frozen_extern_items(body);
-                self.leave_scoped_binding();
-            }
-            FrozenCode::Template {
-                quote_file,
-                quote_range,
-                producer_module,
-                producer_block,
-                holes,
-                captures,
-                ..
-            } => {
-                let Some((quote_expr, frame)) = self.open_quote_template(
-                    quote_file,
-                    *quote_range,
-                    *producer_module,
-                    *producer_block,
-                    holes,
-                    captures,
-                ) else {
-                    return;
-                };
-                self.quote_frames.push(frame);
-                if let Some(items) = quote_expr.item_list() {
-                    for child in items.syntax().children() {
-                        if let Some(item) = ast::Item::cast(child.clone()) {
-                            if let Some(ast::ItemKind::Func(fn_)) = item.kind() {
-                                super::item::validate_func_attrs(
-                                    self,
-                                    fn_.attr_list(),
-                                    super::item::FuncKind::Extern,
-                                    fn_.sig().name().map(|name| name.text().to_string()),
-                                );
-                                if fn_.body().is_some() {
-                                    self.report_generation_error(
-                                        "extern function cannot have a body",
-                                    );
-                                    continue;
-                                }
-                                crate::hir_def::Func::lower_ast_extern(self, fn_);
-                            } else if item.kind().is_some() {
-                                self.report_generation_error(
-                                    "only function declarations are allowed inside an `extern` block",
-                                );
-                            }
-                        } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
-                            if let Some(FrozenHoleValue::Code(nested)) =
-                                self.lookup_quote_hole(hole.syntax().text_range())
-                            {
-                                self.lower_frozen_extern_items(&nested);
-                            }
-                        } else if let Some(hole) = ast::QuoteHoleExpr::cast(child)
-                            && let Some(FrozenHoleValue::Code(nested)) =
-                                self.lookup_quote_hole(hole.syntax().text_range())
-                        {
-                            self.lower_frozen_extern_items(&nested);
-                        }
-                    }
-                }
-                self.quote_frames.pop();
-            }
-            _ => {}
-        }
+            Func::lower_ast_extern(ctxt, func);
+        });
     }
 }
 

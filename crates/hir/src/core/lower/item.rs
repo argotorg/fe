@@ -109,6 +109,9 @@ pub(crate) fn lower_module_items(ctxt: &mut FileLowerCtxt<'_>, items: ast::ItemL
         return;
     }
     ctxt.visit_item_list(items.syntax(), &mut |ctxt, child| {
+        if ast::AttrList::can_cast(child.kind()) {
+            return;
+        }
         if let Some(item) = ast::Item::cast(child) {
             ItemKind::lower_ast(ctxt, item);
         } else if ctxt.generated_origin.is_some() {
