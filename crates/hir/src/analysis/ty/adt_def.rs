@@ -397,7 +397,7 @@ fn has_only_structural_fields<'db>(
                 edge(base);
                 let held = adt_field_params(db, *adt, Hold::Possible);
                 for (idx, &arg) in args.iter().enumerate() {
-                    if matches!(leaf, Leaf::Primitive(_)) || held.get(idx).copied().unwrap_or(true)
+                    if !matches!(leaf, Leaf::CompileTime) || held.get(idx).copied().unwrap_or(true)
                     {
                         edge(arg);
                     }
@@ -489,10 +489,10 @@ impl<'db> StructuralScan<'db> {
                 }
                 TyData::TyBase(TyBase::Adt(adt)) => {
                     let held = adt_field_params(db, *adt, Hold::Definite);
-                    // Primitive availability governs naming a type, including
+                    // Target restrictions govern naming a type, including
                     // phantom arguments. Runtime representation only follows
                     // arguments actually stored by the ADT.
-                    let all_args = matches!(self.leaf, Leaf::Primitive(_));
+                    let all_args = !matches!(self.leaf, Leaf::CompileTime);
                     let push_held = |pending: &mut Vec<Work<'db>>| {
                         pending.extend(args.iter().enumerate().rev().filter_map(|(idx, &arg)| {
                             ((all_args || held.get(idx).copied().unwrap_or(false))

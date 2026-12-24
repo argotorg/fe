@@ -2009,3 +2009,13 @@ fn target_root_abilities_declared_signature() {
     );
     assert!(errors.contains("error[3-0101]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_phantom_provider_alias() {
+    let errors = root_diagnostics(
+        Target::Native,
+        "use std::native::Host\nstruct Marker<T> {}\ntype Hidden = Marker<Host>\nfn probe(_ x: Hidden) {}",
+    );
+    assert!(errors.contains("error[3-0101]"), "{errors}");
+}
