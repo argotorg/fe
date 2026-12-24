@@ -371,3 +371,40 @@ fn probe() { with (Provider {}) { helper<i64>() } }
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_erased_predicate() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+type Ignore<T> = u8
+trait Request<T> {}
+impl Request<u8> for i64 {}
+fn helper<T: UnsignedAbs>() where T: Request<Ignore<T::Output>> {}
+#[test]
+fn probe() { helper<i64>() }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_erased_binding() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+type Ignore<T> = u8
+trait Request { type Item }
+struct Provider {}
+impl Request for Provider { type Item = u8 }
+fn helper<T: UnsignedAbs>() uses (r: Request<Item = Ignore<T::Output>>) {}
+#[test]
+fn probe() { with (Provider {}) { helper<i64>() } }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

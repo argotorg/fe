@@ -123,8 +123,15 @@ pub(crate) fn written_signature_args<'db>(
             ctxt: &mut VisitorCtxt<'db, LazyGenericArgSpan<'db>>,
             arg: &GenericArg<'db>,
         ) {
-            if let GenericArg::Type(type_arg) = arg
-                && let Some(hir) = type_arg.ty.to_opt()
+            let hir = match arg {
+                GenericArg::Type(arg) => arg.ty.to_opt(),
+                GenericArg::AssocType(arg) => arg.ty.to_opt(),
+                GenericArg::Mode(_)
+                | GenericArg::Const(_)
+                | GenericArg::Kind(_)
+                | GenericArg::Infer => None,
+            };
+            if let Some(hir) = hir
                 && let Some(span) = ctxt.span()
             {
                 let ty =
@@ -135,6 +142,14 @@ pub(crate) fn written_signature_args<'db>(
                 walk_generic_arg(self, ctxt, arg);
             }
         }
+
+        // Each body owns its own written types and substitution.
+        fn visit_body(
+            &mut self,
+            _: &mut VisitorCtxt<'db, crate::core::span::item::LazyBodySpan<'db>>,
+            _: crate::hir_def::Body<'db>,
+        ) {
+        }
     }
 
     let mut visitor = Arguments {
@@ -142,36 +157,11 @@ pub(crate) fn written_signature_args<'db>(
         assumptions: func.assumptions(db),
         types: Vec::new(),
     };
-    for param in func.params(db) {
-        if let Some(hir) = param.hir(db).and_then(|p| p.ty.to_opt()) {
-            visitor.visit_ty(
-                &mut VisitorCtxt::new(db, func.scope(), param.span().ty()),
-                hir,
-            );
-        }
-    }
-    for effect in func.effect_params(db) {
-        if let Some(hir) = effect.key_ty(db) {
-            let span = func
-                .span()
-                .effects()
-                .param_idx(func.effect_origin(db, effect.index()))
-                .ty();
-            // The key can name a trait rather than a type. Only its written
-            // arguments are types; the provider is supplied implicitly.
-            walk_type(
-                &mut visitor,
-                &mut VisitorCtxt::new(db, func.scope(), span),
-                hir,
-            );
-        }
-    }
-    if let Some(hir) = func.ret_type_ref(db) {
-        visitor.visit_ty(
-            &mut VisitorCtxt::new(db, func.scope(), func.span().ret_ty()),
-            hir,
-        );
-    }
+    crate::visitor::walk_func(
+        &mut visitor,
+        &mut VisitorCtxt::new(db, func.scope(), func.span()),
+        func,
+    );
     visitor.types
 }
 
