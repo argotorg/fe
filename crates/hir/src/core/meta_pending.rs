@@ -1986,6 +1986,11 @@ impl<'db> BodyTypeInputs<'db> {
                 typed.value_path_ref(id)
             {
                 accessed.insert(ty);
+                // A type-valued path can name an alias with no explicit
+                // arguments. Its checked value has already expanded the alias.
+                if let Partial::Present(Expr::Path(path)) = expr {
+                    inputs.types.insert(HirTyId::new(db, TypeKind::Path(*path)));
+                }
             }
             if let Some(init) = typed.record_init_lowering(id) {
                 let ty = typed.expr_ty(db, id);
@@ -2096,19 +2101,33 @@ impl<'db> BodyTypeInputs<'db> {
     ) -> impl Iterator<Item = TyId<'db>> {
         use crate::analysis::ty::{
             const_ty::LoweringContext,
-            ty_lower::{lower_generic_arg_list, lower_hir_ty_deferred},
+            ty_lower::{lower_generic_arg_list, lower_hir_ty_with_minter},
         };
-        self.types
-            .iter()
-            .map(move |&ty| lower_hir_ty_deferred(db, ty, body.scope(), assumptions))
-            .chain(self.lists.iter().flat_map(move |&list| {
-                lower_generic_arg_list(
-                    db,
-                    list,
-                    body.scope(),
-                    assumptions,
-                    &LoweringContext::deferred(),
-                )
-            }))
+        // Application may fold bare paths such as Slot<T::N> before the
+        // caller specializes this body. Replay both the type and its operands
+        // under the same substitution, including arguments erased by aliases.
+        let cx = LoweringContext::deferred().recording_const_dependencies();
+        let mut inputs = common::indexmap::IndexSet::new();
+        let lower = |ty| lower_hir_ty_with_minter(db, ty, body.scope(), assumptions, &cx);
+        inputs.extend(self.types.iter().copied().map(lower));
+        for &list in &self.lists {
+            inputs.extend(lower_generic_arg_list(
+                db,
+                list,
+                body.scope(),
+                assumptions,
+                &cx,
+            ));
+            // Positional lowering skips associated equality right-hand sides.
+            for arg in list.data(db) {
+                if let GenericArg::AssocType(binding) = arg
+                    && let Some(ty) = binding.ty.to_opt()
+                {
+                    inputs.insert(lower(ty));
+                }
+            }
+        }
+        inputs.extend(cx.take_const_dependencies());
+        inputs.into_iter()
     }
 }

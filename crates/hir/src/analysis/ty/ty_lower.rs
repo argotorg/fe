@@ -1010,8 +1010,15 @@ fn lower_non_type_path_resolution<'db>(
     match res {
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
-                let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
-                TyId::const_ty(db, const_ty)
+                let term = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
+                let term = if lowering_cx.const_bodies() == ConstBodyLowering::Deferred
+                    && scope.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+                {
+                    term.deferred(db)
+                } else {
+                    term
+                };
+                TyId::const_ty(db, term)
             } else {
                 TyId::invalid(db, InvalidCause::ParseError)
             }
@@ -1036,11 +1043,13 @@ fn lower_non_type_path_resolution<'db>(
                 .map(|b| b.instantiate(db, inst.args(db)))
             {
                 let assoc = AssocConstUse::new(scope, assumptions, inst, name);
-                lowering_cx.record_const_use(
+                if let Some(operand) = lowering_cx.deferred_const_use(
                     db,
                     super::const_expr::ConstExpr::TraitConst(assoc),
                     expected_ty,
-                );
+                ) {
+                    return operand;
+                }
                 if let Some(const_ty) = super::const_ty::const_ty_or_abstract_from_assoc_const_use(
                     db,
                     assoc,
@@ -1059,11 +1068,13 @@ fn lower_non_type_path_resolution<'db>(
                 super::const_ty::inherent_const_expected_ty(db, impl_, recv_ty, name)
             {
                 let use_ = InherentConstUse::new(scope, assumptions, impl_, recv_ty, name);
-                lowering_cx.record_const_use(
+                if let Some(operand) = lowering_cx.deferred_const_use(
                     db,
                     super::const_expr::ConstExpr::InherentConst(use_),
                     expected_ty,
-                );
+                ) {
+                    return operand;
+                }
                 if let Some(const_ty) =
                     super::const_ty::const_ty_or_abstract_from_inherent_const_use(
                         db,

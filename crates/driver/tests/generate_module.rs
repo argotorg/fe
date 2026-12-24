@@ -4746,3 +4746,66 @@ pub fn helper<T: Give<Item = [u8; 1]>>() -> bool { true }"#,
     let errors = header_diagnostics(&settled);
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn implements_bare_constant_input() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            "pub struct Slot<const N: usize> {}\nimpl Mark for Slot<1> {}",
+        )
+        .replace("Mark>([u8; 1])", "Mark>(Slot<Target::N>)");
+    assert_pending_header(&source);
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_bare_constant_nested_inputs() {
+    let base = assoc_const_query().replace(
+        "impl Mark for [u8; <Target as HasItem>::N] {}",
+        "pub struct Slot<const N: usize> {}\nimpl Mark for Slot<1> {}\nEXTRA",
+    );
+    let mut failures = Vec::new();
+    for (decl, query) in [
+        (
+            "const COUNT: usize = Target::N\ntype Named = Slot<COUNT>",
+            "implements<trait Mark>(Named)",
+        ),
+        (
+            "type Alias = Slot<Target::N>",
+            "implements<trait Mark>(Alias)",
+        ),
+        (
+            "pub struct Container { pub data: Slot<Target::N> }",
+            "implements<trait Mark>(core::reflect::field_type(Container, 0))",
+        ),
+        (
+            "pub trait Pick { type Out }\nimpl Pick for Target { type Out = Slot<Target::N> }",
+            "implements<trait Pick<Out = Slot<1>>>(Target)",
+        ),
+        (
+            "pub fn give<T: HasItem>() -> Type { Slot<T::N> }",
+            "implements<trait Mark>(give<Target>())",
+        ),
+    ] {
+        let source = base
+            .replace("EXTRA", decl)
+            .replace("implements<trait Mark>([u8; 1])", query);
+        let errors = header_diagnostics(&source);
+        if !errors.contains("unsettled") || !errors.contains("derive") {
+            failures.push(format!("{query}: {errors}"));
+        }
+        let settled = source.replace(
+            "impl HasItem for Target with (Provider)",
+            "impl HasItem for Target {}",
+        );
+        let errors = header_diagnostics(&settled);
+        assert!(errors.is_empty(), "{query}: {errors}");
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

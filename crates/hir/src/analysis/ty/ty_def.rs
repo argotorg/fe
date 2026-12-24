@@ -1344,8 +1344,14 @@ impl<'db> TyId<'db> {
 
     /// Whether application must retain this const argument as deferred metadata.
     pub(crate) fn preserves_const_arg_metadata(self, db: &'db dyn HirAnalysisDb) -> bool {
-        matches!(self.data(db), TyData::ConstTy(ct)
-        if matches!(ct.data(db), ConstTyData::UnEvaluated { policy, .. } if policy.preserves_metadata()))
+        let TyData::ConstTy(ct) = self.data(db) else {
+            return false;
+        };
+        match ct.data(db) {
+            ConstTyData::UnEvaluated { policy, .. } => policy.preserves_metadata(),
+            ConstTyData::Abstract(expr, _) => expr.data(db).is_interface_input_use(db),
+            _ => false,
+        }
     }
 
     pub(crate) fn check_const_ty_without_eval(

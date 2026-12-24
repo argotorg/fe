@@ -216,3 +216,14 @@ pub(super) fn pretty_print_un_op(op: UnOp, expr: String) -> String {
         format!("({op_str}{expr})")
     }
 }
+
+impl<'db> ConstExpr<'db> {
+    pub(super) fn is_interface_input_use(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        let scope = match self {
+            Self::TraitConst(use_) => use_.origin_scope(),
+            Self::InherentConst(use_) => use_.origin_scope(),
+            _ => return false,
+        };
+        scope.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+    }
+}

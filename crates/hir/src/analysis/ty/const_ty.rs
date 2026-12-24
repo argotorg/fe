@@ -205,22 +205,29 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
-    /// Preserve bare paths before application folds them to their value.
-    pub(crate) fn record_const_use(
+    /// Keep a bare constant before application can replace it with a value.
+    /// Independently cached templates (aliases, fields and associated types)
+    /// have no outer recorder. Carry the use in the deferred type itself.
+    pub(crate) fn deferred_const_use(
         &self,
         db: &'db dyn HirAnalysisDb,
         expr: ConstExpr<'db>,
         expected: TyId<'db>,
-    ) {
-        if self.const_bodies == ConstBodyLowering::Deferred {
-            self.record_const_dependencies(|terms| {
-                let term = ConstTyId::new(
-                    db,
-                    ConstTyData::Abstract(ConstExprId::new(db, expr), expected),
-                );
-                terms.push(TyId::const_ty(db, term));
-            });
+    ) -> Option<TyId<'db>> {
+        if self.const_bodies != ConstBodyLowering::Deferred {
+            return None;
         }
+        let preserve = expr.is_interface_input_use(db);
+        if !preserve && !self.records_const_dependencies() {
+            return None;
+        }
+        let term = ConstTyId::new(
+            db,
+            ConstTyData::Abstract(ConstExprId::new(db, expr), expected),
+        );
+        let operand = TyId::const_ty(db, term);
+        self.record_const_dependencies(|terms| terms.push(operand));
+        preserve.then_some(operand)
     }
 
     pub(crate) fn record_const_operand(
@@ -3628,6 +3635,14 @@ impl<'db> ConstTyId<'db> {
 
     pub fn evaluate(self, db: &'db dyn HirAnalysisDb, expected_ty: Option<TyId<'db>>) -> Self {
         evaluate_const_ty(db, self, expected_ty).0
+    }
+
+    pub(super) fn deferred(self, db: &'db dyn HirAnalysisDb) -> Self {
+        let mut data = self.data(db).clone();
+        if let ConstTyData::UnEvaluated { policy, .. } = &mut data {
+            *policy = UnevaluatedConstPolicy::DeferValidation;
+        }
+        Self::new(db, data)
     }
 
     pub(super) fn from_body(
