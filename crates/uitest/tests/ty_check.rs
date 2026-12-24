@@ -1948,3 +1948,13 @@ impl Handles for Pipeline { uses E = (<Stage<i64> as Handles>::E) }
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_associated_constant_receiver() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        "use core::num::IntWord\nfn mask() -> u256 { u64::MASK }",
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

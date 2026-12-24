@@ -1062,10 +1062,13 @@ fn emit_target_type_diags<'db>(
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
     if !crate::analysis::ty::scope_allows_all_primitives(db, scope)
-        && (instance
-            .effect_requirements(db)
-            .iter()
-            .any(|req| req.key.contains_denied_primitive(db, scope, assumptions))
+        && (typed
+            .const_refs()
+            .any(|reference| reference.receiver_denied(db, scope, assumptions))
+            || instance
+                .effect_requirements(db)
+                .iter()
+                .any(|req| req.key.contains_denied_primitive(db, scope, assumptions))
             || typed
                 .signature()
                 .list(db)

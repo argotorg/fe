@@ -5286,6 +5286,23 @@ pub enum ConstRef<'db> {
 }
 
 impl<'db> ConstRef<'db> {
+    pub(crate) fn receiver_denied(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        match self {
+            Self::Const(_) => false,
+            Self::TraitConst { use_, .. } => {
+                use_.inst()
+                    .contains_denied_primitive(db, scope, assumptions, true)
+            }
+            Self::InherentConst(use_) => normalize_ty(db, use_.receiver_ty(), scope, assumptions)
+                .contains_denied_primitive(db, Some(scope)),
+        }
+    }
+
     /// A trait constant's defining body, its declared type, the substitution
     /// over the body's owner, and the evidence the body's instance receives:
     /// from the implementation the checker selected, or, for a use the
@@ -8945,6 +8962,10 @@ impl<'db> TyCheckerFinalizer<'db> {
             };
             let expr_ty = normalize_ty(db, self.body.expr_ty(db, expr_id), scope, assumptions);
             let is_denied = expr_ty.contains_denied_primitive(db, Some(scope))
+                || self
+                    .body
+                    .expr_const_ref(expr_id)
+                    .is_some_and(|reference| reference.receiver_denied(db, scope, assumptions))
                 || match expr {
                     Expr::Cast(inner, _) | Expr::Un(inner, _) => {
                         normalize_ty(db, self.body.expr_ty(db, *inner), scope, assumptions)
