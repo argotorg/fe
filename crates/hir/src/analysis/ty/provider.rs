@@ -600,13 +600,14 @@ pub(crate) fn required_root<'db>(
     db: &'db dyn HirAnalysisDb,
     site: EffectParamSite<'db>,
 ) -> Result<TyId<'db>, &'static str> {
-    if matches!(
-        site,
+    let contract = match site {
+        EffectParamSite::Func(func, _) => func.manual_contract_root_attr(db).is_some(),
         EffectParamSite::Contract(_)
-            | EffectParamSite::ContractInit { .. }
-            | EffectParamSite::ContractRecvArm { .. }
-    ) && db.compilation_settings().target(db) != Target::Evm
-    {
+        | EffectParamSite::ContractInit { .. }
+        | EffectParamSite::ContractRecvArm { .. } => true,
+        EffectParamSite::Const(_) | EffectParamSite::Closure(_) => false,
+    };
+    if contract && db.compilation_settings().target(db) != Target::Evm {
         return Err("contracts require the EVM target");
     }
     match registered_root_providers(db, site) {
@@ -615,6 +616,30 @@ pub(crate) fn required_root<'db>(
         }
         [] | [_] => Err("cannot resolve the root provider"),
         _ => Err("multiple root providers registered for this site"),
+    }
+}
+
+pub(crate) fn root_supplies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    assumptions: PredicateListId<'db>,
+    root_ty: TyId<'db>,
+    key: &crate::core::semantic::EffectRequirementKey<'db>,
+) -> bool {
+    use crate::core::semantic::EffectRequirementKey;
+    match key {
+        EffectRequirementKey::Trait(inst) => matches!(
+            is_goal_satisfiable(
+                db,
+                TraitSolveCx::new(db, func.scope()),
+                super::instantiate_trait_self(db, *inst, root_ty)
+            ),
+            GoalSatisfiability::Satisfied(_)
+        ),
+        EffectRequirementKey::Type(ty) => {
+            normalize_ty(db, *ty, func.scope(), assumptions) == root_ty
+        }
+        EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
     }
 }
 

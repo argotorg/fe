@@ -2487,7 +2487,7 @@ pub fn root_semantic_instance_key<'db>(
     owner: BodyOwner<'db>,
 ) -> Result<SemanticInstanceKey<'db>, RootSemanticInstanceError<'db>> {
     let generic_args = root_owner_generic_args(db, owner)?;
-    let effect_providers = root_owner_effect_providers(db, owner);
+    let effect_providers = root_owner_effect_providers(db, owner)?;
     let subst = match owner {
         BodyOwner::Func(func, _) => GenericSubst::for_owner(db, func.into(), generic_args),
         BodyOwner::Const(_)
@@ -2813,113 +2813,62 @@ fn root_owner_generic_args<'db>(
 fn root_owner_effect_providers<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
-) -> Vec<ProviderBinding<'db>> {
-    let BodyOwner::Func(func, _) = owner else {
-        return Vec::new();
+) -> Result<Vec<ProviderBinding<'db>>, RootSemanticInstanceError<'db>> {
+    let BodyOwner::Func(func, mode) = owner else {
+        return Ok(Vec::new());
     };
-    let site = effect_param_site(owner).expect("function owners should always have an effect site");
+    let site = EffectParamSite::Func(func, mode);
     let view = EffectEnvView::new(site);
-    let assumptions =
-        crate::analysis::ty::trait_resolution::constraint::collect_func_decl_constraints(
-            db,
-            func.into(),
-            true,
-        )
-        .instantiate_identity();
+    let requirements = view.requirements(db);
+    if requirements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let assumptions = func.assumptions(db);
+    let rows = expand_rows(db, &requirements, func.scope(), assumptions);
+    if rows.instantiation_failed || !rows.abstract_rows.is_empty() {
+        return Err(RootSemanticInstanceError::MissingRootProvider { effect: None });
+    }
     let providers = view.providers(db);
-    let root_provider = providers.iter().find(|provider| {
+    let root = providers.iter().find(|provider| {
         matches!(
             provider.source,
-            ProviderSource::RootProvider {
-                scope: RootProviderScope::Func(provider_func),
-                ..
-            } if provider_func == func
+            ProviderSource::RootProvider {scope: RootProviderScope::Func(f), ..} if f == func
         )
     });
-    let provider_slots = providers
+    // As in instantiate_effect_env_data_for_key, row entries have no slot
+    // themselves. Their concrete components follow the declared requirements.
+    requirements
         .iter()
-        .filter_map(|provider| match provider.source {
-            ProviderSource::UsesParam {
-                site: provider_site,
-                requirement_idx,
-            } if provider_site == site.slot_site(db, requirement_idx) => {
-                Some((requirement_idx, provider.clone()))
-            }
-            ProviderSource::UsesParam { .. }
-            | ProviderSource::ContractField { .. }
-            | ProviderSource::RootProvider { .. } => None,
-        })
-        .collect::<FxHashMap<_, _>>();
-    view.requirements(db)
-        .into_iter()
-        .filter_map(|requirement| {
-            let slot = provider_slots.get(&requirement.binding_idx)?;
-            let (provider_ty, source, target_ty) = if let Some(root_provider) = root_provider
+        .filter(|req| !matches!(req.key, EffectRequirementKey::Row(_)))
+        .chain(rows.components.iter().map(|part| &part.requirement))
+        .map(|req| {
+            let provider = root
                 .filter(|provider| {
-                    root_provider_satisfies_effect_requirement(
+                    crate::analysis::ty::provider::root_supplies(
                         db,
                         func,
                         assumptions,
-                        provider,
-                        &requirement,
+                        provider.provider_ty,
+                        &req.key,
                     )
-                }) {
-                (
-                    root_provider.provider_ty,
-                    root_provider.source.clone(),
-                    specialized_root_provider_target_ty(db, &requirement, root_provider),
-                )
-            } else {
-                // A root has no caller to provide the effect. A type key
-                // stands for a place of its own type, which only a
-                // zero-sized type needs no storage for. A trait key names no
-                // type to stand for it.
-                let EffectRequirementKey::Type(key_ty) = requirement.key else {
-                    return None;
-                };
-                let target_ty = normalize_ty(db, key_ty, func.scope(), assumptions);
-                (target_ty, slot.source.clone(), Some(target_ty))
-            };
-            Some(ProviderBinding {
-                provider_idx: slot.provider_idx,
-                provider_ty,
-                is_mut: slot.is_mut,
-                source,
+                })
+                .ok_or(RootSemanticInstanceError::MissingRootProvider {
+                    effect: Some(req.binding_name),
+                })?;
+            Ok(ProviderBinding {
+                provider_idx: req.binding_idx,
+                provider_ty: provider.provider_ty,
+                is_mut: req.is_mut,
+                source: provider.source.clone(),
                 semantics: provider_semantics_for_specialized_call(
                     db,
-                    provider_ty,
-                    target_ty,
+                    provider.provider_ty,
+                    specialized_root_provider_target_ty(db, req, provider),
                     Some(AddressSpace::Memory),
                 ),
             })
         })
         .collect()
-}
-
-fn root_provider_satisfies_effect_requirement<'db>(
-    db: &'db dyn HirAnalysisDb,
-    func: crate::hir_def::Func<'db>,
-    assumptions: PredicateListId<'db>,
-    root_provider: &ProviderBinding<'db>,
-    requirement: &EffectRequirement<'db>,
-) -> bool {
-    match requirement.key {
-        EffectRequirementKey::Type(provider_ty) => {
-            normalize_ty(db, provider_ty, func.scope(), assumptions) == root_provider.provider_ty
-        }
-        EffectRequirementKey::Trait(trait_inst) => {
-            let goal = instantiate_trait_self(db, trait_inst, root_provider.provider_ty);
-            matches!(
-                is_goal_satisfiable(
-                    db,
-                    TraitSolveCx::new(db, func.scope()).with_assumptions(assumptions),
-                    goal,
-                ),
-                GoalSatisfiability::Satisfied(_) | GoalSatisfiability::NeedsConfirmation { .. }
-            )
-        }
-        EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
-    }
 }
 
 fn root_func_generic_args<'db>(
@@ -2945,7 +2894,7 @@ fn root_func_generic_args<'db>(
         return Ok(Vec::new());
     }
     let site = effect_param_site(owner).expect("function owners should always have an effect site");
-    let provider_ty_by_idx = root_owner_effect_providers(db, owner)
+    let provider_ty_by_idx = root_owner_effect_providers(db, owner)?
         .into_iter()
         .map(|provider| (provider.provider_idx, provider.provider_ty))
         .collect::<FxHashMap<_, _>>();

@@ -2024,3 +2024,18 @@ fn target_root_abilities_phantom_provider_alias() {
     );
     assert!(errors.contains("error[3-0101]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_entry_manual_target() {
+    for effects in ["", " uses (std::root::WideningMul)"] {
+        let errors = root_diagnostics(
+            Target::Gpu,
+            &format!("#[contract_runtime(M)]\nfn runtime(){effects} {{}}"),
+        );
+        assert!(
+            errors.contains("contracts require the EVM target"),
+            "{errors}"
+        );
+    }
+}

@@ -408,3 +408,20 @@ fn probe() { with (Provider {}) { helper<i64>() } }
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_entry_mixed_row() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::root::{U64, WideningMul}
+trait Handles { uses E }
+struct Stage {}
+impl Handles for Stage { uses E = (U64) }
+#[test]
+fn probe() uses (WideningMul, <Stage as Handles>::E) {}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

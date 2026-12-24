@@ -2310,7 +2310,10 @@ impl<'db> TyChecker<'db> {
     ) {
         // An entry has no caller: the target's root effect supplies its
         // effects.
-        let root_ty = if receives_target_root(self.db, func) && !effects.data(self.db).is_empty() {
+        let root_ty = if receives_target_root(self.db, func)
+            && (!effects.data(self.db).is_empty()
+                || func.manual_contract_root_attr(self.db).is_some())
+        {
             match super::provider::required_root(self.db, EffectParamSite::Func(func, None)) {
                 Ok(root) => Some(root),
                 Err(reason) => {
@@ -2379,19 +2382,8 @@ impl<'db> TyChecker<'db> {
                 // `Evm`.
                 use crate::core::semantic::EffectRequirementKey;
                 let db = self.db;
-                let supplies = |key: &EffectRequirementKey<'db>| match key {
-                    EffectRequirementKey::Trait(inst) => matches!(
-                        is_goal_satisfiable(
-                            db,
-                            TraitSolveCx::new(db, func.scope()),
-                            instantiate_trait_self(db, *inst, root_ty)
-                        ),
-                        GoalSatisfiability::Satisfied(_)
-                    ),
-                    EffectRequirementKey::Type(ty) => {
-                        normalize_ty(db, *ty, func.scope(), self.env.assumptions()) == root_ty
-                    }
-                    EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
+                let supplies = |key: &EffectRequirementKey<'db>| {
+                    super::provider::root_supplies(db, func, self.env.assumptions(), root_ty, key)
                 };
                 let requirement = key.into_requirement_key(db);
                 let provided = if matches!(requirement, EffectRequirementKey::Row(_)) {
