@@ -633,6 +633,11 @@ reflected_kinds!(
     Unit, Bool, Int, String, Tuple, Array, Struct, Enum, Contract, Func, Never, Other
 );
 
+enum ReflectionRequirement {
+    Ground,
+    Shape,
+}
+
 struct CtfeMachine<'db, 'body> {
     db: &'db dyn HirAnalysisDb,
     config: CtfeConfig,
@@ -3522,8 +3527,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(())
     }
 
-    fn require_finished_type(
+    fn require_reflection_type(
         &mut self,
+        requirement: ReflectionRequirement,
         instance: SemanticInstance<'db>,
         ty: TyId<'db>,
         origin: SemOrigin<'db>,
@@ -3561,8 +3567,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         // (e.g. `impl<T> Tr for Wrap<T> with (P)`), the subject's own outer
         // struct/enum/tuple head is finished even when its type arguments
         // contain impl-header `TyParam`s.
-        let is_generic_derive_subject =
-            self.derive_subject_delegation
+        let is_generic_derive_subject = matches!(requirement, ReflectionRequirement::Shape)
+            && self
+                .derive_subject_delegation
                 .is_some_and(|(subject_ty, _)| {
                     let unwrapped_ty = ty.as_view(self.db).unwrap_or(ty);
                     let unwrapped_subject = subject_ty.as_view(self.db).unwrap_or(subject_ty);
@@ -3660,8 +3667,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let lhs_ty = self.expect_type_const(lhs, origin)?;
                 let rhs_ty = self.expect_type_const(rhs, origin)?;
-                let lhs_ty = self.require_finished_type(instance, lhs_ty, origin)?;
-                let rhs_ty = self.require_finished_type(instance, rhs_ty, origin)?;
+                let lhs_ty = self.require_reflection_type(
+                    ReflectionRequirement::Ground,
+                    instance,
+                    lhs_ty,
+                    origin,
+                )?;
+                let rhs_ty = self.require_reflection_type(
+                    ReflectionRequirement::Ground,
+                    instance,
+                    rhs_ty,
+                    origin,
+                )?;
                 Ok(CtfeConstValue::bool(
                     crate::analysis::semantic::consts::const_identity_ty(self.db, lhs_ty)
                         == crate::analysis::semantic::consts::const_identity_ty(self.db, rhs_ty),
@@ -3672,7 +3689,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Ground,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let size = self.reflect_type_size_bytes(ty, origin)?;
                 Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
             }
@@ -3681,7 +3703,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 self.validate_type_kind(result_ty, origin)?;
                 let tag = self.classify_type_kind(ty);
                 Ok(CtfeConstValue::enum_(
@@ -3695,7 +3722,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 self.eval_reflect_describe(instance, ty, result_ty, origin)
             }
             ReflectIntrinsic::FieldType => {
@@ -3703,7 +3735,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 self.eval_reflect_field_type(instance, ty, index, origin)
             }
@@ -3712,7 +3749,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 let fields = self.visible_field_handles_for_ty(ty, caller_scope, origin)?;
                 Ok(CtfeConstValue::int(
@@ -3726,7 +3768,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 let fields = self.visible_field_handles_for_ty(ty, caller_scope, origin)?;
@@ -3782,7 +3829,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let enum_ = self.require_enum_ty(ty, origin)?;
                 let count = enum_.variants(self.db).count();
                 Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(count)))
@@ -3792,7 +3844,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 let enum_ = self.require_enum_ty(ty, origin)?;
                 if index >= enum_.variants(self.db).count() {
@@ -4065,7 +4122,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 let expected_len = self.require_all_fields_visible(ty, caller_scope, origin)?;
                 let inits_code = self.expect_code_value(inits_arg, origin)?;
@@ -4275,7 +4337,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let ty = self.expect_type_const(ty_arg, origin)?;
                 let bind_mode = self.expect_bind_mode(mode_arg, origin)?;
-                let ty = self.require_finished_type(instance, ty, origin)?;
+                let ty = self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 let _ = self.require_all_fields_visible(ty, caller_scope, origin)?;
                 let id = self.next_scope_id;
@@ -4905,7 +4972,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let Some((_, field_ty, _)) = visible_fields.get(index) else {
             return Err(CtfeError::OutOfBounds { origin }.into());
         };
-        let field_ty = self.require_finished_type(instance, *field_ty, origin)?;
+        let field_ty = self.require_reflection_type(
+            ReflectionRequirement::Ground,
+            instance,
+            *field_ty,
+            origin,
+        )?;
         if let Some(cause) =
             crate::analysis::ty::ty_error::demanded_ground_const_cause(self.db, field_ty)
         {
@@ -7578,6 +7650,24 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
             ),
             Err(EvalStop::Blocked(info)) if info.demand == ConstDemandKind::Reflection
         ));
+        // Delegation exposes a generic subject's shape, not its identity.
+        let subject = TyId::tuple_with_elems(&db, &[param_ty, param_ty]);
+        reflect_machine.derive_subject_delegation = Some((subject, func.scope()));
+        let subject_args =
+            [subject, TyId::tuple_with_elems(&db, &[u256_ty, u256_ty])].map(|ty| CtfeConstValue {
+                kind: CtfeConstKind::Type(ty),
+            });
+        assert!(matches!(
+            reflect_machine.eval_reflect_intrinsic(
+                ReflectIntrinsic::TypeEq,
+                instance,
+                TyId::bool(&db),
+                &subject_args,
+                origin,
+            ),
+            Err(EvalStop::Blocked(info)) if info.demand == ConstDemandKind::Reflection
+        ));
+        reflect_machine.derive_subject_delegation = None;
         let var_args = [
             CtfeConstValue {
                 kind: CtfeConstKind::Type(var_ty),
