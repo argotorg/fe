@@ -15,7 +15,7 @@ mod ingot;
 mod workspace;
 
 pub use dependency::{DependencyEntry, DependencyEntryLocation, parse_dependencies_table};
-pub use ingot::{IngotConfig, IngotMetadata};
+pub use ingot::{IngotConfig, IngotMetadata, join_asset_url, parse_asset_path};
 pub use workspace::{
     WorkspaceConfig, WorkspaceMemberSelection, WorkspaceResolution, WorkspaceSettings,
 };
@@ -218,6 +218,13 @@ pub enum ConfigDiagnostic {
         field: SmolStr,
         value: SmolStr,
     },
+    InvalidAssetPath {
+        value: SmolStr,
+    },
+    DuplicateAssetPath {
+        value: SmolStr,
+    },
+    DuplicateAssetsField,
     UnexpectedTomlData {
         field: SmolStr,
         found: SmolStr,
@@ -303,6 +310,18 @@ impl Display for ConfigDiagnostic {
                 f,
                 "Invalid dependency arithmetic mode \"{value}\" in field {field}; expected \"defer\", \"checked\", or \"unchecked\""
             ),
+            Self::InvalidAssetPath { value } => {
+                write!(f, "Invalid asset path \"{value}\"")
+            }
+            Self::DuplicateAssetPath { value } => {
+                write!(f, "Duplicate asset path \"{value}\"")
+            }
+            Self::DuplicateAssetsField => {
+                write!(
+                    f,
+                    "Duplicate `assets` field specified in both `[ingot]` and root table"
+                )
+            }
             Self::UnexpectedTomlData {
                 field,
                 found,
@@ -703,6 +722,7 @@ invalid_empty = { path = "" }
                 DependencyEntryLocation::RelativePath("http://[::1".into()),
                 DependencyArguments::default(),
             )],
+            assets: Vec::new(),
             diagnostics: Vec::new(),
         };
 
@@ -854,6 +874,7 @@ util = "0.1.0"
                 },
             )]),
             dependency_entries: vec![],
+            assets: vec![],
             diagnostics: vec![],
         };
         let workspace = WorkspaceConfig {
@@ -952,6 +973,7 @@ dependency-arithmetic = "checked"
                 },
             )]),
             dependency_entries: vec![],
+            assets: vec![],
             diagnostics: vec![],
         };
         let workspace = WorkspaceConfig {
@@ -986,5 +1008,96 @@ dependency-arithmetic = "checked"
             resolve_dependency_arithmetic_mode(None, None, "dev"),
             DependencyArithmeticMode::Defer
         );
+    }
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_and_duplicate_asset_paths() {
+        let valid_toml = r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+assets = ["idl/webgpu.webidl", "abi/erc20.json", "schema.txt"]
+"#;
+        let Config::Ingot(cfg) = Config::parse(valid_toml).unwrap() else {
+            panic!("expected ingot config");
+        };
+        assert!(cfg.diagnostics.is_empty());
+        assert_eq!(
+            cfg.assets.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            vec!["idl/webgpu.webidl", "abi/erc20.json", "schema.txt"]
+        );
+
+        let invalid_toml = r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+assets = [
+    "",
+    "../secret.txt",
+    "a/../b",
+    "./a.txt",
+    "a/./b",
+    "a//b",
+    "dir/",
+    "/abs/path",
+    "a\\b",
+    "file:///etc/passwd",
+    "a#1",
+    "a?x=1",
+    "a%20b.txt",
+    "ok.txt",
+    "ok.txt",
+]
+"#;
+        let Config::Ingot(cfg) = Config::parse(invalid_toml).unwrap() else {
+            panic!("expected ingot config");
+        };
+        assert_eq!(
+            cfg.assets.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            vec!["ok.txt"]
+        );
+        let invalid_count = cfg
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d, ConfigDiagnostic::InvalidAssetPath { .. }))
+            .count();
+        let dup_count = cfg
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d, ConfigDiagnostic::DuplicateAssetPath { .. }))
+            .count();
+        assert_eq!(invalid_count, 13);
+        assert_eq!(dup_count, 1);
+
+        let both_toml = r#"
+assets = ["a.txt"]
+
+[ingot]
+name = "app"
+version = "0.1.0"
+assets = ["b.txt"]
+"#;
+        let Config::Ingot(cfg) = Config::parse(both_toml).unwrap() else {
+            panic!("expected ingot config");
+        };
+        assert!(
+            cfg.diagnostics
+                .iter()
+                .any(|d| matches!(d, ConfigDiagnostic::DuplicateAssetsField))
+        );
+
+        let non_array_toml = r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+assets = "not-an-array"
+"#;
+        let Config::Ingot(cfg) = Config::parse(non_array_toml).unwrap() else {
+            panic!("expected ingot config");
+        };
+        assert!(cfg.diagnostics.iter().any(|d| matches!(
+            d,
+            ConfigDiagnostic::UnexpectedTomlData { field, .. } if field == "ingot.assets"
+        )));
     }
 }

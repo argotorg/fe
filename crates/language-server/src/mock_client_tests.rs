@@ -2129,3 +2129,61 @@ async fn mock_lsp_answers_requests_about_a_document_without_a_file_name() {
         "{answer:?}"
     );
 }
+
+#[tokio::test]
+async fn mock_lsp_reloads_declared_binary_assets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = r#"use core::asset::{Assets, len, open}
+pub const N: usize uses (Assets) = len(open("data+v1.bin"))
+static_assert(N == 1)
+"#;
+    let (config, lib) = write_ingot(&root, "tool", "native", source);
+    let path = config.to_file_path().unwrap();
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("{manifest}\nassets = [\"data+v1.bin\"]\n")).unwrap();
+    let asset = root.join("data+v1.bin");
+    std::fs::write(&asset, [255]).unwrap();
+    let uri = Url::parse(
+        &Url::from_file_path(&asset)
+            .unwrap()
+            .as_str()
+            .replace('+', "%2B"),
+    )
+    .unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(&lib, source);
+    let clean = |d: &PublishedDiagnostics| d.uri == lib && d.diagnostics.is_empty();
+    let errors = |d: &PublishedDiagnostics| d.uri == lib && !d.diagnostics.is_empty();
+    assert!(
+        client.wait_for_diagnostics(clean).await,
+        "{:?}",
+        client.diagnostics_for_uri(&lib)
+    );
+    client.clear_diagnostics();
+    std::fs::write(&asset, [255, 254]).unwrap();
+    client.file_changed(&uri);
+    assert!(
+        client.wait_for_diagnostics(errors).await,
+        "asset edit did not invalidate the assertion"
+    );
+    client.clear_diagnostics();
+    std::fs::write(&asset, [255]).unwrap();
+    client.file_changed(&uri);
+    assert!(client.wait_for_diagnostics(clean).await);
+    client.clear_diagnostics();
+    std::fs::remove_file(&asset).unwrap();
+    client.file_event(&uri, FileChangeType::DELETED);
+    assert!(
+        client.wait_for_diagnostics(errors).await,
+        "deletion left stale asset bytes"
+    );
+    client.clear_diagnostics();
+    std::fs::write(&asset, [255]).unwrap();
+    client.file_event(&uri, FileChangeType::CREATED);
+    assert!(client.wait_for_diagnostics(clean).await);
+    client.shutdown().await;
+}

@@ -1,11 +1,16 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use camino::Utf8PathBuf;
 use radix_immutable::{StringPrefixView, StringTrie, Trie};
 use salsa::{Durability, Setter};
 use url::Url;
 
-use crate::{InputDb, file::File, indexmap::ArcIndexMap, stdlib::is_embedded_builtin};
+use crate::{
+    InputDb,
+    file::{AssetFile, File},
+    indexmap::ArcIndexMap,
+    stdlib::is_embedded_builtin,
+};
 
 #[derive(Debug)]
 pub enum InputIndexError {
@@ -25,6 +30,10 @@ pub struct Workspace {
     files: StringTrie<Url, File>,
     paths: ArcIndexMap<File, Url>,
     updated_files: HashSet<Url>,
+    assets: StringTrie<Url, AssetFile>,
+    asset_paths: ArcIndexMap<AssetFile, Url>,
+    // Keep missing declarations watchable independently of loaded bytes.
+    asset_manifests: ArcIndexMap<Url, Vec<Utf8PathBuf>>,
 }
 
 #[salsa::tracked]
@@ -36,6 +45,9 @@ impl Workspace {
             Trie::new(),
             ArcIndexMap::default(),
             HashSet::new(),
+            Trie::new(),
+            ArcIndexMap::default(),
+            ArcIndexMap::default(),
         )
         .builtin_files_durability(Durability::HIGH)
         .builtin_paths_durability(Durability::HIGH)
@@ -181,6 +193,102 @@ impl Workspace {
     pub fn all_files<'db>(&self, db: &'db dyn InputDb) -> impl Iterator<Item = (Url, File)> + 'db {
         self.builtin_files(db).iter().chain(self.files(db).iter())
     }
+
+    /// Each manifest retains its own root even when another ingot also
+    /// declares the same physical URL.
+    pub fn asset_locations<'db>(
+        &self,
+        db: &'db dyn InputDb,
+    ) -> impl Iterator<Item = (Url, &'db Url, &'db camino::Utf8Path)> {
+        self.asset_manifests(db).0.iter().flat_map(|(root, paths)| {
+            paths.iter().filter_map(move |path| {
+                Some((
+                    crate::config::join_asset_url(root, path.as_str())?,
+                    root,
+                    path.as_path(),
+                ))
+            })
+        })
+    }
+
+    pub fn reconcile_assets(&self, db: &mut dyn InputDb, root: &Url, paths: &[Utf8PathBuf]) {
+        let mut manifests = self.asset_manifests(db).clone();
+        let previous = manifests.get(root).map(Vec::as_slice).unwrap_or_default();
+        if previous == paths {
+            return;
+        }
+        let mut obsolete: HashSet<_> = previous
+            .iter()
+            .filter_map(|path| crate::config::join_asset_url(root, path.as_str()))
+            .collect();
+        if paths.is_empty() {
+            manifests.remove(root);
+        } else {
+            manifests.insert(root.clone(), paths.to_vec());
+        }
+        self.set_asset_manifests(db).to(manifests);
+        if !obsolete.is_empty() {
+            for (url, _, _) in self.asset_locations(db) {
+                obsolete.remove(&url);
+            }
+            for url in obsolete {
+                self.remove_asset(db, &url);
+            }
+        }
+    }
+
+    pub fn set_asset(
+        &self,
+        db: &mut dyn InputDb,
+        url: Url,
+        asset: AssetFile,
+    ) -> Result<AssetFile, InputIndexError> {
+        if let Some(existing_url) = self.get_asset_path(db, asset)
+            && existing_url != url
+        {
+            return Err(InputIndexError::CannotReuseInput);
+        }
+
+        let assets = self.assets(db).insert(url.clone(), asset);
+        let mut asset_paths = self.asset_paths(db).clone();
+        if let Some(previous) = self.get_asset(db, &url) {
+            asset_paths.remove(&previous);
+        }
+        asset_paths.insert(asset, url);
+        self.set_assets(db).to(assets);
+        self.set_asset_paths(db).to(asset_paths);
+        Ok(asset)
+    }
+
+    pub fn get_asset(&self, db: &dyn InputDb, url: &Url) -> Option<AssetFile> {
+        self.assets(db).get(url).copied()
+    }
+
+    pub fn get_asset_path(&self, db: &dyn InputDb, asset: AssetFile) -> Option<Url> {
+        self.asset_paths(db).get(&asset).cloned()
+    }
+
+    pub fn remove_asset(&self, db: &mut dyn InputDb, url: &Url) -> Option<AssetFile> {
+        let (assets, asset) = self.assets(db).remove(url);
+        let asset = asset?;
+        let mut asset_paths = self.asset_paths(db).clone();
+        asset_paths.remove(&asset);
+        self.set_assets(db).to(assets);
+        self.set_asset_paths(db).to(asset_paths);
+        Some(asset)
+    }
+
+    pub fn update_asset(&self, db: &mut dyn InputDb, url: Url, bytes: Arc<[u8]>) -> AssetFile {
+        if let Some(existing) = self.get_asset(db, &url) {
+            existing.set_bytes(db).to(bytes);
+            return existing;
+        }
+        let asset = AssetFile::builder(bytes)
+            .durability(Durability::LOW)
+            .new(db);
+        self.set_asset(db, url, asset)
+            .expect("Failed to register asset")
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +298,22 @@ mod tests {
     use crate::define_input_db;
 
     define_input_db!(TestDatabase);
+
+    #[test]
+    fn asset_replacement_clears_reverse_lookup() {
+        let mut db = TestDatabase::default();
+        let index = db.workspace();
+        let url = Url::parse("file:///one").unwrap();
+        let old = index.update_asset(&mut db, url.clone(), Arc::from([1]));
+        let new = AssetFile::builder(Arc::from([2])).new(&db);
+        index.set_asset(&mut db, url.clone(), new).unwrap();
+        assert_eq!(index.get_asset_path(&db, old), None);
+        assert_eq!(index.remove_asset(&mut db, &url), Some(new));
+        assert_eq!(index.get_asset_path(&db, new), None);
+        index
+            .set_asset(&mut db, Url::parse("file:///two").unwrap(), old)
+            .unwrap();
+    }
 
     #[test]
     fn test_input_index_basic() {
