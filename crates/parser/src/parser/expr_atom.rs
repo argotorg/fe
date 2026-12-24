@@ -1181,7 +1181,26 @@ fn parse_hole_body<S: TokenStream>(
     parent: SyntaxKind,
     spread: bool,
 ) -> Result<(), Recovery<ErrProof>> {
-    if parser.quote_scope_depth() == 0 {
+    // The splice operand belongs to the producer. An enclosing splice
+    // ends the quotation even when a QuoteExpr remains on the stack.
+    if parser
+        .parents
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|entry| {
+            matches!(
+                entry.kind,
+                SyntaxKind::QuoteExpr
+                    | SyntaxKind::QuoteHole
+                    | SyntaxKind::QuoteHoleExpr
+                    | SyntaxKind::QuoteHoleType
+                    | SyntaxKind::QuoteHolePat
+                    | SyntaxKind::QuoteHoleArm
+            )
+        })
+        .is_none_or(|entry| entry.kind != SyntaxKind::QuoteExpr)
+    {
         parser.error_msg_on_current_token("quotation holes are only allowed inside quote");
     }
     parser.bump_expected(SyntaxKind::Dollar);

@@ -1,4 +1,4 @@
-use parser::ast::{self, GenericArgsOwner};
+use parser::ast::{self, GenericArgsOwner, prelude::AstNode};
 
 use super::body::BodyCtxt;
 use crate::{
@@ -46,17 +46,7 @@ impl<'db> Pat<'db> {
                 if is_single_ident {
                     ctxt.f_ctxt.quote_capture_paused -= 1;
                 }
-                let marker = if path_ast.mut_token().is_some() {
-                    BindingMarker::Mut
-                } else if path_ast.maybe_mut_token().is_some() {
-                    BindingMarker::MaybeMut
-                } else if path_ast.ref_token().is_some() {
-                    BindingMarker::Ref
-                } else if path_ast.var_token().is_some() {
-                    BindingMarker::Var
-                } else {
-                    BindingMarker::Plain
-                };
+                let marker = pattern_marker(path_ast.syntax());
                 Pat::Path(path, marker)
             }
 
@@ -70,7 +60,6 @@ impl<'db> Pat<'db> {
             }
 
             ast::PatKind::Record(record) => {
-                use parser::ast::prelude::AstNode;
                 let path = PathId::lower_ast_partial(ctxt.f_ctxt, record.path());
                 let mut fields = Vec::new();
                 if let Some(field_list) = record.fields() {
@@ -95,11 +84,28 @@ impl<'db> Pat<'db> {
                 Pat::Or(lhs, rhs)
             }
             ast::PatKind::QuoteHole(hole) => {
-                use parser::ast::prelude::AstNode;
-                if let Some(val) = ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range()) {
-                    return ctxt.lower_frozen_pat_hole(&val);
+                let Some(val) = ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range()) else {
+                    ctxt.f_ctxt
+                        .report_generation_error("pattern splice outside its quotation");
+                    return ctxt.push_missing_pat();
+                };
+                let id = ctxt.lower_frozen_pat_hole(&val);
+                let marker = pattern_marker(hole.syntax());
+                if marker != BindingMarker::Plain {
+                    use crate::hir_def::Partial;
+                    let db = ctxt.f_ctxt.db();
+                    match &mut ctxt.pats[id] {
+                        Partial::Present(Pat::Path(Partial::Present(path), current))
+                            if path.as_ident(db).is_some() && *current == BindingMarker::Plain =>
+                        {
+                            *current = marker
+                        }
+                        _ => ctxt
+                            .f_ctxt
+                            .report_generation_error("binding marker requires an unmarked name"),
+                    }
                 }
-                Pat::WildCard
+                return id;
             }
         };
 
@@ -159,4 +165,17 @@ impl<'db> RecordPatField<'db> {
             .unwrap_or_else(|| ctxt.push_missing_pat());
         RecordPatField { label, pat }
     }
+}
+
+fn pattern_marker(node: &parser::SyntaxNode) -> BindingMarker {
+    use parser::SyntaxKind;
+    node.children_with_tokens()
+        .find_map(|child| match child.kind() {
+            SyntaxKind::MutKw => Some(BindingMarker::Mut),
+            SyntaxKind::MaybeMutKw => Some(BindingMarker::MaybeMut),
+            SyntaxKind::RefKw => Some(BindingMarker::Ref),
+            SyntaxKind::VarKw => Some(BindingMarker::Var),
+            _ => None,
+        })
+        .unwrap_or(BindingMarker::Plain)
 }

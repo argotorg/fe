@@ -204,3 +204,12 @@ mod with {
         "generated mod with leading where clause should report a parse error"
     );
 }
+
+#[test]
+fn nested_splice_pattern_is_outside_quotation() {
+    let (_, errors) = parse_source_file(
+        "fn f() { let _ = quote { ${match x { ${p} => 1, _ => 2 }} } }",
+        RecoveryMode::Recover,
+    );
+    assert!(!errors.is_empty(), "nested splice accepted");
+}

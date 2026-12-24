@@ -2848,3 +2848,21 @@ fn quote_regression_block_impl_locality() {
     );
     assert!(errors.contains("rigid occurrence"), "{errors}");
 }
+
+#[test]
+fn quote_regression_spliced_pattern_marker() {
+    let errors = check_generated(
+        r#"
+        let name = ident_of([118])
+        quote {
+            pub fn test(_ pair: (u256, u256)) -> u256 {
+                let (var ${name}, _) = pair
+                v = 7
+                v
+            }
+        }
+    "#,
+        "",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
