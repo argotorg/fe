@@ -544,7 +544,11 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
           // A block can be the condition itself or an operand within it.
           // Whitespace and comments do not consume the operand slot.
           bool operand_start = expects_condition;
-          if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '/') {
+          if (c == ' ' || (c >= '\t' && c <= '\r')) {
+            advance(lexer);
+            continue;
+          }
+          if (c != '/') {
             expects_condition = at_top && pending_len && c > 0 && c < 128 &&
                                 strchr("=!~+-*%&|^", (int)c) != NULL;
           }
@@ -598,7 +602,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
           // The never type ends an operand. Ignore trivia until the delimiter
           // so that a commented unary expression still rejects the generic.
           if (ambiguous_operand && last_top_char == '!' && c != ',' && c != '>' && c != ')' &&
-              c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '/') goto not_generic;
+              c != '/') goto not_generic;
           switch (c) {
             case '(':
               if (ambiguous_operand && type_start && type_parens < 64) {
@@ -772,9 +776,6 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                   goto done_scanning;
                 }
               }
-              advance(lexer);
-              continue;
-            case ' ': case '\t': case '\r': case '\n':
               advance(lexer);
               continue;
             case '/':

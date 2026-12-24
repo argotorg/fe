@@ -81,6 +81,7 @@ mod tests {
             "fn f() { foo<* -> *>(x) }",
             "fn f() { foo<ref *u8>(x) }",
             "fn f() { foo<!, (!, u8)>(x) }",
+            "fn f() { foo<!\x0c, !\x0b>(x) }",
             "fn f() { foo<mut? [u8; 2], Alias, has>(x) }",
             "fn f() { foo<([u8; 2], <T as Tr>::Out)>(x) }",
             "fn f() { foo<ctor(~b, b[0], b?, b as u8)>(x) }",
