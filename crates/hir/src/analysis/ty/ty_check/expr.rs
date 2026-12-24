@@ -101,8 +101,9 @@ use crate::analysis::{
         diagnostics::PathResDiag,
         is_scope_visible_from,
         method_selection::{
-            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitMethodCand,
-            select_callable_value_method, select_method_candidate, select_trait_method_candidates,
+            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitFilter,
+            TraitMethodCand, select_callable_value_method, select_filtered_method,
+            select_method_candidate, select_trait_method_candidates,
         },
         resolve_name_res_with_minter, resolve_query,
     },
@@ -585,7 +586,7 @@ impl<'db> TyChecker<'db> {
                 ));
                 ExprProp::invalid(self.db)
             }
-            Expr::MethodCall(..) => self.check_method_call(expr, expr_data),
+            Expr::MethodCall(..) => self.check_method_call(expr, expr_data, expected),
             Expr::Path(..) => self.check_path(expr, expr_data, expected),
             Expr::RecordInit(..) => self.check_record_init(expr, expr_data, expected),
             Expr::Field(..) => self.check_field(expr, expr_data),
@@ -2605,6 +2606,7 @@ impl<'db> TyChecker<'db> {
                     inst,
                     method: candidate.cand.method,
                     needs_confirmation: candidate.needs_confirmation,
+                    pending: candidate.pending,
                     literal_self: false,
                 }
             })
@@ -2689,6 +2691,10 @@ impl<'db> TyChecker<'db> {
                 | MethodSelectionError::InvisibleInherentMethod(_)
                 | MethodSelectionError::InvisibleTraitMethod(_),
             ) => StringSide::Missing,
+            Err(MethodSelectionError::PendingDependency(reason)) => {
+                self.env.defer_for(reason);
+                StringSide::Unusable
+            }
             Err(_) => StringSide::Unusable,
         }
     }
@@ -3072,8 +3078,8 @@ impl<'db> TyChecker<'db> {
             });
         }
         // The arguments are typed now so that they constrain the choice.
-        if !args_typed {
-            for arg in args {
+        for arg in args {
+            if !args_typed || self.env.typed_expr(arg.expr).is_none() {
                 self.check_expr_unknown(arg.expr);
             }
         }
@@ -4606,7 +4612,64 @@ impl<'db> TyChecker<'db> {
         )
     }
 
-    fn check_method_call(&mut self, expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
+    /// Read argument types without committing context-dependent expression
+    /// checking to a pending override. Unknown arguments cannot rule it out.
+    fn override_argument_ty(
+        &mut self,
+        callable: &Callable<'db>,
+        arg: ExprId,
+        param: TyId<'db>,
+    ) -> Option<TyId<'db>> {
+        let db = self.db;
+        if let Some(ty) = callable.compile_time_string_literal_arg_expected(self, arg, param) {
+            return Some(ty);
+        }
+        if let Some(given) = self.env.typed_expr(arg) {
+            return Some(self.normalize_ty(given.ty));
+        }
+        let path = match self.env.expr_data(arg) {
+            Partial::Present(Expr::Lit(lit)) => return Some(self.lit_ty_for_expected(lit, param)),
+            Partial::Present(Expr::Path(Partial::Present(path))) => *path,
+            _ => return None,
+        };
+        let resolved = if path.is_bare_ident(db) {
+            let span = arg.span(self.body()).into_path_expr();
+            resolve_ident_expr(
+                db,
+                &self.env,
+                path,
+                span.clone().path(),
+                span.into(),
+                ExpectedPathKind::Value,
+                &LoweringContext::new(),
+            )
+        } else {
+            ResolvedPathInBody::Reso(
+                crate::analysis::name_resolution::resolve_path(
+                    db,
+                    path,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                    true,
+                )
+                .ok()?,
+            )
+        };
+        match resolved {
+            ResolvedPathInBody::Binding(binding) => {
+                Some(self.normalize_ty(self.env.lookup_binding_ty(&binding)))
+            }
+            ResolvedPathInBody::Reso(PathRes::Const(_, ty)) => Some(self.normalize_ty(ty)),
+            _ => None,
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        expr: ExprId,
+        expr_data: &Expr<'db>,
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
         let Expr::MethodCall(receiver, method_name, generic_args, args) = expr_data else {
             unreachable!()
         };
@@ -4696,6 +4759,7 @@ impl<'db> TyChecker<'db> {
                             inst,
                             method,
                             needs_confirmation: true,
+                            pending: None,
                             literal_self: true,
                         })
                     })
@@ -4864,17 +4928,82 @@ impl<'db> TyChecker<'db> {
                     other => other,
                 }
             } else {
-                select_method_candidate(
+                select_filtered_method(
                     self.db,
                     &canonical_r_ty,
                     method_name,
                     self.env.scope(),
                     method_assumptions,
-                    None,
+                    TraitFilter::Any,
+                    |method| {
+                        let params = method.arg_tys(self.db);
+                        if params.len() != args.len() + 1 {
+                            return false;
+                        }
+                        // Type context-independent arguments once, before a
+                        // candidate can constrain them. Leave contextual forms
+                        // for the normal argument checker.
+                        if !args_typed {
+                            for arg in args {
+                                if !matches!(
+                                    self.env.expr_data(arg.expr),
+                                    Partial::Present(
+                                        Expr::Path(_) | Expr::Lit(_) | Expr::Closure { .. }
+                                    )
+                                ) {
+                                    self.check_expr_unknown(arg.expr);
+                                }
+                            }
+                            args_typed = true;
+                        }
+                        let snapshot = self.snapshot_state();
+                        let fits = (|| {
+                            let db = self.db;
+                            let func_ty = self
+                                .table
+                                .instantiate_to_term(TyId::func(db, CallableDef::Func(method)));
+                            let Ok(mut callable) =
+                                Callable::new(db, func_ty, method_span.clone(), None)
+                            else {
+                                return false;
+                            };
+                            if let Err(error) = super::unify_explicit_call_generic_args(
+                                &mut callable,
+                                self,
+                                *generic_args,
+                                super::CallGenericArgPhase::Probe,
+                                |tc, _, given, current| tc.probe_method_types(given, *current),
+                            ) {
+                                return matches!(error, super::CallGenericArgUnifyError::InvalidArgument(error) if matches!(error.cause, InvalidCause::PendingDependency(..)));
+                            }
+                            for (arg, param) in std::iter::once(*receiver)
+                                .chain(args.iter().map(|arg| arg.expr))
+                                .zip(params)
+                            {
+                                let param = self
+                                    .normalize_ty(param.instantiate(db, callable.generic_args()));
+                                let Some(given) = self.override_argument_ty(&callable, arg, param)
+                                else {
+                                    continue;
+                                };
+                                if !self.probe_method_types(given, param) {
+                                    return false;
+                                }
+                            }
+                            let ret = self.normalize_ty(callable.ret_ty(db));
+                            self.probe_method_types(expected, ret)
+                        })();
+                        self.rollback_state(snapshot);
+                        fits
+                    },
                 )
             };
             let candidate = match candidate {
                 Ok(candidate) => candidate,
+                Err(MethodSelectionError::PendingDependency(reason)) => {
+                    self.env.defer_for(reason);
+                    return ExprProp::invalid(self.db);
+                }
                 Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
                     return self.defer_method_call(
                         expr,
@@ -6775,7 +6904,7 @@ impl<'db> TyChecker<'db> {
                 candidates
             } else {
                 let mut viable = Vec::new();
-                for candidate in candidates {
+                for mut candidate in candidates {
                     let (candidate_ty, c_candidate_ty, method) = &candidate;
                     let snapshot = self.snapshot_state();
                     let keeps_defaults = (|| {
@@ -6792,9 +6921,14 @@ impl<'db> TyChecker<'db> {
                         .ok()?;
                         let func_ty = self.table.instantiate_to_term(func_ty);
                         let expected_rhs = self.instantiated_ops_rhs_ty(func_ty, inst)?;
-                        self.table.unify(rhs.ty, expected_rhs).ok()?;
+                        self.probe_method_types(rhs.ty, expected_rhs)
+                            .then_some(())?;
                         Some(self.keeps_literal_defaults([lhs_ty, rhs.ty]))
                     })();
+                    if self.env.pending_dependency.is_some() {
+                        crate::analysis::ty::trait_resolution::PendingReason::Input
+                            .record(&mut candidate.2.pending);
+                    }
                     self.rollback_state(snapshot);
                     if let Some(keeps_defaults) = keeps_defaults {
                         viable.push((candidate, keeps_defaults));
@@ -6818,6 +6952,9 @@ impl<'db> TyChecker<'db> {
                 }
                 1 => {
                     let (selected_lhs_ty, c_lhs_ty, candidate) = viable.pop().unwrap();
+                    if let Some(reason) = candidate.pending {
+                        self.env.defer_for(reason);
+                    }
                     self.equate_ty(lhs_ty, selected_lhs_ty, expr.span(self.body()).into());
                     let inst = c_lhs_ty.extract_solution(&mut self.table, candidate.cand.inst);
                     if candidate.needs_confirmation {
@@ -6842,6 +6979,13 @@ impl<'db> TyChecker<'db> {
                     (func_ty, inst)
                 }
                 _ => {
+                    if let Some(reason) = viable
+                        .iter()
+                        .filter_map(|(_, _, candidate)| candidate.pending)
+                        .max()
+                    {
+                        self.env.defer_for(reason);
+                    }
                     let cands = viable
                         .into_iter()
                         .map(|(_, c_lhs_ty, candidate)| {
@@ -7244,7 +7388,8 @@ pub(super) fn body_diag_from_method_selection_err<'db>(
     method: Spanned<'db, IdentId<'db>>,
 ) -> FuncBodyDiag<'db> {
     match err {
-        MethodSelectionError::ReceiverTypeMustBeKnown => {
+        MethodSelectionError::PendingDependency(_)
+        | MethodSelectionError::ReceiverTypeMustBeKnown => {
             BodyDiag::TypeMustBeKnown(receiver.span).into()
         }
         MethodSelectionError::AmbiguousInherentMethod(candidates) => {

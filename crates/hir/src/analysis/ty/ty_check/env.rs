@@ -3009,6 +3009,7 @@ pub(super) struct PendingMethodCandidate<'db> {
     pub inst: TraitInstId<'db>,
     pub method: Func<'db>,
     pub needs_confirmation: bool,
+    pub pending: Option<crate::analysis::ty::trait_resolution::PendingReason>,
     /// Its `Self` is an open string literal: it fits only a type that
     /// implements the trait.
     pub literal_self: bool,

@@ -343,6 +343,7 @@ pub(crate) fn type_default_diags<'db>(
 /// Applications own fresh source identities; identity normalization does not.
 #[derive(Clone, Copy)]
 pub(crate) enum DefaultApplication<'a, 'db> {
+    CallProbe(&'a LoweringContext<'db>),
     StructuralMetadata(&'a LoweringContext<'db>),
     ConstructedAlias(&'a CompleteSubst<'db>),
     CheckedMetadata(&'a LoweringContext<'db>),
@@ -353,11 +354,22 @@ pub(crate) enum DefaultApplication<'a, 'db> {
 impl<'a, 'db> DefaultApplication<'a, 'db> {
     fn lowering_cx(self) -> Option<&'a LoweringContext<'db>> {
         match self {
-            Self::StructuralMetadata(lowering_cx)
+            Self::CallProbe(lowering_cx)
+            | Self::StructuralMetadata(lowering_cx)
             | Self::CheckedMetadata(lowering_cx)
             | Self::Evaluate(lowering_cx) => Some(lowering_cx),
             Self::Identity | Self::ConstructedAlias(_) => None,
         }
+    }
+
+    fn retains_pending_slot(self, owner: GenericParamOwner<'db>) -> bool {
+        matches!(self, Self::CallProbe(_))
+            || matches!(
+                owner,
+                GenericParamOwner::Trait(_)
+                    | GenericParamOwner::Struct(_)
+                    | GenericParamOwner::Enum(_)
+            )
     }
 
     fn evaluates(self) -> bool {
@@ -572,14 +584,14 @@ impl<'db> GenericParamTypeSet<'db> {
                     cause: failure.into_cause(),
                     diagnostic_owner: None,
                 });
-                // ADT and trait applications retain every argument, including
+                // Call probes, ADT and trait applications retain every argument, including
                 // trailing defaults. Preserving a pending slot keeps the head
                 // usable for matching against the other, rigid arguments.
                 let arg = match checked {
                     Err(GenericArgError {
                         cause: cause @ InvalidCause::PendingDependency(..),
                         ..
-                    }) if retains_pending_slot(owner) => {
+                    }) if application.retains_pending_slot(owner) => {
                         if arg.has_pending(db) {
                             arg
                         } else {
@@ -647,13 +659,6 @@ impl<'db> GenericParamTypeSet<'db> {
     }
 }
 
-fn retains_pending_slot(owner: GenericParamOwner<'_>) -> bool {
-    matches!(
-        owner,
-        GenericParamOwner::Trait(_) | GenericParamOwner::Struct(_) | GenericParamOwner::Enum(_)
-    )
-}
-
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
 /// of the arguments preceding it. A failure retrieving the declaration
 /// carries its diagnostic owner into the application.
@@ -677,7 +682,7 @@ fn default_arg<'db>(
     };
     let default = match default {
         Err(error)
-            if retains_pending_slot(owner)
+            if application.retains_pending_slot(owner)
                 && matches!(error.cause(db), InvalidCause::PendingDependency(..)) =>
         {
             return Ok(Some(TyId::invalid(db, error.cause(db).clone())));

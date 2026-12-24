@@ -119,6 +119,34 @@ where
         }
     }
 
+    /// Compare method types in a speculative table. A pending component
+    /// cannot decide the match, but its siblings can still rule it out.
+    /// Retain bindings across components until the caller rolls back.
+    pub(crate) fn probe_method_match(
+        &mut self,
+        lhs: TyId<'db>,
+        rhs: TyId<'db>,
+    ) -> UnificationResult {
+        let db = self.db;
+        let lhs = lhs.fold_with(db, self);
+        let rhs = rhs.fold_with(db, self);
+        if let (TyData::TyApp(lf, lx), TyData::TyApp(rf, rx)) = (lhs.data(db), rhs.data(db)) {
+            let head = self.probe_method_match(*lf, *rf);
+            if matches!(head, Err(UnificationError::PendingDependency)) {
+                self.probe_method_match(*lx, *rx)?;
+                return head;
+            }
+            head?;
+            return self.probe_method_match(*lx, *rx);
+        }
+        if (lhs.has_pending(db) || rhs.has_pending(db))
+            && !super::trait_resolution::header_ty_may_unify(db, lhs, rhs)
+        {
+            return Err(UnificationError::TypeMismatch);
+        }
+        self.unify(lhs, rhs)
+    }
+
     /// Returns `Ok()` if the two types were unified, otherwise returns an
     /// error. This method doesn't roll back the unification table. Please
     /// refer to `unify`[Self::unify] if you need to roll back the table

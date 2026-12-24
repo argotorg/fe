@@ -328,9 +328,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                     &callable.generic_args[..offset],
                     &provided,
                     match phase {
-                        CallGenericArgPhase::Probe => {
-                            DefaultApplication::StructuralMetadata(&lowering_cx)
-                        }
+                        CallGenericArgPhase::Probe => DefaultApplication::CallProbe(&lowering_cx),
                         CallGenericArgPhase::Check(_) => {
                             DefaultApplication::CheckedMetadata(&lowering_cx)
                         }
@@ -353,6 +351,12 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     }
     let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
+    if matches!(phase, CallGenericArgPhase::Probe)
+        && completed_args.iter().any(|arg| arg.has_pending(db))
+    {
+        tc.env
+            .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+    }
 
     for (idx, (completed, current)) in completed_args
         .into_iter()
@@ -851,6 +855,7 @@ impl<'db> Callable<'db> {
         };
 
         for (i, hir_arg) in call_args.iter().enumerate() {
+            let already_typed = already_typed && tc.env.typed_expr(hir_arg.expr).is_some();
             let arg_idx = if has_receiver { i + 1 } else { i };
             // An extra argument of a variadic call takes its own type.
             let Some(param) = params.get(arg_idx) else {
@@ -971,7 +976,7 @@ impl<'db> Callable<'db> {
 
     /// The type of a string literal `expr` passed to a parameter of type
     /// `expected`, when it is a byte array.
-    fn compile_time_string_literal_arg_expected(
+    pub(super) fn compile_time_string_literal_arg_expected(
         &self,
         tc: &mut TyChecker<'db>,
         expr: ExprId,

@@ -102,7 +102,7 @@ fn impl_self_ty_may_match<'db>(
     }
 }
 
-/// Returns implementors for `trait_def` whose self type can apply to `ty`.
+/// Returns possible method providers, including pending receiver matches.
 ///
 /// Method lookup knows both halves of this key for explicitly selected traits
 /// (notably operator traits). Intersecting them before completing candidates is
@@ -110,10 +110,10 @@ fn impl_self_ty_may_match<'db>(
 /// otherwise unindexed impl, whose signatures may themselves require method
 /// lookup while being lowered.
 #[salsa::tracked]
-pub(crate) fn impls_for_trait_and_ty<'db>(
+pub(crate) fn method_impls_for_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
-    trait_def: Trait<'db>,
+    trait_def: Option<Trait<'db>>,
     ty: Canonical<TyId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
@@ -123,7 +123,7 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
         view,
         &mut table,
         ty,
-        ImplHeader::Trait(trait_def),
+        ImplHeader::Method(trait_def),
         || {},
         |_, _| true,
     )
@@ -697,8 +697,8 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints_reporting<'db>(
 enum ImplHeader<'db> {
     /// Any trait.
     SelfTy,
-    /// This trait, with any arguments.
-    Trait(Trait<'db>),
+    /// Method lookup may also restrict the trait.
+    Method(Option<Trait<'db>>),
 }
 
 /// The implementors in `view` whose header matches `ty` and `header`, and
@@ -722,7 +722,7 @@ fn impls_matching<'db>(
     }
     let trait_def = match header {
         ImplHeader::SelfTy => None,
-        ImplHeader::Trait(trait_def) => Some(trait_def),
+        ImplHeader::Method(trait_def) => trait_def,
     };
     let env = ingot_trait_env(db, view);
     let mut raw_impls = match trait_def {
@@ -744,7 +744,13 @@ fn impls_matching<'db>(
             }
             let snapshot = table.snapshot();
             let inst = table.instantiate_with_fresh_vars(*impl_);
-            let matches = header_unifies(db, table, inst, ty) && applies(table, inst);
+            let matches = match header_unifies(db, table, inst, ty, header) {
+                Ok(()) => applies(table, inst),
+                Err(super::unify::UnificationError::PendingDependency) => {
+                    matches!(header, ImplHeader::Method(_))
+                }
+                Err(_) => false,
+            };
             table.rollback_to(snapshot);
             matches
         })
@@ -757,10 +763,14 @@ fn header_unifies<'db>(
     table: &mut UnificationTable<'db>,
     inst: ImplementorId<'db>,
     ty: TyId<'db>,
-) -> bool {
+    header: ImplHeader<'db>,
+) -> Result<(), super::unify::UnificationError> {
     let impl_ty = table.instantiate_to_term(inst.self_ty(db));
     let ty = table.instantiate_to_term(ty);
-    table.unify(impl_ty, ty).is_ok()
+    match header {
+        ImplHeader::Method(_) => table.probe_method_match(impl_ty, ty),
+        ImplHeader::SelfTy => table.unify(impl_ty, ty),
+    }
 }
 
 /// Returns all implementors for the given `ty`.

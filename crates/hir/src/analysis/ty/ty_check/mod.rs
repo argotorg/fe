@@ -2048,6 +2048,7 @@ pub struct TyChecker<'db> {
 pub(crate) struct TyCheckerSnapshot<'db> {
     table: Snapshot<InPlace<InferenceKey<'db>>>,
     deferred_len: usize,
+    pending_dependency: Option<String>,
 }
 
 enum TraitObligationOutcome<'db> {
@@ -2070,6 +2071,7 @@ enum Viability {
 /// to it.
 struct CandidateFit<'db> {
     viability: Viability,
+    pending_dependency: Option<String>,
     /// Whether the call's open string literals keep their default types.
     keeps_literal_defaults: bool,
     /// The candidate's return type, if the receiver and arguments fix it.
@@ -2652,12 +2654,14 @@ impl<'db> TyChecker<'db> {
         TyCheckerSnapshot {
             table: self.table.snapshot(),
             deferred_len: self.env.deferred_len(),
+            pending_dependency: self.env.pending_dependency.clone(),
         }
     }
 
     pub(crate) fn rollback_state(&mut self, snapshot: TyCheckerSnapshot<'db>) {
         self.table.rollback_to(snapshot.table);
         self.env.truncate_deferred_tasks(snapshot.deferred_len);
+        self.env.pending_dependency = snapshot.pending_dependency;
     }
 
     fn commit_state(&mut self, snapshot: TyCheckerSnapshot<'db>) {
@@ -3270,6 +3274,7 @@ impl<'db> TyChecker<'db> {
                         continue;
                     };
 
+                    let mut pending_dependency = None;
                     let viable: Vec<_> = pending
                         .candidates
                         .iter()
@@ -3277,6 +3282,11 @@ impl<'db> TyChecker<'db> {
                         .filter(|&candidate| {
                             let fit =
                                 self.method_viability(&pending, recv_ty, expr_ty, parts, candidate);
+                            if pending_dependency.is_none()
+                                && matches!(fit.viability, Viability::Viable)
+                            {
+                                pending_dependency = fit.pending_dependency;
+                            }
                             !matches!(
                                 fit.viability,
                                 Viability::Incompatible | Viability::Undecided
@@ -3285,6 +3295,9 @@ impl<'db> TyChecker<'db> {
                         .collect();
                     let viable = self.dedup_equivalent_pending_method_candidates(viable);
                     if viable.len() > 1 {
+                        if self.env.pending_dependency.is_none() {
+                            self.env.pending_dependency = pending_dependency;
+                        }
                         self.push_diag(BodyDiag::AmbiguousTrait {
                             primary: pending.span.clone(),
                             method_name: pending.method_name,
@@ -3742,6 +3755,20 @@ impl<'db> TyChecker<'db> {
         })
     }
 
+    /// Pending types can still match. Keep probing so a later, definite
+    /// mismatch can exclude this overload and roll back the dependency.
+    fn probe_method_types(&mut self, lhs: TyId<'db>, rhs: TyId<'db>) -> bool {
+        match self.table.probe_method_match(lhs, rhs) {
+            Ok(()) => true,
+            Err(UnificationError::PendingDependency) => {
+                self.env
+                    .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// How `candidate` fits the deferred method call `pending` on a receiver
     /// of type `recv_ty`, typed `expr_ty`.
     fn method_viability(
@@ -3809,7 +3836,7 @@ impl<'db> TyChecker<'db> {
                 generic_args,
                 CallGenericArgPhase::Probe,
                 |this, _, given, current| {
-                    let unifies = this.table.unify(given, *current).is_ok();
+                    let unifies = this.probe_method_types(given, *current);
                     undecided_generic_arg |=
                         !unifies && matches!(rejection(given, *current), Viability::Undecided);
                     unifies
@@ -3818,6 +3845,12 @@ impl<'db> TyChecker<'db> {
                 Ok(()) => {}
                 Err(CallGenericArgUnifyError::UnificationFailed) if undecided_generic_arg => {
                     return Viability::Undecided;
+                }
+                Err(CallGenericArgUnifyError::InvalidArgument(error))
+                    if matches!(error.cause, InvalidCause::PendingDependency(..)) =>
+                {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
                 }
                 Err(CallGenericArgUnifyError::TooManyArgs { .. })
                 | Err(CallGenericArgUnifyError::UnificationFailed)
@@ -3856,7 +3889,7 @@ impl<'db> TyChecker<'db> {
                 );
                 let given =
                     normalize_ty(db, given.fold_with(db, &mut self.table), scope, assumptions);
-                if self.table.unify(given, expected).is_err() {
+                if !self.probe_method_types(given, expected) {
                     return rejection(given, expected);
                 }
             }
@@ -3872,14 +3905,19 @@ impl<'db> TyChecker<'db> {
             );
             fixed_ret_ty = (!ret_ty.has_var(db)).then_some(ret_ty);
 
-            if self.table.unify(expr_ty, ret_ty).is_ok() {
+            if self.probe_method_types(expr_ty, ret_ty) {
                 Viability::Viable
             } else {
                 Viability::ReturnTypeMismatch
             }
         })();
+        if let Some(reason) = candidate.pending {
+            self.env.defer_for(reason);
+        }
+        let pending_dependency = self.env.pending_dependency.take();
         self.rollback_state(snap);
         CandidateFit {
+            pending_dependency,
             viability,
             keeps_literal_defaults,
             ret_ty: fixed_ret_ty,
@@ -5117,9 +5155,29 @@ impl<'db> TyChecker<'db> {
             self.diags.push(diag.into());
         }
 
-        if let Err(err) = &res
-            && let crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(module) = err.kind {
-            self.defer_path(err.failed_at, module);
+        if let Err(err) = &res {
+            use crate::analysis::name_resolution::path_resolver::PathResErrorKind;
+            match err.kind {
+                PathResErrorKind::MethodSelection(MethodSelectionError::AmbiguousTraitMethod(
+                    ref methods,
+                )) => {
+                    if let Some(reason) = methods
+                        .candidates
+                        .iter()
+                        .filter_map(|candidate| candidate.pending)
+                        .max()
+                    {
+                        self.env.defer_for(reason);
+                    }
+                }
+                PathResErrorKind::PendingDependency(module) => {
+                    self.defer_path(err.failed_at, module)
+                }
+                PathResErrorKind::MethodSelection(MethodSelectionError::PendingDependency(
+                    reason,
+                )) => self.env.defer_for(reason),
+                _ => {}
+            }
         }
         // A path that fails whatever its arguments are reports that alone.
         if let Err(err) = &res

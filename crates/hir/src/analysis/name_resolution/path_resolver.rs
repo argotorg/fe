@@ -289,6 +289,7 @@ impl<'db> PathResError<'db> {
                         ambiguous.diagnostic_traits.len()
                     )
                 }
+                MethodSelectionError::PendingDependency(reason) => reason.message().into(),
                 MethodSelectionError::NotFound => "Method not found".to_string(),
                 MethodSelectionError::InvisibleInherentMethod(_) => {
                     "Inherent method is not visible".to_string()
@@ -542,6 +543,7 @@ impl<'db> PathResError<'db> {
                         traits,
                     }
                 }
+                MethodSelectionError::PendingDependency(_) => return None,
                 MethodSelectionError::NotFound => PathResDiag::NotFound(span, ident),
             },
 

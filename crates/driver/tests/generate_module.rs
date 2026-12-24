@@ -5131,6 +5131,37 @@ fn implements_pending_trait_arguments() {
             "Mark",
             "Pair<u256, bool>",
         ),
+        (
+            r#"
+pub struct Wrapper<T> { value: T }
+pub trait First { const fn read(self) -> usize }
+pub trait Second { const fn read(self) -> usize }
+impl First for Wrapper<bool> { const fn read(self) -> usize { 1 } }
+impl Second for Wrapper<generated::Ready> { const fn read(self) -> usize { 2 } }
+const fn length() -> usize {
+    let w: Wrapper<bool> = Wrapper { value: false }
+    w.read()
+}
+impl Mark for [u8; length()] {}
+"#,
+            "Mark",
+            "[u8; 1]",
+        ),
+        (
+            r#"
+pub struct Wrapper<T> { value: T }
+pub trait First { const fn read(self) -> usize }
+impl First for Wrapper<bool> { const fn read(self) -> usize { 1 } }
+impl Wrapper<generated::Ready> { const fn read(self) -> usize { 2 } }
+const fn length() -> usize {
+    let w: Wrapper<bool> = Wrapper { value: false }
+    w.read()
+}
+impl Mark for [u8; length()] {}
+"#,
+            "Mark",
+            "[u8; 1]",
+        ),
     ] {
         let source = format!(
             r#"
@@ -5318,4 +5349,75 @@ const fn helper<T>() -> bool { true }
 "#,
     );
     assert!(errors.is_empty(), "{errors}");
+}
+
+fn method_header_query(methods: &str) -> String {
+    projected_header_query()
+        .replace("<Target as HasItem>::Item", "[u8; length()]")
+        .replace("Mark>(bool)", "Mark>([u8; 2])")
+        .replace(
+            "pub trait Mark {}",
+            &format!("{methods}\npub trait Mark {{}}"),
+        )
+}
+
+#[test]
+fn implements_pending_method_ambiguity() {
+    let source = method_header_query(
+        r#"
+pub trait First { const fn read(self) -> usize }
+pub trait Second { const fn read(self) -> usize }
+impl First for Target where Target: HasItem<Item = u256> {
+    const fn read(self) -> usize { 1 }
+}
+impl Second for Target where Target: HasItem<Item = bool> {
+    const fn read(self) -> usize { 2 }
+}
+const fn length() -> usize { Target {}.read() }
+"#,
+    );
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target { type Item = bool }",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_pending_method_rejected_overload() {
+    let source = method_header_query(
+        r#"
+pub trait Number { const fn choose(self) -> usize }
+pub trait Flag { const fn choose(self) -> bool where Self: HasItem<Item = bool> }
+impl Number for Target {
+    const fn choose(self) -> usize { 2 }
+}
+impl Flag for Target {
+    const fn choose(self) -> bool where Self: HasItem<Item = bool> { true }
+}
+const fn length() -> usize { Target {}.choose() }
+"#,
+    );
+    let errors = header_diagnostics(&source);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_pending_method_signature() {
+    let source = method_header_query(
+        r#"
+pub trait Number { const fn choose(self) -> usize }
+pub trait Other { const fn choose(self) -> <Target as HasItem>::Item }
+impl Number for Target {
+    const fn choose(self) -> usize { 2 }
+}
+impl Other for Target {
+    const fn choose(self) -> <Target as HasItem>::Item { true }
+}
+const fn length() -> usize { Target {}.choose() }
+"#,
+    );
+    assert_pending_header(&source);
 }
