@@ -1134,11 +1134,11 @@ pub(crate) fn eval_type_eval<'db>(
                 capture.clone(),
                 UnevaluatedConstPolicy::Evaluate,
             );
-            let evaluated = super::const_ty::evaluate_const_ty_with_assumptions(
+            let evaluated = super::const_ty::evaluate_const_ty_in_context(
                 db,
                 const_ty,
                 Some(expected),
-                assumptions,
+                Some((scope, assumptions)),
             )
             .0;
             match evaluated.data(db) {

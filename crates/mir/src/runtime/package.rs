@@ -1276,6 +1276,24 @@ pub(crate) fn manual_contract_root_instance<'db>(
     ))
 }
 
+/// The default either reverts or calls a fallback included in this same scan.
+/// A single arm already has just one guard. Cache the decision across wrappers.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn guard_value_at_dispatch<'db>(db: &'db dyn MirDb, contract: Contract<'db>) -> bool {
+    let mut count = 0;
+    for arm in contract.recv_views(db).flat_map(|recv| recv.arms(db)) {
+        if recv_is_payable(db, arm) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 1
+}
+
+fn recv_is_payable<'db>(db: &'db dyn MirDb, arm: RecvArmView<'db>) -> bool {
+    arm.arm(db).is_some_and(|recv_arm| recv_arm.is_payable(db))
+}
+
 fn contract_runtime_root<'db>(
     db: &'db dyn MirDb,
     contract: Contract<'db>,
@@ -1479,10 +1497,7 @@ fn contract_recv_wrapper<'db>(
             plan: Box::new(ContractRecvAbiPlan {
                 contract,
                 selector: abi_info.selector_value,
-                payable: match arm.arm(db) {
-                    Some(recv_arm) => recv_arm.is_payable(db),
-                    None => false,
-                },
+                payable: recv_is_payable(db, arm),
                 user_recv,
                 entry_args,
                 input,

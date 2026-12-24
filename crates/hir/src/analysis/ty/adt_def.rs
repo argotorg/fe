@@ -236,7 +236,7 @@ fn holds<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, param: TyId<'db>, mode:
         return true;
     }
     match ty.base_ty(db).data(db) {
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => true,
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => mode == Hold::Possible,
         TyData::TyBase(TyBase::Adt(adt)) => {
             let held = adt_field_params(db, *adt, mode);
             ty.generic_args(db).iter().enumerate().any(|(idx, &arg)| {
@@ -389,8 +389,13 @@ fn has_only_structural_fields<'db>(
         };
         match base.data(db) {
             TyData::TyBase(TyBase::Adt(adt)) if args.is_empty() => {
-                for field in adt.fields(db).iter().flat_map(|v| v.iter_types(db)) {
-                    edge(field.instantiate_identity());
+                // Match adt_field_params: eager lowering can turn id(T) into T
+                // and hide the computation that requires a full field scan.
+                for fields in adt.fields(db) {
+                    for i in 0..fields.num_types() {
+                        let field = fields.ty_in_mode(db, i, ConstBodyLowering::Deferred);
+                        edge(field.instantiate_identity());
+                    }
                 }
             }
             TyData::TyBase(TyBase::Adt(adt)) => {
@@ -961,6 +966,61 @@ fn instantiate_adt_field_shape_in_mode<'db>(
 mod compile_time_scan_tests {
     use super::*;
     use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn projected_fields_use_the_instantiated_item() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "projected_item.fe".into(),
+            r#"trait Has { type Item }
+struct Tag {}
+impl Has for Tag { type Item = u8 }
+impl Has for bool { type Item = Type }
+struct S<T: Has, U> { value: T::Item }
+struct Qualified<T: Has, U> { value: <T as Has>::Item }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let items = module.all_structs(&db);
+        let [tag, short, qualified] =
+            [0, 1, 2].map(|i| TyId::adt(&db, AdtRef::Struct(items[i]).as_adt(&db)));
+        for head in [short, qualified] {
+            let shape = |ty, unused| {
+                let ty = TyId::app(&db, TyId::app(&db, head, ty), unused);
+                runtime_shape(&db, ty, PredicateListId::empty_list(&db))
+            };
+            assert_eq!(
+                shape(TyId::bool(&db), TyId::u8(&db)),
+                RuntimeShape::CompileTimeOnly
+            );
+            assert_eq!(shape(tag, TyId::type_ty(&db)), RuntimeShape::Representable);
+        }
+    }
+
+    #[test]
+    fn computed_fields_only_hold_used_arguments() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "computed.fe".into(),
+            r#"fn byte() -> Type { u8 }
+fn id_ty(_ t: Type) -> Type { t }
+type IdAlias<T> = id_ty(T)
+struct ByteBox<T> { value: byte() }
+struct Boxed<T> { value: id_ty(T) }
+struct BoxedAlias<T> { value: IdAlias<T> }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let items = module.all_structs(&db);
+        let shape = |index: usize| {
+            let head = TyId::adt(&db, AdtRef::Struct(items[index]).as_adt(&db));
+            let ty = TyId::app(&db, head, TyId::type_ty(&db));
+            runtime_shape(&db, ty, PredicateListId::empty_list(&db))
+        };
+        assert_eq!(shape(1), RuntimeShape::CompileTimeOnly);
+        assert_eq!(shape(2), RuntimeShape::CompileTimeOnly);
+        assert_eq!(shape(0), RuntimeShape::Representable);
+    }
 
     #[test]
     fn applied_constructor_determines_held_arguments() {

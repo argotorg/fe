@@ -5238,6 +5238,7 @@ impl<'db> TyChecker<'db> {
                         // Only an ADT declaration can recover its unapplied head.
                         // An alias expansion may already bind some or all arguments.
                         let candidate = if matches!(reso, PathRes::Ty(_))
+                            && !path.is_self_ty(self.db)
                             && matches!(
                                 ty.base_ty(self.db).data(self.db),
                                 TyData::TyBase(TyBase::Adt(_))

@@ -11,6 +11,104 @@ pub const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/highlights.scm");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn comparisons_before_block_condition() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let mut failures = Vec::new();
+        for operand in [
+            "!b",
+            "(!b)",
+            "! /* comment */ b",
+            "~b",
+            "b[0]",
+            "b?",
+            "b as u8",
+            "(b as u8)",
+            "b[0] as u8",
+        ] {
+            let source =
+                format!("fn f() {{ (a < {operand}, if {{ true }} {{ 1 }} else {{ 2 }} > (z)) }}");
+            let tree = parser.parse(&source, None).unwrap();
+            let root = tree.root_node();
+            let sexp = root.to_sexp();
+            if root.has_error()
+                || sexp.contains("generic_arg_list")
+                || sexp.matches("binary_expression").count() != 2
+            {
+                failures.push((operand, sexp));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn conditional_generic_headers() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let mut failures = Vec::new();
+        for source in [
+            "fn f<T: Has<Item = if FLAG { A } else { B }>>() {}",
+            "type T = Leaf<if { true } { u8 } else { u64 }>",
+            "type W = Leaf<if A { u8 } else if { true } { u8 } else { u64 }>",
+            "fn f() { g(a < (b + 1), if { flag } { x } else { y } > (z)) }",
+            "fn f() { foo<ctor(b + 1), if { true } { A } else { B }>(x) }",
+            "fn f() { foo<(add(b + 1), u8)>(x) }",
+            "fn f() { foo<(ctor<T,>(a+b), u8)>(x) }",
+            "fn f() { foo<(ctor<ref>(a+b), u8)>(x) }",
+            "fn f() { foo<(if A == { true } { B } else { C }, u8)>(x) }",
+            "fn f() { foo<(if a < (b) { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(if a && match b { _ => true } { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(if a << 1 > { 1 } { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(if FLAG<<T as Trait>::Out> { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(if a < FLAG<<T as Trait>::Out> { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(if a < b && c > { 1 } { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(Wrap<<T as Trait>::Out>, u8)>(x) }",
+            "fn f() { a < (b >> 1) }",
+            "fn f() { foo<(if A { B } else { C }, u8)>(x) }",
+            "fn f() { foo<(if let Foo { x } = value { A } else { B }, u8)>(x) }",
+            "fn f() { g(a < (if flag { x } else { y } + 1), b > (z)) }",
+            "type X = Leaf<if let Foo { x } = value { A } else { B }>",
+            "fn f() { foo<(Leaf<{1}>, u8)>(x) }",
+            "type U = Leaf<if (FLAG) { u8 } else { u64 }>",
+            "type V = Leaf<if A <= { 1 } { u8 } else { u64 }>",
+            "fn f() { g(a < b * 1, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b.field, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b & c, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b | c, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b != c, if { flag } { x } else { y } > (z)) }",
+            r#"type T = Leaf<b'"'>"#,
+            "fn f() { foo<b'+'>(x) }",
+            "fn f() { foo<* -> *>(x) }",
+            "fn f() { foo<ref *u8>(x) }",
+            "fn f() { foo<!, (!, u8)>(x) }",
+            "fn f() { foo<!\x0c, !\x0b>(x) }",
+            "fn f() { foo<mut? [u8; 2], Alias, has>(x) }",
+            "fn f() { foo<([u8; 2], <T as Tr>::Out)>(x) }",
+            "fn f() { foo<ctor(~b, b[0], b?, b as u8)>(x) }",
+            "fn f() { foo<*ref *u8>(x) }",
+            "fn f() { foo<mut *u8>(x) }",
+            "fn f() { foo<own *u8>(x) }",
+            "fn f() { g(a < b + 1, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b - 1, if { flag } { x } else { y } > (z)) }",
+            "fn f() { a < b == if flag { x } else { y } > (z) }",
+            "fn f<T: Foo + Bar>(x: T) {}",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let missing_args = source.find("foo<").is_some_and(|pos| {
+                let start = pos + 3;
+                let end = source.rfind(">(x)").unwrap() + 1;
+                root.descendant_for_byte_range(start, end)
+                    .is_none_or(|node| node.kind() != "generic_arg_list")
+            });
+            if root.has_error() || missing_args {
+                failures.push((source, tree.root_node().to_sexp()));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn const_uses_clause() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();

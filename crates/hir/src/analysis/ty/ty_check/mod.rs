@@ -1112,12 +1112,15 @@ pub(super) fn resolve_const_effects<'db>(
             let provided = match key {
                 ResolvedEffectKey::Trait(schema) => {
                     let goal = instantiate_trait_self(db, schema.into_trait_inst(db), root_ty);
-                    reflects |= Some(goal.def(db)) == reflect;
-                    super::trait_resolution::goal_holds(
-                        db,
-                        TraitSolveCx::new(db, const_.scope()),
-                        goal,
-                    )
+                    // Implementing a marker such as Copy does not make it a root capability.
+                    let is_reflect = Some(goal.def(db)) == reflect;
+                    reflects |= is_reflect;
+                    is_reflect
+                        && super::trait_resolution::goal_holds(
+                            db,
+                            TraitSolveCx::new(db, const_.scope()),
+                            goal,
+                        )
                 }
                 ResolvedEffectKey::Type(schema) => {
                     let matches_root =
@@ -9594,5 +9597,157 @@ fn target() -> u256 {
             incomplete.smir_lowering_readiness(&db),
             SmirLoweringReadiness::IncompletePlan
         );
+    }
+}
+
+#[cfg(test)]
+mod type_value_tests {
+    use crate::test_db::{HirAnalysisTestDb, format_diagnostics};
+
+    #[test]
+    fn applied_self_is_not_a_type_constructor() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "self_kind.fe".into(),
+            r#"struct Wrapper<T> { value: T }
+impl Wrapper<u8> {
+    fn concrete() -> Type { Self }
+    fn constructor() -> Type<* -> *> { Wrapper }
+    fn invalid() -> Type<* -> *> { Self }
+}
+impl<T> Wrapper<T> {
+    fn generic() -> Type { Self }
+    fn also_invalid() -> Type<* -> *> { Self }
+}"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 2, "{text}");
+        assert!(
+            text.contains("fn invalid") && text.contains("fn also_invalid"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn deferred_while_equality_checks_condition_and_body() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "loops.fe".into(),
+            r#"fn same<const B: bool>(_ x: own if B { while B { break }
+    u8 } else { u16 })
+    -> if B { while B { break }
+    u8 } else { u16 } { x }
+fn condition<const B: bool>(_ x: own if B { while B { break }
+    u8 } else { u16 })
+    -> if B { while !B { break }
+    u8 } else { u16 } { x }
+fn body<const B: bool>(_ x: own if B { while B { break }
+    u8 } else { u16 })
+    -> if B { while B { continue }
+    u8 } else { u16 } { x }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 2, "{text}");
+        assert!(
+            text.contains("loops.fe:8:")
+                && text.contains("loops.fe:12:")
+                && text.matches("type mismatch").count() == 2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn const_root_rejects_unsupported_trait_before_evaluation() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "effects.fe".into(),
+            r#"use core::reflect::Reflect
+const GOOD: usize uses (Reflect) = 1
+const N: usize uses (Copy) = 1
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 1, "{text}");
+        assert!(text.contains("does not provide `Copy`"), "{text}");
+    }
+
+    #[test]
+    fn inline_alias_uses_caller_boolean_premises() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "premises.fe".into(),
+            r#"trait Flag { const OK: bool }
+struct Bounded<U: Flag> where U::OK { value: U }
+fn make(_ t: Type) -> Type { Bounded<t> }
+type Out<T: Flag, const B: bool> = if B { make(T) } else { u8 }
+fn valid<T: Flag>(_ x: own Out<T, true>) -> T where T::OK { x.value }
+fn skipped<T: Flag>(_ x: own Out<T, false>) -> u8 { x }
+fn missing<T: Flag>(_ x: own Out<T, true>) -> T { x.value }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        for (name, expected) in [("valid", "Bounded<T>"), ("skipped", "u8"), ("missing", "")] {
+            let func = crate::test_db::find_func(&db, module, name);
+            let ty = func.arg_tys(&db)[0].instantiate_identity();
+            let result = super::normalize_ty(&db, ty, func.scope(), func.assumptions(&db));
+            if name == "missing" {
+                assert!(result.has_invalid(&db), "{}", result.pretty_print(&db));
+            } else {
+                assert_eq!(result.pretty_print(&db), expected, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn higher_kind_from_inferred_call_argument() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "inferred.fe".into(),
+            r#"struct Wrapper<T> { value: T }
+fn id<T>(_ x: own T) -> T { x }
+fn ctor() -> Type<* -> *> { Wrapper }
+type Applied = id(ctor())<u8>
+type Inferred = id<_>(ctor())<u8>
+fn placeholder(_ x: own Inferred) -> Wrapper<u8> { x }
+fn valid(_ x: own Applied) -> Wrapper<u8> { x }
+type Wrong = id(ctor())<Wrapper>
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(module);
+        let text = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 1, "{text}");
+        assert!(text.contains("type Wrong"), "{text}");
+    }
+
+    #[test]
+    fn higher_kind_for_callable_constant_and_deferred_application() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "constructors.fe".into(),
+            r#"use core::functional::Fn
+struct Wrap<T> { value: T }
+struct Maker {}
+impl Fn() -> Type<* -> *> for Maker {
+    fn call(self) -> Type<* -> *> { Wrap }
+}
+const MK: Maker = Maker {}
+fn applied(_ x: own MK()<u8>) -> Wrap<u8> { x }
+fn ctor() -> Type<* -> *> { Wrap }
+trait Marker {}
+impl Marker for ctor()<u8> {}
+fn require<T: Marker>(_ x: own T) {}
+fn check(_ x: own Wrap<u8>) { require(x) }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
     }
 }
