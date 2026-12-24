@@ -1008,3 +1008,23 @@ fn quote_regression_same_signature_types() {
     let errors = derive_signature_errors("result", "u256");
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_derived_private_parameter_names() {
+    let source = VALID_V1
+        .replace("fn answer(self)", "fn answer(self, _ input: u256)")
+        .replace(".answer()", ".answer(1)")
+        .replace(
+            "    fn derive(",
+            r#"    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        quote { fn answer(self, _ value: u256) -> u256 }
+    }
+    fn derive("#,
+        );
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///derive_labels.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let diags = db.run_on_top_mod(db.top_mod(file));
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+}

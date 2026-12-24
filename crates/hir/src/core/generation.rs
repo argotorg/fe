@@ -643,9 +643,12 @@ fn matches_derived_interface<'db>(
     );
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
-            let mut normalized = a.clone();
-            normalized.ty = b.ty;
-            normalized == *b
+            a.label_or_name() == b.label_or_name()
+                && a.is_spread() == b.is_spread()
+                && a.mode == b.mode
+                && a.has_ref_prefix == b.has_ref_prefix
+                && a.has_mut_prefix == b.has_mut_prefix
+                && a.has_own_prefix == b.has_own_prefix
                 && a.ty
                     .to_opt()
                     .zip(b.ty.to_opt())

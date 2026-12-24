@@ -290,6 +290,15 @@ pub struct FuncParam<'db> {
 }
 
 impl<'db> FuncParam<'db> {
+    pub(crate) fn label_or_name(&self) -> Option<FuncParamName<'db>> {
+        // A spread's parameters have no labels.
+        if self.is_label_suppressed || self.is_spread() {
+            Some(FuncParamName::Underscore)
+        } else {
+            self.name.to_opt()
+        }
+    }
+
     pub fn label_eagerly(&self) -> Option<IdentId<'db>> {
         (!self.is_label_suppressed)
             .then(|| self.name.to_opt())
