@@ -714,6 +714,17 @@ pub struct FuncModifiers {
     pub is_variadic: bool,
 }
 
+/// Expanded interface of a derived method, checked in its implementation scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct DerivedSignature<'db> {
+    pub generics: GenericParamListId<'db>,
+    pub predicates: WhereClauseId<'db>,
+    pub params: Partial<FuncParamListId<'db>>,
+    pub effects: EffectParamListId<'db>,
+    pub result: Option<TypeId<'db>>,
+    pub modifiers: FuncModifiers,
+}
+
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct Func<'db> {
@@ -735,7 +746,7 @@ pub struct Func<'db> {
     #[returns(copy)]
     pub(crate) ret_type_ref: Option<TypeId<'db>>,
     #[returns(copy)]
-    pub(in crate::core) modifiers: FuncModifiers,
+    pub(in crate::core) header: (FuncModifiers, Option<DerivedSignature<'db>>),
     /// The body when it is lowered with the module: a generated body, or one
     /// that declares items. Other bodies are lowered on demand.
     #[returns(copy)]
@@ -747,6 +758,10 @@ pub struct Func<'db> {
 }
 
 impl<'db> Func<'db> {
+    pub(in crate::core) fn modifiers(self, db: &dyn HirDb) -> FuncModifiers {
+        self.header(db).0
+    }
+
     pub fn span(self) -> LazyFuncSpan<'db> {
         LazyFuncSpan::new(self)
     }

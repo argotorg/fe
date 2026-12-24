@@ -2583,3 +2583,24 @@ fn quote_regression_expression_item() {
     );
     assert!(errors.contains("Code<Item>"), "{errors}");
 }
+
+#[test]
+fn quote_regression_bodyless_module() {
+    let errors = check_generated("quote { pub fn test() -> u256 }", "");
+    assert!(errors.contains("requires a body"), "{errors}");
+}
+
+#[test]
+fn quote_regression_extern_definition() {
+    let errors = check_generated(
+        r#"
+        let methods: Code<Item> = quote { fn test() -> u256 { 1 } }
+        quote { extern { ${..methods} } }
+    "#,
+        "",
+    );
+    assert!(
+        errors.contains("extern function cannot have a body"),
+        "{errors}"
+    );
+}

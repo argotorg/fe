@@ -472,6 +472,10 @@ impl<'db> ItemKind<'db> {
                     FuncKind::Free,
                     fn_.sig().name().map(|name| name.text().to_string()),
                 );
+                if ctxt.generated_origin.is_some() && fn_.body().is_none() {
+                    ctxt.report_generation_error("generated function requires a body");
+                    return;
+                }
                 Func::lower_ast(ctxt, fn_);
             }
             ast::ItemKind::Struct(struct_) => {
@@ -686,25 +690,19 @@ impl<'db> Mod<'db> {
 
 impl<'db> Func<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func) -> Self {
-        Self::lower_ast_impl(ctxt, ast, false)
+        Self::lower_ast_impl(ctxt, ast, false, None)
     }
 
     pub(super) fn lower_ast_extern(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func) -> Self {
-        Self::lower_ast_impl(ctxt, ast, true)
+        Self::lower_ast_impl(ctxt, ast, true, None)
     }
 
-    fn lower_ast_impl(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func, is_extern: bool) -> Self {
+    pub(super) fn lower_signature(
+        ctxt: &mut FileLowerCtxt<'db>,
+        ast: &ast::Func,
+        is_extern: bool,
+    ) -> DerivedSignature<'db> {
         let sig = ast.sig();
-        let name = lower_declared_name(ctxt, sig.name(), sig.name_hole());
-        let id = ctxt.joined_id(TrackedItemVariant::Func(name));
-        ctxt.enter_item_scope(id, false);
-
-        let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let pushed_shadows = !ctxt.quote_frames.is_empty();
-        if pushed_shadows {
-            let shadows = ctxt.generic_param_shadows(sig.generic_params());
-            ctxt.push_quote_capture_shadows(shadows);
-        }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, sig.generic_params());
         let where_clause = WhereClauseId::lower_ast_opt(ctxt, sig.where_clause());
         let (params, is_variadic) = match sig.params() {
@@ -716,13 +714,48 @@ impl<'db> Func<'db> {
         };
         let ret_ty = sig.ret_ty().map(|ty| TypeId::lower_ast(ctxt, ty));
         let effects = lower_uses_clause_opt(ctxt, ast.sig().uses_clause());
-        let vis = super::lower_visibility(&ast);
-        let is_unsafe = super::lower_is_unsafe(&ast);
+        let vis = super::lower_visibility(ast);
+        let is_unsafe = super::lower_is_unsafe(ast);
         let is_const = ast.const_kw().is_some();
         let modifiers = FuncModifiers {
             is_variadic,
             ..FuncModifiers::new(vis, is_unsafe, is_const, is_extern)
         };
+        DerivedSignature {
+            generics: generic_params,
+            predicates: where_clause,
+            params,
+            effects,
+            result: ret_ty,
+            modifiers,
+        }
+    }
+
+    pub(super) fn lower_ast_impl(
+        ctxt: &mut FileLowerCtxt<'db>,
+        ast: ast::Func,
+        is_extern: bool,
+        interface: Option<DerivedSignature<'db>>,
+    ) -> Self {
+        let sig = ast.sig();
+        let name = lower_declared_name(ctxt, sig.name(), sig.name_hole());
+        let id = ctxt.joined_id(TrackedItemVariant::Func(name));
+        ctxt.enter_item_scope(id, false);
+
+        let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
+        let pushed_shadows = !ctxt.quote_frames.is_empty();
+        if pushed_shadows {
+            let shadows = ctxt.generic_param_shadows(sig.generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+        }
+        let DerivedSignature {
+            generics: generic_params,
+            predicates: where_clause,
+            params,
+            effects,
+            result: ret_ty,
+            modifiers,
+        } = Self::lower_signature(ctxt, &ast, is_extern);
         // A body that declares items is lowered with the module, which resolves
         // their imports and collects their impls. Other bodies are lowered when
         // first needed (`Func::body`).
@@ -762,7 +795,7 @@ impl<'db> Func<'db> {
             params,
             effects,
             ret_ty,
-            modifiers,
+            (modifiers, interface),
             eager_body,
             top_mod,
             origin,
@@ -1039,6 +1072,12 @@ impl<'db> Impl<'db> {
                             FuncKind::Associated,
                             func.sig().name().map(|name| name.text().to_string()),
                         );
+                        if ctxt.generated_origin.is_some() && func.body().is_none() {
+                            ctxt.report_generation_error(
+                                "generated implementation requires a body",
+                            );
+                            continue;
+                        }
                         Func::lower_ast(ctxt, func);
                     }
                     ast::ImplItemKind::Const(c) => {
@@ -1280,6 +1319,12 @@ impl<'db> ImplTrait<'db> {
                             FuncKind::Associated,
                             func.sig().name().map(|name| name.text().to_string()),
                         );
+                        if ctxt.generated_origin.is_some() && func.body().is_none() {
+                            ctxt.report_generation_error(
+                                "generated implementation requires a body",
+                            );
+                            continue;
+                        }
                         Func::lower_ast(ctxt, func);
                     }
                     ast::TraitItemKind::Type(t) => {
@@ -1370,7 +1415,11 @@ impl<'db> ImplTrait<'db> {
                             &mut consts,
                             &mut rows,
                             &mut seen_funcs,
-                            install_full,
+                            if install_full {
+                                super::generated::DerivePhase::PreparedInterface
+                            } else {
+                                super::generated::DerivePhase::ClosedInterface
+                            },
                         );
                     }
                     if install_full
@@ -1384,7 +1433,7 @@ impl<'db> ImplTrait<'db> {
                             &mut consts,
                             &mut rows,
                             &mut seen_funcs,
-                            false,
+                            super::generated::DerivePhase::Implementation,
                         );
                     }
 

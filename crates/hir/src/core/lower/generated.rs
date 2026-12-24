@@ -29,6 +29,13 @@ use crate::{
     span::HirOrigin,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DerivePhase {
+    ClosedInterface,
+    PreparedInterface,
+    Implementation,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CaptureDomain {
     Type,
@@ -987,8 +994,11 @@ impl<'db> FileLowerCtxt<'db> {
         types: &mut Vec<AssocTyDef<'db>>,
         consts: &mut Vec<AssocConstDef<'db>>,
         rows: &mut Vec<AssocRow<'db>>,
-        functions: &mut FxHashMap<IdentId<'db>, Option<ast::FuncSignature>>,
-        defer_signatures: bool,
+        functions: &mut FxHashMap<
+            IdentId<'db>,
+            Option<crate::hir_def::item::DerivedSignature<'db>>,
+        >,
+        phase: DerivePhase,
     ) {
         self.visit_items(code, &mut |ctxt, child| {
             let mut ty = None;
@@ -1051,38 +1061,30 @@ impl<'db> FileLowerCtxt<'db> {
                     ctxt.report_generation_error("missing derived function name");
                     return;
                 };
-                let pending = defer_signatures && f.body().is_none();
-                if let Some(previous) = functions.get(&name) {
-                    if let Some(decl) = previous
-                        && !defer_signatures
-                        && f.body().is_some()
-                    {
-                        let tokens = |s: &ast::FuncSignature| {
-                            s.syntax()
-                                .descendants_with_tokens()
-                                .filter_map(|e| e.into_token())
-                                .filter(|t| !t.kind().is_trivia())
-                                .map(|t| t.text().to_owned())
-                                .collect::<Vec<_>>()
-                        };
-                        if tokens(decl) != tokens(&sig) {
-                            ctxt.report_generation_error(format!(
-                                "incompatible derived signature for {}",
-                                name.data(ctxt.db())
-                            ));
-                            return;
-                        }
-                    } else {
+                if phase == DerivePhase::Implementation && f.body().is_none() {
+                    ctxt.report_generation_error("derived implementation requires a body");
+                    return;
+                }
+                let declaration = match functions.get(&name) {
+                    Some(Some(signature)) if phase == DerivePhase::Implementation => Some(*signature),
+                    Some(_) => {
                         ctxt.report_generation_error(format!(
                             "duplicate derived member {}",
                             name.data(ctxt.db())
                         ));
                         return;
                     }
-                }
-                functions.insert(name, pending.then_some(sig));
-                if !pending {
-                    Func::lower_ast(ctxt, f);
+                    None => None,
+                };
+                if phase == DerivePhase::PreparedInterface && f.body().is_none() {
+                    let shadows = ctxt.generic_param_shadows(sig.generic_params());
+                    ctxt.push_quote_capture_shadows(shadows);
+                    let signature = Func::lower_signature(ctxt, &f, false);
+                    ctxt.pop_quote_capture_shadows();
+                    functions.insert(name, Some(signature));
+                } else {
+                    functions.insert(name, None);
+                    Func::lower_ast_impl(ctxt, f, false, declaration);
                 }
             }
             if let Some(def) = ty {
@@ -2145,6 +2147,12 @@ impl<'db> FileLowerCtxt<'db> {
                                     super::item::FuncKind::Extern,
                                     fn_.sig().name().map(|name| name.text().to_string()),
                                 );
+                                if fn_.body().is_some() {
+                                    self.report_generation_error(
+                                        "extern function cannot have a body",
+                                    );
+                                    continue;
+                                }
                                 crate::hir_def::Func::lower_ast_extern(self, fn_);
                             } else if item.kind().is_some() {
                                 self.report_generation_error(

@@ -540,6 +540,20 @@ pub fn ingot_generation_diagnostics<'db>(
                 && let RequestEvalOutcome::Err(errs) = eval_derive_body(db, ingot, slot)
             {
                 body_diags.extend(errs.iter().cloned());
+            } else if slot.kind == RequestKind::Derive
+                && let Some((key, implementation)) = resolve_derive_slot(db, slot, Stage::Prepared)
+            {
+                for func in implementation.methods(db) {
+                    if let Some(expected) = func.header(db).1
+                        && !matches_derived_interface(db, func, expected)
+                    {
+                        let name = func.name(db).to_opt().expect("named derived function");
+                        body_diags.push(plain_diag(
+                            &key,
+                            format!("incompatible derived signature for {}", name.data(db)),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -593,4 +607,57 @@ pub(crate) fn module_contributors<'db>(
         return None;
     };
     Some(plan.contributors.clone())
+}
+
+/// Compare the two expanded method headers after their shared scope exists.
+fn matches_derived_interface<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: crate::hir_def::Func<'db>,
+    expected: crate::hir_def::item::DerivedSignature<'db>,
+) -> bool {
+    use crate::analysis::ty::{trait_resolution::PredicateListId, ty_lower::lower_hir_ty};
+    let assumptions = PredicateListId::empty_list(db);
+    let same_type = |left, right| {
+        let a = lower_hir_ty(db, left, func.scope(), assumptions);
+        let b = lower_hir_ty(db, right, func.scope(), assumptions);
+        !a.has_invalid(db) && a == b
+    };
+    if expected.modifiers != func.modifiers(db)
+        || expected.generics != func.generic_params(db)
+        || expected.predicates != func.where_clause(db)
+        || !match (expected.result, func.ret_type_ref(db)) {
+            (Some(a), Some(b)) => same_type(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (expected.params.to_opt(), func.params_list(db).to_opt()) else {
+        return false;
+    };
+    let (a, b) = (a.data(db), b.data(db));
+    let (ea, eb) = (
+        expected.effects.data(db),
+        func.declared_effects(db).data(db),
+    );
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            let mut normalized = a.clone();
+            normalized.ty = b.ty;
+            normalized == *b
+                && a.ty
+                    .to_opt()
+                    .zip(b.ty.to_opt())
+                    .is_some_and(|(a, b)| same_type(a, b))
+        })
+        && ea.len() == eb.len()
+        && ea.iter().zip(eb).all(|(a, b)| {
+            a.name == b.name
+                && a.mode == b.mode
+                && a.key_ty
+                    .to_opt()
+                    .zip(b.key_ty.to_opt())
+                    .is_some_and(|(a, b)| same_type(a, b))
+        })
 }

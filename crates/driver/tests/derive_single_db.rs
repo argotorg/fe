@@ -973,3 +973,38 @@ fn quote_regression_duplicate_derive_items() {
     );
     assert!(errors.contains("duplicate derived member"), "{errors}");
 }
+
+#[test]
+fn quote_regression_bodyless_derive() {
+    let errors = derive_fragment_errors("quote { fn answer(self) -> u256 }");
+    assert!(errors.contains("requires a body"), "{errors}");
+}
+
+fn derive_signature_errors(name: &str, ty: &str) -> String {
+    derive_fragment_errors(&format!(
+        r#"
+        let {name}: Type = u256
+        quote {{ fn answer(self) -> ${{{name}}} {{ 42 }} }}
+    }}
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        let _ = subject
+        let ty: Type = {ty}
+        quote {{ fn answer(self) -> ${{ty}} }}
+    "#
+    ))
+}
+
+#[test]
+fn quote_regression_different_signature_types() {
+    let errors = derive_signature_errors("ty", "u8");
+    assert!(
+        errors.contains("incompatible derived signature"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn quote_regression_same_signature_types() {
+    let errors = derive_signature_errors("result", "u256");
+    assert!(errors.is_empty(), "{errors}");
+}
