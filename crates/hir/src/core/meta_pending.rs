@@ -13,6 +13,7 @@ use crate::{
         },
         ty::{
             diagnostics::{BodyDiag, FuncBodyDiag},
+            trait_def::TraitInstId,
             trait_resolution::PredicateListId,
             ty_check::{BodyOwner, infer_body},
             ty_def::{TyBase, TyData, TyId},
@@ -37,6 +38,8 @@ pub struct PendingDiag {
 /// Traversal state to memoize re-export/alias pending checks and guard against cycles.
 #[derive(Default)]
 struct CheckCx<'db> {
+    ty_depth: usize,
+    checked_types: FxHashSet<(ScopeId<'db>, HirTyId<'db>)>,
     use_memo: FxHashMap<Use<'db>, Option<Mod<'db>>>,
     use_visited: FxHashSet<Use<'db>>,
     use_depth: usize,
@@ -89,7 +92,7 @@ fn mod_display_name(db: &dyn HirAnalysisDb, m: Mod<'_>) -> String {
 }
 
 #[salsa::tracked(returns(ref))]
-fn collect_pending_mods<'db>(
+pub(crate) fn collect_pending_mods<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
 ) -> Vec<Mod<'db>> {
@@ -571,7 +574,7 @@ fn check_pending_import_hit<'db>(
 
 /// Test 1 + Test 2 on a single `PathId` in `scope`, including following type
 /// aliases and `self::` / `super::` / `ingot::` prefixes.
-fn check_path_pending<'db>(
+fn check_path_head_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     scope: ScopeId<'db>,
@@ -687,12 +690,43 @@ fn check_path_pending<'db>(
         }
     }
 
-    // Also inspect generic arguments on every segment of `path`.
-    for idx in 0..path.len(db) {
-        if let Some(seg) = path.segment(db, idx)
-            && let Some(diag) = check_generic_args_pending(db, seg.generic_args(db), scope, cx)
-        {
-            return Some(diag);
+    None
+}
+
+fn check_path_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    domain: NameDomain,
+    cx: &mut CheckCx<'db>,
+) -> Option<PendingDiag> {
+    check_path_head_pending(db, path, scope, domain, cx)
+        .or_else(|| check_path_args_pending(db, path, scope, cx))
+}
+
+fn check_path_args_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    cx: &mut CheckCx<'db>,
+) -> Option<PendingDiag> {
+    use crate::hir_def::PathKind;
+    let mut current = Some(path);
+    while let Some(seg) = current {
+        current = seg.parent(db);
+        let pending = match seg.kind(db) {
+            PathKind::QualifiedType { type_, trait_ } => check_hir_ty_pending(db, type_, scope, cx)
+                .or_else(|| {
+                    trait_
+                        .path(db)
+                        .to_opt()
+                        .and_then(|p| check_path_pending(db, p, scope, NameDomain::TYPE, cx))
+                }),
+            PathKind::Type(ty) => check_hir_ty_pending(db, ty, scope, cx),
+            _ => check_generic_args_pending(db, seg.generic_args(db), scope, cx),
+        };
+        if pending.is_some() {
+            return pending;
         }
     }
     None
@@ -817,6 +851,33 @@ fn check_where_clause_pending<'db>(
 }
 
 fn check_hir_ty_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    hir_ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    cx: &mut CheckCx<'db>,
+) -> Option<PendingDiag> {
+    let key = (scope, hir_ty);
+    if cx.checked_types.contains(&key) {
+        return None;
+    }
+    if cx.ty_depth >= 128 {
+        return Some(PendingDiag {
+            message:
+                "type dependency traversal exceeded its nesting limit during interface preparation"
+                    .into(),
+            secondary_labels: Vec::new(),
+        });
+    }
+    cx.ty_depth += 1;
+    let result = check_hir_ty_pending_inner(db, hir_ty, scope, cx);
+    cx.ty_depth -= 1;
+    if result.is_none() && cx.alias_depth == 0 {
+        cx.checked_types.insert(key);
+    }
+    result
+}
+
+fn check_hir_ty_pending_inner<'db>(
     db: &'db dyn HirAnalysisDb,
     hir_ty: HirTyId<'db>,
     scope: ScopeId<'db>,
@@ -1042,6 +1103,179 @@ fn check_adt_fields_pending<'db>(
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum RigidHead<'db> {
+    Scope(ScopeId<'db>),
+    Prim(crate::analysis::ty::ty_def::PrimTy),
+}
+
+fn rigid_head<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<RigidHead<'db>> {
+    match ty.base_ty(db).data(db) {
+        TyData::TyBase(TyBase::Adt(adt)) => Some(RigidHead::Scope(adt.adt_ref(db).scope())),
+        TyData::TyBase(TyBase::Contract(c)) => Some(RigidHead::Scope(c.scope())),
+        TyData::TyBase(TyBase::Prim(p)) => Some(RigidHead::Prim(*p)),
+        _ => None,
+    }
+}
+
+/// Pending arguments may prevent lowering the whole application, but
+/// cannot change its outer constructor. Leave unresolved aliases open.
+fn written_head<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ty: HirTyId<'db>,
+) -> Option<RigidHead<'db>> {
+    use crate::analysis::ty::ty_def::PrimTy;
+    match ty.data(db) {
+        TypeKind::Tuple(elems) => Some(RigidHead::Prim(PrimTy::Tuple(elems.data(db).len()))),
+        TypeKind::Array(..) => Some(RigidHead::Prim(PrimTy::Array)),
+        TypeKind::Path(path) => match resolve_type_path_definition(db, path.to_opt()?, scope)? {
+            NameResKind::Scope(
+                head @ ScopeId::Item(
+                    ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Contract(_),
+                ),
+            ) => Some(RigidHead::Scope(head)),
+            NameResKind::Prim(p) => rigid_head(db, TyId::from_hir_prim_ty(db, p)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Use the solver's own freshening and unification when the header is
+/// resolved, preserving repeated binders and concrete const arguments.
+/// For incomplete headers only compare known rigid constructors.
+fn disjoint_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    goal: TraitInstId<'db>,
+    it: ImplTrait<'db>,
+) -> bool {
+    use crate::analysis::ty::{
+        trait_def::instantiate_selected_impl, trait_lower::lower_impl_trait_header,
+    };
+    if let Some(header) = lower_impl_trait_header(db, it)
+        && header.trait_def(db) == goal.def(db)
+        && header
+            .trait_inst(db)
+            .args(db)
+            .iter()
+            .chain(goal.args(db))
+            .all(|ty| {
+                !ty.has_invalid(db)
+                    && !ty.has_var(db)
+                    && !ty.has_projection(db)
+                    && !ty.contains_type_eval(db)
+            })
+    {
+        return instantiate_selected_impl(db, header, goal).is_none();
+    }
+    let Some(pattern) = it.type_ref(db).to_opt() else {
+        return false;
+    };
+    let mut stack = vec![(goal.self_ty(db), pattern)];
+    if let Some(args) = it
+        .hir_trait_ref(db)
+        .to_opt()
+        .and_then(|tr| tr.generic_args(db))
+    {
+        let positional = args
+            .data(db)
+            .iter()
+            .filter(|arg| !matches!(arg, GenericArg::AssocType(_)));
+        for (&arg, param) in goal.args(db).iter().skip(1).zip(positional) {
+            if let GenericArg::Type(t) = param
+                && let Some(child) = t.ty.to_opt()
+            {
+                stack.push((arg, child));
+            }
+        }
+    }
+    let mut seen = FxHashSet::default();
+    while let Some((ty, written)) = stack.pop() {
+        if !seen.insert((ty, written)) {
+            continue;
+        }
+        let Some(actual) = rigid_head(db, ty) else {
+            continue;
+        };
+        let Some(candidate) = written_head(db, it.scope(), written) else {
+            if ty == goal.self_ty(db)
+                && written == pattern
+                && rigid_head(db, it.ty(db)).is_some_and(|head| head != actual)
+            {
+                return true;
+            }
+            continue;
+        };
+        if actual != candidate {
+            return true;
+        }
+        let (_, args) = ty.decompose_ty_app(db);
+        match written.data(db) {
+            TypeKind::Path(Partial::Present(path)) => {
+                for (&arg, param) in args.iter().zip(path.generic_args(db).data(db)) {
+                    if let GenericArg::Type(t) = param
+                        && let Some(child) = t.ty.to_opt()
+                    {
+                        stack.push((arg, child));
+                    }
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                for (&arg, param) in args.iter().zip(elems.data(db)) {
+                    if let Some(child) = param.to_opt() {
+                        stack.push((arg, child));
+                    }
+                }
+            }
+            TypeKind::Array(Partial::Present(child), _) => {
+                if let Some(&elem) = args.first() {
+                    stack.push((elem, *child));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the trait path itself is pending, and the first dependency
+/// that could change the applicability of this implementation.
+fn pending_impl_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    it: ImplTrait<'db>,
+    cx: &mut CheckCx<'db>,
+) -> (bool, Option<PendingDiag>) {
+    let scope = it.scope();
+    let trait_path = it
+        .hir_trait_ref(db)
+        .to_opt()
+        .and_then(|tr| tr.path(db).to_opt());
+    let trait_ref_pending =
+        trait_path.and_then(|p| check_path_head_pending(db, p, scope, NameDomain::TYPE, cx));
+    let self_ty_pending = it
+        .type_ref(db)
+        .to_opt()
+        .and_then(|ty| check_hir_ty_pending(db, ty, scope, cx));
+    let generic_params_pending = check_generic_params_pending(db, it.generic_params(db), scope, cx);
+    let where_pending = check_where_clause_pending(db, it.where_clause(db), scope, cx);
+    (
+        trait_ref_pending.is_some(),
+        trait_ref_pending
+            .or_else(|| trait_path.and_then(|p| check_path_args_pending(db, p, scope, cx)))
+            .or(self_ty_pending)
+            .or(generic_params_pending)
+            .or(where_pending),
+    )
+}
+
+pub(crate) fn selected_impl_pending<'db>(db: &'db dyn HirAnalysisDb, it: ImplTrait<'db>) -> bool {
+    it.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+        && pending_impl_header(db, it, &mut CheckCx::default())
+            .1
+            .is_some()
+}
+
 /// Test 3 (Authored candidate): checks whether an authored `impl` in `ingot`
 /// targeting `target_trait` (or with an unsettled trait ref) has a header
 /// depending on a pending module.
@@ -1049,6 +1283,7 @@ fn check_authored_candidates_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
     target_trait: Option<Trait<'db>>,
+    goal: Option<TraitInstId<'db>>,
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
     let target_name = target_trait.and_then(|t| t.name(db).to_opt());
@@ -1057,19 +1292,7 @@ fn check_authored_candidates_pending<'db>(
             match item {
                 ItemKind::ImplTrait(it) => {
                     let scope = it.scope();
-                    let trait_ref_pending = it
-                        .hir_trait_ref(db)
-                        .to_opt()
-                        .and_then(|tr| tr.path(db).to_opt())
-                        .and_then(|p| check_path_pending(db, p, scope, NameDomain::TYPE, cx));
-                    let self_ty_pending = it
-                        .type_ref(db)
-                        .to_opt()
-                        .and_then(|ty| check_hir_ty_pending(db, ty, scope, cx));
-                    let generic_params_pending =
-                        check_generic_params_pending(db, it.generic_params(db), scope, cx);
-                    let where_pending =
-                        check_where_clause_pending(db, it.where_clause(db), scope, cx);
+                    let (pending_trait, pending_header) = pending_impl_header(db, it, cx);
                     let assoc_ty_pending = it.types(db).iter().find_map(|assoc| {
                         assoc
                             .type_ref
@@ -1086,20 +1309,15 @@ fn check_authored_candidates_pending<'db>(
                             })
                     });
 
-                    let Some(mut header_diag) = trait_ref_pending
-                        .clone()
-                        .or(self_ty_pending)
-                        .or(generic_params_pending)
-                        .or(where_pending)
-                        .or(assoc_ty_pending)
-                        .or(assoc_const_pending)
+                    let Some(mut header_diag) =
+                        pending_header.or(assoc_ty_pending).or(assoc_const_pending)
                     else {
                         continue;
                     };
 
                     // Determine whether this unsettled candidate can match `target_trait`
                     // (including through trait import aliases like `use core::meta::Generate as G`).
-                    let matches_target = if target_trait.is_none() || trait_ref_pending.is_some() {
+                    let matches_target = if target_trait.is_none() || pending_trait {
                         true
                     } else if let Some(resolved_inst) = it.trait_inst(db) {
                         Some(resolved_inst.def(db)) == target_trait
@@ -1117,6 +1335,12 @@ fn check_authored_candidates_pending<'db>(
                     } else {
                         false
                     };
+                    if matches_target
+                        && let Some(goal) = goal
+                        && disjoint_goal(db, goal, it)
+                    {
+                        continue;
+                    }
                     if matches_target {
                         if let Some(lbl) = item_label(
                             db,
@@ -1191,7 +1415,7 @@ pub fn check_module_request_pending<'db>(
         return Some(diag);
     }
     let gen_trait = crate::core::meta::find_core_generate_trait(db);
-    check_authored_candidates_pending(db, view, gen_trait, &mut cx)
+    check_authored_candidates_pending(db, view, gen_trait, None, &mut cx)
 }
 
 /// Recursively inspects a reflected derive subject type (following transparent
@@ -1317,7 +1541,7 @@ pub fn check_derive_request_pending<'db>(
         return Some(diag);
     }
     let derive_trait = crate::core::meta::find_core_derive_trait(db, scope);
-    check_authored_candidates_pending(db, view, derive_trait, &mut cx)
+    check_authored_candidates_pending(db, view, derive_trait, None, &mut cx)
 }
 
 /// Checks Tests 1-4 on a provider hook body (and its transitive same-ingot callees)
@@ -1389,6 +1613,9 @@ pub fn check_hook_body_pending<'db>(
                             db,
                             request_view,
                             Some(inst.def(db)),
+                            // Path resolution still has formal Self here. Only
+                            // filter by receiver for instantiated solver goals.
+                            None,
                             &mut cx,
                         ) {
                             return Some(diag);
@@ -1529,6 +1756,62 @@ fn ty_has_rigid_owned_decl<'db>(
     false
 }
 
+fn owns_trait_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: Mod<'db>,
+    goal: crate::analysis::ty::trait_def::TraitInstId<'db>,
+) -> bool {
+    scope_is_inside_mod(db, goal.def(db).scope(), owner)
+        || goal
+            .args(db)
+            .iter()
+            .any(|&arg| ty_has_rigid_owned_decl(db, arg, owner))
+}
+
+/// An absent associated binding cannot establish a negative result
+/// until matching derive interfaces have installed their definitions.
+pub(crate) fn binding_depends_on_pending_derive<'db>(
+    db: &'db dyn HirAnalysisDb,
+    view: crate::hir_def::IngotView<'db>,
+    projection: Option<IdentId<'db>>,
+    goal: TraitInstId<'db>,
+) -> bool {
+    use crate::analysis::ty::trait_def::{ImplementorOrigin, impls_for_trait_def};
+    (projection.is_some_and(|name| goal.def(db).assoc_ty(db, name).is_some())
+        || !goal.assoc_type_bindings(db).is_empty())
+        && impls_for_trait_def(db, view, goal.def(db))
+            .iter()
+            .any(|candidate| {
+                matches!(candidate.origin(db), ImplementorOrigin::Hir(it)
+            if it.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+                && it.derive_request_key(db).is_some() && !disjoint_goal(db,goal,it))
+            })
+}
+
+/// A generated implementation must have a rigid occurrence of a declaration
+/// from its output module. A finished input goal cannot name the provider's
+/// own future declarations. Authored headers can still depend on pending
+/// imports, so check those separately, including the failed subgoal.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn goal_depends_on_pending_module<'db>(
+    db: &'db dyn HirAnalysisDb,
+    view: crate::hir_def::IngotView<'db>,
+    goal: crate::analysis::ty::trait_def::TraitInstId<'db>,
+) -> bool {
+    let pending = collect_pending_mods(db, view);
+    !pending.is_empty()
+        && (goal.args(db).iter().any(|arg| arg.has_var(db))
+            || pending.iter().any(|&m| owns_trait_goal(db, m, goal))
+            || check_authored_candidates_pending(
+                db,
+                view,
+                Some(goal.def(db)),
+                Some(goal),
+                &mut CheckCx::default(),
+            )
+            .is_some())
+}
+
 /// Validates SPEC §4.4 implementation locality for all `impl` and `impl Trait`
 /// items generated inside `mod name with (Provider)`.
 pub(crate) fn validate_generated_module_locality<'db>(
@@ -1549,13 +1832,9 @@ pub(crate) fn validate_generated_module_locality<'db>(
         ItemKind::ImplTrait(it) => {
             let self_ty = it.ty(db);
             let self_local = !self_ty.has_invalid(db) && ty_has_rigid_owned_decl(db, self_ty, mod_);
-            let trait_local = it.trait_inst(db).is_some_and(|inst| {
-                scope_is_inside_mod(db, inst.def(db).scope(), mod_)
-                    || inst
-                        .args(db)
-                        .iter()
-                        .any(|&arg| ty_has_rigid_owned_decl(db, arg, mod_))
-            });
+            let trait_local = it
+                .trait_inst(db)
+                .is_some_and(|inst| owns_trait_goal(db, mod_, inst));
             if !self_local && !trait_local {
                 return Some(format!(
                     "generated `impl` in `mod {mod_name}` must contain a rigid occurrence of a declaration owned by `mod {mod_name}` in its trait reference or self type"
@@ -1565,4 +1844,32 @@ pub(crate) fn validate_generated_module_locality<'db>(
         _ => {}
     }
     None
+}
+
+/// Declaration inputs to inference before the semantic substitution
+/// normalizes associated types in parameter, result and receiver types.
+pub(crate) fn collect_signature_inputs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    types: &mut common::indexmap::IndexSet<HirTyId<'db>>,
+    lists: &mut common::indexmap::IndexSet<GenericArgListId<'db>>,
+) {
+    if let Some(params) = func.params_list(db).to_opt() {
+        types.extend(params.data(db).iter().filter_map(|p| p.ty.to_opt()));
+    }
+    types.extend(func.ret_type_ref(db));
+    match func.scope().parent_item(db) {
+        Some(ItemKind::Impl(item)) => {
+            types.extend(item.type_ref(db).to_opt());
+        }
+        Some(ItemKind::ImplTrait(item)) => {
+            types.extend(item.type_ref(db).to_opt());
+            lists.extend(
+                item.hir_trait_ref(db)
+                    .to_opt()
+                    .and_then(|tr| tr.generic_args(db)),
+            );
+        }
+        _ => {}
+    }
 }

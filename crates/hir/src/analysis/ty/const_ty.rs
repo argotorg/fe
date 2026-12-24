@@ -2486,9 +2486,22 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         },
         CtfeError::DivisionByZero { .. } => InvalidCause::ConstEvalDivisionByZero { body, expr },
         CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr },
-        CtfeError::InvalidOperation { message, .. } => InvalidCause::ConstEvalInvalidOperation {
+        CtfeError::PendingDependency { message, .. }
+        | CtfeError::InvalidOperation { message, .. } => InvalidCause::ConstEvalInvalidOperation {
             body,
             expr,
+            message: message.clone(),
+        },
+        CtfeError::UserFail {
+            site,
+            call_site,
+            message,
+            ..
+        } => InvalidCause::ConstEvalUserFail {
+            call_site: call_site.clone().map(Box::new),
+            body,
+            expr,
+            site: site.clone(),
             message: message.clone(),
         },
         CtfeError::InvalidBorrow { .. } => InvalidCause::ConstEvalInvalidBorrow { body, expr },
@@ -2599,6 +2612,8 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::AssertionFailed { origin, .. }
         | CtfeError::Aborted { origin, .. }
         | CtfeError::InvalidOperation { origin, .. }
+        | CtfeError::PendingDependency { origin, .. }
+        | CtfeError::UserFail { origin, .. }
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }
         | CtfeError::NonConstCall { origin }

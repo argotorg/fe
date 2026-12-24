@@ -1806,6 +1806,12 @@ impl<'db> RootNormalizeStop<'db> {
     }
 }
 
+#[derive(Default)]
+struct NestedEvidence<'db> {
+    goals: Vec<SolverGoal<'db>>,
+    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<ImplTrait<'db>>>,
+}
+
 struct TraitResolutionContext<'db> {
     db: &'db dyn HirAnalysisDb,
     origin_ingot: crate::hir_def::IngotView<'db>,
@@ -1815,6 +1821,7 @@ struct TraitResolutionContext<'db> {
     normalize_work_remaining: usize,
     root_normalize_stop: Option<Box<RootNormalizeStop<'db>>>,
     nested_depth: usize,
+    nested_dependencies: Option<NestedEvidence<'db>>,
     header_checks_remaining: usize,
     active_keys: FxHashSet<Key<'db>>,
     seen_candidate_states: FxHashSet<CandidateStateKey<'db>>,
@@ -1836,6 +1843,7 @@ impl<'db> TraitResolutionContext<'db> {
             normalize_work_remaining: PROJECTION_WORK_LIMIT,
             root_normalize_stop: None,
             nested_depth: 0,
+            nested_dependencies: None,
             header_checks_remaining: MAX_HEADER_SUBGOAL_CHECKS,
             active_keys: FxHashSet::default(),
             seen_candidate_states: FxHashSet::default(),
@@ -1860,6 +1868,7 @@ impl<'db> TraitResolutionContext<'db> {
                 canonical_query.value(),
             ))),
             nested_depth: 0,
+            nested_dependencies: None,
             header_checks_remaining: MAX_HEADER_SUBGOAL_CHECKS,
             active_keys: FxHashSet::default(),
             seen_candidate_states: FxHashSet::default(),
@@ -2284,17 +2293,24 @@ impl<'db> TraitResolutionContext<'db> {
                 );
                 let mut active_keys = self.active_keys.clone();
                 active_keys.insert(*parent);
-                match solve_with_budget(
+                let mut trace = self
+                    .nested_dependencies
+                    .as_ref()
+                    .map(|_| super::ProofEvidence::default());
+                let result = solve_with_budget(
                     self.db,
                     self.origin_ingot,
                     goal_query,
                     self.type_depth_budget,
                     self.nested_depth + 1,
                     active_keys,
-                ) {
-                    GoalSatisfiability::Satisfied(_) => {
-                        return Transition::Answer(SolverAnswer::NormalizesTo(sol));
-                    }
+                    trace.as_mut(),
+                );
+                if let (Some(nested), Some(trace)) = (&mut self.nested_dependencies, &mut trace) {
+                    nested.goals.append(&mut trace.goals);
+                }
+                let accepted = match result {
+                    GoalSatisfiability::Satisfied(_) => true,
                     GoalSatisfiability::NeedsConfirmation {
                         solutions,
                         completion,
@@ -2303,7 +2319,7 @@ impl<'db> TraitResolutionContext<'db> {
                         TraitSolveCompletion::Cycle | TraitSolveCompletion::MaximumTypeDepth
                     ) && !solutions.is_empty() =>
                     {
-                        return Transition::Answer(SolverAnswer::NormalizesTo(sol));
+                        true
                     }
                     GoalSatisfiability::NeedsConfirmation {
                         solutions,
@@ -2314,7 +2330,16 @@ impl<'db> TraitResolutionContext<'db> {
                     GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => {
                         return Transition::Reject;
                     }
-                    GoalSatisfiability::NeedsConfirmation { .. } => {}
+                    GoalSatisfiability::NeedsConfirmation { .. } => false,
+                };
+                if accepted {
+                    if let (Some(nested), Some(trace)) = (&mut self.nested_dependencies, trace) {
+                        nested
+                            .witnesses
+                            .entry((parent.value(), SolverAnswer::NormalizesTo(sol)))
+                            .or_insert(trace.witnesses);
+                    }
+                    return Transition::Answer(SolverAnswer::NormalizesTo(sol));
                 }
             }
         }
@@ -4242,12 +4267,67 @@ struct SuspendedGoal<'db> {
 
 #[derive(Default)]
 struct UnresolvedGoalObserver<'db> {
+    dependencies: Option<Vec<SolverGoal<'db>>>,
+    answers: Vec<(
+        tablesolve::TableId,
+        SolverAnswer<'db>,
+        Option<ResumeProvenance>,
+    )>,
+    predecessors: Vec<Option<ResumeProvenance>>,
+    root_answer: Option<tablesolve::AnswerId>,
     root_table: Option<tablesolve::TableId>,
     root_children: Vec<ConsumerId>,
     suspended: Vec<Option<SuspendedGoal<'db>>>,
 }
 
 impl<'db> UnresolvedGoalObserver<'db> {
+    /// Follow the admitted root answer back through the exact consumer
+    /// resumptions that produced it, excluding rejected candidates.
+    fn collect_witnesses(
+        &self,
+        nested: &NestedEvidence<'db>,
+        db: &'db dyn HirAnalysisDb,
+        out: &mut super::ProofEvidence<'db>,
+    ) {
+        let mut work = vec![self.root_answer.expect("solved root answer")];
+        let mut seen = FxHashSet::default();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let (table, answer, mut step) = self.answers[id.index()];
+            let goal = self.dependencies.as_ref().expect("traced solve")[table.index()];
+            if let Some(items) = nested.witnesses.get(&(goal, answer)) {
+                out.witnesses.extend(items);
+            }
+            let normalization = |answer| match answer {
+                NormalizeAnswer::Resolved {
+                    source: NormalizeSource::Impl(item),
+                    ..
+                } => item,
+                _ => None,
+            };
+            let item = match answer {
+                SolverAnswer::Trait(TraitAnswer::Solved(sol)) => {
+                    match sol.value.implementor.origin(db) {
+                        ImplementorOrigin::Hir(item) => Some(item),
+                        _ => None,
+                    }
+                }
+                SolverAnswer::NormalizesTo(sol) => normalization(sol.value),
+                SolverAnswer::NormalizeEither(sol) => normalization(sol.value.answer),
+                SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => None,
+            };
+            if let Some(item) = item {
+                out.witnesses.push(item);
+            }
+            while let Some(provenance) = step {
+                work.push(provenance.answer);
+                step = self.predecessors[provenance.consumer.index()];
+            }
+        }
+    }
+
     fn record_suspension(
         &mut self,
         consumer: ConsumerId,
@@ -4312,8 +4392,26 @@ impl<'db> UnresolvedGoalObserver<'db> {
 impl<'db> Observer<TraitResolutionContext<'db>> for UnresolvedGoalObserver<'db> {
     fn observe(&mut self, event: Event<'_, TraitResolutionContext<'db>>) {
         match event {
-            Event::TableCreated { table_id, .. } if self.root_table.is_none() => {
-                self.root_table = Some(table_id);
+            Event::TableCreated { table_id, key, .. } => {
+                self.root_table.get_or_insert(table_id);
+                if let Some(goals) = &mut self.dependencies {
+                    goals.push(key.value());
+                }
+            }
+            Event::AnswerAdded {
+                table_id,
+                answer_id,
+                answer,
+                produced_by,
+                ..
+            } if self.dependencies.is_some() => {
+                if self.root_table == Some(table_id)
+                    && matches!(answer, SolverAnswer::Trait(TraitAnswer::Solved(_)))
+                {
+                    self.root_answer.get_or_insert(answer_id);
+                }
+                debug_assert_eq!(self.answers.len(), answer_id.index());
+                self.answers.push((table_id, *answer, produced_by));
             }
             Event::Suspended {
                 consumer_id,
@@ -4322,7 +4420,13 @@ impl<'db> Observer<TraitResolutionContext<'db>> for UnresolvedGoalObserver<'db> 
                 state,
                 rebase,
                 ..
-            } => self.record_suspension(consumer_id, predecessor, parent_table_id, state, rebase),
+            } => {
+                if self.dependencies.is_some() {
+                    debug_assert_eq!(self.predecessors.len(), consumer_id.index());
+                    self.predecessors.push(predecessor);
+                }
+                self.record_suspension(consumer_id, predecessor, parent_table_id, state, rebase)
+            }
             _ => {}
         }
     }
@@ -4350,11 +4454,20 @@ pub(super) fn solve<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
+    dependencies: Option<&mut super::ProofEvidence<'db>>,
 ) -> GoalSatisfiability<'db> {
     let mut root_table = PersistentUnificationTable::new(db);
     let root_goal = SolverGoal::Trait(query.extract_identity(&mut root_table));
     let budget = TypeDepthBudget::new(db, root_goal, None);
-    solve_with_budget(db, origin_ingot, query, budget, 0, FxHashSet::default())
+    solve_with_budget(
+        db,
+        origin_ingot,
+        query,
+        budget,
+        0,
+        FxHashSet::default(),
+        dependencies,
+    )
 }
 
 fn solve_with_budget<'db>(
@@ -4364,6 +4477,7 @@ fn solve_with_budget<'db>(
     type_depth_budget: TypeDepthBudget<'db>,
     nested_depth: usize,
     active_keys: FxHashSet<Key<'db>>,
+    mut dependencies: Option<&mut super::ProofEvidence<'db>>,
 ) -> GoalSatisfiability<'db> {
     let mut root_table = PersistentUnificationTable::new(db);
     let root_goal = SolverGoal::Trait(query.extract_identity(&mut root_table));
@@ -4376,6 +4490,7 @@ fn solve_with_budget<'db>(
         normalize_work_remaining: PROJECTION_WORK_LIMIT,
         root_normalize_stop: None,
         nested_depth,
+        nested_dependencies: dependencies.as_ref().map(|_| Default::default()),
         header_checks_remaining: if nested_depth == 0 {
             MAX_HEADER_SUBGOAL_CHECKS
         } else {
@@ -4384,7 +4499,10 @@ fn solve_with_budget<'db>(
         active_keys,
         seen_candidate_states: FxHashSet::default(),
     };
-    let mut observer = UnresolvedGoalObserver::default();
+    let mut observer = UnresolvedGoalObserver {
+        dependencies: dependencies.as_ref().map(|_| Vec::new()),
+        ..Default::default()
+    };
     let config = Config {
         scheduling: if nested_depth > 0 {
             Scheduling::Fair
@@ -4430,11 +4548,29 @@ fn solve_with_budget<'db>(
         completion => completion,
     };
 
+    // An open header check accepts any solved witness, even when several
+    // substitutions are possible. Retain one complete proof for that case.
+    if !solutions.is_empty()
+        && let Some(out) = dependencies.as_deref_mut()
+    {
+        observer.collect_witnesses(
+            context.nested_dependencies.as_ref().expect("traced solve"),
+            db,
+            out,
+        );
+    }
     match (completion, solutions.len()) {
         (TraitSolveCompletion::Saturated, 1) => {
             GoalSatisfiability::Satisfied(solutions.into_iter().next().unwrap())
         }
         (TraitSolveCompletion::Saturated, 0) => {
+            if let Some(out) = dependencies {
+                out.goals
+                    .extend(observer.dependencies.take().expect("traced solve"));
+                if let Some(nested) = context.nested_dependencies {
+                    out.goals.extend(nested.goals);
+                }
+            }
             GoalSatisfiability::UnSat(observer.unresolved_subgoal(db, root))
         }
         _ => GoalSatisfiability::NeedsConfirmation {

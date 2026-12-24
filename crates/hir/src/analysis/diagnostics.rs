@@ -3059,6 +3059,44 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::ConstEvalUserFail {
+                span,
+                site,
+                message,
+            } => {
+                if let Some(site_span) = site.as_ref().and_then(|s| s.resolve(db)) {
+                    let mut labels = vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: message.clone(),
+                        span: Some(site_span.clone()),
+                    }];
+                    if let Some(call_span) = span.resolve(db)
+                        && call_span != site_span
+                    {
+                        labels.push(SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "reported here".into(),
+                            span: Some(call_span),
+                        });
+                    }
+                    CompleteDiagnostic::new(
+                        Severity::Error,
+                        message.clone(),
+                        labels,
+                        vec![],
+                        error_code,
+                    )
+                } else {
+                    primary_diag(
+                        Severity::Error,
+                        message.clone(),
+                        message,
+                        span.resolve(db),
+                        error_code,
+                    )
+                }
+            }
+
             Self::ConstEvalInvalidBorrow(span) => primary_diag(
                 Severity::Error,
                 "invalid borrow in const context",

@@ -44,6 +44,17 @@ where
     ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
 }
 
+pub(crate) fn normalize_reflection_input<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+) -> (TyId<'db>, Vec<(TraitInstId<'db>, ImplTrait<'db>)>) {
+    let mut normalizer = TypeNormalizer::new(db, scope, PredicateListId::empty_list(db), true);
+    normalizer.witnesses = Some(Vec::new());
+    let ty = ty.fold_with(db, &mut normalizer);
+    (ty, normalizer.witnesses.expect("traced normalization"))
+}
+
 /// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
 pub(crate) fn normalize_ty_preserving_validity<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -132,6 +143,7 @@ pub(crate) const PROJECTION_WORK_LIMIT: usize = 65536;
 /// Folds a value, normalizing each projection in it with
 /// [`normalize_projection`].
 struct TypeNormalizer<'db> {
+    witnesses: Option<Vec<(TraitInstId<'db>, ImplTrait<'db>)>>,
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
@@ -198,6 +210,7 @@ impl<'db> TypeNormalizer<'db> {
             resolve_impls,
             mark_divergent: true,
             folded: FxHashMap::default(),
+            witnesses: None,
             state: None,
         }
     }
@@ -252,7 +265,16 @@ fn normalize_projection<'db>(
     db: &'db dyn HirAnalysisDb,
     query: ProjectionQuery<'db>,
 ) -> NormalizedProjection<'db> {
+    normalize_projection_inner(db, query, &mut None)
+}
+
+fn normalize_projection_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    query: ProjectionQuery<'db>,
+    witnesses: &mut Option<Vec<(TraitInstId<'db>, ImplTrait<'db>)>>,
+) -> NormalizedProjection<'db> {
     let mut normalizer = TypeNormalizer {
+        witnesses: witnesses.take(),
         db,
         scope: query.scope(db),
         assumptions: query.assumptions(db),
@@ -269,7 +291,9 @@ fn normalize_projection<'db>(
             cache: FxHashMap::default(),
         }),
     };
-    normalizer.fold_projection_inner(db, query.ty(db))
+    let result = normalizer.fold_projection_inner(db, query.ty(db));
+    *witnesses = normalizer.witnesses;
+    result
 }
 
 /// Resolving a projection can lower an impl's associated type, which can ask
@@ -676,7 +700,11 @@ impl<'db> TypeNormalizer<'db> {
                 self.resolve_impls,
                 self.mark_divergent,
             );
-            normalize_projection(db, query)
+            if self.witnesses.is_some() {
+                normalize_projection_inner(db, query, &mut self.witnesses)
+            } else {
+                normalize_projection(db, query)
+            }
         };
         match outcome {
             NormalizedProjection::Ty(ty) | NormalizedProjection::SelfDefined(ty) => ty,
@@ -794,6 +822,9 @@ impl<'db> TypeNormalizer<'db> {
                                 ty: replacement,
                                 origin,
                             } => {
+                                if let (Some(item), Some(trace)) = (origin, &mut self.witnesses) {
+                                    trace.push((target.as_predicate(db), item));
+                                }
                                 if let Some(impl_) = origin
                                     && self.mark_divergent
                                     && impl_assoc_ty_diverges(db, impl_, assoc.name)

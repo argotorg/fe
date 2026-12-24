@@ -4,9 +4,9 @@ expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_reflect_descriptor_errors.fe
 ---
 error[3-0037]: recursive constant definition
-    ┌─ src/reflect.fe:178:9
+    ┌─ src/reflect.fe:261:9
     │
-178 │         __reflect_size_of(t)
+261 │         __reflect_size_of(t)
     │         ^^^^^^^^^^^^^^^^^^^^ this constant requires its own value
 
 error[3-0073]: index out of bounds in const context
@@ -15,9 +15,9 @@ error[3-0073]: index out of bounds in const context
  21 │ const OOB_PRIVATE: bool uses (Reflect) = type_eq(field_type(vault::Account, 2), bool)
     │                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:190:9
+    ┌─ src/reflect.fe:273:9
     │
-190 │         __reflect_field_type(t, index)
+273 │         __reflect_field_type(t, index)
     │         ------------------------------ index is outside the evaluated value
 
 error[3-0073]: invalid operation in const context
@@ -26,9 +26,9 @@ error[3-0073]: invalid operation in const context
  47 │ const TOO_MANY_FIELDS: TypeDesc uses (Reflect) = describe(TooManyFields)
     │                                                  ^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:186:9
+    ┌─ src/reflect.fe:269:9
     │
-186 │         __reflect_describe(t)
+269 │         __reflect_describe(t)
     │         --------------------- reflected type exceeds MAX_FIELDS (16)
 
 error[3-0073]: invalid operation in const context
@@ -37,9 +37,9 @@ error[3-0073]: invalid operation in const context
  69 │ const TOO_MANY_VARIANTS: TypeDesc uses (Reflect) = describe(TooManyVariants)
     │                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:186:9
+    ┌─ src/reflect.fe:269:9
     │
-186 │         __reflect_describe(t)
+269 │         __reflect_describe(t)
     │         --------------------- reflected enum exceeds MAX_VARIANTS (16)
 
 error[3-0073]: invalid operation in const context
@@ -48,9 +48,9 @@ error[3-0073]: invalid operation in const context
  75 │ const LONG_NAME_DESC: TypeDesc uses (Reflect) = describe(LongFieldName)
     │                                                 ^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:186:9
+    ┌─ src/reflect.fe:269:9
     │
-186 │         __reflect_describe(t)
+269 │         __reflect_describe(t)
     │         --------------------- reflected name `a_very_long_field_name_exceeding_31_bytes` exceeds MAX_NAME_LEN (31)
 
 error[3-0073]: recursive constant definition
@@ -59,9 +59,9 @@ error[3-0073]: recursive constant definition
  78 │ const DESC_SELF_SIZE: usize uses (Reflect) = size_of(DescSelfRef)
     │                                              ^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:178:9
+    ┌─ src/reflect.fe:261:9
     │
-178 │         __reflect_size_of(t)
+261 │         __reflect_size_of(t)
     │         -------------------- this constant requires its own value
 
 error[3-0073]: recursive constant definition
@@ -70,9 +70,9 @@ error[3-0073]: recursive constant definition
  82 │ const DESC_SELF: TypeDesc uses (Reflect) = describe(DescSelfRef)
     │                                            ^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:186:9
+    ┌─ src/reflect.fe:269:9
     │
-186 │         __reflect_describe(t)
+269 │         __reflect_describe(t)
     │         --------------------- this constant requires its own value
 
 error[3-0099]: `Type` is a compile-time-only type

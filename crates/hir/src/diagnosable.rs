@@ -2361,7 +2361,10 @@ impl<'db> VariantView<'db> {
                 constraints_for(db, self.owner.into()),
             );
             let shape = normalized_ty.runtime_shape(db, assumptions);
-            if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+            use crate::analysis::ty::adt_def::RuntimeShape;
+            if shape != RuntimeShape::Representable
+                && !(shape == RuntimeShape::CompileTimeOnly && enum_.is_core_diag_site(db))
+            {
                 out.push(
                     TyLowerDiag::CompileTimeOnlyType {
                         shape,

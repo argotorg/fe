@@ -230,12 +230,10 @@ impl<'db> GenericArg<'db> {
                     if let (Some(first), None) = (segs.next(), segs.next())
                         && first.generic_args().is_none()
                         && let Some(ast::PathSegmentKind::Ident(ident)) = first.kind()
-                        && ctxt
-                            .lookup_quote_capture(
-                                ident.text(),
-                                super::generated::CaptureDomain::Type,
-                            )
-                            .is_none()
+                        && !ctxt.is_quote_capture_shadowed(
+                            ident.text(),
+                            super::generated::CaptureDomain::Type,
+                        )
                         && let Some(common::generation::FrozenTy::Const(fc)) = ctxt
                             .lookup_quote_capture(
                                 ident.text(),

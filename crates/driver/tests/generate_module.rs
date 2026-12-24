@@ -2868,6 +2868,1271 @@ fn quote_regression_spliced_pattern_marker() {
 }
 
 #[test]
+fn where_hole_cond_let_and_type_param_const_shadow_regressions() {
+    let source = r#"
+use core::meta::{Code, Generate, Item, Where, ident_of}
+use core::reflect::Reflect
+
+pub struct Boxed<T> {
+    pub value: T,
+}
+
+pub enum Opt {
+    None,
+    Some(u256),
+}
+
+pub trait Mark {
+    fn tag() -> u256
+}
+
+pub struct Good {}
+impl Mark for Good {
+    fn tag() -> u256 { 7 }
+}
+
+pub struct QuoteLoweringGen<const N: usize> {}
+
+impl<const N: usize> Generate for QuoteLoweringGen<N> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let t = ident_of([84])
+        let w: Code<Where> = quote { where ${t}: Mark }
+        quote {
+            // Non-spread `where ${w}` splice must lower and enforce its predicate.
+            pub fn with_where<T>() -> u256 where ${w} {
+                T::tag()
+            }
+
+            // `if let` and `while let` bind `N`, shadowing captured `const N`.
+            pub fn cond_let_shadow(_ opt: Opt) -> u256 {
+                var acc: u256 = 0
+                if let Opt::Some(N) = opt && N > 0 {
+                    acc += N
+                }
+                var cur = opt
+                while let Opt::Some(N) = cur {
+                    acc += N
+                    cur = Opt::None
+                }
+                acc
+            }
+
+            // Type parameter `N` in `Boxed<N>` is not rewritten to captured `const N`.
+            pub struct Wrap<N> {
+                pub inner: Boxed<N>,
+            }
+        }
+    }
+}
+
+pub mod m_where with (QuoteLoweringGen<4>)
+static_assert(m_where::with_where<Good>() == 7)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///where_hole_positive.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let hir_diags = db.run_on_top_mod(db.top_mod(file));
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags.format_diags(&db)
+    );
+    drop(hir_diags);
+
+    // Negative check: calling `with_where<Bad>()` without `impl Mark for Bad` must fail.
+    let neg_source = format!(
+        "{source}\npub struct Bad {{}}\npub fn call_bad() -> u256 {{ m_where::with_where<Bad>() }}\n"
+    );
+    let neg_url = Url::parse("file:///where_hole_negative.fe").unwrap();
+    let neg_file = db.workspace().touch(&mut db, neg_url, Some(neg_source));
+    let neg_gen_diags = file_gen_diags(&db, neg_file);
+    assert!(
+        neg_gen_diags.is_empty(),
+        "unexpected gen diags on negative where test:\n{}",
+        db.format_complete_diagnostics(&neg_gen_diags)
+    );
+    let neg_hir_diags = db.run_on_top_mod(db.top_mod(neg_file));
+    assert!(
+        neg_hir_diags.has_errors(&db),
+        "expected missing trait bound error when calling `with_where<Bad>()`"
+    );
+}
+
+#[test]
+fn attr_reflection_ident_eq_variant_vis_and_located_fail() {
+    // 1. Attribute reflection on Type, Field, Variant + doc-comment exclusion + ident_eq + non-nominal 0.
+    let attr_src = r#"
+use core::meta::{Code, Expr, Generate, Item, ident_eq, ident_of}
+use core::reflect::{
+    AttrValueKind, Reflect, attr_arg_count, attr_arg_has_key, attr_arg_key, attr_arg_value_bool,
+    attr_arg_value_ident, attr_arg_value_int, attr_arg_value_kind, attr_arg_value_str, attr_name,
+    attr_value_bool, attr_value_ident, attr_value_int, attr_value_kind, attr_value_str, field,
+    field_attr, field_attr_count, type_attr, type_attr_count, variant, variant_attr,
+    variant_attr_count,
+}
+
+/// Doc comment must be excluded from reflection.
+#[tag = "hello"]
+#[ver = 7]
+#[flag = true]
+#[mode = fast]
+#[opts(indexed, max = 100, label = "ok", active = false, fmt = raw, 1 + 2)]
+pub struct Annotated {
+    /// Field doc excluded.
+    #[marker]
+    pub id: u256,
+}
+
+pub enum Msg {
+    /// Variant doc excluded.
+    #[selector = 42]
+    Ping { pub x: u256 },
+}
+
+pub struct AttrCheckGen {}
+impl Generate for AttrCheckGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        // Non-nominal type returns 0 attributes.
+        core::assert(type_attr_count(u256) == 0)
+        core::assert(type_attr_count(Annotated) == 5)
+
+        let a0 = type_attr(Annotated, 0)
+        core::assert(ident_eq(attr_name(a0), ident_of([116, 97, 103])))
+        core::assert(attr_name(a0) == ident_of([116, 97, 103]))
+        core::assert(attr_value_kind(a0) == AttrValueKind::Str)
+        let tag_lit: Code<Expr> = attr_value_str(a0)
+
+        let a1 = type_attr(Annotated, 1)
+        core::assert(attr_value_kind(a1) == AttrValueKind::Int)
+        let ver: u256 = attr_value_int(a1)
+        core::assert(ver == 7)
+
+        let a2 = type_attr(Annotated, 2)
+        core::assert(attr_value_kind(a2) == AttrValueKind::Bool)
+        core::assert(attr_value_bool(a2))
+
+        let a3 = type_attr(Annotated, 3)
+        core::assert(attr_value_kind(a3) == AttrValueKind::Ident)
+        core::assert(attr_value_ident(a3) == ident_of([102, 97, 115, 116]))
+
+        let a4 = type_attr(Annotated, 4)
+        core::assert(attr_value_kind(a4) == AttrValueKind::None)
+        core::assert(attr_arg_count(a4) == 6)
+        core::assert(attr_arg_has_key(a4, 0))
+        core::assert(attr_arg_value_kind(a4, 0) == AttrValueKind::None)
+        core::assert(attr_arg_value_kind(a4, 1) == AttrValueKind::Int)
+        core::assert(attr_arg_value_int(a4, 1) == 100)
+        core::assert(attr_arg_value_kind(a4, 2) == AttrValueKind::Str)
+        let _lbl: Code<Expr> = attr_arg_value_str(a4, 2)
+        core::assert(attr_arg_value_kind(a4, 3) == AttrValueKind::Bool)
+        core::assert(!attr_arg_value_bool(a4, 3))
+        core::assert(attr_arg_value_kind(a4, 4) == AttrValueKind::Ident)
+        core::assert(attr_arg_value_ident(a4, 4) == ident_of([114, 97, 119]))
+        core::assert(!attr_arg_has_key(a4, 5))
+        core::assert(attr_arg_value_kind(a4, 5) == AttrValueKind::Opaque)
+        core::assert(attr_arg_key(a4, 1) == ident_of([109, 97, 120]))
+
+        let f0 = field(Annotated, 0)
+        core::assert(field_attr_count(f0) == 1)
+        let fa0 = field_attr(f0, 0)
+        core::assert(attr_name(fa0) == ident_of([109, 97, 114, 107, 101, 114]))
+
+        let v0 = variant(Msg, 0)
+        core::assert(variant_attr_count(v0) == 1)
+        let va0 = variant_attr(v0, 0)
+        core::assert(attr_value_int(va0) == 42)
+
+        quote {
+            pub const VER: u256 = ${ver}
+            pub fn tag_str() -> String<5> { ${tag_lit} }
+        }
+    }
+}
+
+pub mod attr_out with (AttrCheckGen)
+static_assert(attr_out::VER == 7)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///attr_reflection.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some(attr_src.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let hir_diags = db.run_on_top_mod(db.top_mod(file));
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags.format_diags(&db)
+    );
+    drop(hir_diags);
+
+    // 2. Located `DiagSite::Attr` failure in `Derive` with call-expression secondary label.
+    let fail_src = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Item, fail}
+use core::reflect::{Reflect, field, field_attr, field_attr_count}
+
+pub trait Check {}
+pub struct RejectAttr {}
+impl Derive<trait Check> for RejectAttr {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let f = field(subject, 0)
+        if field_attr_count(f) > 0 {
+            let a = field_attr(f, 0)
+            fail(DiagSite::Attr(a), [98, 97, 100, 32, 97, 116, 116, 114])
+        }
+        core::meta::empty<Item>()
+    }
+}
+
+pub struct Bad {
+    #[forbidden]
+    pub x: u256,
+}
+
+impl Check for Bad with (RejectAttr)
+"#;
+    let url2 = Url::parse("file:///located_fail.fe").unwrap();
+    let file2 = db
+        .workspace()
+        .touch(&mut db, url2, Some(fail_src.to_string()));
+    let gen_diags2 = file_gen_diags(&db, file2);
+    assert!(!gen_diags2.is_empty(), "expected located fail diagnostic");
+    let formatted = db.format_complete_diagnostics(&gen_diags2);
+    assert!(
+        formatted.contains("bad attr") && formatted.contains("#[forbidden]"),
+        "expected diagnostic anchored at `#[forbidden]` with message `bad attr`, got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("while expanding this derive request"),
+        "expected request-header secondary label, got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("reported here") && formatted.contains("fail(DiagSite::Attr(a)"),
+        "expected secondary label anchored at `fail(...)` call expression, got:\n{formatted}"
+    );
+
+    // 3. Enum record-variant field visibility filtering.
+    let var_vis_src = r#"
+use core::reflect::{Reflect, variant, variant_field_count}
+
+mod secret_mod {
+    pub enum Hidden {
+        Rec { pub visible: u256, private_f: u256 },
+    }
+}
+
+const VISIBLE_COUNT: usize uses (Reflect) = variant_field_count(variant(secret_mod::Hidden, 0))
+static_assert(VISIBLE_COUNT == 1)
+const DESCRIBED: usize uses (Reflect) = core::reflect::describe(secret_mod::Hidden).variants[0].field_count
+static_assert(DESCRIBED == VISIBLE_COUNT)
+"#;
+    let url3 = Url::parse("file:///variant_field_vis.fe").unwrap();
+    let file3 = db
+        .workspace()
+        .touch(&mut db, url3, Some(var_vis_src.to_string()));
+    let gen_diags3 = file_gen_diags(&db, file3);
+    assert!(
+        gen_diags3.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags3)
+    );
+    let hir_diags3 = db.run_on_top_mod(db.top_mod(file3));
+    assert!(
+        !hir_diags3.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags3.format_diags(&db)
+    );
+}
+
+#[test]
+fn implements_trait_membership_reflection_and_soundness_guards() {
+    // 1. Ground positive and negative `implements<P>` queries in `const` and `Derive`.
+    let ground_src = r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::{Reflect, implements}
+
+pub trait Mark {}
+pub struct Yes {}
+pub struct No {}
+impl Mark for Yes {}
+
+const YES_IMPL: bool uses (Reflect) = implements<trait Mark>(Yes)
+const NO_IMPL: bool uses (Reflect) = implements<trait Mark>(No)
+static_assert(YES_IMPL)
+static_assert(!NO_IMPL)
+
+pub trait Score {
+    fn score() -> u256
+}
+pub struct ScoreDerive {}
+impl Derive<trait Score> for ScoreDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        if implements<trait Mark>(subject) {
+            quote { fn score() -> u256 { 10 } }
+        } else {
+            quote { fn score() -> u256 { 1 } }
+        }
+    }
+}
+
+impl Score for Yes with (ScoreDerive)
+impl Score for No with (ScoreDerive)
+
+const CHECK_SCORES: bool = Yes::score() == 10 && No::score() == 1
+static_assert(CHECK_SCORES)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///implements_ground.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some(ground_src.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let hir_diags = db.run_on_top_mod(db.top_mod(file));
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags.format_diags(&db)
+    );
+    drop(hir_diags);
+
+    // 2. Open generic parameter in `implements<P>(Wrap<T>)` must fail (never return `false`).
+    let open_param_src = r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::{Reflect, implements}
+
+pub trait Mark {}
+pub trait Check {}
+pub struct Wrap<T> { pub x: T }
+
+pub struct BadOpenImplDerive {}
+impl Derive<trait Check> for BadOpenImplDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>(subject)
+        core::meta::empty<Item>()
+    }
+}
+
+impl<T> Check for Wrap<T> with (BadOpenImplDerive)
+"#;
+    let url2 = Url::parse("file:///implements_open_param.fe").unwrap();
+    let file2 = db
+        .workspace()
+        .touch(&mut db, url2, Some(open_param_src.to_string()));
+    let gen_diags2 = file_gen_diags(&db, file2);
+    assert!(
+        !gen_diags2.is_empty(),
+        "expected error when `implements` is called on open generic subject `Wrap<T>`"
+    );
+    let formatted2 = db.format_complete_diagnostics(&gen_diags2);
+    assert!(
+        formatted2.contains("fully concrete type"),
+        "expected concrete-type error, got:\n{formatted2}"
+    );
+
+    // 3. Direct pending `Derive::requires` rejection in `Stage::InterfaceInput`.
+    let pending_direct_src = r#"
+use core::derive::Derive
+use core::meta::{Code, Generate, Item, Where}
+use core::reflect::{Reflect, implements}
+
+pub trait Other {}
+pub trait Mark {}
+pub struct Wrap<T> { pub x: T }
+pub struct NoOther {}
+
+pub struct DeriveWithRequires {}
+impl Derive<trait Mark> for DeriveWithRequires {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        quote { where T: Other }
+    }
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        core::meta::empty<Item>()
+    }
+}
+
+impl<T> Mark for Wrap<T> with (DeriveWithRequires)
+
+pub struct ProbeDirectGen {}
+impl Generate for ProbeDirectGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>(Wrap<NoOther>)
+        core::meta::empty<Item>()
+    }
+}
+
+pub mod probe_direct with (ProbeDirectGen)
+"#;
+    let url3 = Url::parse("file:///implements_pending_derive_direct.fe").unwrap();
+    let file3 = db
+        .workspace()
+        .touch(&mut db, url3, Some(pending_direct_src.to_string()));
+    let gen_diags3 = file_gen_diags(&db, file3);
+    assert!(
+        !gen_diags3.is_empty(),
+        "expected error for `implements` matching a pending derive with unsettled `requires`"
+    );
+    let formatted3 = db.format_complete_diagnostics(&gen_diags3);
+    assert!(
+        formatted3.contains("unsettled `requires` bounds"),
+        "expected unsettled requires error, got:\n{formatted3}"
+    );
+
+    // 4. Subgoal pending `Derive::requires` rejection in `Stage::InterfaceInput`.
+    let url4 = Url::parse("file:///implements_pending_derive_subgoal.fe").unwrap();
+    let file4 = db
+        .workspace()
+        .touch(&mut db, url4, Some(PENDING_SUBGOAL.to_string()));
+    let gen_diags4 = file_gen_diags(&db, file4);
+    assert!(
+        !gen_diags4.is_empty(),
+        "expected error for `implements` subgoal reaching a pending derive with unsettled `requires`"
+    );
+    let formatted4 = db.format_complete_diagnostics(&gen_diags4);
+    assert!(
+        formatted4.contains("unsettled `requires` bounds"),
+        "expected unsettled requires subgoal error, got:\n{formatted4}"
+    );
+
+    // 6. Ambiguous trait resolution (`NeedsConfirmation`) rejection.
+    let ambig_src = r#"
+use core::reflect::{Reflect, implements}
+
+pub trait Amb {}
+pub struct Target {}
+impl<T> Amb for T {}
+impl Amb for Target {}
+
+const AMBIG: bool uses (Reflect) = implements<trait Amb>(Target)
+"#;
+    let url6 = Url::parse("file:///implements_ambiguous.fe").unwrap();
+    let file6 = db
+        .workspace()
+        .touch(&mut db, url6, Some(ambig_src.to_string()));
+    let _ = file_gen_diags(&db, file6);
+    let hir_diags6 = db.run_on_top_mod(db.top_mod(file6));
+    let formatted6 = hir_diags6.format_diags(&db);
+    assert!(
+        hir_diags6.has_errors(&db)
+            && formatted6.contains("ambiguous or incomplete trait resolution"),
+        "expected ambiguous trait resolution error, got:\n{formatted6}"
+    );
+    drop(hir_diags6);
+
+    // 7. Unnormalized associated type in `implements<P>` rejected as non-concrete.
+    let assoc_src = r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::{Reflect, field, field_ty, implements}
+
+pub trait HasAssoc {
+    type Out
+}
+pub trait Mark {}
+pub trait Check {}
+pub struct AssocWrap<T: HasAssoc> {
+    pub x: T::Out,
+}
+
+pub struct AssocCheckDerive {}
+impl Derive<trait Check> for AssocCheckDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let f = field(subject, 0)
+        let _ = implements<trait Mark>(field_ty(f))
+        core::meta::empty<Item>()
+    }
+}
+
+impl<T: HasAssoc> Check for AssocWrap<T> with (AssocCheckDerive)
+"#;
+    let url7 = Url::parse("file:///implements_unnormalized_assoc.fe").unwrap();
+    let file7 = db
+        .workspace()
+        .touch(&mut db, url7, Some(assoc_src.to_string()));
+    let gen_diags7 = file_gen_diags(&db, file7);
+    assert!(
+        db.format_complete_diagnostics(&gen_diags7)
+            .contains("`implements` requires a fully concrete type"),
+        "{}",
+        db.format_complete_diagnostics(&gen_diags7)
+    );
+
+    // 8. Cross-ingot impl + `impl_ingots` persistence on frozen module plan.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dep_dir = tmp.path().join("dep_impl");
+    let app_dir = tmp.path().join("app_probe");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+    std::fs::write(
+        dep_dir.join("fe.toml"),
+        "[ingot]\nname = \"dep_impl\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("src/lib.fe"),
+        r#"
+pub trait Mark {}
+pub struct DepYes {}
+impl Mark for DepYes {}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app_probe\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_impl = { path = \"../dep_impl\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+use dep_impl::{DepYes, Mark}
+
+pub trait Outer {}
+pub struct Holder<T> { pub value: T }
+impl<T: Mark> Outer for Holder<T> {}
+
+pub struct CrossProbeGen {}
+impl Generate for CrossProbeGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        if implements<trait Outer>(Holder<DepYes>) {
+            quote { pub const FOUND: bool = true }
+        } else {
+            quote { pub const FOUND: bool = false }
+        }
+    }
+}
+
+pub mod cross_probe with (CrossProbeGen)
+static_assert(cross_probe::FOUND)
+"#,
+    )
+    .unwrap();
+    let dep_url = Url::from_directory_path(&dep_dir).unwrap();
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut cross_db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut cross_db, &app_url));
+    let cross_gen_diags = ingot_gen_diags(&cross_db, &app_url);
+    assert!(
+        cross_gen_diags.is_empty(),
+        "unexpected cross-ingot gen diags:\n{}",
+        cross_db.format_complete_diagnostics(&cross_gen_diags)
+    );
+    let app_ingot = cross_db
+        .workspace()
+        .containing_ingot(&cross_db, app_url.clone())
+        .expect("app_probe ingot");
+    let lib_url = Url::from_file_path(app_dir.join("src/lib.fe")).unwrap();
+    let lib_file = cross_db
+        .workspace()
+        .get(&cross_db, &lib_url)
+        .expect("app_probe src/lib.fe");
+    let slots = file_generation_requests(&cross_db, lib_file);
+    let recorded_dep = slots.iter().any(|&slot| {
+        matches!(
+            eval_module_request(&cross_db, app_ingot, slot),
+            RequestEvalOutcome::Ok(plan) if plan.impl_ingots.contains(&dep_url) && plan.impl_ingots.contains(&app_url)
+        )
+    });
+    assert!(
+        recorded_dep,
+        "expected `FrozenModulePlan.impl_ingots` to record both `{app_url}` and `{dep_url}`"
+    );
+}
+
+const PENDING_SUBGOAL: &str = r#"
+use core::derive::Derive
+use core::meta::{Code, Generate, Item, Where}
+use core::reflect::{Reflect, implements}
+
+pub trait Other {}
+pub trait Mark {}
+pub trait Outer {}
+pub struct Wrap<T> { pub x: T }
+pub struct Holder<T> { pub inner: T }
+pub struct NoOther {}
+
+pub struct DeriveWithRequires {}
+impl Derive<trait Mark> for DeriveWithRequires {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        quote { where T: Other }
+    }
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        core::meta::empty<Item>()
+    }
+}
+
+impl<T> Mark for Wrap<T> with (DeriveWithRequires)
+impl<T> Outer for Holder<T> where T: Mark {}
+
+pub struct ProbeSubgoalGen {}
+impl Generate for ProbeSubgoalGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Outer>(Holder<Wrap<NoOther>>)
+        core::meta::empty<Item>()
+    }
+}
+
+pub mod probe_subgoal with (ProbeSubgoalGen)
+"#;
+
+#[test]
+fn implements_unrelated_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub struct NoOther {}",
+            "pub struct Ready {}\nimpl Mark for Ready {}",
+        )
+        .replace("Holder<Wrap<NoOther>>", "Holder<Ready>");
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///implements_ready.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let errors = file_gen_diags(&db, file);
+    assert!(
+        errors.is_empty(),
+        "{}",
+        db.format_complete_diagnostics(&errors)
+    );
+}
+
+#[test]
+fn implements_unrelated_pending_module() {
+    let mut db = DriverDataBase::default();
+    let pending_mod_src = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+
+pub trait Mark {}
+pub struct No {}
+pub struct Wrap<T> { pub inner: T }
+impl Mark for Wrap<other_mod::Ready> {}
+pub struct Pair<A, B> { pub first: A, pub second: B }
+impl Mark for Pair<bool, other_mod::Ready> {}
+pub trait Typed<A> {}
+impl Typed<other_mod::Ready> for No {}
+impl<T> Typed<bool> for Wrap<T> where T: other_mod::Gate {}
+pub trait Same {}
+impl<T> Same for Pair<T, T> where T: other_mod::Gate {}
+pub struct Buffer<T, const N: usize> { pub data: T }
+impl<T> Same for Buffer<T, 4> where T: other_mod::Gate {}
+impl<T> Same for [T; 4] where T: other_mod::Gate {}
+
+pub struct EmptyGen {}
+impl Generate for EmptyGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub struct Ready {}
+ pub trait Gate {} }
+    }
+}
+
+pub struct ProbeNegGen {}
+impl Generate for ProbeNegGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>(u256)
+        let _ = implements<trait Mark>(Pair<u256, u256>)
+        let _ = implements<trait Typed<u256>>(Wrap<No>)
+        let _ = implements<trait Same>(Pair<bool, u256>)
+        let _ = implements<trait Same>(Buffer<u256, 8>)
+        let _ = implements<trait Same>([u256; 8])
+        let _ = implements<trait Mark>((u256, bool))
+        let _ = implements<trait Mark>([u256; 2])
+        if implements<trait Mark>(No) {
+            quote { pub const FOUND: bool = true }
+        } else {
+            quote { pub const FOUND: bool = false }
+        }
+    }
+}
+
+pub mod other_mod with (EmptyGen)
+pub mod probe_neg with (ProbeNegGen)
+static_assert(!probe_neg::FOUND)
+"#;
+    let url5 = Url::parse("file:///implements_pending_mod.fe").unwrap();
+    let file5 = db
+        .workspace()
+        .touch(&mut db, url5, Some(pending_mod_src.to_string()));
+    let gen_diags5 = db.run_on_top_mod(db.top_mod(file5));
+    assert!(
+        !gen_diags5.has_errors(&db),
+        "{}",
+        gen_diags5.format_diags(&db)
+    );
+}
+
+#[test]
+fn reflected_tuple_field_fail_preserves_message() {
+    let errors = check_generated(
+        "let t: Type = (u256, bool)\n fail(DiagSite::Field(field(t, 0)), [98, 97, 100])",
+        "",
+    );
+    assert!(errors.contains("bad"), "{errors}");
+}
+
+#[test]
+fn reflected_const_fail_labels_user_call() {
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///located_const_failure.fe").unwrap();
+    let source = r#"
+use core::meta::{fail, DiagSite}
+use core::reflect::{Reflect, field}
+pub struct Bad { pub value: u256 }
+const BAD: u256 uses (Reflect) = fail(DiagSite::Field(field(Bad, 0)), [98, 97, 100])
+"#;
+    let file = db.workspace().touch(&mut db, url, Some(source.to_owned()));
+    let errors = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
+    assert!(
+        errors.contains("reported here")
+            && errors.contains("fail(DiagSite::Field")
+            && !errors.contains("__meta_fail"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn reflected_generated_const_fail_keeps_type_site() {
+    let errors = check_generated(
+        "quote { pub struct S {}\n impl Check for S { const BAD: u256 = fail(DiagSite::Type(Target), [98, 97, 100]) } }",
+        "pub struct Target {}\npub trait Check { const BAD: u256 }",
+    );
+    assert!(
+        errors.contains("bad") && errors.contains("pub struct Target"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn implements_pending_authored_bound() {
+    for target in ["Wrap<NoGate>", "Holder<Wrap<NoGate>>"] {
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///implements_pending_header.fe").unwrap();
+        let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+pub struct NoGate {}
+pub trait Mark {}
+pub struct Wrap<T> { pub value: T }
+pub struct Holder<T> { pub inner: T }
+impl<T> Mark for Wrap<T> where T: generated::Gate {}
+impl<T: Mark> Mark for Holder<T> {}
+pub struct Gates {}
+impl Generate for Gates {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub trait Gate {} }
+    }
+}
+pub mod generated with (Gates)
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>(TARGET)
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#
+        .replace("TARGET", target);
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        assert!(
+            errors.contains("19-0000") && errors.contains("pending") && errors.contains("authored"),
+            "{target}: {errors}"
+        );
+    }
+}
+
+#[test]
+fn implements_pending_associated_binding() {
+    let url = Url::parse("file:///pending_associated_binding.fe").unwrap();
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+pub trait HasItem { type Item }
+pub struct Target {}
+pub struct Provider {}
+impl Derive<trait HasItem> for Provider {
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote { type Item = u256 }
+    }
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        core::meta::empty<Item>()
+    }
+}
+impl HasItem for Target with (Provider)
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait HasItem<Item = u256>>(Target)
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#;
+    for source in [
+        source
+            .replace(
+                "pub struct Probe {}",
+                r#"
+pub trait Mark {}
+impl Mark for u256 {}
+pub trait Outer {}
+impl<T: HasItem> Outer for T where T::Item: Mark {}
+pub struct Probe {}"#,
+            )
+            .replace(
+                "implements<trait HasItem<Item = u256>>(Target)",
+                "implements<trait Outer>(Target)",
+            ),
+        source.to_owned(),
+        source
+            .replace(
+                "pub struct Probe {}",
+                r#"
+pub trait Middle {}
+pub trait Outer {}
+pub struct Boxed<T> { pub inner: T }
+impl<T: HasItem<Item = u256>> Middle for T {}
+impl<T: Middle> Outer for Boxed<T> {}
+pub trait Missing {}
+impl<T: Missing> Outer for T {}
+pub struct Probe {}"#,
+            )
+            .replace(
+                "implements<trait HasItem<Item = u256>>(Target)",
+                "implements<trait Outer>(Boxed<Target>)",
+            ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(&mut db, url.clone(), Some(source));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        assert!(
+            errors.contains("unsettled") && errors.contains("derive"),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn implements_nested_normalization_header_dependency() {
+    let url = Url::parse("file:///nested_pending_header.fe").unwrap();
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+pub trait Bound {}
+pub trait HasItem { type Item }
+pub trait Mark {}
+impl Mark for u256 {}
+pub struct Target {}
+impl<T: Bound> HasItem for Target { type Item = u256 }
+pub trait Outer {}
+impl<T> Outer for T where <T as HasItem>::Item: Mark {}
+impl Bound for generated::Ready {}
+pub struct Maker {}
+impl Generate for Maker {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub struct Ready {} }
+    }
+}
+pub mod generated with (Maker)
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Outer>(Target)
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#;
+    let generated = source
+        .replace("impl Bound for generated::Ready {}", "")
+        .replace(
+            "pub struct Ready {}",
+            "pub struct Ready {}\n impl Bound for Ready {}",
+        );
+    for input in [generated, source.to_owned()] {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(&mut db, url.clone(), Some(input));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        assert!(errors.contains("generated modules are pending"), "{errors}");
+    }
+}
+
+#[test]
+fn implements_positive_projection_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait HasItem { type Item }
+pub trait Valid {}
+impl Valid for u256 {}
+impl<T: Mark> HasItem for Holder<T> { type Item = u256 }
+pub trait Outer {}"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl<T> Outer for T where <T as HasItem>::Item: Valid {}",
+        );
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///positive_projection.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(errors.contains("unsettled `requires`"), "{errors}");
+}
+
+#[test]
+fn implements_ambiguous_projection_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait HasItem { type Item }
+pub trait Valid {}
+impl Valid for u256 {}
+impl<T> Mark for Holder<T> with (DeriveWithRequires)
+impl<T: Mark> HasItem for Holder<Wrap<NoOther>> { type Item = u256 }
+pub trait Outer {}"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl<T> Outer for T where <T as HasItem>::Item: Valid {}",
+        );
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///positive_projection.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(errors.contains("unsettled `requires`"), "{errors}");
+}
+
+#[test]
+fn hook_trait_method_pending_receiver() {
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+pub trait Check {
+    fn check(_ value: Self) -> bool
+}
+impl Check for u256 where u256: generated::Gate {
+    fn check(_ value: u256) -> bool { true }
+}
+pub struct Gates {}
+impl Generate for Gates {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub trait Gate {} }
+    }
+}
+pub mod generated with (Gates)
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let value: u256 = 1
+        let _ = Check::check(value)
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///hook_pending_receiver.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.into()));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(
+        errors.contains("19-0000") && errors.contains("authored"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn implements_input_projection_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait HasItem { type Item }
+impl<T: Mark> HasItem for Holder<T> { type Item = u256 }
+pub trait Outer<A> {}"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl Outer<u256> for bool {}",
+        )
+        .replace(
+            "implements<trait Outer>(Holder<Wrap<NoOther>>)",
+            "implements<trait Outer<<Holder<Wrap<NoOther>> as HasItem>::Item>>(bool)",
+        );
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///input_projection.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(errors.contains("unsettled `requires`"), "{errors}");
+}
+
+#[test]
+fn implements_field_projection_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait HasItem { type Item }
+impl<T: Mark> HasItem for Holder<T> { type Item = u256 }
+pub struct Container { pub item: <Holder<Wrap<NoOther>> as HasItem>::Item }
+pub struct Nested { pub inner: Container }
+pub trait Outer<A> {}"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl Outer<u256> for bool {}",
+        )
+        .replace(
+            "implements<trait Outer>(Holder<Wrap<NoOther>>)",
+            "implements<trait Outer<u256>>(core::reflect::field_type(Container, 0))",
+        );
+    let query = "implements<trait Outer<u256>>(core::reflect::field_type(Container, 0))";
+    for source in [
+        source.replace(query, "core::reflect::size_of(Container)"),
+        source.replace(query, "core::reflect::describe(Container)"),
+        source.replace(query, "core::reflect::size_of(Nested)"),
+        source.replace(query, "core::reflect::describe(Nested)"),
+        source.replace(
+            "field_type(Container, 0)",
+            "field_ty(core::reflect::field(Container, 0))",
+        ),
+        source,
+    ] {
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///field_projection.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        assert!(errors.contains("unsettled `requires`"), "{errors}");
+    }
+}
+
+#[test]
+fn implements_helper_projection_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait HasItem { type Item }
+impl<T: Mark> HasItem for Holder<T> { type Item = u256 }
+pub trait Outer<A> {}
+pub fn give<T>() -> Type { T }
+pub struct Carrier<T> { pub inner: T }
+impl<T> Carrier<T> {
+    pub fn get() -> Type { T }
+    pub fn take_type(self) -> Type { T }
+}
+pub struct Helper {}
+impl Helper {
+    pub fn check<T>(self) -> bool uses (Reflect) { implements<trait Outer<u256>>(T) }
+}"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl Outer<u256> for bool {}",
+        )
+        .replace("implements<trait Outer>(Holder<Wrap<NoOther>>)", "QUERY");
+    for query in [
+        "{ let carrier: Carrier<<Holder<Wrap<NoOther>> as HasItem>::Item> = Carrier { inner: 1 }\n implements<trait Outer<u256>>(carrier.take_type()) }",
+        "implements<trait Outer<u256>>(give<<Holder<Wrap<NoOther>> as HasItem>::Item>())",
+        "Helper {}.check<<Holder<Wrap<NoOther>> as HasItem>::Item>()",
+        "implements<trait Outer<u256>>(Carrier<<Holder<Wrap<NoOther>> as HasItem>::Item>::get())",
+    ] {
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///helper_projection.fe").unwrap();
+        let file = db
+            .workspace()
+            .touch(&mut db, url, Some(source.replace("QUERY", query)));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        assert!(errors.contains("unsettled `requires`"), "{errors}");
+    }
+}
+
+#[test]
+fn implements_signature_projection_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait HasItem { type Item }
+impl<T: Mark> HasItem for Holder<T> { type Item = u256 }
+pub trait Outer<A> {}
+pub fn give<T>() -> Type { T }
+pub struct Carrier<T> { pub inner: T }
+impl<T> Carrier<T> {
+    pub fn get() -> Type { T }
+    pub fn take_type(self) -> Type { T }
+}
+pub fn make_carrier() -> Carrier<<Holder<Wrap<NoOther>> as HasItem>::Item> {
+    Carrier { inner: 1 }
+}
+pub trait Give<A> {
+    fn obtain() -> Type
+}
+pub struct Helper {}
+impl<A> Give<A> for Helper {
+    fn obtain() -> Type { A }
+}
+impl Helper {
+    pub fn check<T>(self) -> bool uses (Reflect) { implements<trait Outer<u256>>(T) }
+}"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl Outer<u256> for bool {}",
+        )
+        .replace("implements<trait Outer>(Holder<Wrap<NoOther>>)", "QUERY");
+    let mut missing = Vec::new();
+    for query in [
+        "{ let c = if false { make_carrier() } else { Carrier { inner: 1 } }\n implements<trait Outer<u256>>(c.take_type()) }",
+        "implements<trait Outer<u256>>(make_carrier().take_type())",
+        "implements<trait Outer<u256>>(<Helper as Give<<Holder<Wrap<NoOther>> as HasItem>::Item>>::obtain())",
+    ] {
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///helper_projection.fe").unwrap();
+        let file = db
+            .workspace()
+            .touch(&mut db, url, Some(source.replace("QUERY", query)));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        if !errors.contains("unsettled `requires`") {
+            missing.push((query, errors));
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn implements_inferred_projection_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait HasItem { type Item }
+impl<T: Mark> HasItem for Holder<T> { type Item = u256 }
+pub trait Outer<A> {}
+pub struct Container { pub item: <Holder<Wrap<NoOther>> as HasItem>::Item }
+pub fn infer<T>(_ value: T) -> Type { T }
+pub const VALUE: <Holder<Wrap<NoOther>> as HasItem>::Item = 1
+pub struct Source {}
+impl Source { pub const NUMBER: <Holder<Wrap<NoOther>> as HasItem>::Item = 1 }
+pub trait Value { const CODE: <Holder<Wrap<NoOther>> as HasItem>::Item }
+impl Value for Source { const CODE: <Holder<Wrap<NoOther>> as HasItem>::Item = 1 }
+"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl Outer<u256> for bool {}",
+        )
+        .replace("implements<trait Outer>(Holder<Wrap<NoOther>>)", "QUERY");
+    let mut missing = Vec::new();
+    for query in [
+        "implements<trait Outer<u256>>(infer(Source::NUMBER))",
+        "implements<trait Outer<u256>>(infer(<Source as Value>::CODE))",
+        "{ let n = 1\n let c = Container { item: n }\n implements<trait Outer<u256>>(infer(n)) }",
+        "implements<trait Outer<u256>>(infer(VALUE))",
+        "{ let container = Container { item: 1 }\n let Container { item } = container\n implements<trait Outer<u256>>(infer(item)) }",
+        "implements<trait Outer<u256>>(infer(1 as <Holder<Wrap<NoOther>> as HasItem>::Item))",
+        "{ let container = Container { item: 1 }\n implements<trait Outer<u256>>(infer(container.item)) }",
+    ] {
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///helper_projection.fe").unwrap();
+        let file = db
+            .workspace()
+            .touch(&mut db, url, Some(source.replace("QUERY", query)));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        if !errors.contains("unsettled `requires`") {
+            missing.push((query, errors));
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn implements_pending_qualified_receiver() {
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+pub trait HasItem { type Item }
+pub trait Gate {}
+pub trait Mark {}
+pub struct Target {}
+impl Mark for Target where <generated::Ready as HasItem>::Item: Gate {}
+pub struct Maker {}
+impl Generate for Maker {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub struct Ready {} }
+    }
+}
+pub mod generated with (Maker)
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>(Target)
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///qualified_receiver.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.into()));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(
+        errors.contains("pending") && errors.contains("authored"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn implements_dispatch_pending_derive() {
+    let source = PENDING_SUBGOAL
+        .replace(
+            "pub trait Outer {}",
+            r#"
+pub trait Give {
+    fn obtain() -> Type
+}
+impl<T: Mark> Give for Holder<T> {
+    fn obtain() -> Type { u256 }
+}
+pub trait Outer {}"#,
+        )
+        .replace(
+            "impl<T> Outer for Holder<T> where T: Mark {}",
+            "impl Outer for u256 {}",
+        )
+        .replace(
+            "implements<trait Outer>(Holder<Wrap<NoOther>>)",
+            "implements<trait Outer>(<Holder<Wrap<NoOther>> as Give>::obtain())",
+        );
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///dispatch.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(errors.contains("unsettled `requires`"), "{errors}");
+}
+
+#[test]
 fn quote_regression_abi_field_spreads() {
     let source = r#"
 use core::meta::*

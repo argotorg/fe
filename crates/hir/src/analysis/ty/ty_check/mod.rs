@@ -352,7 +352,7 @@ pub fn check_impl_trait_const_bodies<'db>(
     impl_trait: ImplTrait<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let generated_origin = match impl_trait.origin(db) {
-        crate::span::HirOrigin::Raw(_) => None,
+        crate::span::HirOrigin::Raw(_) | crate::span::HirOrigin::Expanded(_) => None,
         crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Event(_)) => {
             Some("generated `#[event]` implementation")
         }
@@ -1801,7 +1801,9 @@ fn const_body_ctfe_diags_with_context<'db>(
             return diags;
         }
     };
-    if let Some(context) = context {
+    if let Some(context) = context
+        && !matches!(cause, InvalidCause::ConstEvalUserFail { .. })
+    {
         let reason = match &cause {
             InvalidCause::ConstEvalAssertionFailed { message, .. } => message.as_ref().map_or_else(
                 || "failed an assertion".to_string(),

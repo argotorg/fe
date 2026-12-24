@@ -391,6 +391,13 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     }
 }
 
+#[derive(Default, Debug, Clone, PartialEq, Eq, SalsaValue)]
+pub(crate) struct ProofEvidence<'db> {
+    pub goals: Vec<SolverGoal<'db>>,
+    pub witnesses: Vec<crate::hir_def::ImplTrait<'db>>,
+}
+type QueryResult<'db> = (GoalSatisfiability<'db>, ProofEvidence<'db>);
+
 #[salsa::tracked(
     cycle_initial = is_query_satisfiable_cycle_initial,
     cycle_fn = is_query_satisfiable_cycle_fn
@@ -399,12 +406,18 @@ fn is_query_satisfiable<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
+    trace: bool,
+) -> QueryResult<'db> {
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
-        return GoalSatisfiability::ContainsInvalid;
+        return (
+            GoalSatisfiability::ContainsInvalid,
+            ProofEvidence::default(),
+        );
     };
 
-    solve(db, origin_view, query)
+    let mut dependencies = ProofEvidence::default();
+    let result = solve(db, origin_view, query, trace.then_some(&mut dependencies));
+    (result, dependencies)
 }
 
 fn is_query_satisfiable_cycle_initial<'db>(
@@ -412,28 +425,33 @@ fn is_query_satisfiable_cycle_initial<'db>(
     _: salsa::Id,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
+    _trace: bool,
+) -> QueryResult<'db> {
     // A cycle can arise while collecting an impl whose constraints contain an associated-type
     // projection: resolving the projection needs the trait environment that is currently being
     // assembled for the outer goal. Treat the incomplete pass as ambiguous so callers keep the
     // candidate alive; the next fixpoint iteration can decide it once impl collection converges.
-    GoalSatisfiability::NeedsConfirmation {
-        solutions: IndexSet::default(),
-        completion: TraitSolveCompletion::Cycle,
-    }
+    (
+        GoalSatisfiability::NeedsConfirmation {
+            solutions: IndexSet::default(),
+            completion: TraitSolveCompletion::Cycle,
+        },
+        ProofEvidence::default(),
+    )
 }
 
 fn is_query_satisfiable_cycle_fn<'db>(
     _db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &GoalSatisfiability<'db>,
-    value: GoalSatisfiability<'db>,
+    last: &QueryResult<'db>,
+    value: QueryResult<'db>,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
+    _trace: bool,
+) -> QueryResult<'db> {
     if cycle.iteration() >= 8
         && matches!(
-            last,
+            last.0,
             GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
         )
     {
@@ -605,7 +623,19 @@ pub fn is_goal_query_satisfiable<'db>(
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
 ) -> GoalSatisfiability<'db> {
-    is_query_satisfiable(db, solve_cx.origin_view(), query.canonical()).clone()
+    is_query_satisfiable(db, solve_cx.origin_view(), query.canonical(), false)
+        .0
+        .clone()
+}
+
+/// Collect the solver's actual proof only for reflection requests.
+pub(crate) fn reflected_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+) -> &'db QueryResult<'db> {
+    let query = CanonicalGoalQuery::new(db, goal, solve_cx.assumptions());
+    is_query_satisfiable(db, solve_cx.origin_view(), query.canonical(), true)
 }
 
 pub fn is_goal_satisfiable<'db>(
