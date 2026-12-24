@@ -1975,7 +1975,7 @@ impl<'db> TyChecker<'db> {
         self.take_initializer_marker(scrutinee, &[pat], MarkerPosition::Scrutinee);
         let scrutinee_prop = self.open_matched_place(scrutinee, scrutinee_prop, [pat]);
         let pat_ty = self.scrutinee_pat_ty(scrutinee, scrutinee_prop.ty, &[pat]);
-        self.check_pat(pat, pat_ty);
+        self.check_refutable_pat(pat, pat_ty);
         self.bind_pattern_source(pat, scrutinee, &scrutinee_prop, false);
 
         ExprProp::new(TyId::bool(self.db), true)
@@ -6589,7 +6589,7 @@ impl<'db> TyChecker<'db> {
         let mut arm_statuses = Vec::with_capacity(arms.len());
 
         for arm in arms.iter() {
-            let pat_result = self.check_pat(arm.pat, scrutinee_pat_ty);
+            let pat_result = self.check_refutable_pat(arm.pat, scrutinee_pat_ty);
             self.bind_pattern_source(arm.pat, *scrutinee, &scrutinee_prop, false);
             arm_statuses.push(pat_result.analysis);
 
@@ -7565,7 +7565,7 @@ fn resolve_ident_expr<'db>(
             (origin.producer.resolve(db), false)
         }
     } else {
-        (env.body().scope(), false)
+        (env.scope(), false)
     };
     // Locals and quote-frame bindings above take precedence over imports.
     if let Some(module) =

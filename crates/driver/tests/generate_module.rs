@@ -5421,3 +5421,65 @@ const fn length() -> usize { Target {}.choose() }
     );
     assert_pending_header(&source);
 }
+
+#[test]
+fn implements_pending_method_spread() {
+    let source = method_header_query(
+        r#"
+pub struct Maker {}
+impl Generate for Maker {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub type Args = (bool,) }
+    }
+}
+pub mod generated with (Maker)
+pub trait Number { const fn choose(self) -> usize }
+pub trait Other<shape A> { const fn choose(self, ..A) -> usize }
+impl Number for Target {
+    const fn choose(self) -> usize { 1 }
+}
+impl Other<generated::Args> for Target {
+    const fn choose(self, _ flag: bool) -> usize { 2 }
+}
+const fn length() -> usize {
+    let flag = true
+    Target {}.choose(flag)
+}
+"#,
+    );
+    let settled = header_diagnostics(&source.replace("generated::Args", "(bool,)"));
+    assert!(settled.is_empty(), "{settled}");
+    let errors = header_diagnostics(&source);
+    assert!(errors.contains("19-0000"), "{errors}");
+
+    // The zero-argument overload fits, but the spread could also be empty.
+    let competing = source.replace("choose(flag)", "choose()");
+    let errors = header_diagnostics(&competing);
+    assert!(errors.contains("19-0000"), "{errors}");
+
+    // A known return type can rule out the spread without expanding it.
+    let rejected = competing
+        .replace("..A) -> usize", "..A) -> bool")
+        .replace("flag: bool) -> usize { 2 }", "flag: bool) -> bool { flag }");
+    let errors = header_diagnostics(&rejected);
+    assert!(errors.is_empty(), "{errors}");
+
+    let required = competing
+        .replace("..A", "_ first: bool, ..A")
+        .replace("_ flag: bool", "_ first: bool, _ flag: bool");
+    let errors = header_diagnostics(&required);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_pending_method_pattern_imports() {
+    for import in ["use generated::VALUE", "use generated::*"] {
+        let errors = pending_lexical_errors("let _ = match 0 { VALUE => 1, _ => 2 }", import);
+        assert!(errors.contains("19-0000"), "{import}: {errors}");
+    }
+    let errors = pending_lexical_errors(
+        "use generated::VALUE\nlet _ = VALUE",
+        "const VALUE: u256 = 1",
+    );
+    assert!(errors.contains("19-0000"), "{errors}");
+}

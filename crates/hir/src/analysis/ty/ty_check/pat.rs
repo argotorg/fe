@@ -67,6 +67,17 @@ fn is_generated_func<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
 }
 
 impl<'db> TyChecker<'db> {
+    pub(super) fn check_refutable_pat(
+        &mut self,
+        pat: PatId,
+        expected: TyId<'db>,
+    ) -> PatCheckResult<'db> {
+        let previous = std::mem::replace(&mut self.refutable_pattern, true);
+        let result = self.check_pat(pat, expected);
+        self.refutable_pattern = previous;
+        result
+    }
+
     pub(super) fn check_pat(&mut self, pat: PatId, expected: TyId<'db>) -> PatCheckResult<'db> {
         let Partial::Present(pat_data) = pat.data(self.db, self.body()) else {
             return self.finish_pat_check(
@@ -510,6 +521,19 @@ impl<'db> TyChecker<'db> {
             let named = if generated {
                 None
             } else {
+                if crate::core::meta_pending::pending_import(
+                    self.db,
+                    self.env.scope(),
+                    name,
+                    NameDomain::VALUE,
+                    self.refutable_pattern,
+                )
+                .is_some()
+                {
+                    self.env.defer_for(
+                        crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule,
+                    );
+                }
                 let bucket = resolve_ident_to_bucket(self.db, *path, self.env.scope());
                 [NameDomain::VALUE, NameDomain::TYPE]
                     .into_iter()

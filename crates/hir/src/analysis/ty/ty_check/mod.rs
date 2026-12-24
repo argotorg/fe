@@ -1990,6 +1990,7 @@ struct PathFormedTypes<'db> {
 }
 
 pub struct TyChecker<'db> {
+    refutable_pattern: bool,
     pub(crate) db: &'db dyn HirAnalysisDb,
     pub(crate) env: TyCheckEnv<'db>,
     pub(crate) table: UnificationTable<'db>,
@@ -2058,6 +2059,8 @@ enum TraitObligationOutcome<'db> {
 }
 
 enum Viability {
+    /// The known parts fit, but the argument list is still pending.
+    PendingSpread(crate::analysis::ty::trait_resolution::PendingReason),
     Viable,
     Incompatible,
     /// Incompatible by a comparison with a projection that waits on
@@ -3275,6 +3278,7 @@ impl<'db> TyChecker<'db> {
                     };
 
                     let mut pending_dependency = None;
+                    let mut pending_spread = None;
                     let viable: Vec<_> = pending
                         .candidates
                         .iter()
@@ -3282,6 +3286,10 @@ impl<'db> TyChecker<'db> {
                         .filter(|&candidate| {
                             let fit =
                                 self.method_viability(&pending, recv_ty, expr_ty, parts, candidate);
+                            if let Viability::PendingSpread(reason) = fit.viability {
+                                pending_spread.get_or_insert(reason);
+                                return false;
+                            }
                             if pending_dependency.is_none()
                                 && matches!(fit.viability, Viability::Viable)
                             {
@@ -3293,6 +3301,10 @@ impl<'db> TyChecker<'db> {
                             )
                         })
                         .collect();
+                    if let Some(reason) = pending_spread {
+                        self.env.defer_for(reason);
+                        continue;
+                    }
                     let viable = self.dedup_equivalent_pending_method_candidates(viable);
                     if viable.len() > 1 {
                         if self.env.pending_dependency.is_none() {
@@ -3457,24 +3469,22 @@ impl<'db> TyChecker<'db> {
         literal_defaults: bool,
     ) -> (Vec<env::PendingMethodCandidate<'db>>, bool) {
         let mut undecided = false;
-        let (strict, soft): (Vec<_>, Vec<_>) = pending
-            .candidates
-            .iter()
-            .copied()
-            .filter_map(|candidate| {
-                let fit = self.method_viability(pending, recv_ty, expr_ty, parts, candidate);
-                undecided |= matches!(fit.viability, Viability::Undecided);
-                (!matches!(
-                    fit.viability,
-                    Viability::Incompatible | Viability::Undecided
-                ))
-                .then_some((candidate, fit.viability, fit.keeps_literal_defaults))
-            })
-            .partition(|(_, viability, _)| matches!(viability, Viability::Viable));
-        let viable: Vec<_> = if strict.is_empty() { soft } else { strict }
-            .into_iter()
-            .map(|(candidate, _, keeps_defaults)| (candidate, keeps_defaults || !literal_defaults))
-            .collect();
+        let mut strict = Vec::new();
+        let mut soft = Vec::new();
+        for &candidate in &pending.candidates {
+            let fit = self.method_viability(pending, recv_ty, expr_ty, parts, candidate);
+            let entry = (candidate, fit.keeps_literal_defaults || !literal_defaults);
+            match fit.viability {
+                // Neither a sole candidate nor a literal default can settle
+                // the call until the spread's arity and types are known.
+                Viability::PendingSpread(_) => return (Vec::new(), true),
+                Viability::Undecided => undecided = true,
+                Viability::Incompatible => {}
+                Viability::Viable => strict.push(entry),
+                Viability::ReturnTypeMismatch => soft.push(entry),
+            }
+        }
+        let viable = if strict.is_empty() { soft } else { strict };
         let viable = prefer_literal_defaults(viable);
         (
             self.dedup_equivalent_pending_method_candidates(viable),
@@ -3859,12 +3869,20 @@ impl<'db> TyChecker<'db> {
                 }
             }
 
-            let Ok(params) = callable.params_resolving(db, |shape| {
+            let (params, pending_spread) = match callable.params_resolving(db, |shape| {
                 normalize_ty(db, shape.fold_with(db, &mut self.table), scope, assumptions)
-            }) else {
-                return Viability::Incompatible;
+            }) {
+                Ok(params) => (params, None),
+                Err(callable::UnresolvedSpread { prefix, shape }) => {
+                    let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, shape)
+                    else {
+                        return Viability::Incompatible;
+                    };
+                    (prefix, Some(reason))
+                }
             };
-            if params.len() != call_args.len() + 1 {
+            let arity = call_args.len() + 1;
+            if params.len() > arity || (pending_spread.is_none() && params.len() != arity) {
                 return Viability::Incompatible;
             }
 
@@ -3893,9 +3911,11 @@ impl<'db> TyChecker<'db> {
                     return rejection(given, expected);
                 }
             }
-            keeps_literal_defaults = self.keeps_literal_defaults(all_arg_tys);
+            if pending_spread.is_none() {
+                keeps_literal_defaults = self.keeps_literal_defaults(all_arg_tys);
 
-            callable.process_constraints(self, pending.expr, pending.span.clone());
+                callable.process_constraints(self, pending.expr, pending.span.clone());
+            }
 
             let ret_ty = normalize_ty(
                 db,
@@ -3905,10 +3925,11 @@ impl<'db> TyChecker<'db> {
             );
             fixed_ret_ty = (!ret_ty.has_var(db)).then_some(ret_ty);
 
-            if self.probe_method_types(expr_ty, ret_ty) {
-                Viability::Viable
-            } else {
-                Viability::ReturnTypeMismatch
+            match (self.probe_method_types(expr_ty, ret_ty), pending_spread) {
+                (true, Some(reason)) => Viability::PendingSpread(reason),
+                (false, Some(_)) => Viability::Incompatible,
+                (true, None) => Viability::Viable,
+                (false, None) => Viability::ReturnTypeMismatch,
             }
         })();
         if let Some(reason) = candidate.pending {
@@ -3945,6 +3966,7 @@ impl<'db> TyChecker<'db> {
             expected,
             projection_shape,
             explicit_yields,
+            refutable_pattern: false,
             effect_provider_keys: FxHashSet::default(),
             first_return_borrow_provider: None,
             implied_markers: FxHashMap::default(),

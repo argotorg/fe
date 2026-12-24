@@ -384,6 +384,11 @@ pub struct CallParam<'db> {
     pub shape: Shape<'db>,
 }
 
+pub(super) struct UnresolvedSpread<'db> {
+    pub prefix: Vec<CallParam<'db>>,
+    pub shape: TyId<'db>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub struct Callable<'db> {
     pub callable_def: CallableDef<'db>,
@@ -718,13 +723,13 @@ impl<'db> Callable<'db> {
 
     /// The parameters the call passes arguments to, at its mode: those the
     /// callee declares, with a spread expanded into those its instantiated
-    /// shape lists once `resolve` resolves it. The shape is the error if it
-    /// is no parameter list.
+    /// shape lists once `resolve` resolves it. If expansion fails, retain the fixed
+    /// parameters alongside the unresolved shape.
     pub(super) fn params_resolving(
         &self,
         db: &'db dyn HirAnalysisDb,
         resolve: impl FnOnce(TyId<'db>) -> TyId<'db>,
-    ) -> Result<Vec<CallParam<'db>>, TyId<'db>> {
+    ) -> Result<Vec<CallParam<'db>>, UnresolvedSpread<'db>> {
         let def = self.callable_def;
         let (declared, spread) = def.param_shapes(db, self.mode);
         let mut params: Vec<_> = declared
@@ -739,7 +744,12 @@ impl<'db> Callable<'db> {
         if let Some(spread) = spread {
             let shape = spread.instantiate(db, &self.generic_args);
             let shape = resolve(self.normalize_with_trait_evidence(db, shape));
-            let listed = shape.as_params_shape(db).ok_or(shape)?;
+            let Some(listed) = shape.as_params_shape(db) else {
+                return Err(UnresolvedSpread {
+                    prefix: params,
+                    shape,
+                });
+            };
             params.extend(
                 listed
                     .into_iter()
@@ -1354,7 +1364,7 @@ impl<'db> TyChecker<'db> {
         let db = self.db;
         callable
             .params_resolving(db, |shape| self.normalize_ty(shape))
-            .map_err(|shape| {
+            .map_err(|UnresolvedSpread { shape, .. }| {
                 if *shape.kind(db) == Kind::Shape && !shape.has_invalid(db) {
                     self.push_diag(BodyDiag::SpreadNotKnown {
                         primary: span,

@@ -159,7 +159,7 @@ fn mod_scope_reexport_pending<'db>(
         let matches = match (bound, next_seg) {
             (None, Some(Partial::Present(UsePathSegment::Ident(want)))) => {
                 domain.is_none_or(|domain| {
-                    !has_explicit_settled_binding_in_mod(db, mod_scope, *want, domain, cx)
+                    !has_explicit_settled_binding(db, mod_scope, *want, domain, cx)
                 })
             }
             (None, _) => true,
@@ -174,24 +174,7 @@ fn mod_scope_reexport_pending<'db>(
     None
 }
 
-fn enclosing_mod_scope<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-) -> Option<ScopeId<'db>> {
-    let mut cur = Some(scope);
-    while let Some(s) = cur {
-        if matches!(s, ScopeId::Item(ItemKind::TopMod(_) | ItemKind::Mod(_))) {
-            return Some(s);
-        }
-        cur = s.parent(db);
-    }
-    None
-}
-
-/// Collects pending `use` items in the immediate enclosing module of `scope`.
-/// Does NOT walk into parent `Mod`/`TopMod` scopes (Fe does not inherit parent
-/// `use` items into child modules).
-fn collect_pending_imports_in_mod<'db>(
+fn collect_pending_imports<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
     cx: &mut CheckCx<'db>,
@@ -302,7 +285,7 @@ fn settled_use_occupies_domain<'db>(
 /// Returns `true` if `mod_scope` has an explicit local item or explicit settled
 /// named `use` binding `ident` in `domain` (which takes precedence over a glob
 /// `use a::*`).
-fn has_explicit_settled_binding_in_mod<'db>(
+fn has_explicit_settled_binding<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
     ident: IdentId<'db>,
@@ -396,6 +379,18 @@ pub(crate) fn pending_name<'db>(
     ident: IdentId<'db>,
     domain: NameDomain,
 ) -> Option<Mod<'db>> {
+    pending_import(db, scope, ident, domain, true)
+}
+
+/// Irrefutable bindings can shadow a glob. A match or condition must
+/// first determine whether the name denotes a constant or unit variant.
+pub(crate) fn pending_import<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ident: IdentId<'db>,
+    domain: NameDomain,
+    include_globs: bool,
+) -> Option<Mod<'db>> {
     let view = scope.ingot_view(db);
     if view.stage(db) != common::ingot::Stage::InterfaceInput
         || collect_pending_mods(db, view).is_empty()
@@ -410,20 +405,38 @@ pub(crate) fn pending_name<'db>(
     if is_generic_param_in_scope(db, scope, ident, domain) {
         return None;
     }
-    let mod_scope = enclosing_mod_scope(db, scope)?;
-    // A settled type cannot shadow a glob-imported value in value position.
+    // Search blocks from the inside out. A module does not inherit
+    // imports from its parent.
     let cx = &mut CheckCx::default();
-    collect_pending_imports_in_mod(db, mod_scope, cx)
-        .into_iter()
-        .find(|imp| match imp.bound_name {
-            Some(bound) => bound == ident,
-            None => {
-                !is_builtin_or_primitive_name(ident.data(db).as_str(), domain)
-                    && !has_explicit_settled_binding_in_mod(db, mod_scope, ident, domain, cx)
-                    && !resolves_to_builtin_prelude(db, mod_scope, ident, domain)
+    let mut current = scope;
+    loop {
+        let module = matches!(
+            current,
+            ScopeId::Item(ItemKind::TopMod(_) | ItemKind::Mod(_))
+        );
+        if module || matches!(current, ScopeId::Block(..)) {
+            let imports = collect_pending_imports(db, current, cx);
+            if let Some(import) = imports.iter().find(|imp| imp.bound_name == Some(ident)) {
+                return Some(import.pending_mod);
             }
-        })
-        .map(|imp| imp.pending_mod)
+            if (!module || !imports.is_empty())
+                && has_explicit_settled_binding(db, current, ident, domain, cx)
+            {
+                return None;
+            }
+            if include_globs
+                && let Some(glob) = imports.iter().find(|imp| imp.bound_name.is_none())
+                && !is_builtin_or_primitive_name(ident.data(db).as_str(), domain)
+                && !resolves_to_builtin_prelude(db, current, ident, domain)
+            {
+                return Some(glob.pending_mod);
+            }
+            if module {
+                return None;
+            }
+        }
+        current = current.parent(db)?;
+    }
 }
 
 fn scope_is_inside_mod<'db>(
