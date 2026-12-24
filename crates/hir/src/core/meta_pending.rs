@@ -1503,69 +1503,66 @@ fn ty_has_rigid_owned_decl<'db>(
     ty: TyId<'db>,
     owner_mod: Mod<'db>,
 ) -> bool {
-    let ty = ty.as_view(db).unwrap_or(ty);
-    let (head, args) = ty.decompose_ty_app(db);
-    // Reject non-rigid / non-injective heads (associated type projections,
-    // type parameters, inference variables, qualified types, type-level eval,
-    // and invalid types).
-    let TyData::TyBase(base) = head.data(db) else {
-        return false;
-    };
-    let head_owned = match base {
-        TyBase::Adt(adt) => scope_is_inside_mod(db, adt.adt_ref(db).scope(), owner_mod),
-        TyBase::Contract(contract) => scope_is_inside_mod(db, contract.scope(), owner_mod),
-        TyBase::TraitFamily(fc) => scope_is_inside_mod(db, fc.trait_(db).scope(), owner_mod),
-        _ => false,
-    };
-    if head_owned {
-        return true;
+    let mut stack = vec![ty];
+    let mut seen = FxHashSet::default();
+    while let Some(ty) = stack.pop() {
+        let ty = ty.as_view(db).unwrap_or(ty);
+        if !seen.insert(ty) {
+            continue;
+        }
+        let (head, args) = ty.decompose_ty_app(db);
+        // Projections and parameters are not injective constructors.
+        let TyData::TyBase(base) = head.data(db) else {
+            continue;
+        };
+        let owned = match base {
+            TyBase::Adt(adt) => scope_is_inside_mod(db, adt.adt_ref(db).scope(), owner_mod),
+            TyBase::Contract(contract) => scope_is_inside_mod(db, contract.scope(), owner_mod),
+            TyBase::TraitFamily(fc) => scope_is_inside_mod(db, fc.trait_(db).scope(), owner_mod),
+            _ => false,
+        };
+        if owned {
+            return true;
+        }
+        stack.extend(args.iter().copied());
     }
-    args.iter()
-        .any(|&arg| ty_has_rigid_owned_decl(db, arg, owner_mod))
+    false
 }
 
 /// Validates SPEC §4.4 implementation locality for all `impl` and `impl Trait`
 /// items generated inside `mod name with (Provider)`.
-pub fn validate_generated_module_locality<'db>(
+pub(crate) fn validate_generated_module_locality<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_: Mod<'db>,
-) -> Vec<String> {
-    let mut errors = Vec::new();
+    child: ItemKind<'db>,
+) -> Option<String> {
     let mod_name = mod_display_name(db, mod_);
-    let s_graph = mod_.top_mod(db).scope_graph(db);
-    let mut stack = vec![mod_.scope()];
-    while let Some(scope) = stack.pop() {
-        for child in s_graph.child_items(scope) {
-            match child {
-                ItemKind::Mod(sub) => stack.push(sub.scope()),
-                ItemKind::Impl(imp) => {
-                    let self_ty = imp.ty(db);
-                    if !self_ty.has_invalid(db) && !ty_has_rigid_owned_decl(db, self_ty, mod_) {
-                        errors.push(format!(
-                            "generated `impl` in `mod {mod_name}` must contain a rigid occurrence of a declaration owned by `mod {mod_name}`"
-                        ));
-                    }
-                }
-                ItemKind::ImplTrait(it) => {
-                    let self_ty = it.ty(db);
-                    let self_local =
-                        !self_ty.has_invalid(db) && ty_has_rigid_owned_decl(db, self_ty, mod_);
-                    let trait_local = it.trait_inst(db).is_some_and(|inst| {
-                        scope_is_inside_mod(db, inst.def(db).scope(), mod_)
-                            || inst
-                                .args(db)
-                                .iter()
-                                .any(|&arg| ty_has_rigid_owned_decl(db, arg, mod_))
-                    });
-                    if !self_local && !trait_local {
-                        errors.push(format!(
-                            "generated `impl` in `mod {mod_name}` must contain a rigid occurrence of a declaration owned by `mod {mod_name}` in its trait reference or self type"
-                        ));
-                    }
-                }
-                _ => {}
+    match child {
+        ItemKind::Impl(imp) => {
+            let self_ty = imp.ty(db);
+            if !self_ty.has_invalid(db) && !ty_has_rigid_owned_decl(db, self_ty, mod_) {
+                return Some(format!(
+                    "generated `impl` in `mod {mod_name}` must contain a rigid occurrence of a declaration owned by `mod {mod_name}`"
+                ));
             }
         }
+        ItemKind::ImplTrait(it) => {
+            let self_ty = it.ty(db);
+            let self_local = !self_ty.has_invalid(db) && ty_has_rigid_owned_decl(db, self_ty, mod_);
+            let trait_local = it.trait_inst(db).is_some_and(|inst| {
+                scope_is_inside_mod(db, inst.def(db).scope(), mod_)
+                    || inst
+                        .args(db)
+                        .iter()
+                        .any(|&arg| ty_has_rigid_owned_decl(db, arg, mod_))
+            });
+            if !self_local && !trait_local {
+                return Some(format!(
+                    "generated `impl` in `mod {mod_name}` must contain a rigid occurrence of a declaration owned by `mod {mod_name}` in its trait reference or self type"
+                ));
+            }
+        }
+        _ => {}
     }
-    errors
+    None
 }

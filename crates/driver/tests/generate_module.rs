@@ -2831,3 +2831,20 @@ fn quote_regression_pending_shadowed_function() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_block_impl_locality() {
+    let errors = check_generated(
+        r#"
+        quote {
+            pub fn wrapper() {
+                impl ForeignTrait for ForeignType {
+                    fn val(self) -> u256 { 9 }
+                }
+            }
+        }
+    "#,
+        "pub trait ForeignTrait { fn val(self) -> u256 }\npub struct ForeignType {}",
+    );
+    assert!(errors.contains("rigid occurrence"), "{errors}");
+}

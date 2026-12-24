@@ -461,12 +461,17 @@ pub fn ingot_closed_interface_check<'db>(
             });
         }
         for item in sg.items_dfs() {
-            if let ItemKind::Mod(mod_) = item
+            // Include implementations in blocks and bodies, just as impl collection does.
+            if matches!(item, ItemKind::Impl(_) | ItemKind::ImplTrait(_))
+                && let Some(crate::hir_def::scope_graph::ScopeId::Item(ItemKind::Mod(mod_))) =
+                    crate::analysis::name_resolution::path_resolver::nearest_generated_root_mod(
+                        db,
+                        item.scope(),
+                    )
                 && let Some(key) = mod_.generate_request_key(db)
+                && let Some(err) = validate_generated_module_locality(db, mod_, item)
             {
-                for err in validate_generated_module_locality(db, mod_) {
-                    diags.push(plain_diag(key, err));
-                }
+                diags.push(plain_diag(key, err));
             }
         }
     }
