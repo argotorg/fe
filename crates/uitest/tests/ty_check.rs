@@ -1714,6 +1714,11 @@ fn target_root_abilities_contract_policy() {
         "struct Empty {}\ncontract C uses (e: Empty) {}",
     );
     assert!(errors.contains("error[8-0054]"), "{errors}");
+    let errors = root_diagnostics(
+        Target::Evm,
+        "struct Empty {}\n#[contract_runtime(M)]\nfn runtime() uses (e: mut Empty) {}",
+    );
+    assert!(errors.contains("error[8-0153]"), "{errors}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
