@@ -1061,6 +1061,18 @@ fn emit_target_type_diags<'db>(
     let typed = instance.key(db).typed_body(db);
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
+    // Closures share the expression arena with their enclosing function, but
+    // number their effect slots independently. Only look up a specialized
+    // provider in the instance that owns the slot.
+    let site = crate::analysis::semantic::effect_param_site_with_db(db, owner);
+    let value_ty = |id| match typed.expr_binding(id) {
+        Some(
+            binding @ LocalBinding::EffectParam {
+                site: binding_site, ..
+            },
+        ) if Some(binding_site) == site => instance.binding_ty(db, binding),
+        _ => typed.expr_ty(db, id),
+    };
     for (_, expr) in body.exprs(db).iter() {
         let crate::hir_def::Partial::Present(crate::hir_def::Expr::With(entries, _)) = expr else {
             continue;
@@ -1069,12 +1081,7 @@ fn emit_target_type_diags<'db>(
             if entry.key_path.is_some() {
                 continue;
             }
-            let ty = match typed.expr_binding(entry.value) {
-                Some(binding @ LocalBinding::EffectParam { .. }) => {
-                    instance.normalized_binding_ty(db, binding)
-                }
-                _ => instance.normalized_ty(db, typed.expr_ty(db, entry.value)),
-            };
+            let ty = instance.normalized_ty(db, value_ty(entry.value));
             if crate::analysis::ty::denies_unkeyed_provider(db, scope, assumptions, ty) {
                 diags.push(Box::new(
                     crate::analysis::ty::diagnostics::BodyDiag::WithRootOnlyEffect {
@@ -1148,11 +1155,7 @@ fn emit_target_type_diags<'db>(
         }
     }
     for id in typed.ordinary_value_exprs(db, body) {
-        let ty = match typed.expr_binding(id) {
-            Some(binding @ LocalBinding::EffectParam { .. }) => instance.binding_ty(db, binding),
-            _ => typed.expr_ty(db, id),
-        };
-        check(ty, id.span(body).into(), "a value expression");
+        check(value_ty(id), id.span(body).into(), "a value expression");
         if let Some(call) = typed.callable_expr(id)
             && let CallableDef::Func(func) = call.callable_def
         {
@@ -2395,6 +2398,47 @@ pub(crate) fn check_const_drops<'db>(
 mod tests {
     use super::*;
     use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    fn native_target_diags(source: &str) -> String {
+        use common::InputDb;
+        use salsa::Setter;
+
+        let mut db = HirAnalysisTestDb::default();
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Native);
+        let file = db.new_stand_alone("closure_effects.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let diags = collect_semantic_access_diagnostic_vouchers(&db, module);
+        crate::test_db::format_diagnostics(&db, &diags)
+    }
+
+    #[test]
+    fn target_closure_ordinary_effect_does_not_alias_outer_host() {
+        let diags = native_target_diags(
+            "use std::native::Host\nfn helper() uses (h: Host, n: u32) { let f = || n }",
+        );
+        assert!(diags.is_empty(), "{diags}");
+    }
+
+    #[test]
+    fn target_closure_unkeyed_provider_uses_its_own_effect_row() {
+        let diags = native_target_diags(
+            "use std::native::Host\nfn helper() uses (h: Host, n: u32) { let f = || with (n) { 1u32 } }",
+        );
+        assert!(diags.is_empty(), "{diags}");
+    }
+
+    #[test]
+    fn target_closure_host_cannot_be_used_as_a_value() {
+        let diags = native_target_diags(
+            "use std::native::Host\nfn helper() uses (n: u32, h: Host) { let f = || h }",
+        );
+        assert!(
+            diags.contains("error[3-0101]") && diags.contains("a value expression"),
+            "{diags}"
+        );
+    }
 
     #[test]
     fn cold_executable_flow_for_recursive_projection() {
