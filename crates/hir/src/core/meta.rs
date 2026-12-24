@@ -2303,6 +2303,25 @@ fn instantiate_provider_args<'db>(
         .collect()
 }
 
+fn checked_provider_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: crate::hir_def::TypeId<'db>,
+    scope: ScopeId<'db>,
+    span: crate::span::types::LazyTySpan<'db>,
+    assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+) -> Result<TyId<'db>, String> {
+    use crate::analysis::ty::{const_ty::ConstBodyLowering, ty_error, ty_lower::lower_hir_ty};
+    let errors =
+        ty_error::check_written_ty(db, scope, ty, span, assumptions, ConstBodyLowering::Eager);
+    if ty_error::has_non_visibility_written_ty_error(&errors) {
+        return Err("invalid generation provider type".into());
+    }
+    if !errors.is_empty() {
+        return Err("generation provider type is not visible from this scope".into());
+    }
+    Ok(lower_hir_ty(db, ty, scope, assumptions))
+}
+
 /// Resolves the `core::derive::Derive<trait Tr>` provider for an authored
 /// `impl ... with (Provider)` request.
 pub fn resolve_derive_provider<'db>(
@@ -2314,7 +2333,6 @@ pub fn resolve_derive_provider<'db>(
         trait_lower::lower_trait_ref,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
         ty_def::{FamilyCon, TyBase, TyData, TyId},
-        ty_lower::lower_hir_ty,
     };
 
     let Some(provider_hir_ty) = impl_trait.derive_provider(db) else {
@@ -2329,7 +2347,13 @@ pub fn resolve_derive_provider<'db>(
         *crate::analysis::ty::trait_resolution::constraint::collect_constraints(db, param_owner)
             .skip_binder();
 
-    let provider_ty = lower_hir_ty(db, provider_hir_ty, scope, assumptions);
+    let provider_ty = checked_provider_ty(
+        db,
+        provider_hir_ty,
+        scope,
+        impl_trait.span().derive_provider().provider(),
+        assumptions,
+    )?;
     if provider_ty.has_invalid(db) {
         return Err("could not resolve derive provider type".into());
     }
@@ -2441,7 +2465,6 @@ pub fn resolve_module_provider<'db>(
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
         },
-        ty_lower::lower_hir_ty,
     };
 
     let Some(provider_hir_ty) = mod_.generate_provider_ty(db) else {
@@ -2449,7 +2472,13 @@ pub fn resolve_module_provider<'db>(
     };
     let parent_scope = mod_.scope().parent(db).unwrap_or_else(|| mod_.scope());
     let assumptions = PredicateListId::empty_list(db);
-    let provider_ty = lower_hir_ty(db, provider_hir_ty, parent_scope, assumptions);
+    let provider_ty = checked_provider_ty(
+        db,
+        provider_hir_ty,
+        parent_scope,
+        mod_.span().generate_provider().provider(),
+        assumptions,
+    )?;
     if provider_ty.has_invalid(db) {
         return Err("could not resolve module generator provider type".into());
     }

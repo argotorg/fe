@@ -989,9 +989,21 @@ impl<'db> FileLowerCtxt<'db> {
                 match item.kind() {
                     Some(ast::ItemKind::Func(f)) => func = Some(f),
                     Some(ast::ItemKind::TypeAlias(alias)) => {
+                        super::item::validate_assoc_item_attrs(
+                            ctxt,
+                            alias.attr_list(),
+                            "type",
+                            alias.alias().map(|n| n.text().to_string()),
+                        );
                         ty = AssocTyDef::lower_quoted(ctxt, alias)
                     }
                     Some(ast::ItemKind::Const(c)) => {
+                        super::item::validate_assoc_item_attrs(
+                            ctxt,
+                            c.attr_list(),
+                            "const",
+                            c.name().map(|n| n.text().to_string()),
+                        );
                         constant = Some(AssocConstDef::lower_quoted(ctxt, c))
                     }
                     _ => ctxt.report_generation_error("item is not an associated member"),
@@ -999,9 +1011,31 @@ impl<'db> FileLowerCtxt<'db> {
             } else if let Some(member) = ast::TraitItem::cast(child) {
                 match member.kind() {
                     ast::TraitItemKind::Func(f) => func = Some(f),
-                    ast::TraitItemKind::Type(t) => ty = Some(AssocTyDef::lower_ast(ctxt, t)),
-                    ast::TraitItemKind::Shape(t) => ty = Some(AssocTyDef::lower_shape_ast(ctxt, t)),
+                    ast::TraitItemKind::Type(t) => {
+                        super::item::validate_assoc_item_attrs(
+                            ctxt,
+                            t.attr_list(),
+                            "type",
+                            t.name().map(|n| n.text().to_string()),
+                        );
+                        ty = Some(AssocTyDef::lower_ast(ctxt, t))
+                    }
+                    ast::TraitItemKind::Shape(t) => {
+                        super::item::validate_assoc_item_attrs(
+                            ctxt,
+                            t.attr_list(),
+                            "shape",
+                            t.name().map(|n| n.text().to_string()),
+                        );
+                        ty = Some(AssocTyDef::lower_shape_ast(ctxt, t))
+                    }
                     ast::TraitItemKind::Const(c) => {
+                        super::item::validate_assoc_item_attrs(
+                            ctxt,
+                            c.attr_list(),
+                            "const",
+                            c.name().map(|n| n.text().to_string()),
+                        );
                         constant = Some(AssocConstDef::lower_ast(ctxt, c))
                     }
                     ast::TraitItemKind::Uses(r) => row = Some(AssocRow::lower_ast(ctxt, r)),
@@ -1011,6 +1045,12 @@ impl<'db> FileLowerCtxt<'db> {
             }
             if let Some(f) = func {
                 let sig = f.sig();
+                super::item::validate_func_attrs(
+                    ctxt,
+                    f.attr_list(),
+                    super::item::FuncKind::Associated,
+                    sig.name().map(|n| n.text().to_string()),
+                );
                 let Some(name) =
                     super::item::lower_declared_name(ctxt, sig.name(), sig.name_hole()).to_opt()
                 else {

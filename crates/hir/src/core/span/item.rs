@@ -65,6 +65,7 @@ define_lazy_span_node!(
         (unsafe_kw, unsafe_kw),
     }
     @node {
+        (generate_provider, generate_provider, LazyWithProviderSpan),
         (attributes, attr_list, LazyAttrListSpan),
     }
 );
@@ -591,6 +592,7 @@ define_lazy_span_node!(
     LazyImplTraitSpan,
     ast::ImplTrait,
     @node {
+        (derive_provider, derive_provider, LazyWithProviderSpan),
         (attributes, attr_list, LazyAttrListSpan),
         (generic_params, generic_params, LazyGenericParamListSpan),
         (where_clause, where_clause, LazyWhereClauseSpan),
@@ -1164,3 +1166,11 @@ pub contract Counter {
         }
     }
 }
+
+define_lazy_span_node!(
+    LazyWithProviderSpan,
+    ast::WithProvider,
+    @node {
+        (provider, provider, LazyTySpan),
+    }
+);

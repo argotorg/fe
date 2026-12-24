@@ -1028,3 +1028,41 @@ fn quote_regression_derived_private_parameter_names() {
     let diags = db.run_on_top_mod(db.top_mod(file));
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
 }
+
+fn check_private_provider(source: &str) {
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///private_provider.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_owned()));
+    let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+    assert!(errors.contains("not visible"), "{errors}");
+}
+
+#[test]
+fn quote_regression_private_derive_provider() {
+    check_private_provider(&VALID_V1.replace("pub struct FortyTwo", "mod inner {\nuse super::Answer\nuse core::derive::Derive\nuse core::meta::{Code, Item}\nuse core::reflect::Reflect\nstruct FortyTwo").replace("pub struct S", "}\npub struct S").replace("with (FortyTwo)", "with (inner::FortyTwo)"));
+}
+
+#[test]
+fn quote_regression_private_module_provider() {
+    check_private_provider(
+        r#"
+mod inner {
+    use core::meta::{Code, Generate, Item}
+    use core::reflect::Reflect
+    struct G {}
+    impl Generate for G {
+        fn generate() -> Code<Item> uses (Reflect) {
+            quote { pub struct X {} }
+        }
+    }
+}
+pub mod generated with (inner::G)
+"#,
+    );
+}
+
+#[test]
+fn quote_regression_derived_member_attrs() {
+    let errors = derive_fragment_errors("quote { #[cfg(test)]\n fn answer(self) -> u256 { 42 } }");
+    assert!(errors.contains("cfg"), "{errors}");
+}

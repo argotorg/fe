@@ -389,7 +389,7 @@ fn validate_unsupported_item_attrs<'db>(
 
 /// Validates the attributes of an associated const, type, shape or `uses`
 /// row, which `cfg` doesn't apply to.
-fn validate_assoc_item_attrs<'db>(
+pub(super) fn validate_assoc_item_attrs<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
     kind: &'static str,
