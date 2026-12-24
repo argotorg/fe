@@ -193,7 +193,11 @@ impl<'db> TyChecker<'db> {
                 prop
             };
             let pat_ty = self.scrutinee_pat_ty(*expr, prop.ty, &[*pat]);
-            self.check_pat(*pat, pat_ty);
+            if else_.is_some() {
+                self.check_refutable_pat(*pat, pat_ty);
+            } else {
+                self.check_pat(*pat, pat_ty);
+            }
             if let Some((site, idx)) = param {
                 self.check_param_bindings(*pat, site, idx);
             }

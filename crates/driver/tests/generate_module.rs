@@ -5483,3 +5483,52 @@ fn implements_pending_method_pattern_imports() {
     );
     assert!(errors.contains("19-0000"), "{errors}");
 }
+
+#[test]
+fn implements_pending_method_pattern_imports_let_else() {
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+pub struct Maker {}
+impl Generate for Maker {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const VALUE: usize = 1 }
+    }
+}
+pub mod generated with (Maker)
+use generated::*
+const fn length() -> usize {
+    let VALUE: usize = 0 else { return 2 }
+    1
+}
+pub trait Mark {}
+impl Mark for [u8; length()] {}
+"#;
+    let probe = r#"
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>([u8; 2])
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///let_else.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url.clone(), Some(format!("{source}{probe}")));
+    let ingot = file.containing_ingot(&db).unwrap();
+    let errors = ingot_generation_diagnostics(&db, ingot);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].frozen.is_pending_dependency, "{errors:?}");
+
+    let closed = format!("{source}\nfn check<T: Mark>() {{}}\nfn verify() {{ check<[u8; 2]>() }}");
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(&mut db, url, Some(closed));
+    let ingot = file.containing_ingot(&db).unwrap();
+    let view = hir::hir_def::IngotView::new(&db, ingot, common::ingot::Stage::ClosedInterface);
+    let diags = db.run_on_top_mod(view.root_mod_at(&db));
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+}
