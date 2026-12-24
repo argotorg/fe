@@ -2866,3 +2866,54 @@ fn quote_regression_spliced_pattern_marker() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_abi_field_spreads() {
+    let source = r#"
+use core::meta::*
+use core::reflect::Reflect
+pub struct Api {}
+impl Generate for Api {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let data: Code<Fields> = quote fields { amount: u256 }
+        let topics: Code<Fields> = quote fields {
+            #[indexed]
+            id: u256,
+            ${..data}
+        }
+        quote {
+            #[event]
+            pub struct Paid { ${..topics}, tail: u8 }
+            #[error]
+            pub struct Failed { head: u8, ${..data} }
+        }
+    }
+}
+pub mod api with (Api)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///generated_abi.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
+    let diagnostics = file_gen_diags(&db, file);
+    assert!(
+        diagnostics.is_empty(),
+        "{}",
+        db.format_complete_diagnostics(&diagnostics)
+    );
+    let module = db.top_mod(file);
+    let fields = |name: &str| {
+        let item = module
+            .all_structs(&db)
+            .iter()
+            .find(|s| s.name(&db).to_opt().unwrap().data(&db) == name)
+            .unwrap();
+        hir::hir_def::FieldParent::Struct(*item)
+            .fields(&db)
+            .map(|field| field.name(&db).unwrap().data(&db).as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (fields("Paid"), fields("Failed")),
+        (vec!["id", "amount", "tail"], vec!["head", "amount"])
+    );
+}

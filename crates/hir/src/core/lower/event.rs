@@ -189,82 +189,87 @@ fn parse_event_fields<'db>(
         };
     };
 
-    for field in fields {
-        validate_attr_rules(
-            ctxt,
-            field.attr_list(),
-            AttrTarget::new(
-                "event field",
-                field.name().map(|name| name.text().to_string()),
-            ),
-            &[AttrRule::supported(
-                "indexed",
-                AttrForm::Bare,
-                "`#[indexed]`",
-            )],
-        );
-        super::item::report_unsupported_field_mut(ctxt, &field, "event field");
-        let indexed_attrs = named_attr_specs(field.attr_list(), "indexed");
-        let attrs = lower_attrs_without_named(ctxt, field.attr_list(), "indexed");
-        let indexed_range = indexed_attrs.first().map(|attr| attr.range);
-        let is_indexed = indexed_range.is_some();
-        if is_indexed {
-            indexed_count += 1;
-            if let Some(r) = indexed_range {
-                indexed_ranges.push(r);
+    ctxt.visit_declarations(
+        fields.syntax(),
+        common::generation::FrozenCodeKind::Fields,
+        parser::SyntaxKind::RecordFieldDefList,
+        &mut |ctxt, field: ast::RecordFieldDef| {
+            validate_attr_rules(
+                ctxt,
+                field.attr_list(),
+                AttrTarget::new(
+                    "event field",
+                    field.name().map(|name| name.text().to_string()),
+                ),
+                &[AttrRule::supported(
+                    "indexed",
+                    AttrForm::Bare,
+                    "`#[indexed]`",
+                )],
+            );
+            super::item::report_unsupported_field_mut(ctxt, &field, "event field");
+            let indexed_attrs = named_attr_specs(field.attr_list(), "indexed");
+            let attrs = lower_attrs_without_named(ctxt, field.attr_list(), "indexed");
+            let indexed_range = indexed_attrs.first().map(|attr| attr.range);
+            let is_indexed = indexed_range.is_some();
+            if is_indexed {
+                indexed_count += 1;
+                if let Some(r) = indexed_range {
+                    indexed_ranges.push(r);
+                }
             }
-        }
-        if indexed_attrs.iter().any(|attr| !attr.is_bare()) || indexed_attrs.len() > 1 {
-            is_valid = false;
-        }
+            if indexed_attrs.iter().any(|attr| !attr.is_bare()) || indexed_attrs.len() > 1 {
+                is_valid = false;
+            }
 
-        let name_tok = field.name();
-        let name_ident = IdentId::lower_token_partial(ctxt, name_tok.clone());
+            let name_tok = field.name();
+            let name_ident = IdentId::lower_token_partial(ctxt, name_tok.clone());
 
-        let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
+            let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
 
-        let vis = super::lower_field_visibility(&field);
+            let vis = super::lower_field_visibility(&field);
 
-        hir_fields.push(FieldDef::new(
-            attrs, name_ident, ty_ref, vis, is_indexed, false,
-        ));
+            hir_fields.push(FieldDef::new(
+                attrs, name_ident, ty_ref, vis, is_indexed, false,
+            ));
 
-        let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
-            is_valid = false;
-            continue;
-        };
+            let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
+                is_valid = false;
+                return;
+            };
 
-        // Extract the type path. We need it to generate `FieldType::SOL_TYPE`
-        // in the TOPIC0 computation. Non-path types (tuples, etc.) are not
-        // supported as event fields.
-        let TypeKind::Path(Partial::Present(_)) = ty.data(db) else {
-            ctxt.report(AbiFieldDiagnostic {
-                kind: if matches!(ty.data(db), TypeKind::Array(..)) {
-                    AbiFieldDiagnosticKind::UnsupportedArray
-                } else {
-                    AbiFieldDiagnosticKind::Unsupported
-                },
-                context: AbiFieldContext::Event,
-                ty: ty.pretty_print(db),
-                file,
-                primary_range: field
-                    .ty()
-                    .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
-                struct_name: struct_name.map(|s| s.to_string()),
-                field_name: name_tok.map(|n| n.text().to_string()),
-            });
-            is_valid = false;
-            continue;
-        };
+            // Extract the type path. We need it to generate `FieldType::SOL_TYPE`
+            // in the TOPIC0 computation. Non-path types (tuples, etc.) are not
+            // supported as event fields.
+            let TypeKind::Path(Partial::Present(_)) = ty.data(db) else {
+                ctxt.report(AbiFieldDiagnostic {
+                    kind: if matches!(ty.data(db), TypeKind::Array(..)) {
+                        AbiFieldDiagnosticKind::UnsupportedArray
+                    } else {
+                        AbiFieldDiagnosticKind::Unsupported
+                    },
+                    context: AbiFieldContext::Event,
+                    ty: ty.pretty_print(db),
+                    file,
+                    primary_range: field
+                        .ty()
+                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                    struct_name: struct_name.map(|s| s.to_string()),
+                    field_name: name_tok.map(|n| n.text().to_string()),
+                });
+                is_valid = false;
+                return;
+            };
 
-        ordered_field_types.push(ty);
+            ordered_field_types.push(ty);
 
-        if is_indexed {
-            indexed_fields.push((name_ident, ty));
-        } else {
-            data_fields.push((name_ident, ty));
-        }
-    }
+            if is_indexed {
+                indexed_fields.push((name_ident, ty));
+            } else {
+                data_fields.push((name_ident, ty));
+            }
+        },
+    );
 
     if indexed_count > 3 {
         let primary_range = indexed_ranges
