@@ -926,6 +926,14 @@ fn check_hir_ty_pending_inner<'db>(
     }
 }
 
+pub(crate) fn body_depends_on_pending_module<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    owner: BodyOwner<'db>,
+) -> bool {
+    check_body_paths_pending(db, body, Some(owner), &mut CheckCx::default()).is_some()
+}
+
 fn check_body_paths_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
@@ -1145,7 +1153,7 @@ fn written_head<'db>(
 /// Use the solver's own freshening and unification when the header is
 /// resolved, preserving repeated binders and concrete const arguments.
 /// For incomplete headers only compare known rigid constructors.
-fn disjoint_goal<'db>(
+pub(crate) fn disjoint_goal<'db>(
     db: &'db dyn HirAnalysisDb,
     goal: TraitInstId<'db>,
     it: ImplTrait<'db>,

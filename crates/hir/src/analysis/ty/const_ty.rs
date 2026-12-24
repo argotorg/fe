@@ -205,6 +205,24 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
+    /// Preserve bare paths before application folds them to their value.
+    pub(crate) fn record_const_use(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        expr: ConstExpr<'db>,
+        expected: TyId<'db>,
+    ) {
+        if self.const_bodies == ConstBodyLowering::Deferred {
+            self.record_const_dependencies(|terms| {
+                let term = ConstTyId::new(
+                    db,
+                    ConstTyData::Abstract(ConstExprId::new(db, expr), expected),
+                );
+                terms.push(TyId::const_ty(db, term));
+            });
+        }
+    }
+
     pub(crate) fn record_const_operand(
         &self,
         db: &'db dyn HirAnalysisDb,
@@ -2870,8 +2888,16 @@ fn walk_const_body_refs<'db>(
         } else if !visited_bodies.insert(body) {
             continue;
         }
-        let typed_body = &infer_body(db, owner).1;
+        let (diagnostics, typed_body) = infer_body(db, owner);
         if let Some(trace) = trace.as_deref_mut() {
+            if trace.checking_header
+                && (!super::ty_check::diags_allow_evaluation(db, diagnostics)
+                    || typed_body.result_ty().has_invalid(db)
+                    || crate::core::meta_pending::body_depends_on_pending_module(db, body, owner))
+            {
+                trace.unresolved = Some("a constant body");
+                return false;
+            }
             let cx = TraitSolveCx::new(db, body.scope()).with_assumptions(typed_body.assumptions());
             let mut accessed = IndexSet::new();
             let Ok(inputs) = crate::core::meta_pending::BodyTypeInputs::collect(
@@ -3097,6 +3123,34 @@ fn collect_type_constants<'db>(
         }
         fn visit_ty(&mut self, ty: TyId<'db>) {
             if self.seen.insert(ty) {
+                let db = self.db;
+                if let TyData::TypeEval(eval) = ty.data(db)
+                    && let super::ty_def::TypeEvalData::Expr { body, capture } = eval.data(db)
+                {
+                    let expected = TyId::type_of_kind(db, eval.kind(db).clone());
+                    self.frontier.push((
+                        BodyOwner::AnonConstBody {
+                            body: *body,
+                            expected,
+                        },
+                        capture.clone(),
+                        self.depth,
+                    ));
+                    if self.trace.checking_header
+                        && !ty.has_param(db)
+                        && super::normalize::eval_type_eval(
+                            db,
+                            *eval,
+                            body.scope(),
+                            const_body_assumptions(db, body.scope()),
+                        )
+                        .is_none_or(|result| {
+                            result.has_invalid(db) || matches!(result.data(db), TyData::TypeEval(_))
+                        })
+                    {
+                        self.trace.unresolved = Some("a computed type");
+                    }
+                }
                 super::visitor::walk_ty(self, ty);
             }
         }
@@ -3109,6 +3163,15 @@ fn collect_type_constants<'db>(
                     capture,
                     ..
                 } => {
+                    if self.trace.checking_header
+                        && !TyId::const_ty(db, *term).has_param(db)
+                        && !matches!(
+                            term.evaluate(db, Some(*expected)).data(db),
+                            ConstTyData::Value(_)
+                        )
+                    {
+                        self.trace.unresolved = Some("constant evaluation");
+                    }
                     self.frontier.push((
                         BodyOwner::AnonConstBody {
                             body: *body,
@@ -3119,9 +3182,27 @@ fn collect_type_constants<'db>(
                     ));
                 }
                 ConstTyData::Abstract(expr, _) => {
-                    if let ConstExpr::TraitConst(assoc) = expr.data(db) {
-                        record_assoc_selection(db, *assoc, self.trace);
+                    // The selected definition may itself read constants. Follow
+                    // its instantiated body just like a reference inside a helper.
+                    let selected = match expr.data(db) {
+                        ConstExpr::TraitConst(assoc) => {
+                            record_assoc_selection(db, *assoc, self.trace);
+                            const_ty_from_assoc_const_use(db, *assoc)
+                        }
+                        ConstExpr::InherentConst(use_) => {
+                            const_ty_from_inherent_const_use(db, *use_)
+                        }
+                        _ => return super::visitor::walk_const_ty(self, term),
+                    };
+                    if let Some(value) = selected {
+                        self.visit_ty(TyId::const_ty(db, value));
+                    } else if self.trace.checking_header && !TyId::const_ty(db, *term).has_param(db)
+                    {
+                        self.trace.unresolved = Some("constant selection");
                     }
+                }
+                ConstTyData::Invalid(_) if self.trace.checking_header => {
+                    self.trace.unresolved = Some("a constant argument");
                 }
                 _ => {}
             }

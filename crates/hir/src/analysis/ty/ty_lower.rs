@@ -1036,18 +1036,11 @@ fn lower_non_type_path_resolution<'db>(
                 .map(|b| b.instantiate(db, inst.args(db)))
             {
                 let assoc = AssocConstUse::new(scope, assumptions, inst, name);
-                // A bare path has no anonymous body. Retain the original use
-                // before evaluation or type application can replace it with a value.
-                if lowering_cx.const_bodies() == ConstBodyLowering::Deferred {
-                    lowering_cx.record_const_dependencies(|terms| {
-                        let term = super::const_ty::abstract_const_ty_from_assoc_const_use(
-                            db,
-                            assoc,
-                            expected_ty,
-                        );
-                        terms.push(TyId::const_ty(db, term));
-                    });
-                }
+                lowering_cx.record_const_use(
+                    db,
+                    super::const_expr::ConstExpr::TraitConst(assoc),
+                    expected_ty,
+                );
                 if let Some(const_ty) = super::const_ty::const_ty_or_abstract_from_assoc_const_use(
                     db,
                     assoc,
@@ -1066,6 +1059,11 @@ fn lower_non_type_path_resolution<'db>(
                 super::const_ty::inherent_const_expected_ty(db, impl_, recv_ty, name)
             {
                 let use_ = InherentConstUse::new(scope, assumptions, impl_, recv_ty, name);
+                lowering_cx.record_const_use(
+                    db,
+                    super::const_expr::ConstExpr::InherentConst(use_),
+                    expected_ty,
+                );
                 if let Some(const_ty) =
                     super::const_ty::const_ty_or_abstract_from_inherent_const_use(
                         db,

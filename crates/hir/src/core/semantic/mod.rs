@@ -4880,14 +4880,23 @@ impl<'db> ImplTrait<'db> {
     ) -> NormalizationTrace<'db> {
         use crate::analysis::ty::trait_resolution::header_ty_may_unify;
         let mut trace = NormalizationTrace::default();
+        trace.checking_header = true;
         let (Some(hir_ty), Some(trait_ref)) =
             (self.type_ref(db).to_opt(), self.trait_ref(db).to_opt())
         else {
+            if !goal.is_some_and(|goal| crate::core::meta_pending::disjoint_goal(db, goal, self)) {
+                trace.unresolved = Some("impl header");
+            }
             return trace;
         };
-        let assumptions = collect_candidate_constraints(db, self.into()).instantiate_identity();
         let scope = self.scope();
         let lowering = LoweringContext::deferred().recording_const_dependencies();
+        let (assumptions, complete) =
+            crate::analysis::ty::trait_resolution::constraint::trace_impl_constraints(
+                db,
+                self.into(),
+                &lowering,
+            );
         let ty = lower_hir_ty_with_minter(db, hir_ty, scope, assumptions, &lowering);
         let Ok(header) = crate::analysis::ty::trait_lower::lower_trait_ref_with_minter(
             db,
@@ -4898,6 +4907,9 @@ impl<'db> ImplTrait<'db> {
             None,
             &lowering,
         ) else {
+            if !goal.is_some_and(|goal| crate::core::meta_pending::disjoint_goal(db, goal, self)) {
+                trace.unresolved = Some("impl header");
+            }
             return trace;
         };
 
@@ -4933,6 +4945,17 @@ impl<'db> ImplTrait<'db> {
                     return trace;
                 }
             }
+        }
+        // A predicate can be missing on an unrelated header (for instance
+        // one with a different fixed array length). Apply the same exclusion
+        // as pending-module discovery before reporting incomplete lowering.
+        if (!complete || header.args(db).iter().any(|ty| ty.has_invalid(db)))
+            && goal.is_some_and(|goal| crate::core::meta_pending::disjoint_goal(db, goal, self))
+        {
+            return trace;
+        }
+        if !complete || header.args(db).iter().any(|ty| ty.has_invalid(db)) {
+            trace.unresolved = Some("impl constraint or argument");
         }
         for term in lowering.take_const_dependencies() {
             let term = Binder::bind(self.into(), term).instantiate(db, &args);

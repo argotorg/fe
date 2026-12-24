@@ -6356,6 +6356,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> Result<(), CtfeError<'db>> {
         trace.finish_sources(self.db);
+        if let Some(reason) = trace.unresolved {
+            return Err(CtfeError::PendingDependency {
+                origin,
+                message: format!(
+                    "cannot decide reflection while {reason} is pending or unresolved"
+                ),
+            });
+        }
         if trace.incomplete || trace.const_work > self.config.step_limit.saturating_sub(self.steps)
         {
             return Err(CtfeError::StepLimitExceeded { origin });

@@ -219,7 +219,7 @@ pub(crate) fn collect_func_decl_constraint_pairs<'db>(
         _ => return decl_constraint_pairs(db, hir_func.into()).clone(),
     };
 
-    collect_decl_constraint_pairs_impl(db, hir_func.into(), parent_pairs, ConstBodyLowering::Eager)
+    collect_decl_constraint_pairs_impl(db, hir_func.into(), parent_pairs, &LoweringContext::new()).0
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=collect_func_def_constraints_cycle_initial)]
@@ -300,7 +300,7 @@ pub(crate) fn decl_constraint_pairs<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
 ) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
-    collect_decl_constraint_pairs_impl(db, owner, &[], ConstBodyLowering::Eager)
+    collect_decl_constraint_pairs_impl(db, owner, &[], &LoweringContext::new()).0
 }
 
 #[salsa::tracked(cycle_initial=decl_constraint_pairs_cycle_initial)]
@@ -315,7 +315,7 @@ fn candidate_decl_constraint_pairs<'db>(
     let initial = parent
         .map(|parent| candidate_decl_constraint_pairs(db, parent).as_slice())
         .unwrap_or_default();
-    collect_decl_constraint_pairs_impl(db, owner, initial, ConstBodyLowering::Deferred)
+    collect_decl_constraint_pairs_impl(db, owner, initial, &LoweringContext::deferred()).0
 }
 
 fn decl_constraint_pairs_cycle_initial<'db>(
@@ -330,8 +330,8 @@ fn collect_decl_constraint_pairs_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     initial: &[(TraitInstId<'db>, PredicateSource<'db>)],
-    const_bodies: ConstBodyLowering,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+    lowering_cx: &LoweringContext<'db>,
+) -> (Vec<(TraitInstId<'db>, PredicateSource<'db>)>, bool) {
     let mut deferred: Vec<Deferred<'db>> = Vec::new();
     let owner_scope = owner.scope();
 
@@ -410,7 +410,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
 
         let before = deferred.len();
         deferred.retain(
-            |p| match try_resolve_type_bound(db, p, assumptions, const_bodies) {
+            |p| match try_resolve_type_bound(db, p, assumptions, lowering_cx) {
                 Some(inst) => {
                     all_predicates.entry(inst).or_insert(p.source);
                     false
@@ -438,7 +438,24 @@ fn collect_decl_constraint_pairs_impl<'db>(
             .entry(inst.fold_with(db, &mut rebase))
             .or_insert(source);
     }
-    rebased.into_iter().collect()
+    (rebased.into_iter().collect(), deferred.is_empty())
+}
+
+/// Re-run the same fixed point with the header recorder attached. Cached
+/// predicates alone no longer contain uses folded to concrete values.
+pub(crate) fn trace_impl_constraints<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    lowering: &LoweringContext<'db>,
+) -> (PredicateListId<'db>, bool) {
+    let (pairs, complete) = collect_decl_constraint_pairs_impl(db, owner, &[], lowering);
+    (
+        PredicateListId::new(
+            db,
+            pairs.into_iter().map(|(inst, _)| inst).collect::<Vec<_>>(),
+        ),
+        complete,
+    )
 }
 
 fn collect_constraints_cycle_initial<'db>(
@@ -759,15 +776,14 @@ fn try_resolve_type_bound<'db>(
     db: &'db dyn HirAnalysisDb,
     deferred: &Deferred<'db>,
     assumptions: PredicateListId<'db>,
-    const_bodies: ConstBodyLowering,
+    lowering_cx: &LoweringContext<'db>,
 ) -> Option<TraitInstId<'db>> {
     let ty = match deferred.bound_ty {
         Either::Left(hir_ty) => {
-            let ty = match const_bodies {
+            let ty = match lowering_cx.const_bodies() {
                 ConstBodyLowering::Eager => lower_hir_ty(db, hir_ty, deferred.scope, assumptions),
                 ConstBodyLowering::Deferred => {
-                    let lowering_cx = LoweringContext::deferred();
-                    lower_hir_ty_with_minter(db, hir_ty, deferred.scope, assumptions, &lowering_cx)
+                    lower_hir_ty_with_minter(db, hir_ty, deferred.scope, assumptions, lowering_cx)
                 }
             };
             if ty.has_invalid(db) {
@@ -778,7 +794,7 @@ fn try_resolve_type_bound<'db>(
         Either::Right(ty) => ty,
     };
 
-    match const_bodies {
+    match lowering_cx.const_bodies() {
         ConstBodyLowering::Eager => lower_trait_ref(
             db,
             ty,
@@ -787,18 +803,15 @@ fn try_resolve_type_bound<'db>(
             assumptions,
             None,
         ),
-        ConstBodyLowering::Deferred => {
-            let lowering_cx = LoweringContext::deferred();
-            lower_trait_ref_with_minter(
-                db,
-                ty,
-                deferred.trait_ref,
-                deferred.scope,
-                assumptions,
-                None,
-                &lowering_cx,
-            )
-        }
+        ConstBodyLowering::Deferred => lower_trait_ref_with_minter(
+            db,
+            ty,
+            deferred.trait_ref,
+            deferred.scope,
+            assumptions,
+            None,
+            lowering_cx,
+        ),
     }
     .ok()
     .map(|inst| inst.with_mode(db, deferred.mode))

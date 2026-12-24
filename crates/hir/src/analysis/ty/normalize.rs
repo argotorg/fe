@@ -53,6 +53,8 @@ pub(crate) struct NormalizationWitness<'db> {
 #[derive(Default)]
 pub(crate) struct NormalizationTrace<'db> {
     projected_sources: Vec<(ImplTrait<'db>, TraitInstId<'db>, IdentId<'db>)>,
+    pub checking_header: bool,
+    pub unresolved: Option<&'static str>,
     pub const_work: usize,
     pub incomplete: bool,
     pub goals: Vec<super::trait_resolution::SolverGoal<'db>>,

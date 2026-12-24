@@ -4643,3 +4643,86 @@ impl Mark for [u8; length<Target>()] {}"#,
         .replace("Mark>(bool)", "Mark>([u8; 1])");
     assert_pending_header(&source);
 }
+
+#[test]
+fn implements_trace_computed_header() {
+    let source = assoc_const_query()
+        .replace("impl Mark for [u8; <Target as HasItem>::N]", "type Chosen = if <Target as HasItem>::N == 1 { u256 } else { bool }\nimpl Mark for Chosen")
+        .replace("Mark>([u8; 1])", "Mark>(bool)");
+    assert_pending_header(&source);
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_trace_predicate_header() {
+    let source = assoc_const_query()
+        .replace("impl Mark for [u8; <Target as HasItem>::N]", "pub struct Slot<const N: usize> {}\npub trait Supported {}\nimpl Supported for Slot<1> {}\nimpl Mark for Target where Slot<Target::N>: Supported")
+        .replace("Mark>([u8; 1])", "Mark>(Target)");
+    assert_pending_header(&source);
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_trace_generated_header() {
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+pub trait Mark {}
+const fn length() -> usize { generated::N }
+impl Mark for [u8; length()] {}
+pub struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const N: usize = 2 }
+    }
+}
+pub mod generated with (Values)
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>([u8; 2])
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#;
+    let errors = header_diagnostics(source);
+    assert!(errors.contains("pending"), "{errors}");
+    let indirect = source.replace(
+        "const fn length() -> usize { generated::N }",
+        "const SIZE: usize = generated::N\nconst fn length() -> usize { SIZE }",
+    );
+    let errors = header_diagnostics(&indirect);
+    assert!(errors.contains("pending"), "{errors}");
+    let errors = header_diagnostics(&indirect.replace("generated::N", "2"));
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_trace_indirect_bare_header() {
+    for definition in [
+        "pub trait Outer { const N: usize }\nimpl Outer for Holder { const N: usize = <Target as HasItem>::N }",
+        "impl Holder { pub const N: usize = <Target as HasItem>::N }",
+    ] {
+        let source = assoc_const_query()
+            .replace("impl Mark for [u8; <Target as HasItem>::N]", &format!("pub struct Holder {{}}\n{definition}\npub struct Slot<const N: usize> {{}}\nimpl Mark for Slot<Holder::N>"))
+            .replace("Mark>([u8; 1])", "Mark>(Slot<2>)");
+        assert_pending_header(&source);
+        let settled = source.replace(
+            "impl HasItem for Target with (Provider)",
+            "impl HasItem for Target {}",
+        );
+        let errors = header_diagnostics(&settled);
+        assert!(errors.is_empty(), "{errors}");
+    }
+}
