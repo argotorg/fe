@@ -1182,3 +1182,42 @@ fn quote_regression_const_predicate_signature() {
         }
     }
 }
+
+#[test]
+fn quote_regression_trait_effect_signature() {
+    for key in ["Reader", "Writer"] {
+        let source = VALID_V1
+            .replace(
+                "pub trait Answer",
+                "pub trait Reader {}\npub trait Writer {}\npub trait Answer",
+            )
+            .replace(
+                "fn answer(self) -> u256",
+                "fn answer(self) -> u256 uses (reader: Reader)",
+            )
+            .replace("static_assert(S {}.answer() == 42)", "")
+            .replace(
+                "    fn derive(",
+                &format!(
+                    r#"    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        let _ = subject
+        quote {{ fn answer(self) -> u256 uses (reader: {key}) }}
+    }}
+    fn derive("#
+                ),
+            );
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///effect_signature.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let diags = db.run_on_top_mod(db.top_mod(file));
+        let errors = diags.format_diags(&db);
+        if key == "Reader" {
+            assert!(!diags.has_errors(&db), "{errors}");
+        } else {
+            assert!(
+                errors.contains("incompatible derived signature"),
+                "{errors}"
+            );
+        }
+    }
+}

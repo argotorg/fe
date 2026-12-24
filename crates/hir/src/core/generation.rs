@@ -734,6 +734,15 @@ fn matches_derived_interface<'db>(
         return false;
     };
     let (a, b) = (a.data(db), b.data(db));
+    let same_effect_key = |left, right| {
+        use crate::analysis::ty::effects::{ResolvedEffectKey, resolve_effect_key};
+        let resolve = |key| resolve_effect_key(db, key, func.scope(), func.assumptions(db));
+        let left = resolve(left);
+        matches!(
+            left,
+            ResolvedEffectKey::Type(_) | ResolvedEffectKey::Trait(_) | ResolvedEffectKey::Row(_)
+        ) && left == resolve(right)
+    };
     let (ea, eb) = (
         expected.effects.data(db),
         func.declared_effects(db).data(db),
@@ -758,6 +767,6 @@ fn matches_derived_interface<'db>(
                 && a.key_ty
                     .to_opt()
                     .zip(b.key_ty.to_opt())
-                    .is_some_and(|(a, b)| same_type(a, b))
+                    .is_some_and(|(a, b)| same_effect_key(a, b))
         })
 }
