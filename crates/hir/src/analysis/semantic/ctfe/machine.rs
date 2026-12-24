@@ -6270,9 +6270,47 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             &mut accessed,
             || self.bump(origin),
         )?;
+        use crate::analysis::ty::{
+            subst::substitute_complete,
+            trait_resolution::{
+                ProofEvidence, SolverGoal, TraitSolveCx, TraitSolverQuery, reflected_goal,
+            },
+        };
+        let mut dispatch = ProofEvidence::default();
+        let specialize = |goal| match mapping {
+            Some(map) => substitute_complete(db, goal, map)
+                .map_err(|_| CtfeError::NotConstEvaluable { origin }),
+            None => Ok(goal),
+        };
         for (id, _) in body.exprs(db).iter() {
             // All arms contribute constraints even if evaluation takes only one.
             if let Some(call) = typed.callable_expr(id) {
+                // Evidence omits closed bounds and erases associated equalities.
+                // Replay those goals with the enclosing hook substitution.
+                for goal in call
+                    .applied_bounds(db)
+                    .map_err(|_| CtfeError::NotConstEvaluable { origin })?
+                    .into_iter()
+                    .chain(call.trait_inst())
+                {
+                    if !goal.assoc_type_bindings(db).is_empty() {
+                        let goal = specialize(goal)?;
+                        let (result, proof) =
+                            reflected_goal(db, TraitSolveCx::new(db, scope), goal);
+                        if !matches!(
+                            result,
+                            crate::analysis::ty::trait_resolution::GoalSatisfiability::Satisfied(_)
+                        ) {
+                            return Err(CtfeError::PendingDependency {
+                                origin,
+                                message: "cannot verify associated type binding during generation"
+                                    .into(),
+                            }
+                            .into());
+                        }
+                        dispatch.witnesses.extend_from_slice(&proof.witnesses);
+                    }
+                }
                 proofs.extend(call.evidence());
                 if let Some(bounds) = call.bound_evidence() {
                     proofs.extend(bounds.entries(db).iter().flatten().copied());
@@ -6283,7 +6321,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         // contains no projection. Follow the checker's selected proof DAG.
         use crate::analysis::ty::{evidence::Evidence, trait_def::ImplementorOrigin};
         let mut seen_proofs = rustc_hash::FxHashSet::default();
-        let mut dispatch = crate::analysis::ty::trait_resolution::ProofEvidence::default();
+
         while let Some(proof) = proofs.pop() {
             if !seen_proofs.insert(proof) {
                 continue;
@@ -6291,11 +6329,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             self.bump(origin)?;
             match proof.data(db) {
                 Evidence::Impl {
-                    selected, conds, ..
+                    selected,
+                    instantiated,
+                    conds,
                 } => {
                     if let ImplementorOrigin::Hir(item) = selected.origin(db) {
                         dispatch.witnesses.push(
-                            crate::analysis::ty::trait_resolution::ImplWitness { item, goal: None },
+                            crate::analysis::ty::trait_resolution::ImplWitness {
+                                item,
+                                goal: Some(SolverGoal::Trait(TraitSolverQuery {
+                                    goal: specialize(instantiated.trait_(db))?,
+                                    assumptions,
+                                    require_impl: true,
+                                })),
+                            },
                         );
                     }
                     proofs.extend(conds);

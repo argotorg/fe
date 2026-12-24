@@ -569,6 +569,24 @@ impl<'db> Callable<'db> {
         self.evidence
     }
 
+    /// Proof identities can be shared by goals with different associated
+    /// equalities. Recover the actual goals from the applied signature.
+    pub(crate) fn applied_bounds(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<Vec<TraitInstId<'db>>, crate::analysis::ty::ty_lower::SubstError<'db>> {
+        let CallableDef::Func(func) = self.callable_def else {
+            return Ok(Vec::new());
+        };
+        let mode = BodyOwner::func_at(db, func, self.mode).mode();
+        let subst = CompleteSubst::for_owner(db, func.into(), self.generic_args.clone())?;
+        func_declared_bounds(db, func, mode)
+            .list(db)
+            .iter()
+            .map(|&bound| crate::analysis::ty::subst::substitute_complete(db, bound, &subst))
+            .collect()
+    }
+
     /// Proves, in the checked body's context `solve_cx`, the bounds the
     /// callee's body declares, instantiated for this call, as
     /// `declared_bound_evidence` records them.

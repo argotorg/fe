@@ -4726,3 +4726,23 @@ fn implements_trace_indirect_bare_header() {
         assert!(errors.is_empty(), "{errors}");
     }
 }
+
+#[test]
+fn implements_trace_hook_helper_binding() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            r#"
+pub trait Give { type Item }
+impl Give for Target { type Item = [u8; <Target as HasItem>::N] }
+pub fn helper<T: Give<Item = [u8; 1]>>() -> bool { true }"#,
+        )
+        .replace("implements<trait Mark>([u8; 1])", "helper<Target>()");
+    assert_pending_header(&source);
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+}
