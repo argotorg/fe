@@ -440,8 +440,8 @@ fn admission_failure<'db>(
         // demand, so an expression it invalidates has no upstream report.
         SemanticBodyAdmissionError::BlockedByUpstreamDiagnostics(causes) => instance
             .concrete_layout_diagnostic(db, LayoutDemandBody::Expressions)
-            .map_or_else(
-                || SemanticBodyAdmission::Blocked(BlockedSemanticBody { instance, causes }),
+            .map_or(
+                SemanticBodyAdmission::Blocked(BlockedSemanticBody { instance, causes }),
                 SemanticBodyAdmission::Rejected,
             ),
         SemanticBodyAdmissionError::IncompleteLoweringPlan(causes) => {

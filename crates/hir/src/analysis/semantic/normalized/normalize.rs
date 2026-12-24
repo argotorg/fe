@@ -388,8 +388,8 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         });
         let root = NRootId::new(self.roots.len());
         self.roots.push(NRoot {
-            kind: param.map_or_else(
-                || NRootKind::LocalSlot {
+            kind: param.map_or(
+                NRootKind::LocalSlot {
                     binding: local_data.source,
                 },
                 |param| NRootKind::ParamPlace { param },
