@@ -18,11 +18,9 @@ impl<'db> GenericArgListId<'db> {
                     ctxt.lookup_quote_hole(hole.syntax().text_range())
             {
                 let mut expanded = Vec::new();
-                ctxt.lower_frozen_ty_list(&code, &mut expanded);
+                ctxt.lower_frozen_ty_list_into(&code, &mut expanded);
                 for t in expanded {
-                    args.push(GenericArg::Type(TypeGenericArg {
-                        ty: Partial::Present(t),
-                    }));
+                    args.push(GenericArg::Type(TypeGenericArg { ty: t }));
                 }
                 continue;
             }

@@ -821,50 +821,6 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
-    pub(super) fn lower_frozen_ty_list(&mut self, code: &FrozenCode, out: &mut Vec<TypeId<'db>>) {
-        match code {
-            FrozenCode::Empty { .. } => {}
-            FrozenCode::Concat { parts, .. } => {
-                for part in parts {
-                    self.lower_frozen_ty_list(part, out);
-                }
-            }
-            FrozenCode::BindScoped { binder, body } => {
-                self.enter_scoped_binding(*binder);
-                self.lower_frozen_ty_list(body, out);
-                self.leave_scoped_binding();
-            }
-            FrozenCode::Template {
-                quote_file,
-                quote_range,
-                producer_module,
-                producer_block,
-                holes,
-                captures,
-                ..
-            } => {
-                let Some((quote_expr, frame)) = self.open_quote_template(
-                    quote_file,
-                    *quote_range,
-                    *producer_module,
-                    *producer_block,
-                    holes,
-                    captures,
-                ) else {
-                    return;
-                };
-                self.quote_frames.push(frame);
-                if let Some(ty_list) = quote_expr.type_list() {
-                    for ty in ty_list {
-                        out.push(TypeId::lower_ast(self, ty));
-                    }
-                }
-                self.quote_frames.pop();
-            }
-            _ => {}
-        }
-    }
-
     // A list spread extends its destination scope. Keep the source of free
     // names and holes, but use the destination's lexical binding identities.
     fn push_list_frame(&mut self, mut frame: ActiveQuoteFrame<'db>) {
@@ -1906,57 +1862,28 @@ impl<'db> FileLowerCtxt<'db> {
         code: &FrozenCode,
         out: &mut Vec<Partial<TypeId<'db>>>,
     ) {
-        match code {
-            FrozenCode::Empty { .. } => {}
-            FrozenCode::Concat { parts, .. } => {
-                for part in parts {
-                    self.lower_frozen_ty_list_into(part, out);
-                }
-            }
-            FrozenCode::BindScoped { binder, body } => {
-                self.enter_scoped_binding(*binder);
-                self.lower_frozen_ty_list_into(body, out);
-                self.leave_scoped_binding();
-            }
-            FrozenCode::Template {
-                quote_file,
-                quote_range,
-                producer_module,
-                producer_block,
-                holes,
-                captures,
-                ..
-            } => {
-                let Some((quote_expr, frame)) = self.open_quote_template(
-                    quote_file,
-                    *quote_range,
-                    *producer_module,
-                    *producer_block,
-                    holes,
-                    captures,
-                ) else {
-                    return;
-                };
-                self.quote_frames.push(frame);
-                if let Some(ty_list) = quote_expr.type_list() {
-                    for ty in ty_list {
-                        if let ast::TypeKind::QuoteHole(hole) = ty.kind()
-                            && hole.is_spread()
+        self.visit_templates(code, &mut |ctxt, quote| {
+            let Some(types) = quote.type_list() else {
+                ctxt.report_generation_error("expected a quoted type list");
+                return;
+            };
+            for ty in types {
+                if let ast::TypeKind::QuoteHole(hole) = ty.kind()
+                    && hole.is_spread()
+                {
+                    match ctxt.lookup_quote_hole(hole.syntax().text_range()) {
+                        Some(FrozenHoleValue::Code(nested))
+                            if nested.kind() == FrozenCodeKind::TyList =>
                         {
-                            if let Some(FrozenHoleValue::Code(nested)) =
-                                self.lookup_quote_hole(hole.syntax().text_range())
-                            {
-                                self.lower_frozen_ty_list_into(&nested, out);
-                            }
-                        } else {
-                            out.push(Partial::Present(TypeId::lower_ast(self, ty)));
+                            ctxt.lower_frozen_ty_list_into(&nested, out);
                         }
+                        _ => ctxt.report_generation_error("expected Code<TyList> in type spread"),
                     }
+                } else {
+                    out.push(Partial::Present(TypeId::lower_ast(ctxt, ty)));
                 }
-                self.quote_frames.pop();
             }
-            _ => {}
-        }
+        });
     }
 
     pub(super) fn visit_params(

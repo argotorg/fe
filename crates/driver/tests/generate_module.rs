@@ -2724,3 +2724,17 @@ fn quote_regression_nested_trait_items() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_nested_type_list() {
+    let errors = check_generated(
+        r#"
+        let inner: Code<TyList> = quote type { u8, bool }
+        let outer: Code<TyList> = quote type { ${..inner} }
+        quote { pub struct Pair<A, B> { pub a: A, pub b: B }
+                pub type Result = Pair<${..outer}> }
+    "#,
+        "pub fn test(_ p: generated::Result) -> bool { p.b }",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

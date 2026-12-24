@@ -16,10 +16,10 @@ error[6-0002]: not all trait methods are implemented
    │                ^^^^^^^ missing implementations: dummy
 
 error[8-0000]: type mismatch
-   ┌─ ctfe_derive_errors.fe:53:28
+   ┌─ ctfe_derive_errors.fe:53:46
    │
-53 │                 let _ = ${ _inner }
-   │                            ^^^^^^ expected `Code<Expr>`, but `Code<RecvArms>` is given
+53 │                 let ${_outer.pattern()} = ${ _inner }
+   │                                              ^^^^^^ expected `Code<Expr>`, but `Code<RecvArms>` is given
 
 error[8-0090]: `Derive::derive` evaluation failed: cannot construct or destructure a struct with inaccessible fields
    ┌─ ctfe_derive_errors.fe:35:1
