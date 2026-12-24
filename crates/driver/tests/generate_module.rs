@@ -2657,3 +2657,30 @@ fn quote_regression_tuple_pattern_type() {
     );
     assert!(errors.contains("type mismatch"), "{errors}");
 }
+
+#[test]
+fn quote_regression_sibling_import() {
+    let errors = check_generated(
+        r#"
+        let imports: Code<Item> = quote { pub use super::V as W }
+        append<Item>(imports, quote { pub const RESULT: u256 = self::W })
+    "#,
+        "pub const V: u256 = 7",
+    );
+    assert!(errors.contains("W"), "{errors}");
+}
+
+#[test]
+fn quote_regression_private_method() {
+    let errors = check_generated(
+        r#"
+        quote {
+            pub struct S {}
+            impl S { fn answer(self) -> u256 { 42 } }
+            pub fn test(_ s: S) -> u256 { s.answer() }
+        }
+    "#,
+        "",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

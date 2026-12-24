@@ -4743,8 +4743,8 @@ impl<'db> TyChecker<'db> {
                             producer_cand
                         }
                     }
-                    Err(MethodSelectionError::AmbiguousTraitMethod(_)) => {
-                        // A producer-scope trait ambiguity can only be resolved by an
+                    Err(MethodSelectionError::AmbiguousTraitMethod(_) | MethodSelectionError::InvisibleInherentMethod(_)) => {
+                        // A producer ambiguity or visibility error can only be resolved by an
                         // inherent method declared in the same quotation fragment; a
                         // same-frame trait method does not disambiguate producer traits.
                         if let Some(gms) =

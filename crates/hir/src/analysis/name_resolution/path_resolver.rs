@@ -756,8 +756,7 @@ fn is_blocked_quoted_mod_member<'db>(
     origin: crate::hir_def::QuotedPathOrigin<'db>,
     gen_root: ScopeId<'db>,
 ) -> bool {
-    if res
-        .scope()
+    if binding_scope(res)
         .and_then(|s| s.data(db).quote_frame_id)
         .is_some_and(|fid| fid != origin.frame_id)
     {
@@ -780,16 +779,19 @@ pub(crate) fn name_res_matches_quote_frame<'db>(
     res: &NameRes<'db>,
     frame_id: usize,
 ) -> bool {
+    binding_scope(res).is_some_and(|s| s.data(db).quote_frame_id == Some(frame_id))
+}
+
+fn binding_scope<'db>(res: &NameRes<'db>) -> Option<ScopeId<'db>> {
     use super::name_resolver::NameDerivation;
     // An import introduces a binding in its own fragment, even when the
     // imported declaration comes from an authored module.
-    let binding = match res.derivation.origin() {
+    match res.derivation.origin() {
         NameDerivation::NamedImported(use_) | NameDerivation::GlobImported(use_) => {
             Some(ScopeId::from_item((*use_).into()))
         }
         _ => res.scope(),
-    };
-    binding.is_some_and(|s| s.data(db).quote_frame_id == Some(frame_id))
+    }
 }
 
 fn quote_head_matches_generated_mod<'db>(
