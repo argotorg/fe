@@ -784,6 +784,36 @@ pub(crate) fn name_res_matches_quote_frame<'db>(
     binding_scope(res).is_some_and(|s| s.data(db).quote_frame_id == Some(frame_id))
 }
 
+/// Filter before choosing a domain or diagnosing ambiguity. An import
+/// belongs to the frame of the use statement, not its target.
+pub(crate) fn block_names_in_frame<'db>(
+    db: &'db dyn HirAnalysisDb,
+    bucket: &NameResBucket<'db>,
+    frame: usize,
+) -> NameResBucket<'db> {
+    let visible = |res: &NameRes<'db>| {
+        binding_scope(res)
+            .and_then(|s| s.data(db).quote_frame_id)
+            .is_none_or(|id| id == frame)
+    };
+    let mut filtered = bucket.clone();
+    for (_, result) in &mut filtered.bucket {
+        match result {
+            Ok(res) if !visible(res) => *result = Err(NameResolutionError::NotFound),
+            Err(NameResolutionError::Ambiguous(candidates)) => {
+                candidates.retain(visible);
+                match candidates.as_slice() {
+                    [] => *result = Err(NameResolutionError::NotFound),
+                    [only] => *result = Ok(only.clone()),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    filtered
+}
+
 fn binding_scope<'db>(res: &NameRes<'db>) -> Option<ScopeId<'db>> {
     use super::name_resolver::NameDerivation;
     // An import introduces a binding in its own fragment, even when the

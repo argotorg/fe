@@ -2917,3 +2917,29 @@ pub mod api with (Api)
         (vec!["id", "amount", "tail"], vec!["head", "amount"])
     );
 }
+
+#[test]
+fn quote_regression_block_item_frames() {
+    let errors = check_generated(
+        r#"
+        let value: Code<Expr> = quote { VALUE }
+        quote {
+            pub const fn local() -> u256 {
+                const VALUE: u256 = 2
+                VALUE + ${value}
+            }
+            pub const fn imported() -> u256 {
+                use super::OTHER as VALUE
+                VALUE + ${value}
+            }
+        }
+        "#,
+        r#"
+        pub const VALUE: u256 = 7
+        pub const OTHER: u256 = 3
+        static_assert(generated::local() == 9)
+        static_assert(generated::imported() == 10)
+        "#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

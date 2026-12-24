@@ -7288,6 +7288,10 @@ fn resolve_ident_expr<'db>(
         let query = EarlyNameQueryId::new(db, ident, scope, directive);
         let bucket = resolve_query(db, query);
 
+        let filtered = ref_frame.map(|frame| {
+            crate::analysis::name_resolution::path_resolver::block_names_in_frame(db, bucket, frame)
+        });
+        let bucket = filtered.as_ref().unwrap_or(bucket);
         let resolved = resolve_bucket(bucket, scope);
         if matches!(resolved, ResolvedPathInBody::Invalid) {
             if current_idx == 0 {
