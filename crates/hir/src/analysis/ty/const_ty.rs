@@ -2922,10 +2922,7 @@ fn walk_const_body_refs<'db>(
                 trace.incomplete = true;
                 return false;
             };
-            for (id, _) in body.exprs(db).iter() {
-                let Some(call) = typed_body.callable_expr(id) else {
-                    continue;
-                };
+            for call in typed_body.callables() {
                 let call = capture.specialize(db, call.clone());
                 let CallableDef::Func(mut func) = call.callable_def() else {
                     continue;

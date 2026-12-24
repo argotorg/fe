@@ -4400,6 +4400,43 @@ fn implements_input_assoc_const() {
 }
 
 #[test]
+fn implements_header_collection_loop() {
+    let source = assoc_const_query()
+        .replace("[u8; <Target as HasItem>::N]", "[u8; length()]")
+        .replace("Mark>([u8; 1])", "Mark>([u8; 2])")
+        .replace(
+            "pub trait Mark {}",
+            r#"
+use core::iter::Collection
+struct Bag { item: usize }
+impl Collection for Bag {
+    type Cursor = usize
+    type Item = usize
+    const fn start(self) -> usize { 0 }
+    const fn has(self, _ cursor: usize) -> bool { cursor < <Target as HasItem>::N }
+    const fn next(self, _ cursor: usize) -> usize { cursor + 1 }
+    const fn at(self, _ cursor: usize) -> ref usize { ref self.item }
+}
+const fn length() -> usize {
+    var count: usize = 0
+    let bag = Bag { item: 0 }
+    for _ in bag {
+        count += 1
+    }
+    count
+}
+pub trait Mark {}"#,
+        );
+    assert_pending_header(&source);
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target { const N: usize = 2 }",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
 fn implements_header_const_fn() {
     let source = assoc_const_query()
         .replace("[u8; <Target as HasItem>::N]", "[u8; length()]")

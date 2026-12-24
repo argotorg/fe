@@ -1955,20 +1955,21 @@ impl<'db> BodyTypeInputs<'db> {
         for _ in body.stmts(db).iter() {
             charge()?;
         }
+        for call in typed.callables() {
+            charge()?;
+            let def = call.callable_def;
+            let args = call.generic_args();
+            accessed.extend(args.iter().copied());
+            for binder in def.arg_tys(db).iter().copied().chain([def.ret_ty(db)]) {
+                charge()?;
+                if binder.skip_binder().has_projection(db) {
+                    accessed.insert(binder.instantiate(db, args));
+                }
+            }
+        }
         use crate::analysis::ty::ty_check::{RecordInitLowering, ValuePathRef};
         for (id, expr) in body.exprs(db).iter() {
             charge()?;
-            if let Some(call) = typed.callable_expr(id) {
-                let def = call.callable_def;
-                let args = call.generic_args();
-                accessed.extend(args.iter().copied());
-                for binder in def.arg_tys(db).iter().copied().chain([def.ret_ty(db)]) {
-                    charge()?;
-                    if binder.skip_binder().has_projection(db) {
-                        accessed.insert(binder.instantiate(db, args));
-                    }
-                }
-            }
             use crate::analysis::ty::ty_check::{TypeConstructArg, TypeConstructLowering};
             if let Some(construction) = typed.type_construct_lowering(id) {
                 let args: &[TypeConstructArg<'db>] = match construction {

@@ -6721,6 +6721,36 @@ impl<'db> TypedBody<'db> {
         normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
     }
 
+    /// All callables whose types and bodies can contribute dependencies,
+    /// including implicit panic paths and the loop protocol.
+    pub(crate) fn callables(&self) -> impl Iterator<Item = &Callable<'db>> {
+        let expressions = self
+            .tables
+            .semantic_expr_lowering
+            .values()
+            .flat_map(|lowering| {
+                match lowering {
+                    SemanticExprLowering::SumShape { method, panic, .. } => {
+                        [Some(method), panic.as_ref()]
+                    }
+                    SemanticExprLowering::Call { callable }
+                    | SemanticExprLowering::CodeRegionIntrinsic { callable, .. }
+                    | SemanticExprLowering::ConstIntrinsic { callable, .. } => {
+                        [Some(callable), None]
+                    }
+                }
+                .into_iter()
+                .flatten()
+            });
+        let loops = self
+            .tables
+            .for_loop_plans
+            .values()
+            .flatten()
+            .flat_map(|plan| plan.calls.iter().map(|call| &call.callable));
+        expressions.chain(loops)
+    }
+
     pub fn callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {
         match self.semantic_expr_lowering(expr)? {
             SemanticExprLowering::Call { callable }
