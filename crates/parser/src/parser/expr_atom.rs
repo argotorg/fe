@@ -865,7 +865,19 @@ fn quote_body_kind<S: TokenStream>(parser: &mut Parser<S>) -> QuoteBodyKind {
                 // A doc comment belongs to the item or statement after it, which
                 // decides the kind of the body, as an attribute does.
                 Some(SyntaxKind::DocComment) => p.bump(),
-                Some(SyntaxKind::Dollar) if at_spread_hole(p) => return QuoteBodyKind::Items,
+                Some(SyntaxKind::Dollar) if at_spread_hole(p) => {
+                    // A leading spread can introduce either items or match arms.
+                    // Let the following item head or arm arrow decide.
+                    if !skip_splice(p) {
+                        return QuoteBodyKind::Items;
+                    }
+                    while p.current_kind() == Some(SyntaxKind::Newline) {
+                        p.bump();
+                    }
+                    if matches!(p.current_kind(), None | Some(SyntaxKind::RBrace)) {
+                        return QuoteBodyKind::Items;
+                    }
+                }
                 Some(SyntaxKind::Dollar) => {
                     if !skip_splice(p) {
                         return QuoteBodyKind::Expr;
@@ -1037,7 +1049,7 @@ fn quoted_member_after_attributes<S: TokenStream>(parser: &mut Parser<S>) -> Opt
 
 /// Whether the body starts with imports and a statement or expression follows
 /// them, so that the body is a block that the imports open. Imports followed
-/// by items, a splice or nothing stay the start of an item list.
+/// by items, an item spread or nothing stay the start of an item list.
 fn use_opens_a_block<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     parser.dry_run(|p| {
         while p.current_kind() == Some(SyntaxKind::UseKw) {
@@ -1049,10 +1061,8 @@ fn use_opens_a_block<S: TokenStream>(parser: &mut Parser<S>) -> bool {
             }
         }
         match p.current_kind() {
-            None
-            | Some(
-                SyntaxKind::RBrace | SyntaxKind::Dollar | SyntaxKind::Pound | SyntaxKind::UsesKw,
-            ) => false,
+            Some(SyntaxKind::Dollar) => !at_spread_hole(p),
+            None | Some(SyntaxKind::RBrace | SyntaxKind::Pound | SyntaxKind::UsesKw) => false,
             Some(kind) if SyntaxKind::is_item_head(kind) => false,
             _ => !at_quoted_shape(p),
         }

@@ -213,3 +213,20 @@ fn nested_splice_pattern_is_outside_quotation() {
     );
     assert!(!errors.is_empty(), "nested splice accepted");
 }
+
+#[test]
+fn leading_arm_spread() {
+    let root = parse_ok("fn f() { let _ = quote { ${..previous}, _ => 0 } }");
+    assert!(has_kind(&root, SyntaxKind::MatchArmList));
+}
+
+#[test]
+fn scalar_splice_after_import() {
+    let root = parse_ok("fn f() { let _ = quote { use ingot::helpers::f\n ${value} } }");
+    assert_eq!(
+        root.descendants()
+            .filter(|n| n.kind() == SyntaxKind::BlockExpr)
+            .count(),
+        2
+    );
+}
