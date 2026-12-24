@@ -4816,15 +4816,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         value: &CtfeConstValue<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<crate::core::meta::PatBindMode, CtfeError<'db>> {
-        match &value.kind {
-            CtfeConstKind::Enum {
-                variant: VariantIndex(0),
-                ..
-            } => Ok(crate::core::meta::PatBindMode::Ref),
-            CtfeConstKind::Enum {
-                variant: VariantIndex(1),
-                ..
-            } => Ok(crate::core::meta::PatBindMode::Own),
+        match self.load_enum_variant(value, origin)? {
+            VariantIndex(0) => Ok(crate::core::meta::PatBindMode::Ref),
+            VariantIndex(1) => Ok(crate::core::meta::PatBindMode::Own),
             _ => Err(CtfeError::InvalidOperation {
                 origin,
                 message: "expected `core::meta::BindMode` value".into(),

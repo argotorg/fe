@@ -2960,3 +2960,17 @@ fn quote_regression_spliced_closure_frame() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_interned_bind_mode() {
+    let errors = check_generated(
+        r#"
+        with_type_pat<Item>((u8, bool), MODE, |pat, scope| {
+            let _ = scope
+            quote { pub fn test(_ value: (u8, bool)) { let ${pat} = value } }
+        })
+        "#,
+        "const MODE: BindMode = BindMode::Ref",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
