@@ -485,17 +485,26 @@ pub fn ingot_closed_interface_check<'db>(
     diags
 }
 
+fn has_generation_requests<'db>(db: &'db dyn HirAnalysisDb, view: IngotView<'db>) -> bool {
+    view.all_modules_at(db)
+        .iter()
+        .any(|m| !file_generation_requests(db, m.file(db)).is_empty())
+}
+
 /// Returns `true` iff all interface checks, closed-interface locality checks,
 /// and derive body evaluations succeeded for `ingot`.
 #[salsa::tracked(returns(copy))]
 pub fn ingot_generation_gate<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
+    let view = IngotView::new(db, ingot, Stage::InterfaceInput);
+    if !has_generation_requests(db, view) {
+        return true;
+    }
     if !ingot_interface_ok(db, ingot) {
         return false;
     }
     if !ingot_closed_interface_check(db, ingot).is_empty() {
         return false;
     }
-    let view = IngotView::new(db, ingot, Stage::InterfaceInput);
     for &top_mod in view.all_modules_at(db) {
         let file = top_mod.file(db);
         for &slot in file_generation_requests(db, file) {
@@ -517,11 +526,7 @@ pub fn ingot_generation_diagnostics<'db>(
     ingot: Ingot<'db>,
 ) -> Vec<FrozenGenerationDiag> {
     let view = IngotView::new(db, ingot, Stage::InterfaceInput);
-    if view
-        .all_modules_at(db)
-        .iter()
-        .all(|m| file_generation_requests(db, m.file(db)).is_empty())
-    {
+    if !has_generation_requests(db, view) {
         return Vec::new();
     }
     let mut iface_diags = Vec::new();

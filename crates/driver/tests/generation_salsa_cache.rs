@@ -568,3 +568,17 @@ impl Tag for S with (NotProvider)
         ok_diags.format_diags(&db)
     );
 }
+
+#[test]
+fn generation_gate_skips_unused_closed_interface() {
+    let log = Arc::new(Mutex::new(SalsaQueryLog::default()));
+    let mut db = DriverDataBase::with_salsa_query_log(log.clone());
+    let url = Url::parse("file:///ordinary.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some("pub struct Plain {}".to_string()));
+    let ingot = file.containing_ingot(&db).unwrap();
+    clear_log(&log);
+    assert!(ingot_generation_gate(&db, ingot));
+    assert_eq!(will_exec(&log, &db, "ingot_closed_interface_check"), 0);
+}
