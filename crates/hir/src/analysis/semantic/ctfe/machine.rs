@@ -6293,8 +6293,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into_iter()
                     .chain(call.trait_inst())
                 {
-                    if !goal.assoc_type_bindings(db).is_empty() {
-                        let goal = specialize(goal)?;
+                    let goal = specialize(goal)?;
+                    if !goal.assoc_type_bindings(db).is_empty()
+                        || crate::analysis::ty::evidence::is_closed_goal(db, goal)
+                    {
                         let (result, proof) =
                             reflected_goal(db, TraitSolveCx::new(db, scope), goal);
                         if !matches!(
@@ -6303,8 +6305,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         ) {
                             return Err(CtfeError::PendingDependency {
                                 origin,
-                                message: "cannot verify associated type binding during generation"
-                                    .into(),
+                                message: "cannot verify trait bound during generation".into(),
                             }
                             .into());
                         }

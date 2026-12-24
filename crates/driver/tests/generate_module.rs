@@ -4809,3 +4809,20 @@ fn implements_bare_constant_nested_inputs() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn implements_closed_helper_bound() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            "pub fn helper<T: HasItem>() -> bool { true }",
+        )
+        .replace("implements<trait Mark>([u8; 1])", "helper<Target>()");
+    assert_pending_header(&source);
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+}
