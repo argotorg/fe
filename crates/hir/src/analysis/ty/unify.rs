@@ -1131,6 +1131,27 @@ struct Bindings<'a, 'db> {
     constraints: Vec<(TyId<'db>, TyId<'db>)>,
 }
 
+/// Compare independently lowered constants in the same method binder.
+/// Its parameters are already shared, so every type constraint collected
+/// during structural comparison must hold without further substitutions.
+pub(crate) fn same_const_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    left: crate::hir_def::Body<'db>,
+    right: crate::hir_def::Body<'db>,
+    expected: TyId<'db>,
+) -> bool {
+    let mut bindings = Bindings {
+        captures: (&ConstCaptureEnv::Empty, &ConstCaptureEnv::Empty),
+        locals: Vec::new(),
+        constraints: Vec::new(),
+    };
+    expr_bodies_structurally_equal(db, left, right, expected, &mut bindings)
+        && bindings
+            .constraints
+            .into_iter()
+            .all(|(a, b)| !a.has_invalid(db) && a == b)
+}
+
 /// Compares two inline type-expression bodies by resolved structure so two
 /// textually/semantically identical inline conditionals (e.g. `if B { u256 } else { u64 }`)
 /// in different source positions unify as the same neutral type.

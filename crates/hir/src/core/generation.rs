@@ -634,6 +634,7 @@ fn matches_derived_interface<'db>(
     func: crate::hir_def::Func<'db>,
     expected: crate::hir_def::item::DerivedSignature<'db>,
 ) -> bool {
+    use crate::analysis::ty::unify::same_const_body;
     use crate::analysis::ty::{trait_resolution::PredicateListId, ty_lower::lower_hir_ty};
     let assumptions = PredicateListId::empty_list(db);
     let same_type = |left, right| {
@@ -672,11 +673,20 @@ fn matches_derived_interface<'db>(
                             }
                     }
                     (GenericParam::Const(a), GenericParam::Const(b)) => {
-                        a.default == b.default
-                            && a.ty
-                                .to_opt()
-                                .zip(b.ty.to_opt())
-                                .is_some_and(|(a, b)| same_type(a, b))
+                        let Some((left, right)) = a.ty.to_opt().zip(b.ty.to_opt()) else {
+                            return false;
+                        };
+                        same_type(left, right)
+                            && match (a.default, b.default) {
+                                (Some(a), Some(b)) => same_const_body(
+                                    db,
+                                    a,
+                                    b,
+                                    lower_hir_ty(db, left, func.scope(), assumptions),
+                                ),
+                                (None, None) => true,
+                                _ => false,
+                            }
                     }
                     _ => false,
                 }

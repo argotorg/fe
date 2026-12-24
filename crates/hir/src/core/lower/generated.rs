@@ -36,6 +36,13 @@ pub(super) enum DerivePhase {
     Implementation,
 }
 
+/// Keep the interface syntax in its original quotation until the method
+/// scope exists. Anonymous constant bodies need that scope as their parent.
+pub(super) struct PendingInterface<'db> {
+    pub(super) func: ast::Func,
+    pub(super) frame: ActiveQuoteFrame<'db>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CaptureDomain {
     Type,
@@ -974,10 +981,7 @@ impl<'db> FileLowerCtxt<'db> {
         types: &mut Vec<AssocTyDef<'db>>,
         consts: &mut Vec<AssocConstDef<'db>>,
         rows: &mut Vec<AssocRow<'db>>,
-        functions: &mut FxHashMap<
-            IdentId<'db>,
-            Option<crate::hir_def::item::DerivedSignature<'db>>,
-        >,
+        functions: &mut FxHashMap<IdentId<'db>, Option<PendingInterface<'db>>>,
         phase: DerivePhase,
     ) {
         self.visit_items(code, &mut |ctxt, child| {
@@ -1061,9 +1065,11 @@ impl<'db> FileLowerCtxt<'db> {
                     ctxt.report_generation_error("derived implementation requires a body");
                     return;
                 }
-                let declaration = match functions.get(&name) {
-                    Some(Some(signature)) if phase == DerivePhase::Implementation => {
-                        Some(*signature)
+                let declaration = match functions.get_mut(&name) {
+                    Some(signature)
+                        if phase == DerivePhase::Implementation && signature.is_some() =>
+                    {
+                        signature.take()
                     }
                     Some(_) => {
                         ctxt.report_generation_error(format!(
@@ -1075,11 +1081,12 @@ impl<'db> FileLowerCtxt<'db> {
                     None => None,
                 };
                 if phase == DerivePhase::PreparedInterface && f.body().is_none() {
-                    let shadows = ctxt.generic_param_shadows(sig.generic_params());
-                    ctxt.push_quote_capture_shadows(shadows);
-                    let signature = Func::lower_signature(ctxt, &f, false);
-                    ctxt.pop_quote_capture_shadows();
-                    functions.insert(name, Some(signature));
+                    let frame = ctxt
+                        .quote_frames
+                        .last()
+                        .expect("visiting a quoted item")
+                        .clone();
+                    functions.insert(name, Some(PendingInterface { func: f, frame }));
                 } else {
                     functions.insert(name, None);
                     Func::lower_ast_impl(ctxt, f, false, declaration);

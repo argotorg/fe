@@ -1109,3 +1109,39 @@ fn quote_regression_bounded_signature_mismatch() {
         "{errors}"
     );
 }
+
+#[test]
+fn quote_regression_const_default_signature() {
+    for (default, interface) in [("7", "7"), ("7", "8"), ("{ M }", "{ M }"), ("{ M }", "7")] {
+        let signature = |value: &str| {
+            format!("fn answer<const M: usize, const N: usize = {value}>(self) -> u256")
+        };
+        let source = VALID_V1
+            .replace("fn answer(self) -> u256", &signature(default))
+            .replace(".answer()", ".answer<7, 7>()")
+            .replace(
+                "    fn derive(",
+                &format!(
+                    r#"    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        let _ = subject
+        quote {{ {} }}
+    }}
+    fn derive("#,
+                    signature(interface)
+                ),
+            );
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///default_signature.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let diags = db.run_on_top_mod(db.top_mod(file));
+        let errors = diags.format_diags(&db);
+        if default == interface {
+            assert!(!diags.has_errors(&db), "{default}: {errors}");
+        } else {
+            assert!(
+                errors.contains("incompatible derived signature"),
+                "{errors}"
+            );
+        }
+    }
+}

@@ -766,12 +766,21 @@ impl<'db> Func<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::Func,
         is_extern: bool,
-        interface: Option<DerivedSignature<'db>>,
+        interface: Option<super::generated::PendingInterface<'db>>,
     ) -> Self {
         let sig = ast.sig();
         let name = lower_declared_name(ctxt, sig.name(), sig.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Func(name));
         ctxt.enter_item_scope(id, false);
+
+        let interface = interface.map(|pending| {
+            ctxt.quote_frames.push(pending.frame);
+            let shadows = ctxt.generic_param_shadows(pending.func.sig().generic_params());
+            ctxt.push_quote_capture_shadows(shadows);
+            let signature = Self::lower_signature(ctxt, &pending.func, false);
+            ctxt.quote_frames.pop();
+            signature
+        });
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let pushed_shadows = !ctxt.quote_frames.is_empty();
