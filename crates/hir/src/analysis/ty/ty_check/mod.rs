@@ -9032,7 +9032,7 @@ impl<'db> TyCheckerFinalizer<'db> {
                 continue;
             }
             let raw = written.lower_in_position(db, assumptions);
-            if raw.has_projection(db) {
+            if matches!(raw.base_ty(db).data(db), TyData::AssocTy(_)) {
                 for slot in &mut enclosed_by_projection[written.nested_from..idx] {
                     *slot = true;
                 }

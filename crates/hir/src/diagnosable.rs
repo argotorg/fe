@@ -692,8 +692,16 @@ impl<'db> Func<'db> {
     /// `std::evm::effects::Evm`) cannot appear as non-`self` function
     /// parameters or return types.
     pub fn diags_root_effect_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        let normalize =
-            |ty| ty::normalize::normalize_ty(db, ty, self.scope(), self.assumptions(db));
+        self.target_signature_diags(db, |ty| {
+            ty::normalize::normalize_ty(db, ty, self.scope(), self.assumptions(db))
+        })
+    }
+
+    pub(crate) fn target_signature_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        normalize: impl Fn(TyId<'db>) -> TyId<'db>,
+    ) -> Vec<TyDiagCollection<'db>> {
         let mut out = Vec::new();
         for param in self.params(db) {
             if param.is_self_param(db) {

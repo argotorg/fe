@@ -1076,6 +1076,18 @@ fn emit_target_type_diags<'db>(
             span: body.span().into(),
         }));
     }
+    if let BodyOwner::Func(func, _) = owner {
+        let args = instance.key(db).subst(db).generic_args(db);
+        if !args.is_empty() {
+            for diag in func.target_signature_diags(db, |ty| {
+                let ty = crate::analysis::ty::binder::Binder::bind(func.into(), ty)
+                    .instantiate(db, args);
+                crate::analysis::ty::normalize::normalize_ty(db, ty, scope, assumptions)
+            }) {
+                diags.push(Box::new(diag));
+            }
+        }
+    }
     let mut check = |ty: TyId<'db>, span: DynLazySpan<'db>, position| {
         let ty = crate::analysis::ty::normalize::normalize_ty(db, ty, scope, assumptions);
         if ty.contains_denied_primitive(db, Some(scope)) {

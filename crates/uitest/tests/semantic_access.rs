@@ -273,3 +273,39 @@ fn probe() { helper<i64>() }
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_signature() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+use std::root::U64
+fn sink<T: UnsignedAbs>(_ x: T::Output) {}
+fn probe(_ x: u64) uses (U64) { sink<i64>(x) }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0102]") && errors.contains("fn sink"),
+        "{errors}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_projection_sibling() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+type Ignore<T> = u8
+fn width<A: UnsignedAbs, B: UnsignedAbs>() -> usize {
+    core::ptr::size_of<(A::Output, Ignore<B::Output>)>()
+}
+#[test]
+fn probe() { let _ = width<i32, i64>() }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}
