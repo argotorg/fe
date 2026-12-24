@@ -528,6 +528,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
         int type_parens = 0;
         int group_angles[64];
         bool expects_condition = false;
+        bool in_let_pattern = false;
         int32_t last_top_char = '<';  // Starts as '<' since we just consumed it.
 
         while (!lexer->eof(lexer)) {
@@ -549,7 +550,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                             last_top_char == '*' || last_top_char == TYPE_MODE ||
                             last_top_char == TYPE_GROUP;
           if (at_top && (type_start || operand_start || last_top_char == '}' || last_top_char == ELSE_HEADER) &&
-              (c == 'i' || c == 'm' || c == 'e' || c == 'r' || c == 'o')) {
+              (c == 'i' || c == 'm' || c == 'e' || c == 'r' || c == 'o' || c == 'l')) {
             // Keep one character beyond the longest keyword to reject prefixes.
             char word[7] = {0};
             int len = 0;
@@ -562,7 +563,11 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
             }
             bool else_if = last_top_char == ELSE_HEADER && !strcmp(word, "if");
             last_top_char = c;
-            if (!strcmp(word, "ref") || !strcmp(word, "own") || !strcmp(word, "mut")) {
+            if (operand_start && !strcmp(word, "let")) {
+              // A record pattern in if-let can have braces before the
+              // assignment. They do not start the conditional body.
+              in_let_pattern = true;
+            } else if (!strcmp(word, "ref") || !strcmp(word, "own") || !strcmp(word, "mut")) {
               if (c == 'm' && lexer->lookahead == '?') advance(lexer);
               last_top_char = TYPE_MODE;
             } else if (!strcmp(word, "if") || !strcmp(word, "match") || !strcmp(word, "else")) {
@@ -608,7 +613,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '{':
               if (at_top) {
-                if (operand_start || last_top_char == '<' || last_top_char == ',') {
+                if (in_let_pattern || operand_start || last_top_char == '<' || last_top_char == ',') {
                   // A const generic argument can occur inside a conditional
                   // header, as in `if Box<{1}>::FLAG && B { ... }`.
                 } else if (pending_len > 0) {
@@ -669,6 +674,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               advance(lexer);
               continue;
             case '=':
+              if (at_top) in_let_pattern = false;
               advance(lexer);
               if (at_top && lexer->lookahead == '=') {
                 if (pending_len == 0) goto not_generic;
