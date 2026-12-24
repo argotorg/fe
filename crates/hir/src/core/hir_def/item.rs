@@ -717,6 +717,7 @@ pub struct FuncModifiers {
 /// Expanded interface of a derived method, checked in its implementation scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct DerivedSignature<'db> {
+    pub quote_frame: Option<usize>,
     pub generics: GenericParamListId<'db>,
     pub predicates: WhereClauseId<'db>,
     pub params: Partial<FuncParamListId<'db>>,
@@ -758,6 +759,12 @@ pub struct Func<'db> {
 }
 
 impl<'db> Func<'db> {
+    pub(crate) fn interface_quote_frame(self, db: &dyn HirDb) -> Option<usize> {
+        self.header(db)
+            .1
+            .and_then(|signature| signature.quote_frame)
+    }
+
     pub(in crate::core) fn modifiers(self, db: &dyn HirDb) -> FuncModifiers {
         self.header(db).0
     }

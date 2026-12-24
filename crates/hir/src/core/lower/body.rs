@@ -119,6 +119,7 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) conds: NodeStore<CondId, Partial<Cond>>,
     pub(super) pats: NodeStore<PatId, Partial<Pat<'db>>>,
     pub(super) source_map: BodySourceMap,
+    pub(super) record_fields: rustc_hash::FxHashMap<PatId, SyntaxNodePtr>,
     pub(super) quote_info: crate::hir_def::body::QuoteInfo<'db>,
 }
 
@@ -252,14 +253,16 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
                     return field;
                 }
                 let name = PathId::from_ident(db, FuncParamName::destructured_field(db, label));
-                let ptr = match self.source_map.pat_map.node_to_source(field.pat) {
-                    HirOrigin::Raw(ptr) => ptr.syntax_node_ptr(),
-                    HirOrigin::Expanded(ptr) => *ptr,
-                    _ => {
-                        self.f_ctxt
-                            .report_generation_error("missing receiver pattern origin");
-                        return field;
-                    }
+                // A destructuring field spans the label and pattern. Track it by
+                // lowered pattern so spliced fields cannot shift the mapping.
+                let Some(ptr) = self
+                    .f_ctxt
+                    .generated_origin
+                    .or_else(|| self.record_fields.get(&field.pat).copied())
+                else {
+                    self.f_ctxt
+                        .report_generation_error("missing receiver field origin");
+                    return field;
                 };
                 let pat = self.push_pat(
                     Pat::Path(Partial::Present(name), BindingMarker::Plain),
@@ -318,6 +321,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             pats: NodeStore::new(),
             source_map: BodySourceMap::default(),
             quote_info: Default::default(),
+            record_fields: Default::default(),
         }
     }
 

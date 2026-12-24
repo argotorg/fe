@@ -47,6 +47,13 @@ pub enum RequestEvalOutcome<T> {
 /// Lists all authored generation requests in `file` in deterministic DFS order.
 #[salsa::tracked]
 pub fn file_generation_requests(db: &dyn HirAnalysisDb, file: File) -> Vec<RequestSlot> {
+    let root = parser::SyntaxNode::new_root(crate::lower::parse_file_impl(db, file).root.clone());
+    if !root
+        .descendants()
+        .any(|node| node.kind() == parser::SyntaxKind::WithProvider)
+    {
+        return Vec::new();
+    }
     let top_mod = map_file_to_mod_at_stage_impl(db, file, Stage::InterfaceInput);
     let mut slots = Vec::new();
     let mut derive_ordinal = 0u32;
@@ -510,6 +517,13 @@ pub fn ingot_generation_diagnostics<'db>(
     ingot: Ingot<'db>,
 ) -> Vec<FrozenGenerationDiag> {
     let view = IngotView::new(db, ingot, Stage::InterfaceInput);
+    if view
+        .all_modules_at(db)
+        .iter()
+        .all(|m| file_generation_requests(db, m.file(db)).is_empty())
+    {
+        return Vec::new();
+    }
     let mut iface_diags = Vec::new();
     for &top_mod in view.all_modules_at(db) {
         let file = top_mod.file(db);
@@ -627,9 +641,70 @@ fn matches_derived_interface<'db>(
         let b = lower_hir_ty(db, right, func.scope(), assumptions);
         !a.has_invalid(db) && a == b
     };
+    use crate::analysis::ty::{trait_lower::lower_trait_ref, ty_lower::collect_generic_params};
+    use crate::hir_def::{GenericParam, GenericParamOwner, TypeBound, WhereClausePredicate};
+    let same_bounds = |subject, a: &[TypeBound<'db>], b: &[TypeBound<'db>]| {
+        let resolve = |tr| lower_trait_ref(db, subject, tr, func.scope(), assumptions, None).ok();
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(left, right)| match (left, right) {
+                (TypeBound::Trait(l, lm), TypeBound::Trait(r, rm)) => {
+                    lm == rm && resolve(*l).zip(resolve(*r)).is_some_and(|(l, r)| l == r)
+                }
+                (TypeBound::Kind(l), TypeBound::Kind(r)) => l == r,
+                _ => false,
+            })
+    };
+    let params = collect_generic_params(db, GenericParamOwner::Func(func));
+    let left = expected.generics.data(db);
+    let right = func.generic_params(db).data(db);
+    if left.len() != right.len()
+        || !left.iter().zip(right).enumerate().all(|(index, (a, b))| {
+            a.name() == b.name()
+                && match (a, b) {
+                    (GenericParam::Type(a), GenericParam::Type(b)) => {
+                        params
+                            .param_by_original_idx(db, index)
+                            .is_some_and(|subject| same_bounds(subject, &a.bounds, &b.bounds))
+                            && match (a.default_ty, b.default_ty) {
+                                (Some(a), Some(b)) => same_type(a, b),
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    }
+                    (GenericParam::Const(a), GenericParam::Const(b)) => {
+                        a.default == b.default
+                            && a.ty
+                                .to_opt()
+                                .zip(b.ty.to_opt())
+                                .is_some_and(|(a, b)| same_type(a, b))
+                    }
+                    _ => false,
+                }
+        })
+    {
+        return false;
+    }
+    let left = expected.predicates.predicates(db);
+    let right = func.where_clause(db).predicates(db);
+    if left.len() != right.len()
+        || !left.iter().zip(right).all(|(a, b)| match (a, b) {
+            (WhereClausePredicate::Type(a), WhereClausePredicate::Type(b)) => {
+                a.ty.to_opt().zip(b.ty.to_opt()).is_some_and(|(l, r)| {
+                    same_type(l, r)
+                        && same_bounds(
+                            lower_hir_ty(db, l, func.scope(), assumptions),
+                            &a.bounds,
+                            &b.bounds,
+                        )
+                })
+            }
+            (WhereClausePredicate::Const(a), WhereClausePredicate::Const(b)) => a == b,
+            _ => false,
+        })
+    {
+        return false;
+    }
     if expected.modifiers != func.modifiers(db)
-        || expected.generics != func.generic_params(db)
-        || expected.predicates != func.where_clause(db)
         || !match (expected.result, func.ret_type_ref(db)) {
             (Some(a), Some(b)) => same_type(a, b),
             (None, None) => true,

@@ -1066,3 +1066,46 @@ fn quote_regression_derived_member_attrs() {
     let errors = derive_fragment_errors("quote { #[cfg(test)]\n fn answer(self) -> u256 { 42 } }");
     assert!(errors.contains("cfg"), "{errors}");
 }
+
+fn bounded_signature_errors(interface: &str, implementation: &str) -> String {
+    let source = VALID_V1
+        .replace(
+            "fn answer(self) -> u256",
+            &format!("fn answer<T>(self, _ x: T) -> u256 {implementation}"),
+        )
+        .replace(".answer()", ".answer<u256>(1)")
+        .replace(
+            "    fn derive(",
+            &format!(
+                r#"    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        let _ = subject
+        quote {{ fn answer<T>(self, _ x: T) -> u256 {interface} }}
+    }}
+    fn derive("#
+            ),
+        );
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///bounded_signature.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let diags = db.run_on_top_mod(db.top_mod(file));
+    if diags.has_errors(&db) {
+        diags.format_diags(&db)
+    } else {
+        String::new()
+    }
+}
+
+#[test]
+fn quote_regression_bounded_signature() {
+    let errors = bounded_signature_errors("where T: Copy", "where T: Copy");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_bounded_signature_mismatch() {
+    let errors = bounded_signature_errors("where T: Copy", "");
+    assert!(
+        errors.contains("incompatible derived signature"),
+        "{errors}"
+    );
+}

@@ -163,6 +163,8 @@ impl<'db> RecordPatField<'db> {
             .pat()
             .map(|pat| Pat::lower_ast(ctxt, pat))
             .unwrap_or_else(|| ctxt.push_missing_pat());
+        ctxt.record_fields
+            .insert(pat, ast::SyntaxNodePtr::new(ast.syntax()));
         RecordPatField { label, pat }
     }
 }

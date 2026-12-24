@@ -680,7 +680,9 @@ pub(crate) fn enclosing_quote_frame_generic_param_scope<'db>(
     let mut cur = Some(scope);
     while let Some(s) = cur {
         if let ScopeId::Item(item) = s
-            && s.data(db).quote_frame_id == Some(frame_id)
+            // Interface and implementation quotations share one method binder.
+            && (s.data(db).quote_frame_id == Some(frame_id)
+                || matches!(item, ItemKind::Func(f) if f.interface_quote_frame(db) == Some(frame_id)))
             && let Some(owner) = GenericParamOwner::from_item_opt(item)
         {
             for view in owner.params(db) {

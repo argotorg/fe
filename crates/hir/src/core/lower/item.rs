@@ -752,6 +752,7 @@ impl<'db> Func<'db> {
             ..FuncModifiers::new(vis, is_unsafe, is_const, is_extern)
         };
         DerivedSignature {
+            quote_frame: ctxt.active_quote_origin().map(|origin| origin.frame_id),
             generics: generic_params,
             predicates: where_clause,
             params,
@@ -779,6 +780,7 @@ impl<'db> Func<'db> {
             ctxt.push_quote_capture_shadows(shadows);
         }
         let DerivedSignature {
+            quote_frame: _,
             generics: generic_params,
             predicates: where_clause,
             params,
