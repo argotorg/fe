@@ -913,21 +913,8 @@ pub(crate) fn effect_key_wf_diag<'db>(
     report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
-    let denied = |ty: TyId<'db>| {
-        normalize_ty(db, ty, scope, solve_cx.assumptions())
-            .contains_denied_primitive(db, Some(scope))
-    };
-    use crate::core::semantic::EffectRequirementKey;
-    let denied_key = |key: &EffectRequirementKey<'db>| match key {
-        EffectRequirementKey::Type(ty) => denied(*ty),
-        EffectRequirementKey::Trait(inst) => inst
-            .args(db)
-            .iter()
-            .skip(1)
-            .copied()
-            .chain(inst.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
-            .any(denied),
-        EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
+    let denied_key = |key: &crate::core::semantic::EffectRequirementKey<'db>| {
+        key.contains_denied_primitive(db, scope, solve_cx.assumptions())
     };
     if !super::scope_allows_all_primitives(db, scope)
         && match (owner, key) {
@@ -1938,6 +1925,7 @@ fn typed_body_for_bodyless_func<'db>(
     }
     let bindings = func_param_bindings(db, func, mode);
     TypedBodyTables {
+        written_target_types: Vec::new(),
         body: None,
         result_ty,
         signature: assumptions,
@@ -5512,6 +5500,9 @@ mod typed_body_tables {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TypedBodyTables<'db> {
         pub(super) body: Option<Body<'db>>,
+        /// Written annotations and arguments survive specialization even
+        /// when the enclosing operation erases them from its result type.
+        pub(super) written_target_types: Vec<(TyId<'db>, DynLazySpan<'db>)>,
         pub(super) result_ty: TyId<'db>,
         /// The prefix of `assumptions` the body's owner declares; see
         /// `TypedBody::signature`.
@@ -6025,6 +6016,9 @@ impl<'db> TypedBody<'db> {
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
         self.tables.result_ty.visit_with(visitor);
+        for (ty, _) in &self.tables.written_target_types {
+            ty.visit_with(visitor);
+        }
         for ty in self.tables.pat_ty.values().flatten() {
             ty.visit_with(visitor);
         }
@@ -6088,6 +6082,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         // another `TypedBody` still shares them.
         let mut this = Arc::unwrap_or_clone(self.tables);
         this.result_ty = this.result_ty.fold_with(db, folder);
+        for (ty, _) in &mut this.written_target_types {
+            *ty = ty.fold_with(db, folder);
+        }
         this.signature = this.signature.fold_with(db, folder);
         this.assumptions = this.assumptions.fold_with(db, folder);
         this.pat_ty
@@ -6169,6 +6166,10 @@ impl<'db> From<TypedBodyTables<'db>> for TypedBody<'db> {
 }
 
 impl<'db> TypedBody<'db> {
+    pub(crate) fn written_target_types(&self) -> &[(TyId<'db>, DynLazySpan<'db>)] {
+        &self.tables.written_target_types
+    }
+
     /// The tables for writing, copied first if another `TypedBody` shares
     /// them.
     fn tables_mut(&mut self) -> &mut TypedBodyTables<'db> {
@@ -8234,6 +8235,7 @@ impl<'db> TypedBody<'db> {
 
     fn empty(db: &'db dyn HirAnalysisDb) -> Self {
         TypedBodyTables {
+            written_target_types: Vec::new(),
             body: None,
             result_ty: TyId::unit(db),
             signature: PredicateListId::empty_list(db),
@@ -9063,6 +9065,12 @@ impl<'db> TyCheckerFinalizer<'db> {
             let ty = normalize_ty(db, raw, written.scope, assumptions);
             if ty.has_invalid(db) {
                 continue;
+            }
+            if ty.has_param(db) || ty.has_projection(db) {
+                self.body
+                    .tables_mut()
+                    .written_target_types
+                    .push((ty, written.span.clone()));
             }
             if ty.contains_denied_primitive(db, Some(written.scope)) {
                 self.diags.push(

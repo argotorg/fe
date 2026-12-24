@@ -1873,6 +1873,7 @@ impl<'db> TyCheckEnv<'db> {
         );
 
         TypedBodyTables {
+            written_target_types: Vec::new(),
             body: Some(self.body),
             result_ty,
             signature,

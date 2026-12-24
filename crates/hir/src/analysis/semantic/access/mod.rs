@@ -1061,6 +1061,16 @@ fn emit_target_type_diags<'db>(
     let typed = instance.key(db).typed_body(db);
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
+    if !crate::analysis::ty::scope_allows_all_primitives(db, scope)
+        && instance
+            .effect_requirements(db)
+            .iter()
+            .any(|req| req.key.contains_denied_primitive(db, scope, assumptions))
+    {
+        diags.push(Box::new(TyLowerDiag::GpuU64RequiresCapability {
+            span: body.span().into(),
+        }));
+    }
     let mut check = |ty: TyId<'db>, span: DynLazySpan<'db>, position| {
         let ty = crate::analysis::ty::normalize::normalize_ty(db, ty, scope, assumptions);
         if ty.contains_denied_primitive(db, Some(scope)) {
@@ -1076,6 +1086,9 @@ fn emit_target_type_diags<'db>(
             }));
         }
     };
+    for (ty, span) in typed.written_target_types() {
+        check(*ty, span.clone(), "a type annotation or argument");
+    }
     for (id, pat) in body.pats(db).iter() {
         if pat.is_present() {
             check(

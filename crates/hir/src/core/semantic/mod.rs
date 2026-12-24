@@ -1948,6 +1948,29 @@ pub enum EffectRequirementKey<'db> {
 }
 
 impl<'db> EffectRequirementKey<'db> {
+    pub(crate) fn contains_denied_primitive(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        let denied = |ty: TyId<'db>| {
+            normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
+        };
+        match self {
+            Self::Type(ty) => denied(*ty),
+            Self::Trait(inst) => inst
+                .args(db)
+                .iter()
+                .skip(1)
+                .copied()
+                .chain(inst.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
+                .any(denied),
+            // Row components are separate requirements after expansion.
+            Self::Row(_) | Self::Other => false,
+        }
+    }
+
     pub fn from_parts(
         key_kind: EffectKeyKind,
         key_ty: Option<TyId<'db>>,

@@ -223,3 +223,38 @@ fn probe() uses (h: Host) { let _ = h.inspect() }
         "{errors}"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_effect_key() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+trait Request<T> {}
+struct Provider {}
+impl<T> Request<T> for Provider {}
+fn helper<T: UnsignedAbs>() uses (r: Request<T::Output>) {}
+#[test]
+fn probe() { with (Provider {}) { helper<i64>() } }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_associated_call() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+struct Marker<X> {}
+impl<X> Marker<X> { fn run() {} }
+fn helper<T: UnsignedAbs>() { Marker<T::Output>::run() }
+#[test]
+fn probe() { helper<i64>() }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}
