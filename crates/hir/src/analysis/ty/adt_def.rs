@@ -356,45 +356,76 @@ fn has_only_structural_fields<'db>(
     db: &'db dyn HirAnalysisDb,
     root: AdtDef<'db>,
     leaf: Leaf,
+    cache: &mut FxHashMap<TyId<'db>, bool>,
 ) -> bool {
-    let mut pending = vec![TyId::adt(db, root)];
+    let root = TyId::adt(db, root);
+    if let Some(&value) = cache.get(&root) {
+        return value;
+    }
+    // Collect reverse dependencies before propagating nonstructural leaves.
+    // A cycle is structural only when none of its exits reach such a leaf.
+    let mut parents: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    let mut pending = vec![root];
     let mut seen = FxHashSet::default();
+    let mut opaque = Vec::new();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;
         }
+        if let Some(&value) = cache.get(&ty) {
+            if !value {
+                opaque.push(ty);
+            }
+            continue;
+        }
         if leaf.matches(db, ty) {
-            return false;
+            opaque.push(ty);
+            continue;
         }
         let (base, args) = ty.decompose_ty_app(db);
+        let mut edge = |child| {
+            parents.entry(child).or_default().push(ty);
+            pending.push(child);
+        };
         match base.data(db) {
-            TyData::TyBase(TyBase::Adt(adt)) => {
-                let held = adt_field_params(db, *adt, Hold::Possible);
-                pending.extend(args.iter().enumerate().filter_map(|(idx, &arg)| {
-                    (matches!(leaf, Leaf::Primitive(_)) || held.get(idx).copied().unwrap_or(true))
-                        .then_some(arg)
-                }));
-                pending.extend(
-                    adt.fields(db)
-                        .iter()
-                        .flat_map(|v| v.iter_types(db))
-                        .map(|field| field.instantiate_identity()),
-                );
+            TyData::TyBase(TyBase::Adt(adt)) if args.is_empty() => {
+                for field in adt.fields(db).iter().flat_map(|v| v.iter_types(db)) {
+                    edge(field.instantiate_identity());
+                }
             }
-            TyData::TyBase(TyBase::Prim(_)) => pending.extend_from_slice(args),
+            TyData::TyBase(TyBase::Adt(adt)) => {
+                edge(base);
+                let held = adt_field_params(db, *adt, Hold::Possible);
+                for (idx, &arg) in args.iter().enumerate() {
+                    if matches!(leaf, Leaf::Primitive(_)) || held.get(idx).copied().unwrap_or(true)
+                    {
+                        edge(arg);
+                    }
+                }
+            }
+            TyData::TyBase(TyBase::Prim(_)) => args.iter().copied().for_each(edge),
             TyData::ConstTy(_) | TyData::Never => {}
             TyData::TyParam(_) if args.is_empty() => {}
-            _ => return false,
+            _ => opaque.push(ty),
         }
     }
-    true
+    while let Some(ty) = opaque.pop() {
+        if seen.remove(&ty) {
+            cache.insert(ty, false);
+            if let Some(users) = parents.remove(&ty) {
+                opaque.extend(users);
+            }
+        }
+    }
+    cache.extend(seen.into_iter().map(|ty| (ty, true)));
+    cache[&root]
 }
 
 #[derive(Default)]
 struct StructuralScan<'db> {
     leaf: Leaf,
     budget_exceeded: bool,
-    structural: FxHashMap<AdtDef<'db>, bool>,
+    structural: FxHashMap<TyId<'db>, bool>,
     total_expansions: usize,
     total_reentries: usize,
     reentries: FxHashMap<AdtDef<'db>, usize>,
@@ -479,10 +510,7 @@ impl<'db> StructuralScan<'db> {
                             && arg.has_projection(db)
                     });
                     if !held_projection
-                        && *self
-                            .structural
-                            .entry(*adt)
-                            .or_insert_with(|| has_only_structural_fields(db, *adt, self.leaf))
+                        && has_only_structural_fields(db, *adt, self.leaf, &mut self.structural)
                     {
                         push_held(&mut pending);
                         self.seen.insert(ty);

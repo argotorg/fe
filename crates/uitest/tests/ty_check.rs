@@ -1931,3 +1931,20 @@ fn probe(_ x: Ignore<u64>) {}
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_associated_row_definition() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+trait Handles { uses E }
+struct Stage<T> {}
+impl<T: UnsignedAbs> Handles for Stage<T> { uses E = (x: T::Output) }
+struct Pipeline {}
+impl Handles for Pipeline { uses E = (<Stage<i64> as Handles>::E) }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

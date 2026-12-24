@@ -1973,18 +1973,42 @@ impl<'db> EffectRequirementKey<'db> {
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
     ) -> bool {
-        let (inst, include_subject) = match self {
-            Self::Type(ty) => {
-                return normalize_ty(db, *ty, scope, assumptions)
-                    .contains_denied_primitive(db, Some(scope));
+        use crate::analysis::ty::effects::rows::direct_row_components;
+
+        // Inspect each distinct projected row once, including intermediate
+        // subjects. Growing substitutions can generate infinitely many keys.
+        const MAX_ROWS: usize = 16_384;
+        let mut pending = vec![self.clone()];
+        let mut seen = FxHashSet::default();
+        while let Some(key) = pending.pop() {
+            let denied = match key {
+                Self::Type(ty) => normalize_ty(db, ty, scope, assumptions)
+                    .contains_denied_primitive(db, Some(scope)),
+                // A trait key's Self is supplied by the provider.
+                Self::Trait(inst) => inst.contains_denied_primitive(db, scope, assumptions, false),
+                Self::Row(row) => {
+                    if !seen.insert(row) {
+                        continue;
+                    }
+                    if seen.len() > MAX_ROWS
+                        || row
+                            .inst
+                            .contains_denied_primitive(db, scope, assumptions, true)
+                    {
+                        return true;
+                    }
+                    if let Some(parts) = direct_row_components(db, row, scope, assumptions) {
+                        pending.extend(parts.into_iter().map(|part| part.key));
+                    }
+                    continue;
+                }
+                Self::Other => continue,
+            };
+            if denied {
+                return true;
             }
-            // A trait key's Self is supplied by the provider. A projected
-            // row's subject is itself a type written in the declaration.
-            Self::Trait(inst) => (*inst, false),
-            Self::Row(row) => (row.inst, true),
-            Self::Other => return false,
-        };
-        inst.contains_denied_primitive(db, scope, assumptions, include_subject)
+        }
+        false
     }
 
     pub fn from_parts(
