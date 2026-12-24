@@ -2084,7 +2084,7 @@ fn check_generated(body: &str, assertions: &str) -> String {
     let source = format!(
         r#"
 use core::meta::*
-use core::reflect::Reflect
+use core::reflect::{{Reflect, field}}
 
 pub struct Factory<const x: u256> {{}}
 impl<const x: u256> Generate for Factory<x> {{
@@ -2603,4 +2603,42 @@ fn quote_regression_extern_definition() {
         errors.contains("extern function cannot have a body"),
         "{errors}"
     );
+}
+
+#[test]
+fn quote_regression_field_owner() {
+    let errors = check_generated(
+        r#"
+        let member = field(A, 0)
+        quote { pub fn read(_ b: B) -> u256 { b.${member} } }
+    "#,
+        "pub struct A { pub value: u256 }\npub struct B { pub value: u256 }",
+    );
+    assert!(errors.contains("type mismatch"), "{errors}");
+}
+
+#[test]
+fn quote_regression_tuple_constructor_type() {
+    let errors = check_generated(
+        r#"
+        let pair: Type = (u8, bool)
+        let values = append<Init>(init(quote { true }), init(quote { false }))
+        let body = construct(pair, values)
+        quote { pub fn test() -> (bool, bool) { ${body} } }
+    "#,
+        "",
+    );
+    assert!(errors.contains("type mismatch"), "{errors}");
+}
+
+#[test]
+fn quote_regression_format_spread() {
+    let errors = check_generated(
+        r#"
+        let values = append<Init>(init(quote { true }), init(quote { false }))
+        quote { pub fn test() { let _ = format!(${..values}) } }
+    "#,
+        "",
+    );
+    assert!(errors.is_empty(), "{errors}");
 }

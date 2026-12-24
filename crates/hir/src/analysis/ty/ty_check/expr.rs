@@ -5981,6 +5981,17 @@ impl<'db> TyChecker<'db> {
         if let Some(resolved_field) =
             resolve_place_field(self.db, self.env.scope(), lhs_place_ty, *field)
         {
+            if let Some(crate::hir_def::body::QuoteExprInfo::FieldOwner(owner)) =
+                self.body().quote_info(self.db).get(&expr)
+            {
+                let owner = crate::analysis::ty::ty_lower::lower_hir_ty(
+                    self.db,
+                    *owner,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                );
+                self.equate_ty(resolved_field.base_ty, owner, expr.span(self.body()).into());
+            }
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
             // An access part of a product parameter is as writable as its
             // access.
@@ -6055,6 +6066,18 @@ impl<'db> TyChecker<'db> {
     ) -> ExprProp<'db> {
         let Expr::Tuple(elems) = expr_data else {
             unreachable!()
+        };
+
+        let expected = match self.body().quote_info(self.db).get(&expr) {
+            Some(crate::hir_def::body::QuoteExprInfo::TupleConstructor(ty)) => {
+                crate::analysis::ty::ty_lower::lower_hir_ty(
+                    self.db,
+                    *ty,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                )
+            }
+            _ => expected,
         };
 
         if expected

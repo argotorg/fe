@@ -209,7 +209,30 @@ impl<'db> Expr<'db> {
                 {
                     match hole {
                         common::generation::FrozenHoleValue::Field(field_ref) => {
-                            Some(ctxt.f_ctxt.field_index_from_frozen_ref(&field_ref)).into()
+                            use common::generation::{FrozenDeclKind, FrozenFieldOwner, FrozenTy};
+                            let owner = match &field_ref.owner {
+                                FrozenFieldOwner::Struct { decl, args } => FrozenTy::Declared {
+                                    kind: FrozenDeclKind::Struct,
+                                    decl: decl.clone(),
+                                    args: args.clone(),
+                                },
+                                FrozenFieldOwner::Tuple(items) => FrozenTy::Tuple(items.clone()),
+                                FrozenFieldOwner::Variant(_) => {
+                                    ctxt.f_ctxt.report_generation_error(
+                                        "variant fields require a matching variant pattern",
+                                    );
+                                    return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
+                                }
+                            };
+                            let ty = ctxt.f_ctxt.lower_frozen_ty(&owner);
+                            let index = ctxt.f_ctxt.field_index_from_frozen_ref(&field_ref);
+                            let id = ctxt.push_expr(
+                                Self::Field(receiver, Partial::Present(index)),
+                                HirOrigin::raw(&ast),
+                            );
+                            ctxt.quote_info
+                                .insert(id, crate::hir_def::body::QuoteExprInfo::FieldOwner(ty));
+                            return id;
                         }
                         common::generation::FrozenHoleValue::Ident(ident) => Some(
                             FieldIndex::Ident(IdentId::new(ctxt.f_ctxt.db(), ident.spelling)),
@@ -512,15 +535,16 @@ impl<'db> Expr<'db> {
                 .collect();
             ctxt.push_expr(Self::Call(callee, args), HirOrigin::Expanded(ptr))
         };
-        let mut args = call.args().into_iter().flatten();
-
         ctxt.f_ctxt.enter_block_scope();
+        let mut expanded = Vec::new();
+        if let Some(args) = call.args() {
+            CallArg::visit_args(ctxt, args, |arg, ptr| expanded.push((arg.expr, ptr)));
+        }
+        let mut args = expanded.into_iter();
         // `write!`'s buffer, if given, and the span its errors point at.
         let buffer = matches!(format, FormatMacro::Write | FormatMacro::Writeln).then(|| {
-            args.next().map_or((None, ptr), |arg| {
-                let buffer = Self::push_to_body_opt(ctxt, arg.expr());
-                (Some(buffer), SyntaxNodePtr::new(arg.syntax()))
-            })
+            args.next()
+                .map_or((None, ptr), |(expr, ptr)| (Some(expr), ptr))
         });
         let access = buffer.and_then(|(buffer, _)| buffer).filter(|&buffer| {
             let mut expr = buffer;
@@ -557,12 +581,7 @@ impl<'db> Expr<'db> {
         )];
         // Each argument's call has the argument's span, which its errors
         // point at.
-        let mut values = args
-            .map(|arg| {
-                let ptr = SyntaxNodePtr::new(arg.syntax());
-                (Self::push_to_body_opt(ctxt, arg.expr()), ptr)
-            })
-            .collect::<Vec<_>>();
+        let mut values = args.collect::<Vec<_>>();
         if matches!(
             format,
             FormatMacro::Writeln | FormatMacro::Println | FormatMacro::Eprintln
@@ -770,7 +789,17 @@ impl<'db> CallArg<'db> {
         args: ast::CallArgList,
     ) -> Vec<Self> {
         let mut out = Vec::new();
+        Self::visit_args(ctxt, args, |arg, _| out.push(arg));
+        out
+    }
+
+    fn visit_args(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        args: ast::CallArgList,
+        mut visit: impl FnMut(Self, SyntaxNodePtr),
+    ) {
         for arg in args {
+            let ptr = SyntaxNodePtr::new(arg.syntax());
             if arg.label().is_none()
                 && arg.label_hole().is_none()
                 && let Some(expr) = arg.expr()
@@ -783,14 +812,16 @@ impl<'db> CallArg<'db> {
                     let mut expr_ids = Vec::new();
                     ctxt.lower_frozen_init_exprs_into(&code, &mut expr_ids);
                     for expr in expr_ids {
-                        out.push(Self { label: None, expr });
+                        visit(Self { label: None, expr }, ptr);
                     }
+                } else {
+                    ctxt.f_ctxt
+                        .report_generation_error("expected Code<Init> in argument spread");
                 }
             } else {
-                out.push(Self::lower_ast(ctxt, arg));
+                visit(Self::lower_ast(ctxt, arg), ptr);
             }
         }
-        out
     }
 }
 

@@ -1066,7 +1066,9 @@ impl<'db> FileLowerCtxt<'db> {
                     return;
                 }
                 let declaration = match functions.get(&name) {
-                    Some(Some(signature)) if phase == DerivePhase::Implementation => Some(*signature),
+                    Some(Some(signature)) if phase == DerivePhase::Implementation => {
+                        Some(*signature)
+                    }
                     Some(_) => {
                         ctxt.report_generation_error(format!(
                             "duplicate derived member {}",
@@ -1355,7 +1357,15 @@ impl<'db> BodyCtxt<'_, 'db> {
             .map(|init| self.lower_frozen_expr_code(init))
             .collect();
         match ty {
-            FrozenTy::Tuple(_) => self.push_expr(Expr::Tuple(lowered_inits), origin),
+            FrozenTy::Tuple(_) => {
+                let id = self.push_expr(Expr::Tuple(lowered_inits), origin);
+                let ty = self.f_ctxt.lower_frozen_ty(ty);
+                self.quote_info.insert(
+                    id,
+                    crate::hir_def::body::QuoteExprInfo::TupleConstructor(ty),
+                );
+                id
+            }
             FrozenTy::Declared { decl, args, .. } => {
                 let Some((scope, display)) = self.f_ctxt.resolve_frozen_decl_ref(decl) else {
                     return self.push_invalid_expr(origin);
