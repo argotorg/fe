@@ -168,14 +168,12 @@ fn parse_event_fields<'db>(
     struct_name: Option<&str>,
 ) -> ParsedEventFields<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
 
     let mut hir_fields = Vec::new();
     let mut ordered_field_types = Vec::new();
     let mut indexed_fields = Vec::new();
     let mut data_fields = Vec::new();
     let mut indexed_ranges = Vec::new();
-    let mut indexed_count = 0usize;
 
     let mut is_valid = true;
 
@@ -212,18 +210,15 @@ fn parse_event_fields<'db>(
             let attrs = lower_attrs_without_named(ctxt, field.attr_list(), "indexed");
             let indexed_range = indexed_attrs.first().map(|attr| attr.range);
             let is_indexed = indexed_range.is_some();
-            if is_indexed {
-                indexed_count += 1;
-                if let Some(r) = indexed_range {
-                    indexed_ranges.push(r);
-                }
+            if let Some(range) = indexed_range {
+                indexed_ranges.push(ctxt.source_location(range));
             }
             if indexed_attrs.iter().any(|attr| !attr.is_bare()) || indexed_attrs.len() > 1 {
                 is_valid = false;
             }
 
-            let name_tok = field.name();
-            let name_ident = IdentId::lower_token_partial(ctxt, name_tok.clone());
+            let name_ident =
+                super::item::lower_declared_name(ctxt, field.name(), field.name_hole());
 
             let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
 
@@ -242,6 +237,11 @@ fn parse_event_fields<'db>(
             // in the TOPIC0 computation. Non-path types (tuples, etc.) are not
             // supported as event fields.
             let TypeKind::Path(Partial::Present(_)) = ty.data(db) else {
+                let (file, primary_range) = ctxt.source_location(
+                    field
+                        .ty()
+                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                );
                 ctxt.report(AbiFieldDiagnostic {
                     kind: if matches!(ty.data(db), TypeKind::Array(..)) {
                         AbiFieldDiagnosticKind::UnsupportedArray
@@ -251,11 +251,9 @@ fn parse_event_fields<'db>(
                     context: AbiFieldContext::Event,
                     ty: ty.pretty_print(db),
                     file,
-                    primary_range: field
-                        .ty()
-                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                    primary_range,
                     struct_name: struct_name.map(|s| s.to_string()),
-                    field_name: name_tok.map(|n| n.text().to_string()),
+                    field_name: Some(name_ident.data(db).to_string()),
                 });
                 is_valid = false;
                 return;
@@ -271,11 +269,8 @@ fn parse_event_fields<'db>(
         },
     );
 
-    if indexed_count > 3 {
-        let primary_range = indexed_ranges
-            .get(3)
-            .copied()
-            .unwrap_or_else(|| ast.syntax().text_range());
+    if let Some(&(file, primary_range)) = indexed_ranges.get(3) {
+        let indexed_count = indexed_ranges.len();
         ctxt.report(EventError {
             kind: EventErrorKind::TooManyIndexedFields { indexed_count },
             file,

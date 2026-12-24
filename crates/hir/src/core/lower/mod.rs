@@ -344,6 +344,22 @@ impl<'db> FileLowerCtxt<'db> {
         self.builder.build(self.diagnostics, self.generation_errors)
     }
 
+    /// Reopened quotation syntax starts at zero. Map diagnostics back to
+    /// the producer while the innermost spread's frame is still active.
+    pub(super) fn source_location(
+        &self,
+        range: parser::TextRange,
+    ) -> (common::file::File, parser::TextRange) {
+        let db = self.db();
+        match self.active_quote_origin() {
+            Some(origin) => (
+                origin.producer.top_mod(db).file(db),
+                range + origin.range.start(),
+            ),
+            None => (self.top_mod().file(db), range),
+        }
+    }
+
     pub(super) fn report(&mut self, diagnostic: impl Into<LowerDiagnostic>) {
         self.diagnostics.push(diagnostic.into());
     }

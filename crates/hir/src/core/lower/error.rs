@@ -181,7 +181,6 @@ fn parse_error_fields<'db>(
     struct_name: Option<&str>,
 ) -> ParsedErrorFields<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
 
     let mut hir_fields = Vec::new();
     let mut field_type_paths = Vec::new();
@@ -204,8 +203,8 @@ fn parse_error_fields<'db>(
         &mut |ctxt, field: ast::RecordFieldDef| {
             super::item::report_unsupported_field_mut(ctxt, &field, "error field");
             let attrs = AttrListId::lower_ast_opt(ctxt, field.attr_list());
-            let name_tok = field.name();
-            let name_ident = IdentId::lower_token_partial(ctxt, name_tok.clone());
+            let name_ident =
+                super::item::lower_declared_name(ctxt, field.name(), field.name_hole());
             let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
             let vis = super::lower_field_visibility(&field);
 
@@ -217,6 +216,11 @@ fn parse_error_fields<'db>(
             };
 
             let TypeKind::Path(Partial::Present(path)) = ty.data(db) else {
+                let (file, primary_range) = ctxt.source_location(
+                    field
+                        .ty()
+                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                );
                 ctxt.report(AbiFieldDiagnostic {
                     kind: if matches!(ty.data(db), TypeKind::Array(..)) {
                         AbiFieldDiagnosticKind::UnsupportedArray
@@ -226,11 +230,9 @@ fn parse_error_fields<'db>(
                     context: AbiFieldContext::Error,
                     ty: ty.pretty_print(db),
                     file,
-                    primary_range: field
-                        .ty()
-                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                    primary_range,
                     struct_name: struct_name.map(|s| s.to_string()),
-                    field_name: name_tok.map(|n| n.text().to_string()),
+                    field_name: Some(name_ident.data(db).to_string()),
                 });
                 is_valid = false;
                 return;

@@ -2875,7 +2875,8 @@ use core::reflect::Reflect
 pub struct Api {}
 impl Generate for Api {
     fn generate() -> Code<Item> uses (Reflect) {
-        let data: Code<Fields> = quote fields { amount: u256 }
+        let name = ident_of([97, 109, 111, 117, 110, 116])
+        let data: Code<Fields> = quote fields { ${name}: u256 }
         let topics: Code<Fields> = quote fields {
             #[indexed]
             id: u256,
@@ -2973,4 +2974,26 @@ fn quote_regression_interned_bind_mode() {
         "const MODE: BindMode = BindMode::Ref",
     );
     assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_abi_field_location() {
+    let errors = check_generated(
+        r#"
+        let fields: Code<Fields> = quote fields { bad: (u8, u8) }
+        quote {
+            #[event]
+            pub struct Paid { ${..fields} }
+            #[error]
+            pub struct Failed { ${..fields} }
+        }
+        "#,
+        "",
+    );
+    assert_eq!(
+        errors.matches("unsupported ABI field type").count(),
+        2,
+        "{errors}"
+    );
+    assert_eq!(errors.matches("bad: (u8, u8)").count(), 2, "{errors}");
 }
