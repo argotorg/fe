@@ -28,7 +28,7 @@ petgraph.workspace = true
 rayon = "1"
 rustc-hash.workspace = true
 ruint.workspace = true
-salsa.workspace = true
+salsa = { workspace = true, features = ["accumulator"] }
 smallvec.workspace = true
 smallvec1.workspace = true
 thin-vec.workspace = true

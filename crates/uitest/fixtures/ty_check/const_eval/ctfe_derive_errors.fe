@@ -50,7 +50,7 @@ impl Derive<trait Dummy> for BadNestingDerive {
                 }
             })
             quote stmts {
-                let _ = ${ _inner }
+                let ${_outer.pattern()} = ${ _inner }
             }
         })
         quote {

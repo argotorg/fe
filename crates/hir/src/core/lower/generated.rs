@@ -968,24 +968,32 @@ impl<'db> FileLowerCtxt<'db> {
                 ctxt.report_generation_error("expected an item list in Code<Item>");
                 return;
             };
-            for child in list.syntax().children() {
-                if matches!(
-                    child.kind(),
-                    SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr
-                ) {
-                    match ctxt.lookup_quote_hole(child.text_range()) {
-                        Some(FrozenHoleValue::Code(nested))
-                            if nested.kind() == FrozenCodeKind::Item =>
-                        {
-                            ctxt.visit_items(&nested, visit)
-                        }
-                        _ => ctxt.report_generation_error("expected Code<Item> in item splice"),
-                    }
-                } else {
-                    visit(ctxt, child);
-                }
-            }
+            ctxt.visit_item_list(list.syntax(), visit);
         });
+    }
+
+    pub(super) fn visit_item_list(
+        &mut self,
+        list: &parser::SyntaxNode,
+        visit: &mut impl FnMut(&mut Self, parser::SyntaxNode),
+    ) {
+        for child in list.children() {
+            if matches!(
+                child.kind(),
+                SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr
+            ) {
+                match self.lookup_quote_hole(child.text_range()) {
+                    Some(FrozenHoleValue::Code(nested))
+                        if nested.kind() == FrozenCodeKind::Item =>
+                    {
+                        self.visit_items(&nested, visit)
+                    }
+                    _ => self.report_generation_error("expected Code<Item> in item splice"),
+                }
+            } else {
+                visit(self, child);
+            }
+        }
     }
 
     pub(super) fn lower_frozen_impl_trait_items(
@@ -1009,34 +1017,10 @@ impl<'db> FileLowerCtxt<'db> {
                 match item.kind() {
                     Some(ast::ItemKind::Func(f)) => func = Some(f),
                     Some(ast::ItemKind::TypeAlias(alias)) => {
-                        ty = Some(AssocTyDef {
-                            attributes: crate::hir_def::AttrListId::lower_ast_opt(
-                                ctxt,
-                                alias.attr_list(),
-                            ),
-                            name: super::item::lower_declared_name(
-                                ctxt,
-                                alias.alias(),
-                                alias.name_hole(),
-                            ),
-                            type_ref: TypeId::lower_ast_partial(ctxt, alias.ty()),
-                            is_shape: false,
-                        })
+                        ty = AssocTyDef::lower_quoted(ctxt, alias)
                     }
                     Some(ast::ItemKind::Const(c)) => {
-                        constant = Some(AssocConstDef {
-                            attributes: crate::hir_def::AttrListId::lower_ast_opt(
-                                ctxt,
-                                c.attr_list(),
-                            ),
-                            vis: super::lower_visibility(&c),
-                            name: super::item::lower_declared_name(ctxt, c.name(), c.name_hole()),
-                            ty: TypeId::lower_ast_partial(ctxt, c.ty()),
-                            value: c
-                                .value()
-                                .map(|val| Body::lower_ast_nameless(ctxt, val))
-                                .into(),
-                        })
+                        constant = Some(AssocConstDef::lower_quoted(ctxt, c))
                     }
                     _ => ctxt.report_generation_error("item is not an associated member"),
                 }
@@ -2235,4 +2219,38 @@ fn find_decl_name_at_range(root: &parser::SyntaxNode, range: TextRange) -> Optio
         }
     }
     None
+}
+
+impl<'db> AssocTyDef<'db> {
+    pub(super) fn lower_quoted(
+        ctxt: &mut FileLowerCtxt<'db>,
+        alias: ast::TypeAlias,
+    ) -> Option<Self> {
+        use parser::ast::GenericParamsOwner;
+        if alias.generic_params().is_some() {
+            ctxt.report_generation_error("associated types cannot declare generic parameters");
+            return None;
+        }
+        Some(AssocTyDef {
+            attributes: crate::hir_def::AttrListId::lower_ast_opt(ctxt, alias.attr_list()),
+            name: super::item::lower_declared_name(ctxt, alias.alias(), alias.name_hole()),
+            type_ref: TypeId::lower_ast_partial(ctxt, alias.ty()),
+            is_shape: false,
+        })
+    }
+}
+
+impl<'db> AssocConstDef<'db> {
+    pub(super) fn lower_quoted(ctxt: &mut FileLowerCtxt<'db>, c: ast::Const) -> Self {
+        AssocConstDef {
+            attributes: crate::hir_def::AttrListId::lower_ast_opt(ctxt, c.attr_list()),
+            vis: super::lower_visibility(&c),
+            name: super::item::lower_declared_name(ctxt, c.name(), c.name_hole()),
+            ty: TypeId::lower_ast_partial(ctxt, c.ty()),
+            value: c
+                .value()
+                .map(|val| Body::lower_ast_nameless(ctxt, val))
+                .into(),
+        }
+    }
 }

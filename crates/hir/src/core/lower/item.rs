@@ -108,8 +108,35 @@ pub(crate) fn lower_module_items(ctxt: &mut FileLowerCtxt<'_>, items: ast::ItemL
     if !cfg_holds(ctxt, items.inner_attr_list(), target("module", None)) {
         return;
     }
-    for item in items {
-        ItemKind::lower_ast(ctxt, item);
+    ctxt.visit_item_list(items.syntax(), &mut |ctxt, child| {
+        if let Some(item) = ast::Item::cast(child) {
+            ItemKind::lower_ast(ctxt, item);
+        } else if ctxt.generated_origin.is_some() {
+            ctxt.report_generation_error("expected a module item");
+        }
+    });
+}
+
+impl FileLowerCtxt<'_> {
+    fn visit_associated_items(
+        &mut self,
+        list: &parser::SyntaxNode,
+        mut visit: impl FnMut(&mut Self, parser::SyntaxNode),
+    ) {
+        self.visit_item_list(list, &mut |ctxt, child| {
+            // Module quotations wrap each declaration in Item. Associated
+            // lists contain the same function node without the wrapper.
+            if let Some(item) = ast::Item::cast(child.clone()) {
+                match item.kind() {
+                    Some(ast::ItemKind::Func(f)) => visit(ctxt, f.syntax().clone()),
+                    Some(ast::ItemKind::Const(c)) => visit(ctxt, c.syntax().clone()),
+                    Some(ast::ItemKind::TypeAlias(t)) => visit(ctxt, t.syntax().clone()),
+                    _ => ctxt.report_generation_error("item is not an associated member"),
+                }
+            } else {
+                visit(ctxt, child);
+            }
+        });
     }
 }
 
@@ -1063,7 +1090,21 @@ impl<'db> Impl<'db> {
 
         let mut consts = vec![];
         if let Some(item_list) = ast.item_list() {
-            for impl_item in item_list {
+            ctxt.visit_associated_items(item_list.syntax(), |ctxt, child| {
+                let Some(impl_item) = ast::ImplItem::cast(child.clone()) else {
+                    if ctxt.generated_origin.is_none() {
+                        return;
+                    }
+                    if let Some(c) = ast::Const::cast(child.clone()) {
+                        let constant = AssocConstDef::lower_quoted(ctxt, c);
+                        consts.push(constant);
+                    } else {
+                        ctxt.report_generation_error(
+                            "item is not valid in this associated item list",
+                        );
+                    }
+                    return;
+                };
                 match impl_item.kind() {
                     ast::ImplItemKind::Func(func) => {
                         validate_func_attrs(
@@ -1076,7 +1117,7 @@ impl<'db> Impl<'db> {
                             ctxt.report_generation_error(
                                 "generated implementation requires a body",
                             );
-                            continue;
+                            return;
                         }
                         Func::lower_ast(ctxt, func);
                     }
@@ -1090,7 +1131,7 @@ impl<'db> Impl<'db> {
                         consts.push(AssocConstDef::lower_ast(ctxt, c));
                     }
                 }
-            }
+            });
         }
 
         let impl_ = Self::new(
@@ -1141,7 +1182,36 @@ impl<'db> Trait<'db> {
         let mut rows = vec![];
 
         if let Some(item_list) = ast.item_list() {
-            for impl_item in item_list {
+            ctxt.visit_associated_items(item_list.syntax(), |ctxt, child| {
+                let Some(impl_item) = ast::TraitItem::cast(child.clone()) else {
+                    if ctxt.generated_origin.is_none() {
+                        return;
+                    }
+                    if let Some(c) = ast::Const::cast(child.clone()) {
+                        let constant = AssocConstDef::lower_quoted(ctxt, c);
+                        consts.push(AssocConstDecl {
+                            attributes: constant.attributes,
+                            name: constant.name,
+                            ty: constant.ty,
+                            default: constant.value.to_opt().map(Partial::Present),
+                        });
+                    } else if let Some(t) = ast::TypeAlias::cast(child) {
+                        let Some(alias) = AssocTyDef::lower_quoted(ctxt, t) else {
+                            return;
+                        };
+                        types.push(AssocTyDecl {
+                            attributes: alias.attributes,
+                            name: alias.name,
+                            bounds: Vec::new(),
+                            default: alias.type_ref.to_opt(),
+                        });
+                    } else {
+                        ctxt.report_generation_error(
+                            "item is not valid in this associated item list",
+                        );
+                    }
+                    return;
+                };
                 match impl_item.kind() {
                     ast::TraitItemKind::Func(func) => {
                         validate_func_attrs(
@@ -1181,7 +1251,7 @@ impl<'db> Trait<'db> {
                         types.push(AssocTyDecl::lower_shape_ast(ctxt, shape));
                     }
                 };
-            }
+            });
         }
 
         let trait_ = Self::new(
@@ -1310,7 +1380,26 @@ impl<'db> ImplTrait<'db> {
         let mut consts = vec![];
         let mut rows = vec![];
         if let Some(item_list) = ast.item_list() {
-            for impl_item in item_list {
+            ctxt.visit_associated_items(item_list.syntax(), |ctxt, child| {
+                let Some(impl_item) = ast::TraitItem::cast(child.clone()) else {
+                    if ctxt.generated_origin.is_none() {
+                        return;
+                    }
+                    if let Some(c) = ast::Const::cast(child.clone()) {
+                        let constant = AssocConstDef::lower_quoted(ctxt, c);
+                        consts.push(constant);
+                    } else if let Some(t) = ast::TypeAlias::cast(child) {
+                        let Some(alias) = AssocTyDef::lower_quoted(ctxt, t) else {
+                            return;
+                        };
+                        types.push(alias);
+                    } else {
+                        ctxt.report_generation_error(
+                            "item is not valid in this associated item list",
+                        );
+                    }
+                    return;
+                };
                 match impl_item.kind() {
                     ast::TraitItemKind::Func(func) => {
                         validate_func_attrs(
@@ -1323,7 +1412,7 @@ impl<'db> ImplTrait<'db> {
                             ctxt.report_generation_error(
                                 "generated implementation requires a body",
                             );
-                            continue;
+                            return;
                         }
                         Func::lower_ast(ctxt, func);
                     }
@@ -1356,7 +1445,7 @@ impl<'db> ImplTrait<'db> {
                         types.push(AssocTyDef::lower_shape_ast(ctxt, shape));
                     }
                 };
-            }
+            });
         }
 
         if derive_provider.is_some() && ast.item_list().is_none() {

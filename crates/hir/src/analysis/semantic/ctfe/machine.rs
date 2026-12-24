@@ -1606,6 +1606,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::InvalidOperation { origin, message }.into());
         }
         let body = self.const_evaluable_body(instance, origin)?;
+        if let Some(root) = self.trust_root
+            && root != owner.scope().ingot(self.db)
+            && let Err(message) = crate::analysis::semantic::access::trust::check_inference_trust(
+                self.db, root, owner,
+            )
+        {
+            return Err(CtfeError::InvalidOperation { origin, message }.into());
+        }
         // Const-item frames are exempt from the limit: the const stack's
         // cycle check already bounds them (each const is evaluated at most
         // once per path), and a long but finite chain of const definitions

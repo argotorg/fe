@@ -2684,3 +2684,43 @@ fn quote_regression_private_method() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_nested_module_items() {
+    let errors = check_generated(
+        r#"
+        let items: Code<Item> = quote { pub const N: u256 = 8 }
+        quote { pub mod inner { ${..items} } }
+    "#,
+        "static_assert(generated::inner::N == 8)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_nested_impl_items() {
+    let errors = check_generated(
+        r#"
+        let methods: Code<Item> = quote { pub fn answer(self) -> u256 { 42 } }
+        quote { pub struct A {}
+                impl A { ${..methods} } }
+    "#,
+        "pub fn test(_ a: generated::A) -> u256 { a.answer() }",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_nested_trait_items() {
+    let errors = check_generated(
+        r#"
+        let sigs: Code<Item> = quote { fn answer(self) -> u256 }
+        let methods: Code<Item> = quote { fn answer(self) -> u256 { 42 } }
+        quote { pub struct A {}
+                pub trait Answer { ${..sigs} }
+                impl Answer for A { ${..methods} } }
+    "#,
+        "use generated::Answer\npub fn test(_ a: generated::A) -> u256 { a.answer() }",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

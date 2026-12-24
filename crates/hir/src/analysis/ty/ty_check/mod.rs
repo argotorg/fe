@@ -1379,6 +1379,13 @@ pub(crate) fn infer_body<'db>(
     infer_body_query(db, BodyInferenceKey::new(db, owner))
 }
 
+pub(crate) fn inferred_unsafe_constants<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Vec<&'db crate::analysis::semantic::access::trust::UnsafeConstUse> {
+    infer_body_query::accumulated(db, BodyInferenceKey::new(db, owner))
+}
+
 #[salsa::interned]
 struct BodyInferenceKey<'db> {
     #[returns(copy)]

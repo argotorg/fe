@@ -153,6 +153,9 @@ pub(crate) fn check_ctfe_owner_trust<'db>(
     if is_embedded_builtin(owner_ingot.base(db)) && !owner_has_derive_contributors(db, owner) {
         return Ok(());
     }
+    if let Some(body) = owner.body(db) {
+        record_unsafe_const_use(db, body, owner);
+    }
     let trust = UnsafeTrust {
         trusted: db.dependency_graph().trusted_ingots_for(db, root.base(db)),
     };
@@ -161,6 +164,50 @@ pub(crate) fn check_ctfe_owner_trust<'db>(
         return Err(format!(
             "package `{name}` {CTFE_TRUST_ERROR_FRAGMENT}, which is not allowed for this package"
         ));
+    }
+    Ok(())
+}
+
+/// The package responsible for an unsafe constant evaluation. Inference
+/// caches values independently of the package requesting generation, so
+/// retain the evidence alongside the query that produced the value.
+#[salsa::accumulator]
+#[derive(Clone, Debug)]
+pub(crate) struct UnsafeConstUse(pub Url);
+
+#[salsa::tracked(returns(copy))]
+fn record_unsafe_const_use<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _body: crate::hir_def::Body<'db>,
+    owner: BodyOwner<'db>,
+) {
+    use salsa::Accumulator;
+    if unsafe_site(db, owner).is_some() {
+        let ingot = owner.scope().ingot(db);
+        if ingot.kind(db) != IngotKind::StandAlone && !is_embedded_builtin(ingot.base(db)) {
+            UnsafeConstUse(ingot.base(db).clone()).accumulate(db);
+        }
+    }
+}
+
+pub(crate) fn check_inference_trust<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: Ingot<'db>,
+    owner: BodyOwner<'db>,
+) -> Result<(), String> {
+    let uses = crate::analysis::ty::ty_check::inferred_unsafe_constants(db, owner);
+    if uses.is_empty() {
+        return Ok(());
+    }
+    let graph = db.dependency_graph();
+    let trusted = graph.trusted_ingots_for(db, root.base(db));
+    for UnsafeConstUse(url) in uses {
+        if graph.contains_url(db, url) && !trusted.contains(url) {
+            let name = ingot_name(db, url);
+            return Err(format!(
+                "package `{name}` {CTFE_TRUST_ERROR_FRAGMENT}, which is not allowed for this package"
+            ));
+        }
     }
     Ok(())
 }
