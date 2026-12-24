@@ -495,6 +495,9 @@ fn collect_semantic_access_with_blocked<'db>(
             continue;
         }
         let owner = instance.key(db).owner(db);
+        if first_visit {
+            emit_target_type_diags(db, instance, &mut diags);
+        }
         if first_runtime_visit {
             emit_runtime_type_diags(db, instance, &mut diags);
         }
@@ -1037,6 +1040,76 @@ fn collect_runtime_const_eval_failures<'db>(
     diags
 }
 
+fn emit_target_type_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    diags: &mut Vec<Box<dyn DiagnosticVoucher + 'db>>,
+) {
+    use crate::analysis::ty::diagnostics::TyLowerDiag;
+    use crate::analysis::ty::ty_check::LocalBinding;
+    use crate::analysis::ty::ty_def::TyId;
+    use crate::hir_def::CallableDef;
+    use crate::span::DynLazySpan;
+
+    let owner = instance.key(db).owner(db);
+    let Some(body) = owner.body(db) else {
+        return;
+    };
+    if crate::analysis::ty::is_builtin_ingot(owner.scope().ingot(db).kind(db)) {
+        return;
+    }
+    let typed = instance.key(db).typed_body(db);
+    let scope = owner.scope();
+    let assumptions = instance.assumptions(db);
+    let mut check = |ty: TyId<'db>, span: DynLazySpan<'db>, position| {
+        let ty = crate::analysis::ty::normalize::normalize_ty(db, ty, scope, assumptions);
+        if ty.contains_denied_primitive(db, Some(scope)) {
+            diags.push(Box::new(TyLowerDiag::GpuU64RequiresCapability {
+                span: span.clone(),
+            }));
+        }
+        if ty.contains_root_only_provider(db) {
+            diags.push(Box::new(TyLowerDiag::RootEffectTypeInValuePosition {
+                span,
+                ty,
+                position,
+            }));
+        }
+    };
+    for (id, pat) in body.pats(db).iter() {
+        if pat.is_present() {
+            check(
+                typed.pat_ty(db, id),
+                id.span(body).into(),
+                "a local variable",
+            );
+        }
+    }
+    for id in typed.ordinary_value_exprs(db, body) {
+        let ty = match typed.expr_binding(id) {
+            Some(binding @ LocalBinding::EffectParam { .. }) => instance.binding_ty(db, binding),
+            _ => typed.expr_ty(db, id),
+        };
+        check(ty, id.span(body).into(), "a value expression");
+        if let Some(call) = typed.callable_expr(id)
+            && let CallableDef::Func(func) = call.callable_def
+        {
+            // Hidden provider parameters and the method receiver are not
+            // source generic arguments.
+            let params = crate::analysis::ty::ty_lower::collect_generic_params(db, func.into());
+            let start = params.offset_to_explicit_params_position(db);
+            for &arg in call
+                .generic_args()
+                .iter()
+                .skip(start)
+                .take(func.generic_params(db).data(db).len())
+            {
+                check(arg, id.span(body).into(), "a generic argument");
+            }
+        }
+    }
+}
+
 fn emit_runtime_type_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -1052,51 +1125,6 @@ fn emit_runtime_type_diags<'db>(
     let Some(body) = owner.body(db) else {
         return;
     };
-    // Both forwarded effects and generic receivers can hide a restricted
-    // provider until the call is instantiated.
-    let typed = instance.key(db).typed_body(db);
-    if !crate::analysis::ty::is_builtin_ingot(body.scope().ingot(db).kind(db)) {
-        if !crate::analysis::ty::scope_allows_all_primitives(db, owner.scope()) {
-            for (id, expr) in body.exprs(db).iter() {
-                if !expr.is_present() {
-                    continue;
-                }
-                let denied = |ty: TyId<'db>| {
-                    crate::analysis::ty::normalize::normalize_ty(
-                        db,
-                        ty,
-                        owner.scope(),
-                        instance.assumptions(db),
-                    )
-                    .contains_denied_primitive(db, Some(owner.scope()))
-                };
-                if denied(typed.expr_ty(db, id))
-                    || typed
-                        .callable_expr(id)
-                        .is_some_and(|call| call.generic_args().iter().copied().any(denied))
-                {
-                    diags.push(Box::new(TyLowerDiag::GpuU64RequiresCapability {
-                        span: id.span(body).into(),
-                    }));
-                }
-            }
-        }
-        for id in typed.ordinary_value_exprs(db, body) {
-            let ty = match typed.expr_binding(id) {
-                Some(binding @ LocalBinding::EffectParam { .. }) => {
-                    instance.binding_ty(db, binding)
-                }
-                _ => typed.expr_ty(db, id),
-            };
-            if ty.contains_root_only_provider(db) {
-                diags.push(Box::new(TyLowerDiag::RootEffectTypeInValuePosition {
-                    span: id.span(body).into(),
-                    ty,
-                    position: "a value expression",
-                }));
-            }
-        }
-    }
     let Ok(artifacts) = normalize_semantic_body(db, instance) else {
         return;
     };

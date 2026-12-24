@@ -175,3 +175,51 @@ fn probe() { let _ = width<i64>() }
         "{errors}"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_const() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+const fn width<T: UnsignedAbs>() -> usize { core::ptr::size_of<T::Output>() }
+const N: usize = width<i64>()
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_pattern() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+fn helper<T: UnsignedAbs>() { let unused: T::Output }
+#[test]
+fn probe() { helper<i64>() }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_host_argument() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+trait Inspect { fn inspect(self) -> usize }
+impl<T> Inspect for T { fn inspect(self) -> usize { core::ptr::size_of<T>() } }
+#[test]
+fn probe() uses (h: Host) { let _ = h.inspect() }
+"#,
+    );
+    assert!(
+        errors.contains("error[3-0101]") && errors.contains("size_of<T>"),
+        "{errors}"
+    );
+}

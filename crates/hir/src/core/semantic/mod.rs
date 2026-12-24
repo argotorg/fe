@@ -5482,7 +5482,16 @@ pub(crate) fn assoc_ty_value_diags<'db>(
     }
     let normalized = normalize_ty(db, ty, scope, assumptions);
     if !crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
-        if normalized.contains_root_only_provider(db) {
+        // An open associated definition is a type template. Its projection
+        // can grow without bound until substitution. Keep the obligation at
+        // each use, where the concrete shape must be proven admissible.
+        use crate::analysis::ty::adt_def::Search;
+        let forbidden = match normalized.root_provider_search(db) {
+            Search::Found => true,
+            Search::Absent => false,
+            Search::Unknown => !normalized.has_param(db),
+        };
+        if forbidden {
             return vec![
                 TyLowerDiag::RootEffectTypeInValuePosition {
                     span: span.into(),

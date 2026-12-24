@@ -308,12 +308,16 @@ impl<'db> TyId<'db> {
     }
 
     pub fn contains_root_only_provider(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.root_provider_search(db) != super::adt_def::Search::Absent
+    }
+
+    pub(crate) fn root_provider_search(self, db: &'db dyn HirAnalysisDb) -> super::adt_def::Search {
         super::adt_def::structural_search(
             db,
             self,
             PredicateListId::empty_list(db),
             super::adt_def::Leaf::Root,
-        ) != super::adt_def::Search::Absent
+        )
     }
 
     pub(crate) fn contains_denied_primitive(
