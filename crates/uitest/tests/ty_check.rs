@@ -1956,5 +1956,5 @@ fn target_root_abilities_associated_constant_receiver() {
         Target::Gpu,
         "use core::num::IntWord\nfn mask() -> u256 { u64::MASK }",
     );
-    assert!(errors.contains("error[3-0102]"), "{errors}");
+    assert!(errors.contains("error[8-0169]"), "{errors}");
 }
