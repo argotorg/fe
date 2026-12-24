@@ -212,7 +212,7 @@ fn use_crosses_pending_mod_uncached<'db>(
             }
             // Follow re-export chains inside `mod_scope` for the next segment.
             let next_seg = segs.get(idx + 1);
-            if let Some(m) = mod_scope_reexport_pending(db, mod_scope, next_seg, cx) {
+            if let Some(m) = mod_scope_reexport_pending(db, mod_scope, next_seg, None, cx) {
                 return Some(m);
             }
         }
@@ -224,6 +224,7 @@ fn mod_scope_reexport_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
     next_seg: Option<&Partial<UsePathSegment<'db>>>,
+    domain: Option<NameDomain>,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
     let s_graph = mod_scope.scope_graph(db);
@@ -233,6 +234,11 @@ fn mod_scope_reexport_pending<'db>(
         };
         let bound = use_bound_name(db, u);
         let matches = match (bound, next_seg) {
+            (None, Some(Partial::Present(UsePathSegment::Ident(want)))) => {
+                domain.is_none_or(|domain| {
+                    !has_explicit_settled_binding_in_mod(db, mod_scope, *want, domain, cx)
+                })
+            }
             (None, _) => true,
             (_, Some(Partial::Present(UsePathSegment::Glob))) => true,
             (Some(b), Some(Partial::Present(UsePathSegment::Ident(want)))) => b == *want,
@@ -465,6 +471,7 @@ fn check_path_crosses_pending_mod<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     scope: ScopeId<'db>,
+    domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
     let len = path.len(db);
@@ -487,7 +494,17 @@ fn check_path_crosses_pending_mod<'db>(
                 .and_then(|s| s.ident(db).to_opt())
             {
                 let next_seg = Partial::Present(UsePathSegment::Ident(next_ident));
-                if let Some(m) = mod_scope_reexport_pending(db, mod_scope, Some(&next_seg), cx) {
+                if let Some(m) = mod_scope_reexport_pending(
+                    db,
+                    mod_scope,
+                    Some(&next_seg),
+                    Some(if prefix_len + 1 == len {
+                        domain
+                    } else {
+                        NameDomain::TYPE
+                    }),
+                    cx,
+                ) {
                     return Some(m);
                 }
             }
@@ -563,7 +580,7 @@ fn check_path_pending<'db>(
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
     // Test 1: path crosses into a pending module's contents (or re-export).
-    if let Some(pending_mod) = check_path_crosses_pending_mod(db, path, scope, cx) {
+    if let Some(pending_mod) = check_path_crosses_pending_mod(db, path, scope, domain, cx) {
         let name = mod_display_name(db, pending_mod);
         let mut labels = Vec::new();
         if let Some(lbl) = item_label(

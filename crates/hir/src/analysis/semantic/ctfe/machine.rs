@@ -4226,6 +4226,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if node_count > MAX_CODE_NODES {
                     return Err(CtfeError::StepLimitExceeded { origin }.into());
                 }
+                if scope_kind == crate::core::meta::ScopedBindingKind::Local {
+                    crate::core::meta::check_code_tree(self.db, &inner, Some(id))
+                        .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+                }
                 let open_scopes = remove_open_scope(inner.open_scopes(), id);
                 let kind = inner.kind();
                 Ok(CtfeConstValue::meta(

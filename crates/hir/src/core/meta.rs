@@ -1158,7 +1158,12 @@ pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
 // consumes stack during freezing, cloning and reopening.
 const MAX_CODE_DEPTH: usize = 32;
 
-fn check_code_depth<'db>(db: &'db dyn HirAnalysisDb, root: &ItemCode<'db>) -> Result<(), String> {
+pub(crate) fn check_code_tree<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: &ItemCode<'db>,
+    closing_local: Option<u64>,
+) -> Result<(), String> {
+    let mut declarations = 0usize;
     let mut stack = vec![(root, 0usize)];
     let mut remaining = MAX_CODE_NODES;
     while let Some((node, depth)) = stack.pop() {
@@ -1188,12 +1193,20 @@ fn check_code_depth<'db>(db: &'db dyn HirAnalysisDb, root: &ItemCode<'db>) -> Re
                     }
                 }
             }
+            CodeData::ScopedBinding {
+                id, is_expr: false, ..
+            } if Some(*id) == closing_local => {
+                declarations += 1;
+            }
             CodeData::Empty
             | CodeData::StringLiteral(_)
             | CodeData::ScopedBinding { .. }
             | CodeData::PatScope { .. }
             | CodeData::PatScopeField { .. } => {}
         }
+    }
+    if closing_local.is_some() && declarations != 1 {
+        return Err("a scoped local pattern must be declared exactly once".into());
     }
     Ok(())
 }
@@ -1224,7 +1237,7 @@ pub fn freeze_item_code<'db>(
     code: &ItemCode<'db>,
     header_params: &[TyId<'db>],
 ) -> Result<common::generation::FrozenCode, String> {
-    check_code_depth(db, code)?;
+    check_code_tree(db, code, None)?;
     if code.has_unclosed_scopes() {
         return Err("cannot freeze `Code<K>` containing unclosed scoped bindings".into());
     }

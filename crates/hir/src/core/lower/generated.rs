@@ -395,6 +395,9 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
+    // Internal names use the same unlexable namespace as destructured
+    // parameters. Neither source identifiers nor ident_of can introduce '%'
+    // or ':', and scoped bindings and field slots have distinct prefixes.
     pub(super) fn enter_scoped_binding(&mut self, kind: ScopedBindingKind) -> usize {
         let identity = self.next_quote_frame_id();
         self.scoped_bindings
@@ -1385,7 +1388,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 else {
                     return self.push_invalid_expr(origin);
                 };
-                let path = PathId::from_str(db, &format!("__fe_s{identity}_{}", label.spelling));
+                let path = PathId::from_str(db, &format!("%scope:{identity}:{}", label.spelling));
                 self.push_expr(Expr::Path(Partial::Present(path)), origin)
             }
             FrozenCode::PatScopeField { depth, field } => {
@@ -1393,7 +1396,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 else {
                     return self.push_invalid_expr(origin);
                 };
-                let path = PathId::from_str(db, &format!("__fe_pf{identity}_{}", field.index));
+                let path = PathId::from_str(db, &format!("%field:{identity}:{}", field.index));
                 self.push_expr(Expr::Path(Partial::Present(path)), origin)
             }
             FrozenCode::ConstructType { ty, inits } => self.lower_construct_type(ty, inits),
@@ -1706,7 +1709,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 else {
                     return self.invalid_generated_pattern();
                 };
-                let path = PathId::from_str(db, &format!("__fe_s{identity}_{}", label.spelling));
+                let path = PathId::from_str(db, &format!("%scope:{identity}:{}", label.spelling));
                 self.push_pat(
                     Pat::Path(Partial::Present(path), BindingMarker::Plain),
                     origin,
@@ -1743,7 +1746,7 @@ impl<'db> BodyCtxt<'_, 'db> {
             FrozenPatSubject::Type(FrozenTy::Tuple(elems)) => {
                 let pats = (0..elems.len())
                     .map(|i| {
-                        let path = PathId::from_str(db, &format!("__fe_pf{identity}_{i}"));
+                        let path = PathId::from_str(db, &format!("%field:{identity}:{i}"));
                         self.push_pat(Pat::Path(Partial::Present(path), marker), origin.clone())
                     })
                     .collect();
@@ -1761,7 +1764,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 if is_tuple {
                     let pats = (0..field_names.len())
                         .map(|i| {
-                            let p = PathId::from_str(db, &format!("__fe_pf{identity}_{i}"));
+                            let p = PathId::from_str(db, &format!("%field:{identity}:{i}"));
                             self.push_pat(Pat::Path(Partial::Present(p), marker), origin.clone())
                         })
                         .collect();
@@ -1772,7 +1775,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                         .enumerate()
                         .map(|(i, name)| {
                             let label = name.as_ref().map(|n| IdentId::new(db, n.clone())).into();
-                            let p = PathId::from_str(db, &format!("__fe_pf{identity}_{i}"));
+                            let p = PathId::from_str(db, &format!("%field:{identity}:{i}"));
                             let pat = self
                                 .push_pat(Pat::Path(Partial::Present(p), marker), origin.clone());
                             RecordPatField { label, pat }
@@ -1805,7 +1808,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                 } else if is_tuple {
                     let pats = (0..field_names.len())
                         .map(|i| {
-                            let p = PathId::from_str(db, &format!("__fe_pf{identity}_{i}"));
+                            let p = PathId::from_str(db, &format!("%field:{identity}:{i}"));
                             self.push_pat(Pat::Path(Partial::Present(p), marker), origin.clone())
                         })
                         .collect();
@@ -1816,7 +1819,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                         .enumerate()
                         .map(|(i, name)| {
                             let label = name.as_ref().map(|n| IdentId::new(db, n.clone())).into();
-                            let p = PathId::from_str(db, &format!("__fe_pf{identity}_{i}"));
+                            let p = PathId::from_str(db, &format!("%field:{identity}:{i}"));
                             let pat = self
                                 .push_pat(Pat::Path(Partial::Present(p), marker), origin.clone());
                             RecordPatField { label, pat }

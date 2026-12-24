@@ -2356,3 +2356,84 @@ fn quote_regression_destructured_spread() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_scoped_binding_is_fresh() {
+    let errors = check_generated(
+        r#"
+        let steps = bind_local(ident_of([120]), |b: ParamBinding| {
+            let p = b.pattern()
+            let v = b.value()
+            quote stmts {
+                let ${p}: u256 = 7
+                let __fe_s0_x: u256 = 10
+                let __fe_s1_x: u256 = 11
+                let __fe_s2_x: u256 = 12
+                let __fe_s3_x: u256 = 13
+                let answer: u256 = ${v}
+            }
+        })
+        quote {
+            pub const fn test() -> u256 {
+                ${..steps}
+                answer
+            }
+        }
+    "#,
+        "static_assert(generated::test() == 7)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_local_binding_count() {
+    for statements in ["let _ = 3", "let ${p}: u256 = 1\nlet ${p}: u256 = 2"] {
+        let errors = check_generated(
+            &format!(
+                r#"
+            let _ = bind_local(ident_of([120]), |b: ParamBinding| {{
+                let p = b.pattern()
+                quote stmts {{ {statements} }}
+            }})
+            quote {{ pub const OK: bool = true }}
+        "#
+            ),
+            "",
+        );
+        assert!(errors.contains("exactly once"), "{errors}");
+    }
+}
+
+#[test]
+fn quote_regression_qualified_explicit_binding_precedes_pending_glob() {
+    let errors = check_generated(
+        r#"
+        let answer = helpers::VALUE
+        quote { pub const RESULT: u256 = ${answer} }
+    "#,
+        r#"
+pub mod helpers {
+    use super::generated::*
+    pub const VALUE: u256 = 42
+}
+static_assert(generated::RESULT == 42)
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_later_local_does_not_hide_pending_reference() {
+    let errors = check_generated(
+        r#"
+        let answer = VALUE
+        let VALUE: u256 = 5
+        quote { pub const RESULT: u256 = ${answer} }
+    "#,
+        "use generated::*",
+    );
+    assert!(
+        errors.contains("unsettled import") && errors.contains("VALUE"),
+        "{errors}"
+    );
+}
