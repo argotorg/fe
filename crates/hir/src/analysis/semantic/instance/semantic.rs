@@ -2267,6 +2267,34 @@ pub fn resolved_provider_binding_for_instance_effect<'db>(
         })
 }
 
+// An identity instance has no caller substitution. Its row components
+// carry the same symbolic provider parameters as the type-checked body.
+fn identity_row_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+    requirement: &EffectRequirement<'db>,
+) -> Option<ProviderBinding<'db>> {
+    if !key.effect_providers(db).providers(db).is_empty()
+        || !matches!(
+            requirement.key.kind(),
+            EffectKeyKind::Trait | EffectKeyKind::Type
+        )
+    {
+        return None;
+    }
+    let (scope, closure) = match key.owner(db) {
+        BodyOwner::Func(func, _) => (func.body(db)?.scope(), None),
+        BodyOwner::Closure { def, .. } => (def.body.scope(), Some(def.expr)),
+        _ => return None,
+    };
+    Some(crate::core::semantic::row_effect_provider(
+        db,
+        scope,
+        closure,
+        requirement,
+    ))
+}
+
 pub(crate) fn provisional_provider_binding_for_instance_effect<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -2284,7 +2312,14 @@ pub(crate) fn provisional_provider_binding_for_instance_effect<'db>(
         LocalBinding::EffectParam {
             site, provider_idx, ..
         } => provider_from_subst(provider_idx)
-            .or_else(|| provisional_provider_binding_for_effect(db, key, site, provider_idx)),
+            .or_else(|| provisional_provider_binding_for_effect(db, key, site, provider_idx))
+            .or_else(|| {
+                let component = row_expansion_for_key(db, key)
+                    .components
+                    .iter()
+                    .find(|part| part.requirement.binding_idx == provider_idx)?;
+                identity_row_provider(db, key, &component.requirement)
+            }),
         LocalBinding::Param {
             site: ParamSite::EffectField(effect_site),
             idx,
@@ -2748,7 +2783,11 @@ fn instantiate_provider_bindings_for_key<'db>(
         row_expansion_for_key(db, key)
             .components
             .iter()
-            .filter_map(|component| specializations.remove(&component.requirement.binding_idx)),
+            .filter_map(|component| {
+                specializations
+                    .remove(&component.requirement.binding_idx)
+                    .or_else(|| identity_row_provider(db, key, &component.requirement))
+            }),
     );
     Ok(providers)
 }
