@@ -2079,3 +2079,158 @@ pub mod m_ext with (BadExternAttr)
         "expected diagnostic for invalid attribute on quoted extern fn"
     );
 }
+
+fn check_generated(body: &str, assertions: &str) -> String {
+    let source = format!(r#"
+use core::meta::*
+use core::reflect::Reflect
+
+pub struct Factory<const x: u256> {{}}
+impl<const x: u256> Generate for Factory<x> {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        {body}
+    }}
+}}
+pub mod generated with (Factory<99>)
+{assertions}
+"#);
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///quote_regression.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source));
+    let diags = db.run_on_top_mod(db.top_mod(file));
+    if diags.has_errors(&db) { diags.format_diags(&db) } else { String::new() }
+}
+
+#[test]
+fn quote_regression_pattern_never_becomes_wildcard() {
+    let errors = check_generated(r#"
+        let p: Code<Pat> = quote { 7 }
+        quote {
+            pub const fn test(_ n: u256) -> bool {
+                match n {
+                    ${p} => true
+                    _ => false
+                }
+            }
+        }
+    "#, "static_assert(!generated::test(8))");
+    assert!(errors.contains("Code<Pat>") && errors.contains("Code<Expr>"), "{errors}");
+}
+
+#[test]
+fn quote_regression_scalar_type_requires_one_type() {
+    let errors = check_generated(r#"
+        let t: Code<Ty> = quote type { u8, u256 }
+        quote { pub const N: ${t} = 1 }
+    "#, "");
+    assert!(errors.contains("Code<Ty>") && errors.contains("Code<TyList>"), "{errors}");
+}
+
+#[test]
+fn quote_regression_statement_order() {
+    let errors = check_generated(r#"
+        let steps: Code<Stmts> = quote stmts {
+            x = x * 3
+            x = x + 1
+        }
+        quote {
+            pub const fn test() -> u256 {
+                var x: u256 = 4
+                ${..steps}
+                x
+            }
+        }
+    "#, "static_assert(generated::test() == 13)");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_parameter_shadows_capture() {
+    let errors = check_generated(r#"
+        let args: Code<Params> = quote params { _ x: u256 }
+        quote { pub const fn test(${..args}) -> u256 { x } }
+    "#, "static_assert(generated::test(5) == 5)");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_where_spread() {
+    let errors = check_generated(r#"
+        let bounds: Code<Where> = quote { where T: Required }
+        quote {
+            pub trait Required { fn answer(self) -> u256 }
+            pub fn test<T>(_ value: T) -> u256 where ${..bounds} {
+                value.answer()
+            }
+        }
+    "#, "");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_uses_spread() {
+    let errors = check_generated(r#"
+        let effects: Code<Uses> = quote uses { value: u256 }
+        quote {
+            pub fn test() -> u256 uses (${..effects}) { value }
+        }
+    "#, "");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_spliced_let_shadows_capture() {
+    let errors = check_generated(r#"
+        let steps: Code<Stmts> = quote stmts {
+            let x: u256 = 5
+            let y: u256 = x + 1
+        }
+        quote {
+            pub const fn test() -> u256 {
+                ${..steps}
+                x + y
+            }
+        }
+    "#, "static_assert(generated::test() == 11)");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_contract_and_message_lists() {
+    use hir::hir_def::FieldParent;
+    let source = r#"
+use core::meta::*
+use core::reflect::Reflect
+pub struct Api {}
+impl Generate for Api {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let payload: Code<Fields> = quote fields { amount: u256 }
+        let variants: Code<MsgVariants> = quote msg_variants {
+            #[selector = 1]
+            Deposit { ${..payload} }
+        }
+        let storage: Code<Fields> = quote fields { mut balance: u256 }
+        let handlers: Code<RecvArms> = quote recv_arms {
+            Deposit { amount } { let _ = amount }
+        }
+        quote {
+            pub msg Requests { ${..variants} }
+            pub contract Vault {
+                ${..storage}
+                recv Requests { ${..handlers} }
+            }
+        }
+    }
+}
+pub mod api with (Api)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///generated_vault.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
+    let diagnostics = file_gen_diags(&db, file);
+    assert!(diagnostics.is_empty(), "{}", db.format_complete_diagnostics(&diagnostics));
+    let module = db.top_mod(file);
+    let vault = module.all_contracts(&db)[0];
+    let deposit = module.all_structs(&db).iter().find(|s| s.name(&db).to_opt().unwrap().data(&db) == "Deposit");
+    assert_eq!((FieldParent::Contract(vault).fields(&db).count(), vault.recv_arm(&db, 0, 0).is_some(), deposit.map(|s| FieldParent::Struct(*s).fields(&db).count())), (1, true, Some(1)));
+}

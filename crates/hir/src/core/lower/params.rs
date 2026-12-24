@@ -127,28 +127,33 @@ impl<'db> FuncParamListId<'db> {
 
 impl<'db> WhereClauseId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::WhereClause) -> Self {
-        let mut const_idx = 0;
-        let predicates: Vec<_> = ast
-            .iter()
-            .filter_map(|pred| match pred.kind() {
-                ast::WherePredicateKind::Type(pred) => Some(WhereClausePredicate::Type(
-                    WherePredicate::lower_ast(ctxt, pred),
-                )),
-                ast::WherePredicateKind::Const(pred) => {
-                    let body = Body::lower_ast_with_variant(
-                        ctxt,
-                        pred.expr(),
-                        None,
-                        TrackedItemVariant::WhereConstPredicate(const_idx),
-                        BodyKind::Anonymous,
-                    );
-                    const_idx += 1;
-                    Some(WhereClausePredicate::Const(body))
-                }
-                ast::WherePredicateKind::Hole(_) => None,
-            })
-            .collect();
+        let mut predicates = Vec::new();
+        Self::extend(ctxt, ast, &mut predicates, &mut 0);
         Self::new(ctxt.db(), predicates)
+    }
+
+    pub(super) fn extend_quote(ctxt: &mut FileLowerCtxt<'db>, quote: ast::QuoteExpr, out: &mut Vec<WhereClausePredicate<'db>>, index: &mut u32) {
+        use parser::ast::prelude::AstNode;
+        if let Some(clause) = quote.where_clause().and_then(|q| q.syntax().children().find_map(ast::WhereClause::cast)) {
+            Self::extend(ctxt, clause, out, index);
+        } else {
+            ctxt.report_generation_error("expected a where clause");
+        }
+    }
+
+    fn extend(ctxt: &mut FileLowerCtxt<'db>, clause: ast::WhereClause, out: &mut Vec<WhereClausePredicate<'db>>, index: &mut u32) {
+        use parser::ast::prelude::AstNode;
+        for predicate in clause.iter() {
+            match predicate.kind() {
+                ast::WherePredicateKind::Type(pred) => out.push(WhereClausePredicate::Type(WherePredicate::lower_ast(ctxt, pred))),
+                ast::WherePredicateKind::Const(pred) => {
+                    let body = Body::lower_ast_with_variant(ctxt, pred.expr(), None, TrackedItemVariant::WhereConstPredicate(*index), BodyKind::Anonymous);
+                    *index += 1;
+                    out.push(WhereClausePredicate::Const(body));
+                }
+                ast::WherePredicateKind::Hole(hole) => ctxt.visit_spread(hole.syntax().text_range(), common::generation::FrozenCodeKind::Where, |ctxt, quote| Self::extend_quote(ctxt, quote, out, index)),
+            }
+        }
     }
 
     pub(super) fn lower_ast_opt(

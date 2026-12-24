@@ -1096,10 +1096,22 @@ fn collect_quote_ident_tokens(quote: &ast::QuoteExpr) -> rustc_hash::FxHashSet<S
     idents
 }
 
+pub(crate) fn scalar_quote_type(quote: &ast::QuoteExpr) -> Option<ast::Type> {
+    let mut types = quote.type_list()?.into_iter();
+    let ty = types.next()?;
+    if types.next().is_some() || matches!(ty.kind(), ast::TypeKind::QuoteHole(h) if h.is_spread()) {
+        return None;
+    }
+    Some(ty)
+}
+
 /// Returns the candidate [`CodeKind`]s allowed for `quote` based on its parsed
 /// body syntax. The first entry is the default when no expected type guides it.
 pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
     if quote.is_type_quote() || quote.type_list().is_some() {
+        if scalar_quote_type(quote).is_none() {
+            return &[CodeKind::TyList];
+        }
         return &[CodeKind::Ty, CodeKind::TyList];
     }
     if quote.param_list().is_some() {
@@ -1133,9 +1145,9 @@ pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
             _ => {}
         }
     }
-    // Unmarked `{ ... }` block: expression by default, or pattern/item if guided
+    // Unmarked `{ ... }` block: expression by default, or item if guided
     // by expected type.
-    &[CodeKind::Expr, CodeKind::Pat, CodeKind::Item]
+    &[CodeKind::Expr, CodeKind::Item]
 }
 
 /// Freezes a closed compile-time [`ItemCode`] tree into a stage-independent

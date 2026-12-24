@@ -56,7 +56,7 @@ impl<'db> Expr<'db> {
                 let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
                 if pushed_shadow {
                     let shadows =
-                        super::FileLowerCtxt::collect_ast_func_param_shadows(closure.params());
+                        ctxt.f_ctxt.param_shadows(Some(params), closure.params());
                     ctxt.f_ctxt.push_quote_capture_shadows(shadows);
                 }
                 let body = Self::lower_ast_after(ctxt, closure.body(), lets);
@@ -366,18 +366,7 @@ impl<'db> Expr<'db> {
             ctxt.f_ctxt.push_quote_capture_shadows(Vec::new());
         }
         let mut stmts = leading;
-        for stmt in block.stmts() {
-            let let_binding_shadows =
-                if pushed_shadow && let ast::StmtKind::Let(ref let_stmt) = stmt.kind() {
-                    super::FileLowerCtxt::collect_ast_pat_binding_shadows(let_stmt.pat())
-                } else {
-                    Vec::new()
-                };
-            ctxt.lower_stmt_or_splice(stmt, &mut stmts);
-            if !let_binding_shadows.is_empty() {
-                ctxt.f_ctxt.add_quote_capture_shadows(let_binding_shadows);
-            }
-        }
+        ctxt.lower_statement_list(block.syntax(), &mut stmts);
         let expr_id = ctxt.push_expr(Self::Block(stmts, kind), HirOrigin::raw(ast));
 
         for item in block.items() {

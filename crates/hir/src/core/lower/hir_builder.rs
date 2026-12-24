@@ -138,18 +138,6 @@ where
         HirOrigin::desugared(self.desugared.clone())
     }
 
-    pub(super) fn with_desugared<O2>(&mut self, desugared: O2) -> HirBuilder<'_, 'db, O2>
-    where
-        O2: Clone + Into<DesugaredOrigin>,
-    {
-        HirBuilder {
-            ctxt: self.ctxt,
-            roots: self.roots,
-            desugared,
-            reserved: self.reserved.clone(),
-        }
-    }
-
     pub(super) fn empty_attrs(&self) -> AttrListId<'db> {
         AttrListId::new(self.db(), vec![])
     }

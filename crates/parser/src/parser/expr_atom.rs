@@ -865,6 +865,7 @@ fn quote_body_kind<S: TokenStream>(parser: &mut Parser<S>) -> QuoteBodyKind {
                 // A doc comment belongs to the item or statement after it, which
                 // decides the kind of the body, as an attribute does.
                 Some(SyntaxKind::DocComment) => p.bump(),
+                Some(SyntaxKind::Dollar) if at_spread_hole(p) => return QuoteBodyKind::Items,
                 Some(SyntaxKind::Dollar) => {
                     if !skip_splice(p) {
                         return QuoteBodyKind::Expr;

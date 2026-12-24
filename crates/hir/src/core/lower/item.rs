@@ -85,7 +85,7 @@ pub enum FieldModifierErrorKind {
 }
 
 /// Lowers the items of a module whose `#![cfg(..)]` attributes hold.
-fn lower_declared_name<'db>(
+pub(super) fn lower_declared_name<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     token: Option<parser::SyntaxToken>,
     hole: Option<ast::QuoteHole>,
@@ -710,7 +710,7 @@ impl<'db> Func<'db> {
                 .params()
                 .and_then(|params| params.into_iter().last())
                 .is_some_and(|param| param.variadic_token().is_some());
-        let params = sig
+        let params: Partial<FuncParamListId<'db>> = sig
             .params()
             .map(|params| FuncParamListId::lower_ast(ctxt, params, is_extern))
             .into();
@@ -727,7 +727,7 @@ impl<'db> Func<'db> {
         // their imports and collects their impls. Other bodies are lowered when
         // first needed (`Func::body`).
         if pushed_shadows {
-            let param_shadows = FileLowerCtxt::collect_ast_func_param_shadows(sig.params());
+            let param_shadows = ctxt.param_shadows(params.to_opt(), sig.params());
             ctxt.push_quote_capture_shadows(param_shadows);
         }
         let eager_body = ast
@@ -860,11 +860,8 @@ fn lower_uses_params<'db>(
 ) -> EffectParamListId<'db> {
     use crate::hir_def::EffectParam;
 
-    let data: Vec<_> = list
-        .into_iter()
-        .flatten()
-        .chain(param)
-        .map(|p| EffectParam {
+    fn lower<'db>(ctxt: &mut FileLowerCtxt<'db>, p: ast::UsesParam) -> EffectParam<'db> {
+        EffectParam {
             name: p.name().map(|n| IdentId::lower_token(ctxt, n.syntax())),
             key_ty: TypeId::lower_ast_partial(ctxt, p.ty()),
             mode: if p.mut_token().is_some() {
@@ -874,8 +871,26 @@ fn lower_uses_params<'db>(
             } else {
                 ModeMarker::None
             },
-        })
-        .collect();
+        }
+    }
+    fn extend<'db>(ctxt: &mut FileLowerCtxt<'db>, list: ast::UsesParamList, out: &mut Vec<EffectParam<'db>>) {
+        for child in list.syntax().children() {
+            if let Some(p) = ast::UsesParam::cast(child.clone()) {
+                out.push(lower(ctxt, p));
+            } else if let Some(hole) = ast::QuoteHole::cast(child) {
+                ctxt.visit_spread(hole.syntax().text_range(), common::generation::FrozenCodeKind::Uses, |ctxt, quote| {
+                    if let Some(params) = quote.syntax().children().find_map(ast::UsesParamList::cast) {
+                        extend(ctxt, params, out);
+                    } else {
+                        ctxt.report_generation_error("expected a uses list");
+                    }
+                });
+            }
+        }
+    }
+    let mut data = Vec::new();
+    if let Some(list) = list { extend(ctxt, list, &mut data); }
+    if let Some(p) = param { data.push(lower(ctxt, p)); }
     EffectParamListId::new(ctxt.db(), data)
 }
 
@@ -1307,12 +1322,13 @@ impl<'db> ImplTrait<'db> {
                         && !req.is_empty()
                     {
                         let mut preds = where_clause.predicates(db).to_vec();
-                        ctxt.lower_frozen_where_code(req, &mut preds);
+                        let mut index = preds.iter().filter(|p| matches!(p, crate::hir_def::WhereClausePredicate::Const(_))).count() as u32;
+                        ctxt.visit_templates(req, &mut |ctxt, quote| WhereClauseId::extend_quote(ctxt, quote, &mut preds, &mut index));
                         where_clause = WhereClauseId::new(db, preds);
                     }
 
                     let install_full = stage == common::ingot::Stage::Prepared;
-                    let mut seen_funcs = rustc_hash::FxHashSet::default();
+                    let mut seen_funcs = rustc_hash::FxHashMap::default();
                     if let Some(iface) = &plan.interface_items
                         && !iface.is_empty()
                     {
@@ -1340,6 +1356,11 @@ impl<'db> ImplTrait<'db> {
                         );
                     }
 
+                    for (name, pending) in seen_funcs {
+                        if pending.is_some() {
+                            ctxt.report_generation_error(format!("missing derived definition for {}", name.data(db)));
+                        }
+                    }
                     ctxt.active_derive_header_range = prev_header_range;
                     ctxt.generated_origin = prev_origin;
                 }
