@@ -11,6 +11,27 @@ pub const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/highlights.scm");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn comparisons_before_block_condition() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let mut failures = Vec::new();
+        for operand in ["~b", "b[0]", "b?", "b as u8", "(b as u8)", "b[0] as u8"] {
+            let source =
+                format!("fn f() {{ (a < {operand}, if {{ true }} {{ 1 }} else {{ 2 }} > (z)) }}");
+            let tree = parser.parse(&source, None).unwrap();
+            let root = tree.root_node();
+            let sexp = root.to_sexp();
+            if root.has_error()
+                || sexp.contains("generic_arg_list")
+                || sexp.matches("binary_expression").count() != 2
+            {
+                failures.push((operand, sexp));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn conditional_generic_headers() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();
@@ -49,6 +70,9 @@ mod tests {
             "fn f() { foo<b'+'>(x) }",
             "fn f() { foo<* -> *>(x) }",
             "fn f() { foo<ref *u8>(x) }",
+            "fn f() { foo<mut? [u8; 2], Alias, has>(x) }",
+            "fn f() { foo<([u8; 2], <T as Tr>::Out)>(x) }",
+            "fn f() { foo<ctor(~b, b[0], b?, b as u8)>(x) }",
             "fn f() { foo<*ref *u8>(x) }",
             "fn f() { foo<mut *u8>(x) }",
             "fn f() { foo<own *u8>(x) }",

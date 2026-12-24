@@ -527,6 +527,9 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
         enum { TYPE_MODE = -1, ELSE_HEADER = -2, TYPE_GROUP = -3 };
         int type_parens = 0;
         int group_angles[64];
+        // Only a qualified path can use `as` in a type operand.
+        int qualified_angles[64];
+        int qualified_len = 0;
         bool expects_condition = false;
         bool in_let_pattern = false;
         int32_t last_top_char = '<';  // Starts as '<' since we just consumed it.
@@ -549,8 +552,10 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                             last_top_char == '-' || last_top_char == '=' ||
                             last_top_char == '*' || last_top_char == TYPE_MODE ||
                             last_top_char == TYPE_GROUP;
-          if (at_top && (type_start || operand_start || last_top_char == '}' || last_top_char == ELSE_HEADER) &&
-              (c == 'i' || c == 'm' || c == 'e' || c == 'r' || c == 'o' || c == 'l')) {
+          bool keyword_start = type_start || operand_start || last_top_char == '}' ||
+                               last_top_char == ELSE_HEADER;
+          if (at_top && (ambiguous_operand || keyword_start) &&
+              (c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
             // Keep one character beyond the longest keyword to reject prefixes.
             char word[7] = {0};
             int len = 0;
@@ -563,6 +568,11 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
             }
             bool else_if = last_top_char == ELSE_HEADER && !strcmp(word, "if");
             last_top_char = c;
+            if (ambiguous_operand && !strcmp(word, "as") &&
+                (!qualified_len || qualified_angles[qualified_len - 1] != angle_depth)) {
+              goto not_generic;
+            }
+            if (!keyword_start) continue;
             if (operand_start && !strcmp(word, "let")) {
               // A record pattern in if-let can have braces before the
               // assignment. They do not start the conditional body.
@@ -602,6 +612,8 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               advance(lexer);
               continue;
             case '[':
+              // An array type starts an operand. After a value this is indexing.
+              if (ambiguous_operand && !type_start) goto not_generic;
               bracket_depth++;
               advance(lexer);
               continue;
@@ -668,6 +680,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               advance_over_quoted_literal(lexer);
               if (at_top) last_top_char = c;
               continue;
+            case '~': case '?': // mut? is consumed with its mode above.
             case '%': case '^': case '+':
               // In declarations, + can separate trait bounds.
               if (ambiguous_operand) goto not_generic;
@@ -698,6 +711,10 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                   advance(lexer);
                   expects_condition = true;
                   continue;
+                }
+                if (ambiguous_operand && type_start) {
+                  if (qualified_len == 64) goto not_generic;
+                  qualified_angles[qualified_len++] = angle_depth + 1;
                 }
                 angle_depth++;
                 // A tuple element may contain a qualified argument: Wrap<<T as Tr>::Out>.
@@ -736,6 +753,9 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                 // generic arguments outside the group.
                 if (type_parens && angle_depth <= group_angles[type_parens - 1]) goto not_generic;
                 last_top_char = '>';
+                if (qualified_len && qualified_angles[qualified_len - 1] == angle_depth) {
+                  qualified_len--;
+                }
                 angle_depth--;
                 if (angle_depth == 0) {
                   // In an expression both are valid, so apply the compiler's
