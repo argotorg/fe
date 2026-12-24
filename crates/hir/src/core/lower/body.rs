@@ -125,17 +125,17 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
 
 impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     pub(super) fn push_expr(&mut self, expr: Expr<'db>, origin: HirOrigin<ast::Expr>) -> ExprId {
-        let is_method_call = matches!(expr, Expr::MethodCall(..));
+        let needs_origin = matches!(expr, Expr::MethodCall(..) | Expr::Closure { .. });
         let origin = self
             .f_ctxt
             .generated_origin
             .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Present(expr));
         self.source_map.expr_map.insert(expr_id, origin);
-        if is_method_call && let Some(origin) = self.f_ctxt.active_quote_origin() {
+        if needs_origin && let Some(origin) = self.f_ctxt.active_quote_origin() {
             self.quote_info
                 .expressions
-                .insert(expr_id, crate::hir_def::body::QuoteExprInfo::Method(origin));
+                .insert(expr_id, crate::hir_def::body::QuoteExprInfo::Origin(origin));
         }
 
         expr_id

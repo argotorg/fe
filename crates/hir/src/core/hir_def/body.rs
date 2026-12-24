@@ -25,7 +25,7 @@ use crate::{
 /// Semantic information carried by generated expressions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum QuoteExprInfo<'db> {
-    Method(super::QuotedPathOrigin<'db>),
+    Origin(super::QuotedPathOrigin<'db>),
     FieldOwner(super::TypeId<'db>),
     TupleConstructor(super::TypeId<'db>),
 }
@@ -75,7 +75,7 @@ impl<'db> Body<'db> {
         expr: ExprId,
     ) -> Option<super::QuotedPathOrigin<'db>> {
         match self.quote_info(db).expressions.get(&expr) {
-            Some(QuoteExprInfo::Method(origin)) => Some(*origin),
+            Some(QuoteExprInfo::Origin(origin)) => Some(*origin),
             _ => None,
         }
     }

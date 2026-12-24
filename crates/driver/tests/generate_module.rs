@@ -2943,3 +2943,20 @@ fn quote_regression_block_item_frames() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_spliced_closure_frame() {
+    let errors = check_generated(
+        r#"
+        let add: Code<Expr> = quote { |n: u256| n + 1 }
+        quote {
+            pub fn apply(_ n: bool) -> u256 {
+                let f = ${add}
+                f(6)
+            }
+        }
+        "#,
+        "",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
