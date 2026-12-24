@@ -1240,15 +1240,38 @@ pub fn freeze_item_code<'db>(
     if code.has_unclosed_scopes() {
         return Err("cannot freeze `Code<K>` containing unclosed scoped bindings".into());
     }
-    let mut active_scopes: Vec<(u64, ScopedBindingKind)> = Vec::new();
-    freeze_item_code_inner(db, code, header_params, &mut active_scopes)
+    let mut state = FreezeState {
+        active_scopes: Vec::new(),
+        remaining_types: MAX_CODE_NODES,
+    };
+    freeze_item_code_inner(db, code, header_params, &mut state)
+}
+
+struct FreezeState {
+    active_scopes: Vec<(u64, ScopedBindingKind)>,
+    // All templates and append leaves materialize into one frozen fragment.
+    remaining_types: usize,
+}
+
+impl FreezeState {
+    fn charge_field<'db>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        field: &FieldHandle<'db>,
+    ) -> Result<(), String> {
+        let ty = match &field.owner {
+            FieldOwner::Struct(ty) | FieldOwner::Tuple(ty) => *ty,
+            FieldOwner::Variant(variant) => variant.enum_ty,
+        };
+        charge_type_tree(db, ty, &mut self.remaining_types)
+    }
 }
 
 fn freeze_item_code_inner<'db>(
     db: &'db dyn HirAnalysisDb,
     code: &ItemCode<'db>,
     header_params: &[TyId<'db>],
-    active_scopes: &mut Vec<(u64, ScopedBindingKind)>,
+    state: &mut FreezeState,
 ) -> Result<common::generation::FrozenCode, String> {
     use common::generation::{FrozenCode, FrozenIdent, FrozenPatSubject};
 
@@ -1273,16 +1296,10 @@ fn freeze_item_code_inner<'db>(
                 for leaf in leaves {
                     match leaf.data() {
                         CodeData::InitElem(expr) => {
-                            inits.push(freeze_item_code_inner(
-                                db,
-                                expr,
-                                header_params,
-                                active_scopes,
-                            )?);
+                            inits.push(freeze_item_code_inner(db, expr, header_params, state)?);
                         }
                         _ => {
-                            let frozen =
-                                freeze_item_code_inner(db, leaf, header_params, active_scopes)?;
+                            let frozen = freeze_item_code_inner(db, leaf, header_params, state)?;
                             match frozen {
                                 FrozenCode::InitList(items) => inits.extend(items),
                                 other if !other.is_empty() => inits.push(other),
@@ -1295,7 +1312,7 @@ fn freeze_item_code_inner<'db>(
             }
             let mut parts = Vec::with_capacity(leaves.len());
             for leaf in leaves {
-                let frozen = freeze_item_code_inner(db, leaf, header_params, active_scopes)?;
+                let frozen = freeze_item_code_inner(db, leaf, header_params, state)?;
                 match frozen {
                     FrozenCode::Concat { parts: inner, .. } => parts.extend(inner),
                     other if !other.is_empty() => parts.push(other),
@@ -1311,7 +1328,7 @@ fn freeze_item_code_inner<'db>(
             }
         }
         CodeData::InitElem(expr) => {
-            let frozen_expr = freeze_item_code_inner(db, expr, header_params, active_scopes)?;
+            let frozen_expr = freeze_item_code_inner(db, expr, header_params, state)?;
             Ok(FrozenCode::InitList(vec![frozen_expr]))
         }
         CodeData::StringLiteral(text) => Ok(FrozenCode::StringLiteral(text.clone())),
@@ -1339,12 +1356,7 @@ fn freeze_item_code_inner<'db>(
             }
             let mut frozen_holes = Vec::with_capacity(holes.len());
             for &hole_const in holes.iter() {
-                frozen_holes.push(freeze_hole_value(
-                    db,
-                    hole_const,
-                    header_params,
-                    active_scopes,
-                )?);
+                frozen_holes.push(freeze_hole_value(db, hole_const, header_params, state)?);
             }
             let mentioned_idents = collect_quote_ident_tokens(&quote_node);
             let mut frozen_captures = Vec::with_capacity(captures.len());
@@ -1353,10 +1365,11 @@ fn freeze_item_code_inner<'db>(
                 if !mentioned_idents.contains(name.as_str()) {
                     continue;
                 }
+                charge_type_tree(db, ty, &mut state.remaining_types)?;
                 let frozen = match ty.data(db) {
                     TyData::ConstTy(ct) => freeze_const_ty(db, *ct, header_params)
                         .map(common::generation::FrozenTy::Const),
-                    _ => freeze_ty(db, ty, header_params),
+                    _ => build_frozen_ty(db, ty, header_params),
                 };
                 match frozen {
                     Ok(frozen_ty) => frozen_captures.push((name.to_string(), frozen_ty)),
@@ -1378,15 +1391,11 @@ fn freeze_item_code_inner<'db>(
             })
         }
         CodeData::Construct { ty, inits } => {
-            let frozen_ty = freeze_ty(db, *ty, header_params)?;
+            charge_type_tree(db, *ty, &mut state.remaining_types)?;
+            let frozen_ty = build_frozen_ty(db, *ty, header_params)?;
             let mut frozen_inits = Vec::with_capacity(inits.len());
             for init in inits.iter() {
-                frozen_inits.push(freeze_item_code_inner(
-                    db,
-                    init,
-                    header_params,
-                    active_scopes,
-                )?);
+                frozen_inits.push(freeze_item_code_inner(db, init, header_params, state)?);
             }
             Ok(FrozenCode::ConstructType {
                 ty: frozen_ty,
@@ -1394,15 +1403,11 @@ fn freeze_item_code_inner<'db>(
             })
         }
         CodeData::ConstructVariant { variant, inits } => {
+            charge_type_tree(db, variant.enum_ty, &mut state.remaining_types)?;
             let frozen_variant = freeze_variant_ref(db, variant, header_params)?;
             let mut frozen_inits = Vec::with_capacity(inits.len());
             for init in inits.iter() {
-                frozen_inits.push(freeze_item_code_inner(
-                    db,
-                    init,
-                    header_params,
-                    active_scopes,
-                )?);
+                frozen_inits.push(freeze_item_code_inner(db, init, header_params, state)?);
             }
             Ok(FrozenCode::ConstructVariant {
                 variant: frozen_variant,
@@ -1415,7 +1420,8 @@ fn freeze_item_code_inner<'db>(
             label,
             is_expr,
         } => {
-            let depth = active_scopes
+            let depth = state
+                .active_scopes
                 .iter()
                 .rev()
                 .position(|(active_id, active_kind)| active_id == id && active_kind == scope_kind)
@@ -1438,13 +1444,15 @@ fn freeze_item_code_inner<'db>(
             target_ty,
             variant_index,
         } => {
-            let depth = active_scopes
+            let depth = state
+                .active_scopes
                 .iter()
                 .rev()
                 .position(|(active_id, active_kind)| active_id == id && active_kind == scope_kind)
                 .ok_or_else(|| {
                     "pattern scope referenced outside its closing callback".to_string()
                 })?;
+            charge_type_tree(db, *target_ty, &mut state.remaining_types)?;
             let subject = if let Some(variant_idx) = *variant_index {
                 let variant = VariantHandle {
                     enum_ty: *target_ty,
@@ -1452,7 +1460,7 @@ fn freeze_item_code_inner<'db>(
                 };
                 FrozenPatSubject::Variant(freeze_variant_ref(db, &variant, header_params)?)
             } else {
-                FrozenPatSubject::Type(freeze_ty(db, *target_ty, header_params)?)
+                FrozenPatSubject::Type(build_frozen_ty(db, *target_ty, header_params)?)
             };
             Ok(FrozenCode::PatScopePat {
                 depth,
@@ -1461,7 +1469,8 @@ fn freeze_item_code_inner<'db>(
             })
         }
         CodeData::PatScopeField { scope_id, field } => {
-            let depth = active_scopes
+            let depth = state
+                .active_scopes
                 .iter()
                 .rev()
                 .position(|(active_id, active_kind)| {
@@ -1474,6 +1483,7 @@ fn freeze_item_code_inner<'db>(
                 .ok_or_else(|| {
                     "pattern scope field referenced outside its closing callback".to_string()
                 })?;
+            state.charge_field(db, field)?;
             let frozen_field = freeze_field_ref(db, field, header_params)?;
             Ok(FrozenCode::PatScopeField {
                 depth,
@@ -1486,15 +1496,16 @@ fn freeze_item_code_inner<'db>(
             inner,
         } => {
             if *scope_kind == ScopedBindingKind::Receiver
-                && active_scopes
+                && state
+                    .active_scopes
                     .iter()
                     .any(|(_, k)| *k == ScopedBindingKind::Local)
             {
                 return Err("receiver scoped binding cannot be nested inside `bind_local`".into());
             }
-            active_scopes.push((*id, *scope_kind));
-            let body = freeze_item_code_inner(db, inner, header_params, active_scopes);
-            active_scopes.pop();
+            state.active_scopes.push((*id, *scope_kind));
+            let body = freeze_item_code_inner(db, inner, header_params, state);
+            state.active_scopes.pop();
             Ok(FrozenCode::BindScoped {
                 binder: *scope_kind,
                 body: Box::new(body?),
@@ -1547,7 +1558,7 @@ fn freeze_hole_value<'db>(
     db: &'db dyn HirAnalysisDb,
     val: SemConstId<'db>,
     header_params: &[TyId<'db>],
-    active_scopes: &mut Vec<(u64, ScopedBindingKind)>,
+    state: &mut FreezeState,
 ) -> Result<common::generation::FrozenHoleValue, String> {
     use common::generation::{FrozenHoleValue, FrozenIdent};
     match val.value(db) {
@@ -1556,21 +1567,31 @@ fn freeze_hole_value<'db>(
                 db,
                 code,
                 header_params,
-                active_scopes,
+                state,
             )?)),
             MetaValue::Ident(ident) => Ok(FrozenHoleValue::Ident(FrozenIdent {
                 spelling: ident.text.clone(),
             })),
-            MetaValue::Field(field) => Ok(FrozenHoleValue::Field(freeze_field_ref(
-                db,
-                field,
-                header_params,
-            )?)),
+            MetaValue::Field(field) => {
+                state.charge_field(db, field)?;
+                Ok(FrozenHoleValue::Field(freeze_field_ref(
+                    db,
+                    field,
+                    header_params,
+                )?))
+            }
             MetaValue::Variant(_) => {
                 Err("cannot splice `Variant` handle directly into `quote`".into())
             }
         },
-        SemConstValue::Type(ty) => Ok(FrozenHoleValue::Type(freeze_ty(db, *ty, header_params)?)),
+        SemConstValue::Type(ty) => {
+            charge_type_tree(db, *ty, &mut state.remaining_types)?;
+            Ok(FrozenHoleValue::Type(build_frozen_ty(
+                db,
+                *ty,
+                header_params,
+            )?))
+        }
         SemConstValue::Scalar { ty, value } => {
             Ok(FrozenHoleValue::Scalar(freeze_scalar(db, *ty, value)?))
         }
@@ -1772,7 +1793,11 @@ fn freeze_generic_arg<'db>(
             header_params,
         )?))
     } else {
-        Ok(FrozenGenericArg::Type(freeze_ty(db, arg, header_params)?))
+        Ok(FrozenGenericArg::Type(build_frozen_ty(
+            db,
+            arg,
+            header_params,
+        )?))
     }
 }
 
@@ -1782,16 +1807,23 @@ pub fn freeze_ty<'db>(
     ty: TyId<'db>,
     header_params: &[TyId<'db>],
 ) -> Result<common::generation::FrozenTy, String> {
-    use common::generation::{FrozenDeclKind, FrozenTy};
+    let mut remaining = MAX_CODE_NODES;
+    charge_type_tree(db, ty, &mut remaining)?;
+    build_frozen_ty(db, ty, header_params)
+}
 
+fn charge_type_tree<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    remaining: &mut usize,
+) -> Result<(), String> {
     // Count each occurrence since sharing is lost when building FrozenTy.
     let mut stack = vec![(ty, 0usize)];
-    let mut remaining = MAX_CODE_NODES;
     while let Some((node, depth)) = stack.pop() {
-        if remaining == 0 || depth > MAX_CODE_DEPTH {
+        if *remaining == 0 || depth > MAX_CODE_DEPTH {
             return Err("frozen type expansion limit exceeded".into());
         }
-        remaining -= 1;
+        *remaining -= 1;
         let args = match node.data(db) {
             TyData::AssocTy(assoc) => assoc.trait_.args(db).as_slice(),
             _ => node.generic_args(db),
@@ -1801,6 +1833,16 @@ pub fn freeze_ty<'db>(
         }
         stack.extend(args.iter().map(|&arg| (arg, depth + 1)));
     }
+    Ok(())
+}
+
+// The complete tree was charged before beginning recursive materialization.
+fn build_frozen_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    header_params: &[TyId<'db>],
+) -> Result<common::generation::FrozenTy, String> {
+    use common::generation::{FrozenDeclKind, FrozenTy};
     if ty.as_view(db).is_some() {
         return Err("cannot freeze a view as an owned type in generated code".into());
     }
@@ -1814,7 +1856,7 @@ pub fn freeze_ty<'db>(
         ty.as_prim(db)
         && let [inner] = ty.generic_args(db)
     {
-        return Ok(FrozenTy::Ptr(Box::new(freeze_ty(
+        return Ok(FrozenTy::Ptr(Box::new(build_frozen_ty(
             db,
             *inner,
             header_params,
@@ -1823,14 +1865,14 @@ pub fn freeze_ty<'db>(
     if ty.is_tuple(db) {
         let mut elems = Vec::new();
         for elem in ty.field_types(db) {
-            elems.push(freeze_ty(db, elem, header_params)?);
+            elems.push(build_frozen_ty(db, elem, header_params)?);
         }
         return Ok(FrozenTy::Tuple(elems));
     }
     if ty.is_array(db) {
         let args = ty.generic_args(db);
         if let [elem, len] = args {
-            let frozen_elem = freeze_ty(db, *elem, header_params)?;
+            let frozen_elem = build_frozen_ty(db, *elem, header_params)?;
             let frozen_len = match len.data(db) {
                 TyData::ConstTy(ct) => freeze_const_ty(db, *ct, header_params)?,
                 _ => return Err("array length is not a const generic argument".into()),
@@ -1861,7 +1903,7 @@ pub fn freeze_ty<'db>(
     }
     match ty.data(db) {
         TyData::AssocTy(assoc) => {
-            let self_ty = freeze_ty(db, assoc.trait_.self_ty(db), header_params)?;
+            let self_ty = build_frozen_ty(db, assoc.trait_.self_ty(db), header_params)?;
             let trait_decl = freeze_decl_ref(db, assoc.trait_.def(db).scope())?;
             let mut trait_args = Vec::new();
             for &a in &assoc.trait_.args(db)[1..] {
@@ -1955,7 +1997,7 @@ fn freeze_field_ref<'db>(
             let ty = ty.as_view(db).unwrap_or(*ty);
             let mut elems = Vec::new();
             for elem in ty.field_types(db) {
-                elems.push(freeze_ty(db, elem, header_params)?);
+                elems.push(build_frozen_ty(db, elem, header_params)?);
             }
             FrozenFieldOwner::Tuple(elems)
         }
@@ -2528,6 +2570,36 @@ mod tests {
         let db = crate::test_db::HirAnalysisTestDb::default();
         let view = TyId::view_of(&db, TyId::u8(&db));
         assert!(freeze_ty(&db, view, &[]).is_err());
+    }
+
+    #[test]
+    fn freeze_limits_repeated_type_expansion_across_fragments() {
+        let db = crate::test_db::HirAnalysisTestDb::default();
+        let mut ty = TyId::u8(&db);
+        for _ in 0..11 {
+            ty = TyId::tuple_with_elems(&db, &[ty, ty]);
+        }
+        let expr = ItemCode::leaf(
+            CodeKind::Expr,
+            CodeData::Construct {
+                ty,
+                inits: Box::new([]),
+            },
+        );
+        assert!(freeze_item_code(&db, &expr, &[]).is_ok());
+        let mut list = ItemCode::leaf(CodeKind::Init, CodeData::InitElem(expr));
+        for _ in 0..5 {
+            let cost = list.node_count() * 2 + 1;
+            list = ItemCode::with_metadata(
+                CodeKind::Init,
+                CodeData::Append(list.clone(), list),
+                cost,
+                Box::new([]),
+            );
+        }
+        assert!(
+            matches!(freeze_item_code(&db, &list, &[]), Err(msg) if msg.contains("limit exceeded"))
+        );
     }
 
     #[test]
