@@ -585,18 +585,27 @@ fn checked(_ n: usize) -> Type {
 }
 type Erase<const N: usize, T = checked(N)> = u8
 fn erase(_ n: usize) -> Type { Erase<n> }
-type Bad = erase(0)
 struct Record<const N: usize, T = checked(N)> { value: T }
 fn record(_ n: usize) -> Type { Record<n> }
-type BadRecord = record(0)
 fn good(_ x: erase(1)) -> u8 { x }
 "#;
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/computed.fe");
-    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
-    assert_eq!(
-        errors,
-        ["error[3-0052]: invalid operation in const context"; 2]
-    );
+    // The erased alias rejects the argument during instantiation. The record
+    // retains the default, so normalizing it reports the assertion itself.
+    for (call, expected) in [
+        (
+            "erase(0)",
+            "error[3-0052]: invalid operation in const context",
+        ),
+        (
+            "record(0)",
+            "error[3-0036]: assertion failed in const context",
+        ),
+    ] {
+        let program = format!("{source}type Bad = {call}\n");
+        let errors = error_headlines(&mut DriverDataBase::default(), path, &program);
+        assert_eq!(errors, [expected], "{call}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

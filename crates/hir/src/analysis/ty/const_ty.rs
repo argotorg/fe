@@ -1967,14 +1967,18 @@ pub(crate) fn evaluate_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    evaluate_const_ty_with_assumptions(db, const_ty, expected_ty, PredicateListId::empty_list(db))
+    evaluate_const_ty_in_context(db, const_ty, expected_ty, None)
 }
 
-pub(super) fn evaluate_const_ty_with_assumptions<'db>(
+// Keep trait assumptions and the scope that supplies boolean premises together
+// in the query key. Ordinary const evaluation uses the body's own scope.
+type CallerContext<'db> = (ScopeId<'db>, PredicateListId<'db>);
+
+pub(super) fn evaluate_const_ty_in_context<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
-    assumptions: PredicateListId<'db>,
+    caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     let caller_policy = match const_ty.data(db) {
         ConstTyData::UnEvaluated { policy, .. } => Some(*policy),
@@ -2008,8 +2012,7 @@ pub(super) fn evaluate_const_ty_with_assumptions<'db>(
         }
         _ => (const_ty, expected_ty),
     };
-    let (evaluated, origin) =
-        evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, assumptions);
+    let (evaluated, origin) = evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, caller);
     if evaluated == key_const_ty {
         (const_ty, origin)
     } else if let Some(policy) = caller_policy
@@ -2049,10 +2052,10 @@ fn evaluate_const_ty_tracked<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
-    assumptions: PredicateListId<'db>,
+    caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     let mut origin = ArgumentFailureOrigin::Application;
-    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, assumptions, &mut origin);
+    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, caller, &mut origin);
     (evaluated, origin)
 }
 
@@ -2060,14 +2063,15 @@ fn evaluate_const_ty_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
-    assumptions: PredicateListId<'db>,
+    caller: Option<CallerContext<'db>>,
     origin: &mut ArgumentFailureOrigin,
 ) -> ConstTyId<'db> {
     let evaluate = |value, expected, origin: &mut _| {
-        let (value, source) = evaluate_const_ty_with_assumptions(db, value, expected, assumptions);
+        let (value, source) = evaluate_const_ty_in_context(db, value, expected, caller);
         *origin = source;
         value
     };
+    let assumptions = caller.map_or_else(|| PredicateListId::empty_list(db), |(_, preds)| preds);
     if let ConstTyData::Computation {
         description,
         source,
@@ -2405,7 +2409,12 @@ fn evaluate_const_ty_impl<'db>(
         owner,
         capture.generic_subst(db),
         EffectProviderSubst::empty(db),
-        ImplEnv::new(db, owner.scope(), assumptions, vec![]),
+        ImplEnv::new(
+            db,
+            caller.map_or_else(|| owner.scope(), |(scope, _)| scope),
+            assumptions,
+            vec![],
+        ),
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
@@ -2741,7 +2750,7 @@ fn evaluate_const_ty_cycle_initial<'db>(
     _: salsa::Id,
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
-    _assumptions: PredicateListId<'db>,
+    _caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     (const_ty, ArgumentFailureOrigin::Application)
 }
@@ -2767,7 +2776,7 @@ fn evaluate_const_ty_cycle_fn<'db>(
     value: (ConstTyId<'db>, ArgumentFailureOrigin),
     _const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
-    _assumptions: PredicateListId<'db>,
+    _caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
         *last

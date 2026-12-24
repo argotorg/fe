@@ -90,3 +90,25 @@ fn failed_shift_probes_stop_at_their_first_error() {
         SHIFTS
     );
 }
+
+#[test]
+fn nested_calls_preserve_computed_path_roots() {
+    for (source, calls) in [
+        ("type T = outer(inner())::Item", 1),
+        ("fn f() { outer(inner()::new())::new() }", 2),
+        ("type T = outer()::inner()::Item", 2),
+        ("fn f() { outer(inner(1)) }", 0),
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::new(false));
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        assert_eq!(root.text().to_string(), source);
+        assert_eq!(
+            root.descendants()
+                .filter(|node| node.kind() == SyntaxKind::CallType)
+                .count(),
+            calls,
+            "{source}"
+        );
+    }
+}
