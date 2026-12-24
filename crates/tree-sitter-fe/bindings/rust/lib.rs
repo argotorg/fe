@@ -18,6 +18,19 @@ mod tests {
         for source in [
             "fn f<T: Has<Item = if FLAG { A } else { B }>>() {}",
             "type T = Leaf<if { true } { u8 } else { u64 }>",
+            "type W = Leaf<if A { u8 } else if { true } { u8 } else { u64 }>",
+            "fn f() { g(a < (b + 1), if { flag } { x } else { y } > (z)) }",
+            "fn f() { foo<ctor(b + 1), if { true } { A } else { B }>(x) }",
+            "fn f() { foo<(add(b + 1), u8)>(x) }",
+            "fn f() { foo<(ctor<T,>(a+b), u8)>(x) }",
+            "fn f() { foo<(ctor<ref>(a+b), u8)>(x) }",
+            "fn f() { foo<(if A == { true } { B } else { C }, u8)>(x) }",
+            "fn f() { foo<(if a < (b) { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(if a < b && c > { 1 } { A } else { B }, u8)>(x) }",
+            "fn f() { foo<(Wrap<<T as Trait>::Out>, u8)>(x) }",
+            "fn f() { a < (b >> 1) }",
+            "fn f() { foo<(if A { B } else { C }, u8)>(x) }",
+            "fn f() { foo<(Leaf<{1}>, u8)>(x) }",
             "type U = Leaf<if (FLAG) { u8 } else { u64 }>",
             "type V = Leaf<if A <= { 1 } { u8 } else { u64 }>",
             "fn f() { g(a < b * 1, if { flag } { x } else { y } > (z)) }",
@@ -38,10 +51,14 @@ mod tests {
             "fn f<T: Foo + Bar>(x: T) {}",
         ] {
             let tree = parser.parse(source, None).unwrap();
-            if tree.root_node().has_error()
-                || (source.contains("foo<")
-                    && !tree.root_node().to_sexp().contains("generic_arg_list"))
-            {
+            let root = tree.root_node();
+            let missing_args = source.find("foo<").is_some_and(|pos| {
+                let start = pos + 3;
+                let end = source.rfind(">(x)").unwrap() + 1;
+                root.descendant_for_byte_range(start, end)
+                    .is_none_or(|node| node.kind() != "generic_arg_list")
+            });
+            if root.has_error() || missing_args {
                 failures.push((source, tree.root_node().to_sexp()));
             }
         }
