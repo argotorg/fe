@@ -119,17 +119,33 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) conds: NodeStore<CondId, Partial<Cond>>,
     pub(super) pats: NodeStore<PatId, Partial<Pat<'db>>>,
     pub(super) source_map: BodySourceMap,
+    pub(super) record_fields: rustc_hash::FxHashMap<PatId, SyntaxNodePtr>,
+    pub(super) quote_info: crate::hir_def::body::QuoteInfo<'db>,
 }
 
 impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     pub(super) fn push_expr(&mut self, expr: Expr<'db>, origin: HirOrigin<ast::Expr>) -> ExprId {
+        let needs_origin = matches!(expr, Expr::MethodCall(..) | Expr::Closure { .. });
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Present(expr));
         self.source_map.expr_map.insert(expr_id, origin);
+        if needs_origin && let Some(origin) = self.f_ctxt.active_quote_origin() {
+            self.quote_info
+                .expressions
+                .insert(expr_id, crate::hir_def::body::QuoteExprInfo::Origin(origin));
+        }
 
         expr_id
     }
 
     pub(super) fn push_invalid_expr(&mut self, origin: HirOrigin<ast::Expr>) -> ExprId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let expr_id = self.exprs.push(Partial::Absent);
         self.source_map.expr_map.insert(expr_id, origin);
 
@@ -151,6 +167,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn push_stmt(&mut self, stmt: Stmt<'db>, origin: HirOrigin<ast::Stmt>) -> StmtId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let stmt_id = self.stmts.push(Partial::Present(stmt));
         self.source_map.stmt_map.insert(stmt_id, origin);
 
@@ -158,6 +178,10 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn push_pat(&mut self, pat: Pat<'db>, origin: HirOrigin<ast::Pat>) -> PatId {
+        let origin = self
+            .f_ctxt
+            .generated_origin
+            .map_or(origin, HirOrigin::Expanded);
         let pat_id = self.pats.push(Partial::Present(pat));
         self.source_map.pat_map.insert(pat_id, origin);
         pat_id
@@ -166,47 +190,58 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     /// `let pat = %idx` for each of `params` that destructures, which the body
     /// binding them begins with (see `FuncParamName::Destructured`).
     pub(super) fn lower_param_lets(&mut self, params: Option<ast::FuncParamList>) -> Vec<StmtId> {
-        params
+        let Some(params) = params else {
+            return Vec::new();
+        };
+        let mut patterns = Vec::new();
+        let mut index = 0;
+        self.f_ctxt.visit_params(&params, &mut |ctxt, param| {
+            if param.variadic_token().is_none() {
+                if let Some(pat) = param.pat() {
+                    patterns.push((index, param, pat, ctxt.quote_frames.last().cloned()));
+                }
+                index += 1;
+            }
+        });
+        patterns
             .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(idx, param)| {
-                let pat = Pat::lower_ast(self, param.pat()?);
+            .map(|(idx, param, pattern, frame)| {
+                let quoted = frame.is_some();
+                if let Some(frame) = frame {
+                    self.f_ctxt.quote_frames.push(frame);
+                }
+                let pat = Pat::lower_ast(self, pattern);
+                if quoted {
+                    self.f_ctxt.quote_frames.pop();
+                }
+                if quoted {
+                    self.f_ctxt
+                        .add_quote_capture_shadows(self.pattern_shadows(pat));
+                }
                 let name = FuncParamName::destructured(self.f_ctxt.db(), idx);
                 let ptr = SyntaxNodePtr::new(param.syntax());
                 let source = self.push_expr(
                     Expr::Path(Partial::Present(PathId::from_ident(self.f_ctxt.db(), name))),
                     HirOrigin::Expanded(ptr),
                 );
-                Some(self.push_stmt(
+                self.push_stmt(
                     Stmt::Let(pat, None, Some(source), None),
                     HirOrigin::Expanded(ptr),
-                ))
+                )
             })
             .collect()
     }
 
-    /// `let pat = %label` for each field of `arm_pat`, the pattern of a recv
-    /// arm lowered from `ast`, whose pattern destructures it, which the arm's
-    /// body begins with. The arm's pattern binds such a field by its `%` name
-    /// (see `FuncParamName::destructured_field`), so the arm receives each
-    /// field it binds from whole.
-    pub(super) fn lower_field_lets(
-        &mut self,
-        arm_pat: PatId,
-        ast: Option<ast::Pat>,
-    ) -> Vec<StmtId> {
-        let (Some(ast::PatKind::Record(record)), Partial::Present(Pat::Record(path, fields))) =
-            (ast.map(|ast| ast.kind()), self.pats[arm_pat].clone())
-        else {
+    /// Destructure each expanded receiver field through a whole-field binding.
+    pub(super) fn lower_field_lets(&mut self, arm_pat: PatId) -> Vec<StmtId> {
+        let Partial::Present(Pat::Record(path, fields)) = self.pats[arm_pat].clone() else {
             return Vec::new();
         };
         let db = self.f_ctxt.db();
         let mut lets = Vec::new();
         let fields = fields
             .into_iter()
-            .zip(record.fields().into_iter().flatten())
-            .map(|(field, field_ast)| {
+            .map(|field| {
                 let Partial::Present(label) = field.label else {
                     return field;
                 };
@@ -218,7 +253,17 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
                     return field;
                 }
                 let name = PathId::from_ident(db, FuncParamName::destructured_field(db, label));
-                let ptr = SyntaxNodePtr::new(field_ast.syntax());
+                // A destructuring field spans the label and pattern. Track it by
+                // lowered pattern so spliced fields cannot shift the mapping.
+                let Some(ptr) = self
+                    .f_ctxt
+                    .generated_origin
+                    .or_else(|| self.record_fields.get(&field.pat).copied())
+                else {
+                    self.f_ctxt
+                        .report_generation_error("missing receiver field origin");
+                    return field;
+                };
                 let pat = self.push_pat(
                     Pat::Path(Partial::Present(name), BindingMarker::Plain),
                     HirOrigin::Expanded(ptr),
@@ -275,6 +320,8 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             conds: NodeStore::new(),
             pats: NodeStore::new(),
             source_map: BodySourceMap::default(),
+            quote_info: Default::default(),
+            record_fields: Default::default(),
         }
     }
 
@@ -284,7 +331,11 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         body_expr: ExprId,
         body_kind: BodyKind,
     ) -> Body<'db> {
-        let origin = ast.map_or(HirOrigin::None, HirOrigin::raw);
+        let origin = match (self.f_ctxt.generated_origin, ast) {
+            (Some(ptr), _) => HirOrigin::Expanded(ptr),
+            (None, Some(ast)) => HirOrigin::raw(ast),
+            (None, None) => HirOrigin::None,
+        };
         let body = Body::new(
             self.f_ctxt.db(),
             self.id,
@@ -297,6 +348,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             self.f_ctxt.top_mod(),
             self.f_ctxt.lazy_func(),
             self.source_map,
+            self.quote_info,
             origin,
         );
 

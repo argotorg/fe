@@ -141,7 +141,6 @@ mod tests {
     use hir::span::{DynLazySpan, LazySpan};
     use hir::visitor::{Visitor, VisitorCtxt, prelude::LazyPathSpan};
     use parser::TextSize;
-    use rustc_hash::FxHashMap;
     use std::collections::BTreeMap;
     use test_utils::snap_test;
     use url::Url;
@@ -170,7 +169,7 @@ mod tests {
     /// Property formatter for annotating references in snapshots.
     struct ReferenceFormatter<'db> {
         properties: IndexMap<TopLevelMod<'db>, Vec<(String, DynLazySpan<'db>)>>,
-        top_mod_to_file: FxHashMap<TopLevelMod<'db>, usize>,
+        top_mod_to_file: IndexMap<TopLevelMod<'db>, usize>,
         code_span_files: SimpleFiles<String, String>,
     }
 
@@ -325,10 +324,14 @@ mod tests {
         // Register all files in the ingot and collect cursors from all of them
         let mut all_cursors: Vec<(TextSize, TopLevelMod<'_>)> = Vec::new();
 
-        for (url, file) in ingot.files(&db).iter() {
-            if !url.path().ends_with(".fe") {
-                continue;
-            }
+        let mut fe_files: Vec<_> = ingot
+            .files(&db)
+            .iter()
+            .filter(|(url, _)| url.path().ends_with(".fe"))
+            .collect();
+        fe_files.sort_by(|(a, _), (b, _)| a.path().cmp(b.path()));
+
+        for (url, file) in fe_files {
             let top_mod = map_file_to_mod(&db, file);
             let text = file.text(&db);
             // Use just the filename for cleaner snapshots

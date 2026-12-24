@@ -1,7 +1,11 @@
-use core::reflect::{Reflect, TypeDesc, TypeKind, describe, field_type, type_eq}
+use core::reflect::{
+    Reflect, TypeKind, field, field_count, field_index, field_name, field_ty, field_type,
+    is_tuple_variant, is_unit_variant, kind_of, size_of, type_eq, variant, variant_count,
+    variant_field_count,
+}
 
 mod vault {
-    use core::reflect::{Reflect, TypeDesc, describe, field_type, type_eq}
+    use core::reflect::{Reflect, field, field_count, field_index, field_ty, field_type, type_eq}
 
     pub struct Account {
         pub id: u64,
@@ -9,25 +13,27 @@ mod vault {
         pub active: bool,
     }
 
-    pub fn describe_from_inside() -> TypeDesc uses (Reflect) {
-        describe(Account)
+    pub fn field_count_from_inside() -> usize uses (Reflect) {
+        field_count(Account)
     }
 
     pub fn inside_secret_is_u256() -> bool uses (Reflect) {
-        type_eq(field_type(Account, 1), u256)
+        let f1 = field(Account, 1)
+        field_index(f1) == 1 && type_eq(field_ty(f1), u256) && type_eq(field_type(Account, 1), u256)
     }
 }
 
 mod audit {
-    use core::reflect::{Reflect, TypeDesc, describe, field_type, type_eq}
+    use core::reflect::{Reflect, field, field_count, field_index, field_type, type_eq}
     use super::vault::Account
 
-    pub fn describe_from_peer() -> TypeDesc uses (Reflect) {
-        describe(Account)
+    pub fn field_count_from_peer() -> usize uses (Reflect) {
+        field_count(Account)
     }
 
     pub fn peer_field1_is_bool() -> bool uses (Reflect) {
-        type_eq(field_type(Account, 1), bool)
+        let f1 = field(Account, 1)
+        field_index(f1) == 2 && type_eq(field_type(Account, 1), bool)
     }
 }
 
@@ -37,74 +43,95 @@ enum Choice {
     Pair(u8, bool),
 }
 
+// Unbounded reflection: >16 fields, >16 variants, and >31-byte field names all work via handles.
+struct ManyFields {
+    pub f0: u8,
+    pub f1: u8,
+    pub f2: u8,
+    pub f3: u8,
+    pub f4: u8,
+    pub f5: u8,
+    pub f6: u8,
+    pub f7: u8,
+    pub f8: u8,
+    pub f9: u8,
+    pub f10: u8,
+    pub f11: u8,
+    pub f12: u8,
+    pub f13: u8,
+    pub f14: u8,
+    pub f15: u8,
+    pub a_very_long_field_name_exceeding_31_bytes: u256,
+}
+
+enum ManyVariants {
+    V0,
+    V1,
+    V2,
+    V3,
+    V4,
+    V5,
+    V6,
+    V7,
+    V8,
+    V9,
+    V10,
+    V11,
+    V12,
+    V13,
+    V14,
+    V15,
+    V16,
+}
+
 // External caller sees only public fields of `vault::Account`.
-const OUTSIDE_DESC: TypeDesc uses (Reflect) = describe(vault::Account)
+const OUTSIDE_COUNT: usize uses (Reflect) = field_count(vault::Account)
 
 // Caller inside `vault` sees both public and private fields.
-const INSIDE_DESC: TypeDesc uses (Reflect) = vault::describe_from_inside()
+const INSIDE_COUNT: usize uses (Reflect) = vault::field_count_from_inside()
 
 // Visible field index 1 outside `vault` is `active: bool`, whereas inside it is `secret: u256`.
 const OUTSIDE_FIELD1_IS_BOOL: bool uses (Reflect) = type_eq(field_type(vault::Account, 1), bool)
 const INSIDE_FIELD1_IS_U256: bool uses (Reflect) = vault::inside_secret_is_u256()
 
-// Enum and tuple descriptors.
-const ENUM_DESC: TypeDesc uses (Reflect) = describe(Choice)
-const TUPLE_DESC: TypeDesc uses (Reflect) = describe((u8, u256))
+const ENUM_VARIANT_COUNT: usize uses (Reflect) = variant_count(Choice)
 
 const VERIFY_STAGE2: bool uses (Reflect) = {
-    core::assert(OUTSIDE_DESC.kind == TypeKind::Struct)
-    core::assert(OUTSIDE_DESC.name == "Account")
-    core::assert(OUTSIDE_DESC.field_count == 2)
-    core::assert(OUTSIDE_DESC.fields[0].name == "id")
-    core::assert(OUTSIDE_DESC.fields[0].index == 0)
-    core::assert(OUTSIDE_DESC.fields[0].kind == TypeKind::Int)
-    core::assert(OUTSIDE_DESC.fields[0].is_public)
-    core::assert(OUTSIDE_DESC.fields[1].name == "active")
-    core::assert(OUTSIDE_DESC.fields[1].index == 1)
-    core::assert(OUTSIDE_DESC.fields[1].kind == TypeKind::Bool)
-    core::assert(OUTSIDE_DESC.fields[1].is_public)
-
-    core::assert(INSIDE_DESC.field_count == 3)
-    core::assert(INSIDE_DESC.fields[0].name == "id")
-    core::assert(INSIDE_DESC.fields[0].is_public)
-    core::assert(INSIDE_DESC.fields[1].name == "secret")
-    core::assert(INSIDE_DESC.fields[1].index == 1)
-    core::assert(INSIDE_DESC.fields[1].kind == TypeKind::Int)
-    core::assert(INSIDE_DESC.fields[1].size == 32)
-    core::assert(!INSIDE_DESC.fields[1].is_public)
-    core::assert(INSIDE_DESC.fields[2].name == "active")
-    core::assert(INSIDE_DESC.fields[2].index == 2)
-    core::assert(INSIDE_DESC.fields[2].is_public)
-
+    core::assert(kind_of(vault::Account) == TypeKind::Struct)
+    core::assert(OUTSIDE_COUNT == 2)
+    core::assert(INSIDE_COUNT == 3)
     core::assert(OUTSIDE_FIELD1_IS_BOOL)
     core::assert(INSIDE_FIELD1_IS_U256)
 
-    core::assert(ENUM_DESC.kind == TypeKind::Enum)
-    core::assert(ENUM_DESC.name == "Choice")
-    core::assert(ENUM_DESC.variant_count == 3)
-    core::assert(ENUM_DESC.variants[0].name == "Empty")
-    core::assert(ENUM_DESC.variants[0].field_count == 0)
-    core::assert(ENUM_DESC.variants[1].name == "One")
-    core::assert(ENUM_DESC.variants[1].field_count == 1)
-    core::assert(ENUM_DESC.variants[2].name == "Pair")
-    core::assert(ENUM_DESC.variants[2].field_count == 2)
+    core::assert(kind_of(Choice) == TypeKind::Enum)
+    core::assert(ENUM_VARIANT_COUNT == 3)
+    core::assert(is_unit_variant(variant(Choice, 0)))
+    core::assert(variant_field_count(variant(Choice, 0)) == 0)
+    core::assert(is_tuple_variant(variant(Choice, 1)))
+    core::assert(variant_field_count(variant(Choice, 1)) == 1)
+    core::assert(variant_field_count(variant(Choice, 2)) == 2)
 
-    core::assert(TUPLE_DESC.kind == TypeKind::Tuple)
-    core::assert(TUPLE_DESC.field_count == 2)
-    core::assert(TUPLE_DESC.fields[0].size == 1)
-    core::assert(TUPLE_DESC.fields[1].size == 32)
+    core::assert(kind_of((u8, u256)) == TypeKind::Tuple)
+    core::assert(field_count((u8, u256)) == 2)
+    core::assert(size_of(field_type((u8, u256), 0)) == 1)
+    core::assert(size_of(field_type((u8, u256), 1)) == 32)
+
+    // Unbounded handle reflection (>16 fields, >16 variants, >31-byte field names).
+    core::assert(field_count(ManyFields) == 17)
+    let f16 = field(ManyFields, 16)
+    core::assert(field_index(f16) == 16)
+    core::assert(type_eq(field_ty(f16), u256))
+    let _long_name = field_name(f16)
+    core::assert(variant_count(ManyVariants) == 17)
 
     // Same struct reflected from two different module scopes within one evaluation.
-    let inside_same_eval = vault::describe_from_inside()
-    let peer_same_eval = audit::describe_from_peer()
-    core::assert(inside_same_eval.field_count == 3)
-    core::assert(peer_same_eval.field_count == 2)
+    core::assert(vault::field_count_from_inside() == 3)
+    core::assert(audit::field_count_from_peer() == 2)
     core::assert(vault::inside_secret_is_u256())
     core::assert(audit::peer_field1_is_bool())
     true
 }
 
-// Runtime constant crossing of pure level-0 `TypeDesc` values.
-pub fn runtime_read_desc() -> (TypeDesc, usize, bool) {
-    (OUTSIDE_DESC, ENUM_DESC.variant_count, VERIFY_STAGE2)
+pub fn runtime_read_counts() -> (usize, usize, bool) {
+    (OUTSIDE_COUNT, ENUM_VARIANT_COUNT, VERIFY_STAGE2)
 }

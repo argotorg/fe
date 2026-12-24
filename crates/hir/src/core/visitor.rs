@@ -1433,6 +1433,12 @@ pub fn walk_expr<'db, V>(
             }
             visit_node_in_body!(visitor, ctxt, body_expr, expr);
         }
+
+        Expr::ItemQuote { holes, .. } => {
+            for (hole, _) in holes {
+                visit_node_in_body!(visitor, ctxt, hole, expr);
+            }
+        }
     }
 }
 
@@ -1962,7 +1968,7 @@ where
         0
     };
     match path.kind(ctxt.db) {
-        PathKind::Ident { .. } => {
+        PathKind::Ident { .. } | PathKind::BoundItem { .. } => {
             if let Some(ident) = path.ident(ctxt.db).to_opt() {
                 ctxt.with_new_ctxt(
                     |span| span.segment(idx).into_atom(),

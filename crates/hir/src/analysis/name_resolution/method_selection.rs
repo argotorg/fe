@@ -280,14 +280,14 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
     }
 
     fn assemble_inherent_method_candidates(&mut self) {
-        let ingot = self
+        let view = self
             .receiver
             .original()
-            .ingot(self.db)
-            .unwrap_or_else(|| self.scope.ingot(self.db));
+            .ingot_view(self.db)
+            .unwrap_or_else(|| self.scope.ingot_view(self.db));
         for method in probe_method(
             self.db,
-            ingot,
+            view,
             MethodProbe {
                 receiver: self.receiver.original(),
                 assumptions: self.assumptions,
@@ -300,7 +300,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
     }
 
     fn assemble_trait_method_candidates(&mut self) {
-        let scope_ingot = self.scope.ingot(self.db);
+        let scope_view = self.scope.ingot_view(self.db);
         // Callable values implement their callable traits without HIR impls.
         // The shapes are built from the canonical receiver, whose variables
         // are the ones a candidate's check seeds its table with.
@@ -448,18 +448,18 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
             TyData::TypeEval(_) if !self.candidates.traits.is_empty() => return,
             _ => {}
         }
-        let search_ingots = [
-            Some(scope_ingot),
+        let search_views = [
+            Some(scope_view),
             self.receiver
                 .original()
-                .ingot(self.db)
-                .filter(|&ingot| ingot != scope_ingot),
+                .ingot_view(self.db)
+                .filter(|&view| view != scope_view),
         ];
-        for ingot in search_ingots.into_iter().flatten() {
+        for view in search_views.into_iter().flatten() {
             let implementors = if let TraitFilter::Trait(trait_def) = self.filter {
-                impls_for_trait_and_ty(self.db, ingot, trait_def, self.receiver.canonical())
+                impls_for_trait_and_ty(self.db, view, trait_def, self.receiver.canonical())
             } else {
-                impls_for_ty(self.db, ingot, self.receiver.canonical())
+                impls_for_ty(self.db, view, self.receiver.canonical())
             };
             for &imp in implementors {
                 self.insert_impl_trait_method_cand(imp);
@@ -1128,8 +1128,10 @@ fn test_it() {
             res => panic!("expected StorageKey to resolve to a trait, got {res:?}"),
         };
 
-        let std_ingot = address.ingot(&db).expect("Address should come from std");
-        let impls = impls_for_ty(&db, std_ingot, Canonical::new(&db, address));
+        let std_view = address
+            .ingot_view(&db)
+            .expect("Address should come from std");
+        let impls = impls_for_ty(&db, std_view, Canonical::new(&db, address));
         let impl_trait_names: Vec<_> = impls
             .iter()
             .map(|imp| imp.trait_(&db).pretty_print(&db, false))

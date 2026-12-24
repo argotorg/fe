@@ -22,6 +22,20 @@ use crate::{
     visitor::prelude::*,
 };
 
+/// Semantic information carried by generated expressions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub enum QuoteExprInfo<'db> {
+    Origin(super::QuotedPathOrigin<'db>),
+    FieldOwner(super::TypeId<'db>),
+    TupleConstructor(super::TypeId<'db>),
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct QuoteInfo<'db> {
+    pub expressions: std::collections::BTreeMap<ExprId, QuoteExprInfo<'db>>,
+    pub tuple_patterns: std::collections::BTreeMap<PatId, super::TypeId<'db>>,
+}
+
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct Body<'db> {
@@ -50,10 +64,21 @@ pub struct Body<'db> {
     pub(crate) lazy_func: Option<Func<'db>>,
 
     pub(crate) source_map: BodySourceMap,
+    pub(crate) quote_info: QuoteInfo<'db>,
     pub(crate) origin: HirOrigin<ast::Expr>,
 }
 
 impl<'db> Body<'db> {
+    pub fn expr_quote_origin(
+        self,
+        db: &'db dyn HirDb,
+        expr: ExprId,
+    ) -> Option<super::QuotedPathOrigin<'db>> {
+        match self.quote_info(db).expressions.get(&expr) {
+            Some(QuoteExprInfo::Origin(origin)) => Some(*origin),
+            _ => None,
+        }
+    }
     pub fn span(self) -> LazyBodySpan<'db> {
         LazyBodySpan::new(self)
     }

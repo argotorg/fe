@@ -1453,6 +1453,30 @@ pub(crate) fn infer_body<'db>(
     infer_body_query(db, BodyInferenceKey::new(db, owner))
 }
 
+pub(crate) fn inferred_unsafe_constants<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> &'db [url::Url] {
+    unsafe_constant_packages(db, BodyInferenceKey::new(db, owner))
+}
+
+// Reading a Salsa accumulator marks the caller as untracked. Keep that read
+// here so a revision that preserves the evidence also preserves generation.
+#[salsa::tracked]
+fn unsafe_constant_packages<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: BodyInferenceKey<'db>,
+) -> Vec<url::Url> {
+    use crate::analysis::semantic::access::trust::UnsafeConstUse;
+    let mut packages = infer_body_query::accumulated::<UnsafeConstUse>(db, key)
+        .into_iter()
+        .map(|entry| entry.0.clone())
+        .collect::<Vec<_>>();
+    packages.sort();
+    packages.dedup();
+    packages
+}
+
 #[salsa::interned]
 struct BodyInferenceKey<'db> {
     #[returns(copy)]
@@ -7969,6 +7993,18 @@ impl<'db> TypedBody<'db> {
                     saw_non_param,
                     seen,
                 );
+            }
+            Expr::ItemQuote { holes, .. } => {
+                for &(hole, _) in holes {
+                    self.collect_explicit_return_param_sources_in_expr(
+                        db,
+                        body,
+                        hole,
+                        out,
+                        saw_non_param,
+                        seen,
+                    );
+                }
             }
             Expr::Closure { .. } => {
                 *saw_non_param = true;

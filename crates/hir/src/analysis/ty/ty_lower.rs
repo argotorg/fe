@@ -1338,8 +1338,15 @@ fn lower_type_alias_from_hir_in_mode<'db>(
     ) {
         TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
     } else if alias_to.has_invalid(db) {
-        // Should be reported by TypeAliasAnalysisPass
-        TyId::invalid(db, InvalidCause::Other)
+        if let Some(ref cause @ InvalidCause::ConstEvalInvalidOperation { ref message, .. }) =
+            crate::analysis::ty::ty_error::first_invalid_ty_cause(db, alias_to)
+            && message.contains(crate::analysis::semantic::access::trust::CTFE_TRUST_ERROR_FRAGMENT)
+        {
+            TyId::invalid(db, cause.clone())
+        } else {
+            // Should be reported by TypeAliasAnalysisPass
+            TyId::invalid(db, InvalidCause::Other)
+        }
     } else if let Some(space) = crate::core::semantic::type_alias_pointer_space(db, alias) {
         match alias_to.as_ptr(db) {
             Some((target, AddressSpace::Memory)) => TyId::ptr_in(db, space, target),

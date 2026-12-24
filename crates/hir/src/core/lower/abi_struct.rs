@@ -585,6 +585,7 @@ fn lower_sol_compat_impl<'db>(
             body_ctxt.f_ctxt.top_mod(),
             body_ctxt.f_ctxt.lazy_func(),
             body_ctxt.source_map,
+            body_ctxt.quote_info,
             origin.clone(),
         );
         body_ctxt.f_ctxt.leave_item_scope(body);
@@ -612,10 +613,13 @@ fn lower_sol_compat_impl<'db>(
             builder.empty_generic_params(),
             where_clause,
             types,
-            false,
             vec![sol_type],
             vec![],
-            false,
+            crate::hir_def::ImplTraitFlags {
+                callable_output_conflicts: false,
+                is_unsafe: false,
+                derive_provider: None,
+            },
             builder.top_mod(),
             builder.origin(),
         )

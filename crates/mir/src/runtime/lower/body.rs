@@ -392,7 +392,8 @@ fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
         | NExpr::IsEnumVariant { .. }
         | NExpr::CodeRegionOffset { .. }
         | NExpr::CodeRegionLen { .. }
-        | NExpr::ConstructType { .. } => false,
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => false,
     }
 }
 
@@ -1021,7 +1022,8 @@ impl<'db> RmirEmitter<'db> {
                 | NExpr::Call { .. }
                 | NExpr::CodeRegionOffset { .. }
                 | NExpr::CodeRegionLen { .. }
-                | NExpr::ConstructType { .. } => false,
+                | NExpr::ConstructType { .. }
+                | NExpr::ItemQuote { .. } => false,
             };
             if self.value_class(temp) == Some(&slot_class)
                 && !stored_by_normalized_root
@@ -1386,7 +1388,7 @@ impl<'db> RmirEmitter<'db> {
                     },
                 );
             }
-            NExpr::ConstructType { .. } => {
+            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } => {
                 unreachable!("compile-time type construction cannot reach runtime MIR lowering")
             }
         }
@@ -1597,6 +1599,7 @@ impl<'db> RmirEmitter<'db> {
             }
             SemConstValue::Unit
             | SemConstValue::Type(_)
+            | SemConstValue::Meta { .. }
             | SemConstValue::Scalar { .. }
             | SemConstValue::Description(..) => {
                 panic!("semantic const should lower as a natural runtime value: {value:?}")
@@ -2007,6 +2010,7 @@ impl<'db> RmirEmitter<'db> {
             }
             SemConstValue::Unit
             | SemConstValue::Type(_)
+            | SemConstValue::Meta { .. }
             | SemConstValue::Scalar { .. }
             | SemConstValue::Description(..) => {
                 panic!("expected non-scalar semantic const, found {value:?}")
@@ -5108,7 +5112,8 @@ impl<'db> RmirEmitter<'db> {
             | NExpr::Call { .. }
             | NExpr::CodeRegionOffset { .. }
             | NExpr::CodeRegionLen { .. }
-            | NExpr::ConstructType { .. } => false,
+            | NExpr::ConstructType { .. }
+            | NExpr::ItemQuote { .. } => false,
         }
     }
 

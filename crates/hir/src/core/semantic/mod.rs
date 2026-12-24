@@ -132,7 +132,7 @@ use crate::analysis::ty::{
 };
 use crate::core::adt_lower::{lower_adt, lower_contract_fields};
 use common::indexmap::IndexMap;
-use common::ingot::{Ingot, IngotKind};
+use common::ingot::IngotKind;
 use indexmap::IndexSet;
 use salsa::SalsaValue;
 // Re-export from crate root for backwards compatibility
@@ -1036,6 +1036,14 @@ impl<'db> CallableDef<'db> {
             Self::Func(func) => func.top_mod(db).ingot(db),
             Self::VariantCtor(v) => v.enum_.top_mod(db).ingot(db),
             Self::StructCtor(s) => s.top_mod(db).ingot(db),
+        }
+    }
+
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> crate::hir_def::IngotView<'db> {
+        match self {
+            Self::Func(func) => func.top_mod(db).ingot_view(db),
+            Self::VariantCtor(v) => v.enum_.top_mod(db).ingot_view(db),
+            Self::StructCtor(s) => s.top_mod(db).ingot_view(db),
         }
     }
 
@@ -3031,14 +3039,14 @@ pub(crate) fn get_variant_selector_info<'db>(
         };
     };
     let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    let scope_view = scope.ingot_view(db);
+    let search_views = [
+        Some(scope_view),
+        variant_ty.ingot_view(db).filter(|&view| view != scope_view),
     ];
 
-    let Some(impl_) = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
+    let Some(impl_) = search_views.into_iter().flatten().find_map(|view| {
+        impls_for_ty(db, view, canonical_ty)
             .iter()
             .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
             .copied()
@@ -3895,6 +3903,10 @@ impl<'db> Trait<'db> {
         self.top_mod(db).ingot(db)
     }
 
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> crate::hir_def::IngotView<'db> {
+        self.top_mod(db).ingot_view(db)
+    }
+
     /// Iterate associated types as contextual views.
     pub fn assoc_types(
         self,
@@ -4113,7 +4125,7 @@ impl<'db> AdtDef<'db> {
 #[salsa::tracked(cycle_initial = ingot_growing_cycles_cycle_initial)]
 pub fn ingot_growing_cycles<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> GrowingCycles<'db> {
     struct Edge<'db> {
         from: usize,
@@ -4122,8 +4134,8 @@ pub fn ingot_growing_cycles<'db>(
         member: Option<AdtCycleMember<'db>>,
     }
 
-    let adts: Vec<_> = ingot
-        .all_modules(db)
+    let adts: Vec<_> = view
+        .all_modules_at(db)
         .iter()
         .flat_map(|top_mod| top_mod.scope_graph(db).items_dfs())
         .filter_map(AdtRef::try_from_item)
@@ -4413,7 +4425,7 @@ pub fn ingot_growing_cycles<'db>(
 fn ingot_growing_cycles_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _: Ingot<'db>,
+    _: crate::hir_def::IngotView<'db>,
 ) -> GrowingCycles<'db> {
     GrowingCycles {
         cycles: IndexMap::default(),
@@ -4434,7 +4446,9 @@ pub struct GrowingCycles<'db> {
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    ingot_growing_cycles(db, adt.ingot(db)).adts.contains(&adt)
+    ingot_growing_cycles(db, adt.ingot_view(db))
+        .adts
+        .contains(&adt)
 }
 
 /// Calls `f` on `ty` and on each type a value of `ty` holds in place: not
@@ -4817,7 +4831,7 @@ impl<'db> ImplTrait<'db> {
 
         // Conflict check
         let trait_ = implementor.trait_(db);
-        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot(db), trait_.def(db)) {
+        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot_view(db), trait_.def(db)) {
             let cand_impl_trait = cand_view.hir_impl_trait(db);
             if cand_impl_trait == self {
                 continue;
@@ -4990,7 +5004,7 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         marker: Trait<'db>,
     ) -> impl Iterator<Item = ImplTrait<'db>> {
-        collect_trait_impls(db, marker.ingot(db))
+        collect_trait_impls(db, marker.ingot_view(db))
             .by_trait
             .get(&marker)
             .into_iter()
@@ -6518,8 +6532,13 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
+        let is_core_meta_carrier_struct = matches!(self.parent, FieldParent::Struct(s)
+            if s.top_mod(db).ingot(db).kind(db) == common::ingot::IngotKind::Core
+                && s.top_mod(db).name(db).data(db) == "meta");
         let shape = normalized_ty.runtime_shape(db, constraints_for(db, owner_item));
-        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable
+            && !is_core_meta_carrier_struct
+        {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {
                     shape,

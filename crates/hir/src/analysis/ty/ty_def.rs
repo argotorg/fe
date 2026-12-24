@@ -349,20 +349,25 @@ impl<'db> TyId<'db> {
 
     /// Returns an ingot associated with this type.
     pub fn ingot(self, db: &'db dyn HirAnalysisDb) -> Option<Ingot<'db>> {
-        fn ingot_from_non_projection<'db>(
+        self.ingot_view(db).map(|view| view.ingot(db))
+    }
+
+    /// Returns a stage-indexed ingot view associated with this type.
+    pub fn ingot_view(self, db: &'db dyn HirAnalysisDb) -> Option<crate::hir_def::IngotView<'db>> {
+        fn ingot_view_from_non_projection<'db>(
             db: &'db dyn HirAnalysisDb,
             mut ty: TyId<'db>,
-        ) -> Option<Ingot<'db>> {
+        ) -> Option<crate::hir_def::IngotView<'db>> {
             loop {
                 match ty.data(db) {
-                    TyData::TyBase(TyBase::Adt(adt)) => return adt.ingot(db).into(),
+                    TyData::TyBase(TyBase::Adt(adt)) => return adt.ingot_view(db).into(),
                     TyData::TyBase(TyBase::Contract(contract)) => {
-                        return contract.top_mod(db).ingot(db).into();
+                        return contract.top_mod(db).ingot_view(db).into();
                     }
-                    TyData::TyBase(TyBase::Func(def)) => return def.ingot(db).into(),
+                    TyData::TyBase(TyBase::Func(def)) => return def.ingot_view(db).into(),
                     TyData::TyBase(TyBase::Closure(_)) => return None,
                     TyData::TyBase(TyBase::TraitFamily(family)) => {
-                        return Some(family.trait_(db).ingot(db));
+                        return Some(family.trait_(db).ingot_view(db));
                     }
                     TyData::TyApp(lhs, _) => {
                         ty = *lhs;
@@ -373,11 +378,13 @@ impl<'db> TyId<'db> {
         }
 
         match self.data(db) {
-            TyData::TyBase(TyBase::Adt(adt)) => adt.ingot(db).into(),
-            TyData::TyBase(TyBase::Contract(contract)) => contract.top_mod(db).ingot(db).into(),
-            TyData::TyBase(TyBase::Func(def)) => def.ingot(db).into(),
+            TyData::TyBase(TyBase::Adt(adt)) => adt.ingot_view(db).into(),
+            TyData::TyBase(TyBase::Contract(contract)) => {
+                contract.top_mod(db).ingot_view(db).into()
+            }
+            TyData::TyBase(TyBase::Func(def)) => def.ingot_view(db).into(),
             TyData::TyBase(TyBase::Closure(_)) => None,
-            TyData::TyApp(lhs, _) => lhs.ingot(db),
+            TyData::TyApp(lhs, _) => lhs.ingot_view(db),
             // Projection types don't have a single defining ingot, but we still want an ingot
             // that can be used to search for relevant trait impls. Using an ingot that is
             // referenced by the underlying trait arguments generally yields the best results.
@@ -386,13 +393,13 @@ impl<'db> TyId<'db> {
                 .args(db)
                 .iter()
                 .copied()
-                .find_map(|arg| ingot_from_non_projection(db, arg)),
+                .find_map(|arg| ingot_view_from_non_projection(db, arg)),
             TyData::QualifiedTy(trait_inst) => trait_inst
                 .args(db)
                 .iter()
                 .copied()
-                .find_map(|arg| ingot_from_non_projection(db, arg)),
-            TyData::TyBase(TyBase::TraitFamily(family)) => Some(family.trait_(db).ingot(db)),
+                .find_map(|arg| ingot_view_from_non_projection(db, arg)),
+            TyData::TyBase(TyBase::TraitFamily(family)) => Some(family.trait_(db).ingot_view(db)),
             _ => None,
         }
     }
@@ -1035,6 +1042,33 @@ impl<'db> TyId<'db> {
     /// type `core::reflect::CompileTime`.
     pub fn is_core_compile_time_root(self, db: &'db dyn HirAnalysisDb) -> bool {
         super::is_compile_time_root_provider_ty(db, self)
+    }
+
+    /// Returns `true` if this type is a canonical compile-time-only reflection
+    /// or code-generation carrier (`core::reflect::{Field, Variant}`,
+    /// `core::meta::{Ident, Code, ParamBinding, PatScope}`).
+    pub fn is_core_meta_carrier(self, db: &'db dyn HirAnalysisDb) -> bool {
+        let ty = self.as_capability(db).map_or(self, |(_, inner)| inner);
+        let base = ty.base_ty(db);
+        let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+            return false;
+        };
+        if !base
+            .ingot(db)
+            .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+        {
+            return false;
+        }
+        let adt_ref = adt.adt_ref(db);
+        let Some(name) = adt_ref.name(db) else {
+            return false;
+        };
+        let top_mod = adt_ref.scope().top_mod(db).name(db).data(db).as_str();
+        matches!(
+            (top_mod, name.data(db).as_str()),
+            ("reflect", "Field" | "Variant")
+                | ("meta", "Ident" | "Code" | "ParamBinding" | "PatScope")
+        )
     }
 
     pub(crate) fn is_param(self, db: &dyn HirAnalysisDb) -> bool {

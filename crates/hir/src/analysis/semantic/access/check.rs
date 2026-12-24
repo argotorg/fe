@@ -892,7 +892,8 @@ impl<'a, 'db> Analysis<'a, 'db> {
             | NExpr::IsEnumVariant { .. }
             | NExpr::CodeRegionOffset { .. }
             | NExpr::CodeRegionLen { .. }
-            | NExpr::ConstructType { .. } => Held::new(),
+            | NExpr::ConstructType { .. }
+            | NExpr::ItemQuote { .. } => Held::new(),
         }
     }
 

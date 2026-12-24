@@ -49,6 +49,11 @@ mod tests {
         for source in [
             "fn f<T: Has<Item = if FLAG { A } else { B }>>() {}",
             "type T = Leaf<if { true } { u8 } else { u64 }>",
+            "fn f() { quote { foo<${t}, if { true } { A } else { B }>(x) } }",
+            "fn f() { quote { foo<(${t}, u8)>(x) } }",
+            r#"fn f() { quote { foo<${pick("}", /* } */ t)}, u8>(x) } }"#,
+            "fn f() { quote { foo<${pick(b'}', t)}, u8>(x) } }",
+            "fn f() { quote { (a < b[0], if { true } { 1 } else { 2 } > (z)) } }",
             "type W = Leaf<if A { u8 } else if { true } { u8 } else { u64 }>",
             "fn f() { g(a < (b + 1), if { flag } { x } else { y } > (z)) }",
             "fn f() { foo<ctor(b + 1), if { true } { A } else { B }>(x) }",

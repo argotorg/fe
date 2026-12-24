@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// The ingots whose unsafe code may run, for a walk from a trust root.
-pub(super) struct UnsafeTrust {
+pub(crate) struct UnsafeTrust {
     trusted: HashSet<Url>,
 }
 
@@ -43,7 +43,7 @@ impl UnsafeTrust {
     /// The trust for a walk from `top_mod`, if its ingot is a trust root. A
     /// walk from an embedded library reaches only `core` and `std`, which need
     /// no trust, so it does not read the dependency graph.
-    pub(super) fn for_root(db: &dyn HirAnalysisDb, top_mod: TopLevelMod<'_>) -> Option<Self> {
+    pub(crate) fn for_root(db: &dyn HirAnalysisDb, top_mod: TopLevelMod<'_>) -> Option<Self> {
         let base = top_mod.ingot(db).base(db);
         if is_embedded_builtin(base) {
             return None;
@@ -65,17 +65,157 @@ impl UnsafeTrust {
             || !db.dependency_graph().contains_url(db, url)
     }
 
-    /// The unsafe code `owner` runs, when its ingot is not trusted.
-    pub(super) fn untrusted_site<'db>(
+    /// The untrusted ingot and unsafe code `owner` runs, when its ingot (or any
+    /// contributing quotation ingot for a derived impl member or nested body)
+    /// is not trusted.
+    pub(crate) fn untrusted_site<'db>(
         &self,
         db: &'db dyn HirAnalysisDb,
         owner: BodyOwner<'db>,
-    ) -> Option<SemOrigin<'db>> {
-        if self.allows(db, owner.scope().ingot(db)) {
-            return None;
+    ) -> Option<(Ingot<'db>, SemOrigin<'db>)> {
+        let owner_ingot = owner.scope().ingot(db);
+        let mut untrusted_ingot = (!self.allows(db, owner_ingot)).then_some(owner_ingot);
+        if untrusted_ingot.is_none() {
+            let mut cur = owner.scope().parent(db);
+            while let Some(scope) = cur {
+                if let crate::hir_def::scope_graph::ScopeId::Item(item) = scope {
+                    let contributors = match item {
+                        ItemKind::ImplTrait(impl_trait) => {
+                            crate::core::generation::derive_contributors(db, impl_trait)
+                        }
+                        ItemKind::Mod(m) => crate::core::generation::module_contributors(db, m),
+                        _ => None,
+                    };
+                    if let Some(contributors) = contributors {
+                        for contributor in &contributors {
+                            if let Some(ingot) = db
+                                .workspace()
+                                .containing_ingot(db, contributor.quote_file.clone())
+                                && !self.allows(db, ingot)
+                            {
+                                untrusted_ingot = Some(ingot);
+                                break;
+                            }
+                        }
+                        if untrusted_ingot.is_some() {
+                            break;
+                        }
+                    }
+                }
+                cur = scope.parent(db);
+            }
         }
-        unsafe_site(db, owner)
+        let untrusted_ingot = untrusted_ingot?;
+        unsafe_site(db, owner).map(|site| (untrusted_ingot, site))
     }
+}
+
+/// Returns whether `owner` sits inside a derived `impl` that has recorded
+/// derive-plan contributors (so an embedded builtin without derived
+/// contributors can fast-path without reading the dependency graph).
+fn owner_has_derive_contributors<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
+    if owner.scope().top_mod(db).stage(db) != common::ingot::Stage::Prepared {
+        return false;
+    }
+    let mut cur = owner.scope().parent(db);
+    while let Some(scope) = cur {
+        if let crate::hir_def::scope_graph::ScopeId::Item(item) = scope {
+            match item {
+                ItemKind::ImplTrait(impl_trait) if impl_trait.derive_request_key(db).is_some() => {
+                    return true;
+                }
+                ItemKind::Mod(m) if m.generate_request_key(db).is_some() => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        cur = scope.parent(db);
+    }
+    false
+}
+
+pub(crate) const CTFE_TRUST_ERROR_FRAGMENT: &str =
+    "uses unsafe code during compile-time evaluation";
+
+/// Checks whether compile-time evaluation of `owner` is permitted under the
+/// enclosing trust roots' `allow_unsafe` grants.
+///
+/// Embedded builtins (`core`, `std`) without derived contributors short-circuit
+/// before reading the dependency graph so stdlib queries stay decoupled from
+/// user workspace configuration.
+pub(crate) fn check_ctfe_owner_trust<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: Ingot<'db>,
+    owner: BodyOwner<'db>,
+) -> Result<(), String> {
+    let owner_ingot = owner.scope().ingot(db);
+    if is_embedded_builtin(owner_ingot.base(db)) && !owner_has_derive_contributors(db, owner) {
+        return Ok(());
+    }
+    if let Some(body) = owner.body(db) {
+        record_unsafe_const_use(db, body, owner);
+    }
+    let trust = UnsafeTrust {
+        trusted: db.dependency_graph().trusted_ingots_for(db, root.base(db)),
+    };
+    if let Some((untrusted_ingot, _)) = trust.untrusted_site(db, owner) {
+        let name = ingot_name(db, untrusted_ingot.base(db));
+        return Err(format!(
+            "package `{name}` {CTFE_TRUST_ERROR_FRAGMENT}, which is not allowed for this package"
+        ));
+    }
+    Ok(())
+}
+
+/// The package responsible for an unsafe constant evaluation. Inference
+/// caches values independently of the package requesting generation, so
+/// retain the evidence alongside the query that produced the value.
+#[salsa::accumulator]
+#[derive(Clone, Debug)]
+pub(crate) struct UnsafeConstUse(pub Url);
+
+#[salsa::tracked(returns(copy))]
+fn record_unsafe_const_use<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _body: crate::hir_def::Body<'db>,
+    owner: BodyOwner<'db>,
+) {
+    use salsa::Accumulator;
+    if unsafe_site(db, owner).is_some() {
+        let ingot = owner.scope().ingot(db);
+        if ingot.kind(db) != IngotKind::StandAlone && !is_embedded_builtin(ingot.base(db)) {
+            UnsafeConstUse(ingot.base(db).clone()).accumulate(db);
+        }
+    }
+}
+
+pub(crate) fn check_inference_trust<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: Ingot<'db>,
+    owner: BodyOwner<'db>,
+) -> Result<(), String> {
+    // The embedded libraries cannot depend on the requesting package.
+    if is_embedded_builtin(owner.scope().ingot(db).base(db))
+        && !owner_has_derive_contributors(db, owner)
+    {
+        return Ok(());
+    }
+    let uses = crate::analysis::ty::ty_check::inferred_unsafe_constants(db, owner);
+    if uses.is_empty() {
+        return Ok(());
+    }
+    let graph = db.dependency_graph();
+    let trusted = graph.trusted_ingots_for(db, root.base(db));
+    for url in uses {
+        if graph.contains_url(db, url) && !trusted.contains(url) {
+            let name = ingot_name(db, url);
+            return Err(format!(
+                "package `{name}` {CTFE_TRUST_ERROR_FRAGMENT}, which is not allowed for this package"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where `owner`'s body runs unsafe code: all of it, for an `unsafe fn` or
@@ -104,6 +244,9 @@ fn unsafe_site<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Option
 pub(super) struct UntrustedUnsafeUse<'db> {
     /// The trust root whose code makes the call.
     pub root: Ingot<'db>,
+    /// The untrusted ingot responsible for the unsafe code (the callee's ingot
+    /// or the untrusted derive-provider contributor ingot).
+    pub untrusted_ingot: Ingot<'db>,
     /// The call in the trust root's code.
     pub call: SemanticDiagnosticSpan<'db>,
     /// The function whose body holds the unsafe code.
@@ -113,7 +256,7 @@ pub(super) struct UntrustedUnsafeUse<'db> {
 
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
-        let ingot = self.user.scope().ingot(db);
+        let ingot = self.untrusted_ingot;
         let name = self.dependency_name(db, ingot.base(db));
         let site = SemanticDiagnosticSpan::Origin {
             owner: self.user,

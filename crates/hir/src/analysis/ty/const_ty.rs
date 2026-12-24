@@ -4,8 +4,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 
 use crate::core::hir_def::{
-    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, HirIngot, IdentId, ImplTrait, IntegerId,
-    LitKind, Partial, PathId, Stmt, UnOp,
+    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait, IntegerId, LitKind,
+    Partial, PathId, Stmt, UnOp,
 };
 use salsa::SalsaValue;
 
@@ -543,6 +543,7 @@ fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<
     match value.value(db) {
         SemConstValue::Unit => true,
         SemConstValue::Type(ty) => ty_is_fully_ground(db, *ty),
+        SemConstValue::Meta { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Scalar { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Description(term) => const_ty_is_fully_ground(db, *term),
         SemConstValue::Tuple { ty, elems } | SemConstValue::Array { ty, elems } => {
@@ -854,7 +855,7 @@ impl<'db> RebaseConstUseEnv<'db> {
             }
         };
         (
-            ScopeId::Item(ItemKind::TopMod(scope.ingot(db).root_mod(db))),
+            ScopeId::Item(ItemKind::TopMod(scope.ingot_view(db).root_mod_at(db))),
             assumptions,
         )
     }
@@ -1295,6 +1296,10 @@ fn canonicalize_sem_const_for_mode<'db>(
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
         SemConstValue::Type(ty) => SemConstValue::Type(canonicalize(*ty)),
+        SemConstValue::Meta { ty, value } => SemConstValue::Meta {
+            ty: canonicalize(*ty),
+            value: value.clone(),
+        },
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: canonicalize(*ty),
             value: value.clone(),
@@ -1821,7 +1826,7 @@ fn eval_int_expr<'db>(
         return Err(ConstIntError::NotIntExpr);
     };
     match data {
-        Expr::Block(stmts, _) => {
+        Expr::Block(stmts, crate::hir_def::BlockKind::Normal) => {
             let [stmt] = stmts.as_slice() else {
                 return Err(ConstIntError::NotIntExpr);
             };

@@ -3,14 +3,14 @@
 use crate::hir_def::ModeMarker;
 use crate::{
     core::hir_def::{
-        AssocTypeGenericArg, HirIngot, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait,
-        TraitRefId, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
+        AssocTypeGenericArg, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait, TraitRefId,
+        TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
         params::{FuncParamMode, GenericArg},
         scope_graph::ScopeId,
     },
     hir_def::Func,
 };
-use common::{indexmap::IndexMap, ingot::Ingot};
+use common::indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
@@ -119,10 +119,10 @@ fn raw_impl_self_key<'db>(
 #[salsa::tracked]
 pub(crate) fn collect_trait_impls<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> TraitImplTable<'db> {
     let mut impl_table = TraitImplTable::default();
-    for &impl_ in ingot.all_impl_traits(db).iter() {
+    for &impl_ in view.all_impl_traits_at(db).iter() {
         if let Some(trait_def) = raw_impl_trait_def(db, impl_) {
             impl_table
                 .by_trait

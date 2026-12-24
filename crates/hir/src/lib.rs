@@ -20,10 +20,19 @@ pub mod test_db;
 pub use common::{file::File, file::Workspace, ingot::Ingot};
 
 #[salsa::db]
-pub trait HirDb: salsa::Database + InputDb {}
+pub trait HirDb: salsa::Database + InputDb {
+    fn as_analysis_db(&self) -> &dyn crate::analysis::HirAnalysisDb;
+}
 
 #[salsa::db]
-impl<T> HirDb for T where T: salsa::Database + InputDb {}
+impl<T> HirDb for T
+where
+    T: salsa::Database + InputDb + analysis::HirAnalysisDb,
+{
+    fn as_analysis_db(&self) -> &dyn crate::analysis::HirAnalysisDb {
+        self
+    }
+}
 
 /// `LowerHirDb` is a marker trait for lowering AST to HIR items.
 /// All code that requires [`LowerHirDb`] is considered have a possibility to

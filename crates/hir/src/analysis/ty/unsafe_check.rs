@@ -560,6 +560,9 @@ impl<'db> UnsafeChecker<'db, '_> {
             Expr::Tuple(elems) | Expr::Array(elems) => {
                 elems.iter().for_each(|elem| self.check_expr(*elem));
             }
+            Expr::ItemQuote { holes, .. } => {
+                holes.iter().for_each(|(hole, _)| self.check_expr(*hole));
+            }
         }
     }
 

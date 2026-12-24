@@ -696,12 +696,66 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    fn effect_site_quote_frame(&self, site: EffectParamSite<'db>) -> Option<usize> {
+        match site {
+            EffectParamSite::Func(func, _) => func.scope().data(self.db).quote_frame_id,
+            EffectParamSite::Const(const_) => const_.scope().data(self.db).quote_frame_id,
+            EffectParamSite::Contract(contract)
+            | EffectParamSite::ContractInit { contract }
+            | EffectParamSite::ContractRecvArm { contract, .. } => {
+                contract.scope().data(self.db).quote_frame_id
+            }
+            EffectParamSite::Closure(def) => def
+                .body
+                .expr_quote_origin(self.db, def.expr)
+                .map(|o| o.frame_id)
+                .or_else(|| def.body.scope().data(self.db).quote_frame_id),
+        }
+    }
+
+    fn param_site_quote_frame(&self, site: ParamSite<'db>) -> Option<usize> {
+        match site {
+            ParamSite::Func(func) => func.scope().data(self.db).quote_frame_id,
+            ParamSite::ContractInit(contract) => contract.scope().data(self.db).quote_frame_id,
+            ParamSite::Closure(def) | ParamSite::ClosureEnv(def) => def
+                .body
+                .expr_quote_origin(self.db, def.expr)
+                .map(|o| o.frame_id)
+                .or_else(|| def.body.scope().data(self.db).quote_frame_id),
+            ParamSite::EffectField(effect_site) => self.effect_site_quote_frame(effect_site),
+        }
+    }
+
+    fn binding_quote_frame(&self, binding: LocalBinding<'db>) -> Option<usize> {
+        match binding {
+            LocalBinding::Local { pat, .. } => {
+                if let Partial::Present(Pat::Path(Partial::Present(pat_path), _)) =
+                    pat.data(self.db, self.body)
+                {
+                    pat_path.local_quote_origin(self.db).map(|o| o.frame_id)
+                } else {
+                    None
+                }
+            }
+            LocalBinding::Param { site, idx, .. } => {
+                if param_name(self.db, site, idx).is_some_and(|n| n.data(self.db) == "self") {
+                    None
+                } else {
+                    self.param_site_quote_frame(site)
+                }
+            }
+            LocalBinding::ParamPart { site, .. } => self.param_site_quote_frame(site),
+            LocalBinding::EffectParam { site, .. } => self.effect_site_quote_frame(site),
+        }
+    }
+
     fn register_var_in_current_scope(&mut self, name: IdentId<'db>, binding: LocalBinding<'db>) {
         let block_idx = self.current_block_idx();
+        let frame_id = self.binding_quote_frame(binding);
         self.var_env
             .last_mut()
             .expect("scope exists")
-            .register_var(name, binding);
+            .register_var(name, frame_id, binding);
         self.binding_block_idx.insert(binding, block_idx);
     }
 
@@ -1631,9 +1685,13 @@ impl<'db> TyCheckEnv<'db> {
     /// `pending_vars` map will be empty.
     pub(super) fn flush_pending_bindings(&mut self) {
         let block_idx = self.current_block_idx();
-        let var_env = self.var_env.last_mut().unwrap();
-        for (name, binding) in self.pending_vars.drain() {
-            var_env.register_var(name, binding);
+        let pending: Vec<_> = self.pending_vars.drain().collect();
+        for (name, binding) in pending {
+            let frame_id = self.binding_quote_frame(binding);
+            self.var_env
+                .last_mut()
+                .unwrap()
+                .register_var(name, frame_id, binding);
             self.binding_block_idx.insert(binding, block_idx);
         }
     }
@@ -2164,13 +2222,33 @@ impl<'db> TyChecker<'db> {
 
 pub(super) struct BlockEnv<'db> {
     pub(super) scope: ScopeId<'db>,
-    pub(super) vars: FxHashMap<IdentId<'db>, LocalBinding<'db>>,
+    pub(super) vars: FxHashMap<IdentId<'db>, Vec<(Option<usize>, LocalBinding<'db>)>>,
     idx: usize,
 }
 
 impl<'db> BlockEnv<'db> {
     pub(super) fn lookup_var(&self, var: IdentId<'db>) -> Option<LocalBinding<'db>> {
-        self.vars.get(&var).copied()
+        self.vars
+            .get(&var)
+            .and_then(|entries| entries.last().map(|(_, b)| *b))
+    }
+
+    pub(super) fn lookup_var_for_frame(
+        &self,
+        var: IdentId<'db>,
+        ref_frame: Option<usize>,
+    ) -> Option<LocalBinding<'db>> {
+        self.vars
+            .get(&var)?
+            .iter()
+            .rev()
+            .find_map(|&(bind_frame, binding)| {
+                let compatible = match (ref_frame, bind_frame) {
+                    (Some(r), Some(b)) => r == b,
+                    _ => true,
+                };
+                compatible.then_some(binding)
+            })
     }
 
     fn new(scope: ScopeId<'db>, idx: usize) -> Self {
@@ -2181,8 +2259,13 @@ impl<'db> BlockEnv<'db> {
         }
     }
 
-    fn register_var(&mut self, name: IdentId<'db>, var: LocalBinding<'db>) {
-        self.vars.insert(name, var);
+    fn register_var(
+        &mut self,
+        name: IdentId<'db>,
+        frame_id: Option<usize>,
+        var: LocalBinding<'db>,
+    ) {
+        self.vars.entry(name).or_default().push((frame_id, var));
     }
 }
 

@@ -95,6 +95,7 @@ impl<'db> SemConstId<'db> {
                     format!("{}::{variant_name}({fields})", ty.pretty_print(db))
                 }
             }
+            SemConstValue::Meta { ty, .. } => format!("<meta:{}>", ty.pretty_print(db)),
         }
     }
 }
@@ -104,6 +105,11 @@ pub enum SemConstValue<'db> {
     Unit,
     /// A compile-time-only type value (`Type`).
     Type(TyId<'db>),
+    /// A compile-time-only reflection handle, identifier, or code fragment.
+    Meta {
+        ty: TyId<'db>,
+        value: crate::core::meta::MetaValue<'db>,
+    },
     Scalar {
         ty: TyId<'db>,
         value: SemConstScalar,
@@ -141,6 +147,7 @@ pub fn sem_const_ty<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> 
         SemConstValue::Type(ty) => TyId::type_of_kind(db, ty.kind(db).clone()),
         SemConstValue::Description(term) => term.ty(db),
         SemConstValue::Scalar { ty, .. }
+        | SemConstValue::Meta { ty, .. }
         | SemConstValue::Tuple { ty, .. }
         | SemConstValue::Struct { ty, .. }
         | SemConstValue::Array { ty, .. }
@@ -164,6 +171,14 @@ pub(crate) fn retype_sem_const_description<'db>(
             SemConstValue::Type(inner)
         }
         SemConstValue::Type(_) => return None,
+        SemConstValue::Meta { value, .. } => {
+            if let crate::core::meta::MetaValue::Code(ref code) = value
+                && crate::core::meta::code_kind_from_ty(db, ty) != Some(code.kind())
+            {
+                return None;
+            }
+            SemConstValue::Meta { ty, value }
+        }
         SemConstValue::Scalar { value, .. } => SemConstValue::Scalar { ty, value },
         SemConstValue::Description(term) => {
             let term = term.swap_ty(db, ty);
@@ -288,6 +303,13 @@ fn verify_sem_const_shape_impl<'db>(
                 .type_value_error()
             {
                 Err(message)
+            } else {
+                Ok(())
+            }
+        }
+        SemConstValue::Meta { value, .. } => {
+            if value.has_unclosed_scopes() {
+                Err("scoped binding escaped its closing callback")
             } else {
                 Ok(())
             }
@@ -456,6 +478,19 @@ pub fn sem_const_eq<'db>(
         (SemConstValue::Unit, SemConstValue::Unit) => true,
         (SemConstValue::Type(lhs_ty), SemConstValue::Type(rhs_ty)) => {
             const_identity_ty(db, *lhs_ty) == const_identity_ty(db, *rhs_ty)
+        }
+        (
+            SemConstValue::Meta {
+                ty: lhs_ty,
+                value: lhs_val,
+            },
+            SemConstValue::Meta {
+                ty: rhs_ty,
+                value: rhs_val,
+            },
+        ) => {
+            const_identity_ty(db, *lhs_ty) == const_identity_ty(db, *rhs_ty)
+                && lhs_val.semantic_eq(db, rhs_val)
         }
         (
             SemConstValue::Scalar {
@@ -658,7 +693,10 @@ pub(crate) fn retype_verified_sem_const<'db>(
     value: SemConstId<'db>,
     expected_ty: TyId<'db>,
 ) -> Option<SemConstId<'db>> {
-    if matches!(value.value(db), SemConstValue::Type(_)) {
+    if matches!(
+        value.value(db),
+        SemConstValue::Type(_) | SemConstValue::Meta { .. }
+    ) {
         return (sem_const_ty(db, value) == expected_ty).then_some(value);
     }
     let value = reify_runtime_const_impl(db, None, value, expected_ty)?;
@@ -679,7 +717,7 @@ fn reify_runtime_const_impl<'db>(
     });
     let reified = match value.value(db) {
         SemConstValue::Unit => unit_const(db),
-        SemConstValue::Type(_) => return None,
+        SemConstValue::Type(_) | SemConstValue::Meta { .. } => return None,
         SemConstValue::Scalar { ty, value } => {
             let ty = if ty.pretty_print(db) == "{integer}" || ty.is_integral_var(db) {
                 expected_ty

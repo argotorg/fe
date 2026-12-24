@@ -674,6 +674,11 @@ pub enum SExpr<'db> {
         op: TypeConstructOp<'db>,
         args: Box<[SOperand]>,
     },
+    /// Compile-time syntax quotation `quote { .. }` with evaluated hole operands.
+    ItemQuote {
+        expression: crate::hir_def::ExprId,
+        holes: Box<[SOperand]>,
+    },
 }
 
 /// Compile-time type construction operation evaluated under `EvalProfile::PureType`.
@@ -718,7 +723,8 @@ impl SExpr<'_> {
             }
             Self::AggregateMake { fields, .. }
             | Self::EnumMake { fields, .. }
-            | Self::ConstructType { args: fields, .. } => {
+            | Self::ConstructType { args: fields, .. }
+            | Self::ItemQuote { holes: fields, .. } => {
                 locals.extend(fields.iter().map(|field| field.value));
             }
             Self::Call {

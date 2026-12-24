@@ -295,7 +295,8 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             | SExpr::ExtractEnumField { .. }
                             | SExpr::CodeRegionOffset { .. }
                             | SExpr::CodeRegionLen { .. }
-                            | SExpr::ConstructType { .. } => {}
+                            | SExpr::ConstructType { .. }
+                            | SExpr::ItemQuote { .. } => {}
                         }
                         if let SExpr::ReadPlace { place } = expr
                             && self.normalized_local_ty(*dst).as_view(self.db).is_some()
@@ -875,6 +876,18 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                     args: normalized_args,
                 }
             }
+            SExpr::ItemQuote { expression, holes } => {
+                let normalized_holes = holes
+                    .iter()
+                    .copied()
+                    .map(|arg| self.read_scalar_operand(block, origin, arg, None))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_boxed_slice();
+                NExpr::ItemQuote {
+                    expression: *expression,
+                    holes: normalized_holes,
+                }
+            }
             SExpr::Unary { op, value } => NExpr::Unary {
                 op: *op,
                 value: self.read_scalar_operand(block, origin, *value, None)?,
@@ -1269,6 +1282,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             SemConstValue::Scalar { .. }
             | SemConstValue::Unit
             | SemConstValue::Type(_)
+            | SemConstValue::Meta { .. }
             | SemConstValue::Description(..) => {
                 return Err(NormalizeError::UnresolvedCapabilityConst(ty));
             }

@@ -14,7 +14,7 @@ mod domain;
 mod place;
 mod refine;
 mod space;
-mod trust;
+pub(crate) mod trust;
 
 use std::{collections::VecDeque, fmt, iter};
 
@@ -502,16 +502,22 @@ fn collect_semantic_access_with_blocked<'db>(
             emit_runtime_type_diags(db, instance, &mut diags);
         }
         if first_visit
-            && let (Some(trust), Some(call)) = (&trust, &call)
-            && let Some(site) = trust.untrusted_site(db, owner)
-            && seen_untrusted.insert((owner.scope().ingot(db), call.clone()))
+            && let Some(trust) = &trust
+            && let Some((untrusted_ingot, site)) = trust.untrusted_site(db, owner)
         {
-            diags.push(Box::new(UntrustedUnsafeUse {
-                root: top_mod.ingot(db),
-                call: call.clone(),
-                user: owner,
-                site,
-            }));
+            let call_origin = call.clone().unwrap_or(SemanticDiagnosticSpan::Origin {
+                owner,
+                origin: site,
+            });
+            if seen_untrusted.insert((untrusted_ingot, call_origin.clone())) {
+                diags.push(Box::new(UntrustedUnsafeUse {
+                    root: top_mod.ingot(db),
+                    untrusted_ingot,
+                    call: call_origin,
+                    user: owner,
+                    site,
+                }));
+            }
         }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
@@ -2130,6 +2136,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     | NExpr::GetEnumTag { .. }
                     | NExpr::IsEnumVariant { .. }
                     | NExpr::CodeRegionOffset { .. }
+                    | NExpr::ItemQuote { .. }
                     | NExpr::CodeRegionLen { .. } => {}
                 }
                 if runtime_calls {

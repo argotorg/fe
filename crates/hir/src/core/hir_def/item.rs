@@ -10,7 +10,7 @@ use parser::ast;
 
 use super::{
     AttrListId, Body, CompBinOp, EffectParamListId, FuncParamListId, FuncParamName,
-    GenericParamListId, HirIngot, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, KindBound,
+    GenericParamListId, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, KindBound,
     ManualContractRootAttr, Partial, Pat, PatId, TupleTypeId, TypeBound, TypeId, UseAlias,
     WhereClauseId,
     scope_graph::{ScopeGraph, ScopeId},
@@ -416,12 +416,14 @@ impl<'db> From<WhereClauseOwner<'db>> for GenericParamOwner<'db> {
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct TopLevelMod<'db> {
-    // No #[id] here, because `TopLevelMod` is always unique to a `InputFile` that is an argument
-    // of `module_scope_graph`.
+    // No #[id] here, because `TopLevelMod` is always unique to a `(File, Stage)` pair
+    // created by `map_file_to_mod_at_stage_impl`.
     #[returns(copy)]
     pub name: IdentId<'db>,
     #[returns(copy)]
     pub(crate) file: File,
+    #[returns(copy)]
+    pub stage: common::ingot::Stage,
 }
 
 #[salsa::tracked]
@@ -433,6 +435,10 @@ impl<'db> TopLevelMod<'db> {
         self.file(db)
             .containing_ingot(db)
             .expect("top level mod should have an ingot")
+    }
+
+    pub fn ingot_view(self, db: &'db dyn HirDb) -> super::IngotView<'db> {
+        super::IngotView::new(db, self.ingot(db), self.stage(db))
     }
 
     pub fn lazy_span(self) -> LazyTopModSpan<'db> {
@@ -456,7 +462,7 @@ impl<'db> TopLevelMod<'db> {
         self,
         db: &'db dyn HirDb,
     ) -> impl Iterator<Item = TopLevelMod<'db>> + 'db {
-        let module_tree = self.ingot(db).module_tree(db);
+        let module_tree = self.ingot_view(db).module_tree_at(db);
         // Error is logged by tree_node() if module not found
         module_tree.children(self)
     }
@@ -489,7 +495,7 @@ impl<'db> TopLevelMod<'db> {
     }
 
     pub fn parent(self, db: &'db dyn HirDb) -> Option<TopLevelMod<'db>> {
-        let module_tree = self.ingot(db).module_tree(db);
+        let module_tree = self.ingot_view(db).module_tree_at(db);
         // Error is logged by tree_node() if module not found
         module_tree.parent(self)
     }
@@ -656,6 +662,11 @@ pub struct Mod<'db> {
     pub(in crate::core) attributes: AttrListId<'db>,
     #[returns(copy)]
     pub vis: Visibility,
+    #[returns(copy)]
+    pub(in crate::core) generate_provider: Option<TypeId<'db>>,
+    pub generate_request_key: Option<common::generation::RequestKey>,
+    #[returns(copy)]
+    pub(crate) is_pending_generated: bool,
 
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
@@ -669,6 +680,17 @@ impl<'db> Mod<'db> {
 
     pub fn scope(self) -> ScopeId<'db> {
         ScopeId::from_item(self.into())
+    }
+
+    /// Returns the provider type for a `mod name with (Provider)` request.
+    pub fn generate_provider_ty(self, db: &'db dyn HirDb) -> Option<TypeId<'db>> {
+        self.generate_provider(db)
+    }
+
+    /// Returns whether this module is an unsettled `mod name with (Provider)`
+    /// request in `Stage::InterfaceInput`.
+    pub fn is_pending_mod(self, db: &'db dyn HirDb) -> bool {
+        self.is_pending_generated(db)
     }
 
     pub fn children_non_nested(
@@ -692,6 +714,18 @@ pub struct FuncModifiers {
     pub is_variadic: bool,
 }
 
+/// Expanded interface of a derived method, checked in its implementation scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct DerivedSignature<'db> {
+    pub quote_frame: Option<usize>,
+    pub generics: GenericParamListId<'db>,
+    pub predicates: WhereClauseId<'db>,
+    pub params: Partial<FuncParamListId<'db>>,
+    pub effects: EffectParamListId<'db>,
+    pub result: Option<TypeId<'db>>,
+    pub modifiers: FuncModifiers,
+}
+
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct Func<'db> {
@@ -713,7 +747,7 @@ pub struct Func<'db> {
     #[returns(copy)]
     pub(crate) ret_type_ref: Option<TypeId<'db>>,
     #[returns(copy)]
-    pub(in crate::core) modifiers: FuncModifiers,
+    pub(in crate::core) header: (FuncModifiers, Option<DerivedSignature<'db>>),
     /// The body when it is lowered with the module: a generated body, or one
     /// that declares items. Other bodies are lowered on demand.
     #[returns(copy)]
@@ -725,6 +759,16 @@ pub struct Func<'db> {
 }
 
 impl<'db> Func<'db> {
+    pub(crate) fn interface_quote_frame(self, db: &dyn HirDb) -> Option<usize> {
+        self.header(db)
+            .1
+            .and_then(|signature| signature.quote_frame)
+    }
+
+    pub(in crate::core) fn modifiers(self, db: &dyn HirDb) -> FuncModifiers {
+        self.header(db).0
+    }
+
     pub fn span(self) -> LazyFuncSpan<'db> {
         LazyFuncSpan::new(self)
     }
@@ -806,7 +850,7 @@ impl<'db> Func<'db> {
             && self.params(db).next().is_none()
             && matches!(
                 self.scope().parent_item(db),
-                Some(ItemKind::TopMod(top_mod)) if top_mod == top_mod.ingot(db).root_mod(db)
+                Some(ItemKind::TopMod(top_mod)) if top_mod == top_mod.ingot_view(db).root_mod_at(db)
             )
     }
 
@@ -902,12 +946,7 @@ impl<'db> Func<'db> {
 
     pub fn param_label_or_name(self, db: &'db dyn HirDb, idx: usize) -> Option<FuncParamName<'db>> {
         let param = self.params_list(db).to_opt()?.data(db).get(idx)?;
-        // A spread's parameters have no labels.
-        if param.is_label_suppressed || param.is_spread() {
-            Some(FuncParamName::Underscore)
-        } else {
-            param.name.to_opt()
-        }
+        param.label_or_name()
     }
 
     /// View as a callable definition (if named).
@@ -1436,6 +1475,14 @@ pub struct AssocConstDecl<'db> {
     pub default: Option<Partial<Body<'db>>>,
 }
 
+/// Compact flags and optional derive provider metadata for [`ImplTrait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ImplTraitFlags<'db> {
+    pub callable_output_conflicts: bool,
+    pub is_unsafe: bool,
+    pub derive_provider: Option<TypeId<'db>>,
+}
+
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct ImplTrait<'db> {
@@ -1453,17 +1500,12 @@ pub struct ImplTrait<'db> {
     #[returns(copy)]
     pub(in crate::core) where_clause: WhereClauseId<'db>,
     pub(crate) types: Vec<AssocTyDef<'db>>,
-    /// A written callable result has a second definition in the impl body.
-    #[tracked]
-    #[returns(copy)]
-    pub(crate) callable_output_conflicts: bool,
     pub(in crate::core) consts: Vec<AssocConstDef<'db>>,
     /// The effect rows: `uses E` in a trait, `uses E = ..` in an
     /// implementation.
     pub rows: Vec<AssocRow<'db>>,
-    /// `unsafe impl`, of an `unsafe trait`.
     #[returns(copy)]
-    pub is_unsafe: bool,
+    pub flags: ImplTraitFlags<'db>,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 
@@ -1473,6 +1515,33 @@ pub struct ImplTrait<'db> {
 impl<'db> ImplTrait<'db> {
     pub fn span(self) -> LazyImplTraitSpan<'db> {
         LazyImplTraitSpan::new(self)
+    }
+
+    pub(crate) fn callable_output_conflicts(self, db: &'db dyn HirDb) -> bool {
+        self.flags(db).callable_output_conflicts
+    }
+
+    pub fn is_unsafe(self, db: &'db dyn HirDb) -> bool {
+        self.flags(db).is_unsafe
+    }
+
+    pub fn derive_provider(self, db: &'db dyn HirDb) -> Option<TypeId<'db>> {
+        self.flags(db).derive_provider
+    }
+
+    /// Returns the canonical URL-keyed [`common::generation::RequestKey`] when
+    /// this `ImplTrait` is an authored `impl ... with (Provider)` derive request.
+    pub fn derive_request_key(self, db: &'db dyn HirDb) -> Option<common::generation::RequestKey> {
+        self.derive_provider(db)?;
+        let file = self.top_mod(db).file(db).url(db)?;
+        let HirOrigin::Raw(ptr) = self.origin(db) else {
+            return None;
+        };
+        Some(common::generation::RequestKey::new(
+            file,
+            ptr.syntax_node_ptr().text_range(),
+            common::generation::RequestKind::Derive,
+        ))
     }
 
     /// Returns the trait reference for this impl.

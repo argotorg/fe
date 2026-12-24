@@ -1808,7 +1808,7 @@ impl<'db> RootNormalizeStop<'db> {
 
 struct TraitResolutionContext<'db> {
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     prepared_queries: FxHashMap<Key<'db>, PreparedQuery<'db>>,
     target: Option<TargetAnswer<'db>>,
     type_depth_budget: TypeDepthBudget<'db>,
@@ -1823,7 +1823,7 @@ struct TraitResolutionContext<'db> {
 impl<'db> TraitResolutionContext<'db> {
     fn new(
         db: &'db dyn HirAnalysisDb,
-        origin_ingot: crate::Ingot<'db>,
+        origin_ingot: crate::hir_def::IngotView<'db>,
         root: SolverGoal<'db>,
         target: Option<TargetAnswer<'db>>,
     ) -> Self {
@@ -1844,7 +1844,7 @@ impl<'db> TraitResolutionContext<'db> {
 
     fn new_normalize(
         db: &'db dyn HirAnalysisDb,
-        origin_ingot: crate::Ingot<'db>,
+        origin_ingot: crate::hir_def::IngotView<'db>,
         root: SolverGoal<'db>,
         canonical_query: Canonical<NormalizeQuery<'db>>,
     ) -> Self {
@@ -4348,7 +4348,7 @@ fn map_completion(completion: Completion<StopReason>) -> TraitSolveCompletion {
 
 pub(super) fn solve<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
 ) -> GoalSatisfiability<'db> {
     let mut root_table = PersistentUnificationTable::new(db);
@@ -4359,7 +4359,7 @@ pub(super) fn solve<'db>(
 
 fn solve_with_budget<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
     type_depth_budget: TypeDepthBudget<'db>,
     nested_depth: usize,
@@ -4446,7 +4446,7 @@ fn solve_with_budget<'db>(
 
 pub(super) fn solve_normalize<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
     let mut root_table = PersistentUnificationTable::new(db);
@@ -4581,7 +4581,7 @@ pub(super) fn solve_normalize<'db>(
 
 pub(super) fn has_solution<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin_ingot: crate::Ingot<'db>,
+    origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
     target: Canonical<TraitInstId<'db>>,
     relation: TargetSolutionMatch,

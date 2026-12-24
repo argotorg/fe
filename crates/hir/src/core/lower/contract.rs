@@ -4,7 +4,7 @@ use crate::{
     hir_def::{
         AttrListId, BlockKind, Body, BodyKind, Contract, ContractInit, ContractRecv,
         ContractRecvArm, ContractRecvArmListId, ContractRecvListId, Expr, FieldDef, FieldDefListId,
-        FuncParamListId, IdentId, Pat, TrackedItemVariant, TypeId,
+        FuncParamListId, Pat, TrackedItemVariant, TypeId,
     },
     lower::{
         FileLowerCtxt,
@@ -20,11 +20,15 @@ pub(super) const SLOT_TARGETS: &str = "`mut` contract fields";
 
 impl<'db> ContractRecvArmListId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, recv_idx: usize, ast: ast::RecvArmList) -> Self {
-        let arms = ast
-            .into_iter()
-            .enumerate()
-            .map(|(idx, arm)| ContractRecvArm::lower_ast(ctxt, recv_idx, idx, arm))
-            .collect::<Vec<_>>();
+        let mut arms = Vec::new();
+        ctxt.visit_declarations(
+            ast.syntax(),
+            common::generation::FrozenCodeKind::RecvArms,
+            parser::SyntaxKind::RecvArmList,
+            &mut |ctxt, arm| {
+                arms.push(ContractRecvArm::lower_ast(ctxt, recv_idx, arms.len(), arm));
+            },
+        );
         Self::new(ctxt.db(), arms)
     }
 }
@@ -44,7 +48,13 @@ impl<'db> ContractRecvArm<'db> {
         let mut body_ctxt = BodyCtxt::new(ctxt, id);
 
         let pat = Pat::lower_ast_opt(&mut body_ctxt, ast.pat());
-        let lets = body_ctxt.lower_field_lets(pat, ast.pat());
+        let effects = lower_uses_clause_opt(body_ctxt.f_ctxt, ast.uses_clause());
+        let quoted = !body_ctxt.f_ctxt.quote_frames.is_empty();
+        if quoted {
+            let bindings = body_ctxt.pattern_shadows(pat);
+            body_ctxt.f_ctxt.push_entry_shadows(bindings, effects);
+        }
+        let lets = body_ctxt.lower_field_lets(pat);
         let body_ast = ast
             .body()
             .map(|b| ast::Expr::cast(b.syntax().clone()).unwrap());
@@ -60,9 +70,11 @@ impl<'db> ContractRecvArm<'db> {
             body_ctxt.f_ctxt.leave_block_scope(body_expr);
             body_expr
         };
+        if quoted {
+            body_ctxt.f_ctxt.pop_quote_capture_shadows();
+        }
         let body = body_ctxt.build(body_ast.as_ref(), body_expr, BodyKind::FuncBody);
         let ret_ty = ast.ret_ty().map(|ty| TypeId::lower_ast(ctxt, ty));
-        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
         let attributes =
             super::payable::lower_contract_entry_attrs_opt(ctxt, ast.attr_list(), "recv arm");
 
@@ -78,7 +90,7 @@ impl<'db> ContractRecvArm<'db> {
 
 impl<'db> Contract<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Contract) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Contract(name));
         ctxt.enter_item_scope(id, false);
 
@@ -143,10 +155,15 @@ fn lower_contract_fields_opt<'db>(
 ) -> FieldDefListId<'db> {
     match ast {
         Some(cf) => {
-            let fields = cf
-                .into_iter()
-                .map(|field| lower_contract_field_def(ctxt, field))
-                .collect::<Vec<_>>();
+            let mut fields = Vec::new();
+            ctxt.visit_declarations(
+                cf.syntax(),
+                common::generation::FrozenCodeKind::Fields,
+                parser::SyntaxKind::RecordFieldDefList,
+                &mut |ctxt, field| {
+                    fields.push(lower_contract_field_def(ctxt, field));
+                },
+            );
             FieldDefListId::new(ctxt.db(), fields)
         }
         None => FieldDefListId::new(ctxt.db(), Vec::new()),
@@ -159,7 +176,7 @@ fn lower_contract_field_def<'db>(
 ) -> FieldDef<'db> {
     super::item::report_unsupported_member_attrs(ctxt, ast.attr_list(), "field", None);
     let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-    let name = IdentId::lower_token_partial(ctxt, ast.name());
+    let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
     let type_ref = TypeId::lower_ast_partial(ctxt, ast.ty());
     let vis = super::lower_field_visibility(&ast);
     let is_mut = ast.mut_kw().is_some();
@@ -224,12 +241,17 @@ fn lower_contract_init<'db>(
     let id = ctxt.joined_id(TrackedItemVariant::ContractInit);
     let params = init_ast
         .params()
-        .map(|p| FuncParamListId::lower_ast(ctxt, p, false))
+        .map(|p| FuncParamListId::lower_ast(ctxt, p, false).0)
         .unwrap_or_else(|| FuncParamListId::new(db, vec![]));
     let effects = lower_uses_clause_opt(ctxt, init_ast.uses_clause());
     let body_ast = init_ast
         .body()
         .map(|b| ast::Expr::cast(b.syntax().clone()).unwrap());
+    let quoted = !ctxt.quote_frames.is_empty();
+    if quoted {
+        let bindings = ctxt.param_shadows(Some(params));
+        ctxt.push_entry_shadows(bindings, effects);
+    }
     let body = Body::lower_ast_with_variant(
         ctxt,
         body_ast,
@@ -237,6 +259,9 @@ fn lower_contract_init<'db>(
         TrackedItemVariant::ContractInit,
         BodyKind::FuncBody,
     );
+    if quoted {
+        ctxt.pop_quote_capture_shadows();
+    }
     let origin = HirOrigin::raw(&init_ast);
 
     ContractInit::new(

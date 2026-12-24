@@ -1484,7 +1484,7 @@ impl<'db> ImplTrait<'db> {
         // the type's own ingot can implement a core trait for it.
         let copy = ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Copy"])?;
         let adt_ty = ty.base_ty(db);
-        if impls_for_trait_def(db, adt.ingot(db), copy)
+        if impls_for_trait_def(db, adt.ingot_view(db), copy)
             .iter()
             .any(|implementor| implementor.self_ty(db).base_ty(db) == adt_ty)
         {
@@ -2853,10 +2853,10 @@ impl<'db> Diagnosable<'db> for Func<'db> {
             && let Some(func_def) = self.as_callable(db)
             && let Some(self_ty) = impl_.admissible_inherent_impl_ty(db)
         {
-            let ingot = self.top_mod(db).ingot(db);
+            let view = self.top_mod(db).ingot_view(db);
             for cand in probe_method(
                 db,
-                ingot,
+                view,
                 MethodProbe {
                     receiver: self_ty,
                     assumptions: param_env(db, impl_.into()),

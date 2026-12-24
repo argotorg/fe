@@ -1,0 +1,8 @@
+pub trait Dummy {
+    fn dummy(self) -> u256
+}
+
+// Provider that does not implement `core::derive::Derive<trait Dummy>`.
+pub struct NotADerive {}
+pub struct PublicC {}
+impl Dummy for PublicC with (NotADerive)

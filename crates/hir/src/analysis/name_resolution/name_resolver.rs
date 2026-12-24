@@ -3,7 +3,7 @@ use std::{cmp, fmt, mem};
 use crate::{
     core::{
         hir_def::{
-            Enum, EnumVariant, GenericParam, GenericParamOwner, HirIngot, IdentId, ItemKind, Mod,
+            Enum, EnumVariant, GenericParam, GenericParamOwner, IdentId, ItemKind, Mod,
             TopLevelMod, Trait, Use, Visibility,
             prim_ty::PrimTy,
             scope_graph::{
@@ -374,7 +374,7 @@ impl<'db> NameRes<'db> {
         matches!(self.domain, NameDomain::TYPE | NameDomain::VALUE)
     }
 
-    fn new_prim(prim: PrimTy) -> Self {
+    pub(super) fn new_prim(prim: PrimTy) -> Self {
         Self {
             kind: prim.into(),
             derivation: NameDerivation::Prim,
@@ -570,17 +570,17 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         query
             .scope(self.db)
             .top_mod(self.db)
-            .ingot(self.db)
-            .resolved_external_ingots(self.db)
+            .ingot_view(self.db)
+            .resolved_external_ingots_at(self.db)
             .iter()
-            .for_each(|(name, ingot)| {
+            .for_each(|(name, ext_view)| {
                 if *name == query.name(self.db) {
                     // We don't care about the result of `push` because we assume ingots are
                     // guaranteed to be unique.
                     bucket.push(
                         self.db,
                         &NameRes::new_from_scope(
-                            ScopeId::from_item((ingot.root_mod(self.db)).into()),
+                            ScopeId::from_item((ext_view.root_mod_at(self.db)).into()),
                             NameDomain::TYPE,
                             NameDerivation::External,
                         ),

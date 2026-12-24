@@ -91,11 +91,110 @@ impl ModuleAnalysisPass for ParsingPass {
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
     ) -> Vec<Box<dyn DiagnosticVoucher>> {
-        parse_file_impl(db, top_mod)
+        parse_file_impl(db, top_mod.file(db))
             .errors
             .iter()
             .map(|d| Box::new(d.clone()) as _)
             .collect::<Vec<_>>()
+    }
+}
+
+/// Diagnostic voucher wrapping a [`common::generation::FrozenGenerationDiag`].
+#[derive(Clone, Debug)]
+pub struct GenerationDiag(pub common::generation::FrozenGenerationDiag);
+
+impl DiagnosticVoucher for GenerationDiag {
+    fn to_complete(
+        &self,
+        db: &dyn crate::analysis::diagnostics::SpannedHirAnalysisDb,
+    ) -> common::diagnostics::CompleteDiagnostic {
+        let diag = &self.0;
+        let span = db.workspace().get(db, &diag.file).map(|file| {
+            common::diagnostics::Span::new(
+                file,
+                diag.range,
+                common::diagnostics::SpanKind::Original,
+            )
+        });
+        let mut subs = vec![common::diagnostics::SubDiagnostic::new(
+            common::diagnostics::LabelStyle::Primary,
+            diag.message.clone(),
+            span,
+        )];
+        for label in &diag.secondary_labels {
+            let sec_span = db.workspace().get(db, &label.file).map(|file| {
+                common::diagnostics::Span::new(
+                    file,
+                    label.range,
+                    common::diagnostics::SpanKind::Original,
+                )
+            });
+            subs.push(common::diagnostics::SubDiagnostic::new(
+                common::diagnostics::LabelStyle::Secondary,
+                label.message.clone(),
+                sec_span,
+            ));
+        }
+        let code = if diag.is_pending_dependency {
+            common::diagnostics::GlobalErrorCode::new(
+                common::diagnostics::DiagnosticPass::Generation,
+                0,
+            )
+        } else {
+            common::diagnostics::GlobalErrorCode::new(
+                common::diagnostics::DiagnosticPass::TyCheck,
+                90,
+            )
+        };
+        common::diagnostics::CompleteDiagnostic::new(
+            common::diagnostics::Severity::Error,
+            diag.message.clone(),
+            subs,
+            Vec::new(),
+            code,
+        )
+    }
+}
+
+/// Analysis pass that collects compile-time `Derive` and `Generate` diagnostics.
+#[derive(Clone, Copy)]
+pub struct GenerationAnalysisPass {}
+
+impl ModuleAnalysisPass for GenerationAnalysisPass {
+    fn run_on_module<'db>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        top_mod: TopLevelMod<'db>,
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let Some(file_url) = top_mod.file(db).url(db) else {
+            return Vec::new();
+        };
+        let ingot = top_mod.ingot(db);
+        let mut out: Vec<Box<dyn DiagnosticVoucher + 'db>> =
+            crate::core::generation::ingot_generation_diagnostics(db, ingot)
+                .iter()
+                .filter(|diag| diag.file == file_url)
+                .map(|diag| Box::new(GenerationDiag(diag.clone())) as _)
+                .collect();
+
+        // Nested request errors inside `derive_items` are only lowered at
+        // `Stage::Prepared` once `ingot_generation_gate` succeeds.
+        if top_mod.stage(db) == common::ingot::Stage::Prepared
+            && crate::core::generation::ingot_generation_gate(db, ingot)
+        {
+            for (range, err) in &top_mod.scope_graph(db).generation_errors {
+                out.push(
+                    Box::new(GenerationDiag(common::generation::FrozenGenerationDiag {
+                        message: err.clone(),
+                        file: file_url.clone(),
+                        range: *range,
+                        is_pending_dependency: false,
+                        secondary_labels: Vec::new(),
+                    })) as _,
+                );
+            }
+        }
+        out
     }
 }
 

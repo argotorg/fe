@@ -1,0 +1,311 @@
+use super::functional::Fn
+use super::marker::Copy
+pub use super::reflect::{CompileTime, Field, Reflect, Variant}
+
+struct Private {}
+impl Copy for Private {}
+
+/// A checked Fe identifier spelling for compile-time code generation.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Ident {
+    unsafe seal: Private,
+}
+
+impl Copy for Ident {}
+
+/// Fe syntax held as a compile-time value, built by `quote { .. }` or
+/// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
+/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, `PatFields`,
+/// `Variants`, `MsgVariants`, `RecvArms`, `Uses`, or `Stmts`.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Code<K> {
+    unsafe seal: Private,
+}
+
+impl<K> Copy for Code<K> {}
+
+/// A pattern fragment.
+pub struct Pat {}
+/// A list of match arms, spliced into a quoted match.
+pub struct Arm {}
+/// An expression fragment.
+pub struct Expr {}
+/// A list of items: member declarations or associated equations.
+pub struct Item {}
+/// A list of where predicates.
+pub struct Where {}
+/// An ordered list of expressions. Splice it into an array, tuple, or call
+/// with `${..xs}`, or pass field initializers to `construct` or
+/// `construct_variant`.
+pub struct Init {}
+/// A type fragment: type syntax whose names resolve where it was written.
+pub struct Ty {}
+/// An ordered list of type fragments, spliced into a type list as `${..xs}`.
+pub struct TyList {}
+/// Parameters following any receiver in a function signature.
+pub struct Params {}
+/// Named fields of a record or enum variant.
+pub struct Fields {}
+/// Complete fields of a record pattern.
+pub struct PatFields {}
+/// Variants of an enum.
+pub struct Variants {}
+/// Variants of a message declaration.
+pub struct MsgVariants {}
+/// Arms of a receiver block.
+pub struct RecvArms {}
+/// Effect requirements in a uses row.
+pub struct Uses {}
+/// Complete statements to insert before a block's trailing value.
+pub struct Stmts {}
+
+mod seed {
+    pub trait Sealed {}
+    impl Sealed for ingot::meta::Item {}
+    impl Sealed for ingot::meta::Arm {}
+    impl Sealed for ingot::meta::Where {}
+    impl Sealed for ingot::meta::Init {}
+    impl Sealed for ingot::meta::TyList {}
+    impl Sealed for ingot::meta::Params {}
+    impl Sealed for ingot::meta::Fields {}
+    impl Sealed for ingot::meta::PatFields {}
+    impl Sealed for ingot::meta::Variants {}
+    impl Sealed for ingot::meta::MsgVariants {}
+    impl Sealed for ingot::meta::RecvArms {}
+    impl Sealed for ingot::meta::Uses {}
+    impl Sealed for ingot::meta::Stmts {}
+}
+
+/// The kinds of code that a fold starts from: `empty<K>()` and `append<K>` take only these.
+pub trait Seed: seed::Sealed {}
+impl Seed for Item {}
+impl Seed for Arm {}
+impl Seed for Where {}
+impl Seed for Init {}
+impl Seed for TyList {}
+impl Seed for Params {}
+impl Seed for Fields {}
+impl Seed for PatFields {}
+impl Seed for Variants {}
+impl Seed for MsgVariants {}
+impl Seed for RecvArms {}
+impl Seed for Uses {}
+impl Seed for Stmts {}
+
+/// A scoped binding for a generated receiver parameter or statement local.
+pub struct ParamBinding {
+    pat: Code<Pat>,
+    expr: Code<Expr>,
+}
+
+impl Copy for ParamBinding {}
+
+impl ParamBinding {
+    /// Declare the binding in a receiver pattern or a statement declaration.
+    pub fn pattern(self) -> Code<Pat> {
+        self.pat
+    }
+
+    /// Refer to the binding where its declaration is in scope.
+    pub fn value(self) -> Code<Expr> {
+        self.expr
+    }
+}
+
+/// Binding mode for pattern-scope destructuring (`with_type_pat` and `with_variant_pat`).
+pub enum BindMode {
+    Ref,
+    Own,
+}
+
+impl Copy for BindMode {}
+
+/// Sealed lexically closed scope token for struct, tuple, or enum variant
+/// destructuring. Cannot escape its enclosing `with_type_pat` or
+/// `with_variant_pat` callback.
+pub struct PatScope {
+    pat: Code<Pat>,
+}
+
+impl Copy for PatScope {}
+
+impl PatScope {
+    /// Hygienic expression referencing the binder introduced for `f` in this pattern scope.
+    pub fn field(self, _ f: Field) -> Code<Expr> {
+        __meta_pat_scope_field(self.pat, f)
+    }
+}
+
+mod param_result {
+    pub trait Sealed {}
+    impl Sealed for ingot::meta::Item {}
+    impl Sealed for ingot::meta::RecvArms {}
+}
+
+/// Code categories that can contain a scoped receiver binding.
+pub trait ParamResult: param_result::Sealed {}
+impl ParamResult for Item {}
+impl ParamResult for RecvArms {}
+
+mod pat_result {
+    pub trait Sealed {}
+    impl Sealed for ingot::meta::Expr {}
+    impl Sealed for ingot::meta::Arm {}
+    impl Sealed for ingot::meta::Stmts {}
+    impl Sealed for ingot::meta::Item {}
+    impl Sealed for ingot::meta::Pat {}
+    impl Sealed for ingot::meta::RecvArms {}
+}
+
+/// Code categories that can close a pattern scope (`with_type_pat` and `with_variant_pat`).
+pub trait PatResult: pat_result::Sealed {}
+impl PatResult for Expr {}
+impl PatResult for Arm {}
+impl PatResult for Stmts {}
+impl PatResult for Item {}
+impl PatResult for Pat {}
+impl PatResult for RecvArms {}
+
+/// Check the half-open byte interval for one Fe identifier.
+pub fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident {
+    __meta_ident(bytes, start, end)
+}
+
+/// Check the entire byte array for one Fe identifier.
+pub fn ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident {
+    __meta_ident_of(bytes)
+}
+
+/// Build a string literal expression from a half-open byte interval containing valid UTF-8.
+pub fn string_literal<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Code<Expr> {
+    __meta_string_literal(bytes, start, end)
+}
+
+/// The empty fragment of list kind `K`.
+pub fn empty<K: Seed>() -> Code<K> {
+    __meta_empty<K>()
+}
+
+/// The concatenation of two fragments of the same list kind `K`.
+pub fn append<K: Seed>(_ a: Code<K>, _ b: Code<K>) -> Code<K> {
+    __meta_append<K>(a, b)
+}
+
+/// Lift one initializer expression into a single-element `Code<Init>`.
+/// Compose with `empty<Init>()` and `append<Init>(a, b)`.
+pub fn init(_ expr: Code<Expr>) -> Code<Init> {
+    __meta_init(expr)
+}
+
+/// Construct a struct or tuple value in declaration order from `inits`.
+/// Requires `Reflect` because it inspects `ty`'s structure and field visibility.
+pub fn construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
+    __meta_construct(ty, inits)
+}
+
+/// Construct an enum variant (unit, tuple, or record) from `inits`.
+/// Requires `Reflect` because it inspects the variant's structure and visibility.
+pub fn construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
+    __meta_construct_variant(v, inits)
+}
+
+/// Bind one local in a generated receiver pattern and close it around the returned code.
+pub fn bind_param<K: ParamResult, F: Fn(ParamBinding) -> Code<K>>(
+    _ label: Ident,
+    _ body: F,
+) -> Code<K> uses F::E {
+    let pat = __meta_open_recv_binding(label)
+    let expr = __meta_scoped_binding_expr(pat)
+    __meta_close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
+}
+
+/// Bind one local declaration in the returned statements.
+pub fn bind_local<F: Fn(ParamBinding) -> Code<Stmts>>(
+    _ label: Ident,
+    _ body: F,
+) -> Code<Stmts> uses F::E {
+    let pat = __meta_open_local_binding(label)
+    let expr = __meta_scoped_binding_expr(pat)
+    __meta_close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
+}
+
+/// Introduce a nonempty group of fresh locals in one callback. Labels may
+/// repeat. Each pattern must be declared exactly once in the result.
+pub fn bind_locals<const N: usize, F: Fn([ParamBinding; N]) -> Code<Stmts>>(
+    _ labels: [Ident; N],
+    _ body: F,
+) -> Code<Stmts> uses F::E where N > 0 {
+    let first_pat = __meta_open_local_binding(labels[0])
+    var locals: [ParamBinding; N] = [
+        ParamBinding {
+            pat: first_pat,
+            expr: __meta_scoped_binding_expr(first_pat),
+        };
+        N
+    ]
+    var i: usize = 1
+    while i < N {
+        let pat = __meta_open_local_binding(labels[i])
+        locals[i] = ParamBinding {
+            pat,
+            expr: __meta_scoped_binding_expr(pat),
+        }
+        i += 1
+    }
+    var result = body(locals)
+    while i > 0 {
+        i -= 1
+        result = __meta_close_scoped_binding<Stmts>(locals[i].pattern(), result)
+    }
+    result
+}
+
+/// Hygienically destructure a struct or tuple using `mode` (`BindMode::Ref` or
+/// `BindMode::Own`) and close the pattern scope around the returned code.
+/// Requires `Reflect` because it inspects `ty`'s structure and field visibility.
+pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+    _ ty: Type,
+    _ mode: BindMode,
+    _ body: F,
+) -> Code<K> uses (Reflect, F::E) {
+    let pat = __meta_open_type_pat(ty, mode)
+    let scope = PatScope { pat }
+    __meta_close_pat_scope<K>(pat, body(pat, scope))
+}
+
+/// Hygienically destructure an enum variant using `mode` (`BindMode::Ref` or
+/// `BindMode::Own`) and close the pattern scope around the returned code.
+/// Requires `Reflect` because it inspects the variant's structure and visibility.
+pub fn with_variant_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+    _ v: Variant,
+    _ mode: BindMode,
+    _ body: F,
+) -> Code<K> uses (Reflect, F::E) {
+    let pat = __meta_open_variant_pat(v, mode)
+    let scope = PatScope { pat }
+    __meta_close_pat_scope<K>(pat, body(pat, scope))
+}
+
+/// Compile-time module generator protocol for `[pub] mod name with (Provider)`.
+pub trait Generate {
+    fn generate() -> Code<Item> uses (Reflect)
+}
+
+extern {
+    const fn __meta_ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident
+    const fn __meta_ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident
+    const fn __meta_string_literal<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Code<Expr>
+    const fn __meta_empty<K: Seed>() -> Code<K>
+    const fn __meta_append<K: Seed>(_ a: Code<K>, _ b: Code<K>) -> Code<K>
+    const fn __meta_init(_ expr: Code<Expr>) -> Code<Init>
+    const fn __meta_construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr>
+    const fn __meta_construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr>
+    const fn __meta_open_recv_binding(_ label: Ident) -> Code<Pat>
+    const fn __meta_open_local_binding(_ label: Ident) -> Code<Pat>
+    const fn __meta_scoped_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
+    const fn __meta_close_scoped_binding<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
+    const fn __meta_open_type_pat(_ ty: Type, _ mode: BindMode) -> Code<Pat>
+    const fn __meta_open_variant_pat(_ v: Variant, _ mode: BindMode) -> Code<Pat>
+    const fn __meta_pat_scope_field(_ pat: Code<Pat>, _ f: Field) -> Code<Expr>
+    const fn __meta_close_pat_scope<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
+}

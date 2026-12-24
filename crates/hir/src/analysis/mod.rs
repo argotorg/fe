@@ -7,7 +7,7 @@ pub mod semantic;
 
 use self::analysis_pass::{
     AbiStructLowerPass, AnalysisPassManager, AttrMisusePass, ErrorLowerPass, EventLowerPass,
-    MsgLowerPass, ParsingPass,
+    GenerationAnalysisPass, MsgLowerPass, ParsingPass,
 };
 use self::name_resolution::ImportAnalysisPass;
 use self::ty::{
@@ -36,6 +36,7 @@ pub mod ty;
 pub(crate) fn initialize_pre_contract_analysis_pass() -> AnalysisPassManager {
     let mut pass_manager = AnalysisPassManager::new();
     pass_manager.add_module_pass("Parsing", Box::new(ParsingPass {}));
+    pass_manager.add_module_pass("Generation", Box::new(GenerationAnalysisPass {}));
     pass_manager.add_module_pass("AttrMisuse", Box::new(AttrMisusePass {}));
     pass_manager.add_module_pass("MsgLower", Box::new(MsgLowerPass {}));
     pass_manager.add_module_pass("EventLower", Box::new(EventLowerPass {}));

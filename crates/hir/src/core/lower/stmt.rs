@@ -19,17 +19,29 @@ impl<'db> Stmt<'db> {
                     .else_block()
                     .and_then(|block| ast::Expr::cast(block.syntax().clone()))
                     .map(|block| Expr::lower_ast(ctxt, block));
+                if !ctxt.f_ctxt.quote_frames.is_empty() {
+                    ctxt.f_ctxt
+                        .add_quote_capture_shadows(ctxt.pattern_shadows(pat));
+                }
                 (Stmt::Let(pat, ty, init, else_), HirOrigin::raw(&ast))
             }
             ast::StmtKind::For(for_) => {
                 super::item::validate_for_loop_attrs(ctxt.f_ctxt, for_.attr_list());
                 let bind = Pat::lower_ast_opt(ctxt, for_.pat());
                 let iter = Expr::push_to_body_opt(ctxt, for_.iterable());
+                let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
+                if pushed_shadow {
+                    let shadows = ctxt.pattern_shadows(bind);
+                    ctxt.f_ctxt.push_quote_capture_shadows(shadows);
+                }
                 let body = Expr::push_to_body_opt(
                     ctxt,
                     for_.body()
                         .and_then(|body| ast::Expr::cast(body.syntax().clone())),
                 );
+                if pushed_shadow {
+                    ctxt.f_ctxt.pop_quote_capture_shadows();
+                }
                 let unroll_hint = lower_loop_unroll_hint(ctxt, for_.attr_list());
 
                 (
@@ -39,6 +51,7 @@ impl<'db> Stmt<'db> {
             }
 
             ast::StmtKind::While(while_) => {
+                ctxt.f_ctxt.push_quote_capture_shadows(Vec::new());
                 let cond = Cond::push_to_body_opt(ctxt, while_.cond());
                 let body = Expr::push_to_body_opt(
                     ctxt,
@@ -47,6 +60,7 @@ impl<'db> Stmt<'db> {
                         .and_then(|body| ast::Expr::cast(body.syntax().clone())),
                 );
 
+                ctxt.f_ctxt.pop_quote_capture_shadows();
                 (Stmt::While(cond, body), HirOrigin::raw(&ast))
             }
 
