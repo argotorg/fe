@@ -2873,13 +2873,23 @@ fn walk_const_body_refs<'db>(
         let typed_body = &infer_body(db, owner).1;
         if let Some(trace) = trace.as_deref_mut() {
             let cx = TraitSolveCx::new(db, body.scope()).with_assumptions(typed_body.assumptions());
-            let mut inputs = crate::core::meta_pending::BodyTypeInputs::new(db, owner, body);
-            for (id, expr) in body.exprs(db).iter() {
-                trace.const_work += 1 + inputs.record(db, expr);
-                if trace.const_work > super::normalize::PROJECTION_WORK_LIMIT {
-                    trace.incomplete = true;
-                    return false;
-                }
+            let mut accessed = IndexSet::new();
+            let Ok(inputs) = crate::core::meta_pending::BodyTypeInputs::collect(
+                db,
+                owner,
+                body,
+                &mut accessed,
+                || {
+                    trace.const_work += 1;
+                    (trace.const_work <= super::normalize::PROJECTION_WORK_LIMIT)
+                        .then_some(())
+                        .ok_or(())
+                },
+            ) else {
+                trace.incomplete = true;
+                return false;
+            };
+            for (id, _) in body.exprs(db).iter() {
                 let Some(call) = typed_body.callable_expr(id) else {
                     continue;
                 };
@@ -2922,7 +2932,10 @@ fn walk_const_body_refs<'db>(
                     });
                 frontier.push((callee, env, depth + 1));
             }
-            for input in inputs.deferred(db, body, typed_body.assumptions()) {
+            for input in inputs
+                .deferred(db, body, typed_body.assumptions())
+                .chain(accessed)
+            {
                 let input = capture.specialize(db, input);
                 collect_type_constants(db, input, trace, &mut frontier, depth + 1);
                 if input.has_projection(db) {
@@ -3005,8 +3018,8 @@ fn walk_const_body_refs<'db>(
                     expected: next_expected,
                 },
                 next_capture,
-                // Named constants share CTFE's work budget but do not add a call frame.
-                depth + usize::from(!matches!(cref, ConstRef::Const(_))),
+                // CTFE counts all constant references separately from calls.
+                depth,
             ));
         }
     }

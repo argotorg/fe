@@ -52,10 +52,75 @@ pub(crate) struct NormalizationWitness<'db> {
 
 #[derive(Default)]
 pub(crate) struct NormalizationTrace<'db> {
+    projected_sources: Vec<(ImplTrait<'db>, TraitInstId<'db>, IdentId<'db>)>,
     pub const_work: usize,
     pub incomplete: bool,
     pub goals: Vec<super::trait_resolution::SolverGoal<'db>>,
     pub witnesses: Vec<NormalizationWitness<'db>>,
+}
+
+impl<'db> NormalizationTrace<'db> {
+    pub(crate) fn record_candidate_bindings(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        item: ImplTrait<'db>,
+        goal: TraitInstId<'db>,
+        projection: Option<IdentId<'db>>,
+    ) {
+        if let Some(name) = projection {
+            self.projected_sources.push((item, goal, name));
+        }
+        for binding in goal.assoc_type_bindings(db).keys() {
+            self.projected_sources.push((item, goal, binding.name));
+        }
+    }
+
+    /// A predicate binding compares the selected type even if there was
+    /// no explicit projection in the query's input syntax.
+    pub(crate) fn record_binding_sources(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        item: ImplTrait<'db>,
+        goal: super::trait_resolution::SolverGoal<'db>,
+    ) {
+        use super::trait_resolution::SolverGoal;
+        match goal {
+            SolverGoal::Trait(query) => self.record_candidate_bindings(db, item, query.goal, None),
+            SolverGoal::NormalizesTo(query) => {
+                self.projected_sources
+                    .push((item, query.trait_ref.as_predicate(db), query.name))
+            }
+            SolverGoal::NormalizeEither(..) => {
+                unreachable!("the proof records only the selected projection")
+            }
+        }
+    }
+
+    /// A selected projection can erase constant expressions from its RHS.
+    /// Recover the deferred binding for this specific impl and substitution.
+    /// Its constant bodies may themselves reference further projections.
+    pub(crate) fn finish_sources(&mut self, db: &'db dyn HirAnalysisDb) {
+        use super::trait_def::instantiate_selected_impl;
+        use super::trait_lower::{complete_candidate_impl_assoc_ty, lower_impl_trait_header};
+        let mut seen = FxHashSet::default();
+        while let Some((item, goal, name)) = self.projected_sources.pop() {
+            if !seen.insert((item, goal, name)) {
+                continue;
+            }
+            let source = lower_impl_trait_header(db, item)
+                .and_then(|header| complete_candidate_impl_assoc_ty(db, header, name))
+                .and_then(|header| instantiate_selected_impl(db, header, goal))
+                .and_then(|selected| selected.instantiated_assoc_ty(db, name));
+            let Some(source) = source else {
+                self.incomplete = true;
+                break;
+            };
+            super::const_ty::trace_type_constants(db, source, self);
+            if self.incomplete {
+                break;
+            }
+        }
+    }
 }
 
 pub(crate) fn normalize_with_trace<'db>(
@@ -852,6 +917,11 @@ impl<'db> TypeNormalizer<'db> {
                                 origin,
                             } => {
                                 if let (Some(item), Some(trace)) = (origin, &mut self.trace) {
+                                    trace.projected_sources.push((
+                                        item,
+                                        target.as_predicate(db),
+                                        assoc.name,
+                                    ));
                                     trace.witnesses.push(NormalizationWitness {
                                         solve_cx,
                                         goal: target.as_predicate(db),

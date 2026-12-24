@@ -1,6 +1,7 @@
 mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
+pub(crate) use const_requirements::deferred_expression_constants;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
     canonical_size_equality_const, check_declared_type_requirements, constructed_type_is_valid,

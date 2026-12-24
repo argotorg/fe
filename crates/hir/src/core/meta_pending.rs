@@ -1883,7 +1883,146 @@ pub(crate) struct BodyTypeInputs<'db> {
 }
 
 impl<'db> BodyTypeInputs<'db> {
-    pub fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>, body: Body<'db>) -> Self {
+    /// Recover the original field types before inference erases their projections.
+    pub fn collect<E>(
+        db: &'db dyn HirAnalysisDb,
+        owner: BodyOwner<'db>,
+        body: Body<'db>,
+        accessed: &mut common::indexmap::IndexSet<TyId<'db>>,
+        mut charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        use crate::analysis::ty::{
+            adt_def::instantiate_adt_field_source_for_concrete_demand,
+            pattern_ir::{ConstructorKind, ValidatedPatKind},
+        };
+        let typed = &infer_body(db, owner).1;
+        // A bare deferred generic argument has no expected type. Recover
+        // it from the callable's checked arguments or parameter declaration.
+        accessed.extend(
+            crate::analysis::ty::ty_check::deferred_expression_constants(db, owner, body, typed),
+        );
+        let patterns = typed.pattern_store();
+        let mut work: Vec<_> = body
+            .pats(db)
+            .iter()
+            .filter_map(|(id, _)| patterns.root(id))
+            .collect();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            charge()?;
+            match patterns.node(id).kind() {
+                ValidatedPatKind::Wildcard { .. } => {}
+                ValidatedPatKind::Or(alts) => work.extend(alts),
+                ValidatedPatKind::Constructor { ctor, fields } => {
+                    work.extend(fields);
+                    let (ty, variant) = match ctor {
+                        ConstructorKind::Type(ty) => (*ty, 0),
+                        ConstructorKind::Variant(v, ty) => (*ty, usize::from(v.idx)),
+                        ConstructorKind::Literal(..) => continue,
+                    };
+                    let Some(adt) = ty.adt_def(db) else { continue };
+                    for (idx, child) in fields.iter().enumerate() {
+                        if matches!(
+                            patterns.node(*child).kind(),
+                            ValidatedPatKind::Wildcard { binding: None }
+                        ) {
+                            continue;
+                        }
+                        charge()?;
+                        accessed.insert(instantiate_adt_field_source_for_concrete_demand(
+                            db,
+                            adt,
+                            variant,
+                            idx,
+                            ty.generic_args(db),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut inputs = Self::new(db, owner, body);
+        for _ in body.stmts(db).iter() {
+            charge()?;
+        }
+        use crate::analysis::ty::ty_check::{RecordInitLowering, ValuePathRef};
+        for (id, expr) in body.exprs(db).iter() {
+            charge()?;
+            if let Some(call) = typed.callable_expr(id) {
+                let def = call.callable_def;
+                let args = call.generic_args();
+                accessed.extend(args.iter().copied());
+                for binder in def.arg_tys(db).iter().copied().chain([def.ret_ty(db)]) {
+                    charge()?;
+                    if binder.skip_binder().has_projection(db) {
+                        accessed.insert(binder.instantiate(db, args));
+                    }
+                }
+            }
+            use crate::analysis::ty::ty_check::{TypeConstructArg, TypeConstructLowering};
+            if let Some(construction) = typed.type_construct_lowering(id) {
+                let args: &[TypeConstructArg<'db>] = match construction {
+                    TypeConstructLowering::Apply { args, .. } => args,
+                    TypeConstructLowering::Array { len } => std::slice::from_ref(len),
+                    TypeConstructLowering::Tuple => &[],
+                };
+                for arg in args {
+                    if let TypeConstructArg::Static(ty) = arg {
+                        accessed.insert(*ty);
+                    }
+                }
+            }
+            if let Some(ValuePathRef::TypeValue(ty) | ValuePathRef::TypeConst(ty)) =
+                typed.value_path_ref(id)
+            {
+                accessed.insert(ty);
+            }
+            if let Some(init) = typed.record_init_lowering(id) {
+                let ty = typed.expr_ty(db, id);
+                let variant = match init {
+                    RecordInitLowering::Struct => 0,
+                    RecordInitLowering::EnumVariant(v) => usize::from(v.variant.idx),
+                };
+                if let Some(adt) = ty.adt_def(db) {
+                    for idx in 0..adt.fields(db)[variant].num_types() {
+                        charge()?;
+                        accessed.insert(instantiate_adt_field_source_for_concrete_demand(
+                            db,
+                            adt,
+                            variant,
+                            idx,
+                            ty.generic_args(db),
+                        ));
+                    }
+                }
+            }
+            for _ in 0..inputs.record(db, expr) {
+                charge()?;
+            }
+            if let Partial::Present(Expr::Field(base, Partial::Present(field))) = expr
+                && let Some(place) = crate::analysis::place::resolve_place_field(
+                    db,
+                    body.scope(),
+                    typed.expr_ty(db, *base),
+                    *field,
+                )
+                && let Some(adt) = place.base_ty.adt_def(db)
+            {
+                accessed.insert(instantiate_adt_field_source_for_concrete_demand(
+                    db,
+                    adt,
+                    0,
+                    usize::from(place.index),
+                    place.base_ty.generic_args(db),
+                ));
+            }
+        }
+        Ok(inputs)
+    }
+
+    fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>, body: Body<'db>) -> Self {
         let mut inputs = Self::default();
         if let BodyOwner::Func(func, _) = owner {
             collect_signature_inputs(db, func, &mut inputs.types, &mut inputs.lists);
@@ -1896,7 +2035,7 @@ impl<'db> BodyTypeInputs<'db> {
         inputs
     }
 
-    pub fn record(&mut self, db: &'db dyn HirAnalysisDb, expr: &Partial<Expr<'db>>) -> usize {
+    fn record(&mut self, db: &'db dyn HirAnalysisDb, expr: &Partial<Expr<'db>>) -> usize {
         use crate::hir_def::PathKind;
         let Self {
             types,

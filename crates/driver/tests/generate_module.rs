@@ -4533,3 +4533,77 @@ fn reflected_layout_long_named_constant_chain() {
     let errors = header_diagnostics(&source);
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn implements_constraint_assoc_const() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            r#"
+pub trait Supported {}
+impl Supported for [u8; 1] {}
+impl Mark for Target where [u8; <Target as HasItem>::N]: Supported {}"#,
+        )
+        .replace("Mark>([u8; 1])", "Mark>(Target)");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_const_helper_field_projection() {
+    let source = projected_header_query()
+        .replace(
+            "impl Mark for <Target as HasItem>::Item {}",
+            r#"
+pub trait Length { const N: usize }
+impl Length for u256 { const N: usize = 1 }
+impl Length for bool { const N: usize = 2 }
+pub struct Container { pub value: <Target as HasItem>::Item }
+const fn len_for<T: Length>(_ x: T) -> usize { T::N }
+const fn length() -> usize { len_for(Container { value: 0 }.value) }
+impl Mark for [u8; length()] {}"#,
+        )
+        .replace("Mark>(bool)", "Mark>([u8; 1])");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_projected_header_assoc_const_rhs() {
+    let source = assoc_const_query().replace(
+        "impl Mark for [u8; <Target as HasItem>::N] {}",
+        r#"
+pub trait Pick { type Out }
+impl Pick for Target { type Out = [u8; <Target as HasItem>::N] }
+impl Mark for <Target as Pick>::Out {}"#,
+    );
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_binding_assoc_const_rhs() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            r#"
+pub trait Pick { type Out }
+impl Pick for Target { type Out = [u8; <Target as HasItem>::N] }"#,
+        )
+        .replace("Mark>([u8; 1])", "Pick<Out = [u8; 1]>>(Target)");
+    assert_pending_header(&source.replace("Out = [u8; 1]", "Out = [u8; 2]"));
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_explicit_const_argument() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            r#"
+impl Mark for [u8; 1] {}
+pub fn give<const N: usize>() -> Type { [u8; N] }"#,
+        )
+        .replace(
+            "Mark>([u8; 1])",
+            "Mark>(give<{ <Target as HasItem>::N }>())",
+        );
+    assert_pending_header(&source);
+}

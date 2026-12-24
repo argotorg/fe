@@ -4954,8 +4954,14 @@ impl<'db> ImplTrait<'db> {
             return Err(TraitRefLowerError::Ignored);
         }
         if let Some(trace) = trace.as_deref_mut() {
-            for &arg in trait_inst.args(db).iter().skip(1) {
-                crate::analysis::ty::const_ty::trace_type_constants(db, arg, trace);
+            for inst in std::iter::once(&trait_inst).chain(assumptions.list(db)) {
+                for &arg in inst
+                    .args(db)
+                    .iter()
+                    .chain(inst.assoc_type_bindings(db).values())
+                {
+                    crate::analysis::ty::const_ty::trace_type_constants(db, arg, trace);
+                }
             }
         }
         let trait_inst = if trait_inst

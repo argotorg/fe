@@ -1814,7 +1814,7 @@ impl<'db> RootNormalizeStop<'db> {
 #[derive(Default)]
 struct NestedEvidence<'db> {
     goals: Vec<SolverGoal<'db>>,
-    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<ImplTrait<'db>>>,
+    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<super::ImplWitness<'db>>>,
 }
 
 struct TraitResolutionContext<'db> {
@@ -4324,7 +4324,19 @@ impl<'db> UnresolvedGoalObserver<'db> {
                 SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => None,
             };
             if let Some(item) = item {
-                out.witnesses.push(item);
+                let goal = match (goal, answer) {
+                    (SolverGoal::NormalizeEither(a, b), SolverAnswer::NormalizeEither(sol)) => {
+                        SolverGoal::NormalizesTo(match sol.value.side {
+                            EitherSide::Left => a,
+                            EitherSide::Right => b,
+                        })
+                    }
+                    _ => goal,
+                };
+                out.witnesses.push(super::ImplWitness {
+                    item,
+                    goal: Some(goal),
+                });
             }
             while let Some(provenance) = step {
                 work.push(provenance.answer);

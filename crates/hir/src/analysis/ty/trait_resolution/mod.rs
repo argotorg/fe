@@ -391,10 +391,16 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ImplWitness<'db> {
+    pub item: ImplTrait<'db>,
+    pub goal: Option<SolverGoal<'db>>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(crate) struct ProofEvidence<'db> {
     pub goals: Vec<SolverGoal<'db>>,
-    pub witnesses: Vec<crate::hir_def::ImplTrait<'db>>,
+    pub witnesses: Vec<ImplWitness<'db>>,
 }
 type QueryResult<'db> = (GoalSatisfiability<'db>, ProofEvidence<'db>);
 
