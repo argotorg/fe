@@ -2997,3 +2997,17 @@ fn quote_regression_abi_field_location() {
     );
     assert_eq!(errors.matches("bad: (u8, u8)").count(), 2, "{errors}");
 }
+
+#[test]
+fn quote_regression_non_path_type_expression() {
+    let body = r#"
+        let pair: Type = (u8, bool)
+        quote {
+            pub const SAME: bool uses (Reflect) = core::reflect::type_eq(${pair}, (u8, bool))
+        }
+    "#;
+    let errors = check_generated(body, "static_assert(generated::SAME)");
+    assert!(errors.is_empty(), "{errors}");
+    let errors = check_generated(body, "static_assert(!generated::SAME)");
+    assert!(errors.contains("static assertion failed"), "{errors}");
+}

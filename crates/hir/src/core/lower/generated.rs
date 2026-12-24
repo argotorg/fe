@@ -1238,7 +1238,11 @@ impl<'db> BodyCtxt<'_, 'db> {
                     .push_str(db, name);
                     self.push_expr(Expr::Path(Partial::Present(qualified)), origin)
                 }
-                _ => self.push_invalid_expr(origin),
+                _ => {
+                    let type_ = self.f_ctxt.lower_frozen_ty(ty);
+                    let path = PathId::new(db, PathKind::Type(type_), None);
+                    self.push_expr(Expr::Path(Partial::Present(path)), origin)
+                }
             },
             FrozenHoleValue::Field(_) => self.push_invalid_expr(origin),
         }
