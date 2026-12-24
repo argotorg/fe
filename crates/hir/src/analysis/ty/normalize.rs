@@ -79,7 +79,7 @@ pub(crate) fn defined_by_itself<'db>(
         let query = ProjectionQuery::new(
             db,
             projection,
-            scope.ingot(db).root_mod(db).scope(),
+            scope.ingot_view(db).root_mod_at(db).scope(),
             assumptions,
             true,
             true,

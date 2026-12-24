@@ -355,7 +355,7 @@ pub fn eval_derive_hook<'db>(
     subject_ty: TyId<'db>,
     request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    eval_meta_hook(db, owner, subst, Some((subject_ty, request_scope)))
+    eval_meta_hook(db, owner, subst, request_scope.ingot(db), Some((subject_ty, request_scope)))
 }
 
 /// Evaluates a `core::meta::Generate::generate` hook under `EvalProfile::Reflect`
@@ -365,14 +365,16 @@ pub fn eval_generate_hook<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
+    root: common::ingot::Ingot<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    eval_meta_hook(db, owner, subst, None)
+    eval_meta_hook(db, owner, subst, root, None)
 }
 
 fn eval_meta_hook<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
+    root: common::ingot::Ingot<'db>,
     subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
 ) -> EvalReport<'db, SemConstId<'db>> {
     use crate::analysis::ty::trait_resolution::PredicateListId;
@@ -445,6 +447,7 @@ fn eval_meta_hook<'db>(
     };
     let origin = SemOrigin::Body(owner);
     let mut machine = CtfeMachine::new(db, config);
+    machine.trust_root = Some(root);
     machine.derive_subject_delegation = subject_delegation;
     let outcome = match subject_delegation {
         Some((subject_ty, _)) => {
@@ -644,6 +647,7 @@ struct CtfeMachine<'db, 'body> {
     /// Active cross-package `Derive` subject visibility delegation:
     /// `(subject_ty, request_site_scope)`. Strictly scoped to `subject_ty`.
     derive_subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
+    trust_root: Option<common::ingot::Ingot<'db>>,
 }
 
 struct CtfeFrame<'db, 'body> {
@@ -1301,6 +1305,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             reflected_ingots: Vec::new(),
             next_scope_id: 1,
             derive_subject_delegation: None,
+            trust_root: None,
         }
     }
 
@@ -1586,7 +1591,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> EvalResult<'db, CtfeValue<'db>> {
         let owner = instance.key(self.db).owner(self.db);
         if let Err(message) =
-            crate::analysis::semantic::access::trust::check_ctfe_owner_trust(self.db, owner)
+            crate::analysis::semantic::access::trust::check_ctfe_owner_trust(self.db, *self.trust_root.get_or_insert_with(|| owner.scope().ingot(self.db)), owner)
         {
             return Err(CtfeError::InvalidOperation { origin, message }.into());
         }

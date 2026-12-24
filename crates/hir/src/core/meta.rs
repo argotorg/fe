@@ -1957,7 +1957,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
             });
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)?;
+        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, self.target_ingot, owner)?;
         let label = format!("Derive::{hook_name}");
         let args = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
@@ -1994,11 +1994,11 @@ impl<'db> ResolvedModuleProvider<'db> {
             return Err("`Generate` provider is missing `fn generate()`".into());
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, owner)?;
+        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, self.target_ingot, owner)?;
         let args =
             collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
-        let report = crate::analysis::semantic::ctfe::eval_generate_hook(db, owner, subst);
+        let report = crate::analysis::semantic::ctfe::eval_generate_hook(db, owner, subst, self.target_ingot);
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
 }

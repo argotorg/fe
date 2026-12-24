@@ -60,6 +60,16 @@ module.exports = grammar({
   ],
 
   conflicts: $ => [
+    [$.tuple_type, $.tuple_expression, $.tuple_pattern],
+    [$.path_type, $._condition_operand, $._condition_atom_no_let, $._path],
+    [$._type, $._expression, $._quoted_name, $._pattern],
+    [$.path_type, $._expression, $._pattern_path],
+    [$.path_type, $._expression, $._pattern_path, $._path],
+    [$._kind_expression, $._quoted_name],
+    [$.path_type, $._condition_operand, $._path],
+    [$._expression, $._pattern_path],
+    [$._expression, $._pattern_path, $._path],
+    [$._type, $._quoted_name, $._pattern],
     // Keep tuple and constructor patterns viable until a following ::
     // distinguishes a computed receiver from a completed pattern.
     [$.tuple_type, $.tuple_pattern],

@@ -1999,6 +1999,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     | NExpr::GetEnumTag { .. }
                     | NExpr::IsEnumVariant { .. }
                     | NExpr::CodeRegionOffset { .. }
+                    | NExpr::ItemQuote { .. }
                     | NExpr::CodeRegionLen { .. } => {}
                 }
                 if runtime_calls {

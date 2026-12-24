@@ -146,6 +146,7 @@ pub(crate) const CTFE_TRUST_ERROR_FRAGMENT: &str =
 /// user workspace configuration.
 pub(crate) fn check_ctfe_owner_trust<'db>(
     db: &'db dyn HirAnalysisDb,
+    root: Ingot<'db>,
     owner: BodyOwner<'db>,
 ) -> Result<(), String> {
     let owner_ingot = owner.scope().ingot(db);
@@ -153,7 +154,7 @@ pub(crate) fn check_ctfe_owner_trust<'db>(
         return Ok(());
     }
     let trust = UnsafeTrust {
-        trusted: db.dependency_graph().trusted_ingots(db),
+        trusted: db.dependency_graph().trusted_ingots_for(db, root.base(db)),
     };
     if let Some((untrusted_ingot, _)) = trust.untrusted_site(db, owner) {
         let name = ingot_name(db, untrusted_ingot.base(db));

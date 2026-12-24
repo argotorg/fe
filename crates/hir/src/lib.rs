@@ -27,7 +27,7 @@ pub trait HirDb: salsa::Database + InputDb {
 #[salsa::db]
 impl<T> HirDb for T
 where
-    T: salsa::Database + InputDb,
+    T: salsa::Database + InputDb + analysis::HirAnalysisDb,
 {
     fn as_analysis_db(&self) -> &dyn crate::analysis::HirAnalysisDb {
         self
