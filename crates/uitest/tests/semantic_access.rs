@@ -325,3 +325,13 @@ fn probe() { helper<i64>(0) }
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_explicit_signature_argument() {
+    let errors = root_diagnostics(
+        Target::Native,
+        "use std::native::Host\nstruct Marker<T> {}\nfn probe(_ x: Marker<Host>) {}",
+    );
+    assert!(errors.contains("error[3-0101]"), "{errors}");
+}

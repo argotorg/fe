@@ -1972,3 +1972,20 @@ fn probe() -> u32 { u64::tag() }
     );
     assert!(errors.contains("error[8-0169]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_explicit_delegation() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+use std::root::WideningMul
+trait Delegate { fn run(self) -> (u32, u32) }
+impl Delegate for Host {
+    fn run(self) -> (u32, u32) { WideningMul::mul_wide(self, 1, 2) }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

@@ -8157,8 +8157,16 @@ impl<'db> TypedBody<'db> {
         // produces an ordinary value, including discarded aggregates and captures.
         let mut receivers = rustc_hash::FxHashSet::default();
         let mut bindings = rustc_hash::FxHashSet::default();
-        for (_, expr) in body.exprs(db).iter() {
+        for (id, expr) in body.exprs(db).iter() {
             match expr {
+                Partial::Present(Expr::Call(_, args))
+                    if let Some(call) = self.callable_expr(id)
+                        && let CallableDef::Func(func) = call.callable_def
+                        && func.is_method(db)
+                        && let Some(receiver) = args.first() =>
+                {
+                    receivers.insert(receiver.expr);
+                }
                 Partial::Present(Expr::MethodCall(receiver, ..)) => {
                     receivers.insert(*receiver);
                 }
