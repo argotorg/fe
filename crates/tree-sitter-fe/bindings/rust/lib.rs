@@ -15,7 +15,17 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();
         let mut failures = Vec::new();
-        for operand in ["~b", "b[0]", "b?", "b as u8", "(b as u8)", "b[0] as u8"] {
+        for operand in [
+            "!b",
+            "(!b)",
+            "! /* comment */ b",
+            "~b",
+            "b[0]",
+            "b?",
+            "b as u8",
+            "(b as u8)",
+            "b[0] as u8",
+        ] {
             let source =
                 format!("fn f() {{ (a < {operand}, if {{ true }} {{ 1 }} else {{ 2 }} > (z)) }}");
             let tree = parser.parse(&source, None).unwrap();
@@ -70,6 +80,7 @@ mod tests {
             "fn f() { foo<b'+'>(x) }",
             "fn f() { foo<* -> *>(x) }",
             "fn f() { foo<ref *u8>(x) }",
+            "fn f() { foo<!, (!, u8)>(x) }",
             "fn f() { foo<mut? [u8; 2], Alias, has>(x) }",
             "fn f() { foo<([u8; 2], <T as Tr>::Out)>(x) }",
             "fn f() { foo<ctor(~b, b[0], b?, b as u8)>(x) }",

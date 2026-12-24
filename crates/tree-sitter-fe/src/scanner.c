@@ -566,6 +566,8 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               if (len < 6) word[len++] = (char)next;
               advance(lexer);
             }
+            // A word after the never type can only introduce a qualified path.
+            if (ambiguous_operand && last_top_char == '!' && strcmp(word, "as")) goto not_generic;
             bool else_if = last_top_char == ELSE_HEADER && !strcmp(word, "if");
             last_top_char = c;
             if (ambiguous_operand && !strcmp(word, "as") &&
@@ -593,6 +595,10 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
             continue;
           }
 
+          // The never type ends an operand. Ignore trivia until the delimiter
+          // so that a commented unary expression still rejects the generic.
+          if (ambiguous_operand && last_top_char == '!' && c != ',' && c != '>' && c != ')' &&
+              c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '/') goto not_generic;
           switch (c) {
             case '(':
               if (ambiguous_operand && type_start && type_parens < 64) {
