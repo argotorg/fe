@@ -1882,6 +1882,37 @@ pub(crate) fn collect_signature_inputs<'db>(
     }
 }
 
+/// A checked constant's type can already have evaluated its annotation.
+/// Replay it in the declaring scope, then instantiate all recorded operands
+/// at the use site, even when evaluation never enters the constant's frame.
+fn annotation_inputs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: ItemKind<'db>,
+    ty: Option<HirTyId<'db>>,
+    args: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    use crate::analysis::ty::{
+        binder::Binder, const_ty::LoweringContext, ty_lower::lower_hir_ty_with_minter,
+    };
+    let Some(ty) = ty else { return Vec::new() };
+    let cx = LoweringContext::deferred().recording_const_dependencies();
+    let ty = lower_hir_ty_with_minter(
+        db,
+        ty,
+        owner.scope(),
+        crate::semantic::constraints_for(db, owner),
+        &cx,
+    );
+    let mut inputs = cx.take_const_dependencies();
+    inputs.push(ty);
+    if let Some(owner) = GenericParamOwner::from_item_opt(owner) {
+        for input in &mut inputs {
+            *input = Binder::bind(owner, *input).instantiate(db, args);
+        }
+    }
+    inputs
+}
+
 /// Source inputs that may have lost a projection or constant in the typed body.
 #[derive(Default)]
 pub(crate) struct BodyTypeInputs<'db> {
@@ -1904,6 +1935,62 @@ impl<'db> BodyTypeInputs<'db> {
             pattern_ir::{ConstructorKind, ValidatedPatKind},
         };
         let typed = &infer_body(db, owner).1;
+        use crate::analysis::ty::{
+            const_ty::inherent_const_body_and_impl_args, ty_check::ConstRef,
+        };
+        if let BodyOwner::Const(item) = owner {
+            accessed.extend(annotation_inputs(
+                db,
+                ItemKind::Const(item),
+                item.type_ref(db).to_opt(),
+                &[],
+            ));
+        }
+        for reference in typed.const_refs() {
+            charge()?;
+            match reference {
+                ConstRef::Const(item) => {
+                    accessed.extend(annotation_inputs(
+                        db,
+                        ItemKind::Const(item),
+                        item.type_ref(db).to_opt(),
+                        &[],
+                    ));
+                }
+                ConstRef::InherentConst(use_) => {
+                    let impl_ = use_.impl_();
+                    if let Some((_, args)) = inherent_const_body_and_impl_args(
+                        db,
+                        impl_,
+                        use_.receiver_ty(),
+                        use_.name(),
+                    ) {
+                        let ty = impl_
+                            .const_(db, use_.name())
+                            .and_then(|item| item.hir_ty(db));
+                        accessed.extend(annotation_inputs(db, impl_.into(), ty, &args));
+                    }
+                }
+                ConstRef::TraitConst { use_, .. } => {
+                    let inst = use_.inst();
+                    let trait_ = inst.def(db);
+                    let ty = trait_
+                        .const_(db, use_.name())
+                        .and_then(|item| item.hir_ty(db));
+                    accessed.extend(annotation_inputs(db, trait_.into(), ty, inst.args(db)));
+                    if let Some((selected, _, subst, _)) = reference.trait_const_body(db)
+                        && let Some(ItemKind::ImplTrait(impl_)) = selected.scope().parent_item(db)
+                    {
+                        let ty = impl_
+                            .consts(db)
+                            .iter()
+                            .find(|c| c.value.to_opt() == Some(selected))
+                            .and_then(|c| c.ty.to_opt());
+                        accessed.extend(annotation_inputs(db, impl_.into(), ty, subst.values()));
+                    }
+                }
+            }
+        }
         // A bare deferred generic argument has no expected type. Recover
         // it from the callable's checked arguments or parameter declaration.
         accessed.extend(

@@ -4436,6 +4436,60 @@ pub trait Mark {}"#,
     assert!(errors.is_empty(), "{errors}");
 }
 
+fn assert_pending_then_settled(source: &str) {
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target { const N: usize = 2 }",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+    assert_pending_header(source);
+}
+
+#[test]
+fn implements_indirect_function_item() {
+    let source = assoc_const_query()
+        .replace("[u8; <Target as HasItem>::N]", "[u8; length()]")
+        .replace("Mark>([u8; 1])", "Mark>([u8; 2])")
+        .replace(
+            "pub trait Mark {}",
+            r#"const fn read() -> usize { <Target as HasItem>::N }
+const fn length() -> usize {
+    let f = read;
+    f()
+}
+pub trait Mark {}"#,
+        );
+    assert_pending_then_settled(&source);
+    // The local call resolves directly. A generic parameter forces Fn::call.
+    let generic = source
+        .replace(
+            "const fn length",
+            "const fn invoke<F: Fn() -> usize>(_ f: F) -> usize uses F::E { f() }\nconst fn length",
+        )
+        .replace("    f()", "    invoke(f)");
+    assert_pending_then_settled(&generic);
+}
+
+#[test]
+fn implements_indirect_const_annotation() {
+    let source = assoc_const_query()
+        .replace("[u8; <Target as HasItem>::N]", "u8")
+        .replace("Mark>([u8; 1])", "Mark>(type_of(V))")
+        .replace(
+            "pub trait Mark {}",
+            r#"const V: if <Target as HasItem>::N == 1 { u8 } else { u16 } = 0
+const fn type_of<T>(_: T) -> Type { T }
+pub trait Mark {}"#,
+        );
+    assert_pending_then_settled(&source);
+    let inherent = source
+        .replace("const V:", "struct Holder {}\nimpl Holder { const V:")
+        .replace("u16 } = 0", "u16 } = 0 }")
+        .replace("type_of(V)", "type_of(Holder::V)");
+    assert_pending_then_settled(&inherent);
+}
+
 #[test]
 fn implements_header_const_fn() {
     let source = assoc_const_query()

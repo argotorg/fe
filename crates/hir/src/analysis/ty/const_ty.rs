@@ -2905,7 +2905,8 @@ fn walk_const_body_refs<'db>(
                 trace.unresolved = Some("a constant body");
                 return false;
             }
-            let cx = TraitSolveCx::new(db, body.scope()).with_assumptions(typed_body.assumptions());
+            let assumptions = capture.specialize_assumptions(db, typed_body.assumptions());
+            let cx = TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions);
             let mut accessed = IndexSet::new();
             let Ok(inputs) = crate::core::meta_pending::BodyTypeInputs::collect(
                 db,
@@ -2924,20 +2925,40 @@ fn walk_const_body_refs<'db>(
             };
             for call in typed_body.callables() {
                 let call = capture.specialize(db, call.clone());
-                let CallableDef::Func(mut func) = call.callable_def() else {
+                let CallableDef::Func(func) = call.callable_def() else {
                     continue;
                 };
+                use super::closure::{callee_closure, callee_function_item, closure_template_ty};
+                // Synthesized callable impls have no method body. Follow the
+                // same receiver dispatch as semantic_callee_key_with_assumptions.
+                let inst = call
+                    .trait_inst()
+                    .map(|goal| normalize_ty(db, goal, body.scope(), assumptions));
+                let mut callee = BodyOwner::func_at(db, func, call.mode());
                 let mut args = call.generic_args().to_vec();
-                // Replay the declared goals after specialization. Bound evidence
-                // alone can omit closed goals or refer to a caller assumption.
-                let Ok(bounds) = call.applied_bounds(db) else {
-                    trace.unresolved = Some("a constant helper bound");
-                    return false;
-                };
-                for goal in bounds {
-                    record_const_selection(db, cx, goal, trace);
-                }
-                if let Some(goal) = call.trait_inst()
+                let mut target = None;
+                if let Some(goal) = inst
+                    && let Some((closure, receiver)) = callee_closure(db, func, goal)
+                {
+                    callee = BodyOwner::closure(db, closure_template_ty(db, closure), receiver);
+                    args = closure.parent_args(db).clone();
+                } else if let Some(goal) = inst
+                    && let Some(item) = callee_function_item(db, func, goal)
+                {
+                    let Ok(actual) =
+                        super::ty_check::Callable::new(db, item, DynLazySpan::invalid(), None)
+                    else {
+                        trace.incomplete = true;
+                        return false;
+                    };
+                    let CallableDef::Func(def) = actual.callable_def() else {
+                        trace.incomplete = true;
+                        return false;
+                    };
+                    callee = BodyOwner::Func(def, None);
+                    args = actual.generic_args().to_vec();
+                    target = Some(actual);
+                } else if let Some(goal) = call.trait_inst()
                     && let Some(method) = call.selected_method(db, cx)
                 {
                     if let super::trait_def::ImplementorOrigin::Hir(selected) = method.origin(db) {
@@ -2954,11 +2975,21 @@ fn walk_const_body_refs<'db>(
                             trace.incomplete = true;
                             return false;
                         };
-                        func = selected;
+                        callee = BodyOwner::func_at(db, selected, call.mode());
                         args = subst.into_values();
                     }
                 }
-                let callee = BodyOwner::func_at(db, func, call.mode());
+                // Both the callable trait and the concrete function can
+                // impose bounds that are absent from stored evidence.
+                for callable in std::iter::once(&call).chain(target.as_ref()) {
+                    let Ok(bounds) = callable.applied_bounds(db) else {
+                        trace.unresolved = Some("a constant helper bound");
+                        return false;
+                    };
+                    for goal in bounds {
+                        record_const_selection(db, cx, goal, trace);
+                    }
+                }
                 if callee.body(db).is_none() {
                     continue;
                 }
