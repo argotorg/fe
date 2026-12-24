@@ -11,6 +11,44 @@ pub const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/highlights.scm");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn conditional_generic_headers() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let mut failures = Vec::new();
+        for source in [
+            "fn f<T: Has<Item = if FLAG { A } else { B }>>() {}",
+            "type T = Leaf<if { true } { u8 } else { u64 }>",
+            "type U = Leaf<if (FLAG) { u8 } else { u64 }>",
+            "type V = Leaf<if A <= { 1 } { u8 } else { u64 }>",
+            "fn f() { g(a < b * 1, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b.field, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b & c, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b | c, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b != c, if { flag } { x } else { y } > (z)) }",
+            r#"type T = Leaf<b'"'>"#,
+            "fn f() { foo<b'+'>(x) }",
+            "fn f() { foo<* -> *>(x) }",
+            "fn f() { foo<ref *u8>(x) }",
+            "fn f() { foo<*ref *u8>(x) }",
+            "fn f() { foo<mut *u8>(x) }",
+            "fn f() { foo<own *u8>(x) }",
+            "fn f() { g(a < b + 1, if { flag } { x } else { y } > (z)) }",
+            "fn f() { g(a < b - 1, if { flag } { x } else { y } > (z)) }",
+            "fn f() { a < b == if flag { x } else { y } > (z) }",
+            "fn f<T: Foo + Bar>(x: T) {}",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            if tree.root_node().has_error()
+                || (source.contains("foo<")
+                    && !tree.root_node().to_sexp().contains("generic_arg_list"))
+            {
+                failures.push((source, tree.root_node().to_sexp()));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn const_uses_clause() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();

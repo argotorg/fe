@@ -1,5 +1,6 @@
 #include "tree_sitter/parser.h"
 #include <stdbool.h>
+#include <string.h>
 
 // Must match the order in grammar.js externals array
 enum TokenType {
@@ -225,11 +226,12 @@ static bool scan_automatic_semicolon_from(TSLexer *lexer, bool saw_newline) {
 }
 
 
-// Advance past a string literal, starting at its opening quote, so that its
+// Advance past a string or byte literal, starting at its opening quote, so that its
 // contents are never read as code. An escape is `\` and the character after it,
 // which keeps `"\\"` from swallowing the closing quote.
-static void advance_over_string_literal(TSLexer *lexer) {
-  advance(lexer);  // consume the opening '"'
+static void advance_over_quoted_literal(TSLexer *lexer) {
+  int32_t quote = lexer->lookahead;
+  advance(lexer);
   while (!lexer->eof(lexer)) {
     if (lexer->lookahead == '\\') {
       advance(lexer);
@@ -237,7 +239,7 @@ static void advance_over_string_literal(TSLexer *lexer) {
       advance(lexer);
       continue;
     }
-    bool is_end = lexer->lookahead == '"';
+    bool is_end = lexer->lookahead == quote;
     advance(lexer);
     if (is_end) return;
   }
@@ -350,7 +352,7 @@ static bool scan_qualified_path_after_lshift(TSLexer *lexer) {
         if (lexer->lookahead != ':') return false;
         advance(lexer);
         return lexer->lookahead == ':';
-      case '"': advance_over_string_literal(lexer); continue;
+      case '"': advance_over_quoted_literal(lexer); continue;
       case '/': advance_over_comment(lexer); continue;
       default:
         advance(lexer);
@@ -521,26 +523,45 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
         // A conditional in a generic argument can nest inside another header.
         int32_t pending_angles[64];
         int pending_len = 0;
+        enum { TYPE_MODE = -1 };
+        bool expects_condition = false;
         int32_t last_top_char = '<';  // Starts as '<' since we just consumed it.
 
         while (!lexer->eof(lexer)) {
           int32_t c = lexer->lookahead;
 
           bool at_top = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
-          if (at_top && (c == 'i' || c == 'm' || c == 'e') &&
-              (last_top_char == '<' || last_top_char == ',' || last_top_char == '}')) {
-            const char *keyword = c == 'i' ? "if" : c == 'm' ? "match" : "else";
-            while (*keyword && lexer->lookahead == *keyword) {
+          bool ambiguous_operand = valid_symbols[COMPARISON_LT] && at_top && pending_len == 0;
+          // Only the first token after if/match can open a bare block
+          // condition. Whitespace and comments do not consume that slot.
+          bool block_condition = expects_condition && c == '{';
+          if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '/') {
+            expects_condition = false;
+          }
+          bool type_start = last_top_char == '<' || last_top_char == ',' ||
+                            last_top_char == '-' || last_top_char == '=' ||
+                            last_top_char == '*' || last_top_char == TYPE_MODE;
+          if (at_top && (type_start || last_top_char == '}') &&
+              (c == 'i' || c == 'm' || c == 'e' || c == 'r' || c == 'o')) {
+            // Keep one character beyond the longest keyword to reject prefixes.
+            char word[7] = {0};
+            int len = 0;
+            while (true) {
+              int32_t next = lexer->lookahead;
+              if (next != '_' && !(next >= '0' && next <= '9') &&
+                  !(next >= 'a' && next <= 'z') && !(next >= 'A' && next <= 'Z')) break;
+              if (len < 6) word[len++] = (char)next;
               advance(lexer);
-              keyword++;
-            }
-            int32_t next = lexer->lookahead;
-            if (!*keyword && next != '_' && !(next >= '0' && next <= '9') &&
-                !(next >= 'a' && next <= 'z') && !(next >= 'A' && next <= 'Z')) {
-              if (pending_len == 64) goto not_generic;
-              pending_angles[pending_len++] = angle_depth;
             }
             last_top_char = c;
+            if (!strcmp(word, "ref") || !strcmp(word, "own") || !strcmp(word, "mut")) {
+              if (c == 'm' && lexer->lookahead == '?') advance(lexer);
+              last_top_char = TYPE_MODE;
+            } else if (!strcmp(word, "if") || !strcmp(word, "match") || !strcmp(word, "else")) {
+              if (pending_len == 64) goto not_generic;
+              pending_angles[pending_len++] = angle_depth;
+              expects_condition = c != 'e';
+            }
             continue;
           }
 
@@ -565,7 +586,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               continue;
             case '{':
               if (at_top) {
-                if (last_top_char == '<' || last_top_char == ',') {
+                if (block_condition || last_top_char == '<' || last_top_char == ',') {
                   // A const generic argument can occur inside a conditional
                   // header, as in `if Box<{1}>::FLAG && B { ... }`.
                 } else if (pending_len > 0) {
@@ -591,24 +612,45 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               if (bracket_depth == 0 && brace_depth == 0) goto not_generic;
               advance(lexer);
               continue;
-            case '|':
+            case '|': case '&': case '.':
               advance(lexer);
-              if (pending_len == 0 && at_top && lexer->lookahead == '|') goto not_generic;
+              if (ambiguous_operand ||
+                  (pending_len == 0 && at_top && lexer->lookahead == c)) goto not_generic;
               continue;
-            case '&':
+            case '!':
               advance(lexer);
-              if (pending_len == 0 && at_top && lexer->lookahead == '&') goto not_generic;
+              if (ambiguous_operand && lexer->lookahead == '=') goto not_generic;
+              if (at_top) last_top_char = c;
+              continue;
+            case '*':
+              // A kind or pointer can start at a type boundary.
+              if (ambiguous_operand && !type_start) goto not_generic;
+              if (at_top) last_top_char = c;
+              advance(lexer);
+              continue;
+            case '\'':
+            case '"':
+              advance_over_quoted_literal(lexer);
+              if (at_top) last_top_char = c;
+              continue;
+            case '%': case '^': case '+':
+              // In declarations, + can separate trait bounds.
+              if (ambiguous_operand) goto not_generic;
+              advance(lexer);
               continue;
             case '=':
               advance(lexer);
+              if (at_top && lexer->lookahead == '=') {
+                if (pending_len == 0) goto not_generic;
+                advance(lexer);
+                continue;
+              }
+              // Preserve '<' for a comparison with a block RHS, A <= { 1 }.
+              if (at_top && last_top_char != '<' && last_top_char != '!') last_top_char = '=';
               // => at top level is a match arm separator -- can't be in generics
               // (= alone IS valid: assoc type args like Item = T)
               if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
                   lexer->lookahead == '>') goto not_generic;
-              continue;
-            case '.':
-              advance(lexer);
-              if (pending_len == 0 && at_top && lexer->lookahead == '.') goto not_generic;
               continue;
             case '<':
               if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) {
@@ -625,6 +667,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               advance(lexer);
               // A callable return arrow does not close generic arguments.
               if (lexer->lookahead == '>') advance(lexer);
+              else if (ambiguous_operand) goto not_generic;
               continue;
             case '>':
               if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) {
@@ -664,7 +707,8 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                 }
                 continue;
               }
-              // '/' alone -- division, still valid inside generics
+              // Division is valid inside a block or conditional header.
+              if (ambiguous_operand) goto not_generic;
               if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) last_top_char = '/';
               continue;
             default:
