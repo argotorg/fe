@@ -193,6 +193,22 @@ impl<'db> FileLowerCtxt<'db> {
             .collect()
     }
 
+    pub(super) fn push_entry_shadows(
+        &mut self,
+        mut bindings: Vec<(CaptureDomain, String)>,
+        effects: crate::hir_def::EffectParamListId<'db>,
+    ) {
+        let db = self.db();
+        bindings.extend(
+            effects
+                .data(db)
+                .iter()
+                .filter_map(|effect| effect.name)
+                .map(|name| (CaptureDomain::Value, name.data(db).clone())),
+        );
+        self.push_quote_capture_shadows(bindings);
+    }
+
     pub(super) fn param_shadows(
         &mut self,
         params: Option<crate::hir_def::FuncParamListId<'db>>,

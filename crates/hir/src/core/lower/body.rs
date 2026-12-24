@@ -231,27 +231,16 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             .collect()
     }
 
-    /// `let pat = %label` for each field of `arm_pat`, the pattern of a recv
-    /// arm lowered from `ast`, whose pattern destructures it, which the arm's
-    /// body begins with. The arm's pattern binds such a field by its `%` name
-    /// (see `FuncParamName::destructured_field`), so the arm receives each
-    /// field it binds from whole.
-    pub(super) fn lower_field_lets(
-        &mut self,
-        arm_pat: PatId,
-        ast: Option<ast::Pat>,
-    ) -> Vec<StmtId> {
-        let (Some(ast::PatKind::Record(record)), Partial::Present(Pat::Record(path, fields))) =
-            (ast.map(|ast| ast.kind()), self.pats[arm_pat].clone())
-        else {
+    /// Destructure each expanded receiver field through a whole-field binding.
+    pub(super) fn lower_field_lets(&mut self, arm_pat: PatId) -> Vec<StmtId> {
+        let Partial::Present(Pat::Record(path, fields)) = self.pats[arm_pat].clone() else {
             return Vec::new();
         };
         let db = self.f_ctxt.db();
         let mut lets = Vec::new();
         let fields = fields
             .into_iter()
-            .zip(record.fields().into_iter().flatten())
-            .map(|(field, field_ast)| {
+            .map(|field| {
                 let Partial::Present(label) = field.label else {
                     return field;
                 };
@@ -263,7 +252,15 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
                     return field;
                 }
                 let name = PathId::from_ident(db, FuncParamName::destructured_field(db, label));
-                let ptr = SyntaxNodePtr::new(field_ast.syntax());
+                let ptr = match self.source_map.pat_map.node_to_source(field.pat) {
+                    HirOrigin::Raw(ptr) => ptr.syntax_node_ptr(),
+                    HirOrigin::Expanded(ptr) => *ptr,
+                    _ => {
+                        self.f_ctxt
+                            .report_generation_error("missing receiver pattern origin");
+                        return field;
+                    }
+                };
                 let pat = self.push_pat(
                     Pat::Path(Partial::Present(name), BindingMarker::Plain),
                     HirOrigin::Expanded(ptr),

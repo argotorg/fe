@@ -49,7 +49,7 @@ fn token_piece_basic<'a>(
         Ident
             if token.text() == "with"
                 && token.parent().is_some_and(|parent| {
-                    matches!(parent.kind(), Impl | ImplTrait)
+                    matches!(parent.kind(), Impl | ImplTrait | WithProvider)
                         || ast::Mod::cast(parent)
                             .is_some_and(|module| module.name().as_ref() != Some(&token))
                 }) =>
@@ -103,6 +103,7 @@ fn token_doc_item_node_piece<'a>(
         piece!(ast::GenericParamList),
         piece!(ast::TypeBoundList),
         piece!(ast::SuperTraitList),
+        piece!(ast::WithProvider, space_before),
         piece!(ast::WhereClause, space_before),
         piece!(ast::UsesClause, space_before),
         ast::Path::cast(node.clone()).map(|path| {
@@ -1630,6 +1631,28 @@ impl ToDoc for ast::ImplItem {
     }
 }
 
+impl ToDoc for ast::WithProvider {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        if has_comment_tokens(self.syntax()) {
+            return token_doc(
+                ctx,
+                self.syntax(),
+                0,
+                |node| ast::Type::cast(node).map(|ty| TokenPiece::new(ty.to_doc(ctx))),
+                |token| token_piece_basic(ctx, token),
+            );
+        }
+        let alloc = &ctx.alloc;
+        alloc
+            .text("with (")
+            .append(
+                self.provider()
+                    .map_or_else(|| alloc.nil(), |ty| ty.to_doc(ctx)),
+            )
+            .append(alloc.text(")"))
+    }
+}
+
 impl ToDoc for ast::ImplTrait {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
@@ -1658,15 +1681,7 @@ impl ToDoc for ast::ImplTrait {
             .append(ty_doc);
 
         if let Some(provider) = self.derive_provider() {
-            let provider_doc = provider.provider().map_or_else(
-                || alloc.text(" with ()"),
-                |ty| {
-                    alloc
-                        .text(" with (")
-                        .append(ty.to_doc(ctx))
-                        .append(alloc.text(")"))
-                },
-            );
+            let provider_doc = alloc.text(" ").append(provider.to_doc(ctx));
             return header.append(where_clause).append(provider_doc);
         }
 
@@ -1881,20 +1896,9 @@ impl ToDoc for ast::Mod {
             .append(alloc.text("mod "))
             .append(name);
 
-        let provider_doc = self.generate_provider().map_or_else(
-            || alloc.nil(),
-            |wp| {
-                wp.provider().map_or_else(
-                    || alloc.nil(),
-                    |provider| {
-                        alloc
-                            .text(" with (")
-                            .append(provider.to_doc(ctx))
-                            .append(alloc.text(")"))
-                    },
-                )
-            },
-        );
+        let provider_doc = self
+            .generate_provider()
+            .map_or_else(|| alloc.nil(), |wp| alloc.text(" ").append(wp.to_doc(ctx)));
 
         let items_doc = self.items().map_or_else(
             || alloc.nil(),

@@ -140,3 +140,19 @@ fn test_mod_with_provider_formatting_idempotent() {
     assert!(once.contains("pub mod generated with (dep::MyGen<u256>)"));
     assert!(once.contains("mod with {"));
 }
+
+#[test]
+fn commented_generation_requests_keep_providers() {
+    for source in [
+        "pub mod // header\n generated with (// provider\n G)\n",
+        "impl // header\n A for B with (// provider\n G)\n",
+    ] {
+        let config = crate::Config::default();
+        let once = crate::format_str(source, &config).unwrap();
+        assert!(
+            once.contains("with") && once.contains("provider") && once.contains('G'),
+            "{once}"
+        );
+        assert_eq!(once, crate::format_str(&once, &config).unwrap());
+    }
+}

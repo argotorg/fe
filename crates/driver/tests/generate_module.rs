@@ -2234,8 +2234,8 @@ fn quote_regression_contract_and_message_lists() {
     let source = r#"
 use core::meta::*
 use core::reflect::Reflect
-pub struct Api {}
-impl Generate for Api {
+pub struct Api<const amount: u256> {}
+impl<const amount: u256> Generate for Api<amount> {
     fn generate() -> Code<Item> uses (Reflect) {
         let payload: Code<Fields> = quote fields { amount: u256 }
         let variants: Code<MsgVariants> = quote msg_variants {
@@ -2243,19 +2243,21 @@ impl Generate for Api {
             Deposit { ${..payload} }
         }
         let storage: Code<Fields> = quote fields { mut balance: u256 }
+        let fields: Code<PatFields> = quote pat_fields { amount }
         let handlers: Code<RecvArms> = quote recv_arms {
-            Deposit { amount } { let _ = amount }
+            Deposit { ${..fields} } { let _ = amount }
         }
         quote {
             pub msg Requests { ${..variants} }
             pub contract Vault {
                 ${..storage}
+                init(amount: u256) { let _ = amount }
                 recv Requests { ${..handlers} }
             }
         }
     }
 }
-pub mod api with (Api)
+pub mod api with (Api<99>)
 "#;
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///generated_vault.fe").unwrap();
@@ -2268,6 +2270,16 @@ pub mod api with (Api)
     );
     let module = db.top_mod(file);
     let vault = module.all_contracts(&db)[0];
+    use hir::hir_def::{Expr, Partial, Pat};
+    let arm = vault.recv_arm(&db, 0, 0).unwrap();
+    assert!(
+        matches!(arm.pat.data(&db, arm.body), Partial::Present(Pat::Record(_, fields)) if fields.len() == 1)
+    );
+    for body in [vault.init(&db).unwrap().body(&db), arm.body] {
+        assert!(body.exprs(&db).iter().any(|(_, expr)| matches!(expr,
+            Partial::Present(Expr::Path(Partial::Present(path))) if path.as_ident(&db).is_some_and(|id| id.data(&db) == "amount")
+        )), "entry body must read the binding");
+    }
     let deposit = module
         .all_structs(&db)
         .iter()

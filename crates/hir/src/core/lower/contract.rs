@@ -48,7 +48,13 @@ impl<'db> ContractRecvArm<'db> {
         let mut body_ctxt = BodyCtxt::new(ctxt, id);
 
         let pat = Pat::lower_ast_opt(&mut body_ctxt, ast.pat());
-        let lets = body_ctxt.lower_field_lets(pat, ast.pat());
+        let effects = lower_uses_clause_opt(body_ctxt.f_ctxt, ast.uses_clause());
+        let quoted = !body_ctxt.f_ctxt.quote_frames.is_empty();
+        if quoted {
+            let bindings = body_ctxt.pattern_shadows(pat);
+            body_ctxt.f_ctxt.push_entry_shadows(bindings, effects);
+        }
+        let lets = body_ctxt.lower_field_lets(pat);
         let body_ast = ast
             .body()
             .map(|b| ast::Expr::cast(b.syntax().clone()).unwrap());
@@ -64,9 +70,11 @@ impl<'db> ContractRecvArm<'db> {
             body_ctxt.f_ctxt.leave_block_scope(body_expr);
             body_expr
         };
+        if quoted {
+            body_ctxt.f_ctxt.pop_quote_capture_shadows();
+        }
         let body = body_ctxt.build(body_ast.as_ref(), body_expr, BodyKind::FuncBody);
         let ret_ty = ast.ret_ty().map(|ty| TypeId::lower_ast(ctxt, ty));
-        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
         let attributes =
             super::payable::lower_contract_entry_attrs_opt(ctxt, ast.attr_list(), "recv arm");
 
@@ -239,6 +247,11 @@ fn lower_contract_init<'db>(
     let body_ast = init_ast
         .body()
         .map(|b| ast::Expr::cast(b.syntax().clone()).unwrap());
+    let quoted = !ctxt.quote_frames.is_empty();
+    if quoted {
+        let bindings = ctxt.param_shadows(Some(params));
+        ctxt.push_entry_shadows(bindings, effects);
+    }
     let body = Body::lower_ast_with_variant(
         ctxt,
         body_ast,
@@ -246,6 +259,9 @@ fn lower_contract_init<'db>(
         TrackedItemVariant::ContractInit,
         BodyKind::FuncBody,
     );
+    if quoted {
+        ctxt.pop_quote_capture_shadows();
+    }
     let origin = HirOrigin::raw(&init_ast);
 
     ContractInit::new(
