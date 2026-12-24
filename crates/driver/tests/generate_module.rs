@@ -2776,3 +2776,58 @@ fn quote_regression_inner_attributes() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+fn pending_lexical_errors(body: &str, extra: &str) -> String {
+    let source = format!(
+        r#"
+use core::meta::{{Generate, Code, Item}}
+use core::reflect::Reflect
+pub struct Factory {{}}
+impl Generate for Factory {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        {body}
+        quote {{ pub const VALUE: u256 = 7 }}
+    }}
+}}
+pub mod generated with (Factory)
+{extra}
+"#
+    );
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///pending_lexical.fe").unwrap(),
+        Some(source),
+    );
+    db.format_complete_diagnostics(&file_gen_diags(&db, file))
+}
+
+#[test]
+fn quote_regression_pending_lexical_order() {
+    let errors = pending_lexical_errors(
+        "let answer = VALUE\nlet VALUE: u256 = 5",
+        "use generated::*",
+    );
+    assert!(
+        errors.contains("unsettled import") && errors.contains("VALUE"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn quote_regression_pending_parameter() {
+    let errors = pending_lexical_errors(
+        "let _ = helper(3)",
+        "use generated::VALUE\nconst fn helper(_ VALUE: u256) -> u256 { VALUE }",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_pending_shadowed_function() {
+    let errors = pending_lexical_errors(
+        "let helper: u256 = 3\nlet _ = helper",
+        "const fn helper() -> u256 { generated::VALUE }",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

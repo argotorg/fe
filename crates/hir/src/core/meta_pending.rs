@@ -529,7 +529,7 @@ fn check_pending_import_hit<'db>(
         let is_hit = match imp.bound_name {
             // A named import from a pending module can conflict/tie even if a
             // local item exists in the same module.
-            Some(bound) => bound == ident,
+            Some(bound) => !is_local_binding && bound == ident,
             // A glob import cannot displace primitives, lexical locals/params,
             // generic params, explicit local items, explicit settled named
             // imports, or builtin prelude items.
@@ -576,7 +576,6 @@ fn check_path_pending<'db>(
     path: PathId<'db>,
     scope: ScopeId<'db>,
     domain: NameDomain,
-    body_locals: &FxHashSet<IdentId<'db>>,
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
     // Test 1: path crosses into a pending module's contents (or re-export).
@@ -642,9 +641,7 @@ fn check_path_pending<'db>(
             } else {
                 NameDomain::TYPE
             };
-            let is_local_binding = (first_domain == NameDomain::VALUE
-                && body_locals.contains(&first_ident))
-                || is_generic_param_in_scope(db, scope, first_ident, first_domain);
+            let is_local_binding = is_generic_param_in_scope(db, scope, first_ident, first_domain);
             if let Some(diag) = check_pending_import_hit(
                 db,
                 mod_scope,
@@ -710,6 +707,14 @@ fn check_generic_args_pending<'db>(
     for arg in args.data(db) {
         match arg {
             GenericArg::Type(ty_arg) => {
+                // A bare generic argument can denote a const parameter.
+                if let Some(ty) = ty_arg.ty.to_opt()
+                    && let TypeKind::Path(Partial::Present(path)) = ty.data(db)
+                    && let Some(ident) = path.as_ident(db)
+                    && is_generic_param_in_scope(db, scope, ident, NameDomain::VALUE)
+                {
+                    continue;
+                }
                 if let Some(ty) = ty_arg.ty.to_opt()
                     && let Some(diag) = check_hir_ty_pending(db, ty, scope, cx)
                 {
@@ -725,8 +730,7 @@ fn check_generic_args_pending<'db>(
             }
             GenericArg::Const(const_arg) => {
                 if let Some(body) = const_arg.value.to_opt()
-                    && let Some(diag) =
-                        check_body_paths_pending(db, body, &FxHashSet::default(), cx)
+                    && let Some(diag) = check_body_paths_pending(db, body, None, cx)
                 {
                     return Some(diag);
                 }
@@ -743,11 +747,10 @@ fn check_type_bounds_pending<'db>(
     scope: ScopeId<'db>,
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
-    let no_locals = FxHashSet::default();
     for bound in bounds {
         if let TypeBound::Trait(tr, _) = bound
             && let Some(p) = tr.path(db).to_opt()
-            && let Some(d) = check_path_pending(db, p, scope, NameDomain::TYPE, &no_locals, cx)
+            && let Some(d) = check_path_pending(db, p, scope, NameDomain::TYPE, cx)
         {
             return Some(d);
         }
@@ -804,7 +807,7 @@ fn check_where_clause_pending<'db>(
                 }
             }
             WhereClausePredicate::Const(body) => {
-                if let Some(d) = check_body_paths_pending(db, *body, &FxHashSet::default(), cx) {
+                if let Some(d) = check_body_paths_pending(db, *body, None, cx) {
                     return Some(d);
                 }
             }
@@ -819,18 +822,17 @@ fn check_hir_ty_pending<'db>(
     scope: ScopeId<'db>,
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
-    let no_locals = FxHashSet::default();
     match hir_ty.data(db) {
         TypeKind::Ptr(inner) | TypeKind::Mode(_, inner) => inner
             .to_opt()
             .and_then(|t| check_hir_ty_pending(db, t, scope, cx)),
         TypeKind::Path(path) => path
             .to_opt()
-            .and_then(|p| check_path_pending(db, p, scope, NameDomain::TYPE, &no_locals, cx)),
+            .and_then(|p| check_path_pending(db, p, scope, NameDomain::TYPE, cx)),
         TypeKind::TraitFamily(tr) => tr
             .to_opt()
             .and_then(|t| t.path(db).to_opt())
-            .and_then(|p| check_path_pending(db, p, scope, NameDomain::TYPE, &no_locals, cx)),
+            .and_then(|p| check_path_pending(db, p, scope, NameDomain::TYPE, cx)),
         TypeKind::Tuple(elems) => {
             for elem in elems.data(db) {
                 if let Some(t) = elem.to_opt()
@@ -849,11 +851,11 @@ fn check_hir_ty_pending<'db>(
             }
             len_body
                 .to_opt()
-                .and_then(|b| check_body_paths_pending(db, b, &no_locals, cx))
+                .and_then(|b| check_body_paths_pending(db, b, None, cx))
         }
         TypeKind::Expr(body, args) => {
             if let Some(b) = body.to_opt()
-                && let Some(diag) = check_body_paths_pending(db, b, &no_locals, cx)
+                && let Some(diag) = check_body_paths_pending(db, b, None, cx)
             {
                 return Some(diag);
             }
@@ -863,33 +865,10 @@ fn check_hir_ty_pending<'db>(
     }
 }
 
-/// Collects local variable names introduced by `let`/`for` patterns in `body`
-/// (plus any parameter names passed in `seed_locals`) so glob imports do not
-/// false-positive on ordinary local bindings while preserving single-segment
-/// `match` pattern checks against named pending imports.
-fn collect_body_local_names<'db>(
-    db: &'db dyn HirAnalysisDb,
-    body: Body<'db>,
-    seed_locals: &FxHashSet<IdentId<'db>>,
-    named_pending_imports: &FxHashSet<IdentId<'db>>,
-) -> FxHashSet<IdentId<'db>> {
-    let mut locals = seed_locals.clone();
-    for (_, pat) in body.pats(db).iter() {
-        if let Partial::Present(Pat::Path(Partial::Present(path), _)) = pat
-            && path.len(db) == 1
-            && let Some(ident) = path.ident(db).to_opt()
-            && !named_pending_imports.contains(&ident)
-        {
-            locals.insert(ident);
-        }
-    }
-    locals
-}
-
 fn check_body_paths_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
-    seed_locals: &FxHashSet<IdentId<'db>>,
+    owner: Option<BodyOwner<'db>>,
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
     let scope = body.scope();
@@ -901,7 +880,9 @@ fn check_body_paths_pending<'db>(
             }
         }
     }
-    let locals = collect_body_local_names(db, body, seed_locals, &named_pending_imports);
+    // Use the same lexical resolution as the evaluator. A binding may be
+    // introduced after the use, in a sibling arm, or inside another block.
+    let typed = owner.map(|owner| &infer_body(db, owner).1);
 
     for (_, stmt) in body.stmts(db).iter() {
         if let Partial::Present(Stmt::Let(_, Some(ty), _, _)) = stmt
@@ -925,38 +906,34 @@ fn check_body_paths_pending<'db>(
                         .to_opt()
                         .is_some_and(|id| named_pending_imports.contains(&id));
                 if (path.len(db) >= 2 || is_named_pending)
-                    && let Some(diag) =
-                        check_path_pending(db, *path, scope, NameDomain::VALUE, &locals, cx)
+                    && let Some(diag) = check_path_pending(db, *path, scope, NameDomain::VALUE, cx)
                 {
                     return Some(diag);
                 }
             }
             Pat::PathTuple(Partial::Present(path), _) | Pat::Record(Partial::Present(path), _) => {
-                if let Some(diag) =
-                    check_path_pending(db, *path, scope, NameDomain::TYPE, &locals, cx)
-                {
+                if let Some(diag) = check_path_pending(db, *path, scope, NameDomain::TYPE, cx) {
                     return Some(diag);
                 }
             }
             _ => {}
         }
     }
-    for (_, expr) in body.exprs(db).iter() {
+    for (expr_id, expr) in body.exprs(db).iter() {
         let Partial::Present(expr) = expr else {
             continue;
         };
         match expr {
             Expr::Path(Partial::Present(path)) => {
-                if let Some(diag) =
-                    check_path_pending(db, *path, scope, NameDomain::VALUE, &locals, cx)
-                {
+                if typed.is_some_and(|body| body.expr_binding(expr_id).is_some()) {
+                    continue;
+                }
+                if let Some(diag) = check_path_pending(db, *path, scope, NameDomain::VALUE, cx) {
                     return Some(diag);
                 }
             }
             Expr::RecordInit(Partial::Present(path), _) => {
-                if let Some(diag) =
-                    check_path_pending(db, *path, scope, NameDomain::TYPE, &locals, cx)
-                {
+                if let Some(diag) = check_path_pending(db, *path, scope, NameDomain::TYPE, cx) {
                     return Some(diag);
                 }
             }
@@ -1075,7 +1052,6 @@ fn check_authored_candidates_pending<'db>(
     cx: &mut CheckCx<'db>,
 ) -> Option<PendingDiag> {
     let target_name = target_trait.and_then(|t| t.name(db).to_opt());
-    let no_locals = FxHashSet::default();
     for top_mod in view.module_tree_at(db).all_modules() {
         for item in top_mod.scope_graph(db).items_dfs() {
             match item {
@@ -1085,9 +1061,7 @@ fn check_authored_candidates_pending<'db>(
                         .hir_trait_ref(db)
                         .to_opt()
                         .and_then(|tr| tr.path(db).to_opt())
-                        .and_then(|p| {
-                            check_path_pending(db, p, scope, NameDomain::TYPE, &no_locals, cx)
-                        });
+                        .and_then(|p| check_path_pending(db, p, scope, NameDomain::TYPE, cx));
                     let self_ty_pending = it
                         .type_ref(db)
                         .to_opt()
@@ -1108,7 +1082,7 @@ fn check_authored_candidates_pending<'db>(
                             .or_else(|| {
                                 c.value
                                     .to_opt()
-                                    .and_then(|b| check_body_paths_pending(db, b, &no_locals, cx))
+                                    .and_then(|b| check_body_paths_pending(db, b, None, cx))
                             })
                     });
 
@@ -1173,7 +1147,7 @@ fn check_authored_candidates_pending<'db>(
                             .or_else(|| {
                                 c.value
                                     .to_opt()
-                                    .and_then(|b| check_body_paths_pending(db, b, &no_locals, cx))
+                                    .and_then(|b| check_body_paths_pending(db, b, None, cx))
                             })
                     });
                     if let Some(mut header_diag) = self_ty_pending
@@ -1303,7 +1277,6 @@ pub fn check_derive_request_pending<'db>(
         return None;
     }
     let mut cx = CheckCx::default();
-    let no_locals = FxHashSet::default();
     let scope = impl_trait.scope();
     if let Some(provider_ty) = impl_trait.derive_provider(db)
         && let Some(diag) = check_hir_ty_pending(db, provider_ty, scope, &mut cx)
@@ -1330,7 +1303,7 @@ pub fn check_derive_request_pending<'db>(
     }
     if let Some(tr) = impl_trait.hir_trait_ref(db).to_opt()
         && let Some(p) = tr.path(db).to_opt()
-        && let Some(diag) = check_path_pending(db, p, scope, NameDomain::TYPE, &no_locals, &mut cx)
+        && let Some(diag) = check_path_pending(db, p, scope, NameDomain::TYPE, &mut cx)
     {
         return Some(diag);
     }
@@ -1372,18 +1345,10 @@ pub fn check_hook_body_pending<'db>(
             continue;
         }
 
-        let mut seed_locals = FxHashSet::default();
         let owner_assumptions = match owner {
             BodyOwner::Func(func, _) => {
                 if let Some(diag) = check_func_signature_pending(db, func, &mut cx) {
                     return Some(diag);
-                }
-                if let Some(params) = func.params_list(db).to_opt() {
-                    for p in params.data(db) {
-                        if let Some(crate::hir_def::FuncParamName::Ident(name)) = p.name.to_opt() {
-                            seed_locals.insert(name);
-                        }
-                    }
                 }
                 crate::semantic::func_body_assumptions(db, func)
             }
@@ -1403,13 +1368,17 @@ pub fn check_hook_body_pending<'db>(
         };
 
         // Tests 1 & 2 on all paths, patterns, and type annotations in `body`.
-        if let Some(diag) = check_body_paths_pending(db, body, &seed_locals, &mut cx) {
+        if let Some(diag) = check_body_paths_pending(db, body, Some(owner), &mut cx) {
             return Some(diag);
         }
 
         // Test 3: check trait references used in `body` against unsettled authored candidates.
         let scope = body.scope();
-        for (_, expr) in body.exprs(db).iter() {
+        let (diags, typed_body) = infer_body(db, owner);
+        for (expr_id, expr) in body.exprs(db).iter() {
+            if typed_body.expr_binding(expr_id).is_some() {
+                continue;
+            }
             let Partial::Present(Expr::Path(Partial::Present(path))) = expr else {
                 continue;
             };
@@ -1440,9 +1409,6 @@ pub fn check_hook_body_pending<'db>(
             }
         }
 
-        // Run type inference on `owner` to follow `Expr::MethodCall` and
-        // operator trait callees, and check Test 4 (Open input).
-        let (diags, typed_body) = infer_body(db, owner);
         for (expr_id, _) in body.exprs(db).iter() {
             if let Some(callable) = typed_body.callable_expr(expr_id)
                 && let CallableDef::Func(callee) = callable.callable_def
