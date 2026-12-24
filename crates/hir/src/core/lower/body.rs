@@ -119,8 +119,7 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) conds: NodeStore<CondId, Partial<Cond>>,
     pub(super) pats: NodeStore<PatId, Partial<Pat<'db>>>,
     pub(super) source_map: BodySourceMap,
-    pub(super) quote_info:
-        std::collections::BTreeMap<ExprId, crate::hir_def::body::QuoteExprInfo<'db>>,
+    pub(super) quote_info: crate::hir_def::body::QuoteInfo<'db>,
 }
 
 impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
@@ -134,6 +133,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         self.source_map.expr_map.insert(expr_id, origin);
         if is_method_call && let Some(origin) = self.f_ctxt.active_quote_origin() {
             self.quote_info
+                .expressions
                 .insert(expr_id, crate::hir_def::body::QuoteExprInfo::Method(origin));
         }
 

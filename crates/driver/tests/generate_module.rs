@@ -2642,3 +2642,18 @@ fn quote_regression_format_spread() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_tuple_pattern_type() {
+    let errors = check_generated(
+        r#"
+        let pair: Type = (u8, bool)
+        with_type_pat<Item>(pair, BindMode::Ref, |pat, scope| {
+            let _ = scope
+            quote { pub fn test(_ value: (bool, bool)) { let ${pat} = value } }
+        })
+    "#,
+        "",
+    );
+    assert!(errors.contains("type mismatch"), "{errors}");
+}

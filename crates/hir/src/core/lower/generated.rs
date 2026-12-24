@@ -1360,7 +1360,7 @@ impl<'db> BodyCtxt<'_, 'db> {
             FrozenTy::Tuple(_) => {
                 let id = self.push_expr(Expr::Tuple(lowered_inits), origin);
                 let ty = self.f_ctxt.lower_frozen_ty(ty);
-                self.quote_info.insert(
+                self.quote_info.expressions.insert(
                     id,
                     crate::hir_def::body::QuoteExprInfo::TupleConstructor(ty),
                 );
@@ -1680,14 +1680,17 @@ impl<'db> BodyCtxt<'_, 'db> {
         let db = self.f_ctxt.db();
         let origin = self.gen_pat_origin();
         match subject {
-            FrozenPatSubject::Type(FrozenTy::Tuple(elems)) => {
+            FrozenPatSubject::Type(ty @ FrozenTy::Tuple(elems)) => {
                 let pats = (0..elems.len())
                     .map(|i| {
                         let path = PathId::from_str(db, &format!("%field:{identity}:{i}"));
                         self.push_pat(Pat::Path(Partial::Present(path), marker), origin.clone())
                     })
                     .collect();
-                self.push_pat(Pat::Tuple(pats), origin)
+                let id = self.push_pat(Pat::Tuple(pats), origin);
+                let ty = self.f_ctxt.lower_frozen_ty(ty);
+                self.quote_info.tuple_patterns.insert(id, ty);
+                id
             }
             FrozenPatSubject::Type(FrozenTy::Declared { decl, args, .. }) => {
                 let Some((scope, display)) = self.f_ctxt.resolve_frozen_decl_ref(decl) else {

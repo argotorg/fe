@@ -5982,7 +5982,7 @@ impl<'db> TyChecker<'db> {
             resolve_place_field(self.db, self.env.scope(), lhs_place_ty, *field)
         {
             if let Some(crate::hir_def::body::QuoteExprInfo::FieldOwner(owner)) =
-                self.body().quote_info(self.db).get(&expr)
+                self.body().quote_info(self.db).expressions.get(&expr)
             {
                 let owner = crate::analysis::ty::ty_lower::lower_hir_ty(
                     self.db,
@@ -6068,7 +6068,7 @@ impl<'db> TyChecker<'db> {
             unreachable!()
         };
 
-        let expected = match self.body().quote_info(self.db).get(&expr) {
+        let expected = match self.body().quote_info(self.db).expressions.get(&expr) {
             Some(crate::hir_def::body::QuoteExprInfo::TupleConstructor(ty)) => {
                 crate::analysis::ty::ty_lower::lower_hir_ty(
                     self.db,

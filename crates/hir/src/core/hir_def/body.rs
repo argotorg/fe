@@ -30,6 +30,12 @@ pub enum QuoteExprInfo<'db> {
     TupleConstructor(super::TypeId<'db>),
 }
 
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct QuoteInfo<'db> {
+    pub expressions: std::collections::BTreeMap<ExprId, QuoteExprInfo<'db>>,
+    pub tuple_patterns: std::collections::BTreeMap<PatId, super::TypeId<'db>>,
+}
+
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct Body<'db> {
@@ -58,7 +64,7 @@ pub struct Body<'db> {
     pub(crate) lazy_func: Option<Func<'db>>,
 
     pub(crate) source_map: BodySourceMap,
-    pub(crate) quote_info: std::collections::BTreeMap<ExprId, QuoteExprInfo<'db>>,
+    pub(crate) quote_info: QuoteInfo<'db>,
     pub(crate) origin: HirOrigin<ast::Expr>,
 }
 
@@ -68,7 +74,7 @@ impl<'db> Body<'db> {
         db: &'db dyn HirDb,
         expr: ExprId,
     ) -> Option<super::QuotedPathOrigin<'db>> {
-        match self.quote_info(db).get(&expr) {
+        match self.quote_info(db).expressions.get(&expr) {
             Some(QuoteExprInfo::Method(origin)) => Some(*origin),
             _ => None,
         }

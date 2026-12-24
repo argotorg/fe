@@ -231,6 +231,7 @@ impl<'db> Expr<'db> {
                                 HirOrigin::raw(&ast),
                             );
                             ctxt.quote_info
+                                .expressions
                                 .insert(id, crate::hir_def::body::QuoteExprInfo::FieldOwner(ty));
                             return id;
                         }

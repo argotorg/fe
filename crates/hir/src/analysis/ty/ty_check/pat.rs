@@ -401,6 +401,17 @@ impl<'db> TyChecker<'db> {
         let Pat::Tuple(pat_tup) = pat_data else {
             unreachable!()
         };
+        let expected = if let Some(ty) = self.body().quote_info(self.db).tuple_patterns.get(&pat) {
+            let ty = crate::analysis::ty::ty_lower::lower_hir_ty(
+                self.db,
+                *ty,
+                self.env.scope(),
+                self.env.assumptions(),
+            );
+            self.equate_ty(ty, expected, pat.span(self.body()).into())
+        } else {
+            expected
+        };
         // Against an invalid type, the elements are invalid too, so they do
         // not report unknown types of their own.
         if expected.invalid_cause(self.db).is_some() {
