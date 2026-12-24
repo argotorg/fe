@@ -70,7 +70,7 @@ fn is_plain_const_param_ty<'db>(
     let definition = match early_type_definition(db, *path, scope, true) {
         // The evaluated parameter type carries the dependency. Its shape
         // cannot be rejected until the definition is available.
-        Err(PathResErrorKind::PendingDependency(_)) => return true,
+        Err(PathResErrorKind::PendingDependency(..)) => return true,
         Err(_) => return false,
         Ok(definition) => definition,
     };

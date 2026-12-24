@@ -2246,8 +2246,8 @@ fn evaluate_const_ty_impl<'db>(
         let use_scope = use_item.map_or(body.scope(), ScopeId::Item);
         let resolution = resolve_path(db, path, body.scope(), assumptions, true);
         if let Err(err) = &resolution
-            && let crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(module) = err.kind {
-            return ConstTyId::invalid(db,InvalidCause::PendingDependency(crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule, Some(module)));
+            && let crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(reason, module) = err.kind {
+            return ConstTyId::invalid(db,InvalidCause::PendingDependency(reason, module));
         }
         if let Ok(resolved_path) = resolution {
             match resolved_path {

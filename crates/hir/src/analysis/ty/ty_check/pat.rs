@@ -116,8 +116,8 @@ impl<'db> TyChecker<'db> {
             Pat::Record(..) => self.check_record_pat(pat, pat_data, expected),
 
             Pat::Or(lhs_pat, rhs_pat) => {
-                let lhs = self.check_pat(*lhs_pat, expected);
-                let rhs = self.check_pat(*rhs_pat, expected);
+                let lhs = self.check_refutable_pat(*lhs_pat, expected);
+                let rhs = self.check_refutable_pat(*rhs_pat, expected);
                 let analysis =
                     if self.pattern_binds_any(*lhs_pat) || self.pattern_binds_any(*rhs_pat) {
                         self.push_diag(BodyDiag::BindingsInOrPat(pat.span(self.body()).into()));

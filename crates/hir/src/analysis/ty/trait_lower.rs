@@ -128,7 +128,7 @@ pub(crate) fn collect_trait_impls<'db>(
                         .or_default()
                         .push(impl_);
                 }
-                Err(PathResErrorKind::PendingDependency(_)) => {
+                Err(PathResErrorKind::PendingDependency(..)) => {
                     impl_table.pending_trait_impls.push(impl_)
                 }
                 _ => {}
@@ -980,7 +980,7 @@ pub(crate) enum TraitRefLowerError<'db> {
 
 impl TraitRefLowerError<'_> {
     pub(crate) fn is_pending(&self) -> bool {
-        matches!(self, Self::PathResError(err) if matches!(err.kind, crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(_)))
+        matches!(self, Self::PathResError(err) if matches!(err.kind, crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(..)))
     }
 }
 

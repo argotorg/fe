@@ -38,8 +38,7 @@ use super::{
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
     resolve_ident_to_bucket, resolve_path, resolve_path_with_minter, resolve_type_path_definition,
-    resolve_type_position_path_with_minter, resolve_valid_trait_path,
-    traits_in_scope::declared_super_traits,
+    resolve_type_position_path_with_minter, traits_in_scope::declared_super_traits,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -844,13 +843,22 @@ fn lower_path_impl<'db>(
         return TyId::invalid(db, InvalidCause::ParseError);
     };
     lower_type_position_path(db, path, scope, assumptions, position, lowering_cx)
-        .unwrap_or_else(|err| {
-            let cause = match err.kind {
-                crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(module) => InvalidCause::PendingDependency(crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule, Some(module)),
-                _ => InvalidCause::PathResolutionFailed { path },
-            };
-            TyId::invalid(db, cause)
-        })
+        .unwrap_or_else(|err| invalid_path_ty(db, path, err))
+}
+
+fn invalid_path_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    err: crate::analysis::name_resolution::path_resolver::PathResError<'db>,
+) -> TyId<'db> {
+    let cause = match err.kind {
+        crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(
+            reason,
+            module,
+        ) => InvalidCause::PendingDependency(reason, module),
+        _ => InvalidCause::PathResolutionFailed { path },
+    };
+    TyId::invalid(db, cause)
 }
 
 /// Lowers the family `trait Name<..>`: the head of the trait applied to the
@@ -871,8 +879,16 @@ fn lower_trait_family<'db>(
     let Some(path) = reference.to_opt().and_then(|r| r.path(db).to_opt()) else {
         return TyId::invalid(db, InvalidCause::ParseError);
     };
-    let Some(trait_) = resolve_valid_trait_path(db, path, scope, assumptions, lowering_cx) else {
-        return TyId::invalid(db, InvalidCause::PathResolutionFailed { path });
+    let trait_ = match crate::analysis::name_resolution::path_resolver::try_resolve_valid_trait_path(
+        db,
+        path,
+        scope,
+        assumptions,
+        lowering_cx,
+    ) {
+        Ok(Some(trait_)) => trait_,
+        Err(err) => return invalid_path_ty(db, path, err),
+        Ok(None) => return TyId::invalid(db, InvalidCause::PathResolutionFailed { path }),
     };
     if let Some(param) = first_non_plain_const_param(db, trait_) {
         return TyId::invalid(
@@ -2592,6 +2608,7 @@ pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kin
 #[cfg(test)]
 mod trait_family_repr_tests {
     use super::*;
+    use crate::analysis::name_resolution::resolve_valid_trait_path;
     use crate::{
         hir_def::{
             AssocTypeGenericArg, PathKind, TraitRefId, TypeGenericArg, TypeId, TypeKind,

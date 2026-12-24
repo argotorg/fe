@@ -282,6 +282,45 @@ fn receiver_base<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         .base_ty(db)
 }
 
+/// An unresolved header can affect selection only if the known
+/// receiver components and independently decidable bounds permit it.
+pub(super) fn pending_impl_may_apply<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver: Canonical<TyId<'db>>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+    owner: crate::hir_def::GenericParamOwner<'db>,
+) -> bool {
+    let mut table = UnificationTable::new(db);
+    let receiver = receiver.extract_identity(&mut table);
+    let constraints =
+        crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(db, owner)
+            .instantiate_identity();
+    let MethodProbe {
+        receiver: ty,
+        assumptions: constraints,
+    } = table.instantiate_with_fresh_vars(MethodProbe {
+        receiver: ty,
+        assumptions: constraints,
+    });
+    if !matches!(
+        table.probe_method_match(ty, receiver),
+        Ok(()) | Err(crate::analysis::ty::unify::UnificationError::PendingDependency)
+    ) {
+        return false;
+    }
+    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    constraints.list(db).iter().all(|constraint| {
+        let goal = constraint.fold_with(db, &mut table);
+        let query = CanonicalGoalQuery::new(db, goal, assumptions);
+        !matches!(
+            is_goal_query_satisfiable(db, cx, &query),
+            GoalSatisfiability::UnSat(_)
+        )
+    })
+}
+
 impl<'db, 'a> CandidateAssembler<'db, 'a> {
     fn assemble(mut self) -> AssembledCandidates<'db> {
         if self.filter == TraitFilter::Any {
@@ -304,7 +343,14 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                 .any(|item| {
                     item.funcs(self.db)
                         .any(|f| f.name(self.db).to_opt() == Some(self.method_name))
-                        && self.pending_impl_may_apply(item.ty(self.db), (*item).into())
+                        && pending_impl_may_apply(
+                            self.db,
+                            self.receiver.canonical(),
+                            self.scope,
+                            self.assumptions,
+                            item.ty(self.db),
+                            (*item).into(),
+                        )
                 });
         }
         let (methods, pending) = probe_method_with_pending(
@@ -321,45 +367,6 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
         for method in methods {
             self.candidates.insert_inherent_method(method);
         }
-    }
-
-    /// An unresolved header can affect selection only if the known
-    /// receiver components and independently decidable bounds permit it.
-    fn pending_impl_may_apply(
-        &self,
-        ty: TyId<'db>,
-        owner: crate::hir_def::GenericParamOwner<'db>,
-    ) -> bool {
-        let db = self.db;
-        let mut table = UnificationTable::new(db);
-        let receiver = self.receiver.canonical().extract_identity(&mut table);
-        let constraints =
-            crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(
-                db, owner,
-            )
-            .instantiate_identity();
-        let MethodProbe {
-            receiver: ty,
-            assumptions: constraints,
-        } = table.instantiate_with_fresh_vars(MethodProbe {
-            receiver: ty,
-            assumptions: constraints,
-        });
-        if !matches!(
-            table.probe_method_match(ty, receiver),
-            Ok(()) | Err(crate::analysis::ty::unify::UnificationError::PendingDependency)
-        ) {
-            return false;
-        }
-        let cx = TraitSolveCx::new(db, self.scope).with_assumptions(self.assumptions);
-        constraints.list(db).iter().all(|constraint| {
-            let goal = constraint.fold_with(db, &mut table);
-            let query = CanonicalGoalQuery::new(db, goal, self.assumptions);
-            !matches!(
-                is_goal_query_satisfiable(db, cx, &query),
-                GoalSatisfiability::UnSat(_)
-            )
-        })
     }
 
     fn assemble_trait_method_candidates(&mut self) {
@@ -526,7 +533,14 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
             {
                 let env = crate::analysis::ty::trait_def::ingot_trait_env(self.db, view);
                 for &item in &env.pending_trait_impls {
-                    if self.pending_impl_may_apply(item.ty(self.db), item.into()) {
+                    if pending_impl_may_apply(
+                        self.db,
+                        self.receiver.canonical(),
+                        self.scope,
+                        self.assumptions,
+                        item.ty(self.db),
+                        item.into(),
+                    ) {
                         // An absent override can inherit a default from the
                         // unresolved trait. Explicit signatures can be probed.
                         let method = item
@@ -728,13 +742,18 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let checked = self.prune_inapplicable_trait_checks(checked);
         // Visibility precedes signature matching. Even an incompatible
         // override can remove the sole provider's exemption from imports.
-        if !self.candidates.pending_trait_paths.is_empty()
-            && let [only] = checked.as_slice()
-            && !self.trait_visible()(only)
-        {
-            return Err(MethodSelectionError::PendingDependency(
-                PendingReason::PendingTraitPath,
-            ));
+        if let [only] = checked.as_slice() {
+            let pending = if self.candidates.pending_trait_paths.is_empty() {
+                crate::core::meta_pending::pending_trait_import(self.db, self.scope)
+                    .map(|_| PendingReason::GeneratedModule)
+            } else {
+                Some(PendingReason::PendingTraitPath)
+            };
+            if let Some(reason) = pending
+                && !self.trait_visible()(only)
+            {
+                return Err(MethodSelectionError::PendingDependency(reason));
+            }
         }
         let visible = match visible_candidates(checked, || self.trait_visible()) {
             Ok(visible) => visible,

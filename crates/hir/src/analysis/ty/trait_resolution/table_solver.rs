@@ -1470,6 +1470,7 @@ enum Branch<'db> {
         assoc_ty: TyId<'db>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
+        pending: Option<super::PendingReason>,
         header_answer: Option<Solution<NormalizeAnswer<'db>>>,
         force_binds_query_var: bool,
         remaining_goals: Vec<TraitInstId<'db>>,
@@ -1978,14 +1979,15 @@ impl<'db> TraitResolutionContext<'db> {
             else {
                 return false;
             };
-            let parts = crate::analysis::ty::trait_lower::lower_trait_ref_parts(
+            let lowering_cx = super::super::const_ty::LoweringContext::deferred();
+            let parts = super::super::trait_lower::lower_trait_ref_parts(
                 db,
                 path,
                 item.scope(),
                 super::constraint::collect_candidate_constraints(db, (*item).into())
                     .instantiate_identity(),
                 goal.def(db),
-                &crate::analysis::ty::const_ty::LoweringContext::deferred(),
+                &lowering_cx,
             );
             let params = goal.def(db).param_set(db);
             if parts.explicit.len() < params.required_explicit_param_count(db)
@@ -1994,8 +1996,23 @@ impl<'db> TraitResolutionContext<'db> {
                 return false;
             }
             let mut probe = table.clone();
-            let mut args = vec![item.ty(db)];
-            args.extend(parts.explicit);
+            let self_ty = item.ty(db);
+            let args = match super::super::trait_lower::complete_trait_args(
+                db,
+                goal.def(db),
+                self_ty,
+                &parts.explicit,
+                &lowering_cx,
+            ) {
+                Ok(args) => args,
+                // Completion can itself depend on generation. Still compare
+                // the written prefix, including the subject.
+                Err(error) if self_ty.has_pending(db)
+                    || parts.explicit.iter().any(|ty| ty.has_pending(db))
+                    || matches!(error, super::super::trait_lower::TraitArgError::InvalidArg { arg, .. } if arg.has_pending(db)) =>
+                    std::iter::once(self_ty).chain(parts.explicit).collect(),
+                Err(_) => return false,
+            };
             let args = probe.instantiate_with_fresh_vars(args);
             args.into_iter()
                 .zip(goal.args(db))
@@ -2317,6 +2334,12 @@ impl<'db> TraitResolutionContext<'db> {
             else {
                 unreachable!();
             };
+            // Only a viable branch depends on the missing bounds. Let the
+            // ordinary subgoal machinery reject impossible candidates first.
+            if let Some(reason) = selected_impl.pending_dependency(self.db) {
+                reason.record(&mut self.saw_pending);
+                return Transition::Reject;
+            }
             if let Some(deferred) = deferred_header {
                 let (folded_candidate, folded_target) = match self.prepare_deferred_header_recheck(
                     &mut table,
@@ -2494,6 +2517,7 @@ impl<'db> TraitResolutionContext<'db> {
             assoc_ty,
             mode,
             origin,
+            pending,
             header_answer,
             force_binds_query_var,
             assumptions,
@@ -2503,6 +2527,11 @@ impl<'db> TraitResolutionContext<'db> {
         else {
             unreachable!();
         };
+
+        if let Some(reason) = pending {
+            reason.record(&mut self.saw_pending);
+            return Transition::Reject;
+        }
 
         if let Some(deferred) = deferred_header {
             let (folded_candidate, folded_target) =
@@ -2889,15 +2918,6 @@ impl<'db> TraitResolutionContext<'db> {
         saw_undecided: bool,
         deferred_header: Option<DeferredHeader<'db>>,
     ) -> ContextTransition<Self> {
-        if let CandidateKind::TraitImpl { selected_impl, .. }
-        | CandidateKind::NormalizeImpl { selected_impl, .. } = &kind
-        {
-            let pending = selected_impl.pending_dependency(self.db);
-            if let Some(reason) = pending {
-                reason.record(&mut self.saw_pending);
-                return Transition::Reject;
-            }
-        }
         match kind {
             CandidateKind::TraitImpl {
                 root_goal,
@@ -3065,7 +3085,9 @@ impl<'db> TraitResolutionContext<'db> {
                 let mut header_table = table.clone();
                 let header_bound_query_var =
                     binds_query_var(self.db, &mut header_table, query.trait_ref);
-                let header_answer = if sole_impl_candidate
+                let pending = selected_impl.pending_dependency(self.db);
+                let header_answer = if pending.is_none()
+                    && sole_impl_candidate
                     && !saw_undecided
                     && deferred_header.is_none()
                     && !header_bound_query_var
@@ -3113,6 +3135,7 @@ impl<'db> TraitResolutionContext<'db> {
                     assoc_ty,
                     mode: query.mode,
                     origin,
+                    pending,
                     header_answer,
                     force_binds_query_var: saw_undecided,
                     remaining_goals,
@@ -4314,6 +4337,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 assoc_ty,
                 mode,
                 origin,
+                pending,
                 header_answer,
                 force_binds_query_var,
                 remaining_goals,
@@ -4371,6 +4395,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     assoc_ty,
                     mode,
                     origin,
+                    pending,
                     header_answer,
                     force_binds_query_var,
                     remaining_goals,

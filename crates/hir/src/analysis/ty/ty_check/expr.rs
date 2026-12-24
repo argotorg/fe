@@ -2277,10 +2277,14 @@ impl<'db> TyChecker<'db> {
                                 crate::analysis::ty::is_restricted_root_provider_ty(self.db, ty)
                             }
                             Err(PathResError {
-                                kind: PathResErrorKind::PendingDependency(module),
+                                kind: PathResErrorKind::PendingDependency(reason, module),
                                 ..
                             }) => {
-                                self.defer_path(key_path, module);
+                                if let Some(module) = module {
+                                    self.defer_path(key_path, module);
+                                } else {
+                                    self.env.defer_for(reason);
+                                }
                                 continue;
                             }
                             _ => false,
@@ -4660,6 +4664,11 @@ impl<'db> TyChecker<'db> {
                 Some(self.normalize_ty(self.env.lookup_binding_ty(&binding)))
             }
             ResolvedPathInBody::Reso(PathRes::Const(_, ty)) => Some(self.normalize_ty(ty)),
+            ResolvedPathInBody::Reso(PathRes::EnumVariant(variant))
+                if matches!(variant.kind(self.db), VariantKind::Unit) =>
+            {
+                Some(self.normalize_ty(variant.ty))
+            }
             _ => None,
         }
     }

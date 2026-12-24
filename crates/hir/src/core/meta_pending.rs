@@ -195,6 +195,26 @@ fn collect_pending_imports<'db>(
     out
 }
 
+/// Any unsettled use can introduce a trait, including an unnamed import.
+/// Follow the same enclosing scopes as available_traits_in_scope.
+pub(crate) fn pending_trait_import<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Option<Mod<'db>> {
+    let view = scope.ingot_view(db);
+    if view.stage(db) != common::ingot::Stage::InterfaceInput
+        || collect_pending_mods(db, view).is_empty()
+    {
+        return None;
+    }
+    let mut cx = CheckCx::default();
+    std::iter::successors(Some(scope), |s| s.parent(db)).find_map(|s| {
+        collect_pending_imports(db, s, &mut cx)
+            .first()
+            .map(|import| import.pending_mod)
+    })
+}
+
 fn is_builtin_or_primitive_name(name: &str, domain: NameDomain) -> bool {
     if domain == NameDomain::VALUE {
         return matches!(name, "self" | "true" | "false");

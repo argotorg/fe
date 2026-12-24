@@ -5532,3 +5532,198 @@ pub mod probe with (Probe)
     let diags = db.run_on_top_mod(view.root_mod_at(&db));
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
 }
+
+fn generation_query(items: &str, output: &str, goal: &str, subject: &str) -> String {
+    header_diagnostics(&format!(
+        r#"
+use core::meta::{{Code, Generate, Item}}
+use core::reflect::{{Reflect, implements}}
+pub struct Target {{}}
+pub trait Mark {{}}
+{items}
+pub struct Maker {{}}
+impl Generate for Maker {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        quote {{ {output} }}
+    }}
+}}
+pub mod generated with (Maker)
+pub struct Probe {{}}
+impl Generate for Probe {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let _ = implements<trait {goal}>({subject})
+        core::meta::empty<Item>()
+    }}
+}}
+pub mod probe with (Probe)
+"#
+    ))
+}
+
+fn pending_extent(items: &str, output: &str) {
+    let errors = generation_query(items, output, "Mark", "[u8; 1]");
+    assert!(
+        errors.contains("19-0000") && errors.matches("error[").count() == 1,
+        "{errors}"
+    );
+}
+
+#[test]
+fn generation_lookup_inherent_constant() {
+    pending_extent(
+        r#"
+pub struct Wrapper<T> { value: T }
+pub trait First { const N: usize }
+impl First for Wrapper<bool> { const N: usize = 1 }
+impl Wrapper<generated::Ready> { pub const N: usize = 2 }
+impl Mark for [u8; Wrapper<bool>::N] {}
+"#,
+        "pub type Ready = bool",
+    );
+
+    // A known mismatch in a sibling argument rules out the inherent impl.
+    let errors = generation_query(
+        r#"
+pub struct Pair<A, B> { x: A, y: B }
+pub trait First { const N: usize }
+impl First for Pair<bool, bool> { const N: usize = 1 }
+impl Pair<generated::Ready, u256> { pub const N: usize = 2 }
+impl Mark for [u8; Pair<bool, bool>::N] {}
+"#,
+        "pub type Ready = bool",
+        "Mark",
+        "[u8; 1]",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn generation_lookup_trait_constant() {
+    pending_extent(
+        r#"
+pub struct Wrapper<T> { value: T }
+pub mod hidden { pub trait First { const N: usize } }
+impl hidden::First for Wrapper<bool> { const N: usize = 1 }
+pub trait Second { const N: usize }
+impl Second for Wrapper<generated::Ready> { const N: usize = 2 }
+impl Mark for [u8; Wrapper<bool>::N] {}
+"#,
+        "pub type Ready = bool",
+    );
+}
+
+#[test]
+fn generation_lookup_method_import() {
+    pending_extent(
+        r#"
+use generated::Second
+pub mod hidden { pub trait First { const fn read(self) -> usize } }
+impl hidden::First for Target { const fn read(self) -> usize { 1 } }
+const fn length() -> usize { Target {}.read() }
+impl Mark for [u8; length()] {}
+"#,
+        r#"
+pub trait Second { const fn read(self) -> usize }
+impl self::Second for ingot::Target { const fn read(self) -> usize { 2 } }
+"#,
+    );
+}
+
+#[test]
+fn generation_lookup_constant_import() {
+    pending_extent(
+        r#"
+use generated::Second
+pub mod hidden { pub trait First { const N: usize } }
+impl hidden::First for Target { const N: usize = 1 }
+impl Mark for [u8; Target::N] {}
+"#,
+        r#"
+pub trait Second { const N: usize }
+impl self::Second for ingot::Target { const N: usize = 2 }
+"#,
+    );
+}
+
+#[test]
+fn generation_lookup_or_pattern() {
+    pending_extent(
+        r#"
+use generated::*
+const fn length() -> usize {
+    let (YES | false, _) = (true, false)
+    1
+}
+impl Mark for [u8; length()] {}
+"#,
+        "pub const YES: bool = true",
+    );
+}
+
+#[test]
+fn generation_lookup_failed_bound() {
+    let errors = generation_query(
+        r#"
+pub trait Missing {}
+pub struct Wrap<T> { value: T }
+impl<T: Missing> Mark for Wrap<T> where T: generated::Gate {}
+"#,
+        "pub trait Gate {}",
+        "Mark",
+        "Wrap<Target>",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn generation_lookup_default() {
+    let errors = generation_query(
+        r#"
+pub trait Typed<A = bool> {}
+impl generated::Unknown for Target {}
+"#,
+        "pub trait Unknown {}",
+        "Typed<u256>",
+        "Target",
+    );
+    assert!(errors.is_empty(), "{errors}");
+
+    let errors = generation_query(
+        r#"
+pub trait Typed<A = generated::Ready> {}
+impl generated::Unknown for Target {}
+"#,
+        "pub trait Unknown {}
+ pub type Ready = u256",
+        "Typed<u256>",
+        "Target",
+    );
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn generation_lookup_variant() {
+    let errors = generation_query(
+        r#"
+pub enum E { A }
+pub trait First { const fn choose(self, _ x: E) -> usize }
+impl First for Target { const fn choose(self, _ x: E) -> usize { 1 } }
+impl generated::Other for Target { const fn choose(self, _ x: bool) -> usize { 2 } }
+const fn length() -> usize { Target {}.choose(E::A) }
+impl Mark for [u8; length()] {}
+"#,
+        "pub trait Other { const fn choose(self, _ x: bool) -> usize }",
+        "Mark",
+        "[u8; 1]",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn generation_lookup_family_head() {
+    let errors = generation_query("", "pub trait Marker {}", "generated::Marker", "Target");
+    assert!(
+        errors.contains("19-0000") && errors.matches("error[").count() == 1,
+        "{errors}"
+    );
+}

@@ -5192,7 +5192,8 @@ impl<'db> TyChecker<'db> {
                         self.env.defer_for(reason);
                     }
                 }
-                PathResErrorKind::PendingDependency(module) => {
+                PathResErrorKind::PendingDependency(reason, None) => self.env.defer_for(reason),
+                PathResErrorKind::PendingDependency(_, Some(module)) => {
                     self.defer_path(err.failed_at, module)
                 }
                 PathResErrorKind::MethodSelection(MethodSelectionError::PendingDependency(

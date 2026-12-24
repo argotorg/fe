@@ -20,7 +20,9 @@ use super::{
     EarlyNameQueryId, ExpectedPathKind, NameDomain,
     diagnostics::PathResDiag,
     is_scope_nameable_by_plain_path, is_scope_visible_from,
-    method_selection::{MethodCandidate, MethodSelectionError, select_method_candidate},
+    method_selection::{
+        MethodCandidate, MethodSelectionError, pending_impl_may_apply, select_method_candidate,
+    },
     name_resolver::{NameRes, NameResBucket, NameResKind, NameResolutionError},
     resolve_query,
     traits_in_scope::{traits_available_for_selection, visible_candidates},
@@ -41,9 +43,8 @@ use crate::analysis::{
         normalize::{normalize_from_assumptions, normalize_ty},
         scratch::MaterializedCx,
         trait_def::{
-            AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId,
-            impls_for_ty_with_satisfied_constraints,
-            impls_for_ty_with_satisfied_constraints_reporting, resolve_trait_impl_instance,
+            AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId, associated_item_impls,
+            resolve_trait_impl_instance,
         },
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
@@ -51,7 +52,7 @@ use crate::analysis::{
             lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
         },
         trait_resolution::{
-            GoalSatisfiability, PredicateListId, Selection, TraitSolveCx,
+            GoalSatisfiability, PendingReason, PredicateListId, Selection, TraitSolveCx,
             assoc_type_implied_supertrait_bounds, constraint::collect_constraints,
             explicit_trait_ref_arg_count, is_goal_satisfiable,
         },
@@ -79,7 +80,7 @@ pub struct PathResError<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum PathResErrorKind<'db> {
-    PendingDependency(crate::hir_def::Mod<'db>),
+    PendingDependency(PendingReason, Option<crate::hir_def::Mod<'db>>),
     /// The name is not found.
     NotFound {
         parent: Option<PathRes<'db>>,
@@ -219,7 +220,7 @@ impl<'db> PathResError<'db> {
 
     pub fn print(&self) -> String {
         match &self.kind {
-            PathResErrorKind::PendingDependency(_) => "Pending dependency".to_string(),
+            PathResErrorKind::PendingDependency(..) => "Pending dependency".to_string(),
             PathResErrorKind::NotFound { .. } => "Not found".to_string(),
             PathResErrorKind::ParseError => "Parse error".to_string(),
             PathResErrorKind::InvalidGenericArg => "Invalid generic argument".to_string(),
@@ -344,7 +345,7 @@ impl<'db> PathResError<'db> {
         };
 
         let diag = match kind {
-            PathResErrorKind::PendingDependency(_) => return None,
+            PathResErrorKind::PendingDependency(..) => return None,
             PathResErrorKind::ParseError
             | PathResErrorKind::InvalidGenericArg
             | PathResErrorKind::InvalidFamilyArg => return None,
@@ -921,7 +922,10 @@ pub(crate) fn early_type_definition<'db>(
             && let Some(module) =
                 crate::core::meta_pending::pending_name(db, query_scope, ident, NameDomain::TYPE)
         {
-            return Err(PathResErrorKind::PendingDependency(module));
+            return Err(PathResErrorKind::PendingDependency(
+                PendingReason::GeneratedModule,
+                Some(module),
+            ));
         }
         let query = make_query(db, segment, query_scope);
         let Ok(resolved) = resolve_query(db, query).pick(NameDomain::TYPE) else {
@@ -1579,18 +1583,32 @@ pub(crate) fn resolve_valid_trait_path<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Option<Trait<'db>> {
-    match resolve_trait_path_head(
-        db,
-        path,
-        scope,
-        assumptions,
-        &mut |_, res, _| lowering_cx.record_const_resolution(db, res),
-        lowering_cx,
-        None,
-    ) {
-        Ok(TraitPathHead::Trait { trait_, .. }) => Some(trait_),
-        _ => None,
-    }
+    try_resolve_valid_trait_path(db, path, scope, assumptions, lowering_cx)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn try_resolve_valid_trait_path<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> PathResolutionResult<'db, Option<Trait<'db>>> {
+    Ok(
+        match resolve_trait_path_head(
+            db,
+            path,
+            scope,
+            assumptions,
+            &mut |_, res, _| lowering_cx.record_const_resolution(db, res),
+            lowering_cx,
+            None,
+        )? {
+            TraitPathHead::Trait { trait_, .. } => Some(trait_),
+            _ => None,
+        },
+    )
 }
 
 /// Resolves `path` written where a trait is expected.
@@ -1950,7 +1968,7 @@ fn trait_arg_path_error<'db>(
                 // Wrapping them in TraitGenericArgType here would discard
                 // the entire candidate before argument completion.
                 Err(PathResError {
-                    kind: PathResErrorKind::PendingDependency(_),
+                    kind: PathResErrorKind::PendingDependency(..),
                     ..
                 }) => None,
                 result if position == TypePosition::GenericArg => {
@@ -2197,7 +2215,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         && module.is_pending_mod(db)
     {
         return Err(PathResError::new(
-            PathResErrorKind::PendingDependency(module),
+            PathResErrorKind::PendingDependency(PendingReason::GeneratedModule, Some(module)),
             path,
         ));
     }
@@ -2251,7 +2269,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                 lowering_cx,
             )
             .map_err(|inner| match inner.kind {
-                PathResErrorKind::PendingDependency(_) => inner,
+                PathResErrorKind::PendingDependency(..) => inner,
                 _ => PathResError {
                     kind: PathResErrorKind::QualifiedTypeType(Box::new(Err(inner))),
                     failed_at: path,
@@ -2277,7 +2295,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                 let trait_path = trait_.path(db).to_opt().unwrap_or(path);
                 let err = match err {
                     TraitRefLowerError::PathResError(e)
-                        if matches!(e.kind, PathResErrorKind::PendingDependency(_)) =>
+                        if matches!(e.kind, PathResErrorKind::PendingDependency(..)) =>
                     {
                         e
                     }
@@ -2460,7 +2478,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             crate::core::meta_pending::pending_name(db, query_scope, ident, domain)
     {
         return Err(PathResError::new(
-            PathResErrorKind::PendingDependency(module),
+            PathResErrorKind::PendingDependency(PendingReason::GeneratedModule, Some(module)),
             path,
         ));
     }
@@ -2672,7 +2690,9 @@ fn resolve_type_member<'db>(
         // Conflicting inherent impls are rejected at their definition,
         // so resolve to the first applicable impl here.
         if let Some(impl_) =
-            select_inherent_const_candidate(db, lookup_ty, ident, scope, assumptions)
+            select_inherent_const_candidate(db, lookup_ty, ident, scope, assumptions).map_err(
+                |reason| PathResError::new(PathResErrorKind::PendingDependency(reason, None), path),
+            )?
         {
             *decided_by_value = true;
             reject_generic_args(db, path)?;
@@ -2682,6 +2702,12 @@ fn resolve_type_member<'db>(
         // Probe impls across both the call-site scope and the receiver type's ingot so
         // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
         match select_assoc_const_candidate(db, lookup_ty, ident, scope, assumptions) {
+            AssocConstSelection::Pending(reason) => {
+                return Err(PathResError::new(
+                    PathResErrorKind::PendingDependency(reason, None),
+                    path,
+                ));
+            }
             AssocConstSelection::Found(inst) => {
                 *decided_by_value = true;
                 reject_generic_args(db, path)?;
@@ -2787,6 +2813,12 @@ fn resolve_type_member<'db>(
         || impl_lookup_blocked.set(true),
     ) {
         Ok(assoc_tys) => assoc_tys,
+        Err(FindAssociatedTypeError::Pending(reason)) => {
+            return Err(PathResError::new(
+                PathResErrorKind::PendingDependency(reason, None),
+                path,
+            ));
+        }
         Err(FindAssociatedTypeError::InfiniteBoundRecursion) => {
             return Err(PathResError::new(
                 PathResErrorKind::InfiniteBoundRecursion {
@@ -2951,6 +2983,7 @@ fn resolve_type_member<'db>(
 }
 
 enum AssocConstSelection<'db> {
+    Pending(PendingReason),
     Found(TraitInstId<'db>),
     Ambiguous(ThinVec<TraitInstId<'db>>),
     NotFound,
@@ -2958,31 +2991,38 @@ enum AssocConstSelection<'db> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FindAssociatedTypeError {
+    Pending(PendingReason),
     InfiniteBoundRecursion,
 }
+
+type ImplConstMap<'db> = FxHashMap<(Option<TyBase<'db>>, IdentId<'db>), Vec<Impl<'db>>>;
 
 /// Maps `(impl target base type, const name)` to the inherent impls of this
 /// ingot that define an associated const with that name, so const path
 /// resolution doesn't have to scan every impl.
 #[salsa::tracked]
-pub(crate) fn ingot_impl_const_map<'db>(
+fn ingot_impl_const_map<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
-) -> FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> {
-    let mut map: FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> = FxHashMap::default();
+) -> ImplConstMap<'db> {
+    let mut map = ImplConstMap::default();
     for &impl_ in view.all_impls_at(db) {
         if impl_.hir_consts(db).is_empty() {
             continue;
         }
-        let Some(impl_ty) = impl_.admissible_inherent_impl_ty(db) else {
-            continue;
-        };
-        let TyData::TyBase(base) = impl_ty.base_ty(db).data(db) else {
-            continue;
+        // An unsettled alias can even hide the receiver's base. Keep
+        // these headers indexed by name until the receiver can be probed.
+        let base = match impl_.admissible_inherent_impl_ty(db) {
+            Some(ty) => match ty.base_ty(db).data(db) {
+                TyData::TyBase(base) => Some(*base),
+                _ => continue,
+            },
+            None if impl_.ty(db).has_pending(db) => None,
+            None => continue,
         };
         for c in impl_.hir_consts(db) {
             if let Some(name) = c.name.to_opt() {
-                map.entry((*base, name)).or_default().push(impl_);
+                map.entry((base, name)).or_default().push(impl_);
             }
         }
     }
@@ -3021,10 +3061,10 @@ fn select_inherent_const_candidate<'db>(
     name: IdentId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> Option<Impl<'db>> {
+) -> Result<Option<Impl<'db>>, PendingReason> {
     // Inherent impls can only be probed for concrete receiver types.
     let TyData::TyBase(receiver_base) = receiver_ty.base_ty(db).data(db) else {
-        return None;
+        return Ok(None);
     };
 
     // Search the call-site ingot, its resolved dependencies, and the receiver
@@ -3044,18 +3084,36 @@ fn select_inherent_const_candidate<'db>(
         search_views.insert(recv_view);
     }
 
+    for &view in &search_views {
+        if view.stage(db) == common::ingot::Stage::InterfaceInput
+            && let Some(pending) = ingot_impl_const_map(db, view).get(&(None, name))
+            && pending.iter().any(|&item| {
+                pending_impl_may_apply(
+                    db,
+                    Canonicalized::new(db, receiver_ty).canonical(),
+                    scope,
+                    assumptions,
+                    item.ty(db),
+                    item.into(),
+                )
+            })
+        {
+            return Err(PendingReason::AuthoredImpl);
+        }
+    }
+
     // Cheap name-indexed lookup first; the canonical receiver and solve
     // context are only built when there is at least one candidate.
     let candidates: Vec<(crate::hir_def::IngotView<'db>, &Vec<Impl<'db>>)> = search_views
         .into_iter()
         .filter_map(|view| {
             ingot_impl_const_map(db, view)
-                .get(&(*receiver_base, name))
+                .get(&(Some(*receiver_base), name))
                 .map(|impls| (view, impls))
         })
         .collect();
     if candidates.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let canonical_receiver = Canonicalized::new(db, receiver_ty).canonical();
@@ -3098,12 +3156,12 @@ fn select_inherent_const_candidate<'db>(
                 )
             });
             if satisfied {
-                return Some(impl_);
+                return Ok(Some(impl_));
             }
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// Definition-site conflict detection for inherent associated consts: finds the
@@ -3139,7 +3197,7 @@ pub(crate) fn earliest_conflicting_inherent_const_impl<'db>(
     // while preserving the stable order used for anchoring.
     let mut ordered: IndexSet<Impl<'db>> = IndexSet::default();
     for view in search_views {
-        if let Some(cands) = ingot_impl_const_map(db, view).get(&(*base, name)) {
+        if let Some(cands) = ingot_impl_const_map(db, view).get(&(Some(*base), name)) {
             ordered.extend(cands.iter().copied());
         }
     }
@@ -3403,13 +3461,23 @@ fn select_assoc_const_candidate<'db>(
     let mut matches: IndexSet<TraitInstId<'db>> = IndexSet::default();
     // Candidates whose trait arguments this receiver doesn't determine.
     let mut unresolved: IndexSet<TraitInstId<'db>> = IndexSet::default();
+    let mut pending = Vec::new();
     let mut enclosing: IndexSet<TraitInstId<'db>> = IndexSet::default();
     receiver.with_materialized(db, |cx| {
         let receiver_ty = cx.query();
         for view in search_views.into_iter().flatten() {
-            for candidate in
-                impls_for_ty_with_satisfied_constraints(db, view, receiver.canonical(), assumptions)
-            {
+            for candidate in associated_item_impls(
+                db,
+                view,
+                receiver.canonical(),
+                assumptions,
+                || {},
+                |def, reason| {
+                    if def.const_(db, name).is_some() {
+                        pending.push((def, reason));
+                    }
+                },
+            ) {
                 let declared = candidate.trait_(db);
                 if declared.def(db).const_(db, name).is_none() {
                     continue;
@@ -3434,14 +3502,18 @@ fn select_assoc_const_candidate<'db>(
         }
     });
 
-    let candidates = visible_trait_candidates(
+    let candidates = match visible_trait_candidates(
         db,
         scope,
         assumptions,
         &enclosing,
         matches.into_iter().collect(),
+        pending,
         |inst| *inst,
-    );
+    ) {
+        Ok(candidates) => candidates,
+        Err(reason) => return AssocConstSelection::Pending(reason),
+    };
     // A candidate whose trait arguments are unknown can't be selected.
     match candidates.first() {
         None => AssocConstSelection::NotFound,
@@ -3461,17 +3533,34 @@ fn visible_trait_candidates<'db, T>(
     assumptions: PredicateListId<'db>,
     enclosing: &IndexSet<TraitInstId<'db>>,
     candidates: Vec<T>,
+    pending: Vec<(Trait<'db>, PendingReason)>,
     inst: impl Fn(&T) -> TraitInstId<'db>,
-) -> Vec<T> {
-    visible_candidates(candidates, || {
-        let available =
-            traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db));
-        move |candidate: &T| {
-            let inst = inst(candidate);
-            enclosing.contains(&inst) || available.contains(&inst.def(db))
-        }
-    })
-    .unwrap_or_else(|all| all)
+) -> Result<Vec<T>, PendingReason> {
+    if candidates.is_empty() && pending.is_empty() {
+        return Ok(candidates);
+    }
+    let imports_pending = crate::core::meta_pending::pending_trait_import(db, scope).is_some();
+    if candidates.len() < 2 && pending.is_empty() && !imports_pending {
+        return Ok(candidates);
+    }
+    let available = traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db));
+    let visible = |candidate: &T| {
+        let inst = inst(candidate);
+        enclosing.contains(&inst) || available.contains(&inst.def(db))
+    };
+    let has_visible = candidates.iter().any(visible);
+    if !has_visible && !candidates.is_empty() && imports_pending {
+        return Err(PendingReason::GeneratedModule);
+    }
+    if let Some(reason) = pending
+        .into_iter()
+        .filter(|(def, _)| !has_visible || available.contains(def) || imports_pending)
+        .map(|(_, reason)| reason)
+        .max()
+    {
+        return Err(reason);
+    }
+    Ok(visible_candidates(candidates, || visible).unwrap_or_else(|all| all))
 }
 
 /// Whether `implementor` is the trait impl that `scope` is in. Its items are
@@ -3597,6 +3686,7 @@ fn find_associated_type_in_mode<'db>(
 
     let scope_view = scope.ingot_view(db);
     let mut candidates = SmallVec::new();
+    let mut pending = Vec::new();
     let mut enclosing: IndexSet<TraitInstId<'db>> = IndexSet::default();
 
     if let TyData::TyParam(param) = original_ty.data(db) {
@@ -3681,12 +3771,17 @@ fn find_associated_type_in_mode<'db>(
         // traits on external types and external traits on local types are both visible.
         if search_impls {
             for view in search_views.into_iter().flatten() {
-                for impl_ in impls_for_ty_with_satisfied_constraints_reporting(
+                for impl_ in associated_item_impls(
                     db,
                     view,
                     canonical_ty,
                     assumptions,
                     &report_blocked,
+                    |def, reason| {
+                        if def.assoc_ty(db, name).is_some() {
+                            pending.push((def, reason));
+                        }
+                    },
                 ) {
                     let impl_ = match const_bodies {
                         ConstBodyLowering::Eager => {
@@ -3836,8 +3931,10 @@ fn find_associated_type_in_mode<'db>(
             assumptions,
             &enclosing,
             candidates.into_vec(),
+            pending,
             |(inst, _)| *inst,
         )
+        .map_err(FindAssociatedTypeError::Pending)?
         .into();
     }
 
