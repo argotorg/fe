@@ -477,8 +477,9 @@ fn is_query_satisfiable_cycle_fn<'db>(
     }
 }
 
+type ProjectionResult<'db> = (Solution<ProjectionStep<'db>>, ProofEvidence<'db>);
+
 #[salsa::tracked(
-    returns(copy),
     cycle_initial = normalize_projection_step_cycle_initial,
     cycle_fn = normalize_projection_step_cycle_fn
 )]
@@ -486,25 +487,36 @@ fn normalize_projection_step_query<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
+    trace: bool,
+) -> ProjectionResult<'db> {
+    let mut proof = ProofEvidence::default();
     if let Some(reason) = super::visitor::pending_reason(db, query.value().trait_ref) {
-        return Solution {
-            value: ProjectionStep::Resolved {
-                ty: TyId::invalid(
-                    db,
-                    super::ty_def::InvalidCause::PendingDependency(reason, None),
-                ),
-                origin: None,
+        return (
+            Solution {
+                value: ProjectionStep::Resolved {
+                    ty: TyId::invalid(
+                        db,
+                        super::ty_def::InvalidCause::PendingDependency(reason, None),
+                    ),
+                    origin: None,
+                },
             },
-        };
+            proof,
+        );
     }
     if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
-        return Solution {
-            value: ProjectionStep::Unresolved,
-        };
+        return (
+            Solution {
+                value: ProjectionStep::Unresolved,
+            },
+            proof,
+        );
     }
 
-    solve_normalize(db, origin_view, query)
+    (
+        solve_normalize(db, origin_view, query, trace.then_some(&mut proof)),
+        proof,
+    )
 }
 
 fn normalize_projection_step_cycle_initial<'db>(
@@ -512,30 +524,33 @@ fn normalize_projection_step_cycle_initial<'db>(
     _: salsa::Id,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
-    Solution {
-        value: ProjectionStep::Unresolved,
-    }
+    _trace: bool,
+) -> ProjectionResult<'db> {
+    (
+        Solution {
+            value: ProjectionStep::Unresolved,
+        },
+        ProofEvidence::default(),
+    )
 }
 
 fn normalize_projection_step_cycle_fn<'db>(
     db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &Solution<ProjectionStep<'db>>,
-    value: Solution<ProjectionStep<'db>>,
+    last: &ProjectionResult<'db>,
+    value: ProjectionResult<'db>,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
-    if matches!(last.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
-        return *last;
+    _trace: bool,
+) -> ProjectionResult<'db> {
+    if matches!(last.0.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+        return last.clone();
     }
-    if matches!(value.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+    if matches!(value.0.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
         return value;
     }
-    if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
-        Solution {
-            value: ProjectionStep::Unresolved,
-        }
+    if cycle.iteration() >= 8 && matches!(last.0.value, ProjectionStep::Unresolved) {
+        last.clone()
     } else {
         value
     }
@@ -547,6 +562,7 @@ pub(crate) fn normalize_projection_step<'db>(
     assoc: &AssocTy<'db>,
     scope: ScopeId<'db>,
     resolve_impls: bool,
+    proof: Option<&mut ProofEvidence<'db>>,
 ) -> ProjectionStep<'db> {
     let assumptions = if resolve_impls {
         solve_cx.assumptions().extend_all_bounds(db)
@@ -562,10 +578,17 @@ pub(crate) fn normalize_projection_step<'db>(
         resolve_impls,
     };
     let canonicalized = Canonicalized::new(db, query);
-    let sol =
-        normalize_projection_step_query(db, solve_cx.origin_view(), canonicalized.canonical());
+    let (sol, evidence) = normalize_projection_step_query(
+        db,
+        solve_cx.origin_view(),
+        canonicalized.canonical(),
+        proof.is_some(),
+    );
+    if let Some(proof) = proof {
+        proof.witnesses.extend(&evidence.witnesses);
+    }
     let mut table = UnificationTable::new(db);
-    canonicalized.extract_solution(&mut table, sol)
+    canonicalized.extract_solution(&mut table, *sol)
 }
 
 #[salsa::tracked(

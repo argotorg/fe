@@ -1980,6 +1980,10 @@ fn trait_arg_path_error<'db>(
                         position,
                         lowering_cx,
                     ) {
+                        Err(PathResError {
+                            kind: PathResErrorKind::PendingDependency(..),
+                            ..
+                        }) => None,
                         Ok(ty) if ty.is_const_ty(db) => None,
                         Ok(_) => Some((nth, result)),
                         // Why it names nothing as an argument, which may be a
@@ -3466,6 +3470,13 @@ fn select_assoc_const_candidate<'db>(
     receiver.with_materialized(db, |cx| {
         let receiver_ty = cx.query();
         for view in search_views.into_iter().flatten() {
+            if pending_associated_item(db, view, receiver.canonical(), scope, assumptions, |item| {
+                item.hir_consts(db)
+                    .iter()
+                    .any(|decl| decl.name.to_opt() == Some(name))
+            }) {
+                pending.push((None, PendingReason::PendingTraitPath));
+            }
             for candidate in associated_item_impls(
                 db,
                 view,
@@ -3474,7 +3485,7 @@ fn select_assoc_const_candidate<'db>(
                 || {},
                 |def, reason| {
                     if def.const_(db, name).is_some() {
-                        pending.push((def, reason));
+                        pending.push((Some(def), reason));
                     }
                 },
             ) {
@@ -3524,6 +3535,33 @@ fn select_assoc_const_candidate<'db>(
     }
 }
 
+/// An unresolved trait has no definition for visibility filtering yet.
+/// Its written items still participate in unqualified lookup.
+fn pending_associated_item<'db>(
+    db: &'db dyn HirAnalysisDb,
+    view: crate::hir_def::IngotView<'db>,
+    receiver: crate::analysis::ty::canonical::Canonical<TyId<'db>>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    declares: impl Fn(ImplTrait<'db>) -> bool,
+) -> bool {
+    view.stage(db) == common::ingot::Stage::InterfaceInput
+        && crate::analysis::ty::trait_def::ingot_trait_env(db, view)
+            .pending_trait_impls
+            .iter()
+            .any(|&item| {
+                declares(item)
+                    && pending_impl_may_apply(
+                        db,
+                        receiver,
+                        scope,
+                        assumptions,
+                        item.ty(db),
+                        item.into(),
+                    )
+            })
+}
+
 /// The candidates a `Type::Item` path in `scope` chooses among (see
 /// [`visible_candidates`]): among several, those of a trait in scope or of the
 /// impl `scope` is in, or all of them if there are none.
@@ -3533,12 +3571,9 @@ fn visible_trait_candidates<'db, T>(
     assumptions: PredicateListId<'db>,
     enclosing: &IndexSet<TraitInstId<'db>>,
     candidates: Vec<T>,
-    pending: Vec<(Trait<'db>, PendingReason)>,
+    pending: Vec<(Option<Trait<'db>>, PendingReason)>,
     inst: impl Fn(&T) -> TraitInstId<'db>,
 ) -> Result<Vec<T>, PendingReason> {
-    if candidates.is_empty() && pending.is_empty() {
-        return Ok(candidates);
-    }
     let imports_pending = crate::core::meta_pending::pending_trait_import(db, scope).is_some();
     if candidates.len() < 2 && pending.is_empty() && !imports_pending {
         return Ok(candidates);
@@ -3549,12 +3584,14 @@ fn visible_trait_candidates<'db, T>(
         enclosing.contains(&inst) || available.contains(&inst.def(db))
     };
     let has_visible = candidates.iter().any(visible);
-    if !has_visible && !candidates.is_empty() && imports_pending {
+    if !has_visible && imports_pending {
         return Err(PendingReason::GeneratedModule);
     }
     if let Some(reason) = pending
         .into_iter()
-        .filter(|(def, _)| !has_visible || available.contains(def) || imports_pending)
+        .filter(|(def, _)| {
+            !has_visible || def.is_some_and(|def| available.contains(&def)) || imports_pending
+        })
         .map(|(_, reason)| reason)
         .max()
     {
@@ -3771,6 +3808,13 @@ fn find_associated_type_in_mode<'db>(
         // traits on external types and external traits on local types are both visible.
         if search_impls {
             for view in search_views.into_iter().flatten() {
+                if pending_associated_item(db, view, canonical_ty, scope, assumptions, |item| {
+                    item.types(db)
+                        .iter()
+                        .any(|decl| decl.name.to_opt() == Some(name))
+                }) {
+                    pending.push((None, PendingReason::PendingTraitPath));
+                }
                 for impl_ in associated_item_impls(
                     db,
                     view,
@@ -3779,7 +3823,7 @@ fn find_associated_type_in_mode<'db>(
                     &report_blocked,
                     |def, reason| {
                         if def.assoc_ty(db, name).is_some() {
-                            pending.push((def, reason));
+                            pending.push((Some(def), reason));
                         }
                     },
                 ) {

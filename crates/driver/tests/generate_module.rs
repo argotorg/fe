@@ -3375,7 +3375,15 @@ impl<T: HasAssoc> Check for AssocWrap<T> with (AssocCheckDerive)
         db.format_complete_diagnostics(&gen_diags7)
     );
 
-    // 8. Cross-ingot impl + `impl_ingots` persistence on frozen module plan.
+    check_cross_ingot_witness("Holder<DepYes>");
+}
+
+#[test]
+fn generation_dependency_projection_witness() {
+    check_cross_ingot_witness("<Holder<DepYes> as Pick>::Out");
+}
+
+fn check_cross_ingot_witness(subject: &str) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dep_dir = tmp.path().join("dep_impl");
     let app_dir = tmp.path().join("app_probe");
@@ -3410,11 +3418,14 @@ use dep_impl::{DepYes, Mark}
 pub trait Outer {}
 pub struct Holder<T> { pub value: T }
 impl<T: Mark> Outer for Holder<T> {}
+pub trait Pick { type Out }
+impl<T: Mark> Pick for Holder<T> { type Out = bool }
+impl Outer for bool {}
 
 pub struct CrossProbeGen {}
 impl Generate for CrossProbeGen {
     fn generate() -> Code<Item> uses (Reflect) {
-        if implements<trait Outer>(Holder<DepYes>) {
+        if implements<trait Outer>(SUBJECT) {
             quote { pub const FOUND: bool = true }
         } else {
             quote { pub const FOUND: bool = false }
@@ -3424,7 +3435,8 @@ impl Generate for CrossProbeGen {
 
 pub mod cross_probe with (CrossProbeGen)
 static_assert(cross_probe::FOUND)
-"#,
+"#
+        .replace("SUBJECT", subject),
     )
     .unwrap();
     let dep_url = Url::from_directory_path(&dep_dir).unwrap();
@@ -5725,5 +5737,168 @@ fn generation_lookup_family_head() {
     assert!(
         errors.contains("19-0000") && errors.matches("error[").count() == 1,
         "{errors}"
+    );
+}
+
+fn assert_pending_query(items: &str, output: &str, goal: &str, subject: &str) {
+    let errors = generation_query(items, output, goal, subject);
+    assert!(
+        errors.contains("19-0000") && errors.matches("error[").count() == 1,
+        "{errors}"
+    );
+}
+
+#[test]
+fn generation_dependency_projection_bound() {
+    assert_pending_query(
+        "pub struct W<T> { x: T }
+pub trait Pick { type Out }
+impl<T: generated::Gate> Pick for W<T> { type Out = bool }
+impl Mark for bool {}",
+        "pub trait Gate {}",
+        "Mark",
+        "W<Target>::Out",
+    );
+}
+
+#[test]
+fn generation_dependency_projection_header() {
+    assert_pending_query(
+        "impl generated::Pick for Target { type Out = bool }
+impl Mark for Target::Out {}",
+        "pub trait Pick { type Out }",
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn generation_dependency_projection_import() {
+    assert_pending_query(
+        "use generated::Second
+impl Mark for Target::Out {}",
+        "pub trait Second { type Out }
+impl self::Second for ingot::Target { type Out = bool }",
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn generation_dependency_method_import() {
+    pending_extent(
+        "use generated::Second
+const fn length() -> usize { Target {}.read() }
+impl Mark for [u8; length()] {}",
+        "pub trait Second { const fn read(self) -> usize }
+impl self::Second for ingot::Target { const fn read(self) -> usize { 1 } }",
+    );
+}
+
+#[test]
+fn generation_dependency_const_argument() {
+    assert_pending_query(
+        "pub trait SizedN<const N: usize> {}
+pub struct W<T> { x: T }
+impl W<generated::Ready> { pub const N: usize = 1 }
+impl SizedN<W<bool>::N> for Target {}",
+        "pub type Ready = bool",
+        "SizedN<1>",
+        "Target",
+    );
+}
+
+#[test]
+fn generation_dependency_operator() {
+    let errors = pending_lexical_errors(
+        "let x = Flip {}\nlet _ = !x",
+        "use generated::VALUE
+struct Flip {}
+impl core::ops::Not for Flip { const fn not(own self) -> Flip { self } }",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn generation_dependency_partial_header() {
+    let errors = generation_query(
+        "pub trait Missing {}
+pub struct Pair<A, B> { x: A, y: B }
+impl<T: Missing> Mark for Pair<T, generated::Ready> {}",
+        "pub type Ready = bool",
+        "Mark",
+        "Pair<Target, bool>",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn generation_dependency_bound_order() {
+    for bounds in ["Missing + Gate", "Gate + Missing"] {
+        let errors = generation_query(
+            &format!(
+                "pub trait Missing {{}}
+pub trait Gate {{}}
+impl Gate for generated::Ready {{}}
+pub struct Wrap<T> {{ x: T }}
+impl<T: {bounds}> Mark for Wrap<T> {{}}"
+            ),
+            "pub type Ready = Target",
+            "Mark",
+            "Wrap<Target>",
+        );
+        assert!(errors.is_empty(), "{bounds}: {errors}");
+    }
+}
+
+#[test]
+fn generation_dependency_alias() {
+    let errors = generation_query(
+        "pub struct Pair<A, B> { x: A, y: B }
+pub type Alias<T> = Pair<T, u256>
+impl Mark for Alias<generated::Ready> {}",
+        "pub type Ready = bool",
+        "Mark",
+        "Pair<bool, bool>",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn generation_dependency_unresolved_header_failed_bound() {
+    let errors = generation_query(
+        "pub trait Missing {}
+pub struct Wrap<T> { x: T }
+impl<T: Missing> generated::Other for Wrap<T> {}",
+        "pub trait Other {}",
+        "Mark",
+        "Wrap<Target>",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn generation_dependency_multiple_hidden_methods() {
+    pending_extent(
+        "use generated::Third
+pub mod hidden {
+    pub trait First { const fn read(self) -> usize }
+    pub trait Second { const fn read(self) -> usize }
+}
+impl hidden::First for Target { const fn read(self) -> usize { 2 } }
+impl hidden::Second for Target { const fn read(self) -> usize { 3 } }
+const fn length() -> usize { Target {}.read() }
+impl Mark for [u8; length()] {}",
+        "pub trait Third { const fn read(self) -> usize }
+impl self::Third for ingot::Target { const fn read(self) -> usize { 1 } }",
+    );
+}
+
+#[test]
+fn generation_dependency_constant_header() {
+    pending_extent(
+        "impl generated::Size for Target { const N: usize = 1 }
+impl Mark for [u8; Target::N] {}",
+        "pub trait Size { const N: usize }",
     );
 }

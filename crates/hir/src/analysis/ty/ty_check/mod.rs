@@ -5138,12 +5138,17 @@ impl<'db> TyChecker<'db> {
                     })
                 });
             }
-            if segment != path
-                && let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = reso
+            if let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = reso
                 && scope.ingot_view(db).stage(db) == common::ingot::Stage::InterfaceInput
             {
-                // A method or associated item can erase its receiver.
-                let receiver = normalize_ty(db, *ty, scope, assumptions);
+                // Remember pending arguments before written-argument diagnostics
+                // can discard the resolution. Only receivers need normalization
+                // here, since a method or associated item can erase them.
+                let receiver = if segment == path {
+                    *ty
+                } else {
+                    normalize_ty(db, *ty, scope, assumptions)
+                };
                 if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, receiver) {
                     self.env.defer_for(reason);
                 }

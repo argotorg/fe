@@ -675,6 +675,7 @@ pub(crate) fn associated_item_impls<'db>(
         ImplHeader::Item(None),
         report_blocked,
         |table, inst, mut pending| {
+            pending = pending.max(inst.pending_dependency(db));
             for &constraint in inst.constraints(db).list(db) {
                 match is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)) {
                     GoalSatisfiability::Satisfied(_) => {}

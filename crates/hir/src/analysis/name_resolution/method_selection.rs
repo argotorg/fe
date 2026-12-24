@@ -742,15 +742,15 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let checked = self.prune_inapplicable_trait_checks(checked);
         // Visibility precedes signature matching. Even an incompatible
         // override can remove the sole provider's exemption from imports.
-        if let [only] = checked.as_slice() {
-            let pending = if self.candidates.pending_trait_paths.is_empty() {
+        if self.filter == TraitFilter::Any {
+            let pending = if checked.len() == 1 && !self.candidates.pending_trait_paths.is_empty() {
+                Some(PendingReason::PendingTraitPath)
+            } else {
                 crate::core::meta_pending::pending_trait_import(self.db, self.scope)
                     .map(|_| PendingReason::GeneratedModule)
-            } else {
-                Some(PendingReason::PendingTraitPath)
             };
             if let Some(reason) = pending
-                && !self.trait_visible()(only)
+                && !checked.iter().any(self.trait_visible())
             {
                 return Err(MethodSelectionError::PendingDependency(reason));
             }

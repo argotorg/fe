@@ -684,6 +684,9 @@ pub enum SExpr<'db> {
 /// Compile-time type construction operation evaluated under `EvalProfile::PureType`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TypeConstructOp<'db> {
+    /// Resolve a type value's projections when the expression is evaluated,
+    /// so the evaluation retains the implementations used by normalization.
+    Normalize(TyId<'db>),
     /// Apply a constructor or alias template to type and/or const arguments.
     Apply {
         base: crate::analysis::ty::ty_check::TypeConstructor<'db>,

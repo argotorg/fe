@@ -1858,6 +1858,23 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         panic!("const ref should resolve to a semantic instance: {const_ref:?}");
     }
 
+    fn lower_type_value(&self, ty: TyId<'db>) -> SExpr<'db> {
+        if ty.has_projection(self.db) {
+            SExpr::ConstructType {
+                op: crate::analysis::semantic::TypeConstructOp::Normalize(ty),
+                args: Box::new([]),
+            }
+        } else {
+            SExpr::Const(SConst::from_trusted_source(
+                self.db,
+                crate::analysis::semantic::type_const(
+                    self.db,
+                    self.instance.normalized_ty(self.db, ty),
+                ),
+            ))
+        }
+    }
+
     fn lower_type_construct(
         &mut self,
         expr: ExprId,
@@ -1866,7 +1883,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         ty: TyId<'db>,
         lowering: crate::analysis::ty::ty_check::TypeConstructLowering<'db>,
     ) -> SValueId {
-        use crate::analysis::semantic::{TypeConstructOp, type_const};
+        use crate::analysis::semantic::TypeConstructOp;
         use crate::analysis::ty::ty_check::{TypeConstructArg, TypeConstructLowering};
 
         let lower_arg = |this: &mut Self, arg: TypeConstructArg<'db>| -> SOperand {
@@ -1892,14 +1909,10 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                             SExpr::Const(SConst::from_trusted_source(this.db, value)),
                         )
                     } else {
-                        let arg_ty = this.instance.normalized_ty(this.db, arg_ty);
                         this.emit_expr_with_origin(
                             origin,
                             TyId::type_of_kind(this.db, arg_ty.kind(this.db).clone()),
-                            SExpr::Const(SConst::from_trusted_source(
-                                this.db,
-                                type_const(this.db, arg_ty),
-                            )),
+                            this.lower_type_value(arg_ty),
                         )
                     }
                 }
@@ -2032,17 +2045,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     )
                 }
             }
-            Some(ValuePathRef::TypeValue(ty)) => {
-                let ty = self.instance.normalized_ty(self.db, ty);
-                self.emit_expr_with_origin(
-                    SemOrigin::Expr(expr),
-                    self.expr_ty(expr),
-                    SExpr::Const(SConst::from_trusted_source(
-                        self.db,
-                        crate::analysis::semantic::type_const(self.db, ty),
-                    )),
-                )
-            }
+            Some(ValuePathRef::TypeValue(ty)) => self.emit_expr_with_origin(
+                SemOrigin::Expr(expr),
+                self.expr_ty(expr),
+                self.lower_type_value(ty),
+            ),
             Some(ValuePathRef::FunctionItem) => {
                 let ty = self.expr_ty(expr);
                 debug_assert!(

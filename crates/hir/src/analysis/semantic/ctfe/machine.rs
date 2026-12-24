@@ -210,6 +210,9 @@ impl<'db> CtfeError<'db> {
         cause: InvalidCause<'db>,
     ) -> Self {
         match cause {
+            InvalidCause::ConstEvalRecursiveConst { .. }
+            | InvalidCause::AliasCycle(_)
+            | InvalidCause::TypeLoweringCycle => Self::RecursiveConst { origin },
             InvalidCause::PendingDependency(reason, _) => Self::PendingDependency {
                 origin,
                 message: reason.message().into(),
@@ -3736,14 +3739,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let ty = self.normalize_reflected_input(ty, scope, assumptions, origin)?;
         if ty.has_invalid(self.db) {
             if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
-                if matches!(
-                    cause,
-                    InvalidCause::ConstEvalRecursiveConst { .. }
-                        | InvalidCause::AliasCycle(_)
-                        | InvalidCause::TypeLoweringCycle
-                ) {
-                    return Err(CtfeError::RecursiveConst { origin }.into());
-                }
                 return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
             }
             return Err(CtfeError::InvalidOperation {
@@ -6222,7 +6217,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         scope: crate::hir_def::scope_graph::ScopeId<'db>,
         assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
         origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, TyId<'db>> {
+    ) -> Result<TyId<'db>, CtfeError<'db>> {
         let (ty, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
             self.db,
             ty,
@@ -6617,7 +6612,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         &mut self,
         field: &crate::core::meta::FieldHandle<'db>,
         origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, TyId<'db>> {
+    ) -> Result<TyId<'db>, CtfeError<'db>> {
         use crate::core::meta::FieldOwner;
         let db = self.db;
         let (owner, variant) = match &field.owner {
@@ -7668,7 +7663,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn eval_construct_type(
-        &self,
+        &mut self,
         instance: SemanticInstance<'db>,
         expected_ty: TyId<'db>,
         op: crate::analysis::semantic::TypeConstructOp<'db>,
@@ -7679,6 +7674,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use crate::analysis::ty::ty_def::{Kind, PrimTy, TyBase, TyData};
 
         let ty = match op {
+            TypeConstructOp::Normalize(ty) => {
+                let ty = self.normalize_reflected_input(
+                    ty,
+                    instance.key(self.db).owner(self.db).scope(),
+                    instance.assumptions(self.db),
+                    origin,
+                )?;
+                if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
+                    return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                }
+                ty
+            }
             TypeConstructOp::Apply { base } => {
                 use crate::analysis::ty::ty_check::{
                     TypeConstructor, instantiate_constructed_alias,

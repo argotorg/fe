@@ -367,6 +367,7 @@ impl<'a, 'db> DefaultApplication<'a, 'db> {
             || matches!(
                 owner,
                 GenericParamOwner::Trait(_)
+                    | GenericParamOwner::TypeAlias(_)
                     | GenericParamOwner::Struct(_)
                     | GenericParamOwner::Enum(_)
             )

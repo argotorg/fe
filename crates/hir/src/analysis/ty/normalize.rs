@@ -829,6 +829,7 @@ impl<'db> TypeNormalizer<'db> {
                             &folded_assoc,
                             self.scope,
                             self.resolve_impls,
+                            self.proof.as_mut(),
                         ) {
                             ProjectionStep::Limit => None,
                             ProjectionStep::Unresolved => Some(folded_ty),
@@ -836,9 +837,6 @@ impl<'db> TypeNormalizer<'db> {
                                 ty: replacement,
                                 origin,
                             } => {
-                                if let (Some(item), Some(proof)) = (origin, &mut self.proof) {
-                                    proof.witnesses.push(item);
-                                }
                                 if let Some(impl_) = origin
                                     && self.mark_divergent
                                     && impl_assoc_ty_diverges(db, impl_, assoc.name)
