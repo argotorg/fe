@@ -2830,13 +2830,112 @@ pub(crate) fn const_body_resolution_reenters<'db>(
     start_expected: TyId<'db>,
     start_capture: &ConstCaptureEnv<'db>,
 ) -> bool {
+    let owner = BodyOwner::AnonConstBody {
+        body: start_body,
+        expected: start_expected,
+    };
+    walk_const_body_refs(
+        db,
+        vec![(owner, start_capture.clone(), 0)],
+        Some(start_body),
+        None,
+    )
+}
+
+type ConstWork<'db> = Vec<(BodyOwner<'db>, ConstCaptureEnv<'db>, usize)>;
+
+/// Follow the same selected definitions for cycle detection and for
+/// reflection evidence, including references through named constants.
+fn walk_const_body_refs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut frontier: ConstWork<'db>,
+    cycle_root: Option<Body<'db>>,
+    mut trace: Option<&mut super::normalize::NormalizationTrace<'db>>,
+) -> bool {
     use crate::analysis::ty::ty_check::ConstRef;
 
     let mut visited = FxHashSet::default();
-    visited.insert(start_body);
-    let mut frontier = vec![(start_body, start_expected, start_capture.clone())];
-    while let Some((body, expected, capture)) = frontier.pop() {
-        let typed_body = &infer_body(db, BodyOwner::AnonConstBody { body, expected }).1;
+    let mut visited_bodies = FxHashSet::default();
+    while let Some((owner, capture, depth)) = frontier.pop() {
+        let Some(body) = owner.body(db) else { continue };
+        if let Some(trace) = trace.as_deref_mut() {
+            // Different captures can select different impls, even on a recursive edge.
+            if !visited.insert((owner, capture.clone())) {
+                continue;
+            }
+            if depth > super::normalize::PROJECTION_DEPTH_LIMIT || trace.incomplete {
+                trace.incomplete = true;
+                return false;
+            }
+        } else if !visited_bodies.insert(body) {
+            continue;
+        }
+        let typed_body = &infer_body(db, owner).1;
+        if let Some(trace) = trace.as_deref_mut() {
+            let cx = TraitSolveCx::new(db, body.scope()).with_assumptions(typed_body.assumptions());
+            let mut inputs = crate::core::meta_pending::BodyTypeInputs::new(db, owner, body);
+            for (id, expr) in body.exprs(db).iter() {
+                trace.const_work += 1 + inputs.record(db, expr);
+                if trace.const_work > super::normalize::PROJECTION_WORK_LIMIT {
+                    trace.incomplete = true;
+                    return false;
+                }
+                let Some(call) = typed_body.callable_expr(id) else {
+                    continue;
+                };
+                let call = capture.specialize(db, call.clone());
+                let CallableDef::Func(mut func) = call.callable_def() else {
+                    continue;
+                };
+                let mut args = call.generic_args().to_vec();
+                if let Some(goal) = call.trait_inst()
+                    && let Some(method) = call.selected_method(db, cx)
+                {
+                    if let super::trait_def::ImplementorOrigin::Hir(selected) = method.origin(db) {
+                        trace
+                            .witnesses
+                            .push(super::normalize::NormalizationWitness {
+                                solve_cx: cx,
+                                goal,
+                                selected,
+                            });
+                    }
+                    if let Some(selected) = method.body() {
+                        let Ok(subst) = method.complete_body_args(db, &args) else {
+                            trace.incomplete = true;
+                            return false;
+                        };
+                        func = selected;
+                        args = subst.into_values();
+                    }
+                }
+                let callee = BodyOwner::func_at(db, func, call.mode());
+                if callee.body(db).is_none() {
+                    continue;
+                }
+                let subst = GenericSubst::for_body_owner(db, callee, args);
+                let env = subst
+                    .mapping(db)
+                    .as_ref()
+                    .map_or(ConstCaptureEnv::Empty, |map| {
+                        ConstCaptureEnv::from_subst(db, map.clone())
+                    });
+                frontier.push((callee, env, depth + 1));
+            }
+            for input in inputs.deferred(db, body, typed_body.assumptions()) {
+                let input = capture.specialize(db, input);
+                collect_type_constants(db, input, trace, &mut frontier, depth + 1);
+                if input.has_projection(db) {
+                    super::normalize::normalize_with_trace(
+                        db,
+                        input,
+                        body.scope(),
+                        capture.specialize_assumptions(db, typed_body.assumptions()),
+                        trace,
+                    );
+                }
+            }
+        }
         for cref in typed_body.const_refs() {
             let next = match cref {
                 ConstRef::Const(const_) => const_
@@ -2850,6 +2949,9 @@ pub(crate) fn const_body_resolution_reenters<'db>(
                     // so impl overrides resolve (a default-body cycle only
                     // closes through the concrete impl's override).
                     let assoc = assoc.with_inst(capture.specialize(db, assoc.inst()));
+                    if let Some(trace) = trace.as_deref_mut() {
+                        record_assoc_selection(db, assoc, trace);
+                    }
                     const_ty_from_assoc_const_use(db, assoc).and_then(|const_ty| {
                         match const_ty.data(db) {
                             ConstTyData::UnEvaluated {
@@ -2891,16 +2993,119 @@ pub(crate) fn const_body_resolution_reenters<'db>(
             let Some((next_body, next_expected, next_capture)) = next else {
                 continue;
             };
-            if next_body == start_body {
+            if Some(next_body) == cycle_root {
                 return true;
             }
-            if next_expected.has_invalid(db) || !visited.insert(next_body) {
+            if next_expected.has_invalid(db) {
                 continue;
             }
-            frontier.push((next_body, next_expected, next_capture));
+            frontier.push((
+                BodyOwner::AnonConstBody {
+                    body: next_body,
+                    expected: next_expected,
+                },
+                next_capture,
+                // Named constants share CTFE's work budget but do not add a call frame.
+                depth + usize::from(!matches!(cref, ConstRef::Const(_))),
+            ));
         }
     }
     false
+}
+
+fn record_assoc_selection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    assoc: AssocConstUse<'db>,
+    trace: &mut super::normalize::NormalizationTrace<'db>,
+) {
+    let solve_cx = assoc.solve_cx(db);
+    let goal = assoc.inst();
+    if let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal)
+        && let super::trait_def::ImplementorOrigin::Hir(selected) = resolved.selected().origin(db)
+    {
+        trace
+            .witnesses
+            .push(super::normalize::NormalizationWitness {
+                solve_cx,
+                goal,
+                selected,
+            });
+    }
+}
+
+/// Candidate lowering deliberately defers const bodies. Only inspect their
+/// selections during reflection, outside construction of the trait environment.
+pub(crate) fn trace_type_constants<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    trace: &mut super::normalize::NormalizationTrace<'db>,
+) {
+    let mut frontier = Vec::new();
+    collect_type_constants(db, ty, trace, &mut frontier, 0);
+    if !frontier.is_empty() {
+        walk_const_body_refs(db, frontier, None, Some(trace));
+    }
+}
+
+fn collect_type_constants<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    trace: &mut super::normalize::NormalizationTrace<'db>,
+    frontier: &mut ConstWork<'db>,
+    depth: usize,
+) {
+    struct Constants<'a, 'db> {
+        frontier: &'a mut ConstWork<'db>,
+        depth: usize,
+        db: &'db dyn HirAnalysisDb,
+        trace: &'a mut super::normalize::NormalizationTrace<'db>,
+        seen: FxHashSet<TyId<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Constants<'_, 'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.seen.insert(ty) {
+                super::visitor::walk_ty(self, ty);
+            }
+        }
+        fn visit_const_ty(&mut self, term: &ConstTyId<'db>) {
+            let db = self.db;
+            match term.data(db) {
+                ConstTyData::UnEvaluated {
+                    body,
+                    ty: Some(expected),
+                    capture,
+                    ..
+                } => {
+                    self.frontier.push((
+                        BodyOwner::AnonConstBody {
+                            body: *body,
+                            expected: *expected,
+                        },
+                        capture.clone(),
+                        self.depth,
+                    ));
+                }
+                ConstTyData::Abstract(expr, _) => {
+                    if let ConstExpr::TraitConst(assoc) = expr.data(db) {
+                        record_assoc_selection(db, *assoc, self.trace);
+                    }
+                }
+                _ => {}
+            }
+            super::visitor::walk_const_ty(self, term);
+        }
+    }
+    Constants {
+        frontier,
+        depth,
+        db,
+        trace,
+        seen: FxHashSet::default(),
+    }
+    .visit_ty(ty);
 }
 
 /// Builds the abstract (unevaluated) form of a trait-const use. Evaluation is

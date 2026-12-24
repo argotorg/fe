@@ -3458,6 +3458,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use CollectorAction::*;
         struct IngotCollector<'db, 'a> {
             layout_inputs: Option<Vec<(AdtDef<'db>, TyId<'db>)>>,
+            field_sources: common::indexmap::IndexSet<TyId<'db>>,
             work: Vec<CollectorAction<'db>>,
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
@@ -3633,11 +3634,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 path.push((self.active_ty_depths.len() - 1, projection_epoch, args));
                 self.work.push(PopAdt(*adt));
                 let start = self.work.len();
-                for fields in adt.fields(self.db) {
-                    for field in fields.iter_types(self.db) {
+                for (variant, fields) in adt.fields(self.db).iter().enumerate() {
+                    for (index, field) in fields.iter_types(self.db).enumerate() {
                         // Charge before queuing even when the field type is already cached.
                         if !self.charge_step() {
                             return;
+                        }
+                        if self.layout_inputs.is_some() {
+                            self.field_sources.insert(crate::analysis::ty::adt_def::instantiate_adt_field_source_for_concrete_demand(
+                                self.db, *adt, variant, index, args,
+                            ));
                         }
                         self.work.push(Field(*adt, args, field, projection_epoch));
                     }
@@ -3646,6 +3652,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
         }
         let mut collector = IngotCollector {
+            field_sources: Default::default(),
             layout_inputs: matches!(
                 requirement,
                 ReflectionRequirement::SizeOf | ReflectionRequirement::Describe
@@ -3671,7 +3678,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         if let Some(error) = collector.step_error {
             return Err(error.into());
         }
-        if let Some(inputs) = collector.layout_inputs {
+        let IngotCollector {
+            field_sources,
+            layout_inputs,
+            ..
+        } = collector;
+        for source in field_sources {
+            self.check_type_constants(source, origin)?;
+        }
+        if let Some(inputs) = layout_inputs {
             for (adt, input) in inputs {
                 self.normalize_reflected_input(input, adt.scope(self.db), origin)?;
             }
@@ -6186,7 +6201,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, ()> {
         use crate::analysis::ty::ty_lower::{lower_generic_arg_list, lower_hir_ty};
-        use crate::hir_def::{Expr, Partial, PathKind, Stmt};
+        use crate::hir_def::{Expr, Partial};
         let db = self.db;
         let owner = instance.key(db).owner(db);
         let Some(body) = owner.body(db) else {
@@ -6281,7 +6296,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             continue;
                         }
                         self.bump(origin)?;
-                        accessed.insert(crate::analysis::ty::adt_def::instantiate_adt_field_shape(
+                        accessed.insert(crate::analysis::ty::adt_def::instantiate_adt_field_source_for_concrete_demand(
                             db,
                             adt,
                             variant,
@@ -6292,17 +6307,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
             }
         }
-        let mut types = common::indexmap::IndexSet::new();
-        let mut paths = common::indexmap::IndexSet::new();
-        let mut lists = common::indexmap::IndexSet::new();
-        if let BodyOwner::Func(func, _) = owner {
-            crate::core::meta_pending::collect_signature_inputs(db, func, &mut types, &mut lists);
-        }
-        for (_, stmt) in body.stmts(db).iter() {
+        let mut inputs = crate::core::meta_pending::BodyTypeInputs::new(db, owner, body);
+        for _ in body.stmts(db).iter() {
             self.bump(origin)?;
-            if let Partial::Present(Stmt::Let(_, Some(ty), _, _)) = stmt {
-                types.insert(*ty);
-            }
         }
         use crate::analysis::ty::ty_check::{RecordInitLowering, ValuePathRef};
         for (id, expr) in body.exprs(db).iter() {
@@ -6323,6 +6330,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                 }
             }
+            use crate::analysis::ty::ty_check::{TypeConstructArg, TypeConstructLowering};
+            if let Some(construction) = typed.type_construct_lowering(id) {
+                let args: &[TypeConstructArg<'db>] = match construction {
+                    TypeConstructLowering::Apply { args, .. } => args,
+                    TypeConstructLowering::Array { len } => std::slice::from_ref(len),
+                    TypeConstructLowering::Tuple => &[],
+                };
+                for arg in args {
+                    if let TypeConstructArg::Static(ty) = arg {
+                        accessed.insert(*ty);
+                    }
+                }
+            }
             if let Some(ValuePathRef::TypeValue(ty) | ValuePathRef::TypeConst(ty)) =
                 typed.value_path_ref(id)
             {
@@ -6337,7 +6357,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if let Some(adt) = ty.adt_def(db) {
                     for idx in 0..adt.fields(db)[variant].num_types() {
                         self.bump(origin)?;
-                        accessed.insert(crate::analysis::ty::adt_def::instantiate_adt_field_shape(
+                        accessed.insert(crate::analysis::ty::adt_def::instantiate_adt_field_source_for_concrete_demand(
                             db,
                             adt,
                             variant,
@@ -6347,56 +6367,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                 }
             }
-            match expr {
-                Partial::Present(Expr::Cast(_, Partial::Present(target))) => {
-                    types.insert(*target);
-                }
-                Partial::Present(Expr::Field(base, Partial::Present(field))) => {
-                    if let Some(place) = crate::analysis::place::resolve_place_field(
+            for _ in 0..inputs.record(db, expr) {
+                self.bump(origin)?;
+            }
+            if let Partial::Present(Expr::Field(base, Partial::Present(field))) = expr
+                && let Some(place) = crate::analysis::place::resolve_place_field(
+                    db,
+                    body.scope(),
+                    typed.expr_ty(db, *base),
+                    *field,
+                )
+                && let Some(adt) = place.base_ty.adt_def(db)
+            {
+                accessed.insert(
+                    crate::analysis::ty::adt_def::instantiate_adt_field_source_for_concrete_demand(
                         db,
-                        body.scope(),
-                        typed.expr_ty(db, *base),
-                        *field,
-                    ) && let Some(adt) = place.base_ty.adt_def(db)
-                    {
-                        accessed.insert(crate::analysis::ty::adt_def::instantiate_adt_field_shape(
-                            db,
-                            adt,
-                            0,
-                            usize::from(place.index),
-                            place.base_ty.generic_args(db),
-                        ));
-                    }
-                }
-                Partial::Present(Expr::MethodCall(_, _, args, _)) => {
-                    lists.insert(*args);
-                }
-                Partial::Present(
-                    Expr::Path(Partial::Present(path))
-                    | Expr::RecordInit(Partial::Present(path), _),
-                ) => {
-                    let mut segment = Some(*path);
-                    while let Some(p) = segment {
-                        if !paths.insert(p) {
-                            break;
-                        }
-                        self.bump(origin)?;
-                        match p.kind(db) {
-                            PathKind::QualifiedType { type_, trait_ } => {
-                                types.insert(type_);
-                                lists.extend(trait_.generic_args(db));
-                            }
-                            PathKind::Type(type_) => {
-                                types.insert(type_);
-                            }
-                            _ => {
-                                lists.insert(p.generic_args(db));
-                            }
-                        }
-                        segment = p.parent(db);
-                    }
-                }
-                _ => {}
+                        adt,
+                        0,
+                        usize::from(place.index),
+                        place.base_ty.generic_args(db),
+                    ),
+                );
             }
         }
         // Dispatch can depend on an implementation even when the signature
@@ -6424,10 +6415,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
         }
         self.record_impl_proof(&dispatch, origin)?;
-        let annotations = types
+        // Eager lowering can replace an array length or a const argument
+        // with its value. Inspect the deferred terms before that happens.
+        for ty in inputs
+            .deferred(db, body, assumptions)
+            .chain(accessed.iter().copied())
+        {
+            let ty = if let Some(map) = mapping
+                && ty.has_param(db)
+            {
+                crate::analysis::ty::subst::substitute_complete(db, ty, map)
+                    .map_err(|_| CtfeError::NotConstEvaluable { origin })?
+            } else {
+                ty
+            };
+            self.check_type_constants(ty, origin)?;
+        }
+        let annotations = inputs
+            .types
             .into_iter()
             .map(|t| lower_hir_ty(db, t, body.scope(), assumptions));
-        let generics = lists.into_iter().flat_map(|args| {
+        let generics = inputs.lists.into_iter().flat_map(|args| {
             lower_generic_arg_list(
                 db,
                 args,
@@ -6451,28 +6459,70 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(())
     }
 
+    fn charge_constant_trace(
+        &mut self,
+        trace: &crate::analysis::ty::normalize::NormalizationTrace<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        if trace.incomplete || trace.const_work > self.config.step_limit.saturating_sub(self.steps)
+        {
+            return Err(CtfeError::StepLimitExceeded { origin });
+        }
+        self.steps += trace.const_work;
+        Ok(())
+    }
+
+    fn check_type_constants(
+        &mut self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        let mut trace = crate::analysis::ty::normalize::NormalizationTrace::default();
+        crate::analysis::ty::const_ty::trace_type_constants(self.db, ty, &mut trace);
+        self.charge_constant_trace(&trace, origin)?;
+        for step in trace.witnesses {
+            let proof = self.normalization_proof(step, origin)?;
+            self.record_impl_proof(proof, origin)?;
+        }
+        Ok(())
+    }
+
     fn normalize_reflected_input(
         &mut self,
         ty: TyId<'db>,
         scope: crate::hir_def::scope_graph::ScopeId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, TyId<'db>> {
-        use crate::analysis::ty::trait_resolution::{
-            GoalSatisfiability, TraitSolveCx, reflected_goal,
-        };
-        let db = self.db;
-        let (ty, steps) = crate::analysis::ty::normalize::normalize_reflection_input(db, ty, scope);
-        for (goal, selected) in steps {
-            self.bump(origin)?;
-            let (result, proof) = reflected_goal(db, TraitSolveCx::new(db, scope), goal);
-            if !matches!(result, GoalSatisfiability::Satisfied(_))
-                || !proof.witnesses.contains(&selected)
-            {
-                return Err(CtfeError::PendingDependency {origin, message: "cannot verify implementation selected during input projection normalization".into()}.into());
-            }
+        let (ty, trace) =
+            crate::analysis::ty::normalize::normalize_reflection_input(self.db, ty, scope);
+        self.charge_constant_trace(&trace, origin)?;
+        for step in trace.witnesses {
+            let proof = self.normalization_proof(step, origin)?;
             self.record_impl_proof(proof, origin)?;
         }
         Ok(ty)
+    }
+
+    /// Normalization records only the selected impl. Replay its goal in
+    /// the original environment to recover the entire prerequisite proof.
+    fn normalization_proof(
+        &mut self,
+        step: crate::analysis::ty::normalize::NormalizationWitness<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<&'db crate::analysis::ty::trait_resolution::ProofEvidence<'db>, CtfeError<'db>>
+    {
+        use crate::analysis::ty::trait_resolution::{GoalSatisfiability, reflected_goal};
+        self.bump(origin)?;
+        let (result, proof) = reflected_goal(self.db, step.solve_cx, step.goal);
+        if !matches!(result, GoalSatisfiability::Satisfied(_))
+            || !proof.witnesses.contains(&step.selected)
+        {
+            return Err(CtfeError::PendingDependency {
+                origin,
+                message: "cannot verify implementation selected during normalization".into(),
+            });
+        }
+        Ok(proof)
     }
 
     fn check_negative_impl_dependencies(
@@ -6523,7 +6573,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     for candidate in impls_for_trait_def(self.db, view, inst.def(self.db)) {
                         if let ImplementorOrigin::Hir(item) = candidate.origin(self.db) {
                             self.bump(origin)?;
-                            work.extend(item.candidate_header_trace(self.db, Some(inst)).goals);
+                            let trace = item.candidate_header_trace(self.db, Some(inst));
+                            self.charge_constant_trace(&trace, origin)?;
+                            work.extend(trace.goals);
+                            for step in trace.witnesses {
+                                let proof = self.normalization_proof(step, origin)?;
+                                self.record_impl_proof(proof, origin)?;
+                            }
                         }
                     }
                 }
@@ -6559,13 +6615,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "cannot decide `implements` query while a selected authored implementation depends on a pending generated module".into(),
                     });
             }
-            // A selected header can itself depend on other projected headers.
-            work.extend(
-                item.candidate_header_trace(db, None)
-                    .witnesses
-                    .into_iter()
-                    .map(|(_, selected)| selected),
-            );
+            let trace = item.candidate_header_trace(db, None);
+            self.charge_constant_trace(&trace, origin)?;
+            for step in trace.witnesses {
+                work.extend(&self.normalization_proof(step, origin)?.witnesses);
+            }
             let ingot = item.top_mod(db).ingot(db);
             if !self.impl_ingots.contains(&ingot) {
                 self.impl_ingots.push(ingot);
@@ -6954,6 +7008,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let adt = owner
             .adt_def(db)
             .ok_or(CtfeError::NotConstEvaluable { origin })?;
+        let source = crate::analysis::ty::adt_def::instantiate_adt_field_source_for_concrete_demand(
+            db,
+            adt,
+            variant,
+            field.index,
+            owner.generic_args(db),
+        );
+        self.check_type_constants(source, origin)?;
         let raw = crate::analysis::ty::adt_def::instantiate_adt_field_shape(
             db,
             adt,

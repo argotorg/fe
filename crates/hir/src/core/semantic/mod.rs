@@ -4905,6 +4905,9 @@ impl<'db> ImplTrait<'db> {
             if goal.is_some_and(|goal| !header_ty_may_unify(db, ty, goal.self_ty(db))) {
                 return Err(TraitRefLowerError::Ignored);
             }
+            if let Some(trace) = trace.as_deref_mut() {
+                crate::analysis::ty::const_ty::trace_type_constants(db, ty, trace);
+            }
             if let Some(trace) = trace.as_deref_mut()
                 && ty.has_projection(db)
             {
@@ -4949,6 +4952,11 @@ impl<'db> ImplTrait<'db> {
                 *trace = NormalizationTrace::default();
             }
             return Err(TraitRefLowerError::Ignored);
+        }
+        if let Some(trace) = trace.as_deref_mut() {
+            for &arg in trait_inst.args(db).iter().skip(1) {
+                crate::analysis::ty::const_ty::trace_type_constants(db, arg, trace);
+            }
         }
         let trait_inst = if trait_inst
             .args(db)

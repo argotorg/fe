@@ -4363,3 +4363,173 @@ pub mod probe with (Probe)
         );
     }
 }
+
+#[test]
+fn implements_header_projection_prerequisites() {
+    let source = projected_header_query()
+        .replace(
+            "impl Mark for <Target as HasItem>::Item {}",
+            r#"
+pub trait Pick { type Out }
+impl Pick for Target where Target: HasItem<Item = u256> { type Out = u256 }
+impl Pick for Target where Target: HasItem<Item = bool> { type Out = bool }
+impl Mark for <Target as Pick>::Out {}"#,
+        )
+        .replace("Mark>(bool)", "Mark>(u256)");
+    assert_pending_header(&source);
+    assert_pending_header(&source.replace("Mark>(u256)", "Mark>(bool)"));
+}
+
+fn assoc_const_query() -> String {
+    projected_header_query()
+        .replace("type Item = u256", "const N: usize = 1")
+        .replace("type Item = bool", "const N: usize = 2")
+        .replace("<Target as HasItem>::Item", "[u8; <Target as HasItem>::N]")
+        .replace("Mark>(bool)", "Mark>([u8; 1])")
+}
+
+#[test]
+fn implements_input_assoc_const() {
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N]",
+            "impl Mark for [u8; 1]",
+        )
+        .replace("Mark>([u8; 1])", "Mark>([u8; <Target as HasItem>::N])");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_header_const_fn() {
+    let source = assoc_const_query()
+        .replace("[u8; <Target as HasItem>::N]", "[u8; length()]")
+        .replace(
+            "pub trait Mark {}",
+            "const fn length() -> usize { <Target as HasItem>::N }\npub trait Mark {}",
+        );
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_header_assoc_const() {
+    let source = assoc_const_query();
+    assert_pending_header(&source);
+    assert_pending_header(&source.replace("Mark>([u8; 1])", "Mark>([u8; 2])"));
+    assert_pending_header(
+        &source
+            .replace("[u8; <Target as HasItem>::N]", "[u8; LENGTH]")
+            .replace(
+                "pub trait Mark {}",
+                "const LENGTH: usize = <Target as HasItem>::N\npub trait Mark {}",
+            ),
+    );
+    let settled = source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target {}",
+    );
+    let errors = header_diagnostics(&settled);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+fn header_diagnostics(source: &str) -> String {
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///pending_header.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_owned()));
+    db.format_complete_diagnostics(&file_gen_diags(&db, file))
+}
+
+fn assert_pending_header(source: &str) {
+    let errors = header_diagnostics(source);
+    assert!(
+        errors.contains("unsettled") && errors.contains("derive"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn implements_header_specialized_trait_method() {
+    let source = assoc_const_query()
+        .replace("[u8; <Target as HasItem>::N]", "[u8; length<Target>()]")
+        .replace(
+            "pub trait Mark {}",
+            r#"
+pub trait Length { const fn len() -> usize }
+impl Length for Target {
+    const fn len() -> usize { <Target as HasItem>::N }
+}
+const fn length<T: Length>() -> usize { T::len() }
+pub trait Mark {}"#,
+        );
+    assert_pending_header(&source);
+}
+
+#[test]
+fn implements_header_recursive_specialization() {
+    let source = assoc_const_query()
+        .replace("[u8; <Target as HasItem>::N]", "[u8; length<Other>(false)]")
+        .replace(
+            "pub trait Mark {}",
+            r#"
+pub struct Other {}
+impl HasItem for Other {}
+const fn length<T: HasItem>(_ done: bool) -> usize {
+    if done { T::N } else { length<Target>(true) }
+}
+pub trait Mark {}"#,
+        );
+    assert_pending_header(&source);
+}
+
+#[test]
+fn reflected_layout_assoc_const() {
+    let source = assoc_const_query().replace(
+        "impl Mark for [u8; <Target as HasItem>::N] {}",
+        "pub struct Container { pub data: [u8; <Target as HasItem>::N] }",
+    );
+    for query in [
+        "size_of(Container)",
+        "describe(Container)",
+        "field_type(Container, 0)",
+    ] {
+        assert_pending_header(&source.replace(
+            "implements<trait Mark>([u8; 1])",
+            &format!("core::reflect::{query}"),
+        ));
+    }
+}
+
+#[test]
+fn implements_header_const_fn_projection_argument() {
+    let source = projected_header_query()
+        .replace(
+            "impl Mark for <Target as HasItem>::Item {}",
+            r#"
+pub trait Length { const N: usize }
+impl Length for u256 { const N: usize = 1 }
+impl Length for bool { const N: usize = 2 }
+const fn len_for<T: Length>() -> usize { T::N }
+const fn length() -> usize { len_for<<Target as HasItem>::Item>() }
+impl Mark for [u8; length()] {}"#,
+        )
+        .replace("Mark>(bool)", "Mark>([u8; 1])");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn reflected_layout_long_named_constant_chain() {
+    let mut constants = String::from("const N0: usize = 1\n");
+    for index in 1..=70 {
+        constants.push_str(&format!("const N{index}: usize = N{}\n", index - 1));
+    }
+    let source = assoc_const_query()
+        .replace(
+            "impl Mark for [u8; <Target as HasItem>::N] {}",
+            &format!("{constants}pub struct Container {{ pub data: [u8; N70] }}"),
+        )
+        .replace(
+            "implements<trait Mark>([u8; 1])",
+            "core::reflect::size_of(Container)",
+        );
+    let errors = header_diagnostics(&source);
+    assert!(errors.is_empty(), "{errors}");
+}

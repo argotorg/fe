@@ -1873,3 +1873,95 @@ pub(crate) fn collect_signature_inputs<'db>(
         _ => {}
     }
 }
+
+/// Source inputs that may have lost a projection or constant in the typed body.
+#[derive(Default)]
+pub(crate) struct BodyTypeInputs<'db> {
+    pub types: common::indexmap::IndexSet<HirTyId<'db>>,
+    pub lists: common::indexmap::IndexSet<GenericArgListId<'db>>,
+    paths: FxHashSet<PathId<'db>>,
+}
+
+impl<'db> BodyTypeInputs<'db> {
+    pub fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>, body: Body<'db>) -> Self {
+        let mut inputs = Self::default();
+        if let BodyOwner::Func(func, _) = owner {
+            collect_signature_inputs(db, func, &mut inputs.types, &mut inputs.lists);
+        }
+        for (_, stmt) in body.stmts(db).iter() {
+            if let Partial::Present(Stmt::Let(_, Some(ty), _, _)) = stmt {
+                inputs.types.insert(*ty);
+            }
+        }
+        inputs
+    }
+
+    pub fn record(&mut self, db: &'db dyn HirAnalysisDb, expr: &Partial<Expr<'db>>) -> usize {
+        use crate::hir_def::PathKind;
+        let Self {
+            types,
+            lists,
+            paths,
+        } = self;
+        let before = paths.len();
+        match expr {
+            Partial::Present(Expr::Cast(_, Partial::Present(target))) => {
+                types.insert(*target);
+            }
+            Partial::Present(Expr::MethodCall(_, _, args, _)) => {
+                lists.insert(*args);
+            }
+            Partial::Present(
+                Expr::Path(Partial::Present(path)) | Expr::RecordInit(Partial::Present(path), _),
+            ) => {
+                let mut segment = Some(*path);
+                while let Some(p) = segment {
+                    if !paths.insert(p) {
+                        break;
+                    }
+
+                    match p.kind(db) {
+                        PathKind::QualifiedType { type_, trait_ } => {
+                            types.insert(type_);
+                            lists.extend(trait_.generic_args(db));
+                        }
+                        PathKind::Type(type_) => {
+                            types.insert(type_);
+                        }
+                        _ => {
+                            lists.insert(p.generic_args(db));
+                        }
+                    }
+                    segment = p.parent(db);
+                }
+            }
+            _ => {}
+        }
+
+        paths.len() - before
+    }
+
+    pub fn deferred(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> impl Iterator<Item = TyId<'db>> {
+        use crate::analysis::ty::{
+            const_ty::LoweringContext,
+            ty_lower::{lower_generic_arg_list, lower_hir_ty_deferred},
+        };
+        self.types
+            .iter()
+            .map(move |&ty| lower_hir_ty_deferred(db, ty, body.scope(), assumptions))
+            .chain(self.lists.iter().flat_map(move |&list| {
+                lower_generic_arg_list(
+                    db,
+                    list,
+                    body.scope(),
+                    assumptions,
+                    &LoweringContext::deferred(),
+                )
+            }))
+    }
+}

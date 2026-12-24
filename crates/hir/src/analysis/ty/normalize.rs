@@ -44,10 +44,18 @@ where
     ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
 }
 
+pub(crate) struct NormalizationWitness<'db> {
+    pub solve_cx: TraitSolveCx<'db>,
+    pub goal: TraitInstId<'db>,
+    pub selected: ImplTrait<'db>,
+}
+
 #[derive(Default)]
 pub(crate) struct NormalizationTrace<'db> {
+    pub const_work: usize,
+    pub incomplete: bool,
     pub goals: Vec<super::trait_resolution::SolverGoal<'db>>,
-    pub witnesses: Vec<(TraitInstId<'db>, ImplTrait<'db>)>,
+    pub witnesses: Vec<NormalizationWitness<'db>>,
 }
 
 pub(crate) fn normalize_with_trace<'db>(
@@ -68,10 +76,11 @@ pub(crate) fn normalize_reflection_input<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
-) -> (TyId<'db>, Vec<(TraitInstId<'db>, ImplTrait<'db>)>) {
+) -> (TyId<'db>, NormalizationTrace<'db>) {
     let mut trace = NormalizationTrace::default();
+    super::const_ty::trace_type_constants(db, ty, &mut trace);
     let ty = normalize_with_trace(db, ty, scope, PredicateListId::empty_list(db), &mut trace);
-    (ty, trace.witnesses)
+    (ty, trace)
 }
 
 /// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
@@ -843,7 +852,11 @@ impl<'db> TypeNormalizer<'db> {
                                 origin,
                             } => {
                                 if let (Some(item), Some(trace)) = (origin, &mut self.trace) {
-                                    trace.witnesses.push((target.as_predicate(db), item));
+                                    trace.witnesses.push(NormalizationWitness {
+                                        solve_cx,
+                                        goal: target.as_predicate(db),
+                                        selected: item,
+                                    });
                                 }
                                 if let Some(impl_) = origin
                                     && self.mark_divergent
