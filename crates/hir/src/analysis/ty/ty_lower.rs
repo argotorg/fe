@@ -634,11 +634,15 @@ fn probe_type_expr_result<'db>(
         // of that same parameter type. The body checker still checks all
         // arguments against each other and the resulting expectation.
         if matches!(ret_ty.data(db), TyData::TyParam(_))
-            && params
+            && let Some(index) = params
                 .params(db)
                 .iter()
-                .skip(offset + written.len())
-                .any(|&p| p == ret_ty)
+                .skip(offset)
+                .position(|&p| p == ret_ty)
+            && matches!(
+                callee_path.generic_args(db).data(db).get(index),
+                None | Some(GenericArg::Infer)
+            )
         {
             return args.iter().enumerate().find_map(|(index, arg)| {
                 let formal = func.arg_ty(db, index)?.instantiate_identity();

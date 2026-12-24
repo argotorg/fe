@@ -9333,6 +9333,8 @@ fn missing<T: Flag>(_ x: own Out<T, true>) -> T { x.value }
 fn id<T>(_ x: own T) -> T { x }
 fn ctor() -> Type<* -> *> { Wrapper }
 type Applied = id(ctor())<u8>
+type Inferred = id<_>(ctor())<u8>
+fn placeholder(_ x: own Inferred) -> Wrapper<u8> { x }
 fn valid(_ x: own Applied) -> Wrapper<u8> { x }
 type Wrong = id(ctor())<Wrapper>
 "#,
