@@ -472,6 +472,9 @@ impl<'db> StructuralScan<'db> {
             }
             let (base, args) = ty.decompose_ty_app(db);
             match base.data(db) {
+                TyData::TyBase(TyBase::Shape(_)) if !matches!(self.leaf, Leaf::CompileTime) => {
+                    pending.extend(args.iter().rev().copied().map(Work::Visit));
+                }
                 TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => {
                     pending.extend(
                         args.iter()

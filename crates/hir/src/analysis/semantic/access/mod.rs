@@ -1110,14 +1110,6 @@ fn emit_target_type_diags<'db>(
             }));
         }
     };
-    if let BodyOwner::Func(func, _) = owner {
-        let args = instance.key(db).subst(db).generic_args(db);
-        for (ty, span) in crate::analysis::ty::ty_error::written_signature_args(db, func) {
-            let ty =
-                crate::analysis::ty::binder::Binder::bind(func.into(), *ty).instantiate(db, args);
-            check(ty, span.clone(), "a signature argument");
-        }
-    }
     for (ty, span) in typed.written_target_types() {
         check(*ty, span.clone(), "a type annotation or argument");
     }

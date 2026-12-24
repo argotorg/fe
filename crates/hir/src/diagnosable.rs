@@ -703,6 +703,21 @@ impl<'db> Func<'db> {
         normalize: impl Fn(TyId<'db>) -> TyId<'db>,
     ) -> Vec<TyDiagCollection<'db>> {
         let mut out = Vec::new();
+        for (arg, span) in ty::ty_error::written_signature_args(db, self) {
+            let ty = normalize(*arg);
+            if ty.contains_root_only_provider(db) {
+                out.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: span.clone(),
+                        ty,
+                        position: "a signature argument",
+                    }
+                    .into(),
+                );
+            } else if ty.contains_denied_primitive(db, Some(self.scope())) {
+                out.push(TyLowerDiag::GpuU64RequiresCapability { span: span.clone() }.into());
+            }
+        }
         for param in self.params(db) {
             if param.is_self_param(db) {
                 continue;
