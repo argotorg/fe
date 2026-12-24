@@ -1098,12 +1098,11 @@ fn emit_target_type_diags<'db>(
             // source generic arguments.
             let params = crate::analysis::ty::ty_lower::collect_generic_params(db, func.into());
             let start = params.offset_to_explicit_params_position(db);
-            for &arg in call
-                .generic_args()
-                .iter()
-                .skip(start)
-                .take(func.generic_params(db).data(db).len())
-            {
+            for &arg in call.generic_args().iter().skip(start).take(
+                crate::hir_def::GenericParamOwner::Func(func)
+                    .params(db)
+                    .count(),
+            ) {
                 check(arg, id.span(body).into(), "a generic argument");
             }
         }
