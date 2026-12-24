@@ -168,8 +168,13 @@ pub(crate) fn generic_default<'db>(
                 .param_by_original_idx(db, param_idx)
                 .ok_or_else(|| DefaultLowerError::new(db, InvalidCause::TypeLoweringCycle, None))?;
             reject_forward_dependency(db, set, param_idx, ty)?;
-            let ty = check_argument(db, ty, formal.kind(db), None, false)
-                .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
+            // Keep the whole template under its binder. Application checks
+            // the substituted argument and decides whether to retain pending slots.
+            let ty = match check_argument(db, ty, formal.kind(db), None, false) {
+                Ok(checked) => checked,
+                Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(..))) => ty,
+                Err(failure) => return Err(DefaultLowerError::new(db, failure.into_cause(), None)),
+            };
             Ok(Some(GenericDefault::Type {
                 ty: Binder::bind(owner, ty),
                 formed_types: Binder::bind(owner, lowered.into_template_types(db)),

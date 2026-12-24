@@ -682,6 +682,43 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     ))
 }
 
+/// Interpret an unresolved impl path against a prospective trait. Reject
+/// impossible arities but preserve the written prefix if completion is pending.
+pub(crate) fn pending_impl_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+) -> Option<(Vec<TyId<'db>>, PredicateListId<'db>)> {
+    let path = item.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
+    let lowering_cx = LoweringContext::deferred();
+    let constraints =
+        super::trait_resolution::constraint::collect_candidate_constraints(db, item.into())
+            .instantiate_identity();
+    let parts = lower_trait_ref_parts(db, path, item.scope(), constraints, def, &lowering_cx);
+    let params = def.param_set(db);
+    if parts.explicit.len() < params.required_explicit_param_count(db)
+        || parts.explicit.len() > params.explicit_param_count(db)
+    {
+        return None;
+    }
+
+    let self_ty = item.ty(db);
+    let args = match complete_trait_args(db, def, self_ty, &parts.explicit, &lowering_cx) {
+        Ok(args) => args,
+        // Completion can itself depend on generation. Still compare
+        // the written prefix, including the subject.
+        Err(error)
+            if self_ty.has_pending(db)
+                || parts.explicit.iter().any(|ty| ty.has_pending(db))
+                || matches!(error, TraitArgError::InvalidArg { arg, .. } if arg.has_pending(db)) =>
+        {
+            std::iter::once(self_ty).chain(parts.explicit).collect()
+        }
+        Err(_) => return None,
+    };
+    Some((args, constraints))
+}
+
 /// The arguments written on a trait path, lowered, without completing them.
 pub(crate) struct TraitRefParts<'db> {
     /// The arguments written after the subject.

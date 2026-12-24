@@ -3383,7 +3383,25 @@ fn generation_dependency_projection_witness() {
     check_cross_ingot_witness("<Holder<DepYes> as Pick>::Out");
 }
 
+#[test]
+fn provider_unqualified_witness() {
+    check_cross_ingot_witness("Holder<DepYes>::Out");
+}
+
+#[test]
+fn provider_constructed_witness() {
+    check_witness(
+        "type Get<T: Pick> = T::Out",
+        "let t: Type = Holder<DepYes>",
+        "Get<t>",
+    );
+}
+
 fn check_cross_ingot_witness(subject: &str) {
+    check_witness("", "", subject);
+}
+
+fn check_witness(extra: &str, setup: &str, subject: &str) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dep_dir = tmp.path().join("dep_impl");
     let app_dir = tmp.path().join("app_probe");
@@ -3421,10 +3439,12 @@ impl<T: Mark> Outer for Holder<T> {}
 pub trait Pick { type Out }
 impl<T: Mark> Pick for Holder<T> { type Out = bool }
 impl Outer for bool {}
+EXTRA
 
 pub struct CrossProbeGen {}
 impl Generate for CrossProbeGen {
     fn generate() -> Code<Item> uses (Reflect) {
+        SETUP
         if implements<trait Outer>(SUBJECT) {
             quote { pub const FOUND: bool = true }
         } else {
@@ -3436,6 +3456,8 @@ impl Generate for CrossProbeGen {
 pub mod cross_probe with (CrossProbeGen)
 static_assert(cross_probe::FOUND)
 "#
+        .replace("EXTRA", extra)
+        .replace("SETUP", setup)
         .replace("SUBJECT", subject),
     )
     .unwrap();
@@ -5900,5 +5922,216 @@ fn generation_dependency_constant_header() {
         "impl generated::Size for Target { const N: usize = 1 }
 impl Mark for [u8; Target::N] {}",
         "pub trait Size { const N: usize }",
+    );
+}
+
+#[test]
+fn provider_alias_type() {
+    assert_pending_query(
+        "type Chosen = generated::Ready
+pub trait Pick { type Out }
+impl Pick for Target { type Out = bool }
+impl Mark for Chosen::Out {}",
+        "pub type Ready = ingot::Target",
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn provider_alias_const() {
+    pending_extent(
+        "type Chosen = generated::Ready
+pub trait Pick { const N: usize }
+impl Pick for Target { const N: usize = 1 }
+impl Mark for [u8; Chosen::N] {}",
+        "pub type Ready = ingot::Target",
+    );
+}
+
+#[test]
+fn provider_inherited_type() {
+    assert_pending_query(
+        "impl generated::Pick for Target {}
+impl Mark for Target::Out {}",
+        "pub trait Pick { type Out = bool }",
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn provider_inherited_const() {
+    pending_extent(
+        "impl generated::Pick for Target {}
+impl Mark for [u8; Target::N] {}",
+        "pub trait Pick { const N: usize = 1 }",
+    );
+}
+
+#[test]
+fn provider_chained_projection() {
+    assert_pending_query(
+        "pub trait Wrap { type Inner }
+impl Wrap for Target { type Inner = bool }
+pub trait Pick { type Out }
+impl<T: generated::Gate> Pick for T { type Out = u256 }
+impl Mark for <Target as Wrap>::Inner::Out {}",
+        "pub trait Gate {}
+impl self::Gate for bool {}",
+        "Mark",
+        "u256",
+    );
+}
+
+#[test]
+fn provider_sole_type() {
+    assert_pending_query(
+        "impl Mark for Target::Out {}",
+        "pub trait Second { type Out }
+impl self::Second for ingot::Target { type Out = bool }",
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn provider_sole_method() {
+    pending_extent(
+        "const fn length() -> usize { Target {}.read() }
+impl Mark for [u8; length()] {}",
+        "pub trait Second { const fn read(self) -> usize }
+impl self::Second for ingot::Target { const fn read(self) -> usize { 1 } }",
+    );
+}
+
+#[test]
+fn provider_unsatisfied_method() {
+    pending_extent(
+        "use generated::Second
+pub struct W<T> { pub x: T }
+pub trait Missing {}
+pub trait First { const fn read(self) -> usize }
+impl<T: Missing> First for W<T> { const fn read(self) -> usize { 2 } }
+const fn length() -> usize { W { x: Target {} }.read() }
+impl Mark for [u8; length()] {}",
+        "pub trait Second { const fn read(self) -> usize }
+impl self::Second for ingot::W<ingot::Target> { const fn read(self) -> usize { 1 } }",
+    );
+}
+
+#[test]
+fn provider_selected_operator() {
+    pending_extent(
+        "impl generated::Not for Target { const fn not(own self) -> Target { self } }
+const fn length() -> usize {
+    let x = Target {}
+    let _ = !x
+    1
+}
+impl Mark for [u8; length()] {}",
+        "pub use core::ops::Not",
+    );
+}
+
+#[test]
+fn provider_open_bound_order() {
+    for predicates in [
+        "T: Bind<Out = U>, U: Missing",
+        "U: Missing, T: Bind<Out = U>",
+    ] {
+        let errors = generation_query(
+            &format!(
+                "pub trait Bind {{ type Out }}
+impl Bind for Target {{ type Out = bool }}
+pub trait Missing {{}}
+pub struct W<T> {{ x: T }}
+impl<T, U> Mark for W<T> where {predicates} {{}}"
+            ),
+            "pub struct Ready {}",
+            "Mark",
+            "W<Target>",
+        );
+        assert!(errors.is_empty(), "{predicates}: {errors}");
+    }
+}
+
+#[test]
+fn provider_rigid_binding() {
+    let errors = generation_query(
+        "pub trait Known { type Out }
+impl generated::Pick for Target { type Out = bool }",
+        "pub use ingot::Known as Pick",
+        "Known<Out = u256>",
+        "Target",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_alias_default() {
+    let errors = generation_query(
+        "pub struct Pair<A, B> { x: A, y: B }
+type Alias<T = Pair<generated::Ready, u256>> = T
+impl Mark for Alias {}",
+        "pub type Ready = bool",
+        "Mark",
+        "Pair<bool, bool>",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_trait_default() {
+    let errors = generation_query(
+        "pub struct Pair<A, B> { x: A, y: B }
+pub trait Typed<A = Pair<generated::Ready, u256>> {}
+impl Typed for Target {}",
+        "pub type Ready = bool",
+        "Typed<Pair<bool, bool>>",
+        "Target",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_binding_shares_receiver_substitution() {
+    let items = "pub struct W<T> { x: T }
+pub trait Known { type Out }
+impl<T> generated::Pick for W<T> { type Out = T }";
+    let output = "pub use ingot::Known as Pick";
+    let errors = generation_query(items, output, "Known<Out = u256>", "W<bool>");
+    assert!(errors.is_empty(), "{errors}");
+    assert_pending_query(items, output, "Known<Out = bool>", "W<bool>");
+}
+
+#[test]
+fn provider_selected_operator_rejects_wrong_arity() {
+    let errors = generation_query(
+        "impl generated::Other<bool> for Target { const fn not(own self) -> Target { self } }
+impl core::ops::Not for Target { const fn not(own self) -> Target { self } }
+const fn length() -> usize {
+    let x = Target {}
+    let _ = !x
+    1
+}
+impl Mark for [u8; length()] {}",
+        "pub trait Other<T> { const fn not(own self) -> Self }",
+        "Mark",
+        "[u8; 1]",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_selected_operator_binary() {
+    pending_extent(
+        "impl generated::Add for Target { const fn add(own self, _ other: own Target) -> Target { self } }
+const fn length() -> usize {
+    let _ = Target {} + Target {}
+    1
+}
+impl Mark for [u8; length()] {}",
+        "pub use core::ops::Add",
     );
 }

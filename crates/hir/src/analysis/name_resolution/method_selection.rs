@@ -116,6 +116,12 @@ enum TraitCandidateCheck<'db> {
     Rejected,
 }
 
+impl TraitCandidateCheck<'_> {
+    fn is_applicable(&self) -> bool {
+        !matches!(self, Self::Rejected | Self::Unsatisfied(_))
+    }
+}
+
 pub(crate) fn select_method_candidate<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
@@ -237,6 +243,11 @@ pub(crate) fn select_trait_method_candidates<'db>(
     // like `Div<u256>` and `Div<Wei>`, and the caller disambiguates them.
     let traits = &selector.candidates.traits;
     if traits.is_empty() {
+        if !selector.candidates.pending_trait_paths.is_empty() {
+            return Err(MethodSelectionError::PendingDependency(
+                PendingReason::PendingTraitPath,
+            ));
+        }
         return Err(MethodSelectionError::NotFound);
     }
     Ok(selector.trait_method_candidates(traits.iter().copied()))
@@ -529,7 +540,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
             // A pending trait path has no lowered implementor yet. Its
             // authored methods can still compete for this receiver.
             if view.stage(self.db) == common::ingot::Stage::InterfaceInput
-                && self.filter == TraitFilter::Any
+                && self.filter != TraitFilter::CallableTraits
             {
                 let env = crate::analysis::ty::trait_def::ingot_trait_env(self.db, view);
                 for &item in &env.pending_trait_impls {
@@ -546,6 +557,21 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                         let method = item
                             .methods(self.db)
                             .find(|f| f.name(self.db).to_opt() == Some(self.method_name));
+                        if let TraitFilter::Trait(def) = self.filter {
+                            let Some(required) =
+                                def.method_defs(self.db).get(&self.method_name).copied()
+                            else {
+                                continue;
+                            };
+                            if (method.is_none() && required.body(self.db).is_none())
+                                || crate::analysis::ty::trait_lower::pending_impl_args(
+                                    self.db, item, def,
+                                )
+                                .is_none()
+                            {
+                                continue;
+                            }
+                        }
                         self.candidates.pending_trait_paths.push(method);
                     }
                 }
@@ -743,14 +769,16 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         // Visibility precedes signature matching. Even an incompatible
         // override can remove the sole provider's exemption from imports.
         if self.filter == TraitFilter::Any {
-            let pending = if checked.len() == 1 && !self.candidates.pending_trait_paths.is_empty() {
-                Some(PendingReason::PendingTraitPath)
-            } else {
-                crate::core::meta_pending::pending_trait_import(self.db, self.scope)
-                    .map(|_| PendingReason::GeneratedModule)
-            };
+            let applicable = || checked.iter().filter(|(_, check)| check.is_applicable());
+            let pending =
+                if applicable().count() == 1 && !self.candidates.pending_trait_paths.is_empty() {
+                    Some(PendingReason::PendingTraitPath)
+                } else {
+                    crate::core::meta_pending::pending_trait_import(self.db, self.scope)
+                        .map(|_| PendingReason::GeneratedModule)
+                };
             if let Some(reason) = pending
-                && !checked.iter().any(self.trait_visible())
+                && !applicable().any(self.trait_visible())
             {
                 return Err(MethodSelectionError::PendingDependency(reason));
             }
@@ -977,12 +1005,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let applicable: Vec<_> = checked
             .iter()
             .copied()
-            .filter(|(_, check)| {
-                !matches!(
-                    check,
-                    TraitCandidateCheck::Rejected | TraitCandidateCheck::Unsatisfied(_)
-                )
-            })
+            .filter(|(_, check)| check.is_applicable())
             .collect();
         if applicable.is_empty() {
             checked

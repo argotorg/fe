@@ -195,16 +195,21 @@ fn collect_pending_imports<'db>(
     out
 }
 
+/// A sole impl is usable without importing its trait. Only consult this
+/// after exhausting the ordinary providers for an unrestricted lookup.
+pub(crate) fn may_generate_provider<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> bool {
+    let view = scope.ingot_view(db);
+    view.stage(db) == common::ingot::Stage::InterfaceInput
+        && !collect_pending_mods(db, view).is_empty()
+}
+
 /// Any unsettled use can introduce a trait, including an unnamed import.
 /// Follow the same enclosing scopes as available_traits_in_scope.
 pub(crate) fn pending_trait_import<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
 ) -> Option<Mod<'db>> {
-    let view = scope.ingot_view(db);
-    if view.stage(db) != common::ingot::Stage::InterfaceInput
-        || collect_pending_mods(db, view).is_empty()
-    {
+    if !may_generate_provider(db, scope) {
         return None;
     }
     let mut cx = CheckCx::default();

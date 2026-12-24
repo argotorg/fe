@@ -3,7 +3,9 @@ use salsa::SalsaValue;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::method_selection::{MethodCandidate, select_method_candidate},
+    name_resolution::method_selection::{
+        MethodCandidate, MethodSelectionError, select_method_candidate,
+    },
 };
 use crate::core::hir_def::{
     BindingMarker, CondId, Expr, ExprId, FuncParamName, IdentId, ModeMarker, Partial, Pat, PatId,
@@ -834,6 +836,10 @@ impl<'db> TyChecker<'db> {
         ) {
             Ok(MethodCandidate::TraitMethod(cand)) => (cand, false),
             Ok(MethodCandidate::NeedsConfirmation(cand)) => (cand, true),
+            Err(MethodSelectionError::PendingDependency(reason)) => {
+                self.env.defer_for(reason);
+                return None;
+            }
             _ => return None,
         };
         let inst = canonical.extract_solution(&mut self.table, cand.inst);

@@ -7773,21 +7773,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "invalid compile-time type application".into(),
                     });
                 };
-                let normalize_checked = |form| {
+                let normalize_checked = |machine: &mut Self, form| {
                     use crate::analysis::ty::ty_error::{
                         demanded_ground_const_cause, first_invalid_ty_cause,
                     };
-                    let form = normalize_ty(self.db, form, scope, assumptions);
-                    CtfeError::check_pending(self.db, origin, form)?;
-                    if let Some(cause) = first_invalid_ty_cause(self.db, form)
-                        .or_else(|| demanded_ground_const_cause(self.db, form))
+                    let form =
+                        machine.normalize_reflected_input(form, scope, assumptions, origin)?;
+                    if let Some(cause) = first_invalid_ty_cause(machine.db, form)
+                        .or_else(|| demanded_ground_const_cause(machine.db, form))
                     {
-                        return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                        return Err(CtfeError::from_invalid_type(machine.db, origin, cause));
                     }
                     Ok(form)
                 };
                 for form in forms {
-                    let form = normalize_checked(form)?;
+                    let form = normalize_checked(self, form)?;
                     if !crate::analysis::ty::ty_check::constructed_type_is_valid(
                         self.db,
                         form,
@@ -7805,7 +7805,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // The alias RHS can fault independently of its operands, even
                 // when the constructed type value is never read.
                 let acc = if is_alias {
-                    normalize_checked(acc)?
+                    normalize_checked(self, acc)?
                 } else {
                     acc
                 };

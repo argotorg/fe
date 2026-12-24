@@ -2625,6 +2625,12 @@ fn resolve_type_member<'db>(
     }
 
     if ty.has_invalid(db) {
+        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, ty) {
+            return Err(PathResError::new(
+                PathResErrorKind::PendingDependency(reason, None),
+                path,
+            ));
+        }
         let parent_has_args = path
             .parent(db)
             .is_some_and(|parent| parent.generic_args(db).is_given(db));
@@ -2861,12 +2867,13 @@ fn resolve_type_member<'db>(
     let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
     let record_operands = lowering_cx.records_const_dependencies();
     for (inst, ty_candidate) in assoc_tys.iter().copied() {
+        // Type values need the selected projection to record its proof at CTFE.
         // A concrete type's associated shape is its projection, as
         // `<T as Tr>::Step`'s is, which its mode applies to; the
         // impl's value it normalizes to has none.
         let ty_candidate = match inst.project_assoc_ty(db, ident) {
             Some(projection)
-                if *ty_candidate.kind(db) == Kind::Shape
+                if (resolve_tail_as_value && is_tail || *ty_candidate.kind(db) == Kind::Shape)
                     && !matches!(ty_candidate.data(db), TyData::AssocTy(_)) =>
             {
                 projection
@@ -3470,11 +3477,7 @@ fn select_assoc_const_candidate<'db>(
     receiver.with_materialized(db, |cx| {
         let receiver_ty = cx.query();
         for view in search_views.into_iter().flatten() {
-            if pending_associated_item(db, view, receiver.canonical(), scope, assumptions, |item| {
-                item.hir_consts(db)
-                    .iter()
-                    .any(|decl| decl.name.to_opt() == Some(name))
-            }) {
+            if pending_associated_item(db, view, receiver.canonical(), scope, assumptions) {
                 pending.push((None, PendingReason::PendingTraitPath));
             }
             for candidate in associated_item_impls(
@@ -3536,29 +3539,20 @@ fn select_assoc_const_candidate<'db>(
 }
 
 /// An unresolved trait has no definition for visibility filtering yet.
-/// Its written items still participate in unqualified lookup.
+/// Even an empty impl can inherit a type or constant from that trait.
 fn pending_associated_item<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
     receiver: crate::analysis::ty::canonical::Canonical<TyId<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-    declares: impl Fn(ImplTrait<'db>) -> bool,
 ) -> bool {
     view.stage(db) == common::ingot::Stage::InterfaceInput
         && crate::analysis::ty::trait_def::ingot_trait_env(db, view)
             .pending_trait_impls
             .iter()
             .any(|&item| {
-                declares(item)
-                    && pending_impl_may_apply(
-                        db,
-                        receiver,
-                        scope,
-                        assumptions,
-                        item.ty(db),
-                        item.into(),
-                    )
+                pending_impl_may_apply(db, receiver, scope, assumptions, item.ty(db), item.into())
             })
 }
 
@@ -3808,11 +3802,7 @@ fn find_associated_type_in_mode<'db>(
         // traits on external types and external traits on local types are both visible.
         if search_impls {
             for view in search_views.into_iter().flatten() {
-                if pending_associated_item(db, view, canonical_ty, scope, assumptions, |item| {
-                    item.types(db)
-                        .iter()
-                        .any(|decl| decl.name.to_opt() == Some(name))
-                }) {
+                if pending_associated_item(db, view, canonical_ty, scope, assumptions) {
                     pending.push((None, PendingReason::PendingTraitPath));
                 }
                 for impl_ in associated_item_impls(
@@ -3967,8 +3957,12 @@ fn find_associated_type_in_mode<'db>(
     let mut seen = IndexSet::new();
     candidates.retain(|candidate| seen.insert(*candidate));
 
-    // Apply trait visibility to impl candidates, including blanket impls.
-    if search_impls && !matches!(original_ty.data(db), TyData::AssocTy(_)) {
+    // Projections bypass visibility, so every viable pending provider counts.
+    if matches!(original_ty.data(db), TyData::AssocTy(_)) {
+        if let Some(reason) = pending.into_iter().map(|(_, reason)| reason).max() {
+            return Err(FindAssociatedTypeError::Pending(reason));
+        }
+    } else if search_impls {
         candidates = visible_trait_candidates(
             db,
             scope,
@@ -3982,6 +3976,14 @@ fn find_associated_type_in_mode<'db>(
         .into();
     }
 
+    if search_impls
+        && candidates.is_empty()
+        && crate::core::meta_pending::may_generate_provider(db, scope)
+    {
+        return Err(FindAssociatedTypeError::Pending(
+            PendingReason::GeneratedModule,
+        ));
+    }
     Ok(candidates)
 }
 

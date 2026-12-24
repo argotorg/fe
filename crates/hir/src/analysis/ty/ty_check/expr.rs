@@ -5009,6 +5009,19 @@ impl<'db> TyChecker<'db> {
             };
             let candidate = match candidate {
                 Ok(candidate) => candidate,
+                // Unlike a method probe within a path, a dot call has no
+                // associated type or constant lookup left to try.
+                Err(MethodSelectionError::NotFound)
+                    if crate::core::meta_pending::may_generate_provider(
+                        self.db,
+                        self.env.scope(),
+                    ) =>
+                {
+                    self.env.defer_for(
+                        crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule,
+                    );
+                    return ExprProp::invalid(self.db);
+                }
                 Err(MethodSelectionError::PendingDependency(reason)) => {
                     self.env.defer_for(reason);
                     return ExprProp::invalid(self.db);
@@ -6868,6 +6881,10 @@ impl<'db> TyChecker<'db> {
                             .into_iter()
                             .map(|method| (candidate_ty, c_candidate_ty.clone(), method)),
                     ),
+                    Err(MethodSelectionError::PendingDependency(reason)) => {
+                        self.env.defer_for(reason);
+                        return ExprProp::invalid(self.db);
+                    }
                     Err(err) => {
                         selection_err.get_or_insert(err);
                     }
@@ -7044,6 +7061,10 @@ impl<'db> TyChecker<'db> {
                 }
                 Err(MethodSelectionError::AmbiguousTraitMethod(_)) => {
                     unreachable!("unary core::ops ambiguity")
+                }
+                Err(MethodSelectionError::PendingDependency(reason)) => {
+                    self.env.defer_for(reason);
+                    return ExprProp::invalid(self.db);
                 }
                 Err(MethodSelectionError::NotFound) => {
                     let diag = BodyDiag::ops_trait_not_implemented(
