@@ -3684,6 +3684,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     EffectParamOwner::Const(_) => format!(
                         "a `const` item receives its effects from the compile-time root effect, `{root}`"
                     ),
+                    EffectParamOwner::Func(func) if func.is_exported(db) || func.manual_contract_root_attr(db).is_some() => format!(
+                        "this entry receives its effects from the target's root effect, `{root}`"
+                    ),
                     _ => format!(
                         "a test or `main` receives its effects from the target's root effect, `{root}`"
                     ),

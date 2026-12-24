@@ -93,4 +93,4 @@ error[8-0153]: unsupported entry effect
 17 │ pub fn effects() -> i64 uses (counter: Counter) { counter.n }
    │                                        ^^^^^^^ the root effect `Evm` does not provide `Counter`
    │
-   = a test or `main` receives its effects from the target's root effect, `Evm`
+   = this entry receives its effects from the target's root effect, `Evm`
