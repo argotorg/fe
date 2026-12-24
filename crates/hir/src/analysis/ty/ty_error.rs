@@ -150,6 +150,22 @@ pub(crate) fn written_signature_args<'db>(
             );
         }
     }
+    for effect in func.effect_params(db) {
+        if let Some(hir) = effect.key_ty(db) {
+            let span = func
+                .span()
+                .effects()
+                .param_idx(func.effect_origin(db, effect.index()))
+                .ty();
+            // The key can name a trait rather than a type. Only its written
+            // arguments are types; the provider is supplied implicitly.
+            walk_type(
+                &mut visitor,
+                &mut VisitorCtxt::new(db, func.scope(), span),
+                hir,
+            );
+        }
+    }
     if let Some(hir) = func.ret_type_ref(db) {
         visitor.visit_ty(
             &mut VisitorCtxt::new(db, func.scope(), func.span().ret_ty()),

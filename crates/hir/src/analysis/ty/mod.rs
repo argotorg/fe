@@ -73,6 +73,7 @@ pub(crate) mod unsafe_check;
 pub mod visitor;
 
 pub use msg_selector::MsgAnalysisPass;
+pub(crate) use provider::denies_unkeyed_provider;
 pub use provider::{
     AddressSpace, CONST_ROOT_SPEC, ProviderKind, ProviderSemantics, RootProviderRegistration,
     RootProviderScope, RootProviderSiteKind, active_gated_prim_spec,

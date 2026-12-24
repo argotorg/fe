@@ -327,6 +327,17 @@ pub fn is_restricted_root_provider_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<
     })
 }
 
+pub(crate) fn denies_unkeyed_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    !ty.has_invalid(db)
+        && (is_restricted_root_provider_ty(db, ty)
+            || ty_satisfies_root_only_seal(db, scope, assumptions, ty))
+}
+
 /// Returns `true` if `trait_def` matches `spec` by canonical ingot-root
 /// resolution.
 pub fn trait_matches_registered_spec<'db>(

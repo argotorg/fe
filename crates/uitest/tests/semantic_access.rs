@@ -335,3 +335,39 @@ fn target_root_abilities_explicit_signature_argument() {
     );
     assert!(errors.contains("error[3-0101]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_instance_unkeyed() {
+    let errors = root_diagnostics(
+        Target::Native,
+        r#"
+use std::native::Host
+trait Ping {}
+impl Ping for Host {}
+fn helper() uses (p: Ping) { with (p) {} }
+#[test]
+fn probe() uses (p: Ping) { helper() }
+"#,
+    );
+    assert!(errors.contains("error[8-0168]"), "{errors}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_instance_effect_alias() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+type Ignore<T> = u8
+trait Request<T> {}
+struct Provider {}
+impl<T> Request<T> for Provider {}
+fn helper<T: UnsignedAbs>() uses (r: Request<Ignore<T::Output>>) {}
+#[test]
+fn probe() { with (Provider {}) { helper<i64>() } }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

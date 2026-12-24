@@ -1061,6 +1061,31 @@ fn emit_target_type_diags<'db>(
     let typed = instance.key(db).typed_body(db);
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
+    for (_, expr) in body.exprs(db).iter() {
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::With(entries, _)) = expr else {
+            continue;
+        };
+        for entry in entries {
+            if entry.key_path.is_some() {
+                continue;
+            }
+            let ty = match typed.expr_binding(entry.value) {
+                Some(binding @ LocalBinding::EffectParam { .. }) => {
+                    instance.normalized_binding_ty(db, binding)
+                }
+                _ => instance.normalized_ty(db, typed.expr_ty(db, entry.value)),
+            };
+            if crate::analysis::ty::denies_unkeyed_provider(db, scope, assumptions, ty) {
+                diags.push(Box::new(
+                    crate::analysis::ty::diagnostics::BodyDiag::WithRootOnlyEffect {
+                        primary: entry.value.span(body).into(),
+                        key: None,
+                        given: ty,
+                    },
+                ));
+            }
+        }
+    }
     if !crate::analysis::ty::scope_allows_all_primitives(db, scope)
         && (body
             .exprs(db)

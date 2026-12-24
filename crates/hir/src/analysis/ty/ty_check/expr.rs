@@ -2214,17 +2214,12 @@ impl<'db> TyChecker<'db> {
                 }
                 None => {
                     let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
-                    if !folded_provider_ty.has_invalid(self.db)
-                        && (crate::analysis::ty::is_restricted_root_provider_ty(
-                            self.db,
-                            folded_provider_ty,
-                        ) || crate::analysis::ty::ty_satisfies_root_only_seal(
-                            self.db,
-                            self.env.scope(),
-                            self.env.assumptions(),
-                            folded_provider_ty,
-                        ))
-                    {
+                    if crate::analysis::ty::denies_unkeyed_provider(
+                        self.db,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        folded_provider_ty,
+                    ) {
                         self.push_diag(BodyDiag::WithRootOnlyEffect {
                             primary: binding.value.span(self.body()).into(),
                             key: None,
