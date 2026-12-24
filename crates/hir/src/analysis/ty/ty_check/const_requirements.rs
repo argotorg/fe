@@ -1446,19 +1446,6 @@ fn check_path_application<'db>(
 /// lengths, explicit const arguments of calls, method calls and function
 /// values, and const arguments of the other path segments. Types written in
 /// the body are covered by `check_declared_type_requirements`.
-pub(crate) fn deferred_expression_constants<'db>(
-    db: &'db dyn HirAnalysisDb,
-    owner: BodyOwner<'db>,
-    body: Body<'db>,
-    typed: &TypedBody<'db>,
-) -> impl Iterator<Item = TyId<'db>> {
-    expression_const_bodies(db, owner, body, typed)
-        .into_iter()
-        .map(move |(body, expected)| {
-            TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
-        })
-}
-
 fn expression_const_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,

@@ -419,6 +419,9 @@ impl<'db> TyId<'db> {
             TyData::TyBase(_) | TyData::Never => TyFlags::empty(),
             TyData::TyVar(_) => TyFlags::HAS_VAR,
             TyData::TyParam(_) => TyFlags::HAS_PARAM,
+            TyData::Invalid(InvalidCause::PendingDependency(..)) => {
+                TyFlags::HAS_INVALID | TyFlags::HAS_PENDING
+            }
             TyData::Invalid(_) => TyFlags::HAS_INVALID,
             TyData::TyApp(..)
             | TyData::AssocTy(_)
@@ -426,6 +429,10 @@ impl<'db> TyId<'db> {
             | TyData::ConstTy(_)
             | TyData::TypeEval(_) => ty_flags(db, self),
         }
+    }
+
+    pub fn has_pending(self, db: &dyn HirAnalysisDb) -> bool {
+        self.flags(db).contains(TyFlags::HAS_PENDING)
     }
 
     pub fn has_invalid(self, db: &dyn HirAnalysisDb) -> bool {
@@ -1296,6 +1303,9 @@ impl<'db> TyId<'db> {
             });
         };
         observe(rhs, applicable_ty.const_ty);
+        if rhs.has_pending(db) {
+            return Self::new(db, TyData::TyApp(lhs, rhs));
+        }
 
         let rhs = rhs
             .check_argument_const(
@@ -1344,14 +1354,8 @@ impl<'db> TyId<'db> {
 
     /// Whether application must retain this const argument as deferred metadata.
     pub(crate) fn preserves_const_arg_metadata(self, db: &'db dyn HirAnalysisDb) -> bool {
-        let TyData::ConstTy(ct) = self.data(db) else {
-            return false;
-        };
-        match ct.data(db) {
-            ConstTyData::UnEvaluated { policy, .. } => policy.preserves_metadata(),
-            ConstTyData::Abstract(expr, _) => expr.data(db).is_interface_input_use(db),
-            _ => false,
-        }
+        matches!(self.data(db), TyData::ConstTy(ct)
+        if matches!(ct.data(db), ConstTyData::UnEvaluated { policy, .. } if policy.preserves_metadata()))
     }
 
     pub(crate) fn check_const_ty_without_eval(
@@ -2081,6 +2085,10 @@ impl<'db> ConstAbort<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum InvalidCause<'db> {
+    PendingDependency(
+        super::trait_resolution::PendingReason,
+        Option<crate::hir_def::Mod<'db>>,
+    ),
     /// Type is not fully applied where it is required.
     NotFullyApplied,
 
@@ -2450,6 +2458,7 @@ impl<'db> InvalidCause<'db> {
 impl InvalidCause<'_> {
     pub fn pretty_print(&self, db: &dyn HirAnalysisDb) -> String {
         match self {
+            InvalidCause::PendingDependency(reason, _) => reason.message().into(),
             InvalidCause::KindMismatch { expected, given } => format!(
                 "KindMismatch {{ expected: {:?}, given: {} }}",
                 expected.as_ref().map(|k| k.pretty_print(db)),
@@ -3936,6 +3945,7 @@ pub(crate) fn decompose_ty_app<'db>(
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct TyFlags: u8 {
+        const HAS_PENDING = 0b0010_0000;
         const HAS_INVALID = 0b0000_0001;
         const HAS_VAR = 0b0000_0010;
         const HAS_PARAM = 0b0000_0100;

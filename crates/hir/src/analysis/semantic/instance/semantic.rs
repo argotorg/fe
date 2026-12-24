@@ -177,6 +177,7 @@ pub enum SemanticEffectEnvInstantiationError<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SemanticBodyAdmissionError<'db> {
+    PendingDependency(String),
     BlockedByUpstreamDiagnostics(Box<[crate::analysis::ty::ty_check::SmirLoweringIssue]>),
     IncompleteLoweringPlan(Box<[crate::analysis::ty::ty_check::SmirLoweringIssue]>),
     CallSiteFinalization(crate::analysis::semantic::SemanticDiagnosticId<'db>),
@@ -1796,6 +1797,11 @@ impl<'db> SemanticInstance<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> Result<(), SemanticBodyAdmissionError<'db>> {
         let typed_body = self.key(db).typed_body(db);
+        if let Some(message) = typed_body.pending_dependency() {
+            return Err(SemanticBodyAdmissionError::PendingDependency(
+                message.to_owned(),
+            ));
+        }
         let causes = typed_body.smir_lowering_issues(db).into_boxed_slice();
         if causes.iter().copied().any(SmirLoweringIssue::is_incomplete) {
             return Err(SemanticBodyAdmissionError::IncompleteLoweringPlan(causes));

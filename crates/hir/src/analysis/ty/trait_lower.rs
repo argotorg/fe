@@ -44,20 +44,10 @@ pub(crate) enum ImplSelfKey<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, SalsaValue)]
 pub(crate) struct TraitImplTable<'db> {
+    pub(crate) pending_trait_impls: Vec<ImplTrait<'db>>,
     pub(crate) by_trait: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) unindexed_self: Vec<ImplTrait<'db>>,
-}
-
-fn raw_impl_trait_def<'db>(
-    db: &'db dyn HirAnalysisDb,
-    impl_trait: ImplTrait<'db>,
-) -> Option<Trait<'db>> {
-    let path = impl_trait.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
-    match resolve_type_path_definition(db, path, impl_trait.scope())? {
-        NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) => Some(trait_),
-        NameResKind::Scope(_) | NameResKind::Prim(_) => None,
-    }
 }
 
 fn raw_impl_self_key<'db>(
@@ -123,12 +113,27 @@ pub(crate) fn collect_trait_impls<'db>(
 ) -> TraitImplTable<'db> {
     let mut impl_table = TraitImplTable::default();
     for &impl_ in view.all_impl_traits_at(db).iter() {
-        if let Some(trait_def) = raw_impl_trait_def(db, impl_) {
-            impl_table
-                .by_trait
-                .entry(trait_def)
-                .or_default()
-                .push(impl_);
+        if let Some(path) = impl_
+            .hir_trait_ref(db)
+            .to_opt()
+            .and_then(|r| r.path(db).to_opt())
+        {
+            use crate::analysis::name_resolution::path_resolver::{
+                PathResErrorKind, early_type_definition,
+            };
+            match early_type_definition(db, path, impl_.scope(), true) {
+                Ok(Some(NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_def))))) => {
+                    impl_table
+                        .by_trait
+                        .entry(trait_def)
+                        .or_default()
+                        .push(impl_);
+                }
+                Err(PathResErrorKind::PendingDependency(_)) => {
+                    impl_table.pending_trait_impls.push(impl_)
+                }
+                _ => {}
+            }
         }
         if let Some(self_key) = raw_impl_self_key(db, impl_) {
             impl_table.by_self.entry(self_key).or_default().push(impl_);
@@ -218,6 +223,15 @@ pub(crate) fn lower_checked_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_pending_derive(db) {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
@@ -297,6 +311,15 @@ pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_pending_derive(db) {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
@@ -943,6 +966,12 @@ pub(crate) enum TraitRefLowerError<'db> {
     UnsafeLocalBoundBlanketImpl,
     /// Error is expected to be reported elsewhere.
     Ignored,
+}
+
+impl TraitRefLowerError<'_> {
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self, Self::PathResError(err) if matches!(err.kind, crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(_)))
+    }
 }
 
 #[cfg(test)]

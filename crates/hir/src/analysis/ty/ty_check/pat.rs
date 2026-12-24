@@ -291,6 +291,11 @@ impl<'db> TyChecker<'db> {
                 // failure can depend on the generic arguments of this use,
                 // as `G<0>::C` does with `const C: u256 = 1 / N`.
                 let cause = invalid_cause_from_eval_failure(self.db, owner, failure);
+                if matches!(cause, InvalidCause::PendingDependency(..)) {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    return PatternAnalysisStatus::Invalid;
+                }
                 match TyId::invalid(self.db, cause).emit_diag(self.db, primary.clone()) {
                     Some(fault) => {
                         self.push_diag(TyDiagCollection::from(TyLowerDiag::RevealedConstFault {
@@ -640,6 +645,23 @@ impl<'db> TyChecker<'db> {
                 if let Some(const_view) = trait_.const_(self.db, name)
                     && let Some(ty_binder) = const_view.ty_binder(self.db)
                 {
+                    let cx = crate::analysis::ty::trait_resolution::TraitSolveCx::new(
+                        self.db,
+                        self.env.scope(),
+                    )
+                    .with_assumptions(self.env.assumptions());
+                    if let crate::analysis::ty::trait_resolution::Selection::PendingDependency(
+                        reason,
+                    ) = cx.select_impl(self.db, inst)
+                    {
+                        self.env.defer_for(reason);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(self.db, InvalidCause::PendingDependency(reason, None)),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
                     let instantiated = ty_binder.instantiate(self.db, inst.args(self.db));
                     let ty = self.table.instantiate_to_term(instantiated);
                     let cref = ConstRef::TraitConst {

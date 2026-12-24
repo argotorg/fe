@@ -39,6 +39,7 @@ pub type UnificationResult = Result<(), UnificationError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnificationError {
+    PendingDependency,
     OccursCheckFailed,
     TypeMismatch,
 }
@@ -126,6 +127,9 @@ where
         let ty1 = ty1.fold_with(self.db, self);
         let ty2 = ty2.fold_with(self.db, self);
 
+        if ty1.has_pending(self.db) || ty2.has_pending(self.db) {
+            return Err(UnificationError::PendingDependency);
+        }
         if !ty1.kind(self.db).does_match(ty2.kind(self.db)) {
             return Err(UnificationError::TypeMismatch);
         }
@@ -229,6 +233,9 @@ where
                 .data(self.db)
                 {
                     TyData::ConstTy(const_ty) => *const_ty,
+                    TyData::Invalid(
+                        crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
+                    ) => return Err(UnificationError::PendingDependency),
                     _ => *const_ty1,
                 };
                 let const_ty2 = match normalize_const_tys_for_comparison(
@@ -238,6 +245,9 @@ where
                 .data(self.db)
                 {
                     TyData::ConstTy(const_ty) => *const_ty,
+                    TyData::Invalid(
+                        crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
+                    ) => return Err(UnificationError::PendingDependency),
                     _ => *const_ty2,
                 };
                 self.unify_ty(const_ty1.ty(self.db), const_ty2.ty(self.db))?;

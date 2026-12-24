@@ -396,7 +396,9 @@ impl<'db> GenericArgError<'db> {
     /// is diagnosed once, at its declaration, so an application that requests
     /// it holds an invalid type with no diagnostic of its own.
     pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
-        if self.diagnostic_owner.is_some() {
+        if self.diagnostic_owner.is_some()
+            && !matches!(self.cause, InvalidCause::PendingDependency(..))
+        {
             InvalidCause::Other
         } else {
             self.cause
@@ -562,15 +564,36 @@ impl<'db> GenericParamTypeSet<'db> {
                 // Deferred metadata and omitted defaults stay unevaluated.
                 let evaluate = application.evaluates()
                     || (!from_default && !arg.preserves_const_arg_metadata(db));
-                let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
-                    |failure| GenericArgError {
-                        index: source_param_idx,
-                        from_default,
-                        origin: failure.origin(),
-                        cause: failure.into_cause(),
-                        diagnostic_owner: None,
-                    },
-                )?;
+                let checked = check_argument(db, arg, formal.kind(db), expected, evaluate);
+                let checked = checked.map_err(|failure| GenericArgError {
+                    index: source_param_idx,
+                    from_default,
+                    origin: failure.origin(),
+                    cause: failure.into_cause(),
+                    diagnostic_owner: None,
+                });
+                // ADT and trait applications retain every argument, including
+                // trailing defaults. Preserving a pending slot keeps the head
+                // usable for matching against the other, rigid arguments.
+                let arg = match checked {
+                    Err(GenericArgError {
+                        cause: cause @ InvalidCause::PendingDependency(..),
+                        ..
+                    }) if matches!(
+                        owner,
+                        GenericParamOwner::Trait(_)
+                            | GenericParamOwner::Struct(_)
+                            | GenericParamOwner::Enum(_)
+                    ) =>
+                    {
+                        if arg.has_pending(db) {
+                            arg
+                        } else {
+                            TyId::invalid(db, cause)
+                        }
+                    }
+                    other => other?,
+                };
                 args.push(arg);
             }
             Ok(())

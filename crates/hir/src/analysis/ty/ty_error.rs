@@ -2064,6 +2064,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             TyLowerDiag::ConstEvalBodyCheck(diagnostic).into()
         }
 
+        InvalidCause::PendingDependency(..) => return None,
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),

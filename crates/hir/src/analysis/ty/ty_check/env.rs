@@ -140,6 +140,7 @@ pub(crate) fn func_row_components<'db>(
 }
 
 pub(crate) struct TyCheckEnv<'db> {
+    pub(super) pending_dependency: Option<String>,
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     owner_scope: ScopeId<'db>,
@@ -300,6 +301,14 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    pub(super) fn defer_for(
+        &mut self,
+        reason: crate::analysis::ty::trait_resolution::PendingReason,
+    ) {
+        self.pending_dependency
+            .get_or_insert_with(|| reason.message().into());
+    }
+
     pub(super) fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Result<Self, ()> {
         let Some(body) = owner.body(db) else {
             return Err(());
@@ -335,6 +344,7 @@ impl<'db> TyCheckEnv<'db> {
             body,
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            pending_dependency: None,
             rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
@@ -1822,10 +1832,7 @@ impl<'db> TyCheckEnv<'db> {
     /// the unification table.
     ///
     pub(super) fn finish(mut self, table: &mut UnificationTable<'db>) -> TypedBody<'db> {
-        let mut prober = Prober {
-            table,
-            scope: self.scope(),
-        };
+        let mut prober = Prober::new(table, self.scope());
 
         self.expr_ty
             .values_mut()
@@ -1931,6 +1938,9 @@ impl<'db> TyCheckEnv<'db> {
         );
 
         TypedBodyTables {
+            pending_dependency: self
+                .pending_dependency
+                .or_else(|| prober.pending.map(|reason| reason.message().to_owned())),
             written_target_types: Vec::new(),
             body: Some(self.body),
             result_ty,
@@ -2896,13 +2906,18 @@ impl<'db> LocalBinding<'db> {
 }
 
 pub(super) struct Prober<'db, 'a> {
+    pending: Option<crate::analysis::ty::trait_resolution::PendingReason>,
     table: &'a mut UnificationTable<'db>,
     scope: ScopeId<'db>,
 }
 
 impl<'db, 'a> Prober<'db, 'a> {
     pub(super) fn new(table: &'a mut UnificationTable<'db>, scope: ScopeId<'db>) -> Self {
-        Self { table, scope }
+        Self {
+            table,
+            scope,
+            pending: None,
+        }
     }
 }
 
@@ -2924,6 +2939,13 @@ pub(super) fn string_literal_default_ty<'db>(
 impl<'db> TyFolder<'db> for Prober<'db, '_> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         let ty = self.table.fold_ty(db, ty);
+        if let TyData::Invalid(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(
+            reason,
+            _,
+        )) = ty.data(db)
+        {
+            self.pending.get_or_insert(*reason);
+        }
         if let TyData::ConstTy(const_ty) = ty.data(db)
             && let ConstTyData::TyVar(var, len_ty) = const_ty.data(db)
             && let Some(TyVarSort::StringLen { min_len }) = self.table.unbound_sort(var.key)

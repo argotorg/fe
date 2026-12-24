@@ -873,7 +873,9 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     || (reached_answer_cutoff
                         && goal_query_has_solution(self.db, solve_cx, &query, confirmed))
             }
-            GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => false,
+            GoalSatisfiability::PendingDependency(_)
+            | GoalSatisfiability::ContainsInvalid
+            | GoalSatisfiability::UnSat(_) => false,
         }
     }
 
@@ -927,6 +929,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     let _ = table.unify(constraint, solved);
                 }
                 GoalSatisfiability::NeedsConfirmation { .. }
+                | GoalSatisfiability::PendingDependency(_)
                 | GoalSatisfiability::ContainsInvalid => {
                     needs_confirmation = true;
                 }
@@ -998,6 +1001,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             }
 
             GoalSatisfiability::NeedsConfirmation { .. }
+            | GoalSatisfiability::PendingDependency(_)
             | GoalSatisfiability::ContainsInvalid
             | GoalSatisfiability::UnSat(_) => {
                 let inst_self_ty = table.instantiate_to_term(inst.self_ty(self.db));

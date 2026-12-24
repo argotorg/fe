@@ -3534,13 +3534,20 @@ pub trait Same {}
 impl<T> Same for Pair<T, T> where T: other_mod::Gate {}
 pub struct Buffer<T, const N: usize> { pub data: T }
 impl<T> Same for Buffer<T, 4> where T: other_mod::Gate {}
+impl Mark for Buffer<other_mod::Ready, 4> {}
+pub struct Triple<A, B, C> { pub a: A, pub b: B, pub c: C }
+impl<T> Mark for Triple<T, T, other_mod::Ready> {}
+impl other_mod::Extra<u8> for EmptyGen {}
+pub trait Project<A> { type Out }
+impl Project<other_mod::Ready> for No { type Out = bool }
 impl<T> Same for [T; 4] where T: other_mod::Gate {}
 
 pub struct EmptyGen {}
 impl Generate for EmptyGen {
     fn generate() -> Code<Item> uses (Reflect) {
         quote { pub struct Ready {}
- pub trait Gate {} }
+ pub trait Gate {}
+ pub trait Extra<T> {} }
     }
 }
 
@@ -3549,6 +3556,9 @@ impl Generate for ProbeNegGen {
     fn generate() -> Code<Item> uses (Reflect) {
         let _ = implements<trait Mark>(u256)
         let _ = implements<trait Mark>(Pair<u256, u256>)
+        let _ = implements<trait Mark>(Buffer<bool, 8>)
+        let _ = implements<trait Mark>(Triple<bool, u256, bool>)
+        let _ = implements<trait Project<u256, Out = u256>>(No)
         let _ = implements<trait Typed<u256>>(Wrap<No>)
         let _ = implements<trait Same>(Pair<bool, u256>)
         let _ = implements<trait Same>(Buffer<u256, 8>)
@@ -4018,7 +4028,7 @@ impl Helper {
             .workspace()
             .touch(&mut db, url, Some(source.replace("QUERY", query)));
         let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
-        assert!(errors.contains("unsettled `requires`"), "{errors}");
+        assert!(errors.contains("unsettled `requires`"), "{query}: {errors}");
     }
 }
 
@@ -4916,4 +4926,261 @@ fn implements_closed_helper_bound() {
     );
     let errors = header_diagnostics(&settled);
     assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn implements_pending_constant_pattern() {
+    let source = assoc_const_query()
+        .replace("[u8; <Target as HasItem>::N]", "[u8; length(1)]")
+        .replace(
+            "pub trait Mark {}",
+            r#"
+const fn length(_ x: usize) -> usize {
+    match x {
+        <Target as HasItem>::N => 1,
+        _ => 2,
+    }
+}
+pub trait Mark {}"#,
+        );
+    assert_pending_then_settled(&source);
+}
+
+#[test]
+fn implements_pending_default_overlap() {
+    let source = assoc_const_query().replace(
+        "pub trait Mark {}",
+        "pub trait Mark {}\nimpl Mark for [u8; 1] {}",
+    );
+    assert_pending_then_settled(&source);
+    let errors = header_diagnostics(&source);
+    assert!(
+        errors.contains("19-0000") && !errors.contains("ambiguous or incomplete"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn implements_generated_array_header() {
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+pub trait Mark {}
+impl Mark for [u8; generated::N] {}
+pub struct Maker {}
+impl Generate for Maker {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const N: usize = 2 }
+    }
+}
+pub mod generated with (Maker)
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Mark>([u8; 2])
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#;
+    let errors = header_diagnostics(&source.replace("generated::N", "2"));
+    assert!(errors.is_empty(), "{errors}");
+    let errors = header_diagnostics(source);
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn implements_generic_alias_pending_calls() {
+    for (alias, target) in [
+        (
+            "const fn length<T>() -> usize { <Target as HasItem>::N }\ntype Buf<T> = [u8; length<T>()]",
+            "Buf<bool>",
+        ),
+        (
+            "const fn choose(_ t: Type) -> Type { if <Target as HasItem>::N == 1 { t } else { bool } }\ntype Picked<T> = choose(T)",
+            "Picked<u256>",
+        ),
+    ] {
+        let source = assoc_const_query()
+            .replace(
+                "impl Mark for [u8; <Target as HasItem>::N] {}",
+                &format!("{alias}\nimpl Mark for {target} {{}}"),
+            )
+            .replace(
+                "Mark>([u8; 1])",
+                if target == "Buf<bool>" {
+                    "Mark>([u8; 2])"
+                } else {
+                    "Mark>(bool)"
+                },
+            );
+        let settled = source.replace(
+            "impl HasItem for Target with (Provider)",
+            "impl HasItem for Target { const N: usize = 2 }",
+        );
+        let errors = header_diagnostics(&settled);
+        assert!(errors.is_empty(), "{alias}: {errors}");
+        let errors = header_diagnostics(&source);
+        assert!(errors.contains("19-0000"), "{alias}: {errors}");
+    }
+}
+
+#[test]
+fn implements_closure_written_types() {
+    for body in [
+        "let f = |x: Slot<Target::N>| -> usize { 1 }\n f(Slot {})",
+        "let f = |x: usize| -> Slot<Target::N> { Slot {} }\n let _ = f(1)\n 1",
+    ] {
+        let source = assoc_const_query()
+            .replace("[u8; <Target as HasItem>::N]", "[u8; length()]")
+            .replace("pub trait Mark {}", &format!("struct Slot<const N: usize> {{}}\nconst fn length() -> usize {{ {body} }}\npub trait Mark {{}}"));
+        assert_pending_then_settled(&source);
+    }
+}
+
+#[test]
+fn derive_pending_subject_and_provider() {
+    for (subject, provider) in [
+        ("Slot<Target::N>", "Inspector<2>"),
+        ("Slot<2>", "Inspector<Target::N>"),
+    ] {
+        let source = assoc_const_query()
+            .split("pub trait Mark")
+            .next()
+            .unwrap()
+            .to_owned()
+            + &format!(
+                r#"
+pub struct Slot<const N: usize> {{}}
+pub trait Pick {{ type Out }}
+pub struct Inspector<const N: usize> {{}}
+impl<const N: usize> Derive<trait Pick> for Inspector<N> {{
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        let _ = core::reflect::size_of(subject)
+        let _ = core::reflect::type_eq(subject, Slot<2>)
+        quote {{ type Out = bool }}
+    }}
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        core::meta::empty<Item>()
+    }}
+}}
+impl Pick for {subject} with ({provider})
+"#
+            );
+        assert_pending_then_settled(&source);
+    }
+}
+
+#[test]
+fn generate_loop_pending_bound() {
+    let source = projected_header_query()
+        .replace(
+            "impl Mark for <Target as HasItem>::Item {}",
+            r#"
+use core::iter::Collection
+struct Bag { item: usize }
+impl Collection for Bag where Target: HasItem<Item = bool> {
+    type Cursor = usize
+    type Item = usize
+    const fn start(self) -> usize { 0 }
+    const fn has(self, _ cursor: usize) -> bool { cursor < 1 }
+    const fn next(self, _ cursor: usize) -> usize { cursor + 1 }
+    const fn at(self, _ cursor: usize) -> ref usize { ref self.item }
+}
+"#,
+        )
+        .replace(
+            "let _ = implements<trait Mark>(bool)",
+            "let bag = Bag { item: 0 }\n        for _ in bag {}",
+        );
+    let errors = header_diagnostics(&source.replace(
+        "impl HasItem for Target with (Provider)",
+        "impl HasItem for Target { type Item = bool }",
+    ));
+    assert!(errors.is_empty(), "{errors}");
+    assert_pending_header(&source);
+}
+
+#[test]
+fn derive_pending_request_bound() {
+    let source = PENDING_ASSOCIATED_BINDING
+        .replace("pub struct Target {}", "pub struct Wrap<T> { inner: T }\npub trait Ready {}")
+        .replace("impl HasItem for Target with (Provider)", "impl<T: probe::Gate> HasItem for Wrap<T> with (Provider)")
+        .replace("let _ = implements<trait HasItem<Item = u256>>(Target)\n        core::meta::empty<Item>()", "quote { pub trait Gate {} }");
+    let errors = header_diagnostics(&source.replace("probe::Gate", "Ready"));
+    assert!(errors.is_empty(), "{errors}");
+    let errors = header_diagnostics(&source);
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn implements_pending_trait_arguments() {
+    for (header, goal, subject) in [
+        (
+            "impl Typed<generated::Ready> for No {}",
+            "Typed<u256>",
+            "No",
+        ),
+        (
+            "impl Mark for No where No: Typed<generated::Ready> {}",
+            "Mark",
+            "No",
+        ),
+        (
+            "pub struct Pair<A, B = bool> { first: A, second: B }\nimpl Mark for Pair<generated::Ready> {}",
+            "Mark",
+            "Pair<u256, bool>",
+        ),
+    ] {
+        let source = format!(
+            r#"
+use core::meta::{{Code, Generate, Item}}
+use core::reflect::{{Reflect, implements}}
+pub struct No {{}}
+pub trait Mark {{}}
+pub trait Typed<T> {{}}
+{header}
+pub struct Maker {{}}
+impl Generate for Maker {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        quote {{ pub type Ready = u256 }}
+    }}
+}}
+pub mod generated with (Maker)
+pub struct Probe {{}}
+impl Generate for Probe {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let _ = implements<trait {goal}>({subject})
+        core::meta::empty<Item>()
+    }}
+}}
+pub mod probe with (Probe)
+"#
+        );
+        let settled = header_diagnostics(&source.replace("generated::Ready", "u256"));
+        assert!(settled.is_empty(), "{header}: {settled}");
+        let errors = header_diagnostics(&source);
+        assert!(errors.contains("19-0000"), "{header}: {errors}");
+    }
+}
+
+#[test]
+fn pending_helper_bounds() {
+    for (call, declaration) in [
+        (
+            "helper<u256>()",
+            "const fn helper<T: generated::Gate>() -> bool { true }",
+        ),
+        (
+            "Helper<u256>::check()",
+            "struct Helper<T> {}\nimpl<T: generated::Gate> Helper<T> { const fn check() -> bool { true } }",
+        ),
+    ] {
+        let body = format!("let _ = {call}");
+        let extra = format!("pub trait Gate {{}}\nimpl Gate for u256 {{}}\n{declaration}");
+        let settled = pending_lexical_errors(&body, &extra.replace("generated::Gate", "Gate"));
+        assert!(settled.is_empty(), "{call}: {settled}");
+        let pending = pending_lexical_errors(&body, &extra);
+        assert!(pending.contains("19-0000"), "{call}: {pending}");
+    }
 }

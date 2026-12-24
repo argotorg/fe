@@ -845,6 +845,11 @@ impl<'db> TyChecker<'db> {
         );
         if base_ty.is_some() {
             match self.trait_effect_goal_satisfiability(goal) {
+                GoalSatisfiability::PendingDependency(_) => {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    return None;
+                }
                 GoalSatisfiability::Satisfied(solution) => {
                     self.commit_trait_goal_solution(goal, solution);
                 }

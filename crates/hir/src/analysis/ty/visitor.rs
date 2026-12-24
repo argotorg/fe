@@ -597,3 +597,42 @@ pub fn collect_flags<'db, V: TyVisitable<'db>>(db: &'db dyn HirAnalysisDb, v: V)
 
     collector.flags
 }
+
+/// A normalized projection can carry a more specific reason than the
+/// surrounding application. Only descend into branches flagged as pending.
+pub(crate) fn pending_reason<'db>(
+    db: &'db dyn HirAnalysisDb,
+    value: impl TyVisitable<'db>,
+) -> Option<super::trait_resolution::PendingReason> {
+    use super::trait_resolution::PendingReason;
+    struct Collector<'db> {
+        db: &'db dyn HirAnalysisDb,
+        reason: Option<PendingReason>,
+        seen: rustc_hash::FxHashSet<TyId<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Collector<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if ty.has_pending(self.db)
+                && self.reason != Some(PendingReason::Derive)
+                && self.seen.insert(ty)
+            {
+                walk_ty(self, ty);
+            }
+        }
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            if let InvalidCause::PendingDependency(reason, _) = cause {
+                reason.record(&mut self.reason);
+            }
+        }
+    }
+    let mut collector = Collector {
+        db,
+        reason: None,
+        seen: Default::default(),
+    };
+    value.visit_with(&mut collector);
+    collector.reason
+}

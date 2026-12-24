@@ -38,7 +38,7 @@ use salsa::SalsaValue;
 pub(crate) mod constraint;
 mod table_solver;
 
-pub(crate) use table_solver::{answering_assumption, header_ty_may_unify};
+pub(crate) use table_solver::answering_assumption;
 
 pub(crate) const TRAIT_SOLVER_ROOT_ANSWER_LIMIT: usize = 2;
 
@@ -213,6 +213,7 @@ impl<'db> CanonicalGoalQuery<'db> {
 
 #[derive(Debug, Clone)]
 pub enum Selection<T> {
+    PendingDependency(PendingReason),
     Unique(T),
     Ambiguous(IndexSet<T>),
     NotFound,
@@ -287,6 +288,7 @@ impl<'db> TraitSolveCx<'db> {
             GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
                 Selection::Ambiguous(solutions.iter().map(|s| s.value.implementor).collect())
             }
+            GoalSatisfiability::PendingDependency(reason) => Selection::PendingDependency(reason),
             GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => {
                 Selection::NotFound
             }
@@ -384,23 +386,19 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
             .values()
             .copied()
             .any(|ty| ty.has_invalid(db));
-    if !original_has_invalid && normalized_has_invalid {
+    if !original_has_invalid
+        && normalized_has_invalid
+        && !collect_flags(db, normalized).contains(TyFlags::HAS_PENDING)
+    {
         inst
     } else {
         normalized
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-pub(crate) struct ImplWitness<'db> {
-    pub item: ImplTrait<'db>,
-    pub goal: Option<SolverGoal<'db>>,
-}
-
 #[derive(Default, Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(crate) struct ProofEvidence<'db> {
-    pub goals: Vec<SolverGoal<'db>>,
-    pub witnesses: Vec<ImplWitness<'db>>,
+    pub witnesses: Vec<ImplTrait<'db>>,
 }
 type QueryResult<'db> = (GoalSatisfiability<'db>, ProofEvidence<'db>);
 
@@ -414,6 +412,15 @@ fn is_query_satisfiable<'db>(
     query: Canonical<TraitSolverQuery<'db>>,
     trace: bool,
 ) -> QueryResult<'db> {
+    if query.flags(db).contains(TyFlags::HAS_PENDING) {
+        return (
+            GoalSatisfiability::PendingDependency(
+                super::visitor::pending_reason(db, query.value().goal)
+                    .unwrap_or(PendingReason::Input),
+            ),
+            ProofEvidence::default(),
+        );
+    }
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
         return (
             GoalSatisfiability::ContainsInvalid,
@@ -455,11 +462,13 @@ fn is_query_satisfiable_cycle_fn<'db>(
     _query: Canonical<TraitSolverQuery<'db>>,
     _trace: bool,
 ) -> QueryResult<'db> {
-    if cycle.iteration() >= 8
-        && matches!(
-            last.0,
-            GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
-        )
+    if matches!(last.0, GoalSatisfiability::PendingDependency(_))
+        || (!matches!(value.0, GoalSatisfiability::PendingDependency(_))
+            && cycle.iteration() >= 8
+            && matches!(
+                last.0,
+                GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
+            ))
     {
         last.clone()
     } else {
@@ -477,6 +486,17 @@ fn normalize_projection_step_query<'db>(
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
+    if let Some(reason) = super::visitor::pending_reason(db, query.value().trait_ref) {
+        return Solution {
+            value: ProjectionStep::Resolved {
+                ty: TyId::invalid(
+                    db,
+                    super::ty_def::InvalidCause::PendingDependency(reason, None),
+                ),
+                origin: None,
+            },
+        };
+    }
     if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
         return Solution {
             value: ProjectionStep::Unresolved,
@@ -498,13 +518,19 @@ fn normalize_projection_step_cycle_initial<'db>(
 }
 
 fn normalize_projection_step_cycle_fn<'db>(
-    _db: &'db dyn HirAnalysisDb,
+    db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
     last: &Solution<ProjectionStep<'db>>,
     value: Solution<ProjectionStep<'db>>,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
+    if matches!(last.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+        return *last;
+    }
+    if matches!(value.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+        return value;
+    }
     if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
         Solution {
             value: ProjectionStep::Unresolved,
@@ -520,7 +546,6 @@ pub(crate) fn normalize_projection_step<'db>(
     assoc: &AssocTy<'db>,
     scope: ScopeId<'db>,
     resolve_impls: bool,
-    goals: Option<&mut Vec<SolverGoal<'db>>>,
 ) -> ProjectionStep<'db> {
     let assumptions = if resolve_impls {
         solve_cx.assumptions().extend_all_bounds(db)
@@ -535,9 +560,6 @@ pub(crate) fn normalize_projection_step<'db>(
         assumptions,
         resolve_impls,
     };
-    if let Some(goals) = goals {
-        goals.push(SolverGoal::NormalizesTo(query));
-    }
     let canonicalized = Canonicalized::new(db, query);
     let sol =
         normalize_projection_step_query(db, solve_cx.origin_view(), canonicalized.canonical());
@@ -557,6 +579,9 @@ fn query_has_solution<'db>(
     target: Canonical<TraitInstId<'db>>,
     relation: TargetSolutionMatch,
 ) -> TargetSolutionStatus {
+    if query.flags(db).contains(TyFlags::HAS_PENDING) {
+        return TargetSolutionStatus::Incomplete;
+    }
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
         return TargetSolutionStatus::NotFound;
     }
@@ -671,7 +696,9 @@ pub fn goal_holds<'db>(
         GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
             !solutions.is_empty() && !goal.args(db).iter().any(|ty| ty.has_var(db))
         }
-        GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => false,
+        GoalSatisfiability::PendingDependency(_)
+        | GoalSatisfiability::ContainsInvalid
+        | GoalSatisfiability::UnSat(_) => false,
     }
 }
 
@@ -1694,8 +1721,44 @@ impl TraitSolveCompletion {
     }
 }
 
+/// The order chooses one diagnostic when multiple inputs are pending.
+/// In particular, a matching derive gives more information than an open
+/// goal that a generated module could satisfy. The join is independent
+/// of the order in which tables and candidates are visited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]
+pub enum PendingReason {
+    Input,
+    AuthoredImpl,
+    GeneratedModule,
+    PendingTraitPath,
+    Derive,
+}
+
+impl PendingReason {
+    pub(crate) fn record(self, pending: &mut Option<Self>) {
+        *pending = (*pending).max(Some(self));
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Derive => {
+                "matching derive request has unsettled `requires` bounds or associated items"
+            }
+            Self::PendingTraitPath => {
+                "an authored `impl` names its trait through an unsettled import or pending module"
+            }
+            Self::AuthoredImpl => "an authored `impl` depends on pending generated declarations",
+            Self::GeneratedModule => {
+                "cannot decide trait resolution while generated modules are pending"
+            }
+            Self::Input => "type depends on an unsettled derive interface or pending module",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub enum GoalSatisfiability<'db> {
+    PendingDependency(PendingReason),
     /// Goal is satisfied with the unique solution.
     Satisfied(Solution<TraitGoalSolution<'db>>),
     /// The goal has multiple complete answers or resolution stopped before

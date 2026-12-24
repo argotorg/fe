@@ -279,7 +279,7 @@ impl<'db> TyVisitable<'db> for EvidenceId<'db> {
 /// Whether `goal` names no parameter or inference variable, so neither does
 /// any projection in it: no assumption answers it, and its proof is the same
 /// in every body.
-pub(crate) fn is_closed_goal<'db>(db: &'db dyn HirAnalysisDb, goal: TraitInstId<'db>) -> bool {
+fn is_closed_goal<'db>(db: &'db dyn HirAnalysisDb, goal: TraitInstId<'db>) -> bool {
     !collect_flags(db, goal).intersects(TyFlags::HAS_PARAM | TyFlags::HAS_VAR)
 }
 
@@ -465,7 +465,7 @@ pub(crate) fn instantiated_selection<'db>(
         }
         None => match resolve_trait_impl_instance(db, solve_cx, inst) {
             Selection::Unique(resolved) => Some(resolved),
-            Selection::Ambiguous(_) | Selection::NotFound => None,
+            Selection::PendingDependency(_) | Selection::Ambiguous(_) | Selection::NotFound => None,
         },
     }
 }

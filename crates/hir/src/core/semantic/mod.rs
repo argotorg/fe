@@ -33,8 +33,8 @@ use crate::analysis::ty::diagnostics::{ContractFieldLayoutIssue, ImplDiag, TyLow
 use crate::analysis::ty::effects::rows::RowKey;
 use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::normalize::{
-    NormalizationTrace, impl_assoc_ty_diverges, normalize_from_assumptions, normalize_ty,
-    normalize_ty_preserving_validity, normalize_with_trace,
+    impl_assoc_ty_diverges, normalize_from_assumptions, normalize_ty,
+    normalize_ty_preserving_validity,
 };
 use crate::analysis::ty::shape::{
     Shape, assoc_tys, check_param_product, check_return_shape, check_shape_value, is_param_product,
@@ -4873,110 +4873,6 @@ impl<'db> ImplTrait<'db> {
         self.trait_inst_result_in_mode(db, true)
     }
 
-    pub(crate) fn candidate_header_trace(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        goal: Option<TraitInstId<'db>>,
-    ) -> NormalizationTrace<'db> {
-        use crate::analysis::ty::trait_resolution::header_ty_may_unify;
-        let mut trace = NormalizationTrace::default();
-        trace.checking_header = true;
-        let (Some(hir_ty), Some(trait_ref)) =
-            (self.type_ref(db).to_opt(), self.trait_ref(db).to_opt())
-        else {
-            if !goal.is_some_and(|goal| crate::core::meta_pending::disjoint_goal(db, goal, self)) {
-                trace.unresolved = Some("impl header");
-            }
-            return trace;
-        };
-        let scope = self.scope();
-        let lowering = LoweringContext::deferred().recording_const_dependencies();
-        let (assumptions, complete) =
-            crate::analysis::ty::trait_resolution::constraint::trace_impl_constraints(
-                db,
-                self.into(),
-                &lowering,
-            );
-        let ty = lower_hir_ty_with_minter(db, hir_ty, scope, assumptions, &lowering);
-        let Ok(header) = crate::analysis::ty::trait_lower::lower_trait_ref_with_minter(
-            db,
-            ty,
-            trait_ref,
-            scope,
-            assumptions,
-            None,
-            &lowering,
-        ) else {
-            if !goal.is_some_and(|goal| crate::core::meta_pending::disjoint_goal(db, goal, self)) {
-                trace.unresolved = Some("impl header");
-            }
-            return trace;
-        };
-
-        // Match the structure before normalization. A deferred length can be
-        // the reason selection failed, so it must not roll back bindings
-        // learned from other components or trait arguments.
-        let params = collect_generic_params(db, self.into()).params(db);
-        let mut args = params.to_vec();
-        if let Some(goal) = goal {
-            let mut work: Vec<_> = header
-                .args(db)
-                .iter()
-                .copied()
-                .zip(goal.args(db).iter().copied())
-                .collect();
-            let mut seen = FxHashSet::default();
-            while let Some((pattern, actual)) = work.pop() {
-                if !seen.insert((pattern, actual)) {
-                    continue;
-                }
-                if let (TyData::TyApp(p, a), TyData::TyApp(q, b)) =
-                    (pattern.data(db), actual.data(db))
-                {
-                    work.extend([(*p, *q), (*a, *b)]);
-                } else if let Some(index) = params.iter().position(|&param| param == pattern) {
-                    if !actual.has_var(db) && !actual.has_invalid(db) {
-                        if args[index] != pattern && !header_ty_may_unify(db, args[index], actual) {
-                            return trace;
-                        }
-                        args[index] = actual;
-                    }
-                } else if !header_ty_may_unify(db, pattern, actual) {
-                    return trace;
-                }
-            }
-        }
-        // A predicate can be missing on an unrelated header (for instance
-        // one with a different fixed array length). Apply the same exclusion
-        // as pending-module discovery before reporting incomplete lowering.
-        if (!complete || header.args(db).iter().any(|ty| ty.has_invalid(db)))
-            && goal.is_some_and(|goal| crate::core::meta_pending::disjoint_goal(db, goal, self))
-        {
-            return trace;
-        }
-        if !complete || header.args(db).iter().any(|ty| ty.has_invalid(db)) {
-            trace.unresolved = Some("impl constraint or argument");
-        }
-        for term in lowering.take_const_dependencies() {
-            let term = Binder::bind(self.into(), term).instantiate(db, &args);
-            crate::analysis::ty::const_ty::trace_type_constants(db, term, &mut trace);
-        }
-        for inst in std::iter::once(&header).chain(assumptions.list(db)) {
-            for &input in inst
-                .args(db)
-                .iter()
-                .chain(inst.assoc_type_bindings(db).values())
-            {
-                let input = Binder::bind(self.into(), input).instantiate(db, &args);
-                crate::analysis::ty::const_ty::trace_type_constants(db, input, &mut trace);
-                if input.has_projection(db) {
-                    normalize_with_trace(db, input, scope, assumptions, &mut trace);
-                }
-            }
-        }
-        trace
-    }
-
     fn trait_inst_result_in_mode(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -5003,7 +4899,7 @@ impl<'db> ImplTrait<'db> {
         if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
             return Err(TraitRefLowerError::Ignored);
         }
-        if ty.has_invalid(db) {
+        if ty.has_invalid(db) && !(defer_const_bodies && ty.has_pending(db)) {
             return Err(TraitRefLowerError::Ignored);
         }
 
@@ -5039,6 +4935,9 @@ impl<'db> ImplTrait<'db> {
             trait_inst
         };
 
+        if defer_const_bodies && ty.has_pending(db) {
+            return Ok(trait_inst);
+        }
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
@@ -5264,6 +5163,19 @@ impl<'db> ImplTrait<'db> {
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
         let trait_def = trait_inst.def(db);
+        if self.is_pending_derive(db) {
+            let pending = TyId::invalid(
+                db,
+                InvalidCause::PendingDependency(
+                    crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                    None,
+                ),
+            );
+            return trait_def
+                .assoc_types(db)
+                .filter_map(|assoc| assoc.name(db).map(|name| (name, pending)))
+                .collect();
+        }
         let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
             Some(expected) => TyId::invalid(
                 db,

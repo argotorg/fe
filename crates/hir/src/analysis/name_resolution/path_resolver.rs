@@ -79,6 +79,7 @@ pub struct PathResError<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum PathResErrorKind<'db> {
+    PendingDependency(crate::hir_def::Mod<'db>),
     /// The name is not found.
     NotFound {
         parent: Option<PathRes<'db>>,
@@ -218,6 +219,7 @@ impl<'db> PathResError<'db> {
 
     pub fn print(&self) -> String {
         match &self.kind {
+            PathResErrorKind::PendingDependency(_) => "Pending dependency".to_string(),
             PathResErrorKind::NotFound { .. } => "Not found".to_string(),
             PathResErrorKind::ParseError => "Parse error".to_string(),
             PathResErrorKind::InvalidGenericArg => "Invalid generic argument".to_string(),
@@ -341,6 +343,7 @@ impl<'db> PathResError<'db> {
         };
 
         let diag = match kind {
+            PathResErrorKind::PendingDependency(_) => return None,
             PathResErrorKind::ParseError
             | PathResErrorKind::InvalidGenericArg
             | PathResErrorKind::InvalidFamilyArg => return None,
@@ -848,24 +851,37 @@ pub(crate) fn resolve_type_path_definition<'db>(
     path: PathId<'db>,
     scope: ScopeId<'db>,
 ) -> Option<NameResKind<'db>> {
+    early_type_definition(db, path, scope, false).ok().flatten()
+}
+
+/// The import graph itself needs raw definitions to classify imports.
+/// The trait index also needs to distinguish pending paths from absent ones.
+pub(crate) fn early_type_definition<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    check_imports: bool,
+) -> Result<Option<NameResKind<'db>>, PathResErrorKind<'db>> {
     let mut parent_scope = None;
     for segment_idx in 0..path.len(db) {
-        let segment = path.segment(db, segment_idx)?;
+        let Some(segment) = path.segment(db, segment_idx) else {
+            return Ok(None);
+        };
         if let PathKind::BoundItem { item, .. } = segment.kind(db) {
             let target_scope = match item {
                 crate::hir_def::BoundTarget::Authored(scope) => scope.resolve(db),
                 crate::hir_def::BoundTarget::Primitive(prim) => {
-                    return (segment_idx + 1 == path.len(db)).then_some(NameResKind::Prim(prim));
+                    return Ok((segment_idx + 1 == path.len(db)).then_some(NameResKind::Prim(prim)));
                 }
             };
             if segment_idx + 1 == path.len(db) {
-                return Some(NameResKind::Scope(target_scope));
+                return Ok(Some(NameResKind::Scope(target_scope)));
             }
             parent_scope = Some(target_scope);
             continue;
         }
         if !matches!(segment.kind(db), PathKind::Ident { .. }) {
-            return None;
+            return Ok(None);
         }
         let query_scope = parent_scope.unwrap_or_else(|| {
             if !segment.is_self_ty(db)
@@ -898,11 +914,17 @@ pub(crate) fn resolve_type_path_definition<'db>(
                 scope
             }
         });
+        if check_imports
+            && let Some(ident) = segment.ident(db).to_opt()
+            && let Some(module) =
+                crate::core::meta_pending::pending_name(db, query_scope, ident, NameDomain::TYPE)
+        {
+            return Err(PathResErrorKind::PendingDependency(module));
+        }
         let query = make_query(db, segment, query_scope);
-        let resolved = resolve_query(db, query)
-            .pick(NameDomain::TYPE)
-            .as_ref()
-            .ok()?;
+        let Ok(resolved) = resolve_query(db, query).pick(NameDomain::TYPE) else {
+            return Ok(None);
+        };
         if let Some(p_scope) = parent_scope
             && matches!(p_scope, ScopeId::Item(ItemKind::Mod(_)))
             && let Some(origin) = segment.root_quote_origin(db)
@@ -910,14 +932,14 @@ pub(crate) fn resolve_type_path_definition<'db>(
             && nearest_generated_root_mod(db, p_scope) == Some(gen_root)
             && is_blocked_quoted_mod_member(db, segment, resolved, origin, gen_root)
         {
-            return None;
+            return Ok(None);
         }
         if segment_idx + 1 == path.len(db) {
-            return Some(resolved.kind);
+            return Ok(Some(resolved.kind));
         }
         parent_scope = resolved.scope();
     }
-    None
+    Ok(None)
 }
 
 /// Makes the query for the last segment of `path` in `scope`. Only a path's
@@ -1922,6 +1944,13 @@ fn trait_arg_path_error<'db>(
             visited += 1;
             match resolve_path_with_minter(db, arg_path, scope, assumptions, false, lowering_cx) {
                 Ok(PathRes::Ty(_) | PathRes::TyAlias(..)) => None,
+                // Pending paths have a slot in the lowered trait reference.
+                // Wrapping them in TraitGenericArgType here would discard
+                // the entire candidate before argument completion.
+                Err(PathResError {
+                    kind: PathResErrorKind::PendingDependency(_),
+                    ..
+                }) => None,
                 result if position == TypePosition::GenericArg => {
                     match lower_type_position_path(
                         db,
@@ -2162,6 +2191,14 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         is_tail,
         ..
     } = cx;
+    if let Some(PathRes::Mod(ScopeId::Item(ItemKind::Mod(module)))) = parent_res
+        && module.is_pending_mod(db)
+    {
+        return Err(PathResError::new(
+            PathResErrorKind::PendingDependency(module),
+            path,
+        ));
+    }
     if let PathKind::Type(type_) = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -2211,9 +2248,12 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                 TypePosition::Type,
                 lowering_cx,
             )
-            .map_err(|inner| PathResError {
-                kind: PathResErrorKind::QualifiedTypeType(Box::new(Err(inner))),
-                failed_at: path,
+            .map_err(|inner| match inner.kind {
+                PathResErrorKind::PendingDependency(_) => inner,
+                _ => PathResError {
+                    kind: PathResErrorKind::QualifiedTypeType(Box::new(Err(inner))),
+                    failed_at: path,
+                },
             })?,
             _ => lower_hir_ty_with_minter(db, type_, scope, assumptions, lowering_cx),
         };
@@ -2234,6 +2274,11 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             Err(err) => {
                 let trait_path = trait_.path(db).to_opt().unwrap_or(path);
                 let err = match err {
+                    TraitRefLowerError::PathResError(e)
+                        if matches!(e.kind, PathResErrorKind::PendingDependency(_)) =>
+                    {
+                        e
+                    }
                     TraitRefLowerError::PathResError(e) => PathResError {
                         kind: PathResErrorKind::QualifiedTypeTrait(Box::new(Err(e))),
                         failed_at: path,
@@ -2403,6 +2448,20 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             is_blocked_quoted_mod_member(db, path, r, origin, gen_root)
         })
     };
+    let domain = if is_tail && resolve_tail_as_value {
+        NameDomain::VALUE
+    } else {
+        NameDomain::TYPE
+    };
+    if let Some(ident) = path.ident(db).to_opt()
+        && let Some(module) =
+            crate::core::meta_pending::pending_name(db, query_scope, ident, domain)
+    {
+        return Err(PathResError::new(
+            PathResErrorKind::PendingDependency(module),
+            path,
+        ));
+    }
     let bucket = resolve_query(db, make_query(db, path, query_scope));
     let value = (is_tail && resolve_tail_as_value).then(|| match bucket.pick(NameDomain::VALUE) {
         Ok(r) if is_blocked(r) => Err(NameResolutionError::NotFound),

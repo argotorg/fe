@@ -260,6 +260,7 @@ fn ingot_trait_env_cycle_initial<'db>(
 ) -> TraitEnv<'db> {
     // Return an empty trait environment when we detect a cycle
     TraitEnv {
+        pending_trait_impls: Vec::new(),
         impls: FxHashMap::default(),
         impls_by_self: FxHashMap::default(),
         unindexed_self_impls: Vec::new(),
@@ -464,6 +465,7 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
     match resolve_trait_impl_instance_query(db, solve_cx, inst) {
         ImplSelection::Unique(resolved) => Selection::Unique(resolved),
         ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
+        ImplSelection::PendingDependency(reason) => Selection::PendingDependency(reason),
         ImplSelection::NotFound => Selection::NotFound,
     }
 }
@@ -471,6 +473,7 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
 /// An implementation selection, without candidates for an ambiguous one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum ImplSelection<'db> {
+    PendingDependency(super::trait_resolution::PendingReason),
     Unique(ResolvedImplInstance<'db>),
     Ambiguous,
     NotFound,
@@ -495,6 +498,7 @@ fn resolve_trait_impl_instance_query<'db>(
         // the caller must not consume and attempt to fold inference variables
         // owned by the caller through a fresh local table.
         Selection::Ambiguous(_) => ImplSelection::Ambiguous,
+        Selection::PendingDependency(reason) => ImplSelection::PendingDependency(reason),
         Selection::NotFound => ImplSelection::NotFound,
     }
 }
@@ -795,7 +799,7 @@ pub fn assoc_const_body_template_for_trait_inst<'db>(
     let resolved = match resolve_trait_impl_instance(db, solve_cx, inst) {
         Selection::Unique(resolved) => resolved,
         Selection::Ambiguous(_ambiguous) => return None,
-        Selection::NotFound => return None,
+        Selection::PendingDependency(_) | Selection::NotFound => return None,
     };
     selected_assoc_const_body_template(db, solve_cx, resolved, const_name)
 }
@@ -806,6 +810,9 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
     resolved: ResolvedImplInstance<'db>,
     const_name: IdentId<'db>,
 ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>)> {
+    if resolved.selected().is_pending_derive(db) {
+        return None;
+    }
     let explicit = match resolved.selected().origin(db) {
         ImplementorOrigin::Hir(impl_trait) => impl_trait
             .assoc_consts(db)
@@ -869,6 +876,7 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
 /// implementors which can be used in the ingot.
 #[derive(Debug, PartialEq, Eq, Clone, SalsaValue)]
 pub(crate) struct TraitEnv<'db> {
+    pub(crate) pending_trait_impls: Vec<ImplTrait<'db>>,
     /// Syntax-only impl candidates grouped by trait definition.
     pub(crate) impls: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
 
@@ -887,6 +895,7 @@ impl<'db> TraitEnv<'db> {
         let mut impls: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>> = FxHashMap::default();
         let mut impls_by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>> =
             FxHashMap::default();
+        let mut pending_trait_impls = Vec::new();
         let mut unindexed_self_impls = Vec::new();
 
         for impl_map in view
@@ -909,12 +918,14 @@ impl<'db> TraitEnv<'db> {
                     .or_default()
                     .extend(implementors.iter().copied());
             }
+            pending_trait_impls.extend(impl_map.pending_trait_impls.iter().copied());
             unindexed_self_impls.extend(impl_map.unindexed_self.iter().copied());
         }
 
         Self {
             impls,
             impls_by_self,
+            pending_trait_impls,
             unindexed_self_impls,
             view,
         }
@@ -980,6 +991,10 @@ impl<'db> ImplementorId<'db> {
             IndexMap::new(),
             ImplementorOrigin::Assumption,
         )
+    }
+
+    pub(crate) fn is_pending_derive(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(self.origin(db), ImplementorOrigin::Hir(item) if item.is_pending_derive(db))
     }
 
     pub(crate) fn hir_impl_trait(self, db: &'db dyn HirAnalysisDb) -> ImplTrait<'db> {

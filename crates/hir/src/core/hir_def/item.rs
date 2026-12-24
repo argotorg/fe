@@ -1545,6 +1545,11 @@ impl<'db> ImplTrait<'db> {
         self.flags(db).derive_provider
     }
 
+    pub(crate) fn is_pending_derive(self, db: &'db dyn HirDb) -> bool {
+        self.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+            && self.derive_request_key(db).is_some()
+    }
+
     /// Returns the canonical URL-keyed [`common::generation::RequestKey`] when
     /// this `ImplTrait` is an authored `impl ... with (Provider)` derive request.
     pub fn derive_request_key(self, db: &'db dyn HirDb) -> Option<common::generation::RequestKey> {

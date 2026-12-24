@@ -18,7 +18,9 @@ use super::{
     fold::{TyFoldable, TyFolder},
     shape::Shape,
     trait_def::TraitInstId,
-    trait_resolution::{PredicateListId, ProjectionStep, TraitSolveCx, normalize_projection_step},
+    trait_resolution::{
+        PredicateListId, ProjectionStep, ProofEvidence, TraitSolveCx, normalize_projection_step,
+    },
     ty_def::{InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId, TyParam},
     ty_error::first_invalid_ty_cause,
     visitor::{TyVisitor, collect_flags, walk_ty},
@@ -44,110 +46,21 @@ where
     ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
 }
 
-pub(crate) struct NormalizationWitness<'db> {
-    pub solve_cx: TraitSolveCx<'db>,
-    pub goal: TraitInstId<'db>,
-    pub selected: ImplTrait<'db>,
-}
-
-#[derive(Default)]
-pub(crate) struct NormalizationTrace<'db> {
-    projected_sources: Vec<(ImplTrait<'db>, TraitInstId<'db>, IdentId<'db>)>,
-    pub checking_header: bool,
-    pub unresolved: Option<&'static str>,
-    pub const_work: usize,
-    pub incomplete: bool,
-    pub goals: Vec<super::trait_resolution::SolverGoal<'db>>,
-    pub witnesses: Vec<NormalizationWitness<'db>>,
-}
-
-impl<'db> NormalizationTrace<'db> {
-    pub(crate) fn record_candidate_bindings(
-        &mut self,
-        db: &'db dyn HirAnalysisDb,
-        item: ImplTrait<'db>,
-        goal: TraitInstId<'db>,
-        projection: Option<IdentId<'db>>,
-    ) {
-        if let Some(name) = projection {
-            self.projected_sources.push((item, goal, name));
-        }
-        for binding in goal.assoc_type_bindings(db).keys() {
-            self.projected_sources.push((item, goal, binding.name));
-        }
-    }
-
-    /// A predicate binding compares the selected type even if there was
-    /// no explicit projection in the query's input syntax.
-    pub(crate) fn record_binding_sources(
-        &mut self,
-        db: &'db dyn HirAnalysisDb,
-        item: ImplTrait<'db>,
-        goal: super::trait_resolution::SolverGoal<'db>,
-    ) {
-        use super::trait_resolution::SolverGoal;
-        match goal {
-            SolverGoal::Trait(query) => self.record_candidate_bindings(db, item, query.goal, None),
-            SolverGoal::NormalizesTo(query) => {
-                self.projected_sources
-                    .push((item, query.trait_ref.as_predicate(db), query.name))
-            }
-            SolverGoal::NormalizeEither(..) => {
-                unreachable!("the proof records only the selected projection")
-            }
-        }
-    }
-
-    /// A selected projection can erase constant expressions from its RHS.
-    /// Recover the deferred binding for this specific impl and substitution.
-    /// Its constant bodies may themselves reference further projections.
-    pub(crate) fn finish_sources(&mut self, db: &'db dyn HirAnalysisDb) {
-        use super::trait_def::instantiate_selected_impl;
-        use super::trait_lower::{complete_candidate_impl_assoc_ty, lower_impl_trait_header};
-        let mut seen = FxHashSet::default();
-        while let Some((item, goal, name)) = self.projected_sources.pop() {
-            if !seen.insert((item, goal, name)) {
-                continue;
-            }
-            let source = lower_impl_trait_header(db, item)
-                .and_then(|header| complete_candidate_impl_assoc_ty(db, header, name))
-                .and_then(|header| instantiate_selected_impl(db, header, goal))
-                .and_then(|selected| selected.instantiated_assoc_ty(db, name));
-            let Some(source) = source else {
-                self.incomplete = true;
-                break;
-            };
-            super::const_ty::trace_type_constants(db, source, self);
-            if self.incomplete {
-                break;
-            }
-        }
-    }
-}
-
-pub(crate) fn normalize_with_trace<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    trace: &mut NormalizationTrace<'db>,
-) -> TyId<'db> {
-    let mut normalizer = TypeNormalizer::new(db, scope, assumptions, true);
-    normalizer.trace = Some(std::mem::take(trace));
-    let ty = ty.fold_with(db, &mut normalizer);
-    *trace = normalizer.trace.expect("traced normalization");
-    ty
-}
-
 pub(crate) fn normalize_reflection_input<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
-) -> (TyId<'db>, NormalizationTrace<'db>) {
-    let mut trace = NormalizationTrace::default();
-    super::const_ty::trace_type_constants(db, ty, &mut trace);
-    let ty = normalize_with_trace(db, ty, scope, PredicateListId::empty_list(db), &mut trace);
-    (ty, trace)
+    assumptions: PredicateListId<'db>,
+) -> (TyId<'db>, ProofEvidence<'db>) {
+    let mut normalizer = TypeNormalizer::new(db, scope, assumptions, true);
+    normalizer.proof = Some(ProofEvidence::default());
+    let ty = ty.fold_with(db, &mut normalizer);
+    (
+        ty,
+        normalizer
+            .proof
+            .expect("reflection collects impl witnesses"),
+    )
 }
 
 /// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
@@ -158,7 +71,7 @@ pub(crate) fn normalize_ty_preserving_validity<'db>(
     assumptions: PredicateListId<'db>,
 ) -> TyId<'db> {
     let normalized = normalize_ty(db, ty, scope, assumptions);
-    if !ty.has_invalid(db) && normalized.has_invalid(db) {
+    if !ty.has_invalid(db) && normalized.has_invalid(db) && !normalized.has_pending(db) {
         ty
     } else {
         normalized
@@ -238,7 +151,7 @@ pub(crate) const PROJECTION_WORK_LIMIT: usize = 65536;
 /// Folds a value, normalizing each projection in it with
 /// [`normalize_projection`].
 struct TypeNormalizer<'db> {
-    trace: Option<NormalizationTrace<'db>>,
+    proof: Option<ProofEvidence<'db>>,
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
@@ -305,7 +218,7 @@ impl<'db> TypeNormalizer<'db> {
             resolve_impls,
             mark_divergent: true,
             folded: FxHashMap::default(),
-            trace: None,
+            proof: None,
             state: None,
         }
     }
@@ -366,10 +279,10 @@ fn normalize_projection<'db>(
 fn normalize_projection_inner<'db>(
     db: &'db dyn HirAnalysisDb,
     query: ProjectionQuery<'db>,
-    trace: &mut Option<NormalizationTrace<'db>>,
+    proof: &mut Option<ProofEvidence<'db>>,
 ) -> NormalizedProjection<'db> {
     let mut normalizer = TypeNormalizer {
-        trace: trace.take(),
+        proof: proof.take(),
         db,
         scope: query.scope(db),
         assumptions: query.assumptions(db),
@@ -387,7 +300,7 @@ fn normalize_projection_inner<'db>(
         }),
     };
     let result = normalizer.fold_projection_inner(db, query.ty(db));
-    *trace = normalizer.trace;
+    *proof = normalizer.proof;
     result
 }
 
@@ -409,6 +322,12 @@ fn normalize_projection_cycle_fn<'db>(
     value: NormalizedProjection<'db>,
     query: ProjectionQuery<'db>,
 ) -> NormalizedProjection<'db> {
+    if matches!(last, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        return *last;
+    }
+    if matches!(value, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        return value;
+    }
     let unresolved = NormalizedProjection::Ty(query.ty(db));
     if cycle.iteration() >= 8 && *last == unresolved {
         unresolved
@@ -795,8 +714,8 @@ impl<'db> TypeNormalizer<'db> {
                 self.resolve_impls,
                 self.mark_divergent,
             );
-            if self.trace.is_some() {
-                normalize_projection_inner(db, query, &mut self.trace)
+            if self.proof.is_some() {
+                normalize_projection_inner(db, query, &mut self.proof)
             } else {
                 normalize_projection(db, query)
             }
@@ -910,7 +829,6 @@ impl<'db> TypeNormalizer<'db> {
                             &folded_assoc,
                             self.scope,
                             self.resolve_impls,
-                            self.trace.as_mut().map(|trace| &mut trace.goals),
                         ) {
                             ProjectionStep::Limit => None,
                             ProjectionStep::Unresolved => Some(folded_ty),
@@ -918,17 +836,8 @@ impl<'db> TypeNormalizer<'db> {
                                 ty: replacement,
                                 origin,
                             } => {
-                                if let (Some(item), Some(trace)) = (origin, &mut self.trace) {
-                                    trace.projected_sources.push((
-                                        item,
-                                        target.as_predicate(db),
-                                        assoc.name,
-                                    ));
-                                    trace.witnesses.push(NormalizationWitness {
-                                        solve_cx,
-                                        goal: target.as_predicate(db),
-                                        selected: item,
-                                    });
+                                if let (Some(item), Some(proof)) = (origin, &mut self.proof) {
+                                    proof.witnesses.push(item);
                                 }
                                 if let Some(impl_) = origin
                                     && self.mark_divergent

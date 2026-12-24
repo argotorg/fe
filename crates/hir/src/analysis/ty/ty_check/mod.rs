@@ -1,7 +1,6 @@
 mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
-pub(crate) use const_requirements::deferred_expression_constants;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
     canonical_size_equality_const, check_declared_type_requirements, constructed_type_is_valid,
@@ -1927,6 +1926,7 @@ fn typed_body_for_bodyless_func<'db>(
     }
     let bindings = func_param_bindings(db, func, mode);
     TypedBodyTables {
+        pending_dependency: None,
         written_target_types: Vec::new(),
         body: None,
         result_ty,
@@ -3012,6 +3012,9 @@ impl<'db> TyChecker<'db> {
         obligation.goal = self.normalize_trait_goal(obligation.goal);
         let goal = obligation.goal;
         let flags = collect_flags(db, goal);
+        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, goal) {
+            self.env.defer_for(reason);
+        }
         if flags.contains(TyFlags::HAS_INVALID) || self.has_dead_inference_keys(&goal) {
             return TraitObligationOutcome::Discharged;
         }
@@ -3152,6 +3155,15 @@ impl<'db> TyChecker<'db> {
                     TraitObligationOutcome::Requeue(obligation)
                 }
             }
+            GoalSatisfiability::PendingDependency(_)
+                if !final_pass && flags.contains(TyFlags::HAS_VAR) =>
+            {
+                TraitObligationOutcome::Requeue(obligation)
+            }
+            GoalSatisfiability::PendingDependency(reason) => {
+                self.env.defer_for(reason);
+                TraitObligationOutcome::Discharged
+            }
             GoalSatisfiability::ContainsInvalid => TraitObligationOutcome::Discharged,
         }
     }
@@ -3173,6 +3185,11 @@ impl<'db> TyChecker<'db> {
             );
         }
         match self.table.unify(equality.actual, equality.expected) {
+            Err(UnificationError::PendingDependency) => {
+                self.env
+                    .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                true
+            }
             Ok(()) => true,
             Err(UnificationError::TypeMismatch) => !self.retain_or_report_mismatch(equality),
             Err(UnificationError::OccursCheckFailed) => {
@@ -3544,6 +3561,11 @@ impl<'db> TyChecker<'db> {
 
         let ret_ty = self.normalize_ty(callable.ret_ty(db));
         match self.table.unify(expr_ty, ret_ty) {
+            Err(UnificationError::PendingDependency) => {
+                self.env
+                    .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                return;
+            }
             Ok(()) => {}
             Err(UnificationError::TypeMismatch) => {
                 self.push_diag(BodyDiag::TypeMismatch {
@@ -4121,6 +4143,16 @@ impl<'db> TyChecker<'db> {
             lower_hir_ty(self.db, hir_ty, scope, assumptions)
         };
 
+        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, ty) {
+            self.env.defer_for(reason);
+        } else if ty.has_projection(self.db)
+            && scope.ingot_view(self.db).stage(self.db) == common::ingot::Stage::InterfaceInput
+        {
+            let normalized = self.normalize_ty(ty);
+            if normalized.has_pending(self.db) {
+                return normalized;
+            }
+        }
         // The written type's errors; its bounds are checked with every other
         // type written where it is (`written_types`).
         let errors = check_written_ty(
@@ -4926,6 +4958,17 @@ impl<'db> TyChecker<'db> {
             _ => self.table.unify(actual, expected),
         };
         match unified {
+            Err(UnificationError::PendingDependency) => {
+                self.env
+                    .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                TyId::invalid(
+                    self.db,
+                    InvalidCause::PendingDependency(
+                        crate::analysis::ty::trait_resolution::PendingReason::Input,
+                        None,
+                    ),
+                )
+            }
             Ok(()) => {
                 // FIXME: This is a temporary workaround, this should be removed when we
                 // implement subtyping.
@@ -4969,6 +5012,23 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    fn defer_path(&mut self, path: PathId<'db>, module: crate::hir_def::Mod<'db>) {
+        let db = self.db;
+        let name = path
+            .ident(db)
+            .to_opt()
+            .map(|i| i.data(db).as_str())
+            .unwrap_or("item");
+        let module = module
+            .name(db)
+            .to_opt()
+            .map(|i| i.data(db).as_str())
+            .unwrap_or("module");
+        self.env.pending_dependency = Some(format!(
+            "name `{name}` depends on an unsettled import or path through pending module `{module}`"
+        ));
+    }
+
     fn resolve_path(
         &mut self,
         path: PathId<'db>,
@@ -4984,42 +5044,53 @@ impl<'db> TyChecker<'db> {
         let table = &mut self.table;
         let mut invisible = None;
         let mut requirements = PathRequirements::default();
-        let mut observe_segment =
-            |segment: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
-                // The stripped constructor head has no operands yet. Its bounds
-                // and expansion are checked with the actual arguments in CTFE.
-                let constructor = !resolve_tail_as_value && segment == path;
-                // An alias named without all its arguments infers the rest, as a
-                // generic type named without its arguments does.
-                if !constructor
-                    && let PathRes::TyAlias(alias, ty, args) = reso
-                    && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
-                {
-                    let given = lower_generic_arg_list(
-                        db,
-                        segment.generic_args(db),
-                        scope,
-                        assumptions,
-                        lowering_cx,
-                    );
-                    // A parameter whose declaration is invalid stands for itself.
-                    (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
-                        Some(if param.invalid_cause(db).is_some() {
-                            param
-                        } else {
-                            table.new_var_from_param(param)
-                        })
-                    });
+        let mut observe_segment = |segment: PathId<'db>,
+                                   reso: &mut PathRes<'db>,
+                                   assoc_trait_nameable| {
+            // The stripped constructor head has no operands yet. Its bounds
+            // and expansion are checked with the actual arguments in CTFE.
+            let constructor = !resolve_tail_as_value && segment == path;
+            // An alias named without all its arguments infers the rest, as a
+            // generic type named without its arguments does.
+            if !constructor
+                && let PathRes::TyAlias(alias, ty, args) = reso
+                && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
+            {
+                let given = lower_generic_arg_list(
+                    db,
+                    segment.generic_args(db),
+                    scope,
+                    assumptions,
+                    lowering_cx,
+                );
+                // A parameter whose declaration is invalid stands for itself.
+                (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
+                    Some(if param.invalid_cause(db).is_some() {
+                        param
+                    } else {
+                        table.new_var_from_param(param)
+                    })
+                });
+            }
+            if segment != path
+                && let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = reso
+                && scope.ingot_view(db).stage(db) == common::ingot::Stage::InterfaceInput
+            {
+                // A method or associated item can erase its receiver.
+                let receiver = normalize_ty(db, *ty, scope, assumptions);
+                if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, receiver) {
+                    self.env.defer_for(reason);
                 }
-                if !constructor {
-                    requirements.add(db, segment, reso, || segment != path);
-                }
-                if invisible.is_some() {
-                    return;
-                }
-                invisible =
-                    segment_visibility_error(self.db, segment, reso, assoc_trait_nameable, scope);
-            };
+            }
+            if !constructor {
+                requirements.add(db, segment, reso, || segment != path);
+            }
+            if invisible.is_some() {
+                return;
+            }
+            invisible =
+                segment_visibility_error(self.db, segment, reso, assoc_trait_nameable, scope);
+        };
 
         let res = resolve_path_with_observer_and_minter(
             db,
@@ -5040,6 +5111,10 @@ impl<'db> TyChecker<'db> {
             self.diags.push(diag.into());
         }
 
+        if let Err(err) = &res
+            && let crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(module) = err.kind {
+            self.defer_path(err.failed_at, module);
+        }
         // A path that fails whatever its arguments are reports that alone.
         if let Err(err) = &res
             && err.is_independent_of_args(self.db)
@@ -5225,12 +5300,16 @@ impl<'db> TyChecker<'db> {
 
     /// Resolve associated type to concrete type if possible
     fn normalize_ty(&mut self, ty: TyId<'db>) -> TyId<'db> {
-        normalize_ty(
+        let normalized = normalize_ty(
             self.db,
             ty.fold_with(self.db, &mut self.table),
             self.env.scope(),
             self.env.assumptions(),
-        )
+        );
+        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, normalized) {
+            self.env.defer_for(reason);
+        }
+        normalized
     }
 }
 
@@ -5510,6 +5589,7 @@ mod typed_body_tables {
     /// Shared storage behind [`TypedBody`]; its fields are private to type checking.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TypedBodyTables<'db> {
+        pub(super) pending_dependency: Option<String>,
         pub(super) body: Option<Body<'db>>,
         /// Written annotations and arguments survive specialization even
         /// when the enclosing operation erases them from its result type.
@@ -6177,6 +6257,10 @@ impl<'db> From<TypedBodyTables<'db>> for TypedBody<'db> {
 }
 
 impl<'db> TypedBody<'db> {
+    pub(crate) fn pending_dependency(&self) -> Option<&str> {
+        self.tables.pending_dependency.as_deref()
+    }
+
     pub(crate) fn written_target_types(&self) -> &[(TyId<'db>, DynLazySpan<'db>)] {
         &self.tables.written_target_types
     }
@@ -6719,36 +6803,6 @@ impl<'db> TypedBody<'db> {
         let ty =
             crate::analysis::ty::binder::Binder::bind(func.into(), receiver).instantiate(db, args);
         normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
-    }
-
-    /// All callables whose types and bodies can contribute dependencies,
-    /// including implicit panic paths and the loop protocol.
-    pub(crate) fn callables(&self) -> impl Iterator<Item = &Callable<'db>> {
-        let expressions = self
-            .tables
-            .semantic_expr_lowering
-            .values()
-            .flat_map(|lowering| {
-                match lowering {
-                    SemanticExprLowering::SumShape { method, panic, .. } => {
-                        [Some(method), panic.as_ref()]
-                    }
-                    SemanticExprLowering::Call { callable }
-                    | SemanticExprLowering::CodeRegionIntrinsic { callable, .. }
-                    | SemanticExprLowering::ConstIntrinsic { callable, .. } => {
-                        [Some(callable), None]
-                    }
-                }
-                .into_iter()
-                .flatten()
-            });
-        let loops = self
-            .tables
-            .for_loop_plans
-            .values()
-            .flatten()
-            .flat_map(|plan| plan.calls.iter().map(|call| &call.callable));
-        expressions.chain(loops)
     }
 
     pub fn callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {
@@ -8323,6 +8377,7 @@ impl<'db> TypedBody<'db> {
 
     fn empty(db: &'db dyn HirAnalysisDb) -> Self {
         TypedBodyTables {
+            pending_dependency: None,
             written_target_types: Vec::new(),
             body: None,
             result_ty: TyId::unit(db),

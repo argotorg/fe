@@ -196,6 +196,10 @@ impl<'db> CtfeError<'db> {
         cause: InvalidCause<'db>,
     ) -> Self {
         match cause {
+            InvalidCause::PendingDependency(reason, _) => Self::PendingDependency {
+                origin,
+                message: reason.message().into(),
+            },
             InvalidCause::ConstEvalUserFail {
                 call_site,
                 site,
@@ -714,7 +718,6 @@ struct CtfeMachine<'db, 'body> {
     trust_root: Option<common::ingot::Ingot<'db>>,
     /// Request site scope for `Derive` or `Generate` hooks (determines the
     /// authoritative ingot for `implements<P>` queries).
-    checked_projections: rustc_hash::FxHashSet<SemanticInstance<'db>>,
     request_scope: Option<crate::hir_def::scope_graph::ScopeId<'db>>,
     /// Per-machine slice cache for opened Salsa `AssetFile` handles, populated
     /// after registering the Salsa dependency via `file.bytes(self.db)`.
@@ -1418,7 +1421,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             next_scope_id: 1,
             derive_subject_delegation: None,
             trust_root: None,
-            checked_projections: Default::default(),
             request_scope: None,
             asset_cache: FxHashMap::default(),
             code_string_bytes: 0,
@@ -1743,11 +1745,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::RecursionLimitExceeded { origin }.into());
         }
 
-        if let Some(scope) = self.request_scope
-            && self.checked_projections.insert(instance)
-        {
-            self.check_body_projections(instance, scope, origin)?;
-        }
         let mut locals = vec![CtfeSlot::Uninit; body.locals.len()];
         let mut arg_locals = match instance.key(self.db).owner(self.db) {
             BodyOwner::Func(func, _) => body
@@ -2098,7 +2095,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
                     self.admit_instance_effects(instance.key(self.db), origin)?;
                 }
-                if inference_met_lowering_cycle(self.db, infer_body(self.db, owner)) {
+                let inferred = infer_body(self.db, owner);
+                if let Some(message) = inferred.1.pending_dependency() {
+                    return Err(CtfeError::PendingDependency {
+                        origin,
+                        message: message.to_owned(),
+                    }
+                    .into());
+                }
+                if inference_met_lowering_cycle(self.db, inferred) {
                     return Err(CtfeError::InvalidBody { origin }.into());
                 }
                 if let Some(message) = first_const_eval_invalid_op(self.db, owner, instance) {
@@ -2109,6 +2114,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let body = instance
                     .admitted_body(self.db)
                     .map_err(|error| match error {
+                        SemanticBodyAdmissionError::PendingDependency(message) => {
+                            CtfeError::PendingDependency { origin, message }
+                        }
                         SemanticBodyAdmissionError::InstanceLimit(_) => {
                             CtfeError::RecursionLimitExceeded { origin }
                         }
@@ -3458,7 +3466,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use CollectorAction::*;
         struct IngotCollector<'db, 'a> {
             layout_inputs: Option<Vec<(AdtDef<'db>, TyId<'db>)>>,
-            field_sources: common::indexmap::IndexSet<TyId<'db>>,
             work: Vec<CollectorAction<'db>>,
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
@@ -3520,7 +3527,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             // Keep the raw field until we can validate its selected impls.
                             // The normalized layout alone loses that evidence.
                             if let Some(inputs) = &mut self.layout_inputs
-                                && inst.has_projection(self.db)
+                                && (inst.has_projection(self.db) || inst.has_pending(self.db))
                             {
                                 inputs.push((adt, inst));
                             }
@@ -3634,16 +3641,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 path.push((self.active_ty_depths.len() - 1, projection_epoch, args));
                 self.work.push(PopAdt(*adt));
                 let start = self.work.len();
-                for (variant, fields) in adt.fields(self.db).iter().enumerate() {
-                    for (index, field) in fields.iter_types(self.db).enumerate() {
+                for fields in adt.fields(self.db) {
+                    for field in fields.iter_types(self.db) {
                         // Charge before queuing even when the field type is already cached.
                         if !self.charge_step() {
                             return;
-                        }
-                        if self.layout_inputs.is_some() {
-                            self.field_sources.insert(crate::analysis::ty::adt_def::instantiate_adt_field_source_for_concrete_demand(
-                                self.db, *adt, variant, index, args,
-                            ));
                         }
                         self.work.push(Field(*adt, args, field, projection_epoch));
                     }
@@ -3652,7 +3654,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
         }
         let mut collector = IngotCollector {
-            field_sources: Default::default(),
             layout_inputs: matches!(
                 requirement,
                 ReflectionRequirement::SizeOf | ReflectionRequirement::Describe
@@ -3678,17 +3679,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         if let Some(error) = collector.step_error {
             return Err(error.into());
         }
-        let IngotCollector {
-            field_sources,
-            layout_inputs,
-            ..
-        } = collector;
-        for source in field_sources {
-            self.check_type_constants(source, origin)?;
-        }
+        let IngotCollector { layout_inputs, .. } = collector;
         if let Some(inputs) = layout_inputs {
             for (adt, input) in inputs {
-                self.normalize_reflected_input(input, adt.scope(self.db), origin)?;
+                self.normalize_reflected_input(
+                    input,
+                    adt.scope(self.db),
+                    PredicateListId::empty_list(self.db),
+                    origin,
+                )?;
             }
         }
         Ok(())
@@ -3717,11 +3716,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         requirement: ReflectionRequirement,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, TyId<'db>> {
-        let ty = if !matches!(requirement, ReflectionRequirement::Implements) {
-            normalize_ty(self.db, ty, scope, assumptions)
-        } else {
-            self.normalize_reflected_input(ty, scope, origin)?
-        };
+        let ty = self.normalize_reflected_input(ty, scope, assumptions, origin)?;
         if ty.has_invalid(self.db) {
             if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
                 if matches!(
@@ -4531,16 +4526,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         self.record_impl_proof(evidence, origin)?;
                         Ok(CtfeConstValue::bool(true))
                     }
-                    GoalSatisfiability::UnSat(_) => {
-                        self.check_negative_impl_dependencies(solve_cx, evidence, origin)?;
-                        Ok(CtfeConstValue::bool(false))
-                    }
+                    GoalSatisfiability::UnSat(_) => Ok(CtfeConstValue::bool(false)),
                     GoalSatisfiability::NeedsConfirmation { .. } => {
                         Err(CtfeError::InvalidOperation {
                             origin,
                             message:
                                 "ambiguous or incomplete trait resolution in `implements` query"
                                     .into(),
+                        }
+                        .into())
+                    }
+                    GoalSatisfiability::PendingDependency(reason) => {
+                        Err(CtfeError::PendingDependency {
+                            origin,
+                            message: reason.message().into(),
                         }
                         .into())
                     }
@@ -6191,364 +6190,28 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
-    // Semantic substitutions already contain normalized types. Check the
-    // type inputs to inference once per generation instance, before a
-    // receiver or a returned Type loses its original projection.
-    fn check_body_projections(
-        &mut self,
-        instance: SemanticInstance<'db>,
-        scope: crate::hir_def::scope_graph::ScopeId<'db>,
-        origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, ()> {
-        use crate::analysis::ty::ty_lower::{lower_generic_arg_list, lower_hir_ty};
-        let db = self.db;
-        let owner = instance.key(db).owner(db);
-        let Some(body) = owner.body(db) else {
-            return Ok(());
-        };
-        let mapping = instance.key(db).subst(db).mapping(db);
-        let typed = &infer_body(db, owner).1;
-        let assumptions = typed.assumptions();
-        let bound = instance.key(db).evidence(db);
-        let mut proofs: Vec<_> = bound.entries(db).iter().flatten().copied().collect();
-        let mut accessed = common::indexmap::IndexSet::new();
-        use crate::analysis::ty::ty_check::ConstRef;
-        match owner {
-            BodyOwner::Const(item) => {
-                accessed.insert(item.ty(db));
-            }
-            BodyOwner::AnonConstBody { expected, .. } => {
-                accessed.insert(expected);
-            }
-            _ => {}
-        }
-        for reference in typed.const_refs() {
-            self.bump(origin)?;
-            match reference {
-                ConstRef::Const(item) => {
-                    accessed.insert(item.ty(db));
-                }
-                ConstRef::InherentConst(use_) => {
-                    let ty = crate::analysis::ty::const_ty::inherent_const_expected_ty(
-                        db,
-                        use_.impl_(),
-                        use_.receiver_ty(),
-                        use_.name(),
-                    )
-                    .ok_or(CtfeError::NotConstEvaluable { origin })?;
-                    accessed.insert(ty);
-                }
-                ConstRef::TraitConst {
-                    use_,
-                    evidence,
-                    bound_evidence,
-                } => {
-                    proofs.extend(evidence);
-                    if let Some(bounds) = bound_evidence {
-                        proofs.extend(bounds.entries(db).iter().flatten().copied());
-                    }
-                    let inst = use_.inst();
-                    let declared = inst
-                        .def(db)
-                        .const_(db, use_.name())
-                        .and_then(|item| item.ty_binder(db))
-                        .ok_or(CtfeError::NotConstEvaluable { origin })?;
-                    accessed.insert(declared.instantiate(db, inst.args(db)));
-                    if let Some((_, ty, subst, _)) = reference.trait_const_body(db) {
-                        accessed.insert(
-                            crate::analysis::ty::subst::substitute_complete(db, ty, &subst)
-                                .map_err(|_| CtfeError::NotConstEvaluable { origin })?,
-                        );
-                    }
-                }
-            }
-        }
-        let inputs = crate::core::meta_pending::BodyTypeInputs::collect(
-            db,
-            owner,
-            body,
-            &mut accessed,
-            || self.bump(origin),
-        )?;
-        use crate::analysis::ty::{
-            subst::substitute_complete,
-            trait_resolution::{
-                ProofEvidence, SolverGoal, TraitSolveCx, TraitSolverQuery, reflected_goal,
-            },
-        };
-        let mut dispatch = ProofEvidence::default();
-        let specialize = |goal| match mapping {
-            Some(map) => substitute_complete(db, goal, map)
-                .map_err(|_| CtfeError::NotConstEvaluable { origin }),
-            None => Ok(goal),
-        };
-        for (id, _) in body.exprs(db).iter() {
-            // All arms contribute constraints even if evaluation takes only one.
-            if let Some(call) = typed.callable_expr(id) {
-                // Evidence omits closed bounds and erases associated equalities.
-                // Replay those goals with the enclosing hook substitution.
-                for goal in call
-                    .applied_bounds(db)
-                    .map_err(|_| CtfeError::NotConstEvaluable { origin })?
-                    .into_iter()
-                    .chain(call.trait_inst())
-                {
-                    let goal = specialize(goal)?;
-                    if !goal.assoc_type_bindings(db).is_empty()
-                        || crate::analysis::ty::evidence::is_closed_goal(db, goal)
-                    {
-                        let (result, proof) =
-                            reflected_goal(db, TraitSolveCx::new(db, scope), goal);
-                        if !matches!(
-                            result,
-                            crate::analysis::ty::trait_resolution::GoalSatisfiability::Satisfied(_)
-                        ) {
-                            return Err(CtfeError::PendingDependency {
-                                origin,
-                                message: "cannot verify trait bound during generation".into(),
-                            }
-                            .into());
-                        }
-                        dispatch.witnesses.extend_from_slice(&proof.witnesses);
-                    }
-                }
-                proofs.extend(call.evidence());
-                if let Some(bounds) = call.bound_evidence() {
-                    proofs.extend(bounds.entries(db).iter().flatten().copied());
-                }
-            }
-        }
-        // Dispatch can depend on an implementation even when the signature
-        // contains no projection. Follow the checker's selected proof DAG.
-        use crate::analysis::ty::{evidence::Evidence, trait_def::ImplementorOrigin};
-        let mut seen_proofs = rustc_hash::FxHashSet::default();
-
-        while let Some(proof) = proofs.pop() {
-            if !seen_proofs.insert(proof) {
-                continue;
-            }
-            self.bump(origin)?;
-            match proof.data(db) {
-                Evidence::Impl {
-                    selected,
-                    instantiated,
-                    conds,
-                } => {
-                    if let ImplementorOrigin::Hir(item) = selected.origin(db) {
-                        dispatch.witnesses.push(
-                            crate::analysis::ty::trait_resolution::ImplWitness {
-                                item,
-                                goal: Some(SolverGoal::Trait(TraitSolverQuery {
-                                    goal: specialize(instantiated.trait_(db))?,
-                                    assumptions,
-                                    require_impl: true,
-                                })),
-                            },
-                        );
-                    }
-                    proofs.extend(conds);
-                }
-                Evidence::AssocTyBound(parent) => proofs.push(*parent),
-                // The instance's evidence list is included in the roots.
-                Evidence::Assumption(_) => {}
-            }
-        }
-        self.record_impl_proof(&dispatch, origin)?;
-        // Eager lowering can replace an array length or a const argument
-        // with its value. Inspect the deferred terms before that happens.
-        for ty in inputs
-            .deferred(db, body, assumptions)
-            .chain(accessed.iter().copied())
-        {
-            let ty = if let Some(map) = mapping
-                && ty.has_param(db)
-            {
-                crate::analysis::ty::subst::substitute_complete(db, ty, map)
-                    .map_err(|_| CtfeError::NotConstEvaluable { origin })?
-            } else {
-                ty
-            };
-            self.check_type_constants(ty, origin)?;
-        }
-        let annotations = inputs
-            .types
-            .into_iter()
-            .map(|t| lower_hir_ty(db, t, body.scope(), assumptions));
-        let generics = inputs.lists.into_iter().flat_map(|args| {
-            lower_generic_arg_list(
-                db,
-                args,
-                body.scope(),
-                assumptions,
-                &crate::analysis::ty::const_ty::LoweringContext::new(),
-            )
-        });
-        for arg in annotations.chain(generics).chain(accessed) {
-            if !arg.has_projection(db) {
-                continue;
-            }
-            self.bump(origin)?;
-            let ty = match mapping {
-                Some(map) => crate::analysis::ty::subst::substitute_complete(db, arg, map)
-                    .map_err(|_| CtfeError::NotConstEvaluable { origin })?,
-                None => arg,
-            };
-            self.normalize_reflected_input(ty, scope, origin)?;
-        }
-        Ok(())
-    }
-
-    fn finish_constant_trace(
-        &mut self,
-        trace: &mut crate::analysis::ty::normalize::NormalizationTrace<'db>,
-        origin: SemOrigin<'db>,
-    ) -> Result<(), CtfeError<'db>> {
-        trace.finish_sources(self.db);
-        if let Some(reason) = trace.unresolved {
-            return Err(CtfeError::PendingDependency {
-                origin,
-                message: format!(
-                    "cannot decide reflection while {reason} is pending or unresolved"
-                ),
-            });
-        }
-        if trace.incomplete || trace.const_work > self.config.step_limit.saturating_sub(self.steps)
-        {
-            return Err(CtfeError::StepLimitExceeded { origin });
-        }
-        self.steps += trace.const_work;
-        Ok(())
-    }
-
-    fn check_type_constants(
-        &mut self,
-        ty: TyId<'db>,
-        origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, ()> {
-        let mut trace = crate::analysis::ty::normalize::NormalizationTrace::default();
-        crate::analysis::ty::const_ty::trace_type_constants(self.db, ty, &mut trace);
-        self.finish_constant_trace(&mut trace, origin)?;
-        for step in trace.witnesses {
-            let proof = self.normalization_proof(step, origin)?;
-            self.record_impl_proof(proof, origin)?;
-        }
-        Ok(())
-    }
-
     fn normalize_reflected_input(
         &mut self,
         ty: TyId<'db>,
         scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, TyId<'db>> {
-        let (ty, mut trace) =
-            crate::analysis::ty::normalize::normalize_reflection_input(self.db, ty, scope);
-        self.finish_constant_trace(&mut trace, origin)?;
-        for step in trace.witnesses {
-            let proof = self.normalization_proof(step, origin)?;
-            self.record_impl_proof(proof, origin)?;
-        }
-        Ok(ty)
-    }
-
-    /// Normalization records only the selected impl. Replay its goal in
-    /// the original environment to recover the entire prerequisite proof.
-    fn normalization_proof(
-        &mut self,
-        step: crate::analysis::ty::normalize::NormalizationWitness<'db>,
-        origin: SemOrigin<'db>,
-    ) -> Result<&'db crate::analysis::ty::trait_resolution::ProofEvidence<'db>, CtfeError<'db>>
-    {
-        use crate::analysis::ty::trait_resolution::{GoalSatisfiability, reflected_goal};
-        self.bump(origin)?;
-        let (result, proof) = reflected_goal(self.db, step.solve_cx, step.goal);
-        if !matches!(result, GoalSatisfiability::Satisfied(_))
-            || !proof.witnesses.iter().any(|w| w.item == step.selected)
-        {
+        let (ty, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
+            self.db,
+            ty,
+            scope,
+            assumptions,
+        );
+        self.record_impl_proof(&proof, origin)?;
+        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, ty) {
             return Err(CtfeError::PendingDependency {
                 origin,
-                message: "cannot verify implementation selected during normalization".into(),
-            });
-        }
-        Ok(proof)
-    }
-
-    fn check_negative_impl_dependencies(
-        &mut self,
-        solve_cx: crate::analysis::ty::trait_resolution::TraitSolveCx<'db>,
-        evidence: &crate::analysis::ty::trait_resolution::ProofEvidence<'db>,
-        origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, ()> {
-        use crate::analysis::ty::trait_def::{ImplementorOrigin, impls_for_trait_def};
-        use crate::analysis::ty::trait_resolution::SolverGoal;
-        let solve_view = solve_cx.origin_view();
-        let mut work = evidence.goals.clone();
-        let mut seen = rustc_hash::FxHashSet::default();
-        while let Some(dependency) = work.pop() {
-            let projection = |q: crate::analysis::ty::trait_resolution::NormalizeQuery<'db>| {
-                (q.trait_ref.as_predicate(self.db), Some(q.name))
-            };
-            let goals = match dependency {
-                SolverGoal::Trait(q) => [Some((q.goal, None)), None],
-                SolverGoal::NormalizesTo(q) => [Some(projection(q)), None],
-                SolverGoal::NormalizeEither(a, b) => [Some(projection(a)), Some(projection(b))],
-            };
-            for (inst, name) in goals.into_iter().flatten() {
-                self.bump(origin)?;
-                if crate::core::meta_pending::binding_depends_on_pending_derive(
-                    self.db, solve_view, name, inst,
-                ) {
-                    return Err(CtfeError::PendingDependency {
-                        origin,
-                        message: "cannot decide negative `implements` query with an unsettled derive interface".into(),
-                    }.into());
-                }
-                if crate::core::meta_pending::goal_depends_on_pending_module(
-                    self.db, solve_view, inst,
-                ) {
-                    return Err(CtfeError::PendingDependency {
-                        origin,
-                        message: "cannot decide negative `implements` query while generated modules are pending".into(),
-                    }.into());
-                }
-                // A rejected header may match after a projection settles.
-                // Visit each candidate set once, even for cyclic dependencies.
-                let (primary, secondary) = solve_cx.search_ingots_for_trait_inst(self.db, inst);
-                for view in std::iter::once(primary).chain(secondary) {
-                    if !seen.insert((view, inst, name)) {
-                        continue;
-                    }
-                    for candidate in impls_for_trait_def(self.db, view, inst.def(self.db)) {
-                        if let ImplementorOrigin::Hir(item) = candidate.origin(self.db) {
-                            self.bump(origin)?;
-                            let mut trace = item.candidate_header_trace(self.db, Some(inst));
-                            // A rejected associated binding can depend on the
-                            // provisional value of the selected definition too.
-                            if (name.is_some() || !inst.assoc_type_bindings(self.db).is_empty())
-                                && let Some(selected) =
-                                    crate::analysis::ty::trait_def::instantiate_selected_impl(
-                                        self.db, *candidate, inst,
-                                    )
-                            {
-                                trace.record_candidate_bindings(
-                                    self.db,
-                                    item,
-                                    selected.trait_inst(),
-                                    name,
-                                );
-                            }
-                            self.finish_constant_trace(&mut trace, origin)?;
-                            work.extend(trace.goals);
-                            for step in trace.witnesses {
-                                let proof = self.normalization_proof(step, origin)?;
-                                self.record_impl_proof(proof, origin)?;
-                            }
-                        }
-                    }
-                }
+                message: reason.message().into(),
             }
+            .into());
         }
-        Ok(())
+        Ok(ty)
     }
 
     fn record_impl_proof(
@@ -6556,44 +6219,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         evidence: &crate::analysis::ty::trait_resolution::ProofEvidence<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<(), CtfeError<'db>> {
-        let db = self.db;
-        let mut work = evidence.witnesses.clone();
-        let mut seen = rustc_hash::FxHashSet::default();
-        while let Some(witness) = work.pop() {
-            let item = witness.item;
-            if !seen.insert(witness) {
-                continue;
-            }
+        for witness in &evidence.witnesses {
             self.bump(origin)?;
-            if item.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
-                && item.derive_request_key(db).is_some()
-            {
-                return Err(CtfeError::PendingDependency {
-                        origin,
-                        message: "cannot decide `implements` query while a matching derive request has unsettled `requires` bounds".into(),
-                    });
-            }
-            if crate::core::meta_pending::selected_impl_pending(db, item) {
-                return Err(CtfeError::PendingDependency {
-                        origin,
-                        message: "cannot decide `implements` query while a selected authored implementation depends on a pending generated module".into(),
-                    });
-            }
-            use crate::analysis::ty::trait_resolution::SolverGoal;
-            let inst = witness.goal.map(|goal| match goal {
-                SolverGoal::Trait(query) => query.goal,
-                SolverGoal::NormalizesTo(query) => query.trait_ref.as_predicate(db),
-                SolverGoal::NormalizeEither(..) => unreachable!("proof records the selected side"),
-            });
-            let mut trace = item.candidate_header_trace(db, inst);
-            if let Some(goal) = witness.goal {
-                trace.record_binding_sources(db, item, goal);
-            }
-            self.finish_constant_trace(&mut trace, origin)?;
-            for step in trace.witnesses {
-                work.extend(&self.normalization_proof(step, origin)?.witnesses);
-            }
-            let ingot = item.top_mod(db).ingot(db);
+            let ingot = witness.top_mod(self.db).ingot(self.db);
             if !self.impl_ingots.contains(&ingot) {
                 self.impl_ingots.push(ingot);
             }
@@ -6981,14 +6609,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let adt = owner
             .adt_def(db)
             .ok_or(CtfeError::NotConstEvaluable { origin })?;
-        let source = crate::analysis::ty::adt_def::instantiate_adt_field_source_for_concrete_demand(
-            db,
-            adt,
-            variant,
-            field.index,
-            owner.generic_args(db),
-        );
-        self.check_type_constants(source, origin)?;
         let raw = crate::analysis::ty::adt_def::instantiate_adt_field_shape(
             db,
             adt,
@@ -6996,7 +6616,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             field.index,
             owner.generic_args(db),
         );
-        self.normalize_reflected_input(raw, adt.scope(db), origin)
+        self.normalize_reflected_input(
+            raw,
+            adt.scope(db),
+            crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
+            origin,
+        )
     }
 
     fn eval_reflect_field_type(

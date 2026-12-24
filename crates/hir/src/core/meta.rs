@@ -2137,6 +2137,25 @@ pub struct HookEvalDiag<'db> {
     pub call_site: Option<crate::span::DynLazySpan<'db>>,
 }
 
+impl HookEvalDiag<'_> {
+    fn pending_dependency() -> Self {
+        Self {
+            pending: true,
+            message:
+                "generation request depends on an unsettled derive interface or pending module"
+                    .into(),
+            primary_site: None,
+            call_site: None,
+        }
+    }
+}
+
+impl From<&str> for HookEvalDiag<'_> {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 impl From<String> for HookEvalDiag<'_> {
     fn from(message: String) -> Self {
         Self {
@@ -2519,8 +2538,22 @@ fn checked_provider_ty<'db>(
     scope: ScopeId<'db>,
     span: crate::span::types::LazyTySpan<'db>,
     assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
-) -> Result<TyId<'db>, String> {
+) -> Result<TyId<'db>, HookEvalDiag<'db>> {
     use crate::analysis::ty::{const_ty::ConstBodyLowering, ty_error, ty_lower::lower_hir_ty};
+    let lowered = lower_hir_ty(db, ty, scope, assumptions);
+    if lowered.has_pending(db) {
+        let mut diag = HookEvalDiag::pending_dependency();
+        if let Some(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(_, Some(m))) =
+            lowered.invalid_cause(db)
+            && let Some(name) = m.name(db).to_opt()
+        {
+            diag.message = format!(
+                "provider depends on pending generated module `{}`",
+                name.data(db)
+            );
+        }
+        return Err(diag);
+    }
     let errors =
         ty_error::check_written_ty(db, scope, ty, span, assumptions, ConstBodyLowering::Eager);
     if ty_error::has_non_visibility_written_ty_error(&errors) {
@@ -2529,7 +2562,7 @@ fn checked_provider_ty<'db>(
     if !errors.is_empty() {
         return Err("generation provider type is not visible from this scope".into());
     }
-    Ok(lower_hir_ty(db, ty, scope, assumptions))
+    Ok(lowered)
 }
 
 /// Resolves the `core::derive::Derive<trait Tr>` provider for an authored
@@ -2537,7 +2570,7 @@ fn checked_provider_ty<'db>(
 pub fn resolve_derive_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: crate::hir_def::ImplTrait<'db>,
-) -> Result<ResolvedDeriveProvider<'db>, String> {
+) -> Result<ResolvedDeriveProvider<'db>, HookEvalDiag<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_lower::lower_trait_ref,
@@ -2557,6 +2590,9 @@ pub fn resolve_derive_provider<'db>(
         *crate::analysis::ty::trait_resolution::constraint::collect_constraints(db, param_owner)
             .skip_binder();
 
+    if crate::analysis::ty::trait_resolution::constraint::decl_bounds_pending(db, param_owner) {
+        return Err(HookEvalDiag::pending_dependency());
+    }
     let provider_ty = checked_provider_ty(
         db,
         provider_hir_ty,
@@ -2568,6 +2604,9 @@ pub fn resolve_derive_provider<'db>(
         return Err("could not resolve derive provider type".into());
     }
     let subject_ty = impl_trait.ty(db);
+    if subject_ty.has_pending(db) {
+        return Err(HookEvalDiag::pending_dependency());
+    }
     if subject_ty.has_invalid(db) {
         return Err("could not resolve derived `impl` target type".into());
     }
@@ -2575,7 +2614,18 @@ pub fn resolve_derive_provider<'db>(
         return Err("derived `impl` is missing a trait reference".into());
     };
     let trait_inst = lower_trait_ref(db, subject_ty, hir_trait_ref, scope, assumptions, None)
-        .map_err(|_| "could not resolve derived `impl` trait reference".to_string())?;
+        .map_err(|err| {
+            if err.is_pending() {
+                HookEvalDiag::pending_dependency()
+            } else {
+                "could not resolve derived `impl` trait reference".into()
+            }
+        })?;
+    if crate::analysis::ty::visitor::collect_flags(db, trait_inst)
+        .contains(crate::analysis::ty::ty_def::TyFlags::HAS_PENDING)
+    {
+        return Err(HookEvalDiag::pending_dependency());
+    }
     let target_trait = trait_inst.def(db);
     let extra_args = &trait_inst.args(db)[1..];
     let family_head = TyId::new(
@@ -2626,7 +2676,12 @@ pub fn resolve_derive_provider<'db>(
                 .to_opt()
                 .map(|n| n.data(db).as_str())
                 .unwrap_or("<trait>")
-        )),
+        )
+        .into()),
+        GoalSatisfiability::PendingDependency(reason) => Err(HookEvalDiag {
+            message: reason.message().into(),
+            ..HookEvalDiag::pending_dependency()
+        }),
         GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
             "`{}` does not implement `core::derive::Derive` for trait `{}`",
             provider_ty.pretty_print(db),
@@ -2635,7 +2690,8 @@ pub fn resolve_derive_provider<'db>(
                 .to_opt()
                 .map(|n| n.data(db).as_str())
                 .unwrap_or("<trait>")
-        )),
+        )
+        .into()),
     }
 }
 
@@ -2669,7 +2725,7 @@ pub fn find_core_generate_trait<'db>(
 pub fn resolve_module_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_: crate::hir_def::Mod<'db>,
-) -> Result<ResolvedModuleProvider<'db>, String> {
+) -> Result<ResolvedModuleProvider<'db>, HookEvalDiag<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_resolution::{
@@ -2719,11 +2775,17 @@ pub fn resolve_module_provider<'db>(
         GoalSatisfiability::NeedsConfirmation { .. } => Err(format!(
             "ambiguous `Generate` provider `{}`",
             provider_ty.pretty_print(db),
-        )),
+        )
+        .into()),
+        GoalSatisfiability::PendingDependency(reason) => Err(HookEvalDiag {
+            message: reason.message().into(),
+            ..HookEvalDiag::pending_dependency()
+        }),
         GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
             "`{}` does not implement `core::meta::Generate`",
             provider_ty.pretty_print(db),
-        )),
+        )
+        .into()),
     }
 }
 

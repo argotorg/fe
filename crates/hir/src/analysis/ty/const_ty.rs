@@ -205,31 +205,6 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
-    /// Keep a bare constant before application can replace it with a value.
-    /// Independently cached templates (aliases, fields and associated types)
-    /// have no outer recorder. Carry the use in the deferred type itself.
-    pub(crate) fn deferred_const_use(
-        &self,
-        db: &'db dyn HirAnalysisDb,
-        expr: ConstExpr<'db>,
-        expected: TyId<'db>,
-    ) -> Option<TyId<'db>> {
-        if self.const_bodies != ConstBodyLowering::Deferred {
-            return None;
-        }
-        let preserve = expr.is_interface_input_use(db);
-        if !preserve && !self.records_const_dependencies() {
-            return None;
-        }
-        let term = ConstTyId::new(
-            db,
-            ConstTyData::Abstract(ConstExprId::new(db, expr), expected),
-        );
-        let operand = TyId::const_ty(db, term);
-        self.record_const_dependencies(|terms| terms.push(operand));
-        preserve.then_some(operand)
-    }
-
     pub(crate) fn record_const_operand(
         &self,
         db: &'db dyn HirAnalysisDb,
@@ -1561,7 +1536,7 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
         ConstTyData::Abstract(expr, expected_ty)
             if !matches!(
                 expr.data(db),
-                ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
+                ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_) | ConstExpr::Invocation(_)
             ) =>
         {
             evaluate_type_level_int_const_expr(db, *expr, *expected_ty)
@@ -1569,12 +1544,13 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
         }
         // A deferred body or a selected constant reduces as far as its
         // specialized inputs permit, as a type argument's does when applied.
-        ConstTyData::UnEvaluated {
-            ty: Some(expected_ty),
-            ..
-        }
-        | ConstTyData::Abstract(_, expected_ty) => {
-            let normalized = const_ty.evaluate(db, Some(*expected_ty));
+        ConstTyData::UnEvaluated { ty: Some(_), .. }
+        | ConstTyData::Abstract(..)
+        | ConstTyData::Computation { .. } => {
+            let normalized = const_ty.evaluate(db, Some(const_ty.ty(db)));
+            if normalized.ty(db).has_pending(db) {
+                return normalized.ty(db);
+            }
             if normalized.ty(db).invalid_cause(db).is_none()
                 && !matches!(normalized.data(db), ConstTyData::UnEvaluated { .. })
             {
@@ -1613,6 +1589,12 @@ pub(crate) fn const_body_failure<'db>(
     diags: &[FuncBodyDiag<'db>],
     typed_body: &super::ty_check::TypedBody<'db>,
 ) -> Option<InvalidCause<'db>> {
+    if typed_body.pending_dependency().is_some() || typed_body.result_ty().has_pending(db) {
+        return Some(InvalidCause::PendingDependency(
+            crate::analysis::ty::trait_resolution::PendingReason::Input,
+            None,
+        ));
+    }
     if let Some((expected, given)) = diags.iter().find_map(|diag| match diag {
         FuncBodyDiag::Body(BodyDiag::TypeMismatch {
             expected, given, ..
@@ -2258,7 +2240,12 @@ fn evaluate_const_ty_impl<'db>(
             use_item = parent.scope().parent_item(db);
         }
         let use_scope = use_item.map_or(body.scope(), ScopeId::Item);
-        if let Ok(resolved_path) = resolve_path(db, path, body.scope(), assumptions, true) {
+        let resolution = resolve_path(db, path, body.scope(), assumptions, true);
+        if let Err(err) = &resolution
+            && let crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(module) = err.kind {
+            return ConstTyId::invalid(db,InvalidCause::PendingDependency(crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule, Some(module)));
+        }
+        if let Ok(resolved_path) = resolution {
             match resolved_path {
                 PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                     if let TyData::ConstTy(const_ty) = ty.data(db) {
@@ -2466,10 +2453,11 @@ fn evaluate_const_ty_impl<'db>(
         },
         EvalOutcome::Blocked(_) => validated.const_ty,
         EvalOutcome::Failed(failure) => {
-            if const_def.is_some() {
+            let cause = invalid_cause_from_eval_failure(db, owner, failure);
+            if const_def.is_some() && !matches!(cause, InvalidCause::PendingDependency(..)) {
                 return ConstTyId::invalid(db, InvalidCause::Other);
             }
-            return ConstTyId::invalid(db, invalid_cause_from_eval_failure(db, owner, failure));
+            return ConstTyId::invalid(db, cause);
         }
     };
 
@@ -2497,24 +2485,29 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
     let Some(body) = owner.body(db) else {
         return InvalidCause::Other;
     };
-    let expr = origin_expr_for_const_eval_diag(db, body, origin);
+    let expr = || origin_expr_for_const_eval_diag(db, body, origin);
     match root_err {
+        CtfeError::PendingDependency { .. } => InvalidCause::PendingDependency(
+            crate::analysis::ty::trait_resolution::PendingReason::Input,
+            None,
+        ),
         CtfeError::AssertionFailed { message, .. } => InvalidCause::ConstEvalAssertionFailed {
             body,
-            expr,
+            expr: expr(),
             message: message.clone(),
         },
         CtfeError::Aborted { abort, .. } => InvalidCause::ConstEvalAborted {
             body,
-            expr,
+            expr: expr(),
             abort: *abort,
         },
-        CtfeError::DivisionByZero { .. } => InvalidCause::ConstEvalDivisionByZero { body, expr },
-        CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr },
-        CtfeError::PendingDependency { message, .. }
-        | CtfeError::InvalidOperation { message, .. } => InvalidCause::ConstEvalInvalidOperation {
+        CtfeError::DivisionByZero { .. } => {
+            InvalidCause::ConstEvalDivisionByZero { body, expr: expr() }
+        }
+        CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr: expr() },
+        CtfeError::InvalidOperation { message, .. } => InvalidCause::ConstEvalInvalidOperation {
             body,
-            expr,
+            expr: expr(),
             message: message.clone(),
         },
         CtfeError::UserFail {
@@ -2525,44 +2518,54 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         } => InvalidCause::ConstEvalUserFail {
             call_site: call_site.clone().map(Box::new),
             body,
-            expr,
+            expr: expr(),
             site: site.clone(),
             message: message.clone(),
         },
-        CtfeError::InvalidBorrow { .. } => InvalidCause::ConstEvalInvalidBorrow { body, expr },
-        CtfeError::InvalidProviderUse { .. } => {
-            InvalidCause::ConstEvalInvalidProviderUse { body, expr }
+        CtfeError::InvalidBorrow { .. } => {
+            InvalidCause::ConstEvalInvalidBorrow { body, expr: expr() }
         }
-        CtfeError::VariantMismatch { .. } => InvalidCause::ConstEvalVariantMismatch { body, expr },
+        CtfeError::InvalidProviderUse { .. } => {
+            InvalidCause::ConstEvalInvalidProviderUse { body, expr: expr() }
+        }
+        CtfeError::VariantMismatch { .. } => {
+            InvalidCause::ConstEvalVariantMismatch { body, expr: expr() }
+        }
         CtfeError::UninitializedLocal { .. } => {
-            InvalidCause::ConstEvalUninitializedLocal { body, expr }
+            InvalidCause::ConstEvalUninitializedLocal { body, expr: expr() }
         }
         CtfeError::ArithmeticOverflow { .. } => {
-            InvalidCause::ConstEvalArithmeticOverflow { body, expr }
+            InvalidCause::ConstEvalArithmeticOverflow { body, expr: expr() }
         }
         CtfeError::NegativeExponent { .. } => {
-            InvalidCause::ConstEvalNegativeExponent { body, expr }
+            InvalidCause::ConstEvalNegativeExponent { body, expr: expr() }
         }
         CtfeError::StepLimitExceeded { .. } => {
-            InvalidCause::ConstEvalStepLimitExceeded { body, expr }
+            InvalidCause::ConstEvalStepLimitExceeded { body, expr: expr() }
         }
         CtfeError::RecursionLimitExceeded { .. } => {
-            InvalidCause::ConstEvalRecursionLimitExceeded { body, expr }
+            InvalidCause::ConstEvalRecursionLimitExceeded { body, expr: expr() }
         }
-        CtfeError::RecursiveConst { .. } => InvalidCause::ConstEvalRecursiveConst { body, expr },
-        CtfeError::NonConstCall { .. } => InvalidCause::ConstEvalNonConstCall { body, expr },
+        CtfeError::RecursiveConst { .. } => {
+            InvalidCause::ConstEvalRecursiveConst { body, expr: expr() }
+        }
+        CtfeError::NonConstCall { .. } => {
+            InvalidCause::ConstEvalNonConstCall { body, expr: expr() }
+        }
         CtfeError::CapabilityDenied { required, .. } => InvalidCause::ConstEvalCapabilityDenied {
             body,
-            expr,
+            expr: expr(),
             required: *required,
         },
         CtfeError::InvalidBody { .. } => InvalidCause::Other,
         CtfeError::BodyCheckFailed { diagnostic, .. } => InvalidCause::ConstEvalBodyCheck {
             body,
-            expr,
+            expr: expr(),
             diagnostic: *diagnostic,
         },
-        CtfeError::NotConstEvaluable { .. } => InvalidCause::ConstEvalUnsupported { body, expr },
+        CtfeError::NotConstEvaluable { .. } => {
+            InvalidCause::ConstEvalUnsupported { body, expr: expr() }
+        }
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
         }
@@ -2823,7 +2826,11 @@ fn evaluate_const_ty_cycle_fn<'db>(
     _expected_ty: Option<TyId<'db>>,
     _caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
+    if last.0.ty(db).has_pending(db)
+        || (!value.0.ty(db).has_pending(db)
+            && cycle.iteration() >= 8
+            && non_cycle_const_failure(db, last.0))
+    {
         *last
     } else {
         value
@@ -2855,170 +2862,13 @@ pub(crate) fn const_body_resolution_reenters<'db>(
     start_expected: TyId<'db>,
     start_capture: &ConstCaptureEnv<'db>,
 ) -> bool {
-    let owner = BodyOwner::AnonConstBody {
-        body: start_body,
-        expected: start_expected,
-    };
-    walk_const_body_refs(
-        db,
-        vec![(owner, start_capture.clone(), 0)],
-        Some(start_body),
-        None,
-    )
-}
-
-type ConstWork<'db> = Vec<(BodyOwner<'db>, ConstCaptureEnv<'db>, usize)>;
-
-/// Follow the same selected definitions for cycle detection and for
-/// reflection evidence, including references through named constants.
-fn walk_const_body_refs<'db>(
-    db: &'db dyn HirAnalysisDb,
-    mut frontier: ConstWork<'db>,
-    cycle_root: Option<Body<'db>>,
-    mut trace: Option<&mut super::normalize::NormalizationTrace<'db>>,
-) -> bool {
     use crate::analysis::ty::ty_check::ConstRef;
 
     let mut visited = FxHashSet::default();
-    let mut visited_bodies = FxHashSet::default();
-    while let Some((owner, capture, depth)) = frontier.pop() {
-        let Some(body) = owner.body(db) else { continue };
-        if let Some(trace) = trace.as_deref_mut() {
-            // Different captures can select different impls, even on a recursive edge.
-            if !visited.insert((owner, capture.clone())) {
-                continue;
-            }
-            if depth > super::normalize::PROJECTION_DEPTH_LIMIT || trace.incomplete {
-                trace.incomplete = true;
-                return false;
-            }
-        } else if !visited_bodies.insert(body) {
-            continue;
-        }
-        let (diagnostics, typed_body) = infer_body(db, owner);
-        if let Some(trace) = trace.as_deref_mut() {
-            if trace.checking_header
-                && (!super::ty_check::diags_allow_evaluation(db, diagnostics)
-                    || typed_body.result_ty().has_invalid(db)
-                    || crate::core::meta_pending::body_depends_on_pending_module(db, body, owner))
-            {
-                trace.unresolved = Some("a constant body");
-                return false;
-            }
-            let assumptions = capture.specialize_assumptions(db, typed_body.assumptions());
-            let cx = TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions);
-            let mut accessed = IndexSet::new();
-            let Ok(inputs) = crate::core::meta_pending::BodyTypeInputs::collect(
-                db,
-                owner,
-                body,
-                &mut accessed,
-                || {
-                    trace.const_work += 1;
-                    (trace.const_work <= super::normalize::PROJECTION_WORK_LIMIT)
-                        .then_some(())
-                        .ok_or(())
-                },
-            ) else {
-                trace.incomplete = true;
-                return false;
-            };
-            for call in typed_body.callables() {
-                let call = capture.specialize(db, call.clone());
-                let CallableDef::Func(func) = call.callable_def() else {
-                    continue;
-                };
-                use super::closure::{callee_closure, callee_function_item, closure_template_ty};
-                // Synthesized callable impls have no method body. Follow the
-                // same receiver dispatch as semantic_callee_key_with_assumptions.
-                let inst = call
-                    .trait_inst()
-                    .map(|goal| normalize_ty(db, goal, body.scope(), assumptions));
-                let mut callee = BodyOwner::func_at(db, func, call.mode());
-                let mut args = call.generic_args().to_vec();
-                let mut target = None;
-                if let Some(goal) = inst
-                    && let Some((closure, receiver)) = callee_closure(db, func, goal)
-                {
-                    callee = BodyOwner::closure(db, closure_template_ty(db, closure), receiver);
-                    args = closure.parent_args(db).clone();
-                } else if let Some(goal) = inst
-                    && let Some(item) = callee_function_item(db, func, goal)
-                {
-                    let Ok(actual) =
-                        super::ty_check::Callable::new(db, item, DynLazySpan::invalid(), None)
-                    else {
-                        trace.incomplete = true;
-                        return false;
-                    };
-                    let CallableDef::Func(def) = actual.callable_def() else {
-                        trace.incomplete = true;
-                        return false;
-                    };
-                    callee = BodyOwner::Func(def, None);
-                    args = actual.generic_args().to_vec();
-                    target = Some(actual);
-                } else if let Some(goal) = call.trait_inst()
-                    && let Some(method) = call.selected_method(db, cx)
-                {
-                    if let super::trait_def::ImplementorOrigin::Hir(selected) = method.origin(db) {
-                        trace
-                            .witnesses
-                            .push(super::normalize::NormalizationWitness {
-                                solve_cx: cx,
-                                goal,
-                                selected,
-                            });
-                    }
-                    if let Some(selected) = method.body() {
-                        let Ok(subst) = method.complete_body_args(db, &args) else {
-                            trace.incomplete = true;
-                            return false;
-                        };
-                        callee = BodyOwner::func_at(db, selected, call.mode());
-                        args = subst.into_values();
-                    }
-                }
-                // Both the callable trait and the concrete function can
-                // impose bounds that are absent from stored evidence.
-                for callable in std::iter::once(&call).chain(target.as_ref()) {
-                    let Ok(bounds) = callable.applied_bounds(db) else {
-                        trace.unresolved = Some("a constant helper bound");
-                        return false;
-                    };
-                    for goal in bounds {
-                        record_const_selection(db, cx, goal, trace);
-                    }
-                }
-                if callee.body(db).is_none() {
-                    continue;
-                }
-                let subst = GenericSubst::for_body_owner(db, callee, args);
-                let env = subst
-                    .mapping(db)
-                    .as_ref()
-                    .map_or(ConstCaptureEnv::Empty, |map| {
-                        ConstCaptureEnv::from_subst(db, map.clone())
-                    });
-                frontier.push((callee, env, depth + 1));
-            }
-            for input in inputs
-                .deferred(db, body, typed_body.assumptions())
-                .chain(accessed)
-            {
-                let input = capture.specialize(db, input);
-                collect_type_constants(db, input, trace, &mut frontier, depth + 1);
-                if input.has_projection(db) {
-                    super::normalize::normalize_with_trace(
-                        db,
-                        input,
-                        body.scope(),
-                        capture.specialize_assumptions(db, typed_body.assumptions()),
-                        trace,
-                    );
-                }
-            }
-        }
+    visited.insert(start_body);
+    let mut frontier = vec![(start_body, start_expected, start_capture.clone())];
+    while let Some((body, expected, capture)) = frontier.pop() {
+        let typed_body = &infer_body(db, BodyOwner::AnonConstBody { body, expected }).1;
         for cref in typed_body.const_refs() {
             let next = match cref {
                 ConstRef::Const(const_) => const_
@@ -3032,9 +2882,6 @@ fn walk_const_body_refs<'db>(
                     // so impl overrides resolve (a default-body cycle only
                     // closes through the concrete impl's override).
                     let assoc = assoc.with_inst(capture.specialize(db, assoc.inst()));
-                    if let Some(trace) = trace.as_deref_mut() {
-                        record_assoc_selection(db, assoc, trace);
-                    }
                     const_ty_from_assoc_const_use(db, assoc).and_then(|const_ty| {
                         match const_ty.data(db) {
                             ConstTyData::UnEvaluated {
@@ -3076,181 +2923,16 @@ fn walk_const_body_refs<'db>(
             let Some((next_body, next_expected, next_capture)) = next else {
                 continue;
             };
-            if Some(next_body) == cycle_root {
+            if next_body == start_body {
                 return true;
             }
-            if next_expected.has_invalid(db) {
+            if next_expected.has_invalid(db) || !visited.insert(next_body) {
                 continue;
             }
-            frontier.push((
-                BodyOwner::AnonConstBody {
-                    body: next_body,
-                    expected: next_expected,
-                },
-                next_capture,
-                // CTFE counts all constant references separately from calls.
-                depth,
-            ));
+            frontier.push((next_body, next_expected, next_capture));
         }
     }
     false
-}
-
-fn record_assoc_selection<'db>(
-    db: &'db dyn HirAnalysisDb,
-    assoc: AssocConstUse<'db>,
-    trace: &mut super::normalize::NormalizationTrace<'db>,
-) {
-    record_const_selection(db, assoc.solve_cx(db), assoc.inst(), trace);
-}
-
-fn record_const_selection<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    goal: TraitInstId<'db>,
-    trace: &mut super::normalize::NormalizationTrace<'db>,
-) {
-    if let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal)
-        && let super::trait_def::ImplementorOrigin::Hir(selected) = resolved.selected().origin(db)
-    {
-        trace
-            .witnesses
-            .push(super::normalize::NormalizationWitness {
-                solve_cx,
-                goal,
-                selected,
-            });
-    }
-}
-
-/// Candidate lowering deliberately defers const bodies. Only inspect their
-/// selections during reflection, outside construction of the trait environment.
-pub(crate) fn trace_type_constants<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
-    trace: &mut super::normalize::NormalizationTrace<'db>,
-) {
-    let mut frontier = Vec::new();
-    collect_type_constants(db, ty, trace, &mut frontier, 0);
-    if !frontier.is_empty() {
-        walk_const_body_refs(db, frontier, None, Some(trace));
-    }
-}
-
-fn collect_type_constants<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
-    trace: &mut super::normalize::NormalizationTrace<'db>,
-    frontier: &mut ConstWork<'db>,
-    depth: usize,
-) {
-    struct Constants<'a, 'db> {
-        frontier: &'a mut ConstWork<'db>,
-        depth: usize,
-        db: &'db dyn HirAnalysisDb,
-        trace: &'a mut super::normalize::NormalizationTrace<'db>,
-        seen: FxHashSet<TyId<'db>>,
-    }
-    impl<'db> TyVisitor<'db> for Constants<'_, 'db> {
-        fn db(&self) -> &'db dyn HirAnalysisDb {
-            self.db
-        }
-        fn visit_ty(&mut self, ty: TyId<'db>) {
-            if self.seen.insert(ty) {
-                let db = self.db;
-                if let TyData::TypeEval(eval) = ty.data(db)
-                    && let super::ty_def::TypeEvalData::Expr { body, capture } = eval.data(db)
-                {
-                    let expected = TyId::type_of_kind(db, eval.kind(db).clone());
-                    self.frontier.push((
-                        BodyOwner::AnonConstBody {
-                            body: *body,
-                            expected,
-                        },
-                        capture.clone(),
-                        self.depth,
-                    ));
-                    if self.trace.checking_header
-                        && !ty.has_param(db)
-                        && super::normalize::eval_type_eval(
-                            db,
-                            *eval,
-                            body.scope(),
-                            const_body_assumptions(db, body.scope()),
-                        )
-                        .is_none_or(|result| {
-                            result.has_invalid(db) || matches!(result.data(db), TyData::TypeEval(_))
-                        })
-                    {
-                        self.trace.unresolved = Some("a computed type");
-                    }
-                }
-                super::visitor::walk_ty(self, ty);
-            }
-        }
-        fn visit_const_ty(&mut self, term: &ConstTyId<'db>) {
-            let db = self.db;
-            match term.data(db) {
-                ConstTyData::UnEvaluated {
-                    body,
-                    ty: Some(expected),
-                    capture,
-                    ..
-                } => {
-                    if self.trace.checking_header
-                        && !TyId::const_ty(db, *term).has_param(db)
-                        && !matches!(
-                            term.evaluate(db, Some(*expected)).data(db),
-                            ConstTyData::Value(_)
-                        )
-                    {
-                        self.trace.unresolved = Some("constant evaluation");
-                    }
-                    self.frontier.push((
-                        BodyOwner::AnonConstBody {
-                            body: *body,
-                            expected: *expected,
-                        },
-                        capture.clone(),
-                        self.depth,
-                    ));
-                }
-                ConstTyData::Abstract(expr, _) => {
-                    // The selected definition may itself read constants. Follow
-                    // its instantiated body just like a reference inside a helper.
-                    let selected = match expr.data(db) {
-                        ConstExpr::TraitConst(assoc) => {
-                            record_assoc_selection(db, *assoc, self.trace);
-                            const_ty_from_assoc_const_use(db, *assoc)
-                        }
-                        ConstExpr::InherentConst(use_) => {
-                            const_ty_from_inherent_const_use(db, *use_)
-                        }
-                        _ => return super::visitor::walk_const_ty(self, term),
-                    };
-                    if let Some(value) = selected {
-                        self.visit_ty(TyId::const_ty(db, value));
-                    } else if self.trace.checking_header && !TyId::const_ty(db, *term).has_param(db)
-                    {
-                        self.trace.unresolved = Some("constant selection");
-                    }
-                }
-                ConstTyData::Invalid(_) if self.trace.checking_header => {
-                    self.trace.unresolved = Some("a constant argument");
-                }
-                _ => {}
-            }
-            super::visitor::walk_const_ty(self, term);
-        }
-    }
-    Constants {
-        frontier,
-        depth,
-        db,
-        trace,
-        seen: FxHashSet::default(),
-    }
-    .visit_ty(ty);
 }
 
 /// Builds the abstract (unevaluated) form of a trait-const use. Evaluation is
@@ -3340,10 +3022,16 @@ pub(super) fn const_ty_from_trait_const<'db>(
     inst: TraitInstId<'db>,
     name: IdentId<'db>,
 ) -> Option<ConstTyId<'db>> {
-    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, inst) else {
-        return None;
-    };
-    const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)
+    match resolve_trait_impl_instance(db, solve_cx, inst) {
+        Selection::PendingDependency(reason) => Some(ConstTyId::invalid(
+            db,
+            InvalidCause::PendingDependency(reason, None),
+        )),
+        Selection::Unique(resolved) => {
+            const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)
+        }
+        Selection::NotFound | Selection::Ambiguous(_) => None,
+    }
 }
 
 pub(crate) fn const_ty_from_resolved_trait_const<'db>(
@@ -3352,6 +3040,15 @@ pub(crate) fn const_ty_from_resolved_trait_const<'db>(
     resolved: ResolvedImplInstance<'db>,
     name: IdentId<'db>,
 ) -> Option<ConstTyId<'db>> {
+    if resolved.selected().is_pending_derive(db) {
+        return Some(ConstTyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if name.data(db) == "BITS"
         && let Some(bits) = super::sol_codec::sol_codec_bits(db, resolved)
     {
@@ -3663,14 +3360,6 @@ impl<'db> ConstTyId<'db> {
 
     pub fn evaluate(self, db: &'db dyn HirAnalysisDb, expected_ty: Option<TyId<'db>>) -> Self {
         evaluate_const_ty(db, self, expected_ty).0
-    }
-
-    pub(super) fn deferred(self, db: &'db dyn HirAnalysisDb) -> Self {
-        let mut data = self.data(db).clone();
-        if let ConstTyData::UnEvaluated { policy, .. } = &mut data {
-            *policy = UnevaluatedConstPolicy::DeferValidation;
-        }
-        Self::new(db, data)
     }
 
     pub(super) fn from_body(

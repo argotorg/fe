@@ -1462,13 +1462,8 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
-        let from = normalize_ty(
-            self.db,
-            inner_prop.ty,
-            self.env.scope(),
-            self.env.assumptions(),
-        );
-        let to = normalize_ty(self.db, target_ty, self.env.scope(), self.env.assumptions());
+        let from = self.normalize_ty(inner_prop.ty);
+        let to = self.normalize_ty(target_ty);
 
         if self.refuse_waiting_literal(from, inner_expr.span(self.body()).into()) {
             return ExprProp::invalid(self.db);
@@ -5413,6 +5408,19 @@ impl<'db> TyChecker<'db> {
                     ..ExprProp::new(ty, is_mut)
                 }
             }
+            ResolvedPathInBody::PendingDependency(module) => {
+                self.defer_path(path, module);
+                ExprProp::new(
+                    TyId::invalid(
+                        self.db,
+                        InvalidCause::PendingDependency(
+                            crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule,
+                            Some(module),
+                        ),
+                    ),
+                    true,
+                )
+            }
             ResolvedPathInBody::NewBinding(ident) => {
                 let diag = match self.env.owner() {
                     // A field whose layout failed has reported its own error.
@@ -5456,6 +5464,10 @@ impl<'db> TyChecker<'db> {
 
             ResolvedPathInBody::Reso(reso) => match reso {
                 PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+                    if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, ty)
+                    {
+                        self.env.defer_for(reason);
+                    }
                     if let Some(const_ty_ty) = ty.const_ty_ty(self.db) {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeConst(ty));
@@ -5743,14 +5755,24 @@ impl<'db> TyChecker<'db> {
                         inst.mode(self.db),
                     );
 
-                    if !super::trait_const_goal_has_foreign_params(self.db, inst, self.env.scope())
-                        && let GoalSatisfiability::UnSat(_) = is_goal_satisfiable(
+                    let resolution = (!super::trait_const_goal_has_foreign_params(
+                        self.db,
+                        inst,
+                        self.env.scope(),
+                    ))
+                    .then(|| {
+                        is_goal_satisfiable(
                             self.db,
                             TraitSolveCx::new(self.db, self.env.scope())
                                 .with_assumptions(self.env.assumptions()),
                             inst,
                         )
-                    {
+                    });
+                    if matches!(resolution, Some(GoalSatisfiability::PendingDependency(_))) {
+                        self.env
+                            .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    }
+                    if matches!(resolution, Some(GoalSatisfiability::UnSat(_))) {
                         self.push_diag(TyDiagCollection::from(
                             TraitConstraintDiag::TraitBoundNotSat {
                                 span: path_expr_span.clone().into(),
@@ -7371,6 +7393,12 @@ fn resolve_ident_expr<'db>(
     } else {
         (env.body().scope(), false)
     };
+    // Locals and quote-frame bindings above take precedence over imports.
+    if let Some(module) =
+        crate::core::meta_pending::pending_name(db, lookup_scope, ident, NameDomain::VALUE)
+    {
+        return ResolvedPathInBody::PendingDependency(module);
+    }
     let mut directive = QueryDirective::for_scope(db, lookup_scope);
     if disallow_lex {
         directive = directive.disallow_lex();

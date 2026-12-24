@@ -837,7 +837,13 @@ fn lower_path_impl<'db>(
         return TyId::invalid(db, InvalidCause::ParseError);
     };
     lower_type_position_path(db, path, scope, assumptions, position, lowering_cx)
-        .unwrap_or_else(|_| TyId::invalid(db, InvalidCause::PathResolutionFailed { path }))
+        .unwrap_or_else(|err| {
+            let cause = match err.kind {
+                crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(module) => InvalidCause::PendingDependency(crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule, Some(module)),
+                _ => InvalidCause::PathResolutionFailed { path },
+            };
+            TyId::invalid(db, cause)
+        })
 }
 
 /// Lowers the family `trait Name<..>`: the head of the trait applied to the
@@ -992,7 +998,7 @@ pub(crate) fn lower_type_position_path<'db>(
     )?;
     Ok(match res {
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
-        res => lower_non_type_path_resolution(db, res, scope, assumptions, position, lowering_cx),
+        res => lower_non_type_path_resolution(db, res, scope, assumptions, position),
     })
 }
 
@@ -1005,20 +1011,12 @@ fn lower_non_type_path_resolution<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
-    lowering_cx: &LoweringContext<'db>,
 ) -> TyId<'db> {
     match res {
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
-                let term = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
-                let term = if lowering_cx.const_bodies() == ConstBodyLowering::Deferred
-                    && scope.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
-                {
-                    term.deferred(db)
-                } else {
-                    term
-                };
-                TyId::const_ty(db, term)
+                let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
+                TyId::const_ty(db, const_ty)
             } else {
                 TyId::invalid(db, InvalidCause::ParseError)
             }
@@ -1043,13 +1041,6 @@ fn lower_non_type_path_resolution<'db>(
                 .map(|b| b.instantiate(db, inst.args(db)))
             {
                 let assoc = AssocConstUse::new(scope, assumptions, inst, name);
-                if let Some(operand) = lowering_cx.deferred_const_use(
-                    db,
-                    super::const_expr::ConstExpr::TraitConst(assoc),
-                    expected_ty,
-                ) {
-                    return operand;
-                }
                 if let Some(const_ty) = super::const_ty::const_ty_or_abstract_from_assoc_const_use(
                     db,
                     assoc,
@@ -1068,13 +1059,6 @@ fn lower_non_type_path_resolution<'db>(
                 super::const_ty::inherent_const_expected_ty(db, impl_, recv_ty, name)
             {
                 let use_ = InherentConstUse::new(scope, assumptions, impl_, recv_ty, name);
-                if let Some(operand) = lowering_cx.deferred_const_use(
-                    db,
-                    super::const_expr::ConstExpr::InherentConst(use_),
-                    expected_ty,
-                ) {
-                    return operand;
-                }
                 if let Some(const_ty) =
                     super::const_ty::const_ty_or_abstract_from_inherent_const_use(
                         db,
@@ -1310,6 +1294,54 @@ pub(crate) fn lower_type_alias_from_hir_deferred<'db>(
     lower_type_alias_from_hir_in_mode(db, alias, alias_type_ref, ConstBodyLowering::Deferred)
 }
 
+/// A recursive alias can occur beneath a constructor alongside pending
+/// inputs. Retaining that constructor would grow the type on each iteration.
+fn alias_cycle_cause<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: HirTypeAlias<'db>,
+    ty: TyId<'db>,
+) -> Option<InvalidCause<'db>> {
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        seen: FxHashSet<TyId<'db>>,
+        cause: Option<InvalidCause<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.cause.is_none() && ty.has_invalid(self.db) && self.seen.insert(ty) {
+                super::visitor::walk_ty(self, ty);
+            }
+        }
+
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            match cause {
+                InvalidCause::AliasCycle(_) => self.cause = Some(cause.clone()),
+                InvalidCause::TypeLoweringCycle | InvalidCause::ConstEvalRecursiveConst { .. } => {
+                    self.cause = Some(InvalidCause::AliasCycle(smallvec![]));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut finder = Finder {
+        db,
+        seen: FxHashSet::default(),
+        cause: None,
+    };
+    finder.visit_ty(ty);
+    if let Some(InvalidCause::AliasCycle(cycle)) = &mut finder.cause
+        && !cycle.contains(&alias)
+    {
+        cycle.push(alias);
+    }
+    finder.cause
+}
+
 fn lower_type_alias_from_hir_in_mode<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: HirTypeAlias<'db>,
@@ -1344,21 +1376,12 @@ fn lower_type_alias_from_hir_in_mode<'db>(
         const_bodies,
     );
     let alias_to = lowered.ty;
-    let alias_to = if let TyData::Invalid(InvalidCause::AliasCycle(cycle)) = alias_to.data(db) {
-        if cycle.contains(&alias) {
-            alias_to
-        } else {
-            let mut cycle = cycle.clone();
-            cycle.push(alias);
-            TyId::invalid(db, InvalidCause::AliasCycle(cycle))
-        }
-    } else if matches!(
-        alias_to.data(db),
-        TyData::Invalid(
-            InvalidCause::ConstEvalRecursiveConst { .. } | InvalidCause::TypeLoweringCycle
-        )
-    ) {
-        TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
+    let alias_to = if let Some(cause) = alias_cycle_cause(db, alias, alias_to) {
+        TyId::invalid(db, cause)
+    } else if alias_to.has_pending(db) {
+        // Instantiation still needs the rigid parts of the alias to decide
+        // whether a pending implementation can match.
+        alias_to
     } else if alias_to.has_invalid(db) {
         if let Some(ref cause @ InvalidCause::ConstEvalInvalidOperation { ref message, .. }) =
             crate::analysis::ty::ty_error::first_invalid_ty_cause(db, alias_to)

@@ -250,6 +250,11 @@ pub fn describe_const_computation<'db>(
         }
         ConstEntry::Associated(_) | ConstEntry::Inherent(_) => Ok(None),
     };
+    // A pending body has no executable meaning yet, even when a generic
+    // operand would otherwise let us retain the call as a neutral term.
+    if let Err(error @ CtfeError::PendingDependency { .. }) = admission {
+        return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+    }
     let extracted = match admission {
         Ok(Some(key)) if computation.inputs(db).is_empty() => {
             extract_whole_const_term(db, key, computation.result_ty(db), &config)
@@ -492,9 +497,17 @@ fn admit_term_graph<'db>(
             }
         }
         let instance = SemanticInstance::new(db, key);
-        let Ok(body) = instance.admitted_body(db) else {
-            admitted = false;
-            continue;
+        let body = match instance.admitted_body(db) {
+            Ok(body) => body,
+            Err(
+                crate::analysis::semantic::instance::SemanticBodyAdmissionError::PendingDependency(
+                    message,
+                ),
+            ) => return Err(CtfeError::PendingDependency { origin, message }),
+            Err(_) => {
+                admitted = false;
+                continue;
+            }
         };
         let diagnostic = match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { drops, .. } => {
