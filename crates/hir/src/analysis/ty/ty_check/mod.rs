@@ -1382,8 +1382,25 @@ pub(crate) fn infer_body<'db>(
 pub(crate) fn inferred_unsafe_constants<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
-) -> Vec<&'db crate::analysis::semantic::access::trust::UnsafeConstUse> {
-    infer_body_query::accumulated(db, BodyInferenceKey::new(db, owner))
+) -> &'db [url::Url] {
+    unsafe_constant_packages(db, BodyInferenceKey::new(db, owner))
+}
+
+// Reading a Salsa accumulator marks the caller as untracked. Keep that read
+// here so a revision that preserves the evidence also preserves generation.
+#[salsa::tracked]
+fn unsafe_constant_packages<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: BodyInferenceKey<'db>,
+) -> Vec<url::Url> {
+    use crate::analysis::semantic::access::trust::UnsafeConstUse;
+    let mut packages = infer_body_query::accumulated::<UnsafeConstUse>(db, key)
+        .into_iter()
+        .map(|entry| entry.0.clone())
+        .collect::<Vec<_>>();
+    packages.sort();
+    packages.dedup();
+    packages
 }
 
 #[salsa::interned]

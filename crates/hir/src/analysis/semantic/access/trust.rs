@@ -195,13 +195,19 @@ pub(crate) fn check_inference_trust<'db>(
     root: Ingot<'db>,
     owner: BodyOwner<'db>,
 ) -> Result<(), String> {
+    // The embedded libraries cannot depend on the requesting package.
+    if is_embedded_builtin(owner.scope().ingot(db).base(db))
+        && !owner_has_derive_contributors(db, owner)
+    {
+        return Ok(());
+    }
     let uses = crate::analysis::ty::ty_check::inferred_unsafe_constants(db, owner);
     if uses.is_empty() {
         return Ok(());
     }
     let graph = db.dependency_graph();
     let trusted = graph.trusted_ingots_for(db, root.base(db));
-    for UnsafeConstUse(url) in uses {
+    for url in uses {
         if graph.contains_url(db, url) && !trusted.contains(url) {
             let name = ingot_name(db, url);
             return Err(format!(
