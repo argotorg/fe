@@ -1,8 +1,11 @@
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
+#[cfg(any(unix, windows))]
+use common::file::MAX_ASSET_BYTES;
 use common::paths::{file_url_to_utf8_path, glob_pattern};
 use glob::glob;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{fmt, fs};
 use url::Url;
 
@@ -163,6 +166,157 @@ pub fn path_exists(path: &Path) -> bool {
     fs::metadata(path).is_ok()
 }
 
+/// Errors encountered when loading a manifest-declared compile-time asset from disk.
+#[derive(Debug)]
+pub enum AssetReadError {
+    InvalidIngotRoot,
+    NotFound,
+    SymlinkRefused,
+    OutsideIngotRoot,
+    NotRegularFile,
+    TooLarge { size: usize, max: usize },
+    Io(io::Error),
+}
+
+impl fmt::Display for AssetReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidIngotRoot => write!(f, "ingot root URL is not a local filesystem path"),
+            Self::NotFound => write!(f, "asset file does not exist"),
+            Self::SymlinkRefused => write!(f, "symlinks are not permitted in asset paths"),
+            Self::OutsideIngotRoot => write!(f, "asset resolves outside the ingot root directory"),
+            Self::NotRegularFile => write!(f, "asset path is not a regular file"),
+            Self::TooLarge { size, max } => {
+                write!(f, "asset size ({size} bytes) exceeds limit ({max} bytes)")
+            }
+            Self::Io(err) => write!(f, "IO error reading asset: {err}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::AssetRoot;
+
+/// Resolve asset paths relative to a pinned ingot directory. Never reopen a
+/// checked pathname, even when an entry is replaced during resolution.
+#[cfg(unix)]
+struct AssetRoot(rustix::fd::OwnedFd);
+
+#[cfg(unix)]
+impl AssetRoot {
+    fn open(root: &Path) -> Result<Self, AssetReadError> {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        #[cfg(target_os = "linux")]
+        let flags = flags | OFlags::PATH;
+        open(root, flags, Mode::empty())
+            .map(Self)
+            .map_err(asset_open_error)
+    }
+
+    fn open_file(&self, path: &Utf8Path) -> Result<fs::File, AssetReadError> {
+        common::config::parse_asset_path(path.as_str()).ok_or(AssetReadError::OutsideIngotRoot)?;
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Mode, ResolveFlags, openat2};
+            let result = openat2(
+                &self.0,
+                path.as_std_path(),
+                Self::asset_flags(),
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            );
+            // Fall back only when the syscall itself is absent. Never
+            // retry a failed containment check with different semantics.
+            if !matches!(result, Err(rustix::io::Errno::NOSYS)) {
+                return result.map(fs::File::from).map_err(asset_open_error);
+            }
+        }
+        self.open_components(path)
+    }
+
+    // NONBLOCK avoids waiting for a writer if an entry becomes a FIFO.
+    fn asset_flags() -> rustix::fs::OFlags {
+        use rustix::fs::OFlags;
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY
+    }
+
+    fn open_components(&self, path: &Utf8Path) -> Result<fs::File, AssetReadError> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = Self::asset_flags();
+        let mut parent = None;
+        let mut components = path.as_str().split('/').peekable();
+        while let Some(name) = components.next() {
+            let dir = parent.as_ref().unwrap_or(&self.0);
+            if components.peek().is_none() {
+                return openat(dir, name, flags, Mode::empty())
+                    .map(fs::File::from)
+                    .map_err(asset_open_error);
+            }
+            parent = Some(
+                openat(dir, name, flags | OFlags::DIRECTORY, Mode::empty())
+                    .map_err(asset_open_error)?,
+            );
+        }
+        Err(AssetReadError::OutsideIngotRoot)
+    }
+}
+
+#[cfg(unix)]
+fn asset_open_error(err: rustix::io::Errno) -> AssetReadError {
+    use rustix::io::Errno;
+    match err {
+        Errno::NOENT => AssetReadError::NotFound,
+        Errno::LOOP => AssetReadError::SymlinkRefused,
+        Errno::XDEV => AssetReadError::OutsideIngotRoot,
+        _ => AssetReadError::Io(err.into()),
+    }
+}
+
+/// Reads only from the validated descriptor and bounds reads even if the file grows.
+#[cfg(any(unix, windows))]
+pub fn read_ingot_asset(ingot_url: &Url, rel_path: &Utf8Path) -> Result<Arc<[u8]>, AssetReadError> {
+    let ingot_root = file_url_to_utf8_path(ingot_url).ok_or(AssetReadError::InvalidIngotRoot)?;
+    // Directory URLs end in a slash. Strip trailing separators lexically so
+    // the final directory is subject to no-follow checks during the open.
+    let root = AssetRoot::open(ingot_root.as_std_path().components().as_path())?;
+    let file = root.open_file(rel_path)?;
+    let opened_meta = file.metadata().map_err(AssetReadError::Io)?;
+    if !opened_meta.is_file() {
+        return Err(AssetReadError::NotRegularFile);
+    }
+    let size = usize::try_from(opened_meta.len()).unwrap_or(usize::MAX);
+    if size > MAX_ASSET_BYTES {
+        return Err(AssetReadError::TooLarge {
+            size,
+            max: MAX_ASSET_BYTES,
+        });
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(file, (MAX_ASSET_BYTES as u64) + 1),
+        &mut bytes,
+    )
+    .map_err(AssetReadError::Io)?;
+    if bytes.len() > MAX_ASSET_BYTES {
+        return Err(AssetReadError::TooLarge {
+            size: bytes.len(),
+            max: MAX_ASSET_BYTES,
+        });
+    }
+    Ok(Arc::from(bytes))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn read_ingot_asset(_: &Url, _: &Utf8Path) -> Result<Arc<[u8]>, AssetReadError> {
+    Err(AssetReadError::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "secure directory-relative asset opening is unavailable on this platform",
+    )))
+}
+
 pub fn find_fe_toml_paths(root: &Path) -> Result<Vec<PathBuf>, FilesResolutionError> {
     let pattern = root.join("**").join("fe.toml");
     let entries = glob(&glob_pattern(&pattern)).map_err(FilesResolutionError::PatternError)?;
@@ -321,6 +475,68 @@ impl Resolver for FilesResolver {
 mod tests {
     use super::*;
     use crate::{ResolutionHandler, Resolver};
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn asset_root_survives_directory_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pkg");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("input"), "safe").unwrap();
+        let root = AssetRoot::open(&path).unwrap();
+        fs::rename(&path, tmp.path().join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("input"), "other").unwrap();
+        let file = root.open_file(Utf8Path::new("input")).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "safe");
+        assert!(root.open_file(Utf8Path::new("../pkg/input")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asset_directory_url_rejects_symlinked_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("pkg");
+        let replacement = tmp.path().join("replacement");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join("input"), "secret").unwrap();
+        let url = Url::from_directory_path(&root).unwrap();
+        fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&replacement, &root).unwrap();
+        assert!(read_ingot_asset(&url, Utf8Path::new("input")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asset_open_rejects_replaced_components() {
+        use std::os::unix::fs::symlink;
+        for component in ["data", "data/input"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("pkg");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(root.join("data")).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(root.join("data/input"), "safe").unwrap();
+            fs::write(outside.join("input"), "secret").unwrap();
+            let handle = AssetRoot::open(&root).unwrap();
+            let rel = Utf8Path::new("data/input");
+            assert!(handle.open_file(rel).is_ok());
+            assert!(handle.open_components(rel).is_ok());
+            fs::rename(root.join(component), root.join("old")).unwrap();
+            let target = if component == "data" {
+                outside
+            } else {
+                outside.join("input")
+            };
+            symlink(target, root.join(component)).unwrap();
+            assert!(handle.open_components(rel).is_err());
+            assert!(
+                handle.open_file(rel).is_err(),
+                "followed replaced {component}"
+            );
+        }
+    }
 
     struct EchoHandler;
 

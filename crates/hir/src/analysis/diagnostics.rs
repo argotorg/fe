@@ -3021,19 +3021,28 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
-            Self::ConstEvalCapabilityDenied { span, required } => primary_diag(
-                Severity::Error,
-                format!(
-                    "compile-time capability `{}` required",
-                    required.name()
-                ),
-                format!(
-                    "requires `{}` capability profile (opt in with `uses (Reflect)`)",
-                    required.name()
-                ),
-                span.resolve(db),
-                error_code,
-            ),
+            Self::ConstEvalCapabilityDenied { span, required } => {
+                let opt_in = match required {
+                    super::ty::const_check::EvalProfile::Assets => "uses (Assets)",
+                    super::ty::const_check::EvalProfile::ReflectAndAssets => {
+                        "uses (Reflect, Assets)"
+                    }
+                    _ => "uses (Reflect)",
+                };
+                primary_diag(
+                    Severity::Error,
+                    format!(
+                        "compile-time capability `{}` required",
+                        required.name()
+                    ),
+                    format!(
+                        "requires `{}` capability profile (opt in with `{opt_in}`)",
+                        required.name()
+                    ),
+                    span.resolve(db),
+                    error_code,
+                )
+            }
 
             Self::ConstEvalDivisionByZero(span) => primary_diag(
                 Severity::Error,
@@ -6462,8 +6471,15 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         SubDiagnostic::new(
                             LabelStyle::Primary,
                             format!(
-                                "`{name}` requires `{}` capability profile (opt in with `uses (Reflect)`)",
-                                required.name()
+                                "`{name}` requires `{}` capability profile (opt in with `{}`)",
+                                required.name(),
+                                match required {
+                                    super::ty::const_check::EvalProfile::Assets => "uses (Assets)",
+                                    super::ty::const_check::EvalProfile::ReflectAndAssets => {
+                                        "uses (Reflect, Assets)"
+                                    }
+                                    _ => "uses (Reflect)",
+                                }
                             ),
                             primary.resolve(db),
                         ),

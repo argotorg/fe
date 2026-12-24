@@ -896,6 +896,10 @@ pub enum QuoteHoleExpect {
     /// Non-spread expression hole in statement position (`ExprStmt`, `BlockExpr`,
     /// `QuoteStmtList`): expects `Code<Stmts>` or any `Expr` splice.
     StmtOrExpr,
+    /// Non-spread hole directly inside an unmarked `quote { ... }` block:
+    /// expects `Code<Item>` when the quote is typed as `Code<Item>`,
+    /// `Code<Pat>`/`Ident` when typed as `Code<Pat>`, or `StmtOrExpr` otherwise.
+    BlockTopLevel,
     /// Non-spread hole in an item list (`QuoteItemList`, `ItemList`,
     /// `ImplItemList`, `TraitItemList`, `ExternBlock`): expects `Code<Item>`.
     Item,
@@ -912,40 +916,74 @@ pub enum QuoteHoleExpect {
     Ident,
 }
 
+fn is_top_level_quote_block_hole(node: &parser::SyntaxNode) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let block = match parent.kind() {
+        SyntaxKind::BlockExpr => parent,
+        SyntaxKind::ExprStmt => {
+            let Some(grandparent) = parent.parent() else {
+                return false;
+            };
+            if grandparent.kind() != SyntaxKind::BlockExpr {
+                return false;
+            }
+            grandparent
+        }
+        _ => return false,
+    };
+    block
+        .parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::QuoteExpr)
+}
+
 fn single_hole_expect(node: &parser::SyntaxNode) -> QuoteHoleExpect {
     let parent_kind = node.parent().map(|p| p.kind());
     match node.kind() {
-        SyntaxKind::QuoteHoleExpr => match parent_kind {
-            Some(
-                SyntaxKind::QuoteItemList
-                | SyntaxKind::ItemList
-                | SyntaxKind::ImplItemList
-                | SyntaxKind::TraitItemList
-                | SyntaxKind::Extern
-                | SyntaxKind::ExternItemList,
-            ) => QuoteHoleExpect::Item,
-            Some(SyntaxKind::ExprStmt | SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
-                QuoteHoleExpect::StmtOrExpr
+        SyntaxKind::QuoteHoleExpr => {
+            if is_top_level_quote_block_hole(node) {
+                return QuoteHoleExpect::BlockTopLevel;
             }
-            _ => QuoteHoleExpect::Expr,
-        },
+            match parent_kind {
+                Some(
+                    SyntaxKind::QuoteItemList
+                    | SyntaxKind::ItemList
+                    | SyntaxKind::ImplItemList
+                    | SyntaxKind::TraitItemList
+                    | SyntaxKind::Extern
+                    | SyntaxKind::ExternItemList,
+                ) => QuoteHoleExpect::Item,
+                Some(SyntaxKind::ExprStmt | SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
+                    QuoteHoleExpect::StmtOrExpr
+                }
+                _ => QuoteHoleExpect::Expr,
+            }
+        }
         SyntaxKind::QuoteHoleType => QuoteHoleExpect::Type,
         SyntaxKind::QuoteHolePat => QuoteHoleExpect::Pat,
         SyntaxKind::QuoteHoleArm => QuoteHoleExpect::Arm,
-        SyntaxKind::QuoteHole => match parent_kind {
-            Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
-            Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
-            Some(
-                SyntaxKind::QuoteItemList
-                | SyntaxKind::ItemList
-                | SyntaxKind::ImplItemList
-                | SyntaxKind::TraitItemList
-                | SyntaxKind::Extern
-                | SyntaxKind::ExternItemList,
-            ) => QuoteHoleExpect::Item,
-            Some(SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => QuoteHoleExpect::StmtOrExpr,
-            _ => QuoteHoleExpect::Ident,
-        },
+        SyntaxKind::QuoteHole => {
+            if is_top_level_quote_block_hole(node) {
+                return QuoteHoleExpect::BlockTopLevel;
+            }
+            match parent_kind {
+                Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
+                Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
+                Some(
+                    SyntaxKind::QuoteItemList
+                    | SyntaxKind::ItemList
+                    | SyntaxKind::ImplItemList
+                    | SyntaxKind::TraitItemList
+                    | SyntaxKind::Extern
+                    | SyntaxKind::ExternItemList,
+                ) => QuoteHoleExpect::Item,
+                Some(SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
+                    QuoteHoleExpect::StmtOrExpr
+                }
+                _ => QuoteHoleExpect::Ident,
+            }
+        }
         _ => QuoteHoleExpect::Expr,
     }
 }
@@ -1110,6 +1148,25 @@ pub(crate) fn scalar_quote_type(quote: &ast::QuoteExpr) -> Option<ast::Type> {
     Some(ty)
 }
 
+/// A splice-only quotation is parsed as a block. Only offer the item
+/// interpretation when visiting the whole list consumes every statement.
+pub(crate) fn item_splice_list(quote: &ast::QuoteExpr) -> Option<parser::SyntaxNode> {
+    let block = quote.block()?;
+    let mut children = block.syntax().children();
+    let only = children.next()?;
+    if children.next().is_some() {
+        return None;
+    }
+    let list = if only.kind() == SyntaxKind::ExprStmt {
+        only
+    } else {
+        block.syntax().clone()
+    };
+    list.children()
+        .all(|n| matches!(n.kind(), SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr))
+        .then_some(list)
+}
+
 /// Returns the candidate [`CodeKind`]s allowed for `quote` based on its parsed
 /// body syntax. The first entry is the default when no expected type guides it.
 pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
@@ -1149,6 +1206,9 @@ pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
             SyntaxKind::QuoteStmtList => return &[CodeKind::Stmts],
             _ => {}
         }
+    }
+    if item_splice_list(quote).is_some() {
+        return &[CodeKind::Expr, CodeKind::Item];
     }
     &[CodeKind::Expr]
 }
@@ -2029,42 +2089,77 @@ pub struct EvaluatedHook {
     pub reflected_ingots: Vec<url::Url>,
 }
 
+/// Hook protocols guarantee reflection. Every additional grant must come
+/// from a resolved, expanded effect bound to the compile-time provider.
+pub(crate) struct HookEffects<'db> {
+    pub(crate) root: Option<TyId<'db>>,
+    pub(crate) caps: crate::analysis::ty::const_check::EvalCaps,
+}
+
 fn collect_hook_generic_args<'db>(
     db: &'db dyn HirAnalysisDb,
     hook_fn: crate::hir_def::Func<'db>,
     provider_args: &[TyId<'db>],
     protocol_label: &str,
-) -> Result<Vec<TyId<'db>>, String> {
+) -> Result<(Vec<TyId<'db>>, HookEffects<'db>), String> {
+    use crate::analysis::ty::{
+        const_check::{EvalCaps, root_effect_caps},
+        trait_resolution::PredicateListId,
+        ty_check::EffectParamSite,
+    };
+    use crate::semantic::EffectEnvView;
+    let mut grants = HookEffects {
+        root: None,
+        caps: EvalCaps::REFLECT,
+    };
+    let effects = hook_fn.effects(db).data(db);
+    if !effects.is_empty() {
+        let root = crate::analysis::ty::resolve_const_root_effect_ty(
+            db,
+            hook_fn.scope(),
+            PredicateListId::empty_list(db),
+        )
+        .ok_or_else(|| format!("`{protocol_label}` cannot resolve the compile-time root"))?;
+        grants.root = Some(root);
+        let requirements =
+            EffectEnvView::new(EffectParamSite::Func(hook_fn, None)).requirements(db);
+        let mut requirements = requirements.into_iter();
+        for (idx, effect) in effects.iter().enumerate() {
+            let rejected = || {
+                format!(
+                    "`{protocol_label}` may only use compile-time root effects (`Reflect`, `Assets`, or `CompileTime`), invalid uses entry {}",
+                    hook_fn.effect_origin(db, idx) + 1
+                )
+            };
+            if effect.mode != crate::hir_def::ModeMarker::None {
+                return Err(rejected());
+            }
+            let req = requirements
+                .next()
+                .filter(|req| req.binding_idx as usize == idx)
+                .ok_or_else(rejected)?;
+            let grant =
+                root_effect_caps(db, hook_fn.scope(), root, req.key).ok_or_else(rejected)?;
+            grants.caps = grants.caps.merge(grant);
+        }
+    }
     let mut args = provider_args.to_vec();
     let param_owner = crate::hir_def::GenericParamOwner::Func(hook_fn);
     let full_params =
         crate::analysis::ty::ty_lower::collect_generic_params(db, param_owner).params(db);
-    if args.len() < full_params.len() {
-        let compile_time_ty = crate::analysis::ty::resolve_const_root_effect_ty(
-            db,
-            hook_fn.scope(),
-            crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
-        );
-        let mut effect_idx = 0usize;
-        for &param in &full_params[args.len()..] {
-            let is_effect = matches!(param.data(db), TyData::TyParam(p) if p.is_effect_provider());
-            if is_effect {
-                if is_core_reflect_effect_param(db, hook_fn, effect_idx) {
-                    args.push(compile_time_ty.unwrap_or(param));
-                } else {
-                    return Err(format!(
-                        "`{protocol_label}` may only use the `core::reflect::Reflect` effect"
-                    ));
-                }
-                effect_idx += 1;
-            } else {
-                return Err(format!(
-                    "`{protocol_label}` cannot declare extra generic parameters"
-                ));
-            }
+    for &param in full_params.iter().skip(args.len()) {
+        if !matches!(param.data(db), TyData::TyParam(p) if p.is_effect_provider()) {
+            return Err(format!(
+                "`{protocol_label}` cannot declare extra generic parameters"
+            ));
         }
+        args.push(
+            grants
+                .root
+                .ok_or_else(|| format!("`{protocol_label}` is missing a root provider"))?,
+        );
     }
-    Ok(args)
+    Ok((args, grants))
 }
 
 fn finish_evaluated_hook<'db>(
@@ -2148,12 +2243,13 @@ impl<'db> ResolvedDeriveProvider<'db> {
             owner,
         )?;
         let label = format!("Derive::{hook_name}");
-        let args = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
+        let (args, grants) = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_derive_hook(
             db,
             owner,
             subst,
+            grants,
             self.subject_ty,
             self.request_scope,
         );
@@ -2188,13 +2284,14 @@ impl<'db> ResolvedModuleProvider<'db> {
             self.target_ingot,
             owner,
         )?;
-        let args =
+        let (args, grants) =
             collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_generate_hook(
             db,
             owner,
             subst,
+            grants,
             self.target_ingot,
         );
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
@@ -2249,53 +2346,6 @@ fn format_eval_failure(failure: &crate::analysis::semantic::ctfe::EvalFailure<'_
         crate::analysis::semantic::ctfe::EvalFailure::Ctfe(err) => format_ctfe_error(err),
         crate::analysis::semantic::ctfe::EvalFailure::Invariant { message, .. } => message.clone(),
     }
-}
-
-/// Returns `true` if the `effect_idx`-th effect parameter of `func` resolves to
-/// the builtin `core::reflect::Reflect` definition.
-pub(crate) fn is_core_reflect_effect_param<'db>(
-    db: &'db dyn HirAnalysisDb,
-    func: crate::hir_def::Func<'db>,
-    effect_idx: usize,
-) -> bool {
-    use crate::analysis::name_resolution::{PathRes, resolve_path};
-    use crate::analysis::ty::trait_resolution::PredicateListId;
-    use crate::hir_def::{Partial, TypeKind};
-
-    let Some(effect) = func.effects(db).data(db).get(effect_idx) else {
-        return false;
-    };
-    let Some(key_ty) = effect.key_ty.to_opt() else {
-        return false;
-    };
-    let TypeKind::Path(Partial::Present(path)) = key_ty.data(db) else {
-        return false;
-    };
-    let Ok(res) = resolve_path(
-        db,
-        *path,
-        func.scope(),
-        PredicateListId::empty_list(db),
-        false,
-    ) else {
-        return false;
-    };
-    let scope = match res {
-        PathRes::Trait(trait_inst) => trait_inst.def(db).scope(),
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
-            if let Some(adt_ref) = ty.adt_ref(db) {
-                adt_ref.scope()
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
-    };
-    scope.ingot(db).kind(db) == IngotKind::Core
-        && scope.top_mod(db).name(db).data(db) == "reflect"
-        && scope
-            .name(db)
-            .is_some_and(|name| name.data(db) == "Reflect")
 }
 
 /// Resolves `core::derive::Derive` directly from the builtin `core` ingot.
