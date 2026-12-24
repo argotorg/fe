@@ -1947,7 +1947,70 @@ pub enum EffectRequirementKey<'db> {
     Other,
 }
 
+impl<'db> TraitInstId<'db> {
+    pub(crate) fn contains_denied_primitive(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+        include_subject: bool,
+    ) -> bool {
+        let denied = |ty: TyId<'db>| {
+            normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
+        };
+        self.args(db)
+            .iter()
+            .skip(usize::from(!include_subject))
+            .copied()
+            .chain(self.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
+            .any(denied)
+    }
+}
 impl<'db> EffectRequirementKey<'db> {
+    pub(crate) fn contains_denied_primitive(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        use crate::analysis::ty::effects::rows::direct_row_components;
+
+        // Inspect each distinct projected row once, including intermediate
+        // subjects. Growing substitutions can generate infinitely many keys.
+        const MAX_ROWS: usize = 16_384;
+        let mut pending = vec![self.clone()];
+        let mut seen = FxHashSet::default();
+        while let Some(key) = pending.pop() {
+            let denied = match key {
+                Self::Type(ty) => normalize_ty(db, ty, scope, assumptions)
+                    .contains_denied_primitive(db, Some(scope)),
+                // A trait key's Self is supplied by the provider.
+                Self::Trait(inst) => inst.contains_denied_primitive(db, scope, assumptions, false),
+                Self::Row(row) => {
+                    if !seen.insert(row) {
+                        continue;
+                    }
+                    if seen.len() > MAX_ROWS
+                        || row
+                            .inst
+                            .contains_denied_primitive(db, scope, assumptions, true)
+                    {
+                        return true;
+                    }
+                    if let Some(parts) = direct_row_components(db, row, scope, assumptions) {
+                        pending.extend(parts.into_iter().map(|part| part.key));
+                    }
+                    continue;
+                }
+                Self::Other => continue,
+            };
+            if denied {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn from_parts(
         key_kind: EffectKeyKind,
         key_ty: Option<TyId<'db>>,
@@ -5480,6 +5543,31 @@ pub(crate) fn assoc_ty_value_diags<'db>(
     if let Some(diag) = ty.emit_diag(db, span.clone().into()) {
         return vec![diag];
     }
+    let normalized = normalize_ty(db, ty, scope, assumptions);
+    if !crate::analysis::ty::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+        // An open associated definition is a type template. Its projection
+        // can grow without bound until substitution. Keep the obligation at
+        // each use, where the concrete shape must be proven admissible.
+        use crate::analysis::ty::adt_def::Search;
+        let forbidden = match normalized.root_provider_search(db) {
+            Search::Found => true,
+            Search::Absent => false,
+            Search::Unknown => !normalized.has_param(db),
+        };
+        if forbidden {
+            return vec![
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: span.into(),
+                    ty: normalized,
+                    position: "an associated type",
+                }
+                .into(),
+            ];
+        }
+        if normalized.contains_denied_primitive(db, Some(scope)) {
+            return vec![TyLowerDiag::GpuU64RequiresCapability { span: span.into() }.into()];
+        }
+    }
     if !is_shape
         && let Some(decl) = decl
         && !decl.is_shape(db)
@@ -6401,6 +6489,8 @@ impl<'db> FieldView<'db> {
         }
 
         let ty = self.ty(db);
+        let normalized_ty =
+            normalize_ty(db, ty, self.parent.scope(), constraints_for(db, owner_item));
         let span = self.ty_span();
 
         if ty.is_const_ty(db) {
@@ -6428,17 +6518,32 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
-        let shape = ty.runtime_shape(db, constraints_for(db, owner_item));
+        let shape = normalized_ty.runtime_shape(db, constraints_for(db, owner_item));
         if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {
                     shape,
                     span: span.clone(),
-                    ty,
+                    ty: normalized_ty,
                     position: "a field",
                 }
                 .into(),
             );
+            return out;
+        }
+        if normalized_ty.contains_root_only_provider(db) {
+            out.push(
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: span.clone(),
+                    ty: normalized_ty,
+                    position: "a field",
+                }
+                .into(),
+            );
+            return out;
+        }
+        if normalized_ty.contains_denied_primitive(db, Some(self.parent.scope())) {
+            out.push(TyLowerDiag::GpuU64RequiresCapability { span: span.clone() }.into());
             return out;
         }
         // An immutable contract field lives in code, where no storage

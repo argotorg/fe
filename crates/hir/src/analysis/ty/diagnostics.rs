@@ -213,6 +213,19 @@ pub enum TyLowerDiag<'db> {
         ty: TyId<'db>,
         position: &'static str,
     },
+    /// A target root provider type (`std::{native,wasm,gpu}::Host` or
+    /// `std::evm::effects::Evm`) used in a non-effect value, parameter, return,
+    /// or field position.
+    RootEffectTypeInValuePosition {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        position: &'static str,
+    },
+    /// Bare `u64` type written on `Target::Gpu` without the `std::root::U64`
+    /// root capability.
+    GpuU64RequiresCapability {
+        span: DynLazySpan<'db>,
+    },
     InvalidTypeArgKind {
         span: DynLazySpan<'db>,
         expected: Option<Kind<'db>>,
@@ -487,6 +500,8 @@ impl TyLowerDiag<'_> {
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
             Self::CompileTimeOnlyType { .. } => 99,
+            Self::RootEffectTypeInValuePosition { .. } => 101,
+            Self::GpuU64RequiresCapability { .. } => 102,
             Self::InvalidTypeArgKind { .. } => 1,
             Self::RecursiveType { .. } => 2,
             Self::GrowingRecursiveType(_) => 57,
@@ -733,7 +748,11 @@ pub enum BodyDiag<'db> {
         trait_req: TraitInstId<'db>,
     },
 
-    ContractRootEffectTypeNotZeroSized {
+    RootUnavailable {
+        primary: DynLazySpan<'db>,
+        reason: &'static str,
+    },
+    ContractRootEffectTypeMismatch {
         owner: EffectParamOwner<'db>,
         key: HirTypeId<'db>,
         idx: usize,
@@ -845,6 +864,17 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         first: DynLazySpan<'db>,
         key: PathId<'db>,
+    },
+    /// A `with` expression tried to shadow or bind a root-only effect.
+    WithRootOnlyEffect {
+        primary: DynLazySpan<'db>,
+        key: Option<PathId<'db>>,
+        given: TyId<'db>,
+    },
+    /// Bare `u64` literal, cast, or operator used on `Target::Gpu` without the
+    /// `std::root::U64` root capability.
+    GpuU64RequiresCapability {
+        primary: DynLazySpan<'db>,
     },
 
     ReturnedTypeMismatch {
@@ -1680,7 +1710,8 @@ impl<'db> BodyDiag<'db> {
             Self::InvalidEffectKey { .. } => 51,
             Self::AmbiguousEffectRow { .. } => 165,
             Self::ContractRootEffectTraitNotImplemented { .. } => 53,
-            Self::ContractRootEffectTypeNotZeroSized { .. } => 54,
+            Self::RootUnavailable { .. } => 170,
+            Self::ContractRootEffectTypeMismatch { .. } => 54,
             Self::EntryEffectNotProvided { .. } => 153,
             Self::MissingEffect { .. } => 36,
             Self::EffectMutabilityMismatch { .. } => 37,
@@ -1690,6 +1721,8 @@ impl<'db> BodyDiag<'db> {
             Self::WithEffectTraitUnsatisfied { .. } => 75,
             Self::WithEffectTypeUnsatisfied { .. } => 76,
             Self::DuplicateWithKey { .. } => 159,
+            Self::WithRootOnlyEffect { .. } => 168,
+            Self::GpuU64RequiresCapability { .. } => 169,
             Self::AmbiguousEffect { .. } => 40,
             Self::ReturnedTypeMismatch { .. } => 13,
             Self::TypeMustBeKnown(..) => 14,

@@ -2154,10 +2154,10 @@ pub(super) enum WrittenEntry<'db> {
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(super) struct WrittenType<'db> {
     pub(super) hir_ty: crate::hir_def::TypeId<'db>,
-    span: DynLazySpan<'db>,
+    pub(super) span: DynLazySpan<'db>,
     /// Its span as a type, unless it is written as a path, as a `with` key
     /// is.
-    ty_span: Option<crate::span::types::LazyTySpan<'db>>,
+    pub(super) ty_span: Option<crate::span::types::LazyTySpan<'db>>,
     pub(super) scope: ScopeId<'db>,
     /// The statement it is written in, in a body.
     pub(super) stmt: Option<StmtId>,
@@ -2171,12 +2171,20 @@ pub(super) struct WrittenType<'db> {
     /// What the segments of its path require.
     requirements: PathRequirements<'db>,
     /// The index of the first entry nested in this type.
-    nested_from: usize,
+    pub(super) nested_from: usize,
 }
 
 impl<'db> WrittenType<'db> {
     fn valid_lowered(&self, db: &dyn HirAnalysisDb) -> Option<TyId<'db>> {
         self.lowered.filter(|ty| !ty.has_invalid(db))
+    }
+
+    pub(super) fn lower_in_position(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> TyId<'db> {
+        lower_hir_ty_with_requirements(db, self.hir_ty, self.scope, assumptions, self.position).0
     }
 }
 

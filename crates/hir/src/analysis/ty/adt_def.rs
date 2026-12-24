@@ -288,20 +288,59 @@ impl RuntimeShape {
     }
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = runtime_shape_cycle_initial)]
 pub(crate) fn runtime_shape<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> RuntimeShape {
-    let mut scan = CompileTimeScan::default();
-    let outcome = scan.scan_compile_time_only(db, ty, assumptions);
-    // Exact cycles add no leaves, but a budget cutoff can hide one.
-    match outcome {
-        ScanOutcome::Found => RuntimeShape::CompileTimeOnly,
-        ScanOutcome::NotFound { .. } if scan.budget_exceeded => RuntimeShape::LimitExceeded,
-        ScanOutcome::NotFound { .. } => RuntimeShape::Representable,
+    match structural_search(db, ty, assumptions, Leaf::CompileTime) {
+        Search::Found => RuntimeShape::CompileTimeOnly,
+        Search::Unknown => RuntimeShape::LimitExceeded,
+        Search::Absent => RuntimeShape::Representable,
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum Leaf {
+    #[default]
+    CompileTime,
+    Root,
+    Primitive(PrimTy),
+}
+
+impl Leaf {
+    fn matches<'db>(self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+        match self {
+            Self::CompileTime => {
+                ty.is_core_compile_time_root(db)
+                    || matches!(ty.base_ty(db).data(db), TyData::TyBase(TyBase::TypeVal(_)))
+            }
+            Self::Root => super::is_restricted_root_provider_ty(db, ty),
+            Self::Primitive(expected) => matches!(ty.base_ty(db).data(db),
+                TyData::TyBase(TyBase::Prim(prim)) if *prim == expected),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum Search {
+    Found,
+    Absent,
+    Unknown,
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = structural_cycle)]
+pub(super) fn structural_search<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    assumptions: PredicateListId<'db>,
+    leaf: Leaf,
+) -> Search {
+    let mut scan = StructuralScan {
+        leaf,
+        ..Default::default()
+    };
+    scan.scan_type(db, ty, assumptions)
 }
 
 const MAX_TOTAL_ADT_EXPANSIONS: usize = 16_384;
@@ -309,218 +348,283 @@ const MAX_ADT_REENTRIES: usize = 512;
 const MAX_TOTAL_ADT_REENTRIES: usize = 4096;
 const MAX_ACTIVE_ADT_INSTANTIATIONS: usize = 64;
 
-#[derive(Clone, Copy)]
-enum ScanOutcome {
-    Found,
-    NotFound { truncated: bool },
-}
-
 // An ADT built entirely from parameters and fixed runtime
 // constructors can only propagate leaves from its held arguments. Check
 // the finite graph of field templates once, without expanding substitutions.
 // Projections, computed types and applied parameters need the full scan.
-fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> bool {
-    let mut pending = vec![TyId::adt(db, root)];
+fn has_only_structural_fields<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: AdtDef<'db>,
+    leaf: Leaf,
+    cache: &mut FxHashMap<TyId<'db>, bool>,
+) -> bool {
+    let root = TyId::adt(db, root);
+    if let Some(&value) = cache.get(&root) {
+        return value;
+    }
+    // Collect reverse dependencies before propagating nonstructural leaves.
+    // A cycle is structural only when none of its exits reach such a leaf.
+    let mut parents: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    let mut pending = vec![root];
     let mut seen = FxHashSet::default();
+    let mut opaque = Vec::new();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;
         }
+        if let Some(&value) = cache.get(&ty) {
+            if !value {
+                opaque.push(ty);
+            }
+            continue;
+        }
+        if leaf.matches(db, ty) {
+            opaque.push(ty);
+            continue;
+        }
         let (base, args) = ty.decompose_ty_app(db);
+        let mut edge = |child| {
+            parents.entry(child).or_default().push(ty);
+            pending.push(child);
+        };
         match base.data(db) {
-            TyData::TyBase(TyBase::Adt(adt)) => {
-                let held = adt_field_params(db, *adt, Hold::Possible);
-                pending.extend(args.iter().enumerate().filter_map(|(idx, &arg)| {
-                    held.get(idx).copied().unwrap_or(true).then_some(arg)
-                }));
-                // Use the same deferred templates as adt_field_params. Eager
-                // lowering can reduce id(T) to T, hiding the computation that
-                // kept T out of the definite set and skipping its field scan.
+            TyData::TyBase(TyBase::Adt(adt)) if args.is_empty() => {
+                // Match adt_field_params: eager lowering can turn id(T) into T
+                // and hide the computation that requires a full field scan.
                 for fields in adt.fields(db) {
-                    pending.extend((0..fields.num_types()).map(|i| {
-                        fields
-                            .ty_in_mode(db, i, ConstBodyLowering::Deferred)
-                            .instantiate_identity()
-                    }));
+                    for i in 0..fields.num_types() {
+                        let field = fields.ty_in_mode(db, i, ConstBodyLowering::Deferred);
+                        edge(field.instantiate_identity());
+                    }
                 }
             }
-            TyData::TyBase(TyBase::Prim(_)) => pending.extend_from_slice(args),
+            TyData::TyBase(TyBase::Adt(adt)) => {
+                edge(base);
+                let held = adt_field_params(db, *adt, Hold::Possible);
+                for (idx, &arg) in args.iter().enumerate() {
+                    if !matches!(leaf, Leaf::CompileTime) || held.get(idx).copied().unwrap_or(true)
+                    {
+                        edge(arg);
+                    }
+                }
+            }
+            TyData::TyBase(TyBase::Prim(_)) => args.iter().copied().for_each(edge),
             TyData::ConstTy(_) | TyData::Never => {}
             TyData::TyParam(_) if args.is_empty() => {}
-            _ => return false,
+            TyData::TyParam(_) | TyData::TyBase(TyBase::TraitFamily(_) | TyBase::Shape(_))
+                if !matches!(leaf, Leaf::CompileTime) =>
+            {
+                args.iter().copied().for_each(edge)
+            }
+            _ => opaque.push(ty),
         }
     }
-    true
+    while let Some(ty) = opaque.pop() {
+        if seen.remove(&ty) {
+            cache.insert(ty, false);
+            if let Some(users) = parents.remove(&ty) {
+                opaque.extend(users);
+            }
+        }
+    }
+    cache.extend(seen.into_iter().map(|ty| (ty, true)));
+    cache[&root]
 }
 
 #[derive(Default)]
-struct CompileTimeScan<'db> {
-    budget_exceeded: bool,
-    structural: FxHashMap<AdtDef<'db>, bool>,
+struct StructuralScan<'db> {
+    blocked: FxHashSet<TyId<'db>>,
+    leaf: Leaf,
+    structural: FxHashMap<TyId<'db>, bool>,
     total_expansions: usize,
     total_reentries: usize,
     reentries: FxHashMap<AdtDef<'db>, usize>,
-    active_tys: FxHashSet<TyId<'db>>,
     active_counts: FxHashMap<AdtDef<'db>, usize>,
-    truncated_children: Vec<TyId<'db>>,
     seen: FxHashSet<TyId<'db>>,
 }
 
-impl<'db> CompileTimeScan<'db> {
-    fn scan_compile_time_only(
+impl<'db> StructuralScan<'db> {
+    fn scan_type(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
         assumptions: PredicateListId<'db>,
-    ) -> ScanOutcome {
-        use ScanOutcome::*;
-        if self.seen.contains(&ty) {
-            return NotFound { truncated: false };
+    ) -> Search {
+        // A path may cross many distinct definitions before its first
+        // reentry. Keep the continuation on the heap, including budget
+        // restoration for siblings. Exact cycles add no new leaves.
+        enum Work<'db> {
+            Visit(TyId<'db>),
+            Leave(AdtDef<'db>, Option<usize>),
+            Finish(TyId<'db>, usize),
         }
-        if self.truncated_children.contains(&ty) || !self.active_tys.insert(ty) {
-            return NotFound { truncated: true };
-        }
-        // A held argument can recur inside an instantiated field with no
-        // more depth available. Avoid doubling work at every recursive step,
-        // but discard these incomplete results before returning to the caller.
-        let start = self.truncated_children.len();
-        let outcome = self.scan_children(db, ty, assumptions);
-        self.truncated_children.truncate(start);
-        self.active_tys.remove(&ty);
-        // A shorter path may finish a scan that hit a cycle or depth limit.
-        match outcome {
-            NotFound { truncated: false } => {
-                self.seen.insert(ty);
-            }
-            NotFound { truncated: true } => self.truncated_children.push(ty),
-            Found => {}
-        }
-        outcome
-    }
-
-    fn scan_children(
-        &mut self,
-        db: &'db dyn HirAnalysisDb,
-        ty: TyId<'db>,
-        assumptions: PredicateListId<'db>,
-    ) -> ScanOutcome {
-        use ScanOutcome::*;
-        if ty.is_type_val(db).is_some() || ty.is_core_compile_time_root(db) {
-            return Found;
-        }
-        if let Some((_, target)) = ty.as_capability(db) {
-            return self.scan_compile_time_only(db, target, assumptions);
-        }
-        let mut truncated = false;
-        let mut visit =
-            |scan: &mut Self, child| match scan.scan_compile_time_only(db, child, assumptions) {
-                Found => true,
-                NotFound {
-                    truncated: child_truncated,
-                } => {
-                    truncated |= child_truncated;
-                    false
+        // An unfinished subtree may be reachable with more budget through
+        // another parent. Memoize only completed searches across siblings.
+        let mut active = FxHashSet::default();
+        let mut truncated = Vec::new();
+        let mut pending = vec![Work::Visit(ty)];
+        while let Some(work) = pending.pop() {
+            let ty = match work {
+                Work::Visit(ty) => ty,
+                Work::Finish(ty, start) => {
+                    active.remove(&ty);
+                    if truncated.len() == start {
+                        self.seen.insert(ty);
+                    } else {
+                        truncated.truncate(start);
+                        truncated.push(ty);
+                    }
+                    continue;
+                }
+                Work::Leave(adt, previous) => {
+                    *self.active_counts.get_mut(&adt).unwrap() -= 1;
+                    if let Some(previous) = previous {
+                        self.reentries.insert(adt, previous);
+                    }
+                    continue;
                 }
             };
-        let (base, args) = ty.decompose_ty_app(db);
-        let found = match base.data(db) {
-            TyData::TyBase(TyBase::TypeVal(_)) => true,
-            TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => args
-                .iter()
-                .any(|&arg| !arg.is_const_ty(db) && visit(self, arg)),
-            TyData::TyBase(TyBase::Closure(closure)) => {
-                closure.captures(db).iter().any(|&cap| visit(self, cap))
+            if self.seen.contains(&ty) || truncated.contains(&ty) || !active.insert(ty) {
+                continue;
             }
-            TyData::TyBase(TyBase::Adt(adt)) => {
-                let held = adt_field_params(db, *adt, Hold::Definite);
-                if args.iter().enumerate().any(|(idx, &arg)| {
-                    held.get(idx).copied().unwrap_or(false)
-                        && !arg.is_const_ty(db)
-                        && visit(self, arg)
-                }) {
-                    return Found;
-                }
-                let params = adt.params(db);
-                if args.len() > params.len() {
-                    return NotFound { truncated };
-                }
-                let held = adt_field_params(db, *adt, Hold::Possible);
-                let held_projection = args.iter().enumerate().any(|(idx, &arg)| {
-                    held.get(idx).copied().unwrap_or(true)
-                        && !arg.is_const_ty(db)
-                        && arg.has_projection(db)
-                });
-                if !held_projection
-                    && *self
-                        .structural
-                        .entry(*adt)
-                        .or_insert_with(|| has_only_structural_fields(db, *adt))
+            pending.push(Work::Finish(ty, truncated.len()));
+            self.blocked.remove(&ty);
+            if self.leaf.matches(db, ty) {
+                return Search::Found;
+            }
+            if let Some((_, target)) = ty.as_capability(db) {
+                pending.push(Work::Visit(target));
+                continue;
+            }
+            let (base, args) = ty.decompose_ty_app(db);
+            match base.data(db) {
+                TyData::TyBase(TyBase::Shape(_) | TyBase::TraitFamily(_)) | TyData::TyParam(_)
+                    if !matches!(self.leaf, Leaf::CompileTime) =>
                 {
-                    return NotFound { truncated };
+                    pending.extend(args.iter().rev().copied().map(Work::Visit));
                 }
-                // Even an acyclic graph can generate exponentially many instantiations.
-                if self.total_expansions >= MAX_TOTAL_ADT_EXPANSIONS {
-                    self.budget_exceeded = true;
-                    return NotFound { truncated: true };
+                TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => {
+                    pending.extend(
+                        args.iter()
+                            .rev()
+                            .copied()
+                            .filter(|arg| !arg.is_const_ty(db))
+                            .map(Work::Visit),
+                    );
                 }
-                // Nested ADTs get fresh local budgets but share the scan-wide limit.
-                let depth = self.active_counts.entry(*adt).or_default();
-                let prev_reentries = if *depth == 0 {
-                    Some(self.reentries.insert(*adt, 0).unwrap_or(0))
-                } else {
-                    if *depth >= MAX_ACTIVE_ADT_INSTANTIATIONS
-                        || self.reentries.get(adt).copied().unwrap_or(0) >= MAX_ADT_REENTRIES
-                        || self.total_reentries >= MAX_TOTAL_ADT_REENTRIES
-                    {
-                        self.budget_exceeded = true;
-                        return NotFound { truncated: true };
+                TyData::TyBase(TyBase::Closure(closure)) => {
+                    pending.extend(closure.captures(db).iter().rev().copied().map(Work::Visit));
+                }
+                TyData::TyBase(TyBase::Adt(adt)) => {
+                    let held = adt_field_params(db, *adt, Hold::Definite);
+                    // Target restrictions govern naming a type, including
+                    // phantom arguments. Runtime representation only follows
+                    // arguments actually stored by the ADT.
+                    let all_args = !matches!(self.leaf, Leaf::CompileTime);
+                    let push_held = |pending: &mut Vec<Work<'db>>| {
+                        pending.extend(args.iter().enumerate().rev().filter_map(|(idx, &arg)| {
+                            ((all_args || held.get(idx).copied().unwrap_or(false))
+                                && !arg.is_const_ty(db))
+                            .then_some(Work::Visit(arg))
+                        }));
+                    };
+                    let params = adt.params(db);
+                    if args.len() > params.len() {
+                        push_held(&mut pending);
+                        continue;
                     }
-                    *self.reentries.entry(*adt).or_default() += 1;
-                    self.total_reentries += 1;
-                    None
-                };
-                self.total_expansions += 1;
-                *depth += 1;
-                // Keep unapplied parameters symbolic while resolving known fields.
-                let partial;
-                let subst = if args.len() == params.len() {
-                    args
-                } else {
-                    partial = [args, &params[args.len()..]].concat();
-                    &partial
-                };
-                let found = adt
-                    .fields(db)
-                    .iter()
-                    .flat_map(|v| v.iter_types(db))
-                    .any(|field| {
-                        let field = normalize_ty(
+                    let held = adt_field_params(db, *adt, Hold::Possible);
+                    let held_projection = args.iter().enumerate().any(|(idx, &arg)| {
+                        held.get(idx).copied().unwrap_or(true)
+                            && !arg.is_const_ty(db)
+                            && arg.has_projection(db)
+                    });
+                    // An applied parameter may become an ADT with projections
+                    // in its fields. Such constructors need the full scan.
+                    let computed_constructor = all_args
+                        && args.iter().any(|arg| {
+                            if arg.is_star_kind(db) {
+                                return false;
+                            }
+                            let TyData::TyBase(TyBase::Adt(head)) = arg.base_ty(db).data(db) else {
+                                return false;
+                            };
+                            !has_only_structural_fields(db, *head, self.leaf, &mut self.structural)
+                        });
+                    if !held_projection
+                        && !computed_constructor
+                        && has_only_structural_fields(db, *adt, self.leaf, &mut self.structural)
+                    {
+                        push_held(&mut pending);
+                        continue;
+                    }
+                    // Even an acyclic graph can generate exponentially many instantiations.
+                    if self.total_expansions >= MAX_TOTAL_ADT_EXPANSIONS {
+                        self.blocked.insert(ty);
+                        truncated.push(ty);
+                        push_held(&mut pending);
+                        continue;
+                    }
+                    // Nested ADTs get fresh local budgets but share the scan-wide limit.
+                    let depth = self.active_counts.entry(*adt).or_default();
+                    let prev_reentries = if *depth == 0 {
+                        Some(self.reentries.insert(*adt, 0).unwrap_or(0))
+                    } else {
+                        if *depth >= MAX_ACTIVE_ADT_INSTANTIATIONS
+                            || self.reentries.get(adt).copied().unwrap_or(0) >= MAX_ADT_REENTRIES
+                            || self.total_reentries >= MAX_TOTAL_ADT_REENTRIES
+                        {
+                            self.blocked.insert(ty);
+                            truncated.push(ty);
+                            push_held(&mut pending);
+                            continue;
+                        }
+                        *self.reentries.entry(*adt).or_default() += 1;
+                        self.total_reentries += 1;
+                        None
+                    };
+                    self.total_expansions += 1;
+                    *depth += 1;
+                    // Keep unapplied parameters symbolic while resolving known fields.
+                    let partial;
+                    let subst = if args.len() == params.len() {
+                        args
+                    } else {
+                        partial = [args, &params[args.len()..]].concat();
+                        &partial
+                    };
+                    pending.push(Work::Leave(*adt, prev_reentries));
+                    let start = pending.len();
+                    for field in adt.fields(db).iter().flat_map(|v| v.iter_types(db)) {
+                        pending.push(Work::Visit(normalize_ty(
                             db,
                             field.instantiate(db, subst),
                             adt.scope(db),
                             assumptions,
-                        );
-                        visit(self, field)
-                    });
-                *self.active_counts.get_mut(adt).unwrap() -= 1;
-                if let Some(prev_reentries) = prev_reentries {
-                    self.reentries.insert(*adt, prev_reentries);
+                        )));
+                    }
+                    pending[start..].reverse();
+                    push_held(&mut pending);
                 }
-                found
+                _ => {}
             }
-            _ => false,
-        };
-        if found { Found } else { NotFound { truncated } }
+        }
+        if !self.blocked.is_empty() {
+            Search::Unknown
+        } else {
+            Search::Absent
+        }
     }
 }
 
-fn runtime_shape_cycle_initial<'db>(
+fn structural_cycle<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: TyId<'db>,
     _: PredicateListId<'db>,
-) -> RuntimeShape {
-    RuntimeShape::LimitExceeded
+    _: Leaf,
+) -> Search {
+    Search::Unknown
 }
 
 impl<'db> AdtDef<'db> {
@@ -1196,12 +1300,12 @@ struct R<A, B, C, D> {
         );
         let (module, _) = db.top_mod(file);
         let root = TyId::adt(&db, AdtRef::Struct(module.all_structs(&db)[0]).as_adt(&db));
-        let mut scan = CompileTimeScan::default();
+        let mut scan = StructuralScan::default();
         assert!(matches!(
-            scan.scan_compile_time_only(&db, root, PredicateListId::new(&db, vec![])),
-            ScanOutcome::NotFound { truncated: false }
+            scan.scan_type(&db, root, PredicateListId::new(&db, vec![])),
+            Search::Absent
         ));
-        assert!(!scan.budget_exceeded);
+        assert!(scan.blocked.is_empty());
     }
 
     #[test]

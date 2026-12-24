@@ -80,13 +80,139 @@ pub(crate) fn trait_ref_arg_diags<'db>(
         diags.extend(path_arg_diags(
             db,
             path,
-            span.path(),
+            span.clone().path(),
             scope,
             assumptions,
             &LoweringContext::new(),
         ));
+        diags.extend(path_arg_target_diags(
+            db,
+            path,
+            span.path(),
+            scope,
+            assumptions,
+            "a trait bound argument",
+        ));
         diags
     })
+}
+
+/// Retain the written arguments that may disappear when a signature alias
+/// expands. The enclosing function supplies their substitution at each use.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn written_signature_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: crate::hir_def::Func<'db>,
+) -> Vec<(TyId<'db>, DynLazySpan<'db>)> {
+    struct Arguments<'db> {
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+        types: Vec<(TyId<'db>, DynLazySpan<'db>)>,
+    }
+
+    impl<'db> Visitor<'db> for Arguments<'db> {
+        fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, hir: TypeId<'db>) {
+            let ty = super::ty_lower::lower_hir_ty(self.db, hir, ctxt.scope(), self.assumptions);
+            if !matches!(ty.base_ty(self.db).data(self.db), TyData::AssocTy(_)) {
+                walk_type(self, ctxt, hir);
+            }
+        }
+
+        fn visit_generic_arg(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyGenericArgSpan<'db>>,
+            arg: &GenericArg<'db>,
+        ) {
+            let hir = match arg {
+                GenericArg::Type(arg) => arg.ty.to_opt(),
+                GenericArg::AssocType(arg) => arg.ty.to_opt(),
+                GenericArg::Mode(_)
+                | GenericArg::Const(_)
+                | GenericArg::Kind(_)
+                | GenericArg::Infer => None,
+            };
+            if let Some(hir) = hir
+                && let Some(span) = ctxt.span()
+            {
+                let ty =
+                    super::ty_lower::lower_hir_ty(self.db, hir, ctxt.scope(), self.assumptions);
+                if !ty.has_invalid(self.db) {
+                    self.types.push((ty, span.into()));
+                }
+                walk_generic_arg(self, ctxt, arg);
+            }
+        }
+
+        // Each body owns its own written types and substitution.
+        fn visit_body(
+            &mut self,
+            _: &mut VisitorCtxt<'db, crate::core::span::item::LazyBodySpan<'db>>,
+            _: crate::hir_def::Body<'db>,
+        ) {
+        }
+    }
+
+    let mut visitor = Arguments {
+        db,
+        assumptions: func.assumptions(db),
+        types: Vec::new(),
+    };
+    crate::visitor::walk_func(
+        &mut visitor,
+        &mut VisitorCtxt::new(db, func.scope(), func.span()),
+        func,
+    );
+    visitor.types
+}
+
+fn path_arg_target_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    span: LazyPathSpan<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    position: &'static str,
+) -> Vec<TyDiagCollection<'db>> {
+    let mut diags = Vec::new();
+    if !super::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+        for (arg, arg_span) in path_generic_args(db, path, span) {
+            let hir_ty = match arg {
+                GenericArg::Type(t) => t.ty.to_opt(),
+                GenericArg::AssocType(a) => a.ty.to_opt(),
+                _ => None,
+            };
+            let Some(hir_ty) = hir_ty else {
+                continue;
+            };
+            let ty = super::normalize::normalize_ty(
+                db,
+                super::ty_lower::lower_hir_ty(db, hir_ty, scope, assumptions),
+                scope,
+                assumptions,
+            );
+            if ty.has_invalid(db) {
+                continue;
+            }
+            if ty.contains_root_only_provider(db) {
+                diags.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: arg_span.into(),
+                        ty,
+                        position,
+                    }
+                    .into(),
+                );
+            } else if ty.contains_denied_primitive(db, Some(scope)) {
+                diags.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: arg_span.into(),
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    diags
 }
 
 fn invisible_segment_diag<'db>(
@@ -1216,6 +1342,17 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             }
         };
 
+        // Expansion can discard arguments that still require target access.
+        if matches!(res, PathRes::TyAlias(..)) {
+            self.diags.extend(path_arg_target_diags(
+                self.db,
+                path,
+                path_span.clone(),
+                scope,
+                self.assumptions,
+                "a type alias argument",
+            ));
+        }
         let is_type_res = matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..));
         if !effect_key
             && !is_type_res

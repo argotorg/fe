@@ -17,9 +17,8 @@ use hir::analysis::{
     ty::{
         ProviderKind,
         corelib::{ContractMetadataKind, runtime_builtin_func_kind},
-        provider::registered_root_providers,
         trait_resolution::PredicateListId,
-        ty_check::{BodyOwner, EffectParamSite, LocalBinding, ParamSite},
+        ty_check::{BodyOwner, LocalBinding, ParamSite},
         ty_def::{CapabilityKind, TyData, TyId},
     },
 };
@@ -1993,45 +1992,15 @@ fn runtime_class_for_explicit_root_provider_param<'db>(
     let (func, idx) = root_provider_func_param(binding)?;
     let param = func.params(db).nth(idx)?;
     let original_param_ty = *param.ty_binder(db).skip_binder();
-    let has_contract_host_bound =
-        explicit_root_provider_param_has_contract_host_bound(db, func, original_param_ty);
-    if !param.is_self_param(db) && !has_contract_host_bound {
+    if !explicit_root_provider_param_has_contract_host_bound(db, func, original_param_ty) {
         return None;
     }
-    if has_contract_host_bound {
-        return Some(provider_class_for_target_in_env(
-            db,
-            env,
-            Some(root_provider_param_target_ty(db, binding_ty)),
-            AddressSpace::Memory,
-        ));
-    }
-    runtime_class_for_root_provider_param(db, env, binding, binding_ty)
-}
-
-fn runtime_class_for_root_provider_param<'db>(
-    db: &'db dyn MirDb,
-    env: RuntimeTypeEnv<'db>,
-    binding: LocalBinding<'db>,
-    binding_ty: TyId<'db>,
-) -> Option<RuntimeClass<'db>> {
-    let (func, _) = root_provider_func_param(binding)?;
-    let canonical = |ty| runtime_repr_ty_in_env(db, env, ty);
-    let binding_ty = canonical(binding_ty);
-    let binding_ty = binding_ty
-        .as_capability(db)
-        .map_or(binding_ty, |(_, inner)| canonical(inner));
-    registered_root_providers(db, EffectParamSite::Func(func, None))
-        .iter()
-        .find(|provider| canonical(provider.provider_ty) == binding_ty)
-        .map(|provider| {
-            provider_class_for_target_in_env(
-                db,
-                env,
-                Some(provider.provider_ty),
-                AddressSpace::Memory,
-            )
-        })
+    Some(provider_class_for_target_in_env(
+        db,
+        env,
+        Some(root_provider_param_target_ty(db, binding_ty)),
+        AddressSpace::Memory,
+    ))
 }
 
 fn root_provider_func_param<'db>(
@@ -3556,7 +3525,7 @@ fn takes_empty(_ host: Empty, value: u256) -> u256 {
                 r#"
 struct Slot<T> {}
 
-fn main() -> u256
+fn helper() -> u256
 uses (slot: Slot<u256>)
 {
     1
@@ -3570,13 +3539,22 @@ uses (slot: Slot<u256>)
             .get(&db, &file_url)
             .expect("file should be loaded");
         let top_mod = db.top_mod(file);
-        let semantic = semantic_instance_for_named_func(&db, top_mod, "main");
+        // A caller supplies the generic zero-sized effect. Only the
+        // registered target provider may be supplied by an entry root.
+        let func = func_by_name(&db, top_mod, "helper");
+        let semantic = SemanticInstance::new(
+            &db,
+            hir::analysis::semantic::identity_semantic_instance_key(
+                &db,
+                BodyOwner::Func(func, None),
+            ),
+        );
         let binding = owner_effect_bindings(&db, semantic.key(&db).owner(&db))
             .into_iter()
             .next()
-            .expect("main should have one uses binding");
+            .expect("helper should have one uses binding");
         let provider = resolved_provider_binding_for_instance_effect(&db, semantic, binding)
-            .expect("main uses binding should resolve to a provider");
+            .expect("helper uses binding should resolve to a provider");
         let env = RuntimeTypeEnv::for_semantic(&db, semantic);
 
         assert!(

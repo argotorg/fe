@@ -117,6 +117,14 @@ impl Display for Error {
     }
 }
 
+/// The kind's description: a GPU target reports no host error numbers.
+#[cfg(target = "gpu")]
+impl Display for Error {
+    fn fmt(self, _ out: mut MemBuffer) {
+        self.kind.fmt(mut out)
+    }
+}
+
 /// The kinds of `Error`. A signal that interrupts a host call is none:
 /// `std` makes the call again.
 pub enum ErrorKind {

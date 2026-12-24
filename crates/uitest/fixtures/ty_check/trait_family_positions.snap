@@ -171,6 +171,14 @@ error[8-0031]: type annotation is needed
    │                                           type annotation is needed
    │                                           consider giving `: Req<_>` here
 
+error[8-0054]: unsupported contract effect
+   ┌─ trait_family_positions.fe:30:28
+   │
+30 │ contract Provider uses (e: Fam<trait hidden::Secret>) {
+   │                            ^^^^^^^^^^^^^^^^^^^^^^^^^ contract type effects must match the target root provider, but `Fam<trait hidden::Secret>` resolves to `Fam<trait Secret>`
+   │
+   = use a trait effect (implemented by the target `RootEffect`) or request the root provider itself
+
 error[8-0076]: keyed effect binding `Fam<trait hidden::Secret>` requires a provider compatible with `trait_family_positions::Fam<trait trait_family_positions::hidden::Secret>`, but `trait_family_positions::Fam<trait trait_family_positions::Marker>` is given
    ┌─ trait_family_positions.fe:24:39
    │

@@ -401,8 +401,9 @@ fn storage_map_root_effect_reports_runtime_root_error(fixture: Fixture<&str>) {
     });
     let message = err.to_string();
     assert!(
-        message.contains("standalone root")
-            && message.contains("no caller to supply ordinary effect parameters")
+        message.contains("function `main` cannot be used as a standalone runtime root")
+            && message.contains("nothing provides its effect `balances`")
+            && message.contains("no caller to provide effects")
             && message.contains("with (...)"),
         "unexpected error message:\n{message}"
     );

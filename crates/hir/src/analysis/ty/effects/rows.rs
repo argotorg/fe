@@ -304,7 +304,7 @@ pub(crate) fn row_key_cycles<'db>(
 
 /// The components `key`'s implementation gives its row, if the scope
 /// selects the implementation.
-fn direct_row_components<'db>(
+pub(crate) fn direct_row_components<'db>(
     db: &'db dyn HirAnalysisDb,
     key: RowKey<'db>,
     scope: ScopeId<'db>,

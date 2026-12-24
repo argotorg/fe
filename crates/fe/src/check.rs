@@ -12,7 +12,6 @@ use hir::hir_def::{HirIngot, TopLevelMod};
 use mir::build_runtime_package;
 use url::Url;
 
-use crate::BuildBackend;
 use crate::dependency_diagnostics::{
     CompilationDiagnostics, emit_lowering_error, format_lowering_error,
 };
@@ -24,6 +23,7 @@ use crate::workspace_ingot::{
     INGOT_REQUIRES_WORKSPACE_ROOT, WorkspaceMemberRef, ingot_has_source_files,
     select_workspace_member_paths,
 };
+use common::compilation::{Platform, Target};
 
 #[derive(Debug, Clone)]
 struct ReportContext {
@@ -43,14 +43,15 @@ pub fn check(
     path: &Utf8PathBuf,
     ingot: Option<&str>,
     force_standalone: bool,
-    backend: BuildBackend,
+    (target, platform): (Target, Option<Platform>),
     profile: &str,
     dump_mir: bool,
     report_out: Option<&Utf8PathBuf>,
     report_failed_only: bool,
     recovery_mode: bool,
 ) -> Result<bool, String> {
-    let mut db = backend.database(profile, recovery_mode);
+    let mut db = DriverDataBase::default();
+    crate::configure_database(&mut db, profile, recovery_mode, target, platform);
 
     let report_root = report_out
         .map(|out| -> Result<_, String> {

@@ -314,6 +314,34 @@ impl<'db> TyId<'db> {
         super::adt_def::runtime_shape(db, self, assumptions)
     }
 
+    pub fn contains_root_only_provider(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.root_provider_search(db) != super::adt_def::Search::Absent
+    }
+
+    pub(crate) fn root_provider_search(self, db: &'db dyn HirAnalysisDb) -> super::adt_def::Search {
+        super::adt_def::structural_search(
+            db,
+            self,
+            PredicateListId::empty_list(db),
+            super::adt_def::Leaf::Root,
+        )
+    }
+
+    pub(crate) fn contains_denied_primitive(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: Option<ScopeId<'db>>,
+    ) -> bool {
+        super::provider::denied_primitives(db, scope).any(|prim| {
+            super::adt_def::structural_search(
+                db,
+                self,
+                PredicateListId::empty_list(db),
+                super::adt_def::Leaf::Primitive(prim),
+            ) != super::adt_def::Search::Absent
+        })
+    }
+
     /// Returns `true` if the type is a never type.
     pub fn is_never(self, db: &dyn HirAnalysisDb) -> bool {
         matches!(self.data(db), TyData::Never)
@@ -1006,22 +1034,7 @@ impl<'db> TyId<'db> {
     /// Returns `true` if this type is the sealed compile-time root capability
     /// type `core::reflect::CompileTime`.
     pub fn is_core_compile_time_root(self, db: &'db dyn HirAnalysisDb) -> bool {
-        let ty = self.as_capability(db).map_or(self, |(_, inner)| inner);
-        let base = ty.base_ty(db);
-        let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
-            return false;
-        };
-        let adt_ref = adt.adt_ref(db);
-        let Some(name) = adt_ref.name(db) else {
-            return false;
-        };
-        if name.data(db) != "CompileTime" {
-            return false;
-        }
-
-        base.ingot(db)
-            .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
-            && adt_ref.scope().top_mod(db).name(db).data(db) == "reflect"
+        super::is_compile_time_root_provider_ty(db, self)
     }
 
     pub(crate) fn is_param(self, db: &dyn HirAnalysisDb) -> bool {
@@ -3406,7 +3419,7 @@ impl<'db> TyBase<'db> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Copy, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Copy, Eq, Hash, SalsaValue)]
 pub enum PrimTy {
     Bool,
     U8,
