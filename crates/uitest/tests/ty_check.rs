@@ -2054,3 +2054,15 @@ fn probe() -> u32 { apply(u64::tag) }
     );
     assert!(errors.contains("error[8-0169]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_higher_kinded_argument() {
+    let errors = root_diagnostics(Target::Gpu, "type Alias<F: * -> *> = F<u64>");
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+    let errors = root_diagnostics(
+        Target::Native,
+        "use std::native::Host\nstruct Wrapper<F: * -> *> { x: F<Host> }",
+    );
+    assert!(errors.contains("error[3-0101]"), "{errors}");
+}
