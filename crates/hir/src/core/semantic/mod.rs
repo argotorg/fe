@@ -1957,18 +1957,20 @@ impl<'db> EffectRequirementKey<'db> {
         let denied = |ty: TyId<'db>| {
             normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
         };
-        match self {
-            Self::Type(ty) => denied(*ty),
-            Self::Trait(inst) => inst
-                .args(db)
-                .iter()
-                .skip(1)
-                .copied()
-                .chain(inst.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
-                .any(denied),
-            // Row components are separate requirements after expansion.
-            Self::Row(_) | Self::Other => false,
-        }
+        let (inst, skip) = match self {
+            Self::Type(ty) => return denied(*ty),
+            // A trait key's Self is supplied by the provider. A projected
+            // row's subject is itself a type written in the declaration.
+            Self::Trait(inst) => (*inst, 1),
+            Self::Row(row) => (row.inst, 0),
+            Self::Other => return false,
+        };
+        inst.args(db)
+            .iter()
+            .skip(skip)
+            .copied()
+            .chain(inst.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
+            .any(denied)
     }
 
     pub fn from_parts(

@@ -192,6 +192,17 @@ impl<'db> WherePredicateView<'db> {
         );
         let span = self.span().ty().into();
 
+        if !ty::scope_allows_all_primitives(db, owner_item.scope())
+            && ty::normalize::normalize_ty(db, subject, owner_item.scope(), assumptions)
+                .contains_denied_primitive(db, Some(owner_item.scope()))
+        {
+            out.push(
+                TyLowerDiag::GpuU64RequiresCapability {
+                    span: self.span().ty().into(),
+                }
+                .into(),
+            );
+        }
         if subject.is_const_ty(db) {
             out.push(TraitConstraintDiag::ConstTyBound(span, subject).into());
             return out;

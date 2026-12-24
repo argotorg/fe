@@ -1894,3 +1894,27 @@ fn target_root_abilities_phantom_and_impl() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_predicate_and_row_subjects() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use std::root::WideningMul
+trait Handles { uses E }
+struct Stage<T> {}
+impl<T> Handles for Stage<T> { uses E = (WideningMul) }
+fn row() uses (<Stage<u64> as Handles>::E) {}
+fn bound<T>() where (T, u64): Copy {}
+"#,
+    );
+    for site in ["fn row", "fn bound"] {
+        assert!(
+            diag_blocks(&errors)
+                .iter()
+                .any(|block| block.starts_with("error[3-0102]") && block.contains(site)),
+            "{errors}"
+        );
+    }
+}

@@ -917,20 +917,21 @@ pub(crate) fn effect_key_wf_diag<'db>(
         key.contains_denied_primitive(db, scope, solve_cx.assumptions())
     };
     if !super::scope_allows_all_primitives(db, scope)
-        && match (owner, key) {
-            (EffectParamOwner::Func(func), ResolvedEffectKey::Row(_)) => {
-                let rows = super::effects::rows::expand_rows(
-                    db,
-                    func.effect_requirements(db, None),
-                    scope,
-                    solve_cx.assumptions(),
-                );
-                rows.components.iter().any(|part| {
-                    part.path.entry as usize == idx && denied_key(&part.requirement.key)
-                })
-            }
-            _ => denied_key(&key.clone().into_requirement_key(db)),
-        }
+        && (denied_key(&key.clone().into_requirement_key(db))
+            || match (owner, key) {
+                (EffectParamOwner::Func(func), ResolvedEffectKey::Row(_)) => {
+                    let rows = super::effects::rows::expand_rows(
+                        db,
+                        func.effect_requirements(db, None),
+                        scope,
+                        solve_cx.assumptions(),
+                    );
+                    rows.components.iter().any(|part| {
+                        part.path.entry as usize == idx && denied_key(&part.requirement.key)
+                    })
+                }
+                _ => false,
+            })
     {
         return Some(
             TyDiagCollection::from(TyLowerDiag::GpuU64RequiresCapability { span: span.into() })
