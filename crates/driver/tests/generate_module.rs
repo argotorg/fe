@@ -4276,3 +4276,36 @@ fn quote_regression_non_path_type_expression() {
     let errors = check_generated(body, "static_assert(!generated::SAME)");
     assert!(errors.contains("static assertion failed"), "{errors}");
 }
+
+#[test]
+fn reflected_invalid_field_preserves_located_failure() {
+    for query in ["size_of(Container)", "field_type(Container, 0)"] {
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///located_field_failure.fe").unwrap();
+        let source = r#"
+use core::meta::{Code, Generate, Item, fail, DiagSite}
+use core::reflect::{Reflect, field, field_type, size_of}
+pub struct Bad { pub value: u256 }
+const BAD: usize uses (Reflect) = fail(DiagSite::Field(field(Bad, 0)), [98, 97, 100])
+pub struct Container { pub data: [u8; BAD] }
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = QUERY
+        core::meta::empty<Item>()
+    }
+}
+pub mod probe with (Probe)
+"#
+        .replace("QUERY", query);
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let errors = db.format_complete_diagnostics(&file_gen_diags(&db, file));
+        assert!(
+            errors.contains("bad")
+                && errors.contains("pub value")
+                && errors.contains("fail(DiagSite")
+                && !errors.contains("ConstEvalUserFail"),
+            "{query}: {errors}"
+        );
+    }
+}

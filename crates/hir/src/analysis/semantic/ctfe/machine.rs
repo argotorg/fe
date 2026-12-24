@@ -195,6 +195,17 @@ impl<'db> CtfeError<'db> {
         cause: InvalidCause<'db>,
     ) -> Self {
         match cause {
+            InvalidCause::ConstEvalUserFail {
+                call_site,
+                site,
+                message,
+                ..
+            } => Self::UserFail {
+                origin,
+                site,
+                call_site: call_site.map(|span| *span),
+                message,
+            },
             InvalidCause::ConstEvalAssertionFailed { message, .. } => Self::AssertionFailed {
                 origin,
                 message: message.clone(),
@@ -1495,15 +1506,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     ) => {
                         return Err(CtfeError::RecursiveConst { origin }.into());
                     }
-                    Some(crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
-                        message,
-                        ..
-                    }) => {
-                        return Err(CtfeError::AssertionFailed {
-                            origin,
-                            message: message.clone(),
-                        }
-                        .into());
+                    Some(
+                        cause @ (InvalidCause::ConstEvalAssertionFailed { .. }
+                        | InvalidCause::ConstEvalUserFail { .. }),
+                    ) => {
+                        return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
                     }
                     _ => {
                         return Err(CtfeError::InvalidBody { origin }.into());
@@ -1978,16 +1985,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             },
                         ) => return Err(CtfeError::RecursiveConst { origin }.into()),
                         Some(
-                            crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
-                                message,
-                                ..
-                            },
+                            cause @ (InvalidCause::ConstEvalAssertionFailed { .. }
+                            | InvalidCause::ConstEvalUserFail { .. }),
                         ) => {
-                            return Err(CtfeError::AssertionFailed {
-                                origin,
-                                message: message.clone(),
-                            }
-                            .into());
+                            return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
                         }
                         _ => return Err(CtfeError::InvalidBody { origin }.into()),
                     }
@@ -3717,24 +3718,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                     message: "concrete type size could not be determined".to_string(),
                 },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalDivisionByZero { .. }) => {
-                    CtfeError::DivisionByZero { origin }
-                }
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalArithmeticOverflow {
-                    ..
-                }) => CtfeError::ArithmeticOverflow { origin },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalNegativeExponent {
-                    ..
-                }) => CtfeError::NegativeExponent { origin },
                 RuntimeSizeError::InvalidType(
                     InvalidCause::ConstEvalRecursiveConst { .. }
                     | InvalidCause::AliasCycle(_)
                     | InvalidCause::TypeLoweringCycle,
                 ) => CtfeError::RecursiveConst { origin },
-                RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
-                    origin,
-                    message: cause.pretty_print(self.db),
-                },
+                RuntimeSizeError::InvalidType(cause) => {
+                    CtfeError::from_invalid_type(self.db, origin, cause)
+                }
             })?
             .ok_or_else(|| {
                 EvalStop::Blocked(BlockedInfo::new(
