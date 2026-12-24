@@ -85,46 +85,66 @@ pub(crate) fn trait_ref_arg_diags<'db>(
             assumptions,
             &LoweringContext::new(),
         ));
-        if !super::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
-            for (arg, arg_span) in path_generic_args(db, path, span.path()) {
-                let hir_ty = match arg {
-                    GenericArg::Type(t) => t.ty.to_opt(),
-                    GenericArg::AssocType(a) => a.ty.to_opt(),
-                    _ => None,
-                };
-                let Some(hir_ty) = hir_ty else {
-                    continue;
-                };
-                let ty = super::normalize::normalize_ty(
-                    db,
-                    super::ty_lower::lower_hir_ty(db, hir_ty, scope, assumptions),
-                    scope,
-                    assumptions,
-                );
-                if ty.has_invalid(db) {
-                    continue;
-                }
-                if ty.contains_root_only_provider(db) {
-                    diags.push(
-                        TyLowerDiag::RootEffectTypeInValuePosition {
-                            span: arg_span.into(),
-                            ty,
-                            position: "a trait bound argument",
-                        }
-                        .into(),
-                    );
-                } else if ty.contains_denied_primitive(db, Some(scope)) {
-                    diags.push(
-                        TyLowerDiag::GpuU64RequiresCapability {
-                            span: arg_span.into(),
-                        }
-                        .into(),
-                    );
-                }
-            }
-        }
+        diags.extend(path_arg_target_diags(
+            db,
+            path,
+            span.path(),
+            scope,
+            assumptions,
+            "a trait bound argument",
+        ));
         diags
     })
+}
+
+fn path_arg_target_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    span: LazyPathSpan<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    position: &'static str,
+) -> Vec<TyDiagCollection<'db>> {
+    let mut diags = Vec::new();
+    if !super::ingot_exempt_from_target_prim_gate(scope.ingot(db).kind(db)) {
+        for (arg, arg_span) in path_generic_args(db, path, span) {
+            let hir_ty = match arg {
+                GenericArg::Type(t) => t.ty.to_opt(),
+                GenericArg::AssocType(a) => a.ty.to_opt(),
+                _ => None,
+            };
+            let Some(hir_ty) = hir_ty else {
+                continue;
+            };
+            let ty = super::normalize::normalize_ty(
+                db,
+                super::ty_lower::lower_hir_ty(db, hir_ty, scope, assumptions),
+                scope,
+                assumptions,
+            );
+            if ty.has_invalid(db) {
+                continue;
+            }
+            if ty.contains_root_only_provider(db) {
+                diags.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: arg_span.into(),
+                        ty,
+                        position,
+                    }
+                    .into(),
+                );
+            } else if ty.contains_denied_primitive(db, Some(scope)) {
+                diags.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: arg_span.into(),
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    diags
 }
 
 fn invisible_segment_diag<'db>(
@@ -1254,6 +1274,17 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             }
         };
 
+        // Expansion can discard arguments that still require target access.
+        if matches!(res, PathRes::TyAlias(..)) {
+            self.diags.extend(path_arg_target_diags(
+                self.db,
+                path,
+                path_span.clone(),
+                scope,
+                self.assumptions,
+                "a type alias argument",
+            ));
+        }
         let is_type_res = matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..));
         if !effect_key
             && !is_type_res

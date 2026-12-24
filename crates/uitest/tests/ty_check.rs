@@ -1918,3 +1918,16 @@ fn bound<T>() where (T, u64): Copy {}
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_erased_alias_argument() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+type Ignore<T> = u8
+fn probe(_ x: Ignore<u64>) {}
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}

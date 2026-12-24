@@ -1947,6 +1947,25 @@ pub enum EffectRequirementKey<'db> {
     Other,
 }
 
+impl<'db> TraitInstId<'db> {
+    pub(crate) fn contains_denied_primitive(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+        include_subject: bool,
+    ) -> bool {
+        let denied = |ty: TyId<'db>| {
+            normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
+        };
+        self.args(db)
+            .iter()
+            .skip(usize::from(!include_subject))
+            .copied()
+            .chain(self.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
+            .any(denied)
+    }
+}
 impl<'db> EffectRequirementKey<'db> {
     pub(crate) fn contains_denied_primitive(
         &self,
@@ -1954,23 +1973,18 @@ impl<'db> EffectRequirementKey<'db> {
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
     ) -> bool {
-        let denied = |ty: TyId<'db>| {
-            normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
-        };
-        let (inst, skip) = match self {
-            Self::Type(ty) => return denied(*ty),
+        let (inst, include_subject) = match self {
+            Self::Type(ty) => {
+                return normalize_ty(db, *ty, scope, assumptions)
+                    .contains_denied_primitive(db, Some(scope));
+            }
             // A trait key's Self is supplied by the provider. A projected
             // row's subject is itself a type written in the declaration.
-            Self::Trait(inst) => (*inst, 1),
-            Self::Row(row) => (row.inst, 0),
+            Self::Trait(inst) => (*inst, false),
+            Self::Row(row) => (row.inst, true),
             Self::Other => return false,
         };
-        inst.args(db)
-            .iter()
-            .skip(skip)
-            .copied()
-            .chain(inst.assoc_ty_bindings(db).into_iter().map(|(_, ty)| ty))
-            .any(denied)
+        inst.contains_denied_primitive(db, scope, assumptions, include_subject)
     }
 
     pub fn from_parts(

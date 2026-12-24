@@ -258,3 +258,18 @@ fn probe() { helper<i64>() }
     );
     assert!(errors.contains("error[3-0102]"), "{errors}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_specialized_predicate() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+use core::num::UnsignedAbs
+fn helper<T: UnsignedAbs>() where T::Output: Copy {}
+#[test]
+fn probe() { helper<i64>() }
+"#,
+    );
+    assert!(errors.contains("error[3-0102]"), "{errors}");
+}
