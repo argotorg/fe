@@ -40,8 +40,8 @@ pub(crate) struct ActiveQuoteFrame<'db> {
     pub(super) frame_id: usize,
     pub(super) quote_range: TextRange,
     pub(super) producer: AuthoredScope<'db>,
-    pub(super) holes: Vec<(TextRange, FrozenHoleValue)>,
-    pub(super) captures: Vec<(String, FrozenTy)>,
+    pub(super) holes: std::sync::Arc<[(TextRange, FrozenHoleValue)]>,
+    pub(super) captures: std::sync::Arc<[(String, FrozenTy)]>,
     pub(super) capture_shadows: Vec<Vec<(CaptureDomain, String)>>,
 }
 
@@ -184,7 +184,7 @@ impl<'db> FileLowerCtxt<'db> {
     }
 
     pub(super) fn param_shadows(
-        &self,
+        &mut self,
         params: Option<crate::hir_def::FuncParamListId<'db>>,
         syntax: Option<ast::FuncParamList>,
     ) -> Vec<(CaptureDomain, String)> {
@@ -195,10 +195,12 @@ impl<'db> FileLowerCtxt<'db> {
             .filter_map(|p| p.name())
             .map(|name| (CaptureDomain::Value, name.data(db).to_string()))
             .collect();
-        for p in syntax.into_iter().flatten() {
-            if let Some(pat) = p.pat() {
-                Self::collect_ast_pat_binding_shadows_into(pat, &mut out);
-            }
+        if let Some(list) = syntax {
+            self.visit_params(&list, &mut |_, param| {
+                if let Some(pat) = param.pat() {
+                    Self::collect_ast_pat_binding_shadows_into(pat, &mut out);
+                }
+            });
         }
         out
     }
@@ -467,8 +469,8 @@ impl<'db> FileLowerCtxt<'db> {
             frame_id,
             quote_range,
             producer,
-            holes: mapped_holes,
-            captures: captures.to_vec(),
+            holes: mapped_holes.into(),
+            captures: captures.into(),
             capture_shadows: Vec::new(),
         };
         Some((quote_expr, frame))
@@ -2030,63 +2032,17 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
-    pub(super) fn lower_frozen_params_into(
+    pub(super) fn visit_params(
         &mut self,
-        code: &FrozenCode,
-        out: &mut Vec<crate::hir_def::FuncParam<'db>>,
+        list: &ast::FuncParamList,
+        visit: &mut impl FnMut(&mut Self, ast::FuncParam),
     ) {
-        match code {
-            FrozenCode::Empty { .. } => {}
-            FrozenCode::Concat { parts, .. } => {
-                for part in parts {
-                    self.lower_frozen_params_into(part, out);
-                }
-            }
-            FrozenCode::BindScoped { binder, body } => {
-                self.enter_scoped_binding(*binder);
-                self.lower_frozen_params_into(body, out);
-                self.leave_scoped_binding();
-            }
-            FrozenCode::Template {
-                quote_file,
-                quote_range,
-                producer_module,
-                producer_block,
-                holes,
-                captures,
-                ..
-            } => {
-                let Some((quote_expr, frame)) = self.open_quote_template(
-                    quote_file,
-                    *quote_range,
-                    *producer_module,
-                    *producer_block,
-                    holes,
-                    captures,
-                ) else {
-                    return;
-                };
-                self.quote_frames.push(frame);
-                if let Some(param_list) = quote_expr.param_list() {
-                    for child in param_list.syntax().children() {
-                        if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
-                            if let Some(FrozenHoleValue::Code(nested)) =
-                                self.lookup_quote_hole(hole.syntax().text_range())
-                            {
-                                self.lower_frozen_params_into(&nested, out);
-                            }
-                        } else if let Some(param) = ast::FuncParam::cast(child)
-                            && param.variadic_token().is_none()
-                        {
-                            let idx = out.len();
-                            out.push(crate::hir_def::FuncParam::lower_ast(self, param, idx));
-                        }
-                    }
-                }
-                self.quote_frames.pop();
-            }
-            _ => {}
-        }
+        self.visit_declarations(
+            list.syntax(),
+            FrozenCodeKind::Params,
+            SyntaxKind::FuncParamList,
+            visit,
+        );
     }
 
     pub(super) fn lower_frozen_fields_into(

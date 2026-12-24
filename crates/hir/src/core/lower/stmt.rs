@@ -47,6 +47,7 @@ impl<'db> Stmt<'db> {
             }
 
             ast::StmtKind::While(while_) => {
+                ctxt.f_ctxt.push_quote_capture_shadows(Vec::new());
                 let cond = Cond::push_to_body_opt(ctxt, while_.cond());
                 let body = Expr::push_to_body_opt(
                     ctxt,
@@ -55,6 +56,7 @@ impl<'db> Stmt<'db> {
                         .and_then(|body| ast::Expr::cast(body.syntax().clone())),
                 );
 
+                ctxt.f_ctxt.pop_quote_capture_shadows();
                 (Stmt::While(cond, body), HirOrigin::raw(&ast))
             }
 

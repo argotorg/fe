@@ -104,23 +104,13 @@ impl<'db> FuncParamListId<'db> {
                 primary_range: token.text_range(),
             });
         }
-        use parser::ast::prelude::AstNode;
-
         let mut lowered = Vec::new();
-        for child in ast.syntax().children() {
-            if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
-                if let Some(common::generation::FrozenHoleValue::Code(code)) =
-                    ctxt.lookup_quote_hole(hole.syntax().text_range())
-                {
-                    ctxt.lower_frozen_params_into(&code, &mut lowered);
-                }
-            } else if let Some(param) = ast::FuncParam::cast(child)
-                && param.variadic_token().is_none()
-            {
+        ctxt.visit_params(&ast, &mut |ctxt, param| {
+            if param.variadic_token().is_none() {
                 let idx = lowered.len();
                 lowered.push(FuncParam::lower_ast(ctxt, param, idx));
             }
-        }
+        });
         Self::new(ctxt.db(), lowered)
     }
 }

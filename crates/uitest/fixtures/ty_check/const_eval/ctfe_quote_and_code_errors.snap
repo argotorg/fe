@@ -26,9 +26,9 @@ error[3-0073]: invalid operation in const context
  56 │     let _ = field_name(field((u8, u256), 0))
     │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:149:9
+    ┌─ src/reflect.fe:206:9
     │
-149 │         __reflect_field_name(f)
+206 │         __reflect_field_name(f)
     │         ----------------------- unnamed field has no identifier name
 
 error[3-0073]: invalid operation in const context
@@ -274,8 +274,8 @@ error[8-0036]: missing effect `Reflect` required by `field_count`
 46 │ const NO_REFLECT: usize = field_count(Point)
    │                           ^^^^^^^^^^^^^^^^^^ `field_count` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `construct`
    ┌─ ctfe_quote_and_code_errors.fe:90:13
@@ -283,8 +283,8 @@ error[8-0036]: missing effect `Reflect` required by `construct`
 90 │     let _ = construct(Point, empty<Init>())
    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `construct` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `with_type_pat`
    ┌─ ctfe_quote_and_code_errors.fe:95:13
@@ -295,8 +295,8 @@ error[8-0036]: missing effect `Reflect` required by `with_type_pat`
 97 │ │     })
    │ ╰──────^ `with_type_pat` requires effect `Reflect` to be in scope
    │
-   = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+   = only the compile-time root can provide `Reflect`
+   = request it on this constant with `uses (Reflect)` before `=`
 
 error[8-0036]: missing effect `Reflect` required by `construct_variant`
     ┌─ ctfe_quote_and_code_errors.fe:198:13
@@ -304,8 +304,8 @@ error[8-0036]: missing effect `Reflect` required by `construct_variant`
 198 │     let _ = core::meta::construct_variant(v, empty<Init>())
     │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `construct_variant` requires effect `Reflect` to be in scope
     │
-    = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
-    = or provide it to a block of this function with `with (Reflect = value) { .. }`
+    = only the compile-time root can provide `Reflect`
+    = require it in this function's signature with `uses (Reflect)`
 
 error[8-0036]: missing effect `Reflect` required by `with_variant_pat`
     ┌─ ctfe_quote_and_code_errors.fe:199:5
@@ -315,5 +315,5 @@ error[8-0036]: missing effect `Reflect` required by `with_variant_pat`
 201 │ │     })
     │ ╰──────^ `with_variant_pat` requires effect `Reflect` to be in scope
     │
-    = require it in this function's signature with `uses (Reflect)`, so that its callers provide it
-    = or provide it to a block of this function with `with (Reflect = value) { .. }`
+    = only the compile-time root can provide `Reflect`
+    = require it in this function's signature with `uses (Reflect)`

@@ -187,22 +187,40 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     /// `let pat = %idx` for each of `params` that destructures, which the body
     /// binding them begins with (see `FuncParamName::Destructured`).
     pub(super) fn lower_param_lets(&mut self, params: Option<ast::FuncParamList>) -> Vec<StmtId> {
-        params
+        let Some(params) = params else {
+            return Vec::new();
+        };
+        let mut patterns = Vec::new();
+        let mut index = 0;
+        self.f_ctxt.visit_params(&params, &mut |ctxt, param| {
+            if param.variadic_token().is_none() {
+                if let Some(pat) = param.pat() {
+                    patterns.push((index, param, pat, ctxt.quote_frames.last().cloned()));
+                }
+                index += 1;
+            }
+        });
+        patterns
             .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(idx, param)| {
-                let pat = Pat::lower_ast(self, param.pat()?);
+            .map(|(idx, param, pattern, frame)| {
+                let quoted = frame.is_some();
+                if let Some(frame) = frame {
+                    self.f_ctxt.quote_frames.push(frame);
+                }
+                let pat = Pat::lower_ast(self, pattern);
+                if quoted {
+                    self.f_ctxt.quote_frames.pop();
+                }
                 let name = FuncParamName::destructured(self.f_ctxt.db(), idx);
                 let ptr = SyntaxNodePtr::new(param.syntax());
                 let source = self.push_expr(
                     Expr::Path(Partial::Present(PathId::from_ident(self.f_ctxt.db(), name))),
                     HirOrigin::Expanded(ptr),
                 );
-                Some(self.push_stmt(
+                self.push_stmt(
                     Stmt::Let(pat, None, Some(source), None),
                     HirOrigin::Expanded(ptr),
-                ))
+                )
             })
             .collect()
     }

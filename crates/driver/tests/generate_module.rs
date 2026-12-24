@@ -2307,3 +2307,52 @@ fn quote_regression_string_scalar() {
     );
     assert!(errors.is_empty(), "{errors}");
 }
+
+#[test]
+fn quote_regression_conditional_pattern_shadows_capture() {
+    let errors = check_generated(
+        r#"
+        quote {
+            pub const fn test(_ value: Option<u256>) -> u256 {
+                if let Option::Some(x) = value && x == 7 { x } else { x }
+            }
+        }
+    "#,
+        "static_assert(generated::test(Option::Some(7)) == 7)\nstatic_assert(generated::test(Option::None) == 99)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_effect_shadows_capture() {
+    let errors = check_generated(
+        r#"
+        let effects: Code<Uses> = quote uses { x: u256 }
+        quote {
+            pub const fn read() -> u256 uses (${..effects}) { x }
+            pub const fn test() -> u256 {
+                let value: u256 = 7
+                with (u256 = value) { read() }
+            }
+        }
+    "#,
+        "static_assert(generated::test() == 7)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_destructured_spread() {
+    let errors = check_generated(
+        r#"
+        let params: Code<Params> = quote params { _ (x, y): (u256, u256) }
+        quote {
+            pub const fn test(${..params}, _ (a, b): (u256, u256)) -> u256 {
+                x + y + a + b
+            }
+        }
+    "#,
+        "static_assert(generated::test((1, 2), (3, 4)) == 10)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

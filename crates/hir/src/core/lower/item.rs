@@ -727,7 +727,19 @@ impl<'db> Func<'db> {
         // their imports and collects their impls. Other bodies are lowered when
         // first needed (`Func::body`).
         if pushed_shadows {
-            let param_shadows = ctxt.param_shadows(params.to_opt(), sig.params());
+            let mut param_shadows = ctxt.param_shadows(params.to_opt(), sig.params());
+            param_shadows.extend(
+                effects
+                    .data(ctxt.db())
+                    .iter()
+                    .filter_map(|effect| effect.name)
+                    .map(|name| {
+                        (
+                            super::generated::CaptureDomain::Value,
+                            name.data(ctxt.db()).clone(),
+                        )
+                    }),
+            );
             ctxt.push_quote_capture_shadows(param_shadows);
         }
         let eager_body = ast

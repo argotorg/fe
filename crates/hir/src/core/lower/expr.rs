@@ -277,12 +277,14 @@ impl<'db> Expr<'db> {
             }
 
             ast::ExprKind::If(if_) => {
+                ctxt.f_ctxt.push_quote_capture_shadows(Vec::new());
                 let cond = Cond::push_to_body_opt(ctxt, if_.cond());
                 let then = Expr::push_to_body_opt(
                     ctxt,
                     if_.then()
                         .and_then(|body| ast::Expr::cast(body.syntax().clone())),
                 );
+                ctxt.f_ctxt.pop_quote_capture_shadows();
                 let else_ = if_.else_().map(|ast| Self::lower_ast(ctxt, ast));
                 Self::If(cond, then, else_)
             }
@@ -636,6 +638,11 @@ impl Cond {
             ast::ExprKind::Let(let_expr) => {
                 let pat = Pat::lower_ast_opt(ctxt, let_expr.pat());
                 let scrutinee = Expr::push_to_body_opt(ctxt, let_expr.expr());
+                if !ctxt.f_ctxt.quote_frames.is_empty() {
+                    ctxt.f_ctxt.add_quote_capture_shadows(
+                        super::FileLowerCtxt::collect_ast_pat_binding_shadows(let_expr.pat()),
+                    );
+                }
                 Self::Let(pat, scrutinee)
             }
 
