@@ -3525,7 +3525,7 @@ fn takes_empty(_ host: Empty, value: u256) -> u256 {
                 r#"
 struct Slot<T> {}
 
-fn main() -> u256
+fn helper() -> u256
 uses (slot: Slot<u256>)
 {
     1
@@ -3539,13 +3539,22 @@ uses (slot: Slot<u256>)
             .get(&db, &file_url)
             .expect("file should be loaded");
         let top_mod = db.top_mod(file);
-        let semantic = semantic_instance_for_named_func(&db, top_mod, "main");
+        // A caller supplies the generic zero-sized effect. Only the
+        // registered target provider may be supplied by an entry root.
+        let func = func_by_name(&db, top_mod, "helper");
+        let semantic = SemanticInstance::new(
+            &db,
+            hir::analysis::semantic::identity_semantic_instance_key(
+                &db,
+                BodyOwner::Func(func, None),
+            ),
+        );
         let binding = owner_effect_bindings(&db, semantic.key(&db).owner(&db))
             .into_iter()
             .next()
-            .expect("main should have one uses binding");
+            .expect("helper should have one uses binding");
         let provider = resolved_provider_binding_for_instance_effect(&db, semantic, binding)
-            .expect("main uses binding should resolve to a provider");
+            .expect("helper uses binding should resolve to a provider");
         let env = RuntimeTypeEnv::for_semantic(&db, semantic);
 
         assert!(

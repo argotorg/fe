@@ -179,6 +179,14 @@ error[8-0051]: unresolved effect
    = consider defining a type or trait named `Missing`
    = or bind the effect value with `uses (name: Type)`
 
+error[8-0054]: unsupported contract effect
+   ┌─ with_and_effect_key_written_ty.fe:63:38
+   │
+63 │ contract ContractPrivEffect uses (e: hidden::Priv) {
+   │                                      ^^^^^^^^^^^^ contract type effects must match the target root provider, but `hidden::Priv` resolves to `Priv`
+   │
+   = use a trait effect (implemented by the target `RootEffect`) or request the root provider itself
+
 error[8-0075]: keyed effect binding `hidden::PrivTr` requires `S` to implement `PrivTr`
    ┌─ with_and_effect_key_written_ty.fe:43:28
    │

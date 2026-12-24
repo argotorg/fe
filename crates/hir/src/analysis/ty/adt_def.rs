@@ -406,6 +406,11 @@ fn has_only_structural_fields<'db>(
             TyData::TyBase(TyBase::Prim(_)) => args.iter().copied().for_each(edge),
             TyData::ConstTy(_) | TyData::Never => {}
             TyData::TyParam(_) if args.is_empty() => {}
+            TyData::TyParam(_) | TyData::TyBase(TyBase::TraitFamily(_) | TyBase::Shape(_))
+                if !matches!(leaf, Leaf::CompileTime) =>
+            {
+                args.iter().copied().for_each(edge)
+            }
             _ => opaque.push(ty),
         }
     }
@@ -423,8 +428,8 @@ fn has_only_structural_fields<'db>(
 
 #[derive(Default)]
 struct StructuralScan<'db> {
+    blocked: FxHashSet<TyId<'db>>,
     leaf: Leaf,
-    budget_exceeded: bool,
     structural: FxHashMap<TyId<'db>, bool>,
     total_expansions: usize,
     total_reentries: usize,
@@ -446,11 +451,26 @@ impl<'db> StructuralScan<'db> {
         enum Work<'db> {
             Visit(TyId<'db>),
             Leave(AdtDef<'db>, Option<usize>),
+            Finish(TyId<'db>, usize),
         }
+        // An unfinished subtree may be reachable with more budget through
+        // another parent. Memoize only completed searches across siblings.
+        let mut active = FxHashSet::default();
+        let mut truncated = Vec::new();
         let mut pending = vec![Work::Visit(ty)];
         while let Some(work) = pending.pop() {
             let ty = match work {
                 Work::Visit(ty) => ty,
+                Work::Finish(ty, start) => {
+                    active.remove(&ty);
+                    if truncated.len() == start {
+                        self.seen.insert(ty);
+                    } else {
+                        truncated.truncate(start);
+                        truncated.push(ty);
+                    }
+                    continue;
+                }
                 Work::Leave(adt, previous) => {
                     *self.active_counts.get_mut(&adt).unwrap() -= 1;
                     if let Some(previous) = previous {
@@ -459,20 +479,21 @@ impl<'db> StructuralScan<'db> {
                     continue;
                 }
             };
-            if self.seen.contains(&ty) {
+            if self.seen.contains(&ty) || truncated.contains(&ty) || !active.insert(ty) {
                 continue;
             }
+            pending.push(Work::Finish(ty, truncated.len()));
+            self.blocked.remove(&ty);
             if self.leaf.matches(db, ty) {
                 return Search::Found;
             }
             if let Some((_, target)) = ty.as_capability(db) {
-                self.seen.insert(ty);
                 pending.push(Work::Visit(target));
                 continue;
             }
             let (base, args) = ty.decompose_ty_app(db);
             match base.data(db) {
-                TyData::TyBase(TyBase::Shape(_)) | TyData::TyParam(_)
+                TyData::TyBase(TyBase::Shape(_) | TyBase::TraitFamily(_)) | TyData::TyParam(_)
                     if !matches!(self.leaf, Leaf::CompileTime) =>
                 {
                     pending.extend(args.iter().rev().copied().map(Work::Visit));
@@ -505,7 +526,6 @@ impl<'db> StructuralScan<'db> {
                     let params = adt.params(db);
                     if args.len() > params.len() {
                         push_held(&mut pending);
-                        self.seen.insert(ty);
                         continue;
                     }
                     let held = adt_field_params(db, *adt, Hold::Possible);
@@ -514,16 +534,29 @@ impl<'db> StructuralScan<'db> {
                             && !arg.is_const_ty(db)
                             && arg.has_projection(db)
                     });
+                    // An applied parameter may become an ADT with projections
+                    // in its fields. Such constructors need the full scan.
+                    let computed_constructor = all_args
+                        && args.iter().any(|arg| {
+                            if arg.is_star_kind(db) {
+                                return false;
+                            }
+                            let TyData::TyBase(TyBase::Adt(head)) = arg.base_ty(db).data(db) else {
+                                return false;
+                            };
+                            !has_only_structural_fields(db, *head, self.leaf, &mut self.structural)
+                        });
                     if !held_projection
+                        && !computed_constructor
                         && has_only_structural_fields(db, *adt, self.leaf, &mut self.structural)
                     {
                         push_held(&mut pending);
-                        self.seen.insert(ty);
                         continue;
                     }
                     // Even an acyclic graph can generate exponentially many instantiations.
                     if self.total_expansions >= MAX_TOTAL_ADT_EXPANSIONS {
-                        self.budget_exceeded = true;
+                        self.blocked.insert(ty);
+                        truncated.push(ty);
                         push_held(&mut pending);
                         continue;
                     }
@@ -536,7 +569,8 @@ impl<'db> StructuralScan<'db> {
                             || self.reentries.get(adt).copied().unwrap_or(0) >= MAX_ADT_REENTRIES
                             || self.total_reentries >= MAX_TOTAL_ADT_REENTRIES
                         {
-                            self.budget_exceeded = true;
+                            self.blocked.insert(ty);
+                            truncated.push(ty);
                             push_held(&mut pending);
                             continue;
                         }
@@ -569,9 +603,8 @@ impl<'db> StructuralScan<'db> {
                 }
                 _ => {}
             }
-            self.seen.insert(ty);
         }
-        if self.budget_exceeded {
+        if !self.blocked.is_empty() {
             Search::Unknown
         } else {
             Search::Absent
@@ -1212,7 +1245,7 @@ struct R<A, B, C, D> {
             scan.scan_type(&db, root, PredicateListId::new(&db, vec![])),
             Search::Absent
         ));
-        assert!(!scan.budget_exceeded);
+        assert!(scan.blocked.is_empty());
     }
 
     #[test]

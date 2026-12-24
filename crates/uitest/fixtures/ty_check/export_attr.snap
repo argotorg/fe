@@ -86,3 +86,11 @@ error[3-0088]: an `#[unsafe(export)]` function cannot take effects
    │                         ^^^^^^^^^^^^^^^^^^^^^^^ effects
    │
    = a C caller provides no effects: provide them in the body with `with`; a WebAssembly export takes those of `std::wasm::Host`
+
+error[8-0153]: unsupported entry effect
+   ┌─ export_attr.fe:17:40
+   │
+17 │ pub fn effects() -> i64 uses (counter: Counter) { counter.n }
+   │                                        ^^^^^^^ the root effect `Evm` does not provide `Counter`
+   │
+   = a test or `main` receives its effects from the target's root effect, `Evm`
