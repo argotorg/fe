@@ -2039,3 +2039,18 @@ fn target_root_abilities_entry_manual_target() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn target_root_abilities_function_reference() {
+    let errors = root_diagnostics(
+        Target::Gpu,
+        r#"
+trait Tag { fn tag() -> u32 }
+impl<T> Tag for T { fn tag() -> u32 { 0 } }
+fn apply<F: Fn() -> u32>(_ f: F) -> u32 uses (F::E) { f() }
+fn probe() -> u32 { apply(u64::tag) }
+"#,
+    );
+    assert!(errors.contains("error[8-0169]"), "{errors}");
+}

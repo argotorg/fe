@@ -6686,17 +6686,23 @@ impl<'db> TypedBody<'db> {
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
     ) -> bool {
-        let Some(call) = self.callable_expr(expr) else {
-            return false;
+        let (def, args) = if let Some(call) = self.callable_expr(expr) {
+            (call.callable_def, call.generic_args())
+        } else {
+            let (base, args) = self.expr_ty(db, expr).decompose_ty_app(db);
+            let TyData::TyBase(TyBase::Func(def)) = base.data(db) else {
+                return false;
+            };
+            (*def, args)
         };
-        let CallableDef::Func(func) = call.callable_def else {
+        let CallableDef::Func(func) = def else {
             return false;
         };
         let Some(receiver) = func.expected_self_ty(db) else {
             return false;
         };
-        let ty = crate::analysis::ty::binder::Binder::bind(func.into(), receiver)
-            .instantiate(db, call.generic_args());
+        let ty =
+            crate::analysis::ty::binder::Binder::bind(func.into(), receiver).instantiate(db, args);
         normalize_ty(db, ty, scope, assumptions).contains_denied_primitive(db, Some(scope))
     }
 
