@@ -161,24 +161,27 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
-    pub(super) fn collect_ast_generic_param_shadows(
+    pub(super) fn generic_param_shadows(
+        &mut self,
         params: Option<ast::GenericParamList>,
     ) -> Vec<(CaptureDomain, String)> {
-        let Some(params) = params else {
-            return Vec::new();
-        };
         params
             .into_iter()
-            .filter_map(|p| match p.kind() {
-                ast::GenericParamKind::Type(tp) => tp
-                    .name()
-                    .map(|t| (CaptureDomain::Type, t.text().to_string())),
-                ast::GenericParamKind::Const(cp) => cp
-                    .name()
-                    .map(|t| (CaptureDomain::Value, t.text().to_string())),
-                ast::GenericParamKind::Shape(sp) => sp
-                    .name()
-                    .map(|t| (CaptureDomain::Type, t.text().to_string())),
+            .flatten()
+            .filter_map(|p| {
+                let (domain, token, hole) = match p.kind() {
+                    ast::GenericParamKind::Type(t) => {
+                        (CaptureDomain::Type, t.name(), t.name_hole())
+                    }
+                    ast::GenericParamKind::Const(c) => {
+                        (CaptureDomain::Value, c.name(), c.name_hole())
+                    }
+                    ast::GenericParamKind::Shape(s) => {
+                        (CaptureDomain::Type, s.name(), s.name_hole())
+                    }
+                };
+                let name = super::item::lower_declared_name(self, token, hole).to_opt()?;
+                Some((domain, name.data(self.db()).clone()))
             })
             .collect()
     }
@@ -317,9 +320,15 @@ impl<'db> FileLowerCtxt<'db> {
                     Some(base)
                 } else {
                     match base.kind(db) {
-                        PathKind::BoundItem { item, display, .. } => {
-                            Some(PathId::bound_item(db, item, generic_args, display))
-                        }
+                        PathKind::BoundItem { item, display, .. } => Some(PathId::new(
+                            db,
+                            PathKind::BoundItem {
+                                item,
+                                generic_args,
+                                display,
+                            },
+                            None,
+                        )),
                         PathKind::Ident { ident, .. } => Some(PathId::new(
                             db,
                             PathKind::Ident {
@@ -376,16 +385,7 @@ impl<'db> FileLowerCtxt<'db> {
                 } else {
                     generic_args
                 };
-                Some(PathId::new(
-                    db,
-                    PathKind::Ident {
-                        ident: Partial::Present(
-                            crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db),
-                        ),
-                        generic_args: effective_args,
-                    },
-                    None,
-                ))
+                Some(PathId::bound_primitive(db, *primitive, effective_args))
             }
             FrozenTy::Tuple(_) | FrozenTy::Array { .. } | FrozenTy::Ptr(_) | FrozenTy::Never => {
                 let type_ = self.lower_frozen_ty(ty);
@@ -807,16 +807,7 @@ impl<'db> FileLowerCtxt<'db> {
                 } else {
                     Some(args.as_slice())
                 });
-                let path = PathId::new(
-                    db,
-                    PathKind::Ident {
-                        ident: Partial::Present(
-                            crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db),
-                        ),
-                        generic_args,
-                    },
-                    None,
-                );
+                let path = PathId::bound_primitive(db, *primitive, generic_args);
                 TypeId::new(db, TypeKind::Path(Partial::Present(path)))
             }
             FrozenTy::AssocTy {
@@ -1241,11 +1232,8 @@ impl<'db> BodyCtxt<'_, 'db> {
                 } else {
                     lit
                 };
-                let ident = crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db);
-                let prim_ty = TypeId::new(
-                    db,
-                    TypeKind::Path(Partial::Present(PathId::from_ident(db, ident))),
-                );
+                let path = PathId::bound_primitive(db, *primitive, GenericArgListId::none(db));
+                let prim_ty = TypeId::new(db, TypeKind::Path(Partial::Present(path)));
                 self.push_expr(Expr::Cast(val_expr, Partial::Present(prim_ty)), origin)
             }
         }
@@ -1280,16 +1268,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                     } else {
                         Some(args.as_slice())
                     });
-                    let path = PathId::new(
-                        db,
-                        PathKind::Ident {
-                            ident: Partial::Present(
-                                crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db),
-                            ),
-                            generic_args,
-                        },
-                        None,
-                    );
+                    let path = PathId::bound_primitive(db, *primitive, generic_args);
                     self.push_expr(Expr::Path(Partial::Present(path)), origin)
                 }
                 FrozenTy::AssocTy {

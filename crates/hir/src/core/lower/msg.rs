@@ -43,7 +43,7 @@ use super::body::BodyCtxt;
 /// }
 /// ```
 pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg) -> Mod<'db> {
-    let name = IdentId::lower_token_partial(ctxt, ast.name());
+    let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
 
     // Lower any existing attributes on the msg block
     let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
@@ -462,7 +462,8 @@ fn lower_msg_variant_struct<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
     variant: &ast::MsgVariant,
 ) -> Struct<'db> {
-    let name = IdentId::lower_token_partial(builder.ctxt(), variant.name());
+    let name =
+        super::item::lower_declared_name(builder.ctxt(), variant.name(), variant.name_hole());
     super::item::report_unsupported_member_attrs(
         builder.ctxt(),
         variant.attr_list(),
@@ -496,7 +497,8 @@ fn lower_msg_variant_fields<'db>(
                     );
                     super::item::report_unsupported_field_mut(ctxt, &field, "msg variant field");
                     let attributes = AttrListId::lower_ast_opt(ctxt, field.attr_list());
-                    let name = IdentId::lower_token_partial(ctxt, field.name());
+                    let name =
+                        super::item::lower_declared_name(ctxt, field.name(), field.name_hole());
                     let type_ref = TypeId::lower_ast_partial(ctxt, field.ty());
                     // All msg variant fields are public
                     fields.push(FieldDef::new(

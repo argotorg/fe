@@ -84,34 +84,40 @@ impl<'db> FuncParamListId<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::FuncParamList,
         is_extern: bool,
-    ) -> Self {
-        let params: Vec<_> = ast.clone().into_iter().collect();
+    ) -> (Self, bool) {
         let file = ctxt.top_mod().file(ctxt.db());
-        for (idx, param) in params.iter().enumerate() {
-            let Some(token) = param.variadic_token() else {
-                continue;
-            };
-            let kind = if !is_extern {
-                VariadicParamErrorKind::OutsideExtern
-            } else if idx + 1 < params.len() {
-                VariadicParamErrorKind::NotLast
-            } else {
-                continue;
-            };
-            ctxt.report(VariadicParamError {
-                kind,
-                file,
-                primary_range: token.text_range(),
-            });
-        }
         let mut lowered = Vec::new();
+        let mut variadic = None;
         ctxt.visit_params(&ast, &mut |ctxt, param| {
-            if param.variadic_token().is_none() {
+            if let Some(primary_range) = variadic.take() {
+                if ctxt.generated_origin.is_some() {
+                    ctxt.report_generation_error("variadic marker must be the final parameter");
+                } else {
+                    ctxt.report(VariadicParamError {
+                        kind: VariadicParamErrorKind::NotLast,
+                        file,
+                        primary_range,
+                    });
+                }
+            }
+            if let Some(token) = param.variadic_token() {
+                if is_extern {
+                    variadic = Some(token.text_range());
+                } else if ctxt.generated_origin.is_some() {
+                    ctxt.report_generation_error("variadic parameters require an extern function");
+                } else {
+                    ctxt.report(VariadicParamError {
+                        kind: VariadicParamErrorKind::OutsideExtern,
+                        file,
+                        primary_range: token.text_range(),
+                    });
+                }
+            } else {
                 let idx = lowered.len();
                 lowered.push(FuncParam::lower_ast(ctxt, param, idx));
             }
         });
-        Self::new(ctxt.db(), lowered)
+        (Self::new(ctxt.db(), lowered), variadic.is_some())
     }
 }
 
@@ -182,7 +188,7 @@ impl<'db> WhereClauseId<'db> {
 
 impl<'db> TypeGenericParam<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TypeGenericParam) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let bounds = ast
             .bounds()
             .map(|bounds| {
@@ -204,7 +210,7 @@ impl<'db> TypeGenericParam<'db> {
 
 impl<'db> ConstGenericParam<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::ConstGenericParam) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
         let default = ast
             .default_expr()
@@ -286,7 +292,7 @@ impl<'db> ConstGenericArg<'db> {
 
 impl<'db> AssocTypeGenericArg<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::AssocTypeGenericArg) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let mode = ast.mode().map(|mode| {
             if mode.is_mut() {
                 TypeMode::Mut
@@ -310,7 +316,11 @@ impl<'db> GenericParam<'db> {
             }
             // A type parameter of the `shape` kind.
             ast::GenericParamKind::Shape(shape_param) => TypeGenericParam {
-                name: IdentId::lower_token_partial(ctxt, shape_param.name()),
+                name: super::item::lower_declared_name(
+                    ctxt,
+                    shape_param.name(),
+                    shape_param.name_hole(),
+                ),
                 bounds: vec![TypeBound::Kind(Partial::Present(KindBound::Shape))],
                 default_ty: None,
             }
@@ -338,6 +348,10 @@ impl<'db> FuncParam<'db> {
                 ctxt.db(),
                 idx,
             )))
+        } else if let Some(hole) = ast.name_hole() {
+            super::item::lower_declared_name(ctxt, None, Some(hole))
+                .to_opt()
+                .map(FuncParamName::Ident)
         } else {
             ast.name().map(|ast| FuncParamName::lower_ast(ctxt, ast))
         };

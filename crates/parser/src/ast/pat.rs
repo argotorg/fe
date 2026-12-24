@@ -153,6 +153,10 @@ ast_node! {
     SK::RecordPatField,
 }
 impl RecordPatField {
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the field name.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)

@@ -4,7 +4,7 @@ use crate::{
     hir_def::{
         AttrListId, BlockKind, Body, BodyKind, Contract, ContractInit, ContractRecv,
         ContractRecvArm, ContractRecvArmListId, ContractRecvListId, Expr, FieldDef, FieldDefListId,
-        FuncParamListId, IdentId, Pat, TrackedItemVariant, TypeId,
+        FuncParamListId, Pat, TrackedItemVariant, TypeId,
     },
     lower::{
         FileLowerCtxt,
@@ -82,7 +82,7 @@ impl<'db> ContractRecvArm<'db> {
 
 impl<'db> Contract<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Contract) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Contract(name));
         ctxt.enter_item_scope(id, false);
 
@@ -168,7 +168,7 @@ fn lower_contract_field_def<'db>(
 ) -> FieldDef<'db> {
     super::item::report_unsupported_member_attrs(ctxt, ast.attr_list(), "field", None);
     let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-    let name = IdentId::lower_token_partial(ctxt, ast.name());
+    let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
     let type_ref = TypeId::lower_ast_partial(ctxt, ast.ty());
     let vis = super::lower_field_visibility(&ast);
     let is_mut = ast.mut_kw().is_some();
@@ -233,7 +233,7 @@ fn lower_contract_init<'db>(
     let id = ctxt.joined_id(TrackedItemVariant::ContractInit);
     let params = init_ast
         .params()
-        .map(|p| FuncParamListId::lower_ast(ctxt, p, false))
+        .map(|p| FuncParamListId::lower_ast(ctxt, p, false).0)
         .unwrap_or_else(|| FuncParamListId::new(db, vec![]));
     let effects = lower_uses_clause_opt(ctxt, init_ast.uses_clause());
     let body_ast = init_ast

@@ -374,7 +374,7 @@ impl<'db> NameRes<'db> {
         matches!(self.domain, NameDomain::TYPE | NameDomain::VALUE)
     }
 
-    fn new_prim(prim: PrimTy) -> Self {
+    pub(super) fn new_prim(prim: PrimTy) -> Self {
         Self {
             kind: prim.into(),
             derivation: NameDerivation::Prim,

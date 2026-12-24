@@ -93,11 +93,13 @@ pub(super) fn lower_declared_name<'db>(
     if let Some(tok) = token {
         return Partial::Present(IdentId::lower_token(ctxt, tok));
     }
-    if let Some(hole) = hole
-        && let Some(common::generation::FrozenHoleValue::Ident(ident)) =
+    if let Some(hole) = hole {
+        if let Some(common::generation::FrozenHoleValue::Ident(ident)) =
             ctxt.lookup_quote_hole(hole.syntax().text_range())
-    {
-        return Partial::Present(IdentId::new(ctxt.db(), ident.spelling));
+        {
+            return Partial::Present(IdentId::new(ctxt.db(), ident.spelling));
+        }
+        ctxt.report_generation_error("expected an identifier splice");
     }
     Partial::Absent
 }
@@ -700,20 +702,18 @@ impl<'db> Func<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let pushed_shadows = !ctxt.quote_frames.is_empty();
         if pushed_shadows {
-            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(sig.generic_params());
+            let shadows = ctxt.generic_param_shadows(sig.generic_params());
             ctxt.push_quote_capture_shadows(shadows);
         }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, sig.generic_params());
         let where_clause = WhereClauseId::lower_ast_opt(ctxt, sig.where_clause());
-        let is_variadic = is_extern
-            && sig
-                .params()
-                .and_then(|params| params.into_iter().last())
-                .is_some_and(|param| param.variadic_token().is_some());
-        let params: Partial<FuncParamListId<'db>> = sig
-            .params()
-            .map(|params| FuncParamListId::lower_ast(ctxt, params, is_extern))
-            .into();
+        let (params, is_variadic) = match sig.params() {
+            Some(list) => {
+                let (params, variadic) = FuncParamListId::lower_ast(ctxt, list, is_extern);
+                (Partial::Present(params), variadic)
+            }
+            None => (Partial::Absent, false),
+        };
         let ret_ty = sig.ret_ty().map(|ty| TypeId::lower_ast(ctxt, ty));
         let effects = lower_uses_clause_opt(ctxt, ast.sig().uses_clause());
         let vis = super::lower_visibility(&ast);
@@ -828,7 +828,7 @@ impl<'db> Struct<'db> {
         let vis = super::lower_visibility(&ast);
         let pushed_shadows = !ctxt.quote_frames.is_empty();
         if pushed_shadows {
-            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            let shadows = ctxt.generic_param_shadows(ast.generic_params());
             ctxt.push_quote_capture_shadows(shadows);
         }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
@@ -874,7 +874,8 @@ fn lower_uses_params<'db>(
 
     fn lower<'db>(ctxt: &mut FileLowerCtxt<'db>, p: ast::UsesParam) -> EffectParam<'db> {
         EffectParam {
-            name: p.name().map(|n| IdentId::lower_token(ctxt, n.syntax())),
+            name: lower_declared_name(ctxt, p.name().map(|n| n.syntax().clone()), p.name_hole())
+                .to_opt(),
             key_ty: TypeId::lower_ast_partial(ctxt, p.ty()),
             mode: if p.mut_token().is_some() {
                 ModeMarker::Mut
@@ -929,7 +930,7 @@ impl<'db> AssocRow<'db> {
             ast.name().map(|name| name.text().to_string()),
         );
         AssocRow {
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: lower_declared_name(ctxt, ast.name(), ast.name_hole()),
             effects: ast
                 .eq()
                 .map(|_| lower_uses_params(ctxt, ast.param_list(), ast.param())),
@@ -947,7 +948,7 @@ impl<'db> Enum<'db> {
         let vis = super::lower_visibility(&ast);
         let pushed_shadows = !ctxt.quote_frames.is_empty();
         if pushed_shadows {
-            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            let shadows = ctxt.generic_param_shadows(ast.generic_params());
             ctxt.push_quote_capture_shadows(shadows);
         }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
@@ -984,7 +985,7 @@ impl<'db> TypeAlias<'db> {
         let vis = super::lower_visibility(&ast);
         let pushed_shadows = !ctxt.quote_frames.is_empty();
         if pushed_shadows {
-            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            let shadows = ctxt.generic_param_shadows(ast.generic_params());
             ctxt.push_quote_capture_shadows(shadows);
         }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
@@ -1017,7 +1018,7 @@ impl<'db> Impl<'db> {
 
         let pushed_shadows = !ctxt.quote_frames.is_empty();
         if pushed_shadows {
-            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            let shadows = ctxt.generic_param_shadows(ast.generic_params());
             ctxt.push_quote_capture_shadows(shadows);
         }
         // Lower generic params first so they are in scope for type and where-clause lowering.
@@ -1081,7 +1082,7 @@ impl<'db> Trait<'db> {
         let vis = super::lower_visibility(&ast);
         let pushed_shadows = !ctxt.quote_frames.is_empty();
         if pushed_shadows {
-            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            let shadows = ctxt.generic_param_shadows(ast.generic_params());
             ctxt.push_quote_capture_shadows(shadows);
         }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
@@ -1199,7 +1200,7 @@ impl<'db> AssocTyDecl<'db> {
     pub(super) fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
         AssocTyDecl {
             attributes: AttrListId::lower_ast_opt(ctxt, ast.attr_list()),
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: lower_declared_name(ctxt, ast.name(), ast.name_hole()),
             bounds: vec![TypeBound::Kind(Partial::Present(KindBound::Shape))],
             default: TypeId::lower_ast_partial(ctxt, ast.ty()).to_opt(),
         }
@@ -1215,7 +1216,7 @@ impl<'db> ImplTrait<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let pushed_shadows = !ctxt.quote_frames.is_empty();
         if pushed_shadows {
-            let shadows = FileLowerCtxt::collect_ast_generic_param_shadows(ast.generic_params());
+            let shadows = ctxt.generic_param_shadows(ast.generic_params());
             ctxt.push_quote_capture_shadows(shadows);
         }
         // Lower generic params first so they are in scope for trait-ref/type and where-clause lowering.
@@ -1443,7 +1444,7 @@ impl<'db> AssocTyDef<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: lower_declared_name(ctxt, ast.name(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: false,
         }
@@ -1453,7 +1454,7 @@ impl<'db> AssocTyDef<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: lower_declared_name(ctxt, ast.name(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: true,
         }
@@ -1484,7 +1485,7 @@ impl<'db> AssocConstDef<'db> {
 
         AssocConstDef {
             attributes,
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: lower_declared_name(ctxt, ast.name(), ast.name_hole()),
             ty: TypeId::lower_ast_partial(ctxt, ast.ty()),
             value,
             vis: super::lower_visibility(&ast),

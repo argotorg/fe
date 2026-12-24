@@ -2437,3 +2437,92 @@ fn quote_regression_later_local_does_not_hide_pending_reference() {
         "{errors}"
     );
 }
+
+#[test]
+fn quote_regression_spliced_parameter_name() {
+    let errors = check_generated(
+        r#"
+        let name = ident_of([118])
+        let params: Code<Params> = quote params { _ ${name}: u256 }
+        quote { pub const fn test(${..params}) -> u256 { ${name} } }
+    "#,
+        "static_assert(generated::test(7) == 7)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_spliced_generic_name() {
+    let errors = check_generated(
+        r#"
+        let name = ident_of([84])
+        quote { pub struct Wrapper<${name}> { pub value: ${name} } }
+    "#,
+        "pub fn unwrap(_ w: generated::Wrapper<u256>) -> u256 { w.value }",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_spliced_labels() {
+    let errors = check_generated(
+        r#"
+        let label = ident_of([118])
+        quote {
+            pub struct Boxed { pub v: u256 }
+            pub const fn read(v: u256) -> u256 { v }
+            pub const fn test() -> u256 {
+                let b = Boxed { ${label}: 7 }
+                let Boxed { ${label}: value } = b
+                read(${label}: value)
+            }
+        }
+    "#,
+        "static_assert(generated::test() == 7)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_spliced_import() {
+    let errors = check_generated(
+        r#"
+        let name = ident_of([86])
+        let alias = ident_of([87])
+        quote {
+            pub use super::${name} as ${alias}
+            pub const RESULT: u256 = ${alias}
+        }
+    "#,
+        "pub const V: u256 = 7\nstatic_assert(generated::W == 7)\nstatic_assert(generated::RESULT == 7)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn quote_regression_spliced_variadic() {
+    let errors = check_generated(
+        r#"
+        let params: Code<Params> = quote params { ... }
+        quote { pub fn test(${..params}) {} }
+    "#,
+        "",
+    );
+    assert!(errors.contains("variadic"), "{errors}");
+}
+
+#[test]
+fn quote_regression_primitive_not_rebound() {
+    let errors = check_generated(
+        r#"
+        let ty: Type = u256
+        let number: u256 = 7
+        quote {
+            pub struct u256 {}
+            pub const RESULT: ${ty} = ${number}
+        }
+    "#,
+        "static_assert(generated::RESULT == 7)",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}

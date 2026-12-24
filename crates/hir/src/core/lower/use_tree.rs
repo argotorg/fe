@@ -87,6 +87,12 @@ impl<'db> UsePathId<'db> {
 
 impl<'db> UsePathSegment<'db> {
     fn lower_ast_partial(ctxt: &mut FileLowerCtxt<'db>, ast: ast::UsePathSegment) -> Partial<Self> {
+        if let Some(hole) = ast.name_hole() {
+            return super::item::lower_declared_name(ctxt, None, Some(hole))
+                .to_opt()
+                .map(Self::Ident)
+                .into();
+        }
         let db = ctxt.db();
 
         ast.kind()
@@ -108,7 +114,11 @@ impl<'db> UseAlias<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::UseAlias,
     ) -> Partial<Self> {
-        if let Some(ident) = ast.ident() {
+        if let Some(hole) = ast.name_hole() {
+            super::item::lower_declared_name(ctxt, None, Some(hole))
+                .to_opt()
+                .map(Self::Ident)
+        } else if let Some(ident) = ast.ident() {
             Some(Self::Ident(IdentId::lower_token(ctxt, ident)))
         } else if ast.underscore().is_some() {
             Some(Self::Underscore)

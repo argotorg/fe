@@ -47,7 +47,7 @@ impl<'db> Expr<'db> {
             ast::ExprKind::Closure(closure) => {
                 let params = closure
                     .params()
-                    .map(|params| FuncParamListId::lower_ast(ctxt.f_ctxt, params, false))
+                    .map(|params| FuncParamListId::lower_ast(ctxt.f_ctxt, params, false).0)
                     .unwrap_or_else(|| FuncParamListId::new(ctxt.f_ctxt.db(), Vec::new()));
                 let ret_ty = closure
                     .ret_ty()
@@ -760,9 +760,8 @@ impl MatchArm {
 
 impl<'db> CallArg<'db> {
     pub(super) fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
-        let label = ast
-            .label()
-            .map(|label| IdentId::lower_token(ctxt.f_ctxt, label));
+        let label =
+            super::item::lower_declared_name(ctxt.f_ctxt, ast.label(), ast.label_hole()).to_opt();
         let expr = Expr::push_to_body_opt(ctxt, ast.expr());
         Self { label, expr }
     }
@@ -774,6 +773,7 @@ impl<'db> CallArg<'db> {
         let mut out = Vec::new();
         for arg in args {
             if arg.label().is_none()
+                && arg.label_hole().is_none()
                 && let Some(expr) = arg.expr()
                 && let ast::ExprKind::QuoteHole(hole) = expr.kind()
                 && hole.is_spread()
@@ -797,9 +797,8 @@ impl<'db> CallArg<'db> {
 
 impl<'db> Field<'db> {
     fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::RecordField) -> Self {
-        let label = ast
-            .label()
-            .map(|label| IdentId::lower_token(ctxt.f_ctxt, label));
+        let label =
+            super::item::lower_declared_name(ctxt.f_ctxt, ast.label(), ast.label_hole()).to_opt();
         let expr = Expr::push_to_body_opt(ctxt, ast.expr());
         Self { label, expr }
     }

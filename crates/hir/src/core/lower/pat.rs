@@ -2,7 +2,7 @@ use parser::ast::{self, GenericArgsOwner};
 
 use super::body::BodyCtxt;
 use crate::{
-    hir_def::{IdentId, LitKind, PathId, pat::*},
+    hir_def::{LitKind, PathId, pat::*},
     span::HirOrigin,
 };
 
@@ -154,7 +154,7 @@ impl<'db> RecordPatField<'db> {
         ctxt: &mut BodyCtxt<'_, 'db>,
         ast: &ast::RecordPatField,
     ) -> RecordPatField<'db> {
-        let label = IdentId::lower_token_partial(ctxt.f_ctxt, ast.name());
+        let label = super::item::lower_declared_name(ctxt.f_ctxt, ast.name(), ast.name_hole());
         let pat = ast
             .pat()
             .map(|pat| Pat::lower_ast(ctxt, pat))

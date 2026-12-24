@@ -810,7 +810,12 @@ pub(crate) fn resolve_type_path_definition<'db>(
     for segment_idx in 0..path.len(db) {
         let segment = path.segment(db, segment_idx)?;
         if let PathKind::BoundItem { item, .. } = segment.kind(db) {
-            let target_scope = item.resolve(db);
+            let target_scope = match item {
+                crate::hir_def::BoundTarget::Authored(scope) => scope.resolve(db),
+                crate::hir_def::BoundTarget::Primitive(prim) => {
+                    return (segment_idx + 1 == path.len(db)).then_some(NameResKind::Prim(prim));
+                }
+            };
             if segment_idx + 1 == path.len(db) {
                 return Some(NameResKind::Scope(target_scope));
             }
@@ -2129,7 +2134,12 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         return Ok(Out::resolved(PathRes::Ty(ty)));
     }
     if let PathKind::BoundItem { item, .. } = path.kind(db) {
-        let target_scope = item.resolve(db);
+        let target_scope = match item {
+            crate::hir_def::BoundTarget::Authored(scope) => scope.resolve(db),
+            crate::hir_def::BoundTarget::Primitive(prim) => {
+                return Out::finish_name_res(db, NameRes::new_prim(prim), path, cx);
+            }
+        };
         let res = NameRes::new_from_scope(
             target_scope,
             NameDomain::TYPE | NameDomain::VALUE,

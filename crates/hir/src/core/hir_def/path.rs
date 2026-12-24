@@ -13,6 +13,12 @@ pub struct PathId<'db> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum BoundTarget<'db> {
+    Authored(AuthoredScope<'db>),
+    Primitive(super::prim_ty::PrimTy),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum PathKind<'db> {
     Ident {
         ident: Partial<IdentId<'db>>,
@@ -21,7 +27,7 @@ pub enum PathKind<'db> {
     /// A direct declaration or header-parameter reference lowered from `FrozenTy` /
     /// `FrozenDeclRef` (bypasses consumer-scope name lookup).
     BoundItem {
-        item: AuthoredScope<'db>,
+        item: BoundTarget<'db>,
         generic_args: GenericArgListId<'db>,
         display: IdentId<'db>,
     },
@@ -46,6 +52,23 @@ impl<'db> PathId<'db> {
         Self::intern(db, kind, parent, origin)
     }
 
+    pub fn bound_primitive(
+        db: &'db dyn HirDb,
+        primitive: common::generation::FrozenPrimitive,
+        generic_args: GenericArgListId<'db>,
+    ) -> Self {
+        let prim = super::prim_ty::PrimTy::from(primitive);
+        Self::new(
+            db,
+            PathKind::BoundItem {
+                item: BoundTarget::Primitive(prim),
+                generic_args,
+                display: prim.name(db),
+            },
+            None,
+        )
+    }
+
     pub fn bound_item(
         db: &'db dyn HirDb,
         item: AuthoredScope<'db>,
@@ -55,7 +78,7 @@ impl<'db> PathId<'db> {
         Self::intern(
             db,
             PathKind::BoundItem {
-                item,
+                item: BoundTarget::Authored(item),
                 generic_args,
                 display,
             },
