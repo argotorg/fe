@@ -189,7 +189,9 @@ impl<'db> FileLowerCtxt<'db> {
         syntax: Option<ast::FuncParamList>,
     ) -> Vec<(CaptureDomain, String)> {
         let db = self.db();
-        let mut out: Vec<_> = params.into_iter().flat_map(|list| list.data(db))
+        let mut out: Vec<_> = params
+            .into_iter()
+            .flat_map(|list| list.data(db))
             .filter_map(|p| p.name())
             .map(|name| (CaptureDomain::Value, name.data(db).to_string()))
             .collect();
@@ -266,13 +268,19 @@ impl<'db> FileLowerCtxt<'db> {
     }
 
     pub(super) fn is_quote_capture_shadowed(&self, name: &str, domain: CaptureDomain) -> bool {
-        let Some(current) = self.quote_frames.last() else { return false };
-        self.quote_frames.iter().rev().take_while(|frame| frame.frame_id == current.frame_id).any(|frame| {
-            frame
-                .capture_shadows
-                .iter()
-                .any(|names| names.iter().any(|(d, n)| *d == domain && n == name))
-        })
+        let Some(current) = self.quote_frames.last() else {
+            return false;
+        };
+        self.quote_frames
+            .iter()
+            .rev()
+            .take_while(|frame| frame.frame_id == current.frame_id)
+            .any(|frame| {
+                frame
+                    .capture_shadows
+                    .iter()
+                    .any(|names| names.iter().any(|(d, n)| *d == domain && n == name))
+            })
     }
 
     pub(super) fn lookup_quote_capture(
@@ -360,7 +368,7 @@ impl<'db> FileLowerCtxt<'db> {
                 };
                 Some(PathId::bound_item(db, scope, effective_args, display))
             }
-            FrozenTy::Primitive { name, args } => {
+            FrozenTy::Primitive { primitive, args } => {
                 let effective_args = if generic_args.is_empty(db) && !args.is_empty() {
                     self.lower_frozen_generic_args(Some(args.as_slice()))
                 } else {
@@ -369,7 +377,9 @@ impl<'db> FileLowerCtxt<'db> {
                 Some(PathId::new(
                     db,
                     PathKind::Ident {
-                        ident: Partial::Present(IdentId::new(db, name.clone())),
+                        ident: Partial::Present(
+                            crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db),
+                        ),
                         generic_args: effective_args,
                     },
                     None,
@@ -432,8 +442,12 @@ impl<'db> FileLowerCtxt<'db> {
             return None;
         };
         let quote_top_mod = map_file_to_mod_at_stage_impl(db, file, self.stage_for_file(file));
-        let Some(quote_expr) = quote_template_info(db, file, quote_range).as_ref()
-            .and_then(|info| ast::QuoteExpr::cast(parser::SyntaxNode::new_root(info.green.clone()))) else {
+        let Some(quote_expr) = quote_template_info(db, file, quote_range)
+            .as_ref()
+            .and_then(|info| {
+                ast::QuoteExpr::cast(parser::SyntaxNode::new_root(info.green.clone()))
+            })
+        else {
             self.report_generation_error("quotation is missing at its recorded source location");
             return None;
         };
@@ -782,7 +796,7 @@ impl<'db> FileLowerCtxt<'db> {
                     TypeId::new(db, TypeKind::Path(Partial::Absent))
                 }
             }
-            FrozenTy::Primitive { name, args } => {
+            FrozenTy::Primitive { primitive, args } => {
                 let generic_args = self.lower_frozen_generic_args(if args.is_empty() {
                     None
                 } else {
@@ -791,7 +805,9 @@ impl<'db> FileLowerCtxt<'db> {
                 let path = PathId::new(
                     db,
                     PathKind::Ident {
-                        ident: Partial::Present(IdentId::new(db, name.clone())),
+                        ident: Partial::Present(
+                            crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db),
+                        ),
                         generic_args,
                     },
                     None,
@@ -929,7 +945,10 @@ impl<'db> FileLowerCtxt<'db> {
     }
 
     pub(super) fn visit_declarations<N: AstNode<Language = parser::FeLang>>(
-        &mut self, list: &parser::SyntaxNode, kind: FrozenCodeKind, quoted_list: SyntaxKind,
+        &mut self,
+        list: &parser::SyntaxNode,
+        kind: FrozenCodeKind,
+        quoted_list: SyntaxKind,
         visit: &mut impl FnMut(&mut Self, N),
     ) {
         for child in list.children() {
@@ -937,7 +956,8 @@ impl<'db> FileLowerCtxt<'db> {
                 visit(self, node);
             } else if let Some(hole) = ast::QuoteHole::cast(child) {
                 self.visit_spread(hole.syntax().text_range(), kind, |ctxt, quote| {
-                    if let Some(list) = quote.syntax().children().find(|n| n.kind() == quoted_list) {
+                    if let Some(list) = quote.syntax().children().find(|n| n.kind() == quoted_list)
+                    {
                         ctxt.visit_declarations(&list, kind, quoted_list, visit);
                     } else {
                         ctxt.report_generation_error("wrong declaration list in quotation");
@@ -954,8 +974,9 @@ impl<'db> FileLowerCtxt<'db> {
         mut visit: impl FnMut(&mut Self, ast::QuoteExpr),
     ) {
         match self.lookup_quote_hole(range) {
-            Some(FrozenHoleValue::Code(code)) if code.kind() == kind =>
-                self.visit_templates(&code, &mut visit),
+            Some(FrozenHoleValue::Code(code)) if code.kind() == kind => {
+                self.visit_templates(&code, &mut visit)
+            }
             _ => self.report_generation_error(format!("expected Code<{kind:?}> spread")),
         }
     }
@@ -968,15 +989,32 @@ impl<'db> FileLowerCtxt<'db> {
         match code {
             FrozenCode::Empty { .. } => {}
             FrozenCode::Concat { parts, .. } => {
-                for part in parts { self.visit_templates(part, visit); }
+                for part in parts {
+                    self.visit_templates(part, visit);
+                }
             }
             FrozenCode::BindScoped { binder, body } => {
                 self.enter_scoped_binding(*binder);
                 self.visit_templates(body, visit);
                 self.leave_scoped_binding();
             }
-            FrozenCode::Template { quote_file, quote_range, producer_module, producer_block, holes, captures, .. } => {
-                if let Some((quote, frame)) = self.open_quote_template(quote_file, *quote_range, *producer_module, *producer_block, holes, captures) {
+            FrozenCode::Template {
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                captures,
+                ..
+            } => {
+                if let Some((quote, frame)) = self.open_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    holes,
+                    captures,
+                ) {
                     if code.kind() == FrozenCodeKind::Item {
                         self.quote_frames.push(frame);
                     } else {
@@ -990,17 +1028,27 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
-
-    fn visit_items(&mut self, code: &FrozenCode, visit: &mut impl FnMut(&mut Self, parser::SyntaxNode)) {
+    fn visit_items(
+        &mut self,
+        code: &FrozenCode,
+        visit: &mut impl FnMut(&mut Self, parser::SyntaxNode),
+    ) {
         self.visit_templates(code, &mut |ctxt, quote| {
             let Some(list) = quote.item_list() else {
                 ctxt.report_generation_error("expected an item list in Code<Item>");
                 return;
             };
             for child in list.syntax().children() {
-                if matches!(child.kind(), SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr) {
+                if matches!(
+                    child.kind(),
+                    SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr
+                ) {
                     match ctxt.lookup_quote_hole(child.text_range()) {
-                        Some(FrozenHoleValue::Code(nested)) if nested.kind() == FrozenCodeKind::Item => ctxt.visit_items(&nested, visit),
+                        Some(FrozenHoleValue::Code(nested))
+                            if nested.kind() == FrozenCodeKind::Item =>
+                        {
+                            ctxt.visit_items(&nested, visit)
+                        }
                         _ => ctxt.report_generation_error("expected Code<Item> in item splice"),
                     }
                 } else {
@@ -1027,19 +1075,36 @@ impl<'db> FileLowerCtxt<'db> {
             if let Some(item) = ast::Item::cast(child.clone()) {
                 match item.kind() {
                     Some(ast::ItemKind::Func(f)) => func = Some(f),
-                    Some(ast::ItemKind::TypeAlias(alias)) => ty = Some(AssocTyDef {
-                        attributes: crate::hir_def::AttrListId::lower_ast_opt(ctxt, alias.attr_list()),
-                        name: super::item::lower_declared_name(ctxt, alias.alias(), alias.name_hole()),
-                        type_ref: TypeId::lower_ast_partial(ctxt, alias.ty()),
-                        is_shape: false,
-                    }),
-                    Some(ast::ItemKind::Const(c)) => constant = Some(AssocConstDef {
-                        attributes: crate::hir_def::AttrListId::lower_ast_opt(ctxt, c.attr_list()),
-                        vis: super::lower_visibility(&c),
-                        name: super::item::lower_declared_name(ctxt, c.name(), c.name_hole()),
-                        ty: TypeId::lower_ast_partial(ctxt, c.ty()),
-                        value: c.value().map(|val| Body::lower_ast_nameless(ctxt, val)).into(),
-                    }),
+                    Some(ast::ItemKind::TypeAlias(alias)) => {
+                        ty = Some(AssocTyDef {
+                            attributes: crate::hir_def::AttrListId::lower_ast_opt(
+                                ctxt,
+                                alias.attr_list(),
+                            ),
+                            name: super::item::lower_declared_name(
+                                ctxt,
+                                alias.alias(),
+                                alias.name_hole(),
+                            ),
+                            type_ref: TypeId::lower_ast_partial(ctxt, alias.ty()),
+                            is_shape: false,
+                        })
+                    }
+                    Some(ast::ItemKind::Const(c)) => {
+                        constant = Some(AssocConstDef {
+                            attributes: crate::hir_def::AttrListId::lower_ast_opt(
+                                ctxt,
+                                c.attr_list(),
+                            ),
+                            vis: super::lower_visibility(&c),
+                            name: super::item::lower_declared_name(ctxt, c.name(), c.name_hole()),
+                            ty: TypeId::lower_ast_partial(ctxt, c.ty()),
+                            value: c
+                                .value()
+                                .map(|val| Body::lower_ast_nameless(ctxt, val))
+                                .into(),
+                        })
+                    }
                     _ => ctxt.report_generation_error("item is not an associated member"),
                 }
             } else if let Some(member) = ast::TraitItem::cast(child) {
@@ -1047,7 +1112,9 @@ impl<'db> FileLowerCtxt<'db> {
                     ast::TraitItemKind::Func(f) => func = Some(f),
                     ast::TraitItemKind::Type(t) => ty = Some(AssocTyDef::lower_ast(ctxt, t)),
                     ast::TraitItemKind::Shape(t) => ty = Some(AssocTyDef::lower_shape_ast(ctxt, t)),
-                    ast::TraitItemKind::Const(c) => constant = Some(AssocConstDef::lower_ast(ctxt, c)),
+                    ast::TraitItemKind::Const(c) => {
+                        constant = Some(AssocConstDef::lower_ast(ctxt, c))
+                    }
                     ast::TraitItemKind::Uses(r) => row = Some(AssocRow::lower_ast(ctxt, r)),
                 }
             } else {
@@ -1055,42 +1122,66 @@ impl<'db> FileLowerCtxt<'db> {
             }
             if let Some(f) = func {
                 let sig = f.sig();
-                let Some(name) = super::item::lower_declared_name(ctxt, sig.name(), sig.name_hole()).to_opt() else {
+                let Some(name) =
+                    super::item::lower_declared_name(ctxt, sig.name(), sig.name_hole()).to_opt()
+                else {
                     ctxt.report_generation_error("missing derived function name");
                     return;
                 };
                 let pending = defer_signatures && f.body().is_none();
                 if let Some(previous) = functions.get(&name) {
-                    if let Some(decl) = previous && !defer_signatures && f.body().is_some() {
-                        let tokens = |s: &ast::FuncSignature| s.syntax().descendants_with_tokens()
-                            .filter_map(|e| e.into_token()).filter(|t| !t.kind().is_trivia())
-                            .map(|t| t.text().to_owned()).collect::<Vec<_>>();
+                    if let Some(decl) = previous
+                        && !defer_signatures
+                        && f.body().is_some()
+                    {
+                        let tokens = |s: &ast::FuncSignature| {
+                            s.syntax()
+                                .descendants_with_tokens()
+                                .filter_map(|e| e.into_token())
+                                .filter(|t| !t.kind().is_trivia())
+                                .map(|t| t.text().to_owned())
+                                .collect::<Vec<_>>()
+                        };
                         if tokens(decl) != tokens(&sig) {
-                            ctxt.report_generation_error(format!("incompatible derived signature for {}", name.data(ctxt.db())));
+                            ctxt.report_generation_error(format!(
+                                "incompatible derived signature for {}",
+                                name.data(ctxt.db())
+                            ));
                             return;
                         }
                     } else {
-                        ctxt.report_generation_error(format!("duplicate derived member {}", name.data(ctxt.db())));
+                        ctxt.report_generation_error(format!(
+                            "duplicate derived member {}",
+                            name.data(ctxt.db())
+                        ));
                         return;
                     }
                 }
                 functions.insert(name, pending.then_some(sig));
-                if !pending { Func::lower_ast(ctxt, f); }
+                if !pending {
+                    Func::lower_ast(ctxt, f);
+                }
             }
             if let Some(def) = ty {
                 if types.iter().any(|t| t.name == def.name) {
                     ctxt.report_generation_error("duplicate derived member (associated type)");
-                } else { types.push(def); }
+                } else {
+                    types.push(def);
+                }
             }
             if let Some(def) = constant {
                 if consts.iter().any(|c| c.name == def.name) {
                     ctxt.report_generation_error("duplicate derived member (associated constant)");
-                } else { consts.push(def); }
+                } else {
+                    consts.push(def);
+                }
             }
             if let Some(def) = row {
                 if rows.iter().any(|r| r.name == def.name) {
                     ctxt.report_generation_error("duplicate derived member (associated row)");
-                } else { rows.push(def); }
+                } else {
+                    rows.push(def);
+                }
             }
         });
     }
@@ -1122,6 +1213,10 @@ impl<'db> BodyCtxt<'_, 'db> {
         let db = self.f_ctxt.db();
         let origin = self.gen_origin();
         match scalar {
+            FrozenScalar::Text(text) => self.push_expr(
+                Expr::Lit(LitKind::String(StringId::new(db, text.clone()))),
+                origin,
+            ),
             FrozenScalar::Bool(b) => self.push_expr(Expr::Lit(LitKind::Bool(*b)), origin),
             FrozenScalar::Int {
                 negative,
@@ -1141,30 +1236,12 @@ impl<'db> BodyCtxt<'_, 'db> {
                 } else {
                     lit
                 };
-                if matches!(
-                    primitive.as_str(),
-                    "u8" | "u16"
-                        | "u32"
-                        | "u64"
-                        | "u128"
-                        | "u256"
-                        | "usize"
-                        | "i8"
-                        | "i16"
-                        | "i32"
-                        | "i64"
-                        | "i128"
-                        | "i256"
-                        | "isize"
-                ) {
-                    let prim_ty = TypeId::new(
-                        db,
-                        TypeKind::Path(Partial::Present(PathId::from_str(db, primitive))),
-                    );
-                    self.push_expr(Expr::Cast(val_expr, Partial::Present(prim_ty)), origin)
-                } else {
-                    val_expr
-                }
+                let ident = crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db);
+                let prim_ty = TypeId::new(
+                    db,
+                    TypeKind::Path(Partial::Present(PathId::from_ident(db, ident))),
+                );
+                self.push_expr(Expr::Cast(val_expr, Partial::Present(prim_ty)), origin)
             }
         }
     }
@@ -1192,7 +1269,7 @@ impl<'db> BodyCtxt<'_, 'db> {
                     let path = self.f_ctxt.header_param_path(*idx);
                     self.push_expr(Expr::Path(Partial::Present(path)), origin)
                 }
-                FrozenTy::Primitive { name, args } => {
+                FrozenTy::Primitive { primitive, args } => {
                     let generic_args = self.f_ctxt.lower_frozen_generic_args(if args.is_empty() {
                         None
                     } else {
@@ -1201,7 +1278,9 @@ impl<'db> BodyCtxt<'_, 'db> {
                     let path = PathId::new(
                         db,
                         PathKind::Ident {
-                            ident: Partial::Present(IdentId::new(db, name.clone())),
+                            ident: Partial::Present(
+                                crate::hir_def::prim_ty::PrimTy::from(*primitive).name(db),
+                            ),
                             generic_args,
                         },
                         None,
@@ -1483,14 +1562,22 @@ impl<'db> BodyCtxt<'_, 'db> {
                 };
                 self.f_ctxt.push_list_frame(frame);
                 self.f_ctxt.push_quote_capture_shadows(Vec::new());
-                if let Some(list) = quote_expr.syntax().children().find(|child| matches!(child.kind(), SyntaxKind::QuoteStmtList | SyntaxKind::BlockExpr)) {
+                if let Some(list) = quote_expr.syntax().children().find(|child| {
+                    matches!(
+                        child.kind(),
+                        SyntaxKind::QuoteStmtList | SyntaxKind::BlockExpr
+                    )
+                }) {
                     self.lower_statement_list(&list, out);
                 } else {
-                    self.f_ctxt.report_generation_error("expected a statement list");
+                    self.f_ctxt
+                        .report_generation_error("expected a statement list");
                 }
                 // A statement spread extends the enclosing block's lexical scope.
                 let mut frame = self.f_ctxt.quote_frames.pop().expect("statement frame");
-                self.f_ctxt.add_quote_capture_shadows(frame.capture_shadows.pop().expect("statement bindings"));
+                self.f_ctxt.add_quote_capture_shadows(
+                    frame.capture_shadows.pop().expect("statement bindings"),
+                );
             }
             _ => {
                 let expr_id = self.lower_frozen_expr_code(code);
@@ -1500,20 +1587,33 @@ impl<'db> BodyCtxt<'_, 'db> {
         }
     }
 
-    pub(super) fn lower_statement_list(&mut self, list: &parser::SyntaxNode, out: &mut Vec<StmtId>) {
+    pub(super) fn lower_statement_list(
+        &mut self,
+        list: &parser::SyntaxNode,
+        out: &mut Vec<StmtId>,
+    ) {
         for child in list.children() {
             if let Some(stmt) = ast::Stmt::cast(child.clone()) {
-                let bindings = if !self.f_ctxt.quote_frames.is_empty() && let ast::StmtKind::Let(binding) = stmt.kind() {
+                let bindings = if !self.f_ctxt.quote_frames.is_empty()
+                    && let ast::StmtKind::Let(binding) = stmt.kind()
+                {
                     FileLowerCtxt::collect_ast_pat_binding_shadows(binding.pat())
                 } else {
                     Vec::new()
                 };
                 self.lower_stmt_or_splice(stmt, out);
                 self.f_ctxt.add_quote_capture_shadows(bindings);
-            } else if matches!(child.kind(), SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr) {
+            } else if matches!(
+                child.kind(),
+                SyntaxKind::QuoteHole | SyntaxKind::QuoteHoleExpr
+            ) {
                 match self.f_ctxt.lookup_quote_hole(child.text_range()) {
-                    Some(FrozenHoleValue::Code(code)) if code.kind() == FrozenCodeKind::Stmts => self.lower_frozen_stmts_into(&code, out),
-                    _ => self.f_ctxt.report_generation_error("expected Code<Stmts> in statement spread"),
+                    Some(FrozenHoleValue::Code(code)) if code.kind() == FrozenCodeKind::Stmts => {
+                        self.lower_frozen_stmts_into(&code, out)
+                    }
+                    _ => self
+                        .f_ctxt
+                        .report_generation_error("expected Code<Stmts> in statement spread"),
                 }
             }
         }
@@ -1534,7 +1634,8 @@ impl<'db> BodyCtxt<'_, 'db> {
     }
 
     fn invalid_generated_pattern(&mut self) -> PatId {
-        self.f_ctxt.report_generation_error("cannot construct a pattern from this splice");
+        self.f_ctxt
+            .report_generation_error("cannot construct a pattern from this splice");
         self.push_missing_pat()
     }
 

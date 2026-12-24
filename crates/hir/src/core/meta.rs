@@ -747,6 +747,10 @@ pub fn sem_const_code_node_count<'db>(db: &'db dyn HirAnalysisDb, val: SemConstI
     let mut total = 0usize;
     let mut stack = vec![val];
     while let Some(cur) = stack.pop() {
+        total += 1;
+        if total > MAX_CODE_NODES {
+            return total;
+        }
         match cur.value(db) {
             SemConstValue::Meta {
                 value: MetaValue::Code(code),
@@ -1150,6 +1154,65 @@ pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
     &[CodeKind::Expr, CodeKind::Item]
 }
 
+// Append spines are flattened iteratively. Every other nested code edge
+// consumes stack during freezing, cloning and reopening.
+const MAX_CODE_DEPTH: usize = 32;
+
+fn check_code_depth<'db>(db: &'db dyn HirAnalysisDb, root: &ItemCode<'db>) -> Result<(), String> {
+    let mut stack = vec![(root, 0usize)];
+    let mut remaining = MAX_CODE_NODES;
+    while let Some((node, depth)) = stack.pop() {
+        if remaining == 0 || node.node_count() > MAX_CODE_NODES || depth > MAX_CODE_DEPTH {
+            return Err("quotation expansion limit exceeded".into());
+        }
+        remaining -= 1;
+        match node.data() {
+            CodeData::Append(left, right) => {
+                stack.push((right, depth));
+                stack.push((left, depth));
+            }
+            CodeData::ClosedScope { inner, .. } | CodeData::InitElem(inner) => {
+                stack.push((inner, depth + 1))
+            }
+            CodeData::Construct { inits, .. } | CodeData::ConstructVariant { inits, .. } => {
+                stack.extend(inits.iter().map(|child| (child, depth + 1)));
+            }
+            CodeData::Quote { holes, .. } => {
+                for hole in holes {
+                    if let SemConstValue::Meta {
+                        value: MetaValue::Code(child),
+                        ..
+                    } = hole.value(db)
+                    {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            CodeData::Empty
+            | CodeData::StringLiteral(_)
+            | CodeData::ScopedBinding { .. }
+            | CodeData::PatScope { .. }
+            | CodeData::PatScopeField { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn quote_syntax_cost<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expr: ExprId,
+) -> Option<usize> {
+    let (_, quote, _, _) = find_quote_ast_node(db, body, expr)?;
+    Some(
+        quote
+            .syntax()
+            .descendants_with_tokens()
+            .take(MAX_CODE_NODES + 1)
+            .count(),
+    )
+}
+
 /// Freezes a closed compile-time [`ItemCode`] tree into a stage-independent
 /// [`common::generation::FrozenCode`] tree that HIR lowering lowers directly
 /// from the original checked AST (never re-parsing emitted source strings).
@@ -1161,6 +1224,7 @@ pub fn freeze_item_code<'db>(
     code: &ItemCode<'db>,
     header_params: &[TyId<'db>],
 ) -> Result<common::generation::FrozenCode, String> {
+    check_code_depth(db, code)?;
     if code.has_unclosed_scopes() {
         return Err("cannot freeze `Code<K>` containing unclosed scoped bindings".into());
     }
@@ -1504,6 +1568,26 @@ fn freeze_hole_value<'db>(
     }
 }
 
+fn freeze_primitive<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Result<common::generation::FrozenPrimitive, String> {
+    use crate::hir_def::prim_ty::PrimTy;
+    use common::generation::FrozenPrimitive;
+    let base = ty.base_ty(db);
+    let primitive = PrimTy::all_types()
+        .iter()
+        .copied()
+        .find(|&prim| TyId::from_hir_prim_ty(db, prim) == base);
+    match primitive {
+        Some(PrimTy::Bool) => Ok(FrozenPrimitive::Bool),
+        Some(PrimTy::Int(i)) => Ok(FrozenPrimitive::Int(i)),
+        Some(PrimTy::Uint(u)) => Ok(FrozenPrimitive::Uint(u)),
+        Some(PrimTy::String) => Ok(FrozenPrimitive::String),
+        _ => Err("unsupported primitive in generated code".into()),
+    }
+}
+
 fn freeze_scalar<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
@@ -1518,8 +1602,13 @@ fn freeze_scalar<'db>(
             Ok(FrozenScalar::Int {
                 negative: sign == num_bigint::Sign::Minus,
                 bytes,
-                primitive: ty.pretty_print(db).to_string(),
+                primitive: freeze_primitive(db, ty)?,
             })
+        }
+        SemConstScalar::Bytes(bytes) if ty.is_string(db) || ty.is_core_dyn_string(db) => {
+            String::from_utf8(bytes.clone())
+                .map(FrozenScalar::Text)
+                .map_err(|_| "cannot splice non-UTF-8 string bytes".into())
         }
         SemConstScalar::Bytes(_) => Err("byte-slice scalar cannot be spliced into `quote`".into()),
     }
@@ -1683,12 +1772,41 @@ pub fn freeze_ty<'db>(
 ) -> Result<common::generation::FrozenTy, String> {
     use common::generation::{FrozenDeclKind, FrozenTy};
 
-    let ty = ty.as_view(db).unwrap_or(ty);
+    // Count each occurrence since sharing is lost when building FrozenTy.
+    let mut stack = vec![(ty, 0usize)];
+    let mut remaining = MAX_CODE_NODES;
+    while let Some((node, depth)) = stack.pop() {
+        if remaining == 0 || depth > MAX_CODE_DEPTH {
+            return Err("frozen type expansion limit exceeded".into());
+        }
+        remaining -= 1;
+        let args = match node.data(db) {
+            TyData::AssocTy(assoc) => assoc.trait_.args(db).as_slice(),
+            _ => node.generic_args(db),
+        };
+        if args.len() > remaining.saturating_sub(stack.len()) {
+            return Err("frozen type expansion limit exceeded".into());
+        }
+        stack.extend(args.iter().map(|&arg| (arg, depth + 1)));
+    }
+    if ty.as_view(db).is_some() {
+        return Err("cannot freeze a view as an owned type in generated code".into());
+    }
     if let Some(idx) = header_params.iter().position(|&hp| hp == ty) {
         return Ok(FrozenTy::HeaderParam(idx));
     }
     if ty.is_never(db) {
         return Ok(FrozenTy::Never);
+    }
+    if let Some(crate::analysis::ty::ty_def::PrimTy::Ptr(crate::analysis::ty::AddressSpace::Memory)) =
+        ty.as_prim(db)
+        && let [inner] = ty.generic_args(db)
+    {
+        return Ok(FrozenTy::Ptr(Box::new(freeze_ty(
+            db,
+            *inner,
+            header_params,
+        )?)));
     }
     if ty.is_tuple(db) {
         let mut elems = Vec::new();
@@ -1758,7 +1876,7 @@ pub fn freeze_ty<'db>(
                 frozen_args.push(freeze_generic_arg(db, a, header_params)?);
             }
             Ok(FrozenTy::Primitive {
-                name: base.pretty_print(db).to_string(),
+                primitive: freeze_primitive(db, base)?,
                 args: frozen_args,
             })
         }
@@ -1851,6 +1969,7 @@ pub struct ResolvedDeriveProvider<'db> {
 
 /// Result of evaluating a `Derive` or `Generate` hook, pairing the frozen
 /// `Code<K>` output with the deduplicated ingot URLs reflected during evaluation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EvaluatedHook {
     pub code: common::generation::FrozenCode,
     pub reflected_ingots: Vec<url::Url>,
@@ -1969,7 +2088,11 @@ impl<'db> ResolvedDeriveProvider<'db> {
             });
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, self.target_ingot, owner)?;
+        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
+            db,
+            self.target_ingot,
+            owner,
+        )?;
         let label = format!("Derive::{hook_name}");
         let args = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
@@ -2006,11 +2129,20 @@ impl<'db> ResolvedModuleProvider<'db> {
             return Err("`Generate` provider is missing `fn generate()`".into());
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, self.target_ingot, owner)?;
+        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
+            db,
+            self.target_ingot,
+            owner,
+        )?;
         let args =
             collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
-        let report = crate::analysis::semantic::ctfe::eval_generate_hook(db, owner, subst, self.target_ingot);
+        let report = crate::analysis::semantic::ctfe::eval_generate_hook(
+            db,
+            owner,
+            subst,
+            self.target_ingot,
+        );
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
 }
@@ -2349,6 +2481,32 @@ mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+
+    #[test]
+    fn freeze_rejects_implicit_view_erasure() {
+        let db = crate::test_db::HirAnalysisTestDb::default();
+        let view = TyId::view_of(&db, TyId::u8(&db));
+        assert!(freeze_ty(&db, view, &[]).is_err());
+    }
+
+    #[test]
+    fn freeze_limits_nested_fragments_before_recursing() {
+        let db = crate::test_db::HirAnalysisTestDb::default();
+        let mut code = ItemCode::empty(CodeKind::Expr);
+        for i in 0..96 {
+            code = ItemCode::with_metadata(
+                CodeKind::Expr,
+                CodeData::ClosedScope {
+                    id: i,
+                    kind: ScopedBindingKind::Local,
+                    inner: code,
+                },
+                i as usize + 2,
+                Box::new([]),
+            );
+        }
+        assert!(freeze_item_code(&db, &code, &[]).is_err());
+    }
 
     #[test]
     fn deep_append_chain_drop_eq_hash_and_collect_init_elems_are_iterative() {

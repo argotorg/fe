@@ -127,14 +127,45 @@ pub enum FrozenDeclRef {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntTy {
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    I256,
+    Isize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UintTy {
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    U256,
+    Usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenPrimitive {
+    Int(IntTy),
+    Uint(UintTy),
+    Bool,
+    String,
+}
+
 /// Frozen scalar literal spliced into a `quote` hole.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenScalar {
+    Text(String),
     Bool(bool),
     Int {
         negative: bool,
         bytes: Vec<u8>,
-        primitive: String,
+        primitive: FrozenPrimitive,
     },
 }
 
@@ -162,7 +193,7 @@ pub enum FrozenTy {
         args: Option<Vec<FrozenGenericArg>>,
     },
     Primitive {
-        name: String,
+        primitive: FrozenPrimitive,
         args: Vec<FrozenGenericArg>,
     },
     Tuple(Vec<FrozenTy>),

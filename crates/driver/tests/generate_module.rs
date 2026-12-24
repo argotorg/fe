@@ -2081,7 +2081,8 @@ pub mod m_ext with (BadExternAttr)
 }
 
 fn check_generated(body: &str, assertions: &str) -> String {
-    let source = format!(r#"
+    let source = format!(
+        r#"
 use core::meta::*
 use core::reflect::Reflect
 
@@ -2093,17 +2094,23 @@ impl<const x: u256> Generate for Factory<x> {{
 }}
 pub mod generated with (Factory<99>)
 {assertions}
-"#);
+"#
+    );
     let mut db = DriverDataBase::default();
     let url = Url::parse("file:///quote_regression.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source));
     let diags = db.run_on_top_mod(db.top_mod(file));
-    if diags.has_errors(&db) { diags.format_diags(&db) } else { String::new() }
+    if diags.has_errors(&db) {
+        diags.format_diags(&db)
+    } else {
+        String::new()
+    }
 }
 
 #[test]
 fn quote_regression_pattern_never_becomes_wildcard() {
-    let errors = check_generated(r#"
+    let errors = check_generated(
+        r#"
         let p: Code<Pat> = quote { 7 }
         quote {
             pub const fn test(_ n: u256) -> bool {
@@ -2113,22 +2120,34 @@ fn quote_regression_pattern_never_becomes_wildcard() {
                 }
             }
         }
-    "#, "static_assert(!generated::test(8))");
-    assert!(errors.contains("Code<Pat>") && errors.contains("Code<Expr>"), "{errors}");
+    "#,
+        "static_assert(!generated::test(8))",
+    );
+    assert!(
+        errors.contains("Code<Pat>") && errors.contains("Code<Expr>"),
+        "{errors}"
+    );
 }
 
 #[test]
 fn quote_regression_scalar_type_requires_one_type() {
-    let errors = check_generated(r#"
+    let errors = check_generated(
+        r#"
         let t: Code<Ty> = quote type { u8, u256 }
         quote { pub const N: ${t} = 1 }
-    "#, "");
-    assert!(errors.contains("Code<Ty>") && errors.contains("Code<TyList>"), "{errors}");
+    "#,
+        "",
+    );
+    assert!(
+        errors.contains("Code<Ty>") && errors.contains("Code<TyList>"),
+        "{errors}"
+    );
 }
 
 #[test]
 fn quote_regression_statement_order() {
-    let errors = check_generated(r#"
+    let errors = check_generated(
+        r#"
         let steps: Code<Stmts> = quote stmts {
             x = x * 3
             x = x + 1
@@ -2140,22 +2159,28 @@ fn quote_regression_statement_order() {
                 x
             }
         }
-    "#, "static_assert(generated::test() == 13)");
+    "#,
+        "static_assert(generated::test() == 13)",
+    );
     assert!(errors.is_empty(), "{errors}");
 }
 
 #[test]
 fn quote_regression_parameter_shadows_capture() {
-    let errors = check_generated(r#"
+    let errors = check_generated(
+        r#"
         let args: Code<Params> = quote params { _ x: u256 }
         quote { pub const fn test(${..args}) -> u256 { x } }
-    "#, "static_assert(generated::test(5) == 5)");
+    "#,
+        "static_assert(generated::test(5) == 5)",
+    );
     assert!(errors.is_empty(), "{errors}");
 }
 
 #[test]
 fn quote_regression_where_spread() {
-    let errors = check_generated(r#"
+    let errors = check_generated(
+        r#"
         let bounds: Code<Where> = quote { where T: Required }
         quote {
             pub trait Required { fn answer(self) -> u256 }
@@ -2163,24 +2188,30 @@ fn quote_regression_where_spread() {
                 value.answer()
             }
         }
-    "#, "");
+    "#,
+        "",
+    );
     assert!(errors.is_empty(), "{errors}");
 }
 
 #[test]
 fn quote_regression_uses_spread() {
-    let errors = check_generated(r#"
+    let errors = check_generated(
+        r#"
         let effects: Code<Uses> = quote uses { value: u256 }
         quote {
             pub fn test() -> u256 uses (${..effects}) { value }
         }
-    "#, "");
+    "#,
+        "",
+    );
     assert!(errors.is_empty(), "{errors}");
 }
 
 #[test]
 fn quote_regression_spliced_let_shadows_capture() {
-    let errors = check_generated(r#"
+    let errors = check_generated(
+        r#"
         let steps: Code<Stmts> = quote stmts {
             let x: u256 = 5
             let y: u256 = x + 1
@@ -2191,7 +2222,9 @@ fn quote_regression_spliced_let_shadows_capture() {
                 x + y
             }
         }
-    "#, "static_assert(generated::test() == 11)");
+    "#,
+        "static_assert(generated::test() == 11)",
+    );
     assert!(errors.is_empty(), "{errors}");
 }
 
@@ -2228,9 +2261,49 @@ pub mod api with (Api)
     let url = Url::parse("file:///generated_vault.fe").unwrap();
     let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
     let diagnostics = file_gen_diags(&db, file);
-    assert!(diagnostics.is_empty(), "{}", db.format_complete_diagnostics(&diagnostics));
+    assert!(
+        diagnostics.is_empty(),
+        "{}",
+        db.format_complete_diagnostics(&diagnostics)
+    );
     let module = db.top_mod(file);
     let vault = module.all_contracts(&db)[0];
-    let deposit = module.all_structs(&db).iter().find(|s| s.name(&db).to_opt().unwrap().data(&db) == "Deposit");
-    assert_eq!((FieldParent::Contract(vault).fields(&db).count(), vault.recv_arm(&db, 0, 0).is_some(), deposit.map(|s| FieldParent::Struct(*s).fields(&db).count())), (1, true, Some(1)));
+    let deposit = module
+        .all_structs(&db)
+        .iter()
+        .find(|s| s.name(&db).to_opt().unwrap().data(&db) == "Deposit");
+    assert_eq!(
+        (
+            FieldParent::Contract(vault).fields(&db).count(),
+            vault.recv_arm(&db, 0, 0).is_some(),
+            deposit.map(|s| FieldParent::Struct(*s).fields(&db).count())
+        ),
+        (1, true, Some(1))
+    );
+}
+
+#[test]
+fn quote_regression_materialized_syntax_budget() {
+    let mut body = String::from("let v0: Code<Expr> = quote { 1 + 2 + 3 + 4 }\n");
+    for i in 0..13 {
+        body.push_str(&format!(
+            "let v{}: Code<Expr> = quote {{ ${{v{i}}} + ${{v{i}}} }}\n",
+            i + 1
+        ));
+    }
+    body.push_str("let _ = v13\nquote { pub const OK: bool = true }");
+    let errors = check_generated(&body, "");
+    assert!(errors.contains("limit exceeded"), "{errors}");
+}
+
+#[test]
+fn quote_regression_string_scalar() {
+    let errors = check_generated(
+        r#"
+        let text: String<4> = "test"
+        quote { pub const WORD: String<4> = ${text} }
+    "#,
+        r#"static_assert(generated::WORD == "test")"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
 }

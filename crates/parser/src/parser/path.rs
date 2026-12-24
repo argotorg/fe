@@ -87,7 +87,10 @@ impl super::Parse for PathSegmentScope {
             }
             Some(kind) if is_path_segment(kind) || kind == SyntaxKind::Dollar => {
                 let pos = parser.end_of_prev_token;
-                if !parser.parse_name_hole().map_err(|_| ParseError::expected(&[SyntaxKind::PathSegment], None, pos))? {
+                if !parser
+                    .parse_name_hole()
+                    .map_err(|_| ParseError::expected(&[SyntaxKind::PathSegment], None, pos))?
+                {
                     if !is_path_segment(kind) {
                         return Err(ParseError::expected(&[SyntaxKind::PathSegment], None, pos));
                     }

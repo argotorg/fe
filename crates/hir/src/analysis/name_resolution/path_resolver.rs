@@ -499,7 +499,9 @@ impl<'db> PathResError<'db> {
                             PathKind::QualifiedType { trait_, .. } => {
                                 trait_.path(db).unwrap().ident(db).unwrap()
                             }
-                            PathKind::Ident { .. } | PathKind::BoundItem { .. } | PathKind::Type(_) => ident,
+                            PathKind::Ident { .. }
+                            | PathKind::BoundItem { .. }
+                            | PathKind::Type(_) => ident,
                         };
                         let span = trait_span.name().into();
                         PathResDiag::ExpectedTrait(span, trait_ident, res.kind_name())
@@ -2135,7 +2137,6 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         );
         return Out::finish_name_res(db, res, path, cx);
     }
-
 
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {

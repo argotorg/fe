@@ -6446,7 +6446,9 @@ impl<'db> FieldView<'db> {
             if s.top_mod(db).ingot(db).kind(db) == common::ingot::IngotKind::Core
                 && s.top_mod(db).name(db).data(db) == "meta");
         let shape = ty.runtime_shape(db, constraints_for(db, owner_item));
-        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable && !is_core_meta_carrier_struct {
+        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable
+            && !is_core_meta_carrier_struct
+        {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {
                     shape,

@@ -934,31 +934,42 @@ fn derive_fragment_errors(body: &str) -> String {
     let url = Url::parse("file:///derive_fragments.fe").unwrap();
     let start = VALID_V1.find("        quote {").unwrap();
     let end = VALID_V1.find("\n    }\n}").unwrap();
-    let source = format!("{}{}{}", &VALID_V1[..start], body, &VALID_V1[end..]).replace("pub trait Answer {", "pub trait Answer {\n    fn other(self) -> u256 { 0 }");
+    let source = format!("{}{}{}", &VALID_V1[..start], body, &VALID_V1[end..]).replace(
+        "pub trait Answer {",
+        "pub trait Answer {\n    fn other(self) -> u256 { 0 }",
+    );
     let file = db.workspace().touch(&mut db, url, Some(source));
     let diags = db.run_on_top_mod(db.top_mod(file));
-    if diags.has_errors(&db) { diags.format_diags(&db) } else { String::new() }
+    if diags.has_errors(&db) {
+        diags.format_diags(&db)
+    } else {
+        String::new()
+    }
 }
 
 #[test]
 fn quote_regression_nested_derive_items() {
-    let errors = derive_fragment_errors(r#"
+    let errors = derive_fragment_errors(
+        r#"
         let methods: Code<Item> = quote { fn answer(self) -> u256 { 42 } }
         quote {
             fn other(self) -> u256 { 1 }
             ${..methods}
         }
-    "#);
+    "#,
+    );
     assert!(errors.is_empty(), "{errors}");
 }
 
 #[test]
 fn quote_regression_duplicate_derive_items() {
-    let errors = derive_fragment_errors(r#"
+    let errors = derive_fragment_errors(
+        r#"
         quote {
             fn answer(self) -> u256 { 42 }
             fn answer(self) -> u256 { 43 }
         }
-    "#);
+    "#,
+    );
     assert!(errors.contains("duplicate derived member"), "{errors}");
 }

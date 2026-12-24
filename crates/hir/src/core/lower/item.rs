@@ -873,24 +873,38 @@ fn lower_uses_params<'db>(
             },
         }
     }
-    fn extend<'db>(ctxt: &mut FileLowerCtxt<'db>, list: ast::UsesParamList, out: &mut Vec<EffectParam<'db>>) {
+    fn extend<'db>(
+        ctxt: &mut FileLowerCtxt<'db>,
+        list: ast::UsesParamList,
+        out: &mut Vec<EffectParam<'db>>,
+    ) {
         for child in list.syntax().children() {
             if let Some(p) = ast::UsesParam::cast(child.clone()) {
                 out.push(lower(ctxt, p));
             } else if let Some(hole) = ast::QuoteHole::cast(child) {
-                ctxt.visit_spread(hole.syntax().text_range(), common::generation::FrozenCodeKind::Uses, |ctxt, quote| {
-                    if let Some(params) = quote.syntax().children().find_map(ast::UsesParamList::cast) {
-                        extend(ctxt, params, out);
-                    } else {
-                        ctxt.report_generation_error("expected a uses list");
-                    }
-                });
+                ctxt.visit_spread(
+                    hole.syntax().text_range(),
+                    common::generation::FrozenCodeKind::Uses,
+                    |ctxt, quote| {
+                        if let Some(params) =
+                            quote.syntax().children().find_map(ast::UsesParamList::cast)
+                        {
+                            extend(ctxt, params, out);
+                        } else {
+                            ctxt.report_generation_error("expected a uses list");
+                        }
+                    },
+                );
             }
         }
     }
     let mut data = Vec::new();
-    if let Some(list) = list { extend(ctxt, list, &mut data); }
-    if let Some(p) = param { data.push(lower(ctxt, p)); }
+    if let Some(list) = list {
+        extend(ctxt, list, &mut data);
+    }
+    if let Some(p) = param {
+        data.push(lower(ctxt, p));
+    }
     EffectParamListId::new(ctxt.db(), data)
 }
 
@@ -1322,8 +1336,13 @@ impl<'db> ImplTrait<'db> {
                         && !req.is_empty()
                     {
                         let mut preds = where_clause.predicates(db).to_vec();
-                        let mut index = preds.iter().filter(|p| matches!(p, crate::hir_def::WhereClausePredicate::Const(_))).count() as u32;
-                        ctxt.visit_templates(req, &mut |ctxt, quote| WhereClauseId::extend_quote(ctxt, quote, &mut preds, &mut index));
+                        let mut index = preds
+                            .iter()
+                            .filter(|p| matches!(p, crate::hir_def::WhereClausePredicate::Const(_)))
+                            .count() as u32;
+                        ctxt.visit_templates(req, &mut |ctxt, quote| {
+                            WhereClauseId::extend_quote(ctxt, quote, &mut preds, &mut index)
+                        });
                         where_clause = WhereClauseId::new(db, preds);
                     }
 
@@ -1342,12 +1361,12 @@ impl<'db> ImplTrait<'db> {
                         );
                     }
                     if install_full
-                        && let crate::core::generation::RequestEvalOutcome::Ok(Some(derived)) =
+                        && let crate::core::generation::RequestEvalOutcome::Ok(derived) =
                             crate::core::generation::eval_derive_body(analysis_db, ingot, slot)
-                        && !derived.is_empty()
+                        && !derived.code.is_empty()
                     {
                         ctxt.lower_frozen_impl_trait_items(
-                            derived,
+                            &derived.code,
                             &mut types,
                             &mut consts,
                             &mut rows,
@@ -1358,7 +1377,10 @@ impl<'db> ImplTrait<'db> {
 
                     for (name, pending) in seen_funcs {
                         if pending.is_some() {
-                            ctxt.report_generation_error(format!("missing derived definition for {}", name.data(db)));
+                            ctxt.report_generation_error(format!(
+                                "missing derived definition for {}",
+                                name.data(db)
+                            ));
                         }
                     }
                     ctxt.active_derive_header_range = prev_header_range;

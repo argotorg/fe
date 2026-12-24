@@ -161,7 +161,7 @@ fn unrelated_file_edit_does_not_reexecute_derive_queries() {
     ));
     assert!(matches!(
         eval_derive_body(&db, ingot, slot),
-        RequestEvalOutcome::Ok(Some(_))
+        RequestEvalOutcome::Ok(hook) if !hook.code.is_empty()
     ));
     assert_eq!(
         will_exec(&log, &db, "eval_derive_interface"),

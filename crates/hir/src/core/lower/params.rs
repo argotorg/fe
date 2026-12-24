@@ -132,26 +132,51 @@ impl<'db> WhereClauseId<'db> {
         Self::new(ctxt.db(), predicates)
     }
 
-    pub(super) fn extend_quote(ctxt: &mut FileLowerCtxt<'db>, quote: ast::QuoteExpr, out: &mut Vec<WhereClausePredicate<'db>>, index: &mut u32) {
+    pub(super) fn extend_quote(
+        ctxt: &mut FileLowerCtxt<'db>,
+        quote: ast::QuoteExpr,
+        out: &mut Vec<WhereClausePredicate<'db>>,
+        index: &mut u32,
+    ) {
         use parser::ast::prelude::AstNode;
-        if let Some(clause) = quote.where_clause().and_then(|q| q.syntax().children().find_map(ast::WhereClause::cast)) {
+        if let Some(clause) = quote
+            .where_clause()
+            .and_then(|q| q.syntax().children().find_map(ast::WhereClause::cast))
+        {
             Self::extend(ctxt, clause, out, index);
         } else {
             ctxt.report_generation_error("expected a where clause");
         }
     }
 
-    fn extend(ctxt: &mut FileLowerCtxt<'db>, clause: ast::WhereClause, out: &mut Vec<WhereClausePredicate<'db>>, index: &mut u32) {
+    fn extend(
+        ctxt: &mut FileLowerCtxt<'db>,
+        clause: ast::WhereClause,
+        out: &mut Vec<WhereClausePredicate<'db>>,
+        index: &mut u32,
+    ) {
         use parser::ast::prelude::AstNode;
         for predicate in clause.iter() {
             match predicate.kind() {
-                ast::WherePredicateKind::Type(pred) => out.push(WhereClausePredicate::Type(WherePredicate::lower_ast(ctxt, pred))),
+                ast::WherePredicateKind::Type(pred) => out.push(WhereClausePredicate::Type(
+                    WherePredicate::lower_ast(ctxt, pred),
+                )),
                 ast::WherePredicateKind::Const(pred) => {
-                    let body = Body::lower_ast_with_variant(ctxt, pred.expr(), None, TrackedItemVariant::WhereConstPredicate(*index), BodyKind::Anonymous);
+                    let body = Body::lower_ast_with_variant(
+                        ctxt,
+                        pred.expr(),
+                        None,
+                        TrackedItemVariant::WhereConstPredicate(*index),
+                        BodyKind::Anonymous,
+                    );
                     *index += 1;
                     out.push(WhereClausePredicate::Const(body));
                 }
-                ast::WherePredicateKind::Hole(hole) => ctxt.visit_spread(hole.syntax().text_range(), common::generation::FrozenCodeKind::Where, |ctxt, quote| Self::extend_quote(ctxt, quote, out, index)),
+                ast::WherePredicateKind::Hole(hole) => ctxt.visit_spread(
+                    hole.syntax().text_range(),
+                    common::generation::FrozenCodeKind::Where,
+                    |ctxt, quote| Self::extend_quote(ctxt, quote, out, index),
+                ),
             }
         }
     }

@@ -72,24 +72,16 @@ impl PrimTy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum IntTy {
-    I8,
-    I16,
-    I32,
-    I64,
-    I128,
-    I256,
-    Isize,
-}
+use common::generation::FrozenPrimitive;
+pub use common::generation::{IntTy, UintTy};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum UintTy {
-    U8,
-    U16,
-    U32,
-    U64,
-    U128,
-    U256,
-    Usize,
+impl From<FrozenPrimitive> for PrimTy {
+    fn from(value: FrozenPrimitive) -> Self {
+        match value {
+            FrozenPrimitive::Int(int) => Self::Int(int),
+            FrozenPrimitive::Uint(uint) => Self::Uint(uint),
+            FrozenPrimitive::Bool => Self::Bool,
+            FrozenPrimitive::String => Self::String,
+        }
+    }
 }

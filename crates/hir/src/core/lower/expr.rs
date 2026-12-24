@@ -55,8 +55,7 @@ impl<'db> Expr<'db> {
                 let lets = ctxt.lower_param_lets(closure.params());
                 let pushed_shadow = !ctxt.f_ctxt.quote_frames.is_empty();
                 if pushed_shadow {
-                    let shadows =
-                        ctxt.f_ctxt.param_shadows(Some(params), closure.params());
+                    let shadows = ctxt.f_ctxt.param_shadows(Some(params), closure.params());
                     ctxt.f_ctxt.push_quote_capture_shadows(shadows);
                 }
                 let body = Self::lower_ast_after(ctxt, closure.body(), lets);

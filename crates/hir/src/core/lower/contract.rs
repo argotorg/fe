@@ -21,9 +21,14 @@ pub(super) const SLOT_TARGETS: &str = "`mut` contract fields";
 impl<'db> ContractRecvArmListId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, recv_idx: usize, ast: ast::RecvArmList) -> Self {
         let mut arms = Vec::new();
-        ctxt.visit_declarations(ast.syntax(), common::generation::FrozenCodeKind::RecvArms, parser::SyntaxKind::RecvArmList, &mut |ctxt, arm| {
-            arms.push(ContractRecvArm::lower_ast(ctxt, recv_idx, arms.len(), arm));
-        });
+        ctxt.visit_declarations(
+            ast.syntax(),
+            common::generation::FrozenCodeKind::RecvArms,
+            parser::SyntaxKind::RecvArmList,
+            &mut |ctxt, arm| {
+                arms.push(ContractRecvArm::lower_ast(ctxt, recv_idx, arms.len(), arm));
+            },
+        );
         Self::new(ctxt.db(), arms)
     }
 }
@@ -143,9 +148,14 @@ fn lower_contract_fields_opt<'db>(
     match ast {
         Some(cf) => {
             let mut fields = Vec::new();
-            ctxt.visit_declarations(cf.syntax(), common::generation::FrozenCodeKind::Fields, parser::SyntaxKind::RecordFieldDefList, &mut |ctxt, field| {
-                fields.push(lower_contract_field_def(ctxt, field));
-            });
+            ctxt.visit_declarations(
+                cf.syntax(),
+                common::generation::FrozenCodeKind::Fields,
+                parser::SyntaxKind::RecordFieldDefList,
+                &mut |ctxt, field| {
+                    fields.push(lower_contract_field_def(ctxt, field));
+                },
+            );
             FieldDefListId::new(ctxt.db(), fields)
         }
         None => FieldDefListId::new(ctxt.db(), Vec::new()),

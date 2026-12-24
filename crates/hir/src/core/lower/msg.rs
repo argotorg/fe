@@ -61,10 +61,15 @@ pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg
     builder.desugared_mod(name, attributes, vis, |builder| {
         if let Some(variants) = ast.variants() {
             let mut idx = 0;
-            builder.ctxt().visit_declarations(variants.syntax(), common::generation::FrozenCodeKind::MsgVariants, parser::SyntaxKind::MsgVariantList, &mut |ctxt, variant: ast::MsgVariant| {
-                lower_msg_variant(ctxt, &ast, idx, variant);
-                idx += 1;
-            });
+            builder.ctxt().visit_declarations(
+                variants.syntax(),
+                common::generation::FrozenCodeKind::MsgVariants,
+                parser::SyntaxKind::MsgVariantList,
+                &mut |ctxt, variant: ast::MsgVariant| {
+                    lower_msg_variant(ctxt, &ast, idx, variant);
+                    idx += 1;
+                },
+            );
         }
     })
 }
@@ -76,11 +81,15 @@ fn lower_msg_variant<'db>(
     variant_idx: usize,
     variant: ast::MsgVariant,
 ) {
-    let mut builder = HirBuilder::new(ctxt, MsgDesugared {
-        msg: parser::ast::AstPtr::new(msg_ast),
-        variant_idx: Some(variant_idx),
-        focus: MsgDesugaredFocus::VariantName,
-    }, variant.syntax());
+    let mut builder = HirBuilder::new(
+        ctxt,
+        MsgDesugared {
+            msg: parser::ast::AstPtr::new(msg_ast),
+            variant_idx: Some(variant_idx),
+            focus: MsgDesugaredFocus::VariantName,
+        },
+        variant.syntax(),
+    );
 
     // Create the struct for this variant
     let struct_ = lower_msg_variant_struct(&mut builder, &variant);
@@ -101,8 +110,16 @@ fn variant_struct_ty<'db>(db: &'db dyn HirDb, struct_: Struct<'db>) -> TypeId<'d
     TypeId::new(db, TypeKind::Path(Partial::Present(self_type_path)))
 }
 
-fn lower_msg_variant_field_specs<'db>(db: &'db dyn HirDb, variant: Struct<'db>) -> Vec<(IdentId<'db>, TypeId<'db>)> {
-    variant.fields(db).data(db).iter().filter_map(|field| Some((field.name.to_opt()?, field.type_ref.to_opt()?))).collect()
+fn lower_msg_variant_field_specs<'db>(
+    db: &'db dyn HirDb,
+    variant: Struct<'db>,
+) -> Vec<(IdentId<'db>, TypeId<'db>)> {
+    variant
+        .fields(db)
+        .data(db)
+        .iter()
+        .filter_map(|field| Some((field.name.to_opt()?, field.type_ref.to_opt()?)))
+        .collect()
 }
 
 fn lower_msg_variant_encode_decode_impls<'db>(
@@ -466,7 +483,11 @@ fn lower_msg_variant_fields<'db>(
     match params {
         Some(params) => {
             let mut fields = Vec::new();
-            ctxt.visit_declarations(params.syntax(), common::generation::FrozenCodeKind::Fields, parser::SyntaxKind::RecordFieldDefList, &mut |ctxt, field: ast::RecordFieldDef| {
+            ctxt.visit_declarations(
+                params.syntax(),
+                common::generation::FrozenCodeKind::Fields,
+                parser::SyntaxKind::RecordFieldDefList,
+                &mut |ctxt, field: ast::RecordFieldDef| {
                     super::item::report_unsupported_member_attrs(
                         ctxt,
                         field.attr_list(),
@@ -478,8 +499,16 @@ fn lower_msg_variant_fields<'db>(
                     let name = IdentId::lower_token_partial(ctxt, field.name());
                     let type_ref = TypeId::lower_ast_partial(ctxt, field.ty());
                     // All msg variant fields are public
-                    fields.push(FieldDef::new(attributes, name, type_ref, Visibility::Public, false, false));
-                });
+                    fields.push(FieldDef::new(
+                        attributes,
+                        name,
+                        type_ref,
+                        Visibility::Public,
+                        false,
+                        false,
+                    ));
+                },
+            );
             FieldDefListId::new(db, fields)
         }
         None => FieldDefListId::new(db, vec![]),

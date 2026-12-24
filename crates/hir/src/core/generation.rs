@@ -373,7 +373,7 @@ pub fn eval_derive_body<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<Option<FrozenCode>> {
+) -> RequestEvalOutcome<crate::core::meta::EvaluatedHook> {
     if let Some(diag) = derive_request_pending(db, ingot, slot) {
         return RequestEvalOutcome::Err(vec![diag.clone()]);
     }
@@ -397,10 +397,7 @@ pub fn eval_derive_body<'db>(
                 return RequestEvalOutcome::Err(vec![pending_diag(&key, pending)]);
             }
             match provider.eval_hook(db, "derive", CodeKind::Item) {
-                Ok(derive_eval) => {
-                    let derive_items = (!derive_eval.code.is_empty()).then_some(derive_eval.code);
-                    RequestEvalOutcome::Ok(derive_items)
-                }
+                Ok(derive_eval) => RequestEvalOutcome::Ok(derive_eval),
                 Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
             }
         }
@@ -572,9 +569,7 @@ pub(crate) fn derive_contributors<'db>(
         return None;
     };
     let mut contributors = iface_plan.contributors.clone();
-    if let Some(code) = derive_items {
-        code.collect_contributors(&mut contributors);
-    }
+    derive_items.code.collect_contributors(&mut contributors);
     Some(contributors)
 }
 

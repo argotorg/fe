@@ -355,7 +355,13 @@ pub fn eval_derive_hook<'db>(
     subject_ty: TyId<'db>,
     request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    eval_meta_hook(db, owner, subst, request_scope.ingot(db), Some((subject_ty, request_scope)))
+    eval_meta_hook(
+        db,
+        owner,
+        subst,
+        request_scope.ingot(db),
+        Some((subject_ty, request_scope)),
+    )
 }
 
 /// Evaluates a `core::meta::Generate::generate` hook under `EvalProfile::Reflect`
@@ -1590,9 +1596,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
         let owner = instance.key(self.db).owner(self.db);
-        if let Err(message) =
-            crate::analysis::semantic::access::trust::check_ctfe_owner_trust(self.db, *self.trust_root.get_or_insert_with(|| owner.scope().ingot(self.db)), owner)
-        {
+        if let Err(message) = crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
+            self.db,
+            *self
+                .trust_root
+                .get_or_insert_with(|| owner.scope().ingot(self.db)),
+            owner,
+        ) {
             return Err(CtfeError::InvalidOperation { origin, message }.into());
         }
         let body = self.const_evaluable_body(instance, origin)?;
@@ -2320,7 +2330,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let Some(body) = self.frames[frame_idx].body.template_owner.body(self.db) else {
                     return Err(CtfeError::InvalidBody { origin }.into());
                 };
-                let mut total_nodes: usize = 1;
+                let Some(mut total_nodes) =
+                    crate::core::meta::quote_syntax_cost(self.db, body, expression)
+                else {
+                    return Err(CtfeError::InvalidBody { origin }.into());
+                };
+                if total_nodes > MAX_CODE_NODES {
+                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                }
                 let mut open_scopes: Box<[u64]> = Box::new([]);
                 let mut materialized_holes = Vec::with_capacity(args.len());
                 for arg in args {
