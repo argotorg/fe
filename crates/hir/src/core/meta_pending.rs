@@ -13,15 +13,16 @@ use crate::{
         ty::ty_def::{TyBase, TyData, TyId},
     },
     hir_def::{IdentId, ItemKind, Mod, Partial, PathId, Use, UsePathSegment, scope_graph::ScopeId},
-    span::HirOrigin,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+
+type ImportQuery<'db> = (Use<'db>, NameDomain, Option<IdentId<'db>>);
 
 #[derive(Default)]
 pub(crate) struct CheckCx<'db> {
     question: Option<(NameDomain, bool)>,
-    use_memo: FxHashMap<(Use<'db>, NameDomain), Option<Mod<'db>>>,
-    use_visited: FxHashSet<(Use<'db>, NameDomain)>,
+    use_memo: FxHashMap<ImportQuery<'db>, Option<Mod<'db>>>,
+    use_visited: FxHashSet<ImportQuery<'db>>,
 }
 
 fn mod_display_name(db: &dyn HirAnalysisDb, m: Mod<'_>) -> String {
@@ -76,21 +77,22 @@ struct PendingImport<'db> {
 fn use_crosses_pending_mod<'db>(
     db: &'db dyn HirAnalysisDb,
     use_item: Use<'db>,
+    wanted: Option<IdentId<'db>>,
     domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
-    if let Some(&cached) = cx.use_memo.get(&(use_item, domain)) {
+    if let Some(&cached) = cx.use_memo.get(&(use_item, domain, wanted)) {
         return cached;
     }
     let is_top = cx.use_visited.is_empty();
-    if !cx.use_visited.insert((use_item, domain)) {
+    if !cx.use_visited.insert((use_item, domain, wanted)) {
         return None;
     }
-    let result = use_crosses_pending_mod_uncached(db, use_item, domain, cx);
+    let result = use_crosses_pending_mod_uncached(db, use_item, wanted, domain, cx);
     // A settled prefix can shadow a pending glob inspected on the way.
     // Its negative answer says nothing about those nested imports.
     if is_top || result.is_some() {
-        cx.use_memo.insert((use_item, domain), result);
+        cx.use_memo.insert((use_item, domain, wanted), result);
     }
     if is_top {
         cx.use_visited.clear();
@@ -101,6 +103,7 @@ fn use_crosses_pending_mod<'db>(
 fn use_crosses_pending_mod_uncached<'db>(
     db: &'db dyn HirAnalysisDb,
     use_item: Use<'db>,
+    wanted: Option<IdentId<'db>>,
     domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
@@ -156,11 +159,15 @@ fn use_crosses_pending_mod_uncached<'db>(
                 return Some(m);
             }
             // Follow re-export chains inside `mod_scope` for the next segment.
-            let next_seg = segs.get(idx + 1);
+            let next_name = match segs[idx + 1] {
+                Partial::Present(UsePathSegment::Ident(name)) => Some(name),
+                Partial::Present(UsePathSegment::Glob) => wanted,
+                _ => continue,
+            };
             if let Some(m) = mod_scope_reexport_pending(
                 db,
                 mod_scope,
-                next_seg,
+                next_name,
                 if idx + 1 == prefixes.len() {
                     domain
                 } else {
@@ -180,38 +187,19 @@ fn use_crosses_pending_mod_uncached<'db>(
 fn mod_scope_reexport_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
-    next_seg: Option<&Partial<UsePathSegment<'db>>>,
+    wanted: Option<IdentId<'db>>,
     domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
-    let s_graph = mod_scope.scope_graph(db);
-    for child in s_graph.child_items(mod_scope) {
-        let ItemKind::Use(u) = child else {
-            continue;
-        };
-        let bound = use_bound_name(db, u);
-        let matches = match (bound, next_seg) {
-            (None, Some(Partial::Present(UsePathSegment::Ident(want)))) => !explicit(
-                resolve_query(
-                    db,
-                    EarlyNameQueryId::new(
-                        db,
-                        *want,
-                        mod_scope,
-                        QueryDirective::new().disallow_lex(),
-                    ),
-                ),
-                domain,
-            ),
-            (_, Some(Partial::Present(UsePathSegment::Glob))) => true,
-            (Some(b), Some(Partial::Present(UsePathSegment::Ident(want)))) => b == *want,
-            _ => false,
-        };
-        if matches && let Some(m) = use_crosses_pending_mod(db, u, domain, cx) {
-            return Some(m);
-        }
+    if let Some(name) = wanted {
+        // Reuse ordinary layer precedence at every hop, without lexical fallback.
+        let query =
+            EarlyNameQueryId::new(db, name, mod_scope, QueryDirective::new().disallow_lex());
+        return cx.lookup(db, query, domain, true).err();
     }
-    None
+    collect_pending_imports(db, mod_scope, None, domain, cx)
+        .first()
+        .map(|i| i.pending_mod)
 }
 
 fn collect_pending_imports<'db>(
@@ -228,10 +216,11 @@ fn collect_pending_imports<'db>(
             continue;
         };
         let bound_name = use_bound_name(db, u);
-        if wanted.is_some() && bound_name.is_some() && wanted != bound_name {
+        if wanted.is_some() && (u.is_unnamed(db) || (bound_name.is_some() && wanted != bound_name))
+        {
             continue;
         }
-        if let Some(pending_mod) = use_crosses_pending_mod(db, u, domain, cx) {
+        if let Some(pending_mod) = use_crosses_pending_mod(db, u, wanted, domain, cx) {
             out.push(PendingImport {
                 pending_mod,
                 bound_name,
@@ -262,36 +251,6 @@ pub(crate) fn trait_imports<'db>(
         return Err(import.pending_mod);
     }
     Ok(())
-}
-
-fn is_builtin_or_primitive_name(name: &str, domain: NameDomain) -> bool {
-    if domain == NameDomain::VALUE {
-        return matches!(name, "self" | "true" | "false");
-    }
-    matches!(
-        name,
-        "u8" | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "u256"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "i256"
-            | "bool"
-            | "usize"
-            | "isize"
-            | "String"
-            | "Self"
-            | "self"
-            | "super"
-            | "ingot"
-            | "core"
-            | "std"
-    )
 }
 
 fn explicit(bucket: &NameResBucket<'_>, domain: NameDomain) -> bool {
@@ -342,18 +301,6 @@ impl<'db> CheckCx<'db> {
             if globs
                 && !explicit(bucket, domain)
                 && let Some(glob) = imports.first()
-                && !is_builtin_or_primitive_name(ident.data(db).as_str(), domain)
-                && !bucket.pick(domain).as_ref().is_ok_and(|r| {
-                    r.derivation
-                        .use_stmt()
-                        .is_some_and(|u| matches!(u.origin(db), HirOrigin::Synthetic))
-                        && r.scope().is_some_and(|s| {
-                            matches!(
-                                s.ingot(db).kind(db),
-                                common::ingot::IngotKind::Core | common::ingot::IngotKind::Std
-                            )
-                        })
-                })
             {
                 return Err(glob.pending_mod);
             }

@@ -2835,7 +2835,7 @@ mod tests {
     use hir::{
         analysis::semantic::{
             EffectProviderSubst, GenericSubst, ImplEnv, NEffectArg, NStatementKind,
-            SemanticCalleeRef, SemanticInstance, SemanticInstanceKey, owner_effect_bindings,
+            SemanticInstance, SemanticInstanceKey, owner_effect_bindings,
             resolved_provider_binding_for_instance_effect, root_semantic_instance_key,
         },
         analysis::ty::{
@@ -3049,7 +3049,7 @@ fn caller(_ x: Slot<7>) { <bool as Has>::take(x) }
                     ..
                 } = &mut statement.kind
                 {
-                    *callee = SemanticCalleeRef { key: callee_key };
+                    callee.key = callee_key;
                     replaced = true;
                 }
             }

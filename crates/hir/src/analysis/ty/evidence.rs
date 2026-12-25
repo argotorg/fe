@@ -65,6 +65,54 @@ pub enum Evidence<'db> {
     AssocTyBound(EvidenceId<'db>),
 }
 
+/// The admitted dispatch and its prerequisites. Keep this on the use site:
+/// two calls to the same default body can have different proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct DispatchProof<'db> {
+    pub selected: ImplementorId<'db>,
+    pub goal: TraitInstId<'db>,
+    pub evidence: Option<EvidenceId<'db>>,
+}
+
+impl<'db> DispatchProof<'db> {
+    pub(crate) fn record(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    ) {
+        if let ImplementorOrigin::Hir(item) = self.selected.origin(db) {
+            proof.admit(
+                db,
+                item,
+                self.goal
+                    .assoc_type_bindings(db)
+                    .keys()
+                    .map(|k| k.name)
+                    .collect(),
+            );
+        }
+        if let Some(selection) = self.evidence
+            && let Evidence::Impl { conds, .. } = selection.data(db)
+        {
+            let mut work = conds.clone();
+            while let Some(id) = work.pop() {
+                match id.data(db) {
+                    Evidence::Impl {
+                        selected, conds, ..
+                    } => {
+                        if let ImplementorOrigin::Hir(item) = selected.origin(db) {
+                            proof.admit(db, item, Vec::new());
+                        }
+                        work.extend(conds);
+                    }
+                    Evidence::AssocTyBound(owner) => work.push(*owner),
+                    Evidence::Assumption(_) => {}
+                }
+            }
+        }
+    }
+}
+
 impl<'db> EvidenceId<'db> {
     /// The implementation this proof applies, answering `goal`; none for an
     /// assumption.

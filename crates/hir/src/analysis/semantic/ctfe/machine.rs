@@ -277,6 +277,7 @@ pub fn eval_const_instance_with_evidence<'db>(
         ..CtfeConfig::default()
     };
     let mut machine = CtfeMachine::new(db, config);
+    machine.term_support = Some(Default::default());
     let outcome = machine
         .eval_root(
             instance,
@@ -516,6 +517,7 @@ fn eval_meta_hook<'db>(
     };
     let origin = SemOrigin::Body(owner);
     let mut machine = CtfeMachine::new(db, config);
+    machine.term_support = Some(Default::default());
     machine.trust_root = Some(root);
     machine.derive_subject_delegation = subject_delegation;
     machine.request_scope = request_scope;
@@ -572,6 +574,7 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
     selected: &mut crate::analysis::ty::const_ty::ConstSelections<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
     let mut machine = CtfeMachine::new(db, config);
+    machine.term_support = Some(Default::default());
     machine.steps = *steps;
     let args = args
         .into_iter()
@@ -584,7 +587,7 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
         Err(stop) => EvalOutcome::from(Err(stop)),
     };
     *steps = machine.steps;
-    selected.extend(machine.selected);
+    selected.extend(machine.term_support.unwrap().witnesses);
     outcome
 }
 
@@ -728,6 +731,11 @@ struct CtfeMachine<'db, 'body> {
     /// Defining ingots of types inspected by reflection queries during this
     /// evaluation, deduplicated in encounter order.
     reflected_ingots: Vec<Ingot<'db>>,
+    /// Cache body support separately from each reference's dispatch proof.
+    const_support: FxHashMap<SemanticInstanceKey<'db>, Vec<crate::hir_def::ImplTrait<'db>>>,
+    /// Working proof for the expression being evaluated. A constant computation
+    /// returns its result proof. A generator reports only reflection judgments.
+    term_support: Option<crate::analysis::ty::trait_resolution::ProofEvidence<'db>>,
     /// Defining ingots of trait impls witnessed by `implements<P>` queries
     /// during this evaluation, deduplicated in encounter order.
     selected: crate::analysis::ty::const_ty::ConstSelections<'db>,
@@ -750,6 +758,7 @@ struct CtfeMachine<'db, 'body> {
 struct CtfeFrame<'db, 'body> {
     body: &'body SemanticBody<'db>,
     locals: Vec<CtfeSlot<'db>>,
+    support: FxHashMap<SLocalId, Vec<crate::hir_def::ImplTrait<'db>>>,
     current: usize,
     statement: usize,
     /// Caller expression/statement origin that entered this frame.
@@ -769,6 +778,7 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
         Self {
             body,
             locals,
+            support: FxHashMap::default(),
             current: 0,
             statement: 0,
             call_origin: None,
@@ -1438,6 +1448,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             const_results: FxHashMap::default(),
             const_stack: Vec::new(),
             reflected_ingots: Vec::new(),
+            const_support: FxHashMap::default(),
+            term_support: None,
             selected: vec![],
             next_scope_id: 1,
             derive_subject_delegation: None,
@@ -1515,7 +1527,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             self.frames.pop();
             CtfeValue::Value(result?)
         } else {
-            self.eval_instance(instance, args, effects, origin)?
+            self.eval_instance(instance, args, effects, None, origin)?
         };
         let CtfeValue::Value(value) = value else {
             return Err(CtfeError::InvalidBorrow { origin }.into());
@@ -1638,7 +1650,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             config,
             origin,
             &mut self.steps,
-            &mut self.selected,
+            self.term_support
+                .as_mut()
+                .map(|proof| &mut proof.witnesses)
+                .unwrap_or(&mut Vec::new()),
         )
         .into_result()
         .map_err(|stop| match stop {
@@ -1691,15 +1706,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> EvalResult<'db, SemConstId<'db>> {
         let origin = cref.origin(self.db);
         self.bump(origin)?;
-        self.selected.extend(cref.support(self.db));
+        if let Some(proof) = &mut self.term_support {
+            proof.witnesses.extend(cref.support(self.db));
+        }
         let key = cref.instance(self.db);
         if let Some(result) = self.const_results.get(&key) {
+            if let Some(proof) = &mut self.term_support
+                && let Some(support) = self.const_support.get(&key)
+            {
+                proof.witnesses.extend(support);
+            }
             return result.clone();
         }
         if self.const_stack.contains(&key) {
             return Err(CtfeError::RecursiveConst { origin }.into());
         }
 
+        let start = self.term_support.as_ref().map(|p| p.witnesses.len());
         self.const_stack.push(key);
         let saved_budget = self.isolate_const_ref_budget.then(|| {
             let saved = (self.steps, self.config.step_limit);
@@ -1714,6 +1737,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 SemanticInstance::new(self.db, key),
                 Vec::new(),
                 Vec::new(),
+                None,
                 origin,
             )
             .and_then(|value| match value {
@@ -1737,6 +1761,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         self.config.profile = saved_profile;
         self.const_stack.pop();
+        if let (Some(start), Some(proof)) = (start, &self.term_support)
+            && start < proof.witnesses.len()
+        {
+            self.const_support
+                .insert(key, proof.witnesses[start..].to_vec());
+        }
         self.const_results.insert(key, result.clone());
         result
     }
@@ -1746,6 +1776,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         instance: SemanticInstance<'db>,
         args: Vec<CtfeValue<'db>>,
         effects: Vec<(u32, CtfeValue<'db>)>,
+        caller: Option<(usize, &[SOperand])>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
         let owner = instance.key(self.db).owner(self.db);
@@ -1841,7 +1872,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             .into());
         }
-        for ((_, local), arg) in arg_locals.into_iter().zip(args) {
+        let mut support = FxHashMap::default();
+        for ((index, local), arg) in arg_locals.into_iter().zip(args) {
+            if let Some((frame, operands)) = caller
+                && let Some(inputs) = self.frames[frame].support.get(&operands[index].value)
+            {
+                support.insert(local, inputs.clone());
+            }
             let Some(slot) = locals.get_mut(local.index()) else {
                 return Err(CtfeError::InvalidOperation {
                     origin,
@@ -1985,8 +2022,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             locals[local.index()] = CtfeSlot::Init(value);
         }
         let frame_idx = self.frames.len();
-        self.frames
-            .push(CtfeFrame::new(body, locals).with_call_origin(origin));
+        let mut frame = CtfeFrame::new(body, locals).with_call_origin(origin);
+        frame.support = support;
+        self.frames.push(frame);
         let mut result = self.run_frame(frame_idx).and_then(|value| {
             // A projection's frame outlives the call: its caller's `end`
             // runs the slide, and the yield may name the frame's locals.
@@ -2286,17 +2324,32 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         match stmt.kind {
             SStmtKind::Assign { dst, expr } => {
                 let ty = self.frames[frame_idx].body.locals[dst.index()].ty;
+                // Each expression collects its inputs and nested dispatches.
+                // Only reading its destination contributes them to the caller.
+                let start = self.term_support.as_ref().map(|p| p.witnesses.len());
                 let value = self.eval_expr(frame_idx, ty, expr, origin)?;
+                if let Some(start) = start {
+                    self.save_support(frame_idx, dst, start);
+                }
                 if let Some(session) = self.opened_session.take() {
                     self.frames[frame_idx].sessions.insert(stmt.id, session);
                 }
                 self.frames[frame_idx].locals[dst.index()] = CtfeSlot::Init(value);
             }
             SStmtKind::Store { dst, src } => {
+                let start = self.term_support.as_ref().map(|p| p.witnesses.len());
                 let place = self.resolve_place(frame_idx, &dst, origin)?;
+                if place.path.is_empty()
+                    && let (Some(start), Some(proof)) = (start, &mut self.term_support)
+                {
+                    proof.witnesses.truncate(start);
+                }
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, src, origin)? else {
                     return Err(CtfeError::InvalidBorrow { origin }.into());
                 };
+                if let Some(start) = start {
+                    self.save_support(place.frame, place.root, start);
+                }
                 self.store_place(place, value, origin)?;
             }
             SStmtKind::End { access } => {
@@ -2356,22 +2409,42 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     };
                     effects.push((arg.binding_idx, value));
                 }
-                let args = self
-                    .eval_args(frame_idx, &args, origin)?
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                let operands = args;
+                let start = self.term_support.as_ref().map(|p| p.witnesses.len());
+                let args = self.eval_args(frame_idx, &operands, origin)?;
                 let instance = self.instance_for_key(callee.key);
                 if let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db)
                     && func.is_extern(self.db)
                 {
                     self.admit_extern_call(func, mode, origin)?;
                     self.admit_instance_effects(instance.key(self.db), origin)?;
+                    if let (Some(start), Some(proof)) = (start, &self.term_support)
+                        && matches!(
+                            ctfe_extern_intrinsic_kind(self.db, func),
+                            Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Implements))
+                        )
+                    {
+                        self.selected.extend(&proof.witnesses[start..]);
+                    }
                     let value_args = self.value_args(args, origin)?;
                     return self
                         .eval_extern_const_fn(instance, func, result_ty, &value_args, origin)
                         .map(CtfeValue::Value);
                 }
-                match self.eval_instance(instance, args, effects, origin) {
+                // A body consumes arguments through its parameter locals.
+                if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
+                    proof.witnesses.truncate(start);
+                    if let Some(dispatch) = callee.dispatch {
+                        dispatch.record(self.db, proof);
+                    }
+                }
+                match self.eval_instance(
+                    instance,
+                    args,
+                    effects,
+                    Some((frame_idx, &operands)),
+                    origin,
+                ) {
                     Ok(value) => Ok(value),
                     Err(EvalStop::Blocked(mut info)) => {
                         info.trace.push(instance.key(self.db));
@@ -7093,12 +7166,30 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .collect()
     }
 
+    fn save_support(&mut self, frame: usize, local: SLocalId, start: usize) {
+        let proof = self.term_support.as_mut().expect("tracing constant");
+        let support = &mut self.frames[frame].support;
+        if start == proof.witnesses.len() {
+            support.remove(&local);
+        } else {
+            let mut inputs = proof.witnesses.split_off(start);
+            let mut seen = rustc_hash::FxHashSet::default();
+            inputs.retain(|item| seen.insert(*item));
+            support.insert(local, inputs);
+        }
+    }
+
     fn read_slot(
-        &self,
+        &mut self,
         frame_idx: usize,
         local: SLocalId,
         origin: SemOrigin<'db>,
     ) -> Result<CtfeValue<'db>, CtfeError<'db>> {
+        if let Some(proof) = &mut self.term_support
+            && let Some(inputs) = self.frames[frame_idx].support.get(&local)
+        {
+            proof.witnesses.extend(inputs);
+        }
         match self.frames[frame_idx].locals.get(local.index()) {
             Some(CtfeSlot::Init(value)) => Ok(value.clone()),
             Some(CtfeSlot::Uninit) | None => Err(CtfeError::UninitializedLocal { origin }),
@@ -7106,7 +7197,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn read_operand(
-        &self,
+        &mut self,
         frame_idx: usize,
         operand: SOperand,
         origin: SemOrigin<'db>,

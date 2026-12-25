@@ -20,7 +20,7 @@ use crate::{
                 place_effect_provider_param_index_map,
                 rows::{RowExpansion, RowKey, RowPath, expand_rows},
             },
-            evidence::{Evidence, EvidenceList, impl_method_bound_evidence},
+            evidence::{DispatchProof, Evidence, EvidenceList, impl_method_bound_evidence},
             fold::{TyFoldable, TyFolder},
             method_cmp::{normalize_compare_assoc_consts, normalize_predicate_for_comparison},
             normalize::normalize_ty,
@@ -323,6 +323,7 @@ fn signatures_match<'db>(
 }
 
 pub(crate) struct SemanticCallCallee<'db> {
+    pub dispatch: Option<DispatchProof<'db>>,
     pub key: SemanticInstanceKey<'db>,
     /// Whether the callee body is known without deferring to a generic bound.
     pub concrete_dispatch: bool,
@@ -786,6 +787,7 @@ fn semantic_callee_key_with_assumptions<'db>(
                 ImplEnv::empty(db, owner.scope()),
                 EvidenceList::none(db),
             ),
+            dispatch: None,
             concrete_dispatch: true,
             effect_pairs,
             provider_pairs,
@@ -1328,6 +1330,11 @@ fn semantic_callee_key_with_assumptions<'db>(
         evidence
     };
     Ok(Some(SemanticCallCallee {
+        dispatch: selected_trait_method.map(|(resolved, goal)| DispatchProof {
+            selected: resolved.selected(),
+            goal,
+            evidence: callable.evidence(),
+        }),
         concrete_dispatch: callable.trait_inst().is_none() || selected_impl,
         key: SemanticInstanceKey::of(
             db,

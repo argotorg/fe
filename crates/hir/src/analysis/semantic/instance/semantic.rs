@@ -674,7 +674,10 @@ fn provisional_call_site<'db>(
         });
     let (callee, effect_pairs, provider_pairs, drops_receiver) = match callee {
         Some(plan) => (
-            Some(SemanticCalleeRef { key: plan.key }),
+            Some(SemanticCalleeRef {
+                key: plan.key,
+                dispatch: plan.dispatch,
+            }),
             plan.effect_pairs,
             plan.provider_pairs,
             plan.drops_receiver,
@@ -1118,6 +1121,7 @@ fn replan_call_site<'db>(
         site.provider_pairs = callee.provider_pairs.into_boxed_slice();
         site.drops_receiver = callee.drops_receiver;
         site.callee = Some(SemanticCalleeRef {
+            dispatch: callee.dispatch,
             key: callee.key.with_param_spaces(db, param_spaces),
         });
     } else {

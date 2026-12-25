@@ -874,12 +874,12 @@ static_assert(tup::Empty::build().sum() == 0)
 
 #[test]
 fn pending_dependency_glob_no_false_positive_and_reexport_super_alias_caught() {
-    // 1. Glob `use a::*` alongside an independent `mod b with (GenB)` whose hook
-    //    mentions `u256`, `Code`, `Item`, locals, and params must NOT false-positive.
+    // 1. A pending glob cannot displace a local in the helper used by GenB.
+    // Qualify its type because the glob could displace a bare primitive.
     let benign_glob = r#"
 use core::meta::{Code, Generate, Item}
 use core::reflect::Reflect
-use a::*
+pub type Word = u256
 
 pub struct GenA {}
 impl Generate for GenA {
@@ -891,7 +891,7 @@ impl Generate for GenA {
 pub struct GenB {}
 impl Generate for GenB {
     fn generate() -> Code<Item> uses (Reflect) {
-        let local_val: u256 = 42
+        let local_val = consumer::answer()
         quote { pub const FROM_B: u256 = ${local_val} }
     }
 }
@@ -899,7 +899,14 @@ impl Generate for GenB {
 pub mod a with (GenA)
 pub mod b with (GenB)
 
-static_assert(FROM_A == 1)
+mod consumer {
+    use super::a::*
+    pub const fn answer() -> super::Word {
+        let local_val: super::Word = 42
+        local_val
+    }
+    static_assert(FROM_A == 1)
+}
 static_assert(b::FROM_B == 42)
 "#;
 
@@ -1561,12 +1568,12 @@ pub mod b with (GenB)
         "expected 19-0000 when `use a::*` is followed by `use a::Foo`, got:\n{fmt2}"
     );
 
-    // 3. Const generic param `N` in `fn helper<const N: usize>() -> usize { N }`
+    // 3. Const generic param `N` in `fn helper<const N: Word>() -> Word { N }`
     // must NOT false-positive 19-0000 under `use a::*`.
     let const_generic_glob_src = r#"
 use core::meta::{Code, Generate, Item}
 use core::reflect::Reflect
-use a::*
+pub type Word = usize
 
 pub struct GenA {}
 impl Generate for GenA {
@@ -1576,12 +1583,15 @@ impl Generate for GenA {
 }
 pub mod a with (GenA)
 
-fn helper<const N: usize>() -> usize { N }
+mod helpers {
+    use super::a::*
+    pub const fn helper<const N: super::Word>() -> super::Word { N }
+}
 
 pub struct GenB {}
 impl Generate for GenB {
     fn generate() -> Code<Item> uses (Reflect) {
-        let _n: usize = helper<4>()
+        let _n: usize = helpers::helper<4>()
         quote { pub const B: u256 = 2 }
     }
 }
@@ -2424,9 +2434,10 @@ fn quote_regression_qualified_explicit_binding_precedes_pending_glob() {
         quote { pub const RESULT: u256 = ${answer} }
     "#,
         r#"
+pub type Word = u256
 pub mod helpers {
     use super::generated::*
-    pub const VALUE: u256 = 42
+    pub const VALUE: super::Word = 42
 }
 static_assert(generated::RESULT == 42)
 "#,
@@ -2438,11 +2449,12 @@ static_assert(generated::RESULT == 42)
 fn quote_regression_later_local_does_not_hide_pending_reference() {
     let errors = check_generated(
         r#"
+        use generated::*
         let answer = VALUE
-        let VALUE: u256 = 5
+        let VALUE = 5
         quote { pub const RESULT: u256 = ${answer} }
     "#,
-        "use generated::*",
+        "",
     );
     assert!(
         errors.contains("unsettled import") && errors.contains("VALUE"),
@@ -2804,10 +2816,7 @@ pub mod generated with (Factory)
 
 #[test]
 fn quote_regression_pending_lexical_order() {
-    let errors = pending_lexical_errors(
-        "let answer = VALUE\nlet VALUE: u256 = 5",
-        "use generated::*",
-    );
+    let errors = pending_lexical_errors("use generated::*\nlet answer = VALUE\nlet VALUE = 5", "");
     assert!(
         errors.contains("unsettled import") && errors.contains("VALUE"),
         "{errors}"
@@ -5300,8 +5309,8 @@ fn generation_waits_for_bound_projection() {
 #[test]
 fn generation_waits_for_glob_value_despite_local_type() {
     let errors = pending_lexical_errors(
-        "let _ = VALUE",
-        "use generated::*\nstruct VALUE { x: u256 }",
+        "use generated::*\nlet _ = VALUE",
+        "struct VALUE { x: u256 }",
     );
     assert!(errors.contains("19-0000"), "{errors}");
 }
@@ -5512,7 +5521,10 @@ const fn length() -> usize {
 #[test]
 fn implements_pending_method_pattern_imports() {
     for import in ["use generated::VALUE", "use generated::*"] {
-        let errors = pending_lexical_errors("let _ = match 0 { VALUE => 1, _ => 2 }", import);
+        let errors = pending_lexical_errors(
+            &format!("{import}\nlet _ = match 0 {{ VALUE => 1, _ => 2 }}"),
+            "",
+        );
         assert!(errors.contains("19-0000"), "{import}: {errors}");
     }
     let errors = pending_lexical_errors(
@@ -5534,9 +5546,10 @@ impl Generate for Maker {
     }
 }
 pub mod generated with (Maker)
-use generated::*
+pub type Word = usize
 const fn length() -> usize {
-    let VALUE: usize = 0 else { return 2 }
+    use generated::*
+    let VALUE: ingot::Word = 0 else { return 2 }
     1
 }
 pub trait Mark {}
@@ -5687,8 +5700,8 @@ impl self::Second for ingot::Target { const N: usize = 2 }
 fn generation_lookup_or_pattern() {
     pending_extent(
         r#"
-use generated::*
 const fn length() -> usize {
+    use generated::*
     let (YES | false, _) = (true, false)
     1
 }
@@ -6892,6 +6905,103 @@ impl<T: Through2> Outer for (T,) {{}}"
         ),
         "",
         "(u256,)",
+        false,
+    );
+}
+
+#[test]
+fn reflection_pending_primitive_shadow() {
+    pending_extent(
+        "pub trait Size { const N: usize }
+impl Size for u8 { const N: usize = 1 }
+impl Size for bool { const N: usize = 2 }
+const fn length() -> usize {
+ use generated::*
+ <u8 as ingot::Size>::N
+}
+impl Mark for [u8; length()] {}
+static_assert(length() == 2)",
+        "pub type u8 = bool",
+    );
+}
+
+#[test]
+fn reflection_call_prerequisite_witness() {
+    check_witness(
+        "pub trait Measure { const fn size() -> usize }
+impl<T: Mark> Measure for Holder<T> { const fn size() -> usize { 1 } }
+impl Outer for [u8; Holder<DepYes>::size()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_rejected_inherent_sibling() {
+    settled_extent(
+        "pub trait Missing {}
+pub struct W<T> { x: T }
+impl<T: generated::Other + Missing> W<T> { pub const N: usize = 2 }
+pub trait First { const N: usize }
+impl First for W<Target> { const N: usize = 1 }
+impl Mark for [u8; W<Target>::N] {}
+static_assert(W<Target>::N == 1)",
+        "pub trait Other {}",
+    );
+}
+
+#[test]
+fn reflection_glob_unrelated_reexport() {
+    settled_extent(
+        "mod sub {
+ pub const X: usize = 1
+ pub use ingot::generated::Y
+}
+use sub::*
+impl Mark for [u8; X] {}",
+        "pub const Y: usize = 2",
+    );
+}
+
+#[test]
+fn reflection_unnamed_binding() {
+    settled_extent(
+        "const X: usize = 1
+const fn length() -> usize {
+ use generated::X as _
+ X
+}
+impl Mark for [u8; length()] {}",
+        "pub trait X {}",
+    );
+}
+
+#[test]
+fn reflection_unrelated_const_witness() {
+    check_witness_dependency(
+        EXTENT_IMPL,
+        "let unrelated = Holder<DepYes>::N",
+        "bool",
+        false,
+    );
+}
+
+#[test]
+fn reflection_unused_helper_operands() {
+    check_witness_dependency(
+        &format!(
+            "{EXTENT_IMPL}
+pub trait Measure {{ const fn size() -> usize }}
+impl<T: Mark> Measure for Holder<T> {{ const fn size() -> usize {{ 1 }} }}
+const fn length() -> usize {{
+ let unused = Holder<DepYes>::N
+ let another = Holder<DepYes>::size()
+ 1
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
         false,
     );
 }

@@ -3211,12 +3211,15 @@ fn inherent_const_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_: crate::hir_def::Impl<'db>,
     args: &[TyId<'db>],
-) -> Result<PredicateListId<'db>, super::trait_resolution::PendingReason> {
+) -> (
+    PredicateListId<'db>,
+    Option<super::trait_resolution::PendingReason>,
+) {
     use super::trait_resolution::constraint::{collect_decl_constraints, decl_bounds_pending};
-    if let Some(reason) = decl_bounds_pending(db, impl_.into()) {
-        return Err(reason);
-    }
-    Ok(collect_decl_constraints(db, impl_.into()).instantiate(db, args))
+    (
+        collect_decl_constraints(db, impl_.into()).instantiate(db, args),
+        decl_bounds_pending(db, impl_.into()),
+    )
 }
 
 /// The declared type of an inherent const, instantiated for `receiver_ty`
@@ -3235,9 +3238,10 @@ pub(crate) fn instantiate_inherent_const_decl_ty<'db>(
     let impl_args = unify_inherent_impl_receiver(db, table, impl_, receiver_ty)?;
     let decl_ty = inherent_const_decl_ty(db, impl_, name)?;
     let decl_ty = super::binder::Binder::bind(impl_.into(), decl_ty).instantiate(db, &impl_args);
+    let (bounds, pending) = inherent_const_bounds(db, impl_, &impl_args);
     Some((
         table.instantiate_to_term(decl_ty),
-        inherent_const_bounds(db, impl_, &impl_args),
+        pending.map_or(Ok(bounds), Err),
     ))
 }
 
@@ -3298,16 +3302,16 @@ pub(crate) fn probe_inherent_const<'db>(
     let Some(args) = unify_inherent_impl_receiver(db, &mut table, impl_, receiver) else {
         return Ok(Choice::Absent);
     };
-    let bounds = inherent_const_bounds(db, impl_, &args).map_err(Stop::Wait)?;
-    Ok(
-        match super::trait_def::probe_impl_bounds::<true>(db, cx, &mut table, bounds)? {
-            Choice::Selected(result) => {
-                Choice::Selected(result.map(|()| args.fold_with(db, &mut table)))
-            }
-            Choice::Absent => Choice::Absent,
-            Choice::Ambiguous(()) => Choice::Ambiguous(()),
-        },
-    )
+    let (bounds, pending) = inherent_const_bounds(db, impl_, &args);
+    let result = super::trait_def::probe_impl_bounds::<true>(db, cx, &mut table, bounds)?;
+    Ok(match (result, pending) {
+        (Choice::Absent, _) => Choice::Absent,
+        (_, Some(reason)) => return Err(Stop::Wait(reason)),
+        (Choice::Selected(result), None) => {
+            Choice::Selected(result.map(|()| args.fold_with(db, &mut table)))
+        }
+        (Choice::Ambiguous(()), None) => Choice::Ambiguous(()),
+    })
 }
 
 fn inherent_cycle<'db>(
