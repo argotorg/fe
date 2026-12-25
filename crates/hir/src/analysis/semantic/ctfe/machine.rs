@@ -51,7 +51,7 @@ use crate::{
                 BodyOwner, EffectParamSite, LocalBinding, ParamSite, infer_body,
                 inference_met_lowering_cycle,
             },
-            ty_def::{ConstAbort, InvalidCause, TyBase, TyData, TyId},
+            ty_def::{CapabilityKind, ConstAbort, InvalidCause, TyBase, TyData, TyId},
             ty_error::first_invalid_ty_cause,
         },
     },
@@ -2234,6 +2234,22 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .extend_from_slice(&proof.witnesses[start..]);
         }
         frame.written_args = caller.and_then(|call| call.written_args);
+        // Snapshot mutable inputs before the callee can rebind its locals.
+        let mut mutable_roots = Vec::new();
+        if !frame.call_support.is_empty() {
+            for &local in &body.entry_locals {
+                if let CtfeSlot::Init(CtfeValue::Ref(input)) = &frame.locals[local.index()]
+                    && matches!(
+                        body.owner
+                            .normalized_ty(self.db, body.locals[local.index()].ty)
+                            .as_capability(self.db),
+                        Some((CapabilityKind::Mut, _))
+                    )
+                {
+                    mutable_roots.push((input.frame, input.root));
+                }
+            }
+        }
         self.frames.push(frame);
         let mut result = self
             .run_frame(frame_idx, caller.map(|call| call.frame))
@@ -2271,19 +2287,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     Ok(value)
                 }
             });
-        // A dispatched projection can select any part of the root. Carry
-        // that choice across returns and yields until a store actually
-        // happens. A reborrow cannot narrow the unknown alternatives.
+        // Dispatch may select any part of any mutable input. Defer the
+        // guards until a store, even across yields and reborrows.
         if let Ok(CtfeValue::Ref(reference)) = &mut result
             && !self.frames[frame_idx].call_support.is_empty()
         {
-            reference.alternatives.push(GuardedDestination {
-                frame: reference.frame,
-                root: reference.root,
-                components: Vec::new(),
-                exact: false,
-                inputs: self.frames[frame_idx].call_support.clone(),
-            });
+            mutable_roots.push((reference.frame, reference.root));
+            mutable_roots.sort_unstable();
+            mutable_roots.dedup();
+            for (frame, root) in mutable_roots {
+                reference.alternatives.push(GuardedDestination {
+                    frame,
+                    root,
+                    components: Vec::new(),
+                    exact: false,
+                    inputs: self.frames[frame_idx].call_support.clone(),
+                });
+            }
         }
         if let Err(EvalStop::Blocked(info)) = &mut result {
             let frame = &self.frames[frame_idx];
@@ -2461,7 +2481,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         join: usize,
         inputs: &Witnesses<'db>,
     ) {
-        use crate::analysis::ty::ty_def::{BorrowKind, CapabilityKind};
+        use crate::analysis::ty::ty_def::BorrowKind;
         let body = self.frames[frame_idx].body;
         let mut writes = Vec::new();
         let mut yields = Vec::new();
@@ -3424,9 +3444,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 let index_value = self.load_value(frame_idx, index, origin)?;
                 let index = self.index_from_value(index_value, origin)?;
-                if let Some(root) = self.frames[frame_idx].support.get(&base.value) {
-                    self.frames[frame_idx].result_support =
-                        root.projected(&[CtfePathElem::Index(index)]);
+                if start.is_some() {
+                    self.frames[frame_idx].result_support = self.projected_support(
+                        frame_idx,
+                        base.value,
+                        &[CtfePathElem::Index(index)],
+                    );
                 }
                 Ok(self
                     .project_value(&value, CtfePathElem::Index(index), origin)
@@ -3483,15 +3506,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
         };
         if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
-            let frame = &mut self.frames[frame_idx];
             if let Some((local, path)) = projection {
                 proof.witnesses.truncate(start);
-                if let Some(root) = frame.support.get(&local) {
-                    frame.result_support = root.projected(&path);
-                }
+                self.frames[frame_idx].result_support =
+                    self.projected_support(frame_idx, local, &path);
             } else if let Some(fields) = fields {
                 proof.witnesses.truncate(start);
-                frame.result_support.fields = fields;
+                self.frames[frame_idx].result_support.fields = fields;
             }
         }
         result
@@ -7953,6 +7974,36 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(value)
     }
 
+    fn projected_support(
+        &self,
+        frame: usize,
+        local: SLocalId,
+        path: &[CtfePathElem],
+    ) -> ValueSupport<'db> {
+        let frame = &self.frames[frame];
+        let support = frame.support.get(&local);
+        // Forwarding a capability copies only its address. Reading a
+        // component also depends on the corresponding referent component.
+        if !path.is_empty()
+            && let CtfeSlot::Init(CtfeValue::Ref(reference)) = &frame.locals[local.index()]
+        {
+            let mut result = self.frames[reference.frame]
+                .support
+                .get(&reference.root)
+                .map(|root| {
+                    let mut full_path = reference.path.clone();
+                    full_path.extend_from_slice(path);
+                    root.projected(&full_path)
+                })
+                .unwrap_or_default();
+            if let Some(address) = support {
+                result.extend(address.inputs.iter().copied());
+            }
+            return result;
+        }
+        support.map(|root| root.projected(path)).unwrap_or_default()
+    }
+
     fn load_value(
         &mut self,
         frame_idx: usize,
@@ -9136,6 +9187,65 @@ mod tests {
             Err(EvalStop::Failed(EvalFailure::Invariant { .. }))
         ));
         assert!(machine.frames.is_empty());
+    }
+
+    #[test]
+    fn borrowed_enum_projection_preserves_payload_support() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "borrowed_enum.fe".into(),
+            "trait Mark {}
+             impl Mark for bool {}
+             enum E { A(u256) }
+             const fn anchor(_ e: E, _ r: ref E) -> u256 { 1 }",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let witness = module.all_impl_traits(&db)[0];
+        let instance = SemanticInstance::new(
+            &db,
+            identity_semantic_instance_key(&db, BodyOwner::Func(module.all_funcs(&db)[0], None)),
+        );
+        let body = instance.body(&db);
+        let root = body.entry_locals[0];
+        let borrow = body.entry_locals[1];
+        let ty = instance.normalized_result_ty(&db);
+        let mut locals = vec![CtfeSlot::Uninit; body.locals.len()];
+        locals[root.index()] = CtfeSlot::Init(CtfeValue::Value(CtfeConstValue::enum_(
+            body.locals[root.index()].ty,
+            VariantIndex(0),
+            vec![CtfeConstValue::int(&db, ty, BigInt::from(1))],
+        )));
+        locals[borrow.index()] = CtfeSlot::Init(CtfeValue::Ref(CtfeRef {
+            frame: 0,
+            root,
+            path: Vec::new(),
+            indices: Vec::new(),
+            alternatives: Vec::new(),
+        }));
+        let mut frame = CtfeFrame::new(body, locals);
+        frame
+            .support
+            .entry(root)
+            .or_default()
+            .component_mut(0)
+            .extend([witness]);
+        let mut machine = CtfeMachine::new(&db, CtfeConfig::default());
+        machine.term_support = Some(Default::default());
+        machine.frames.push(frame);
+        machine
+            .eval_expr(
+                0,
+                ty,
+                SExpr::ExtractEnumField {
+                    value: SOperand::synthetic(borrow),
+                    variant: VariantIndex(0),
+                    field: FieldIndex(0),
+                },
+                SemOrigin::Synthetic,
+            )
+            .expect("read payload");
+        assert_eq!(machine.frames[0].result_support.inputs, vec![witness]);
     }
 
     #[test]

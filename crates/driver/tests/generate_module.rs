@@ -7580,16 +7580,21 @@ impl Outer for [u8; length()] {{}}"
         "",
         "[u8; 1]",
     );
-    for (value, expected) in [
-        ("if Holder<DepYes>::N == 1 { E::A(1) } else { E::B }", true),
-        ("E::A(Holder<DepYes>::N)", false),
+    for (value, pattern, expected) in [
+        (
+            "if Holder<DepYes>::N == 1 { E::A(1) } else { E::B }",
+            "_",
+            true,
+        ),
+        ("E::A(Holder<DepYes>::N)", "_", false),
+        ("E::A(Holder<DepYes>::N)", "1", true),
     ] {
         check_witness_dependency(
             &format!(
                 "{EXTENT_IMPL}
 pub enum E {{ A(usize), B }}
 const fn inspect(_ x: ref E) -> usize {{
- match x {{ E::A(_) => 1, E::B => 2 }}
+ match x {{ E::A({pattern}) => 1, _ => 2 }}
 }}
 const fn length() -> usize {{
  let e = {value}
@@ -7616,6 +7621,22 @@ const fn length() -> usize {
  let slot = mut Holder<DepYes>::pick(mut pair)
  slot = 2
  pair.1
+}
+impl Outer for [u8; length()] {}",
+        "",
+        "[u8; 1]",
+    );
+    check_witness(
+        "pub trait Project { const fn pick(_ x: mut usize, _ y: mut usize) -> mut usize }
+impl<T: Mark> Project for Holder<T> {
+ const fn pick(_ x: mut usize, _ y: mut usize) -> mut usize { mut x }
+}
+const fn length() -> usize {
+ var x: usize = 1
+ var y: usize = 1
+ let slot = mut Holder<DepYes>::pick(mut x, mut y)
+ slot = 2
+ y
 }
 impl Outer for [u8; length()] {}",
         "",
