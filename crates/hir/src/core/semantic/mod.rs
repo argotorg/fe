@@ -4906,6 +4906,7 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         self_ty: TyId<'db>,
         assumptions: PredicateListId<'db>,
+        args: &[TyId<'db>],
     ) -> crate::analysis::probe::Support<'db> {
         use crate::analysis::ty::{
             trait_lower::lower_trait_ref_with_minter, ty_lower::with_const_body_support,
@@ -4926,6 +4927,15 @@ impl<'db> ImplTrait<'db> {
                 );
             }
         });
+        let mut support = Binder::bind(self.into(), support).instantiate(db, args);
+        support.append(
+            crate::analysis::ty::trait_resolution::constraint::owner_declaration_support(
+                db,
+                self.into(),
+                assumptions,
+                args,
+            ),
+        );
         support
     }
 

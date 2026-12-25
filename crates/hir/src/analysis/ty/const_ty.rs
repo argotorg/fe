@@ -253,6 +253,33 @@ impl<'db> LoweringContext<'db> {
         if self.records_support() {
             use crate::analysis::probe::{Demand, Lowered, Witnessed};
             let mut residual = Vec::new();
+            let application = match resolution {
+                PathRes::TyAlias(alias, ty, args) if !ty.has_invalid(db) => {
+                    Some((alias.alias.into(), args.as_deref().unwrap_or_default()))
+                }
+                PathRes::Ty(ty) if !ty.has_invalid(db) => {
+                    let (base, args) = ty.decompose_ty_app(db);
+                    match base.data(db) {
+                        TyData::TyBase(TyBase::Adt(adt)) => {
+                            Some((adt.as_generic_param_owner(db), args))
+                        }
+                        _ => None,
+                    }
+                }
+                PathRes::Trait(inst) => Some((inst.def(db).into(), inst.args(db).as_slice())),
+                _ => None,
+            };
+            if let Some((owner, args)) = application
+                && args.len() == collect_generic_params(db, owner).params(db).len()
+            {
+                let support = super::trait_resolution::constraint::owner_declaration_support(
+                    db,
+                    owner,
+                    collect_constraints(db, owner).instantiate_identity(),
+                    args,
+                );
+                self.support.borrow_mut().append(support);
+            }
             let bounds = match resolution {
                 PathRes::TyAlias(alias, ty, args) if !ty.has_invalid(db) => {
                     let args = args.as_deref().unwrap_or_default();
@@ -3380,6 +3407,15 @@ pub(crate) fn inherent_receiver_proof<'db>(
         super::normalize::normalize_reflection_input(db, raw, item.scope(), assumptions)
             .into_parts()
             .1;
+    proof.record_support(
+        db,
+        super::trait_resolution::constraint::owner_declaration_support(
+            db,
+            item.into(),
+            assumptions,
+            &args[..count],
+        ),
+    );
     proof.record_support(db, item.receiver_support(db, assumptions, &args[..count]));
     proof
 }

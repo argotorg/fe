@@ -1234,9 +1234,8 @@ fn lower_const_ty_ty<'db>(
     let Some(path) = path.to_opt() else {
         return TyId::invalid(db, InvalidCause::ParseError);
     };
-    if !path.generic_args(db).is_empty(db) {
-        return TyId::invalid(db, InvalidCause::InvalidConstParamTy);
-    }
+    // Validate the normalized type. A generic path can be an alias for a
+    // scalar, and an associated type can normalize to a unit-only enum.
     let ty = normalize_ty(
         db,
         lower_path_impl(

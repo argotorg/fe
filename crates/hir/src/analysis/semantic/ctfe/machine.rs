@@ -774,6 +774,14 @@ fn signature_support<'db>(
 
         let assumptions = func.assumptions(db);
         let args = key.subst(db).generic_args(db);
+        support.append(
+            crate::analysis::ty::trait_resolution::constraint::owner_declaration_support(
+                db,
+                func.into(),
+                assumptions,
+                args,
+            ),
+        );
         let params = func
             .params(db)
             .filter_map(|param| param.hir(db)?.ty.to_opt());

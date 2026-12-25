@@ -367,6 +367,72 @@ pub(crate) fn candidate_bounds_pending<'db>(
     candidate_decl_constraint_pairs(db, owner).pending
 }
 
+// Replay only at a reached application or selected header. Predicate collection
+// alone loses dependencies when an alias expands to a simpler type.
+pub(crate) fn owner_declaration_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    assumptions: PredicateListId<'db>,
+    args: &[TyId<'db>],
+) -> crate::analysis::probe::Support<'db> {
+    let template = written_declaration_support(db, owner, assumptions);
+    if template.is_empty() {
+        return Default::default();
+    }
+    Binder::bind(owner, template.clone()).instantiate(db, args)
+}
+
+#[salsa::tracked(returns(ref), cycle_initial=written_support_initial)]
+fn written_declaration_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    assumptions: PredicateListId<'db>,
+) -> crate::analysis::probe::Support<'db> {
+    let parent = match owner {
+        GenericParamOwner::Func(f) if f.is_associated_func(db) => owner.parent(db),
+        _ => None,
+    };
+    let initial = parent
+        .map(|p| decl_bounds(db, p).pairs.as_slice())
+        .unwrap_or_default();
+    let (_, mut support) = crate::analysis::ty::ty_lower::with_const_body_support(
+        db,
+        owner.scope(),
+        assumptions,
+        |cx| {
+            collect_decl_constraint_pairs_impl(db, owner, initial, cx);
+            for view in owner.params(db) {
+                if let GenericParam::Const(param) = view.param
+                    && let Some(hir) = param.ty.to_opt()
+                {
+                    lower_hir_ty_with_minter(db, hir, owner.scope(), assumptions, cx);
+                }
+            }
+        },
+    );
+    // Associated functions inherit the parent's parameters as a leading prefix.
+    if let Some(parent) = parent {
+        let params = collect_generic_params(db, owner).params(db);
+        let count = collect_generic_params(db, parent).params(db).len();
+        support.append(owner_declaration_support(
+            db,
+            parent,
+            collect_constraints(db, parent).instantiate_identity(),
+            &params[..count],
+        ));
+    }
+    support
+}
+
+fn written_support_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: GenericParamOwner<'db>,
+    _: PredicateListId<'db>,
+) -> crate::analysis::probe::Support<'db> {
+    Default::default()
+}
+
 fn collect_decl_constraint_pairs_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
@@ -816,10 +882,10 @@ fn try_resolve_type_bound<'db>(
     let ty = match deferred.bound_ty {
         Either::Left(hir_ty) => {
             let ty = match lowering_cx.const_bodies() {
-                ConstBodyLowering::Eager => lower_hir_ty(db, hir_ty, deferred.scope, assumptions),
-                ConstBodyLowering::Deferred => {
-                    lower_hir_ty_with_minter(db, hir_ty, deferred.scope, assumptions, lowering_cx)
+                ConstBodyLowering::Eager if !lowering_cx.records_support() => {
+                    lower_hir_ty(db, hir_ty, deferred.scope, assumptions)
                 }
+                _ => lower_hir_ty_with_minter(db, hir_ty, deferred.scope, assumptions, lowering_cx),
             };
             if ty.has_invalid(db) {
                 if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, ty) {
@@ -836,7 +902,7 @@ fn try_resolve_type_bound<'db>(
     };
 
     match lowering_cx.const_bodies() {
-        ConstBodyLowering::Eager => lower_trait_ref(
+        ConstBodyLowering::Eager if !lowering_cx.records_support() => lower_trait_ref(
             db,
             ty,
             deferred.trait_ref,
@@ -844,7 +910,7 @@ fn try_resolve_type_bound<'db>(
             assumptions,
             None,
         ),
-        ConstBodyLowering::Deferred => lower_trait_ref_with_minter(
+        _ => lower_trait_ref_with_minter(
             db,
             ty,
             deferred.trait_ref,

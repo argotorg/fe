@@ -468,8 +468,8 @@ impl<'db> ProofEvidence<'db> {
         let instance = super::trait_def::instantiate_selected_impl(db, selected, goal);
         let args = instance.map_or_else(|| selected.params(db).as_slice(), |i| i.impl_args(db));
         let assumptions = crate::core::semantic::constraints_for(db, item.into());
-        let support = item.header_support(db, header.inst.self_ty(db), assumptions);
-        self.record_support(db, Binder::bind(item.into(), support).instantiate(db, args));
+        let support = item.header_support(db, header.inst.self_ty(db), assumptions, args);
+        self.record_support(db, support);
         let mut normalise = |ty| {
             let (_, proof) = super::normalize::normalize_reflection_input(
                 db,

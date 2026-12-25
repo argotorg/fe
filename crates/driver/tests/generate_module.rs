@@ -8015,6 +8015,39 @@ impl Outer for DepYes {}";
 }
 
 #[test]
+fn reflection_selected_impl_where_support() {
+    let extra = "type Gate<T: Mark> = bool
+struct Local {}
+impl Outer for Local where Gate<DepYes>: Outer {}";
+    check_witness(extra, "", "Local");
+    check_witness_dependency(extra, "", "bool", false);
+    check_witness(
+        "type Gate<T: Mark> = bool\nconst fn extent() -> usize where Gate<DepYes>: Outer { 1 }\nimpl Outer for [u8; 1] {}",
+        "",
+        "[u8; extent()]",
+    );
+}
+
+#[test]
+fn reflection_supplied_const_declaration_support() {
+    let extra = "type Size<T: Mark> = usize
+const fn f<const N: Size<DepYes>>() -> usize { N }
+struct Wrap<const N: Size<DepYes>> {}
+impl Outer for [u8; 1] {}
+impl Outer for Wrap<1> {}";
+    check_witness(extra, "", "[u8; f<1>()]");
+    check_witness(extra, "", "Wrap<1>");
+    check_witness(extra, "let w: Wrap<1> = Wrap {}", "bool");
+    check_witness_dependency(
+        extra,
+        "if false { let w: Wrap<1> = Wrap {} }",
+        "bool",
+        false,
+    );
+    check_witness_dependency(extra, "if false { let n = f<1>() }", "bool", false);
+}
+
+#[test]
 fn reflection_const_default_support() {
     let extra = format!(
         "{EXTENT_IMPL}
