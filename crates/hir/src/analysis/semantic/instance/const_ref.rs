@@ -1097,12 +1097,14 @@ fn semantic_callee_key_with_assumptions<'db>(
     // Keep the argument computations on the call site, outside the canonical key.
     let mut written_args = subst_args.clone();
     let offset = CallableDef::Func(body_func).offset_to_explicit_params_position(db);
-    for &(index, operand) in &callable.const_operands {
-        if let Some(slot) = written_args.get_mut(offset + index)
-            && let TyData::ConstTy(term) = operand.data(db)
-            && let TyData::ConstTy(checked) = slot.data(db)
-        {
-            *slot = TyId::const_ty(db, term.swap_ty(db, checked.ty(db)));
+    for &(index, operand) in &callable.explicit_operands {
+        if let Some(slot) = written_args.get_mut(offset + index) {
+            *slot = match (operand.data(db), slot.data(db)) {
+                (TyData::ConstTy(term), TyData::ConstTy(checked)) => {
+                    TyId::const_ty(db, term.swap_ty(db, checked.ty(db)))
+                }
+                _ => operand,
+            };
         }
     }
     let written_args = GenericSubst::for_owner(db, body_func.into(), written_args);

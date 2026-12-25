@@ -21,13 +21,18 @@ pub struct BindingRef<'db> {
 pub struct ValidatedPat<'db> {
     // Match-analysis type only. This intentionally stays separate from the final
     // binding type and from the carrier/source type used during semantic lowering.
+    pub(crate) support: Vec<crate::hir_def::ImplTrait<'db>>,
     match_ty: TyId<'db>,
     kind: ValidatedPatKind<'db>,
 }
 
 impl<'db> ValidatedPat<'db> {
     pub fn new(match_ty: TyId<'db>, kind: ValidatedPatKind<'db>) -> Self {
-        Self { match_ty, kind }
+        Self {
+            match_ty,
+            kind,
+            support: Vec::new(),
+        }
     }
 
     pub fn match_ty(&self) -> TyId<'db> {

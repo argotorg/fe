@@ -5795,7 +5795,7 @@ impl<'db> TyChecker<'db> {
                     self.env
                         .register_value_path_ref(expr, ValuePathRef::FunctionItem);
                     let ty = callable.ty(self.db);
-                    if is_call_callee && !callable.const_operands.is_empty() {
+                    if is_call_callee && !callable.explicit_operands.is_empty() {
                         self.env.register_callable(expr, callable);
                     }
                     ExprProp::new(ty, true)
@@ -6480,7 +6480,12 @@ impl<'db> TyChecker<'db> {
                     );
                     super::TypeConstructArg::Local(binding)
                 } else {
-                    let len_ty = ConstTyId::from_body(self.db, len_body, Some(usize_ty), None);
+                    // Keep a formal length as the parameter itself. Wrapping
+                    // it in an anonymous body hides the operand at specialization.
+                    let len_ty = crate::analysis::ty::ty_lower::lower_const_body_path(
+                        self.db, len_body, self.env.scope(), self.env.assumptions(), &self.operand_lowering_context()
+                    ).filter(|term| matches!(term.data(self.db), crate::analysis::ty::const_ty::ConstTyData::TyParam(_, ty) if *ty == usize_ty))
+                    .unwrap_or_else(|| ConstTyId::from_body(self.db, len_body, Some(usize_ty), None));
                     super::TypeConstructArg::Static(TyId::const_ty(self.db, len_ty))
                 }
             } else {

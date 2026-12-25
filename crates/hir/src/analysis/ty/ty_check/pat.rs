@@ -242,8 +242,17 @@ impl<'db> TyChecker<'db> {
         &mut self,
         ty: TyId<'db>,
         lit: LitKind<'db>,
+        support: Vec<crate::hir_def::ImplTrait<'db>>,
     ) -> PatternAnalysisStatus {
-        self.ready_constructor(ty, ConstructorKind::Literal(lit, ty), Vec::new())
+        let mut node = ValidatedPat::new(
+            ty,
+            ValidatedPatKind::Constructor {
+                ctor: ConstructorKind::Literal(lit, ty),
+                fields: Vec::new(),
+            },
+        );
+        node.support = support;
+        PatternAnalysisStatus::Ready(self.env.alloc_validated_pat(node))
     }
 
     /// The analysis of `pat`, which names the constant `cref` of type `ty`: a
@@ -260,8 +269,10 @@ impl<'db> TyChecker<'db> {
             .as_capability(self.db)
             .map_or(expected, |(_, inner)| inner);
         let primary: DynLazySpan<'db> = pat.span(self.body()).into();
+        let mut support = Vec::new();
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
+                support.extend(cref.support(self.db));
                 let owner = cref.instance(self.db).owner(self.db);
                 (owner, eval_const_ref(self.db, cref))
             }) {
@@ -341,7 +352,7 @@ impl<'db> TyChecker<'db> {
                 return PatternAnalysisStatus::Invalid;
             }
         };
-        self.literal_constructor_status(expected, lit)
+        self.literal_constructor_status(expected, lit, support)
     }
 
     fn consume_rest_pat(&mut self, pat: PatId, ty: TyId<'db>) {
@@ -396,7 +407,7 @@ impl<'db> TyChecker<'db> {
                     }
                     lit => lit,
                 };
-                let analysis = self.literal_constructor_status(expected, ctor);
+                let analysis = self.literal_constructor_status(expected, ctor, Vec::new());
                 self.finish_pat_check(pat, expected, lit_ty, analysis)
             }
             Partial::Absent => self.finish_pat_check(
@@ -705,7 +716,7 @@ impl<'db> TyChecker<'db> {
                             inst,
                             name,
                         ),
-                        evidence: None,
+                        evidence: crate::analysis::ty::evidence::prove(self.db, cx, inst),
                         bound_evidence: None,
                     };
                     (ty, self.const_pattern_status(pat, cref, ty, expected))

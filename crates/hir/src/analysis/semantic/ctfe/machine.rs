@@ -854,7 +854,47 @@ fn control_joins(body: &SemanticBody<'_>) -> Vec<Option<usize>> {
 struct CallInputs<'a, 'db> {
     frame: usize,
     operands: &'a [SOperand],
+    proof_start: Option<usize>,
     written_args: Option<GenericSubst<'db>>,
+}
+
+/// Map template occurrences through the declaration's parameter domain.
+/// A nested type can also mention parameters belonging to other owners.
+struct InputParams<'db> {
+    db: &'db dyn HirAnalysisDb,
+    domain: crate::analysis::ty::ty_lower::ParamDomainId<'db>,
+    indices: Vec<usize>,
+}
+
+impl<'db> InputParams<'db> {
+    fn new(db: &'db dyn HirAnalysisDb, args: GenericSubst<'db>) -> Self {
+        let domain = args
+            .mapping(db)
+            .as_ref()
+            .expect("function arguments have a domain")
+            .domain();
+        Self {
+            db,
+            domain,
+            indices: Vec::new(),
+        }
+    }
+}
+
+impl<'db> crate::analysis::ty::visitor::TyVisitor<'db> for InputParams<'db> {
+    fn db(&self) -> &'db dyn HirAnalysisDb {
+        self.db
+    }
+
+    fn visit_ty(&mut self, ty: TyId<'db>) {
+        if let Some(key) = self.domain.schema(self.db).original_key(self.db, ty)
+            && let Some(index) = self.domain.position_for(self.db, key)
+            && !self.indices.contains(&index)
+        {
+            self.indices.push(index);
+        }
+        crate::analysis::ty::visitor::walk_ty(self, ty);
+    }
 }
 
 struct CtfeFrame<'db, 'body> {
@@ -862,7 +902,9 @@ struct CtfeFrame<'db, 'body> {
     locals: Vec<CtfeSlot<'db>>,
     support: FxHashMap<SLocalId, ValueSupport<'db>>,
     written_args: Option<GenericSubst<'db>>,
-    const_inputs: FxHashMap<usize, Witnesses<'db>>,
+    caller: Option<usize>,
+    call_support: Witnesses<'db>,
+    generic_inputs: FxHashMap<usize, Witnesses<'db>>,
     joins: Option<Vec<Option<usize>>>,
     control: FxHashMap<usize, ValueSupport<'db>>,
     // Structured result of a copy, construction or projection.
@@ -888,7 +930,9 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
             locals,
             support: FxHashMap::default(),
             written_args: None,
-            const_inputs: FxHashMap::default(),
+            caller: None,
+            call_support: Vec::new(),
+            generic_inputs: FxHashMap::default(),
             joins: None,
             control: FxHashMap::default(),
             result_support: ValueSupport::default(),
@@ -1852,6 +1896,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Some(CallInputs {
                     frame: caller,
                     operands: &[],
+                    proof_start: None,
                     written_args: None,
                 }),
                 origin,
@@ -2141,6 +2186,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let frame_idx = self.frames.len();
         let mut frame = CtfeFrame::new(body, locals).with_call_origin(origin);
         frame.support = support;
+        frame.caller = caller.map(|call| call.frame);
+        if let Some(start) = caller.and_then(|call| call.proof_start)
+            && let Some(proof) = &self.term_support
+        {
+            frame
+                .call_support
+                .extend_from_slice(&proof.witnesses[start..]);
+        }
         frame.written_args = caller.and_then(|call| call.written_args);
         self.frames.push(frame);
         let mut result = self
@@ -2349,43 +2402,118 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     // A skipped write selects the old value. Mark the incoming definitions
     // before taking the edge. Executed assignments replace them as usual.
     fn guard_skipped_writes(
-        frame: &mut CtfeFrame<'db, 'body>,
+        &mut self,
+        frame_idx: usize,
         branch: usize,
         join: usize,
         inputs: &Witnesses<'db>,
     ) {
-        let mut pending = frame.body.blocks[branch].terminator.kind.successors();
+        use crate::analysis::ty::ty_def::{BorrowKind, CapabilityKind};
+        let body = self.frames[frame_idx].body;
+        let mut writes = Vec::new();
+        let mut mutable_args = Vec::new();
+        let mut definitions = FxHashMap::default();
+        let mut pending = body.blocks[branch].terminator.kind.successors();
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(next) = pending.pop() {
             let block_idx = next.index();
             if block_idx == join || block_idx == branch || !seen.insert(block_idx) {
                 continue;
             }
-            let block = &frame.body.blocks[block_idx];
+            let block = &body.blocks[block_idx];
             pending.extend(block.terminator.kind.successors());
             for stmt in &block.stmts {
-                let (local, path) = match &stmt.kind {
-                    SStmtKind::Assign { dst, .. } => (*dst, None),
-                    SStmtKind::Store { dst, .. } => (dst.local, Some(&dst.path)),
-                    _ => continue,
-                };
-                if !matches!(frame.locals[local.index()], CtfeSlot::Init(_)) {
-                    continue;
-                }
-                let mut support = frame.support.entry(local).or_default();
-                if let Some(path) = path {
-                    for step in path.iter() {
-                        let component = match step {
-                            Projection::Field(i)
-                            | Projection::VariantField { field_idx: i, .. }
-                            | Projection::Index(IndexSource::Constant(i)) => *i,
-                            _ => break,
-                        };
-                        support = support.component_mut(component);
+                match &stmt.kind {
+                    SStmtKind::Assign { dst, expr } => {
+                        if matches!(
+                            self.frames[frame_idx].locals[dst.index()],
+                            CtfeSlot::Init(_)
+                        ) {
+                            self.frames[frame_idx]
+                                .support
+                                .entry(*dst)
+                                .or_default()
+                                .extend(inputs.iter().copied());
+                        }
+                        definitions.entry(*dst).or_insert_with(Vec::new).push(expr);
+                        if let SExpr::Call {
+                            args, effect_args, ..
+                        } = expr
+                        {
+                            writes.extend(
+                                effect_args
+                                    .iter()
+                                    .filter(|arg| arg.required_mut)
+                                    .map(|arg| arg.place.clone()),
+                            );
+                            mutable_args.extend(
+                                args.iter()
+                                    .filter(|arg| {
+                                        matches!(
+                                            body.locals[arg.value.index()]
+                                                .ty
+                                                .as_capability(self.db),
+                                            Some((CapabilityKind::Mut, _))
+                                        )
+                                    })
+                                    .map(|arg| arg.value),
+                            );
+                        }
                     }
+                    SStmtKind::Store { dst, .. } => writes.push(dst.clone()),
+                    _ => {}
                 }
-                support.extend(inputs.iter().copied());
             }
+        }
+        // A skipped borrow has no runtime slot. Follow its definitions back
+        // to the place passed to the call, including forwarded references.
+        let mut visited = rustc_hash::FxHashSet::default();
+        while let Some(local) = mutable_args.pop() {
+            if !visited.insert(local) {
+                continue;
+            }
+            writes.push(SPlace::new(local));
+            for &expr in definitions.get(&local).into_iter().flatten() {
+                match expr {
+                    SExpr::Borrow {
+                        place,
+                        kind: BorrowKind::Mut,
+                        ..
+                    } => writes.push(place.clone()),
+                    SExpr::UseValue(op) | SExpr::Forward(op) => mutable_args.push(op.value),
+                    _ => {}
+                }
+            }
+        }
+        for place in writes {
+            let mut support = match &self.frames[frame_idx].locals[place.local.index()] {
+                CtfeSlot::Uninit => continue,
+                CtfeSlot::Init(CtfeValue::Value(_)) => self.frames[frame_idx]
+                    .support
+                    .entry(place.local)
+                    .or_default(),
+                CtfeSlot::Init(CtfeValue::Ref(reference)) => {
+                    let reference = reference.clone();
+                    let mut root = self.frames[reference.frame]
+                        .support
+                        .entry(reference.root)
+                        .or_default();
+                    for step in &reference.path {
+                        root = root.component_mut(step.component());
+                    }
+                    root
+                }
+            };
+            for step in place.path.iter() {
+                let component = match step {
+                    Projection::Field(i)
+                    | Projection::VariantField { field_idx: i, .. }
+                    | Projection::Index(IndexSource::Constant(i)) => *i,
+                    _ => break,
+                };
+                support = support.component_mut(component);
+            }
+            support.extend(inputs.iter().copied());
         }
     }
 
@@ -2408,6 +2536,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
             let start = self.term_support.as_ref().map(|p| p.witnesses.len());
+            if let Some(proof) = &mut self.term_support {
+                proof.witnesses.extend(&block.terminator.pattern_support);
+            }
             match &block.terminator.kind {
                 STerminatorKind::Goto(bb) => self.frames[frame_idx].current = bb.index(),
                 STerminatorKind::Branch {
@@ -2508,8 +2639,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let join = frame.joins.get_or_insert_with(|| control_joins(body))[current]
                     .unwrap_or(body.blocks.len());
                 let inputs = proof.witnesses.split_off(start);
-                Self::guard_skipped_writes(frame, current, join, &inputs);
-                frame.control.entry(join).or_default().extend(inputs);
+                self.guard_skipped_writes(frame_idx, current, join, &inputs);
+                self.frames[frame_idx]
+                    .control
+                    .entry(join)
+                    .or_default()
+                    .extend(inputs);
             }
         }
     }
@@ -2558,6 +2693,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .cloned()
                         .unwrap_or_default();
                     self.finish_support(frame_idx, &mut result, start);
+                    // A store through a reference crosses every intervening
+                    // call boundary, even when its return value is discarded.
+                    let mut current = frame_idx;
+                    while current != place.frame {
+                        let frame = &self.frames[current];
+                        result.extend(frame.call_support.iter().copied());
+                        let Some(parent) = frame.caller else { break };
+                        current = parent;
+                        for guard in self.frames[current].control.values() {
+                            result.extend(guard.inputs.iter().copied());
+                        }
+                    }
                     // The address determines which old element survives. Keep
                     // that proof independent of the value copied into the slot.
                     let mut indices = Vec::new();
@@ -2681,12 +2828,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 {
                     self.admit_extern_call(func, mode, origin)?;
                     self.admit_instance_effects(instance.key(self.db), origin)?;
-                    if let (Some(start), Some(proof)) = (start, &self.term_support)
+                    if let Some(start) = start
                         && matches!(
                             ctfe_extern_intrinsic_kind(self.db, func),
                             Some(CtfeExternIntrinsic::Reflect(_))
                         )
                     {
+                        // Unlike a body, the intrinsic consumes its generic
+                        // operands directly, including the predicate family.
+                        let owner = self.frames[frame_idx].body.template_owner;
+                        self.record_forwarded_inputs(frame_idx, origin, None)?;
+                        for &arg in callee.written_args.generic_args(self.db) {
+                            self.normalize_type_operand(
+                                arg,
+                                owner.scope(),
+                                self.active_assumptions(),
+                                origin,
+                            )?;
+                        }
+                        let proof = self.term_support.as_ref().expect("tracing reflection");
                         self.selected.extend(&proof.witnesses[start..]);
                     }
                     let value_args = self.value_args(args, origin)?;
@@ -2723,6 +2883,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     Some(CallInputs {
                         frame: frame_idx,
                         operands: &operands,
+                        proof_start: start,
                         written_args: Some(callee.written_args),
                     }),
                     origin,
@@ -2776,6 +2937,94 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    /// Follow the written argument back to the caller's formals. An
+    /// intrinsic consumes all its explicit arguments in a single step.
+    fn record_forwarded_inputs(
+        &mut self,
+        caller: usize,
+        site: SemOrigin<'db>,
+        explicit: Option<usize>,
+    ) -> EvalResult<'db, ()> {
+        use crate::analysis::ty::visitor::TyVisitor;
+        let frame = &self.frames[caller];
+        if let Some(args) = frame.written_args
+            && let SemOrigin::Expr(id) = site
+            && let Some(call) = infer_body(self.db, frame.body.template_owner)
+                .1
+                .callable_expr(id)
+        {
+            let mut params = InputParams::new(self.db, args);
+            for &(index, ty) in &call.explicit_operands {
+                if explicit.is_none_or(|i| i == index) {
+                    params.visit_ty(ty);
+                }
+            }
+            for index in params.indices {
+                self.record_generic_input(caller, index, site)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Cache proofs per invocation and formal. Two equal canonical operands
+    // may have entirely different proofs, including in the same call.
+    fn record_generic_input(
+        &mut self,
+        frame: usize,
+        index: usize,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        let Some(proof) = &mut self.term_support else {
+            return Ok(());
+        };
+        let current = &self.frames[frame];
+        if let Some(inputs) = current.generic_inputs.get(&index) {
+            proof.witnesses.extend(inputs);
+            return Ok(());
+        }
+        let Some(caller) = current.caller else {
+            return Ok(());
+        };
+        let Some(&arg) = current
+            .written_args
+            .and_then(|args| args.generic_args(self.db).get(index))
+        else {
+            return Ok(());
+        };
+        let start = proof.witnesses.len();
+        let owner = current.body.template_owner;
+        let caller_owner = self.frames[caller].body.template_owner;
+        let key = current.body.owner.key(self.db);
+        if let BodyOwner::Func(func, _) = owner
+            && let Some(site) = current.call_origin
+            && let Some(explicit) = index.checked_sub(
+                crate::hir_def::CallableDef::Func(func).offset_to_explicit_params_position(self.db),
+            )
+        {
+            self.record_forwarded_inputs(caller, site, Some(explicit))?;
+        }
+        if arg != key.subst(self.db).generic_args(self.db)[index] {
+            if let TyData::ConstTy(term) = arg.data(self.db) {
+                self.force_term(*term, ConstDemandKind::Value, origin)?;
+            } else {
+                self.normalize_type_operand(
+                    arg,
+                    caller_owner.scope(),
+                    self.active_assumptions(),
+                    origin,
+                )?;
+            }
+        }
+        let inputs = self
+            .term_support
+            .as_ref()
+            .expect("tracing generic input")
+            .witnesses[start..]
+            .to_vec();
+        self.frames[frame].generic_inputs.insert(index, inputs);
+        Ok(())
+    }
+
     fn eval_value_expr(
         &mut self,
         frame_idx: usize,
@@ -2785,51 +3034,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> EvalResult<'db, CtfeValue<'db>> {
         self.bump(origin)?;
         let start = self.term_support.as_ref().map(|p| p.witnesses.len());
-        // Reification may already have replaced a formal by its scalar value.
-        // Follow the template identity, never equality of canonical values.
-        if let Some(start) = start
-            && matches!(expr, SExpr::Const(_))
+        // Scalar reification and Type construction both erase formal identity.
+        // Read the original operands before consulting the frame substitution.
+        if start.is_some()
             && let Some(args) = self.frames[frame_idx].written_args
+            && matches!(expr, SExpr::Const(_) | SExpr::ConstructType { .. })
             && let SemOrigin::Expr(id) = origin
-            && let Some(crate::analysis::ty::ty_check::ValuePathRef::TypeConst(ty)) = infer_body(
-                self.db,
-                self.frames[frame_idx]
-                    .body
-                    .owner
-                    .key(self.db)
-                    .owner(self.db),
-            )
-            .1
-            .value_path_ref(id)
-            && let TyData::ConstTy(formal) = ty.data(self.db)
-            && let ConstTyData::TyParam(param, _) = formal.data(self.db)
-            && let Some(&arg) = args.generic_args(self.db).get(param.idx)
-            && let TyData::ConstTy(term) = arg.data(self.db)
-            && arg
-                != self.frames[frame_idx]
-                    .body
-                    .owner
-                    .key(self.db)
-                    .subst(self.db)
-                    .generic_args(self.db)[param.idx]
         {
-            if let Some(inputs) = self.frames[frame_idx].const_inputs.get(&param.idx) {
-                self.term_support
-                    .as_mut()
-                    .expect("tracing constant")
-                    .witnesses
-                    .extend(inputs);
-            } else {
-                self.force_term(*term, ConstDemandKind::Value, origin)?;
-                let inputs = self
-                    .term_support
-                    .as_ref()
-                    .expect("tracing constant")
-                    .witnesses[start..]
-                    .to_vec();
-                self.frames[frame_idx]
-                    .const_inputs
-                    .insert(param.idx, inputs);
+            use crate::analysis::ty::visitor::TyVisitable;
+            let typed = &infer_body(self.db, self.frames[frame_idx].body.template_owner).1;
+            let mut params = InputParams::new(self.db, args);
+            if let Some(path) = typed.value_path_ref(id) {
+                path.visit_with(&mut params);
+            }
+            if let Some(op) = typed.type_construct_lowering(id) {
+                op.visit_with(&mut params);
+            }
+            for index in params.indices {
+                self.record_generic_input(frame_idx, index, origin)?;
             }
         }
         let mut projection = None;

@@ -929,6 +929,9 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     default,
                 },
             );
+            if let Some(term) = &mut self.blocks[self.current.index()].terminator {
+                term.pattern_support = switch.support.clone().into_boxed_slice();
+            }
         } else {
             let mut dispatch_bb = self.current;
             for (idx, (case, case_tree, case_bb)) in case_blocks.iter().enumerate() {
@@ -981,6 +984,9 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                                 else_bb: next_bb,
                             },
                         );
+                        if let Some(term) = &mut self.blocks[self.current.index()].terminator {
+                            term.pattern_support = switch.support.clone().into_boxed_slice();
+                        }
                         dispatch_bb = next_bb;
                     }
                 }

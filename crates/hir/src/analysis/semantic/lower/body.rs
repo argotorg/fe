@@ -139,6 +139,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
             blocks: vec![SBlock {
                 stmts: Vec::new(),
                 terminator: STerminator {
+                    pattern_support: Box::default(),
                     origin: SemOrigin::Body(template_owner),
                     kind: STerminatorKind::Return(None),
                 },
@@ -418,6 +419,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             .map(|block| SBlock {
                 stmts: block.stmts,
                 terminator: block.terminator.unwrap_or(STerminator {
+                    pattern_support: Box::default(),
                     origin: SemOrigin::Body(self.template_owner),
                     kind: STerminatorKind::Return(None),
                 }),
@@ -690,7 +692,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 let position = self.blocks[block.index()].stmts.len();
                 self.hold_scopes(self.drop_scopes.len(), block, position);
             }
-            self.blocks[block.index()].terminator = Some(STerminator { origin, kind });
+            self.blocks[block.index()].terminator = Some(STerminator {
+                pattern_support: Box::default(),
+                origin,
+                kind,
+            });
         }
     }
 

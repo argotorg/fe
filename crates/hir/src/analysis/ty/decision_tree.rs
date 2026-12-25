@@ -47,6 +47,7 @@ pub struct LeafNode<'db> {
 /// A switch node in the decision tree
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchNode<'db> {
+    pub(crate) support: Vec<crate::hir_def::ImplTrait<'db>>,
     pub occurrence: ProjectionPath<'db>,
     pub arms: Vec<(Case<'db>, DecisionTree<'db>)>,
 }
@@ -83,6 +84,7 @@ pub(crate) fn build_pattern_branch_decision_tree<'db>(
         [Pattern::Wildcard],
         ArmData {
             arm_index: 1,
+            support: Vec::new(),
             bindings: IndexMap::new(),
         },
     );
@@ -100,11 +102,20 @@ fn pattern_row<'db>(
     arm_index: usize,
 ) -> PatternRow<ConstructorKind<'db>, ArmData<'db>> {
     let mut bindings = IndexMap::new();
-    collect_pattern_bindings(db, store, root, &ProjectionPath::default(), &mut bindings);
+    let mut support = Vec::new();
+    collect_pattern_data(
+        db,
+        store,
+        root,
+        &ProjectionPath::default(),
+        &mut bindings,
+        &mut support,
+    );
     PatternRow::new(
         [simplify_pattern(to_matchcov_pattern(store, root))],
         ArmData {
             arm_index,
+            support,
             bindings,
         },
     )
@@ -145,7 +156,17 @@ fn build<'db>(db: &'db dyn HirAnalysisDb, mut matrix: DecisionMatrix<'db>) -> De
         arms.push((Case::Default, build(db, matrix.d_specialize())));
     }
 
+    // Only constants tested in this column govern this decision.
+    let support = matrix
+        .patterns
+        .rows()
+        .iter()
+        .flat_map(|row| &row.payload().support)
+        .filter(|(path, _)| path == &matrix.occurrences[0])
+        .map(|(_, item)| *item)
+        .collect();
     DecisionTree::Switch(SwitchNode {
+        support,
         occurrence: matrix.occurrences[0].clone(),
         arms,
     })
@@ -226,13 +247,21 @@ fn field_occurrences<'db>(
         .collect()
 }
 
-fn collect_pattern_bindings<'db>(
+fn collect_pattern_data<'db>(
     db: &'db dyn HirAnalysisDb,
     store: &PatternStore<'db>,
     pat: ValidatedPatId,
     path: &ProjectionPath<'db>,
     bindings: &mut IndexMap<BindingRef<'db>, ProjectionPath<'db>>,
+    support: &mut Vec<(ProjectionPath<'db>, crate::hir_def::ImplTrait<'db>)>,
 ) {
+    support.extend(
+        store
+            .node(pat)
+            .support
+            .iter()
+            .map(|item| (path.clone(), *item)),
+    );
     match store.node(pat).kind() {
         ValidatedPatKind::Wildcard {
             binding: Some(binding),
@@ -248,13 +277,13 @@ fn collect_pattern_bindings<'db>(
             let field_paths = field_occurrences(db, path, *ctor);
             debug_assert_eq!(field_paths.len(), fields.len());
             for (&field, field_path) in fields.iter().zip(field_paths) {
-                collect_pattern_bindings(db, store, field, &field_path, bindings);
+                collect_pattern_data(db, store, field, &field_path, bindings, support);
             }
         }
         ValidatedPatKind::Or(alternatives) => {
             // Binding or-patterns are rejected while constructing PatternStore.
             for &alternative in alternatives {
-                collect_pattern_bindings(db, store, alternative, path, bindings);
+                collect_pattern_data(db, store, alternative, path, bindings, support);
             }
         }
     }
@@ -262,6 +291,7 @@ fn collect_pattern_bindings<'db>(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ArmData<'db> {
+    support: Vec<(ProjectionPath<'db>, crate::hir_def::ImplTrait<'db>)>,
     arm_index: usize,
     bindings: IndexMap<BindingRef<'db>, ProjectionPath<'db>>,
 }

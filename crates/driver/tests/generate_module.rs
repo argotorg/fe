@@ -3415,6 +3415,16 @@ fn check_witness(extra: &str, setup: &str, subject: &str) {
 }
 
 fn check_witness_dependency(extra: &str, setup: &str, subject: &str, expect_dep: bool) {
+    check_predicate_dependency(extra, setup, "Outer", subject, expect_dep);
+}
+
+fn check_predicate_dependency(
+    extra: &str,
+    setup: &str,
+    predicate: &str,
+    subject: &str,
+    expect_dep: bool,
+) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dep_dir = tmp.path().join("dep_impl");
     let app_dir = tmp.path().join("app_probe");
@@ -3458,7 +3468,7 @@ pub struct CrossProbeGen {}
 impl Generate for CrossProbeGen {
     fn generate() -> Code<Item> uses (Reflect) {
         SETUP
-        if implements<trait Outer>(SUBJECT) {
+        if implements<trait PREDICATE>(SUBJECT) {
             quote { pub const FOUND: bool = true }
         } else {
             quote { pub const FOUND: bool = false }
@@ -3469,6 +3479,7 @@ impl Generate for CrossProbeGen {
 pub mod cross_probe with (CrossProbeGen)
 static_assert(cross_probe::FOUND)
 "#
+        .replace("PREDICATE", predicate)
         .replace("EXTRA", extra)
         .replace("SETUP", setup)
         .replace("SUBJECT", subject),
@@ -7344,6 +7355,125 @@ fn reflection_enum_tag() {
 pub enum E {{ A(usize), B }}
 const fn length() -> usize {{
  match E::A(Holder<DepYes>::N) {{ E::A(_) => 1, E::B => 2 }}
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+        false,
+    );
+}
+
+#[test]
+fn reflection_input_type_projection() {
+    check_witness(
+        "pub fn give<T>() -> Type { T }",
+        "",
+        "give<Holder<DepYes>::Out>()",
+    );
+}
+
+#[test]
+fn reflection_input_forwarded_const() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+const fn inner<const N: usize>() -> usize {{ N }}
+const fn outer<const N: usize>() -> usize {{ inner<N>() }}
+impl Outer for [u8; outer<{{ Holder<DepYes>::N }}>()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_input_const_in_type() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+pub fn give<const N: usize>() -> Type {{ [u8; N] }}
+impl Outer for [u8; 1] {{}}"
+        ),
+        "",
+        "give<{ Holder<DepYes>::N }>()",
+    );
+}
+
+#[test]
+fn reflection_input_const_pattern() {
+    check_extent_dependency(
+        "let x: usize = 1
+ match x { <Holder<DepYes> as Through>::N => 1, _ => 2 }",
+        true,
+    );
+}
+
+#[test]
+fn reflection_input_dispatched_write() {
+    check_witness(
+        "pub trait Set { const fn write(_ n: mut usize) }
+impl<T: Mark> Set for Holder<T> { const fn write(_ n: mut usize) { n = 1 } }
+const fn length() -> usize {
+ var n: usize = 2
+ Holder<DepYes>::write(mut n)
+ n
+}
+impl Outer for [u8; length()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_input_skipped_write() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+const fn write(_ n: mut usize) {{ n = 2 }}
+const fn length() -> usize {{
+ var n: usize = 1
+ if Holder<DepYes>::N == 2 {{ write(mut n) }}
+ n
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_input_predicate_projection() {
+    check_predicate_dependency(
+        "pub trait With<A> {}\nimpl With<bool> for bool {}",
+        "",
+        "With<Holder<DepYes>::Out>",
+        "bool",
+        true,
+    );
+}
+
+#[test]
+fn reflection_input_unused_formal() {
+    check_witness_dependency(
+        "pub fn give<T, U>() -> Type { U }",
+        "",
+        "give<Holder<DepYes>::Out, bool>()",
+        false,
+    );
+}
+
+#[test]
+fn reflection_input_skipped_sibling_write() {
+    check_witness_dependency(
+        &format!(
+            "{EXTENT_IMPL}
+const fn write(_ n: mut usize) {{ n = 2 }}
+const fn length() -> usize {{
+ var pair: (usize, usize) = (1, 1)
+ if Holder<DepYes>::N == 2 {{ write(mut pair.0) }}
+ pair.1
 }}
 impl Outer for [u8; length()] {{}}"
         ),

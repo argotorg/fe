@@ -177,6 +177,7 @@ pub(super) fn elaborate_ends<'db>(
         body.blocks.push(SBlock {
             stmts: ends,
             terminator: STerminator {
+                pattern_support: Box::default(),
                 origin: SemOrigin::Synthetic,
                 kind: STerminatorKind::Goto(successor),
             },
