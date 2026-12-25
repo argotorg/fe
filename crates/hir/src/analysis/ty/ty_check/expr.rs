@@ -2275,13 +2275,15 @@ impl<'db> TyChecker<'db> {
                         );
                         self.diags.extend(diags.into_iter().map(FuncBodyDiag::Ty));
                         let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
-                        let is_root_only_key = match crate::analysis::name_resolution::resolve_path(
-                            self.db,
-                            key_path,
-                            self.env.scope(),
-                            self.env.assumptions(),
-                            false,
-                        ) {
+                        let (resolved, support) =
+                            crate::analysis::ty::effects::resolve_effect_path_with_support(
+                                self.db,
+                                key_path,
+                                self.env.scope(),
+                                self.env.assumptions(),
+                                self.operand_lowering_context(),
+                            );
+                        let is_root_only_key = match resolved {
                             Ok(PathRes::Trait(trait_inst)) => {
                                 crate::analysis::ty::is_root_only_trait(
                                     self.db,
@@ -2345,6 +2347,10 @@ impl<'db> TyChecker<'db> {
                                     });
                                     continue;
                                 }
+                                self.record_support(
+                                    crate::analysis::semantic::SemOrigin::Expr(expr),
+                                    support,
+                                );
                                 keyed.push((witness.key.clone(), span));
                                 let (scope, assumptions) =
                                     (self.env.scope(), self.env.assumptions());

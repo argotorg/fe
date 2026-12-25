@@ -770,17 +770,46 @@ fn signature_support<'db>(
 ) -> crate::analysis::probe::Support<'db> {
     let mut support = Witnessed::new(vec![], Default::default());
     if let BodyOwner::Func(func, _) = key.owner(db) {
+        use crate::analysis::ty::{binder::Binder, const_ty::LoweringContext, effects, ty_lower};
+
+        let assumptions = func.assumptions(db);
+        let args = key.subst(db).generic_args(db);
         let params = func
             .params(db)
             .filter_map(|param| param.hir(db)?.ty.to_opt());
         for hir in params.chain(func.ret_type_ref(db)) {
-            support.append(crate::analysis::ty::ty_lower::declaration_support(
+            support.append(ty_lower::declaration_support(
                 db,
                 func.into(),
                 hir.without_mode(db).to_opt(),
-                func.assumptions(db),
-                key.subst(db).generic_args(db),
+                assumptions,
+                args,
             ));
+        }
+        for hir in func
+            .effect_params(db)
+            .filter_map(|effect| effect.key_ty(db))
+        {
+            if let Some(path) = hir.as_path(db) {
+                let (_, evidence) = effects::resolve_effect_path_with_support(
+                    db,
+                    path,
+                    func.scope(),
+                    assumptions,
+                    LoweringContext::new(),
+                );
+                if !evidence.is_empty() {
+                    support.append(Binder::bind(func.into(), evidence).instantiate(db, args));
+                }
+            } else {
+                support.append(ty_lower::declaration_support(
+                    db,
+                    func.into(),
+                    Some(hir),
+                    assumptions,
+                    args,
+                ));
+            }
         }
     }
     support

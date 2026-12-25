@@ -8086,6 +8086,47 @@ impl Outer for [u8; length()] {{}}"
 }
 
 #[test]
+fn reflection_trait_effect_provider_support() {
+    check_witness(
+        "const fn helper() -> usize uses (p: Mark) { 1 }
+const fn length() -> usize {
+    let provider = DepYes {}
+    with (Mark = provider) { helper() }
+}
+impl Outer for [u8; length()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_effect_key_support() {
+    for key in ["Holder", "With"] {
+        for (declared, supplied, reached) in [
+            ("Identity<DepYes>", "DepYes", true),
+            ("DepYes", "Identity<DepYes>", true),
+            ("DepYes", "Identity<DepYes>", false),
+            ("DepYes", "DepYes", true),
+        ] {
+            let extra = format!(
+                "type Identity<T: Mark> = T
+trait With<T> {{}}
+impl With<DepYes> for Holder<DepYes> {{}}
+const fn helper() -> usize uses (p: {key}<{declared}>) {{ 1 }}
+const fn length() -> usize {{
+    let provider = Holder<DepYes> {{ value: DepYes {{}} }}
+    if {reached} {{
+        with ({key}<{supplied}> = provider) {{ helper() }}
+    }} else {{ 1 }}
+}}
+impl Outer for [u8; length()] {{}}"
+            );
+            check_witness_dependency(&extra, "", "[u8; 1]", reached && declared != supplied);
+        }
+    }
+}
+
+#[test]
 fn reflection_pattern_alias_support() {
     for reached in [true, false] {
         let extra = format!(
