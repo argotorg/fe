@@ -494,7 +494,7 @@ fn eval_meta_hook<'db>(
                     target_ty: Some(compile_time_ty),
                 },
             });
-            effects.push((idx, root_val.clone()));
+            effects.push((idx, root_val.clone(), None));
         }
     }
 
@@ -754,6 +754,8 @@ struct CtfeMachine<'db, 'body> {
     /// Cumulative bytes allocated into compile-time string literals from assets.
     code_string_bytes: usize,
 }
+
+type EffectBinding<'db> = (u32, CtfeValue<'db>, Option<ValueSupport<'db>>);
 
 type Witnesses<'db> = Vec<crate::hir_def::ImplTrait<'db>>;
 
@@ -1641,7 +1643,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         &mut self,
         instance: SemanticInstance<'db>,
         args: Vec<CtfeValue<'db>>,
-        effects: Vec<(u32, CtfeValue<'db>)>,
+        effects: Vec<EffectBinding<'db>>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, SemConstId<'db>> {
         for arg in &args {
@@ -1937,7 +1939,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         &mut self,
         instance: SemanticInstance<'db>,
         args: Vec<CtfeValue<'db>>,
-        effects: Vec<(u32, CtfeValue<'db>)>,
+        effects: Vec<EffectBinding<'db>>,
         caller: Option<CallInputs<'_, 'db>>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
@@ -2171,7 +2173,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         if effect_locals.len() != effects.len() {
             return Err(effect_arity_mismatch());
         }
-        for (idx, value) in effects {
+        for (idx, value, inputs) in effects {
             let Some((local, is_mut)) = effect_locals.remove(&idx) else {
                 return Err(effect_arity_mismatch());
             };
@@ -2182,6 +2184,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             };
             if !valid_kind {
                 return Err(CtfeError::InvalidBorrow { origin }.into());
+            }
+            if let Some(inputs) = inputs {
+                support.insert(local, inputs);
             }
             locals[local.index()] = CtfeSlot::Init(value);
         }
@@ -2466,19 +2471,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
             }
         }
-        // A skipped borrow has no runtime slot. Trace stores and mutable
-        // arguments back through the same definitions, preserving projections.
+        // A slot can still hold a borrow from an earlier loop iteration.
+        // Trace the region's definitions as well as the incoming value.
         let mut pending = Vec::new();
         let mut visited = rustc_hash::FxHashSet::default();
         for write in writes {
             visited.clear();
             pending.push(write);
             while let Some(place) = pending.pop() {
-                if matches!(
-                    self.frames[frame_idx].locals[place.local.index()],
-                    CtfeSlot::Uninit
-                ) && visited.insert(place.local)
-                {
+                if visited.insert(place.local) {
                     for &expr in definitions.get(&place.local).into_iter().flatten() {
                         let mut base = match expr {
                             SExpr::Borrow {
@@ -2798,10 +2799,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         return Err(CtfeError::NotConstEvaluable { origin }.into());
                     }
                     let place = self.resolve_place(frame_idx, &arg.place, origin)?;
-                    if let Some(proof) = &mut self.term_support
-                        && let Some(root) = self.frames[place.frame].support.get(&place.root)
-                    {
-                        root.projected(&place.path).collect(&mut proof.witnesses);
+                    let inputs = self.frames[place.frame]
+                        .support
+                        .get(&place.root)
+                        .map(|root| root.projected(&place.path));
+                    if let (Some(proof), Some(inputs)) = (&mut self.term_support, &inputs) {
+                        inputs.collect(&mut proof.witnesses);
                     }
                     let value = if arg.required_mut {
                         self.ref_target(&place, origin)?;
@@ -2809,7 +2812,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     } else {
                         CtfeValue::Value(self.load_ref_value(&place, origin)?)
                     };
-                    effects.push((arg.binding_idx, value));
+                    effects.push((arg.binding_idx, value, inputs));
                 }
                 let operands = args;
                 let start = self.term_support.as_ref().map(|p| p.witnesses.len());

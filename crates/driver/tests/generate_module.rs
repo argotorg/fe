@@ -7526,3 +7526,39 @@ impl Outer for [u8; length()] {{}}"
         "[u8; 1]",
     );
 }
+
+#[test]
+fn reflection_effect_provider_mutable_output() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+struct Provider {{ value: usize }}
+const fn write(_ n: mut usize) uses (p: Provider) {{ n = p.value }}
+const fn length() -> usize {{
+ var n: usize = 2
+ with (Provider = Provider {{ value: Holder<DepYes>::N }}) {{ write(mut n) }}
+ n
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_alias_skipped_loop_store() {
+    check_extent_dependency(
+        "var vals: [usize; 2] = [1, 1]
+ var i: usize = 0
+ while i < 2 {
+     if i == 0 || Holder<DepYes>::N == 2 {
+         let alias = mut vals[i]
+         alias = 2
+     }
+     i += 1
+ }
+ vals[1]",
+        true,
+    );
+}
