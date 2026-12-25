@@ -17,13 +17,13 @@ use crate::analysis::{
         method_table::{MethodProbe, ProbedMethod, collect_methods, probe_method_with_pending},
         normalize::normalize_from_assumptions,
         trait_def::{
-            ImplementorId, ImplementorOrigin, TraitInstId, method_impls_for_ty,
+            ImplementorId, ImplementorOrigin, TraitInstId, method_impls_for_ty, probe_impl_bounds,
             resolve_trait_impl_instance,
         },
         trait_resolution::{
             CanonicalGoalQuery, GoalSatisfiability, PendingReason, PredicateListId, Selection,
             TraitSolveCx, assoc_type_implied_supertrait_bounds, goal_query_has_solution,
-            is_goal_query_satisfiable,
+            is_goal_query_satisfiable, pending_header_may_match,
         },
         ty_def::{TyData, TyId},
         unify::UnificationTable,
@@ -332,42 +332,29 @@ pub(super) fn pending_impl_may_apply<'db>(
         receiver: ty,
         assumptions: constraints,
     });
-    if !matches!(
-        table.probe_method_match(ty, receiver),
-        Ok(()) | Err(crate::analysis::ty::unify::UnificationError::PendingDependency)
-    ) {
+    // Bind rigid operands first, then normalize projections using bindings
+    // from both the receiver and the impl predicates.
+    if !pending_header_may_match(db, &mut table, ty, receiver) {
         return false;
     }
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    // Keep substitutions local to this impl. A sibling may bind an open
-    // argument, making an earlier undecided goal decidable.
-    let mut ready = constraints.list(db).to_vec();
-    let mut delayed = Vec::new();
-    loop {
-        while let Some(goal) = ready.pop() {
-            let goal = goal.fold_with(db, &mut table);
-            let query = CanonicalGoalQuery::new(db, goal, assumptions);
-            match is_goal_query_satisfiable(db, cx, &query) {
-                GoalSatisfiability::UnSat(_) => return false,
-                GoalSatisfiability::Satisfied(solution) => {
-                    let solved = query.extract_solution(&mut table, solution).inst;
-                    let _ = table.unify(goal, solved);
-                }
-                _ => delayed.push(goal),
-            }
-        }
-        delayed.retain(|goal| {
-            let folded = goal.fold_with(db, &mut table);
-            if folded == *goal {
-                return true;
-            }
-            ready.push(folded);
-            false
-        });
-        if ready.is_empty() {
-            return true;
-        }
+    if probe_impl_bounds(db, cx, &mut table, constraints).is_none() {
+        return false;
     }
+    if ty.has_projection(db) || receiver.has_projection(db) {
+        let mut normalize = |operand: TyId<'db>| {
+            crate::analysis::ty::normalize::normalize_ty_preserving_validity(
+                db,
+                operand.fold_with(db, &mut table),
+                scope,
+                assumptions,
+            )
+        };
+        let lhs = normalize(ty);
+        let rhs = normalize(receiver);
+        return pending_header_may_match(db, &mut table, lhs, rhs);
+    }
+    true
 }
 
 impl<'db, 'a> CandidateAssembler<'db, 'a> {
@@ -610,6 +597,28 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                             header = TyId::tuple_with_elems(db, &[header, other]);
                         }
                     }
+                    // With an existing visible provider, an absent override
+                    // can only compete via a visible trait's default. Hidden
+                    // providers and unsettled imports are handled at selection.
+                    else if method.is_none()
+                        && !traits_available_for_selection(
+                            db,
+                            self.scope,
+                            self.assumptions.implied_trait_defs(db),
+                        )
+                        .into_iter()
+                        .any(|def| {
+                            def.method_defs(db)
+                                .get(&self.method_name)
+                                .is_some_and(|f| f.body(db).is_some())
+                                && crate::analysis::ty::trait_lower::pending_impl_args(
+                                    db, item, def,
+                                )
+                                .is_some()
+                        })
+                    {
+                        continue;
+                    }
                     if pending_impl_may_apply(
                         db,
                         receiver,
@@ -808,6 +817,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         // Visibility precedes signature matching. Even an incompatible
         // override can remove the sole provider's exemption from imports.
         if self.filter == TraitFilter::Any {
+            if crate::core::meta_pending::pending_trait_import(self.db, self.scope).is_some() {
+                return Err(MethodSelectionError::PendingDependency(
+                    PendingReason::GeneratedModule,
+                ));
+            }
             let applicable = || checked.iter().filter(|(_, check)| check.is_applicable());
             // Empty method probes on paths must fall through to type lookup.
             // A dot call handles NotFound after it exhausts those alternatives.
@@ -820,8 +834,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             {
                 Some(PendingReason::GeneratedModule)
             } else {
-                crate::core::meta_pending::pending_trait_import(self.db, self.scope)
-                    .map(|_| PendingReason::GeneratedModule)
+                None
             };
             if let Some(reason) = pending
                 && !applicable().any(self.trait_visible())
@@ -1144,45 +1157,24 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         }
 
         let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
-        let mut needs_confirmation = false;
-        let mut unsatisfied = false;
-        for &constraint in implementor.constraints(self.db).list(self.db) {
-            let constraint = constraint.fold_with(self.db, &mut table);
-            let query = CanonicalGoalQuery::new(self.db, constraint, self.assumptions);
-            match is_goal_query_satisfiable(self.db, solve_cx, &query) {
-                GoalSatisfiability::Satisfied(solution) => {
-                    // A unique solution can bind impl parameters that the self
-                    // type doesn't determine (e.g. a trait argument fixed only
-                    // by this bound). Unify it back into the table so the trait
-                    // instance built below reflects those bindings instead of
-                    // leaving them as unconstrained inference variables (which
-                    // would drop the bound from the inferred method signature).
-                    let solved = query.extract_solution(&mut table, solution).inst;
-                    let _ = table.unify(constraint, solved);
-                }
-                GoalSatisfiability::PendingDependency(reason) => reason.record(&mut pending),
-                GoalSatisfiability::NeedsConfirmation { .. }
-                | GoalSatisfiability::ContainsInvalid => {
-                    needs_confirmation = true;
-                }
-                GoalSatisfiability::UnSat(_) => {
-                    unsatisfied = true;
-                    break;
-                }
-            }
-        }
-
+        let bounds = probe_impl_bounds(
+            self.db,
+            solve_cx,
+            &mut table,
+            implementor.constraints(self.db),
+        );
         let inst = inst.fold_with(self.db, &mut table);
         let cand = TraitMethodCand::new(
             self.receiver
                 .canonicalize_solution(self.db, &mut table, inst),
             method,
         );
-        if unsatisfied {
-            TraitCandidateCheck::Unsatisfied(cand)
-        } else if let Some(reason) = pending {
+        let Some(bounds) = bounds else {
+            return TraitCandidateCheck::Unsatisfied(cand);
+        };
+        if let Some(reason) = pending.max(bounds.pending) {
             TraitCandidateCheck::Pending(cand, reason)
-        } else if needs_confirmation {
+        } else if bounds.needs_confirmation {
             TraitCandidateCheck::NeedsConfirmation(cand)
         } else {
             TraitCandidateCheck::Confirmed(cand)

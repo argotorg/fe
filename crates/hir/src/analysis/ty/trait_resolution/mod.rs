@@ -37,7 +37,7 @@ use salsa::SalsaValue;
 
 pub(crate) mod constraint;
 mod table_solver;
-pub(crate) use table_solver::header_ty_may_unify;
+pub(crate) use table_solver::{header_ty_may_unify, pending_header_may_match};
 
 pub(crate) use table_solver::answering_assumption;
 

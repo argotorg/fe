@@ -107,15 +107,21 @@ fn use_crosses_pending_mod_uncached<'db>(
 ) -> Option<Mod<'db>> {
     let path = use_item.path(db).to_opt()?;
     let segs = path.data(db);
-    if segs.len() < 2 {
-        return None;
-    }
+    let (last, prefixes) = segs.split_last()?;
     let scope = use_item
         .scope()
         .parent(db)
         .unwrap_or_else(|| use_item.scope());
+    if prefixes.is_empty() {
+        let Partial::Present(UsePathSegment::Ident(name)) = last else {
+            return None;
+        };
+        return [NameDomain::TYPE, NameDomain::VALUE]
+            .into_iter()
+            .find_map(|domain| lexical_pending_import(db, scope, *name, domain, true, cx));
+    }
     let mut cur: Option<PathId<'db>> = None;
-    for (idx, seg) in segs[..segs.len() - 1].iter().enumerate() {
+    for (idx, seg) in prefixes.iter().enumerate() {
         let Partial::Present(UsePathSegment::Ident(ident)) = seg else {
             break;
         };
@@ -135,12 +141,12 @@ fn use_crosses_pending_mod_uncached<'db>(
             }
             // Follow re-export chains inside `mod_scope` for the next segment.
             let next_seg = segs.get(idx + 1);
-            if let Some(m) = mod_scope_reexport_pending(db, mod_scope, next_seg, None, cx) {
+            if let Some(m) = mod_scope_reexport_pending(db, mod_scope, next_seg, cx) {
                 return Some(m);
             }
         } else if idx == 0 {
             // Stay in the current traversal so cyclic imports terminate.
-            return mod_scope_reexport_pending(db, scope, Some(seg), Some(NameDomain::TYPE), cx);
+            return lexical_pending_import(db, scope, *ident, NameDomain::TYPE, true, cx);
         }
     }
     None
@@ -150,7 +156,6 @@ fn mod_scope_reexport_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
     next_seg: Option<&Partial<UsePathSegment<'db>>>,
-    domain: Option<NameDomain>,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
     let s_graph = mod_scope.scope_graph(db);
@@ -160,11 +165,6 @@ fn mod_scope_reexport_pending<'db>(
         };
         let bound = use_bound_name(db, u);
         let matches = match (bound, next_seg) {
-            (None, Some(Partial::Present(UsePathSegment::Ident(want)))) => {
-                domain.is_none_or(|domain| {
-                    !has_explicit_settled_binding(db, mod_scope, *want, domain, cx)
-                })
-            }
             (None, _) => true,
             (_, Some(Partial::Present(UsePathSegment::Glob))) => true,
             (Some(b), Some(Partial::Present(UsePathSegment::Ident(want)))) => b == *want,
@@ -180,6 +180,7 @@ fn mod_scope_reexport_pending<'db>(
 fn collect_pending_imports<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
+    wanted: Option<IdentId<'db>>,
     cx: &mut CheckCx<'db>,
 ) -> Vec<PendingImport<'db>> {
     let mut out = Vec::new();
@@ -188,10 +189,14 @@ fn collect_pending_imports<'db>(
         let ItemKind::Use(u) = child else {
             continue;
         };
+        let bound_name = use_bound_name(db, u);
+        if wanted.is_some() && bound_name.is_some() && wanted != bound_name {
+            continue;
+        }
         if let Some(pending_mod) = use_crosses_pending_mod(db, u, cx) {
             out.push(PendingImport {
                 pending_mod,
-                bound_name: use_bound_name(db, u),
+                bound_name,
             });
         }
     }
@@ -217,7 +222,7 @@ pub(crate) fn pending_trait_import<'db>(
     }
     let mut cx = CheckCx::default();
     std::iter::successors(Some(scope), |s| s.parent(db)).find_map(|s| {
-        collect_pending_imports(db, s, &mut cx)
+        collect_pending_imports(db, s, None, &mut cx)
             .first()
             .map(|import| import.pending_mod)
     })
@@ -430,12 +435,31 @@ pub(crate) fn pending_import<'db>(
     {
         return Some(m);
     }
+    lexical_pending_import(
+        db,
+        scope,
+        ident,
+        domain,
+        include_globs,
+        &mut CheckCx::default(),
+    )
+}
+
+// Import targets and ordinary references obey the same shadowing rules.
+// Keep the traversal context when following a prefix or an alias cycle.
+fn lexical_pending_import<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ident: IdentId<'db>,
+    domain: NameDomain,
+    include_globs: bool,
+    cx: &mut CheckCx<'db>,
+) -> Option<Mod<'db>> {
     if is_generic_param_in_scope(db, scope, ident, domain) {
         return None;
     }
     // Search blocks from the inside out. A module does not inherit
     // imports from its parent.
-    let cx = &mut CheckCx::default();
     let mut current = scope;
     loop {
         let module = matches!(
@@ -443,7 +467,7 @@ pub(crate) fn pending_import<'db>(
             ScopeId::Item(ItemKind::TopMod(_) | ItemKind::Mod(_))
         );
         if module || matches!(current, ScopeId::Block(..)) {
-            let imports = collect_pending_imports(db, current, cx);
+            let imports = collect_pending_imports(db, current, Some(ident), cx);
             if let Some(import) = imports.iter().find(|imp| imp.bound_name == Some(ident)) {
                 return Some(import.pending_mod);
             }

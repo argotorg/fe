@@ -6234,8 +6234,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         evidence: &crate::analysis::ty::trait_resolution::ProofEvidence<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<(), CtfeError<'db>> {
-        for witness in &evidence.witnesses {
+        // Header lowering normalizes the self type before matching. Replay
+        // only admitted witnesses, including prerequisites of nested headers.
+        let mut work = evidence.witnesses.clone();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(witness) = work.pop() {
+            if !seen.insert(witness) {
+                continue;
+            }
             self.bump(origin)?;
+            if let Some((ty, assumptions)) = witness.candidate_self_input(self.db)
+                && ty.has_projection(self.db)
+            {
+                let (_, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
+                    self.db,
+                    ty,
+                    witness.scope(),
+                    assumptions,
+                );
+                work.extend(proof.witnesses);
+            }
             let ingot = witness.top_mod(self.db).ingot(self.db);
             if !self.impl_ingots.contains(&ingot) {
                 self.impl_ingots.push(ingot);

@@ -2871,13 +2871,10 @@ fn resolve_type_member<'db>(
         // Preserve the proof through aliases, fields and nested arguments.
         // Lookup can need a normalized receiver, but the projection must
         // retain the written receiver and its prerequisite projections.
-        let ty_candidate = if matches!(ty_candidate.data(db), TyData::AssocTy(_)) {
-            ty_candidate
-        } else {
-            inst.with_self_ty(db, ty)
-                .project_assoc_ty(db, ident)
-                .unwrap_or(ty_candidate)
-        };
+        let ty_candidate = inst
+            .with_self_ty(db, ty)
+            .project_assoc_ty(db, ident)
+            .unwrap_or(ty_candidate);
         let mut faults = Vec::new();
         let mut operands = Vec::new();
         let mut report = |index, cause: &InvalidCause<'db>| {
@@ -3567,7 +3564,12 @@ fn visible_trait_candidates<'db, T>(
     inst: impl Fn(&T) -> TraitInstId<'db>,
 ) -> Result<Vec<T>, PendingReason> {
     let imports_pending = crate::core::meta_pending::pending_trait_import(db, scope).is_some();
-    if candidates.len() < 2 && pending.is_empty() && !imports_pending {
+    if imports_pending {
+        return Err(PendingReason::GeneratedModule);
+    }
+    let sole_may_change =
+        candidates.len() == 1 && crate::core::meta_pending::may_generate_provider(db, scope);
+    if candidates.len() < 2 && pending.is_empty() && !sole_may_change {
         return Ok(candidates);
     }
     let available = traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db));
@@ -3576,14 +3578,12 @@ fn visible_trait_candidates<'db, T>(
         enclosing.contains(&inst) || available.contains(&inst.def(db))
     };
     let has_visible = candidates.iter().any(visible);
-    if !has_visible && imports_pending {
+    if !has_visible && sole_may_change {
         return Err(PendingReason::GeneratedModule);
     }
     if let Some(reason) = pending
         .into_iter()
-        .filter(|(def, _)| {
-            !has_visible || def.is_none_or(|def| available.contains(&def)) || imports_pending
-        })
+        .filter(|(def, _)| !has_visible || def.is_none_or(|def| available.contains(&def)))
         .map(|(_, reason)| reason)
         .max()
     {

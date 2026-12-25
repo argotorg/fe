@@ -3402,6 +3402,10 @@ fn check_cross_ingot_witness(subject: &str) {
 }
 
 fn check_witness(extra: &str, setup: &str, subject: &str) {
+    check_witness_dependency(extra, setup, subject, true);
+}
+
+fn check_witness_dependency(extra: &str, setup: &str, subject: &str, expect_dep: bool) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dep_dir = tmp.path().join("dep_impl");
     let app_dir = tmp.path().join("app_probe");
@@ -3481,15 +3485,15 @@ static_assert(cross_probe::FOUND)
         .get(&cross_db, &lib_url)
         .expect("app_probe src/lib.fe");
     let slots = file_generation_requests(&cross_db, lib_file);
-    let recorded_dep = slots.iter().any(|&slot| {
+    let matching_plan = slots.iter().any(|&slot| {
         matches!(
             eval_module_request(&cross_db, app_ingot, slot),
-            RequestEvalOutcome::Ok(plan) if plan.impl_ingots.contains(&dep_url) && plan.impl_ingots.contains(&app_url)
+            RequestEvalOutcome::Ok(plan) if plan.impl_ingots.contains(&dep_url) == expect_dep && plan.impl_ingots.contains(&app_url)
         )
     });
     assert!(
-        recorded_dep,
-        "expected `FrozenModulePlan.impl_ingots` for {subject} to record both `{app_url}` and `{dep_url}`"
+        matching_plan,
+        "expected impl witnesses for {subject} to include {app_url}, dependency {dep_url} expected = {expect_dep}"
     );
 }
 
@@ -6326,5 +6330,205 @@ const fn length() -> usize { Target {}.read() }
 impl Mark for [u8; length()] {}",
         "pub trait Second { const fn read(self) -> usize }
 impl self::Second for ingot::Target { const fn read(self) -> usize { 1 } }",
+    );
+}
+
+#[test]
+fn provider_projected_operator_rhs() {
+    let items = BINARY_ADD.replace("generated::Add", "generated::Add<<Target as Pick>::Out>");
+    pending_extent(
+        &format!(
+            "pub trait Pick {{ type Out }}\nimpl Pick for Target {{ type Out = Target }}\n{items}"
+        ),
+        "pub use core::ops::Add",
+    );
+}
+
+#[test]
+fn provider_enclosing_import() {
+    pending_extent(
+        "use generated::sub
+const fn length() -> usize {
+    use sub::N
+    N
+}
+impl Mark for [u8; length()] {}",
+        "pub mod sub { pub const N: usize = 1 }",
+    );
+}
+
+#[test]
+fn provider_import_alias() {
+    assert_pending_query(
+        "use generated::Known\nuse Known as Alias\nimpl Alias for Target {}",
+        "pub use ingot::Mark as Known",
+        "Mark",
+        "Target",
+    );
+}
+
+const FIRST_READ: &str = "pub trait First { const fn read(self) -> usize }
+impl First for Target { const fn read(self) -> usize { 1 } }
+const fn length() -> usize { Target {}.read() }
+impl Mark for [u8; length()] {}";
+
+#[test]
+fn provider_visible_method_import() {
+    pending_extent(
+        &format!("use generated::Second\n{FIRST_READ}"),
+        "pub trait Second { const fn read(self) -> usize }
+impl self::Second for ingot::Target { const fn read(self) -> usize { 2 } }",
+    );
+}
+
+const SECOND_OUT: &str = "pub trait Second { type Out }
+impl self::Second for ingot::Target { type Out = u256 }";
+
+#[test]
+fn provider_visible_type_import() {
+    assert_pending_query(
+        "use generated::Second
+pub trait First { type Out }
+impl First for Target { type Out = bool }
+impl Mark for Target::Out {}",
+        SECOND_OUT,
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn provider_hidden_type() {
+    assert_pending_query(
+        "pub mod hidden {
+    pub trait First { type Out }
+    impl self::First for ingot::Target { type Out = bool }
+}
+impl Mark for Target::Out {}",
+        SECOND_OUT,
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn provider_hidden_constant() {
+    pending_extent(
+        "pub mod hidden {
+    pub trait First { const N: usize }
+    impl self::First for ingot::Target { const N: usize = 1 }
+}
+impl Mark for [u8; Target::N] {}",
+        "pub trait Second { const N: usize }
+impl self::Second for ingot::Target { const N: usize = 2 }",
+    );
+}
+
+fn resolved_provider_bounds(member: &str, first: &str, second: &str, usage: &str) {
+    for predicates in [
+        "U: Missing, T: Bind<Out = U>",
+        "T: Bind<Out = U>, U: Missing",
+    ] {
+        let errors = generation_query(
+            &format!(
+                "pub struct W<T> {{ x: T }}
+pub trait Bind {{ type Out }}
+impl Bind for Target {{ type Out = bool }}
+pub trait Missing {{}}
+pub trait First {{ {member} }}
+pub trait Second {{ {member} }}
+impl First for W<Target> {{ {first} }}
+impl<T, U> Second for W<T> where {predicates} {{ {second} }}
+{usage}"
+            ),
+            "pub struct Ready {}",
+            "Mark",
+            "[u8; 1]",
+        );
+        assert!(errors.is_empty(), "{predicates}: {errors}");
+    }
+}
+
+#[test]
+fn provider_resolved_method_bounds() {
+    resolved_provider_bounds(
+        "const fn read(self) -> usize",
+        "const fn read(self) -> usize { 1 }",
+        "const fn read(self) -> usize { 2 }",
+        "const fn length() -> usize { W { x: Target {} }.read() }\nimpl Mark for [u8; length()] {}",
+    );
+}
+
+#[test]
+fn provider_resolved_constant_bounds() {
+    resolved_provider_bounds(
+        "const N: usize",
+        "const N: usize = 1",
+        "const N: usize = 2",
+        "impl Mark for [u8; W<Target>::N] {}",
+    );
+}
+
+#[test]
+fn provider_incompatible_members() {
+    for (decl, member) in [
+        (
+            "const fn read(self) -> usize",
+            "const fn read(self) -> usize { 1 }",
+        ),
+        ("const X: usize", "const X: usize = 1"),
+    ] {
+        let errors = generation_query(
+            &format!("pub trait Known {{}}\nimpl generated::Pick for Target {{ {member} }}"),
+            &format!("pub trait Pick {{ {decl} }}"),
+            "Known",
+            "Target",
+        );
+        assert!(errors.is_empty(), "{errors}");
+    }
+}
+
+#[test]
+fn provider_unrelated_method() {
+    let errors = generation_query(
+        &format!(
+            "{FIRST_READ}\nimpl generated::Second for Target {{ const fn other(self) -> usize {{ 2 }} }}"
+        ),
+        "pub trait Second { const fn other(self) -> usize }",
+        "Mark",
+        "[u8; 1]",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_projection_rhs_witness() {
+    let items = "pub trait Ident { type Item }
+impl Ident for bool { type Item = bool }
+pub trait More { type Inner }
+impl<T: Mark> More for Holder<T> { type Inner = <bool as Ident>::Item }
+impl More for bool { type Inner = <bool as Ident>::Item }";
+    check_witness(items, "", "Holder<DepYes>::Inner");
+    check_witness(items, "", "Holder<DepYes>::Out::Inner");
+}
+
+#[test]
+fn provider_selected_header_witness() {
+    check_witness(
+        "pub struct Box<T> { x: T }\nimpl Outer for Box<Holder<DepYes>::Out> {}",
+        "",
+        "Box<bool>",
+    );
+}
+
+#[test]
+fn provider_rejected_header_witness() {
+    check_witness_dependency(
+        "pub struct Box<T> { x: T }
+impl Outer for Box<Holder<DepYes>::Out> {}
+impl Outer for Box<u256> {}",
+        "",
+        "Box<u256>",
+        false,
     );
 }

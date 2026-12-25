@@ -707,6 +707,14 @@ pub(crate) fn pending_impl_args<'db>(
         .assoc_types(db)
         .filter_map(|assoc| assoc.name(db))
         .any(|name| def.assoc_ty(db, name).is_none())
+        || item
+            .methods(db)
+            .filter_map(|method| method.name(db).to_opt())
+            .any(|name| !def.method_defs(db).contains_key(&name))
+        || item
+            .assoc_consts(db)
+            .filter_map(|assoc| assoc.name(db))
+            .any(|name| def.const_(db, name).is_none())
     {
         return None;
     }

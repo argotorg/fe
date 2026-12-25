@@ -28,8 +28,8 @@ use super::{
     shape::Shape,
     trait_lower::collect_implementor_methods,
     trait_resolution::{
-        TraitSolveCx, constraint::collect_candidate_constraints, is_goal_satisfiable,
-        normalize_trait_inst_preserving_validity,
+        CanonicalGoalQuery, TraitSolveCx, constraint::collect_candidate_constraints,
+        is_goal_query_satisfiable, is_goal_satisfiable, normalize_trait_inst_preserving_validity,
     },
     ty_def::{BorrowKind, ShapeMode, TyBase, TyData, TyId},
     ty_lower::{CompleteSubst, ParamBasis, ParamDomainId, ParamKey, PartialSubst, param_schema},
@@ -653,6 +653,59 @@ impl<'db> ResolvedMethodInstance<'db> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ProbeBounds {
+    pub pending: Option<PendingReason>,
+    pub needs_confirmation: bool,
+}
+
+/// Solve sibling predicates in one speculative table. Only a changed
+/// substitution warrants retrying an undecided goal. None rules out the impl.
+pub(crate) fn probe_impl_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cx: TraitSolveCx<'db>,
+    table: &mut UnificationTable<'db>,
+    constraints: PredicateListId<'db>,
+) -> Option<ProbeBounds> {
+    let mut ready = constraints.list(db).to_vec();
+    let mut delayed = Vec::new();
+    loop {
+        while let Some(goal) = ready.pop() {
+            let goal = goal.fold_with(db, table);
+            let query = CanonicalGoalQuery::new(db, goal, cx.assumptions());
+            match is_goal_query_satisfiable(db, cx, &query) {
+                GoalSatisfiability::UnSat(_) => return None,
+                GoalSatisfiability::Satisfied(solution) => {
+                    let solved = query.extract_solution(table, solution).inst;
+                    let _ = table.unify(goal, solved);
+                }
+                GoalSatisfiability::PendingDependency(reason) => delayed.push((goal, Some(reason))),
+                GoalSatisfiability::NeedsConfirmation { .. }
+                | GoalSatisfiability::ContainsInvalid => delayed.push((goal, None)),
+            }
+        }
+        delayed.retain(|(goal, _)| {
+            let folded = goal.fold_with(db, table);
+            if folded == *goal {
+                return true;
+            }
+            ready.push(folded);
+            false
+        });
+        if ready.is_empty() {
+            let mut result = ProbeBounds::default();
+            for (_, reason) in delayed {
+                if let Some(reason) = reason {
+                    reason.record(&mut result.pending);
+                } else {
+                    result.needs_confirmation = true;
+                }
+            }
+            return Some(result);
+        }
+    }
+}
+
 /// Return proven providers and report unresolved ones separately. A
 /// speculative receiver match must never be used as proof of applicability.
 pub(crate) fn associated_item_impls<'db>(
@@ -676,22 +729,15 @@ pub(crate) fn associated_item_impls<'db>(
         report_blocked,
         |table, inst, mut pending| {
             pending = pending.max(inst.pending_dependency(db));
-            for &constraint in inst.constraints(db).list(db) {
-                match is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)) {
-                    GoalSatisfiability::Satisfied(_) => {}
-                    GoalSatisfiability::PendingDependency(reason) => reason.record(&mut pending),
-                    GoalSatisfiability::UnSat(_) => return false,
-                    // An unbound parameter in a pending receiver may become
-                    // concrete after settlement. It cannot prove a match now.
-                    _ if pending.is_some() => {}
-                    _ => return false,
-                }
-            }
+            let Some(bounds) = probe_impl_bounds(db, solve_cx, table, inst.constraints(db)) else {
+                return false;
+            };
+            pending = pending.max(bounds.pending);
             if let Some(reason) = pending {
                 report_pending(inst.trait_(db).def(db), reason);
                 return false;
             }
-            true
+            !bounds.needs_confirmation
         },
     )
 }

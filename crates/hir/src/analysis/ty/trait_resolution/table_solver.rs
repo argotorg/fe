@@ -52,7 +52,10 @@ use crate::analysis::{
             AssocTy, BorrowKind, ClosureTy, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId,
             TyParam, collect_variables,
         },
-        unify::{PersistentUnificationTable, UnificationError, UnificationResult},
+        unify::{
+            PersistentUnificationTable, UnificationError, UnificationResult, UnificationStore,
+            UnificationTableBase,
+        },
         visitor::{
             TyVisitable, TyVisitor, collect_flags, walk_assoc_ty, walk_closure_ty, walk_const_ty,
             walk_ty, walk_ty_base,
@@ -169,9 +172,9 @@ pub(crate) fn header_ty_may_unify<'db>(
 /// Probe a candidate that cannot be selected yet. Share one table across
 /// all rigid arguments so repeated parameters must agree. The caller
 /// discards the probe and never uses it as evidence for an answer.
-fn pending_header_may_match<'db>(
+pub(crate) fn pending_header_may_match<'db, S: UnificationStore<'db>>(
     db: &'db dyn HirAnalysisDb,
-    table: &mut PersistentUnificationTable<'db>,
+    table: &mut UnificationTableBase<'db, S>,
     lhs: TyId<'db>,
     rhs: TyId<'db>,
 ) -> bool {
@@ -866,9 +869,9 @@ fn has_distinct_projection_pair<'db>(
 
 /// Unifies all pairs of `(lhs, rhs)` that do not involve normalizable `AssocTy`s,
 /// rejecting immediately if any non-projection part cannot unify.
-fn unify_non_projection_parts<'db>(
+fn unify_non_projection_parts<'db, S: UnificationStore<'db>>(
     db: &'db dyn HirAnalysisDb,
-    table: &mut PersistentUnificationTable<'db>,
+    table: &mut UnificationTableBase<'db, S>,
     lhs: TyId<'db>,
     rhs: TyId<'db>,
 ) -> UnificationResult {

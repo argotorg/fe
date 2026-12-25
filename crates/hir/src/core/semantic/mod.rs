@@ -4873,25 +4873,35 @@ impl<'db> ImplTrait<'db> {
         self.trait_inst_result_in_mode(db, true)
     }
 
+    /// The input to candidate header normalization, also used to replay
+    /// its proof once the solver has selected this impl.
+    pub(crate) fn candidate_self_input(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<(TyId<'db>, PredicateListId<'db>)> {
+        let hir_ty = self.type_ref(db).to_opt()?;
+        let assumptions = collect_candidate_constraints(db, self.into()).instantiate_identity();
+        Some((
+            lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions),
+            assumptions,
+        ))
+    }
+
     fn trait_inst_result_in_mode(
         self,
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        let assumptions = if defer_const_bodies {
-            collect_candidate_constraints(db, self.into()).instantiate_identity()
-        } else {
-            constraints_for(db, self.into())
-        };
-        let ty = if defer_const_bodies {
-            let hir_ty = self
-                .type_ref(db)
-                .to_opt()
+        let (ty, assumptions) = if defer_const_bodies {
+            let (ty, assumptions) = self
+                .candidate_self_input(db)
                 .ok_or(TraitRefLowerError::Ignored)?;
-            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+            (
+                normalize_impl_self_ty(db, ty, self.scope(), assumptions),
+                assumptions,
+            )
         } else {
-            self.ty(db)
+            (self.ty(db), constraints_for(db, self.into()))
         };
 
         // Preserve the existing "parse error / invalid type -> early return
