@@ -2858,7 +2858,7 @@ impl<'db> Diagnosable<'db> for Func<'db> {
             && let Some(self_ty) = impl_.admissible_inherent_impl_ty(db)
         {
             let view = self.top_mod(db).ingot_view(db);
-            for cand in probe_method(
+            if let Ok(methods) = probe_method(
                 db,
                 view,
                 MethodProbe {
@@ -2867,17 +2867,15 @@ impl<'db> Diagnosable<'db> for Func<'db> {
                 },
                 self.scope(),
                 func_def.name(db).expect("impl methods have names"),
-            ) {
-                if cand.def != func_def {
-                    out.push(
-                        ty::diagnostics::ImplDiag::ConflictMethodImpl {
-                            primary: func_def,
-                            conflict_with: cand.def,
-                        }
-                        .into(),
-                    );
-                    break;
-                }
+            ) && let Some(cand) = methods.iter().find(|cand| cand.def != func_def)
+            {
+                out.push(
+                    ty::diagnostics::ImplDiag::ConflictMethodImpl {
+                        primary: func_def,
+                        conflict_with: cand.def,
+                    }
+                    .into(),
+                );
             }
         }
 

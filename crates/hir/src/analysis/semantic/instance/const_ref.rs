@@ -1458,10 +1458,12 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
     ty: TyId<'db>,
     origin: SemOrigin<'db>,
 ) -> Option<SemanticConstRef<'db>> {
+    let mut proof = crate::analysis::ty::trait_resolution::ProofEvidence::default();
     let instance = match const_ref {
         ConstRef::Const(const_) => semantic_const_key_for_const(db, const_),
         ConstRef::TraitConst { use_, .. } => {
-            let (body, ty, subst, evidence) = const_ref.trait_const_body(db)?;
+            let (body, ty, subst, evidence) =
+                const_ref.trait_const_body_with_support(&mut proof, db)?;
             let evidence = if collect_flags(db, evidence).contains(TyFlags::HAS_PROJECTION) {
                 normalize_ty(db, evidence, use_.origin_scope(), use_.assumptions())
             } else {
@@ -1482,9 +1484,17 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
                 evidence,
             ))
         }
-        ConstRef::InherentConst(use_) => semantic_const_key_for_inherent_const(db, use_),
+        ConstRef::InherentConst(use_) => {
+            semantic_const_key_for_inherent_const(db, use_, &mut proof.witnesses)
+        }
     }?;
-    Some(SemanticConstRef::new(db, instance, ty, origin))
+    Some(SemanticConstRef::new(
+        db,
+        proof.witnesses,
+        instance,
+        ty,
+        origin,
+    ))
 }
 
 fn semantic_const_key_for_const<'db>(
@@ -1505,9 +1515,9 @@ fn semantic_const_key_for_const<'db>(
 fn semantic_const_key_for_inherent_const<'db>(
     db: &'db dyn HirAnalysisDb,
     use_: InherentConstUse<'db>,
+    selected: &mut crate::analysis::ty::const_ty::ConstSelections<'db>,
 ) -> Option<SemanticInstanceKey<'db>> {
-    let mut selected = vec![];
-    let term = select_inherent_const(db, use_, &mut selected)?;
+    let term = select_inherent_const(db, use_, selected)?;
     let ConstTyData::UnEvaluated {
         body,
         template_ty: Some(ty),
@@ -1529,10 +1539,13 @@ fn semantic_const_key_for_inherent_const<'db>(
             db,
             use_.origin_scope(),
             use_.assumptions(),
-            selected
-                .into_iter()
-                .map(|(_, goal)| goal)
-                .collect::<Vec<_>>(),
+            crate::analysis::ty::trait_resolution::constraint::collect_decl_constraints(
+                db,
+                use_.impl_().into(),
+            )
+            .instantiate(db, capture.generic_subst(db).generic_args(db))
+            .list(db)
+            .to_vec(),
         ),
         EvidenceList::none(db),
     ))

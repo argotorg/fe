@@ -1434,15 +1434,15 @@ enum CandidateKind<'db> {
 /// An open goal can be pending solely because its subject is unknown.
 /// Retain the form last submitted and retry only after a substitution changes it.
 #[derive(Clone)]
-struct Subgoals<'db> {
+pub(crate) struct Subgoals<'db, R = super::PendingReason> {
     // Projection comparisons skipped during rigid header matching need
     // the substitutions established by the rest of this branch.
     header: Option<(TraitInstId<'db>, TraitInstId<'db>)>,
-    ready: Vec<TraitInstId<'db>>,
-    delayed: Vec<(TraitInstId<'db>, super::PendingReason)>,
+    pub(crate) ready: Vec<TraitInstId<'db>>,
+    pub(crate) delayed: Vec<(TraitInstId<'db>, R)>,
 }
 
-impl<'db> From<Vec<TraitInstId<'db>>> for Subgoals<'db> {
+impl<'db, R: Ord + Copy> From<Vec<TraitInstId<'db>>> for Subgoals<'db, R> {
     fn from(ready: Vec<TraitInstId<'db>>) -> Self {
         Self {
             ready,
@@ -1452,12 +1452,12 @@ impl<'db> From<Vec<TraitInstId<'db>>> for Subgoals<'db> {
     }
 }
 
-impl<'db> Subgoals<'db> {
-    fn wake(
+impl<'db, R: Ord + Copy> Subgoals<'db, R> {
+    pub(crate) fn wake<S: UnificationStore<'db>>(
         &mut self,
         db: &'db dyn HirAnalysisDb,
-        table: &mut PersistentUnificationTable<'db>,
-    ) -> Option<super::PendingReason> {
+        table: &mut UnificationTableBase<'db, S>,
+    ) -> Option<R> {
         self.delayed.retain(|&(goal, _)| {
             if goal.fold_with(db, table) == goal {
                 return true;
@@ -1939,7 +1939,7 @@ impl<'db> RootNormalizeStop<'db> {
 
 #[derive(Default)]
 struct NestedEvidence<'db> {
-    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<super::ImplWitness<'db>>>,
+    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<ImplTrait<'db>>>,
 }
 
 struct TraitResolutionContext<'db> {
@@ -4733,16 +4733,8 @@ impl<'db> UnresolvedGoalObserver<'db> {
                 | SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => None,
             };
             if let Some(item) = item {
-                out.witnesses.push(super::ImplWitness {
-                    item,
-                    binding: None,
-                });
-                let mut record = |name| {
-                    out.witnesses.push(super::ImplWitness {
-                        item,
-                        binding: Some(name),
-                    })
-                };
+                let mut bindings = Vec::new();
+                let mut record = |name| bindings.push(name);
                 match goal {
                     SolverGoal::Trait(q) => {
                         for binding in q.goal.assoc_type_bindings(db).keys() {
@@ -4759,6 +4751,7 @@ impl<'db> UnresolvedGoalObserver<'db> {
                         }
                     }
                 }
+                out.admit(db, item, bindings);
             }
             while let Some(provenance) = step {
                 work.push(provenance.answer.index());

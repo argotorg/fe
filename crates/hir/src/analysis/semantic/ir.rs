@@ -291,6 +291,7 @@ pub enum CallSiteId {
 #[salsa::interned]
 #[derive(Debug)]
 pub struct SemanticConstRef<'db> {
+    pub(crate) support: Vec<crate::hir_def::ImplTrait<'db>>,
     #[returns(copy)]
     pub instance: SemanticInstanceKey<'db>,
     #[returns(copy)]

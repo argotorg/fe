@@ -125,24 +125,17 @@ pub(crate) fn probe_method<'db>(
     query: MethodProbe<'db>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
-) -> Vec<ProbedMethod<'db>> {
-    probe_method_with_pending(db, view, query, scope, name).0
-}
-
-pub(crate) fn probe_method_with_pending<'db>(
-    db: &'db dyn HirAnalysisDb,
-    view: crate::hir_def::IngotView<'db>,
-    query: MethodProbe<'db>,
-    scope: ScopeId<'db>,
-    name: IdentId<'db>,
-) -> (Vec<ProbedMethod<'db>>, bool) {
+) -> Result<Vec<ProbedMethod<'db>>, super::trait_resolution::PendingReason> {
     let result = probe_canonical_method(db, view, Canonical::new(db, query), scope, name);
+    if result.pending {
+        return Err(super::trait_resolution::PendingReason::Input);
+    }
     let methods = result
         .methods
         .iter()
         .map(|&(def, bound)| ProbedMethod { def, bound, query })
         .collect();
-    (methods, result.pending)
+    Ok(methods)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
@@ -494,7 +487,8 @@ fn context<T: Output<Item = U>, U>(value: Pair<u256, T>) {}
             },
             func.scope(),
             IdentId::new(&db, "selected"),
-        );
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1);
         let bound = candidates[0].extract(&mut table);
         assert_eq!(bound.key_ty, receiver);

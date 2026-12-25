@@ -4769,10 +4769,11 @@ fn normalize_impl_self_ty<'db>(
     }
 }
 
-struct LoweredImplHeader<'db> {
-    raw_self: TyId<'db>,
-    inst: TraitInstId<'db>,
-    assumptions: PredicateListId<'db>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct LoweredImplHeader<'db> {
+    pub(crate) raw_self: TyId<'db>,
+    pub(crate) inst: TraitInstId<'db>,
+    pub(crate) assumptions: PredicateListId<'db>,
 }
 
 impl<'db> ImplTrait<'db> {
@@ -4866,7 +4867,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, false)
+        self.trait_inst_result_in_mode(db, false).map(|pair| pair.0)
     }
 
     /// Candidate signatures retain anonymous const bodies without checking
@@ -4876,31 +4877,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, true)
-    }
-
-    /// Replay only selected headers, using the same defaults and
-    /// assumptions as candidate lowering, before reducing their arguments.
-    pub(crate) fn candidate_header_inputs(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        binding: Option<IdentId<'db>>,
-    ) -> Option<(Vec<TyId<'db>>, PredicateListId<'db>)> {
-        let header = self.lower_impl_header(db, true).ok()?;
-        if let Some(name) = binding {
-            let ty = crate::analysis::ty::trait_lower::candidate_binding(db, self, name, || {
-                Some(header.inst)
-            })?;
-            return Some((vec![ty], header.assumptions));
-        }
-        let mut args = header.inst.args(db).clone();
-        args[0] = header.raw_self;
-        args.extend(header.inst.assoc_type_bindings(db).values().copied());
-        for predicate in header.assumptions.list(db) {
-            args.extend(predicate.args(db).iter().copied());
-            args.extend(predicate.assoc_type_bindings(db).values().copied());
-        }
-        Some((args, header.assumptions))
+        self.trait_inst_result_in_mode(db, true).map(|pair| pair.0)
     }
 
     fn lower_impl_header(
@@ -4951,12 +4928,12 @@ impl<'db> ImplTrait<'db> {
         })
     }
 
-    fn trait_inst_result_in_mode(
+    pub(crate) fn trait_inst_result_in_mode(
         self,
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
-    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        let LoweredImplHeader {
+    ) -> Result<(TraitInstId<'db>, LoweredImplHeader<'db>), TraitRefLowerError<'db>> {
+        let header @ LoweredImplHeader {
             inst: trait_inst,
             assumptions,
             ..
@@ -4992,7 +4969,7 @@ impl<'db> ImplTrait<'db> {
                 )
                 .is_some())
         {
-            return Ok(trait_inst);
+            return Ok((trait_inst, header));
         }
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
             TraitImplAdmissibility::Admissible => {}
@@ -5004,7 +4981,7 @@ impl<'db> ImplTrait<'db> {
             }
         }
 
-        Ok(trait_inst)
+        Ok((trait_inst, header))
     }
 
     fn trait_impl_admissibility(

@@ -1,3 +1,4 @@
+use crate::analysis::probe::{Choice, Stop};
 use crate::core::hir_def::{IdentId, Trait, scope_graph::ScopeId};
 use common::indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxHashSet;
@@ -14,7 +15,7 @@ use crate::analysis::{
         canonical::{Canonical, Canonicalized, Solution},
         closure::{CallableTrait, callable_insts},
         fold::TyFoldable as _,
-        method_table::{MethodProbe, ProbedMethod, collect_methods, probe_method_with_pending},
+        method_table::{MethodProbe, ProbedMethod, collect_methods, probe_method},
         normalize::normalize_from_assumptions,
         trait_def::{
             ImplementorId, ImplementorOrigin, TraitInstId, method_impls_for_ty, probe_impl_bounds,
@@ -191,7 +192,7 @@ pub(crate) fn select_filtered_method<'db>(
     }
 
     let candidates =
-        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter);
+        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter)?;
 
     let selector = MethodSelector {
         db,
@@ -244,7 +245,7 @@ pub(crate) fn select_trait_method_candidates<'db>(
 
     let filter = TraitFilter::Binary(trait_, rhs);
     let candidates =
-        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter);
+        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter)?;
 
     let selector = MethodSelector {
         db,
@@ -278,7 +279,7 @@ fn assemble_method_candidates<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     filter: TraitFilter<'db>,
-) -> AssembledCandidates<'db> {
+) -> Result<AssembledCandidates<'db>, MethodSelectionError<'db>> {
     CandidateAssembler {
         db,
         receiver,
@@ -339,8 +340,9 @@ pub(super) fn pending_impl_may_apply<'db>(
         return false;
     }
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    if probe_impl_bounds(db, cx, &mut table, constraints).is_none() {
-        return false;
+    match probe_impl_bounds::<false>(db, cx, &mut table, constraints) {
+        Ok(Choice::Absent) | Err(Stop::Fault(_)) => return false,
+        Ok(Choice::Selected(_) | Choice::Ambiguous(())) | Err(Stop::Wait(_)) => {}
     }
     if ty.has_projection(db) || receiver.has_projection(db) {
         let mut normalize = |operand: TyId<'db>| {
@@ -359,22 +361,23 @@ pub(super) fn pending_impl_may_apply<'db>(
 }
 
 impl<'db, 'a> CandidateAssembler<'db, 'a> {
-    fn assemble(mut self) -> AssembledCandidates<'db> {
+    fn assemble(mut self) -> Result<AssembledCandidates<'db>, MethodSelectionError<'db>> {
         if self.filter == TraitFilter::Any {
-            self.assemble_inherent_method_candidates();
+            self.assemble_inherent_method_candidates()
+                .map_err(MethodSelectionError::PendingDependency)?;
         }
         self.assemble_trait_method_candidates();
-        self.candidates
+        Ok(self.candidates)
     }
 
-    fn assemble_inherent_method_candidates(&mut self) {
+    fn assemble_inherent_method_candidates(&mut self) -> Result<(), PendingReason> {
         let view = self
             .receiver
             .original()
             .ingot_view(self.db)
             .unwrap_or_else(|| self.scope.ingot_view(self.db));
-        if view.stage(self.db) == common::ingot::Stage::InterfaceInput {
-            self.candidates.pending_inherent = collect_methods(self.db, view)
+        if view.stage(self.db) == common::ingot::Stage::InterfaceInput
+            && collect_methods(self.db, view)
                 .pending_impls
                 .iter()
                 .any(|item| {
@@ -388,9 +391,11 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                             item.ty(self.db),
                             (*item).into(),
                         )
-                });
+                })
+        {
+            return Err(PendingReason::Input);
         }
-        let (methods, pending) = probe_method_with_pending(
+        self.candidates.inherent_methods = probe_method(
             self.db,
             view,
             MethodProbe {
@@ -399,11 +404,10 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
             },
             self.scope,
             self.method_name,
-        );
-        self.candidates.pending_inherent |= pending;
-        for method in methods {
-            self.candidates.insert_inherent_method(method);
-        }
+        )?
+        .into_iter()
+        .collect();
+        Ok(())
     }
 
     fn assemble_trait_method_candidates(&mut self) {
@@ -572,12 +576,18 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                     let method = item
                         .methods(db)
                         .find(|f| f.name(db).to_opt() == Some(self.method_name));
-                    let mut candidates = Vec::new();
-                    let mut receiver = self.receiver.canonical();
-                    let mut header = item.ty(db);
-                    if let Some(def) = self.filter.definition() {
-                        let Some(required) = def.method_defs(db).get(&self.method_name).copied()
-                        else {
+                    let defs = self.filter.definition().map_or_else(
+                        || {
+                            traits_available_for_selection(
+                                db,
+                                self.scope,
+                                self.assumptions.implied_trait_defs(db),
+                            )
+                        },
+                        |def| IndexSet::from_iter([def]),
+                    );
+                    for def in defs {
+                        let Some(&required) = def.method_defs(db).get(&self.method_name) else {
                             continue;
                         };
                         if method.is_none() && required.body(db).is_none() {
@@ -588,49 +598,31 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                         else {
                             continue;
                         };
-                        if let TraitFilter::Binary(_, rhs) = self.filter
-                            && let Some(&other) = args.get(1)
-                        {
-                            // Freshen both operands together, including a default RHS of Self.
-                            receiver = Canonical::new(
-                                db,
-                                TyId::tuple_with_elems(db, &[self.receiver.original(), rhs]),
-                            );
-                            header = TyId::tuple_with_elems(db, &[header, other]);
-                        }
-                        candidates.push(method.map_or((required, args), |f| (f, vec![])));
-                    } else {
-                        for def in traits_available_for_selection(
+                        let (receiver, header) = match (self.filter, args.get(1)) {
+                            (TraitFilter::Binary(_, rhs), Some(&other)) => (
+                                Canonical::new(
+                                    db,
+                                    TyId::tuple_with_elems(db, &[self.receiver.original(), rhs]),
+                                ),
+                                TyId::tuple_with_elems(db, &[item.ty(db), other]),
+                            ),
+                            _ => (self.receiver.canonical(), item.ty(db)),
+                        };
+                        if pending_impl_may_apply(
                             db,
+                            receiver,
                             self.scope,
-                            self.assumptions.implied_trait_defs(db),
+                            self.assumptions,
+                            header,
+                            item.into(),
                         ) {
-                            if let Some(&required) = def.method_defs(db).get(&self.method_name)
-                                && (method.is_some() || required.body(db).is_some())
-                                && let Some((args, _)) =
-                                    crate::analysis::ty::trait_lower::pending_impl_args(
-                                        db, item, def,
-                                    )
-                            {
-                                candidates.push(method.map_or((required, args), |f| (f, vec![])));
-                                if method.is_some() {
-                                    break;
-                                }
-                            }
+                            self.candidates
+                                .pending_trait_paths
+                                .push(method.map_or((required, args), |f| (f, vec![])));
                         }
-                    }
-                    if candidates.is_empty() {
-                        continue;
-                    }
-                    if pending_impl_may_apply(
-                        db,
-                        receiver,
-                        self.scope,
-                        self.assumptions,
-                        header,
-                        item.into(),
-                    ) {
-                        self.candidates.pending_trait_paths.extend(candidates);
+                        if method.is_some() {
+                            break;
+                        }
                     }
                 }
             }
@@ -721,15 +713,14 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         self,
         mut accepts_override: impl FnMut((Func<'db>, Vec<TyId<'db>>)) -> bool,
     ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
-        if self.candidates.pending_inherent {
-            return Err(MethodSelectionError::PendingDependency(
-                PendingReason::Input,
-            ));
+        match self.select_inherent_method() {
+            Ok(Choice::Absent) => {}
+            Ok(Choice::Selected(method)) => return Ok(method),
+            Ok(Choice::Ambiguous(methods)) => {
+                return Err(MethodSelectionError::AmbiguousInherentMethod(methods));
+            }
+            Err(error) => return Err(error),
         }
-        if let Some(res) = self.select_inherent_method() {
-            return res;
-        }
-
         if self
             .candidates
             .pending_trait_paths
@@ -746,49 +737,22 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
 
     fn select_inherent_method(
         &self,
-    ) -> Option<Result<MethodCandidate<'db>, MethodSelectionError<'db>>> {
-        let inherent_methods = &self.candidates.inherent_methods;
-        let visible_inherent_methods: Vec<_> = inherent_methods
+    ) -> Result<Choice<MethodCandidate<'db>, ThinVec<CallableDef<'db>>>, MethodSelectionError<'db>>
+    {
+        let methods = &self.candidates.inherent_methods;
+        let mut visible = methods
             .iter()
-            .copied()
-            .filter(|cand| self.is_inherent_method_visible(cand.def))
-            .collect();
-
-        match visible_inherent_methods.len() {
-            0 => {
-                if inherent_methods.is_empty() {
-                    None
-                } else {
-                    Some(Err(MethodSelectionError::InvisibleInherentMethod(
-                        inherent_methods.iter().next().unwrap().def,
-                    )))
-                }
-            }
-            1 => Some(Ok(MethodCandidate::InherentMethod(
-                visible_inherent_methods[0],
-            ))),
-
-            _ => Some(Err(MethodSelectionError::AmbiguousInherentMethod(
-                inherent_methods.iter().map(|cand| cand.def).collect(),
-            ))),
+            .filter(|m| self.is_inherent_method_visible(m.def));
+        match (visible.next(), visible.next()) {
+            (Some(_), Some(_)) => Ok(Choice::Ambiguous(methods.iter().map(|m| m.def).collect())),
+            (Some(&method), None) => Ok(Choice::Selected(MethodCandidate::InherentMethod(method))),
+            _ => match methods.iter().next() {
+                Some(m) => Err(MethodSelectionError::InvisibleInherentMethod(m.def)),
+                None => Ok(Choice::Absent),
+            },
         }
     }
 
-    /// Selects the most appropriate trait method candidate.
-    ///
-    /// This function checks the available trait method candidates and attempts
-    /// to find the best match. If there is only one candidate, it is returned.
-    /// If there are multiple candidates, it checks for visibility and
-    /// ambiguity.
-    ///
-    /// **NOTE**: If there is no ambiguity, the trait does not need to be
-    /// visible.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(Candidate)` - The selected method candidate.
-    /// * `Err(MethodSelectionError)` - An error indicating the reason for
-    ///   failure.
     fn select_trait_methods(&self) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
         // For a fully-known receiver, drop trait candidates whose impl is
         // provably inapplicable: either the self type cannot unify
@@ -821,11 +785,8 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         // Visibility precedes signature matching. Even an incompatible
         // override can remove the sole provider's exemption from imports.
         if self.filter == TraitFilter::Any {
-            if crate::core::meta_pending::pending_trait_import(self.db, self.scope).is_some() {
-                return Err(MethodSelectionError::PendingDependency(
-                    PendingReason::GeneratedModule,
-                ));
-            }
+            super::traits_in_scope::require_trait_imports(self.db, self.scope)
+                .map_err(MethodSelectionError::PendingDependency)?;
             let applicable = || checked.iter().filter(|(_, check)| check.is_applicable());
             // Empty method probes on paths must fall through to type lookup.
             // A dot call handles NotFound after it exhausts those alternatives.
@@ -1161,7 +1122,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         }
 
         let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
-        let bounds = probe_impl_bounds(
+        let bounds = probe_impl_bounds::<false>(
             self.db,
             solve_cx,
             &mut table,
@@ -1173,15 +1134,15 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 .canonicalize_solution(self.db, &mut table, inst),
             method,
         );
-        let Some(bounds) = bounds else {
-            return TraitCandidateCheck::Unsatisfied(cand);
-        };
-        if let Some(reason) = pending.max(bounds.pending) {
-            TraitCandidateCheck::Pending(cand, reason)
-        } else if bounds.needs_confirmation {
-            TraitCandidateCheck::NeedsConfirmation(cand)
-        } else {
-            TraitCandidateCheck::Confirmed(cand)
+        match bounds {
+            Ok(Choice::Absent) | Err(Stop::Fault(_)) => TraitCandidateCheck::Unsatisfied(cand),
+            Err(Stop::Wait(reason)) => TraitCandidateCheck::Pending(
+                cand,
+                pending.map_or(reason, |other| reason.max(other)),
+            ),
+            Ok(_) if let Some(reason) = pending => TraitCandidateCheck::Pending(cand, reason),
+            Ok(Choice::Ambiguous(())) => TraitCandidateCheck::NeedsConfirmation(cand),
+            Ok(Choice::Selected(_)) => TraitCandidateCheck::Confirmed(cand),
         }
     }
 
@@ -1292,16 +1253,9 @@ pub enum MethodSelectionError<'db> {
 
 #[derive(Default)]
 struct AssembledCandidates<'db> {
-    pending_inherent: bool,
     pending_trait_paths: Vec<(Func<'db>, Vec<TyId<'db>>)>,
     inherent_methods: FxHashSet<ProbedMethod<'db>>,
     traits: IndexSet<AssembledTraitMethodCand<'db>>,
-}
-
-impl<'db> AssembledCandidates<'db> {
-    fn insert_inherent_method(&mut self, method: ProbedMethod<'db>) {
-        self.inherent_methods.insert(method);
-    }
 }
 
 #[cfg(test)]

@@ -17,8 +17,8 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes, PathResError,
-        ResolvedVariant, resolve_ident_to_bucket,
+        EarlyNameQueryId, ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes,
+        PathResError, QueryDirective, ResolvedVariant,
     },
     semantic::{
         EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, eval_const_ref,
@@ -521,20 +521,30 @@ impl<'db> TyChecker<'db> {
             let named = if generated {
                 None
             } else {
-                if crate::core::meta_pending::pending_import(
+                let query =
+                    EarlyNameQueryId::new(self.db, name, self.env.scope(), QueryDirective::new());
+                let bucket = match crate::core::meta_pending::lookup(
                     self.db,
-                    self.env.scope(),
-                    name,
+                    query,
                     NameDomain::VALUE,
                     self.refutable_pattern,
-                )
-                .is_some()
-                {
-                    self.env.defer_for(
-                        crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule,
-                    );
-                }
-                let bucket = resolve_ident_to_bucket(self.db, *path, self.env.scope());
+                ) {
+                    Ok(bucket) => bucket,
+                    Err(module) => {
+                        let reason =
+                            crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule;
+                        self.env.defer_for(reason);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(
+                                self.db,
+                                InvalidCause::PendingDependency(reason, Some(module)),
+                            ),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
+                };
                 [NameDomain::VALUE, NameDomain::TYPE]
                     .into_iter()
                     .find_map(|domain| match bucket.pick(domain) {

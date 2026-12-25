@@ -367,15 +367,28 @@ impl<'a, 'db> DefaultApplication<'a, 'db> {
         }
     }
 
-    fn retains_pending_slot(self, owner: GenericParamOwner<'db>) -> bool {
-        matches!(self, Self::CallProbe(_))
+    fn pending_slot(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        owner: GenericParamOwner<'db>,
+        cause: &InvalidCause<'db>,
+        arg: Option<TyId<'db>>,
+    ) -> Option<TyId<'db>> {
+        let retain = matches!(self, Self::CallProbe(_))
             || matches!(
                 owner,
                 GenericParamOwner::Trait(_)
                     | GenericParamOwner::TypeAlias(_)
                     | GenericParamOwner::Struct(_)
                     | GenericParamOwner::Enum(_)
-            )
+            );
+        if !retain || !matches!(cause, InvalidCause::PendingDependency(..)) {
+            return None;
+        }
+        Some(
+            arg.filter(|ty| ty.has_pending(db))
+                .unwrap_or_else(|| TyId::invalid(db, cause.clone())),
+        )
     }
 
     fn evaluates(self) -> bool {
@@ -593,19 +606,11 @@ impl<'db> GenericParamTypeSet<'db> {
                 // Call probes, ADT and trait applications retain every argument, including
                 // trailing defaults. Preserving a pending slot keeps the head
                 // usable for matching against the other, rigid arguments.
-                let arg = match checked {
-                    Err(GenericArgError {
-                        cause: cause @ InvalidCause::PendingDependency(..),
-                        ..
-                    }) if application.retains_pending_slot(owner) => {
-                        if arg.has_pending(db) {
-                            arg
-                        } else {
-                            TyId::invalid(db, cause)
-                        }
-                    }
-                    other => other?,
-                };
+                let arg = checked.or_else(|error| {
+                    application
+                        .pending_slot(db, owner, &error.cause, Some(arg))
+                        .ok_or(error)
+                })?;
                 args.push(arg);
             }
             Ok(())
@@ -688,10 +693,9 @@ fn default_arg<'db>(
     };
     let default = match default {
         Err(error)
-            if application.retains_pending_slot(owner)
-                && matches!(error.cause(db), InvalidCause::PendingDependency(..)) =>
+            if let Some(slot) = application.pending_slot(db, owner, error.cause(db), None) =>
         {
-            return Ok(Some(TyId::invalid(db, error.cause(db).clone())));
+            return Ok(Some(slot));
         }
         other => other,
     };

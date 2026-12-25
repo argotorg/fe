@@ -286,10 +286,7 @@ pub fn eval_const_instance_with_evidence<'db>(
         .into();
     EvalReport {
         outcome,
-        evidence: EvalEvidence {
-            reflected_ingots: machine.reflected_ingots,
-            impl_ingots: machine.impl_ingots,
-        },
+        evidence: machine.into_evidence(),
     }
 }
 
@@ -543,10 +540,7 @@ fn eval_meta_hook<'db>(
     };
     EvalReport {
         outcome,
-        evidence: EvalEvidence {
-            reflected_ingots: machine.reflected_ingots,
-            impl_ingots: machine.impl_ingots,
-        },
+        evidence: machine.into_evidence(),
     }
 }
 
@@ -736,7 +730,6 @@ struct CtfeMachine<'db, 'body> {
     reflected_ingots: Vec<Ingot<'db>>,
     /// Defining ingots of trait impls witnessed by `implements<P>` queries
     /// during this evaluation, deduplicated in encounter order.
-    impl_ingots: Vec<Ingot<'db>>,
     selected: crate::analysis::ty::const_ty::ConstSelections<'db>,
     /// Monotonic counter for lexically closed compile-time bindings and pattern scopes.
     next_scope_id: u64,
@@ -1445,7 +1438,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             const_results: FxHashMap::default(),
             const_stack: Vec::new(),
             reflected_ingots: Vec::new(),
-            impl_ingots: Vec::new(),
             selected: vec![],
             next_scope_id: 1,
             derive_subject_delegation: None,
@@ -1615,13 +1607,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         if sem_const_dependency(self.db, value).is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));
             let value_id = self.force_term(term, ConstDemandKind::Value, origin)?;
-            if self.config.profile.allows_reflection()
-                && let SemConstValue::Description(input) = value.value(self.db)
-                && let Some(proof) =
-                    crate::analysis::ty::const_ty::const_selection_proof(self.db, *input)
-            {
-                self.record_impl_proof(&proof, origin)?;
-            }
             return Ok(CtfeValue::concrete(self.db, value_id));
         }
         let value =
@@ -1706,6 +1691,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> EvalResult<'db, SemConstId<'db>> {
         let origin = cref.origin(self.db);
         self.bump(origin)?;
+        self.selected.extend(cref.support(self.db));
         let key = cref.instance(self.db);
         if let Some(result) = self.const_results.get(&key) {
             return result.clone();
@@ -1714,14 +1700,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::RecursiveConst { origin }.into());
         }
 
-        let env = key.impl_env(self.db);
-        let cx = crate::analysis::ty::trait_resolution::TraitSolveCx::new(
-            self.db,
-            env.normalization_scope(self.db),
-        )
-        .with_assumptions(env.assumptions(self.db));
-        self.selected
-            .extend(env.witnesses(self.db).iter().map(|&goal| (cx, goal)));
         self.const_stack.push(key);
         let saved_budget = self.isolate_const_ref_budget.then(|| {
             let saved = (self.steps, self.config.step_limit);
@@ -4578,7 +4556,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let (answer, evidence) = reflected_goal(self.db, solve_cx, goal);
                 match answer {
                     GoalSatisfiability::Satisfied(_) => {
-                        self.record_impl_proof(evidence, origin)?;
+                        self.selected.extend(&evidence.witnesses);
                         Ok(CtfeConstValue::bool(true))
                     }
                     GoalSatisfiability::UnSat(_) => Ok(CtfeConstValue::bool(false)),
@@ -6257,46 +6235,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ty,
             scope,
             assumptions,
-        );
-        self.record_impl_proof(&proof, origin)?;
+        )
+        .into_parts();
+        self.selected.extend(proof.witnesses);
         CtfeError::check_pending(self.db, origin, ty)?;
         Ok(ty)
     }
 
-    fn record_impl_proof(
-        &mut self,
-        evidence: &crate::analysis::ty::trait_resolution::ProofEvidence<'db>,
-        origin: SemOrigin<'db>,
-    ) -> Result<(), CtfeError<'db>> {
-        // Header lowering normalizes the self type before matching. Replay
-        // only admitted witnesses, including prerequisites of nested headers.
-        let mut work = evidence.witnesses.clone();
-        let mut seen = rustc_hash::FxHashSet::default();
-        while let Some(witness) = work.pop() {
-            if !seen.insert(witness) {
-                continue;
-            }
-            self.bump(origin)?;
-            if let Some((args, assumptions)) = witness
-                .item
-                .candidate_header_inputs(self.db, witness.binding)
-            {
-                for ty in args {
-                    let (_, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
-                        self.db,
-                        ty,
-                        witness.item.scope(),
-                        assumptions,
-                    );
-                    work.extend(proof.witnesses);
-                }
-            }
-            let ingot = witness.item.top_mod(self.db).ingot(self.db);
-            if !self.impl_ingots.contains(&ingot) {
-                self.impl_ingots.push(ingot);
+    fn into_evidence(self) -> EvalEvidence<'db> {
+        let mut impl_ingots = Vec::new();
+        for item in self.selected {
+            let ingot = item.top_mod(self.db).ingot(self.db);
+            if !impl_ingots.contains(&ingot) {
+                impl_ingots.push(ingot);
             }
         }
-        Ok(())
+        EvalEvidence {
+            reflected_ingots: self.reflected_ingots,
+            impl_ingots,
+        }
     }
 
     fn resolve_user_call_site(

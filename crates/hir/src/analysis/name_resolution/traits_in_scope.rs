@@ -8,12 +8,26 @@ use crate::analysis::{
     },
 };
 
-/// Returns the all traits that are available in the given scope.
+/// Returns all traits that are available in the given scope.
 pub fn available_traits_in_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
 ) -> &'db IndexSet<Trait<'db>> {
+    &trait_scope(db, scope).0
+}
+
+type VisibleTraits<'db> = (IndexSet<Trait<'db>>, Result<(), crate::hir_def::Mod<'db>>);
+fn trait_scope<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> &'db VisibleTraits<'db> {
     available_traits_in_scope_impl(db, TraitScope::new(db, item_scope(db, scope)))
+}
+
+pub(super) fn require_trait_imports<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Result<(), crate::analysis::ty::trait_resolution::PendingReason> {
+    trait_scope(db, scope)
+        .1
+        .map_err(|_| crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule)
 }
 
 /// The candidates a method call or `Type::Item` path chooses among: a sole
@@ -95,7 +109,7 @@ pub(crate) fn declared_super_traits<'db>(
 pub(crate) fn available_traits_in_scope_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     t_scope: TraitScope<'db>,
-) -> IndexSet<Trait<'db>> {
+) -> VisibleTraits<'db> {
     let mut traits = IndexSet::default();
     let scope = t_scope.scope(db);
 
@@ -138,12 +152,13 @@ pub(crate) fn available_traits_in_scope_impl<'db>(
         }
     }
 
+    let mut settled = crate::core::meta_pending::trait_imports(db, scope);
     if let Some(parent) = scope.parent(db) {
-        let parent_traits = available_traits_in_scope(db, parent);
-        traits.extend(parent_traits.iter().copied());
+        let (outer, status) = trait_scope(db, parent);
+        traits.extend(outer.iter().copied());
+        settled = settled.and(*status);
     }
-
-    traits
+    (traits, settled)
 }
 
 #[salsa::interned]

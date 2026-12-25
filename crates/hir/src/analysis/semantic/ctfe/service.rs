@@ -27,8 +27,8 @@ use crate::analysis::{
         },
         const_expr::{ConstExpr, ConstExprId, ConstInvocation},
         const_ty::{
-            ConstSelections, ConstTyData, ConstTyId, const_ty_from_assoc_const_use,
-            const_ty_from_sem_const, select_inherent_const,
+            ConstSelections, ConstTyData, ConstTyId, const_ty_from_sem_const, select_assoc_const,
+            select_inherent_const,
         },
         evidence::EvidenceList,
         subst::instantiate_scoped_into,
@@ -2088,8 +2088,7 @@ fn force_const_computation_in_context<'db>(
     let result = match computation.entry(db) {
         ConstEntry::Resolved(key) => cx.execute_body(db, key, args, origin),
         ConstEntry::Associated(use_) => {
-            cx.selected.push((use_.solve_cx(db), use_.inst()));
-            let Some(const_ty) = const_ty_from_assoc_const_use(db, use_) else {
+            let Some(const_ty) = select_assoc_const(db, use_, &mut cx.selected) else {
                 let dependent = use_
                     .inst()
                     .args(db)

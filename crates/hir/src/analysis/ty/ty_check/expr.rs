@@ -7549,14 +7549,6 @@ fn resolve_ident_expr<'db>(
         let Ok(res) = bucket.pick_any(&[NameDomain::VALUE, NameDomain::TYPE]) else {
             return ResolvedPathInBody::Invalid;
         };
-        // Block lookup can succeed through an import whose prefix
-        // currently resolves to a shadowed outer item.
-        if res.derivation.use_stmt().is_some()
-            && let Some(module) =
-                crate::core::meta_pending::pending_name(db, scope, ident, NameDomain::VALUE)
-        {
-            return ResolvedPathInBody::PendingDependency(module);
-        }
         let Ok(reso) =
             resolve_name_res_with_minter(db, res, path, scope, env.assumptions(), lowering_cx)
         else {
@@ -7575,15 +7567,16 @@ fn resolve_ident_expr<'db>(
         }
 
         let scope = block.scope;
-        if ref_frame.is_none()
-            && let Some(module) = crate::core::meta_pending::pending_block_value(db, scope, ident)
-        {
-            return ResolvedPathInBody::PendingDependency(module);
-        }
         let directive = QueryDirective::for_scope(db, scope).disallow_lex();
         let query = EarlyNameQueryId::new(db, ident, scope, directive);
-        let bucket = resolve_query(db, query);
-
+        let bucket = if ref_frame.is_some() {
+            resolve_query(db, query)
+        } else {
+            match crate::core::meta_pending::lookup(db, query, NameDomain::VALUE, true) {
+                Ok(bucket) => bucket,
+                Err(module) => return ResolvedPathInBody::PendingDependency(module),
+            }
+        };
         let filtered = ref_frame.map(|frame| {
             crate::analysis::name_resolution::path_resolver::block_names_in_frame(db, bucket, frame)
         });
@@ -7657,17 +7650,15 @@ fn resolve_ident_expr<'db>(
         (env.scope(), false)
     };
     // Locals and quote-frame bindings above take precedence over imports.
-    if let Some(module) =
-        crate::core::meta_pending::pending_name(db, lookup_scope, ident, NameDomain::VALUE)
-    {
-        return ResolvedPathInBody::PendingDependency(module);
-    }
     let mut directive = QueryDirective::for_scope(db, lookup_scope);
     if disallow_lex {
         directive = directive.disallow_lex();
     }
     let query = EarlyNameQueryId::new(db, ident, lookup_scope, directive);
-    let bucket = resolve_query(db, query);
+    let bucket = match crate::core::meta_pending::lookup(db, query, NameDomain::VALUE, true) {
+        Ok(bucket) => bucket,
+        Err(module) => return ResolvedPathInBody::PendingDependency(module),
+    };
     match resolve_bucket(bucket, lookup_scope) {
         ResolvedPathInBody::Invalid => ResolvedPathInBody::NewBinding(ident),
         r => r,

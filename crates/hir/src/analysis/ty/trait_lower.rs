@@ -390,15 +390,26 @@ fn lower_impl_trait_candidate<'db>(
 /// so the lowered header is cached per impl. The sealed-marker admissibility
 /// check lowers marker impls eagerly; if that re-enters this header, the impl
 /// is not a candidate until the cycle converges.
-#[salsa::tracked(returns(copy), cycle_initial=lower_impl_trait_header_cycle_initial)]
 pub(crate) fn lower_impl_trait_header<'db>(
     db: &'db dyn HirAnalysisDb,
-    impl_trait: ImplTrait<'db>,
+    item: ImplTrait<'db>,
 ) -> Option<ImplementorId<'db>> {
+    candidate_header(db, item).map(|pair| pair.0)
+}
+
+type CandidateHeader<'db> = (
+    ImplementorId<'db>,
+    crate::core::semantic::LoweredImplHeader<'db>,
+);
+#[salsa::tracked(returns(copy), cycle_initial=lower_impl_trait_header_cycle_initial)]
+pub(super) fn candidate_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Option<CandidateHeader<'db>> {
     // Delegate trait-ref lowering and ingot checks to the semantic helper on
     // `ImplTrait`. If lowering fails or the ingot rule is violated, this
     // returns `None`.
-    let trait_inst = impl_trait.candidate_trait_inst_result(db).ok()?;
+    let (trait_inst, header) = impl_trait.trait_inst_result_in_mode(db, true).ok()?;
 
     // Semantic generic parameters for this impl-trait block.
     let params = impl_trait.impl_params(db);
@@ -411,14 +422,14 @@ pub(crate) fn lower_impl_trait_header<'db>(
         ImplementorOrigin::Hir(impl_trait),
     );
 
-    Some(implementor)
+    Some((implementor, header))
 }
 
 fn lower_impl_trait_header_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _impl_trait: ImplTrait<'db>,
-) -> Option<ImplementorId<'db>> {
+) -> Option<CandidateHeader<'db>> {
     None
 }
 

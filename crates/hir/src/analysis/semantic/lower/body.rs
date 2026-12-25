@@ -22,10 +22,7 @@ use crate::{
         },
         ty::{
             const_expr::{ConstExpr, ConstExprId, ConstInvocation},
-            const_ty::{
-                ConstTyData, ConstTyId, const_ty_or_abstract_from_assoc_const_use,
-                const_ty_or_abstract_from_inherent_const_use,
-            },
+            const_ty::{ConstTyData, ConstTyId},
             normalize::normalize_ty,
             shape::{Shape, SumKind, sum_kind},
             ty_check::{
@@ -1836,18 +1833,16 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         // Unresolved selection remains a typed description. Resolved constants
         // above retain their reference identity until the body is complete, so
         // evaluation can use the machine's const cycle detection.
-        let symbolic_const_ty = match const_ref {
-            ConstRef::TraitConst { use_: assoc, .. } => {
-                const_ty_or_abstract_from_assoc_const_use(self.db, assoc, ty)
-            }
-            ConstRef::InherentConst(use_) => {
-                const_ty_or_abstract_from_inherent_const_use(self.db, use_, ty)
-            }
-            ConstRef::Const(_) => None,
+        let term = match const_ref {
+            ConstRef::TraitConst { use_, .. } => ConstExpr::TraitConst(use_),
+            ConstRef::InherentConst(use_) => ConstExpr::InherentConst(use_),
+            ConstRef::Const(_) => unreachable!("named constant has a semantic instance"),
         };
-        if let Some(const_ty) = symbolic_const_ty
-            && let Some(symbolic) = sem_const_from_ty(self.db, TyId::const_ty(self.db, const_ty))
-        {
+        let const_ty = ConstTyId::new(
+            self.db,
+            ConstTyData::Abstract(ConstExprId::new(self.db, term), ty),
+        );
+        if let Some(symbolic) = sem_const_from_ty(self.db, TyId::const_ty(self.db, const_ty)) {
             return self.emit_expr_with_origin(
                 SemOrigin::Expr(expr),
                 ty,

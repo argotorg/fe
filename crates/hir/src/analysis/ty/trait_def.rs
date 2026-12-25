@@ -1,5 +1,6 @@
 //! This module contains all trait related types definitions.
 
+use crate::analysis::probe::{Choice, Probe, Stop, Witnessed};
 use crate::{
     analysis::ty::{
         method_cmp::{compare_impl_method, method_param_correspondence},
@@ -28,8 +29,9 @@ use super::{
     shape::Shape,
     trait_lower::collect_implementor_methods,
     trait_resolution::{
-        CanonicalGoalQuery, TraitSolveCx, constraint::collect_candidate_constraints,
-        is_goal_query_satisfiable, is_goal_satisfiable, normalize_trait_inst_preserving_validity,
+        CanonicalGoalQuery, ProofEvidence, Subgoals, TraitSolveCx,
+        constraint::collect_candidate_constraints, is_goal_satisfiable,
+        normalize_trait_inst_preserving_validity,
     },
     ty_def::{BorrowKind, ShapeMode, TyBase, TyData, TyId},
     ty_lower::{CompleteSubst, ParamBasis, ParamDomainId, ParamKey, PartialSubst, param_schema},
@@ -462,52 +464,48 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
 ) -> Selection<ResolvedImplInstance<'db>> {
-    match resolve_trait_impl_instance_query(db, solve_cx, inst) {
-        ImplSelection::Unique(resolved) => Selection::Unique(resolved),
-        ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
-        ImplSelection::PendingDependency(reason) => Selection::PendingDependency(reason),
-        ImplSelection::NotFound => Selection::NotFound,
+    match resolve_trait_impl_instance_query(db, solve_cx, inst, false) {
+        Ok(Choice::Selected(value)) => Selection::Unique(*value.value()),
+        Ok(Choice::Ambiguous(())) => Selection::Ambiguous(IndexSet::new()),
+        Err(Stop::Wait(reason)) => Selection::PendingDependency(reason),
+        Ok(Choice::Absent) | Err(Stop::Fault(())) => Selection::NotFound,
     }
 }
 
-/// An implementation selection, without candidates for an ambiguous one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-enum ImplSelection<'db> {
-    PendingDependency(PendingReason),
-    Unique(ResolvedImplInstance<'db>),
-    Ambiguous,
-    NotFound,
-}
+type ImplSelection<'db> = Probe<Choice<Witnessed<'db, ResolvedImplInstance<'db>>>>;
 
 /// Call sites and method checks select the same implementations repeatedly.
-#[salsa::tracked(returns(copy), cycle_initial = resolve_trait_impl_instance_cycle_initial)]
-fn resolve_trait_impl_instance_query<'db>(
+#[salsa::tracked(returns(clone), cycle_initial = resolve_trait_impl_instance_cycle_initial)]
+pub(super) fn resolve_trait_impl_instance_query<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
+    trace: bool,
 ) -> ImplSelection<'db> {
     let assumptions = solve_cx.assumptions();
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
-    match solve_cx.select_impl(db, inst) {
+    let (selection, proof) = solve_cx.select_with_proof(db, inst, trace);
+    match selection {
         // A unique proof can still bind a caller's inference variables.
         // Instance construction has no caller table to commit those bindings.
         Selection::Unique(_)
             if super::visitor::collect_flags(db, inst)
                 .contains(super::ty_def::TyFlags::HAS_VAR) =>
         {
-            ImplSelection::Ambiguous
+            Ok(Choice::Ambiguous(()))
         }
         Selection::Unique(selected) => complete_selected_impl(db, selected)
             .and_then(|selected| instantiate_selected_impl(db, selected, inst))
-            .map_or(ImplSelection::NotFound, ImplSelection::Unique),
+            .map(|value| Choice::Selected(Witnessed::new(value, proof)))
+            .ok_or(Stop::Fault(())),
         // There is deliberately no resolved instance for a non-unique
         // selection. Re-unifying each candidate would both fabricate evidence
         // the caller must not consume and attempt to fold inference variables
         // owned by the caller through a fresh local table.
-        Selection::Ambiguous(_) => ImplSelection::Ambiguous,
-        Selection::PendingDependency(reason) => ImplSelection::PendingDependency(reason),
-        Selection::NotFound => ImplSelection::NotFound,
+        Selection::Ambiguous(_) => Ok(Choice::Ambiguous(())),
+        Selection::PendingDependency(reason) => Err(Stop::Wait(reason)),
+        Selection::NotFound => Ok(Choice::Absent),
     }
 }
 
@@ -520,8 +518,9 @@ fn resolve_trait_impl_instance_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _inst: TraitInstId<'db>,
+    _trace: bool,
 ) -> ImplSelection<'db> {
-    ImplSelection::NotFound
+    Ok(Choice::Ambiguous(()))
 }
 
 /// A selected method retains the proof origin and the nominal trait reference.
@@ -653,55 +652,54 @@ impl<'db> ResolvedMethodInstance<'db> {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct ProbeBounds {
-    pub pending: Option<PendingReason>,
-    pub needs_confirmation: bool,
-}
-
-/// Solve sibling predicates in one speculative table. Only a changed
-/// substitution warrants retrying an undecided goal. None rules out the impl.
-pub(crate) fn probe_impl_bounds<'db>(
+/// Only the selected branch may export proofs. Siblings share the caller's
+/// speculative table, including substitutions learned after a delayed goal.
+pub(crate) fn probe_impl_bounds<'db, const TRACE: bool>(
     db: &'db dyn HirAnalysisDb,
     cx: TraitSolveCx<'db>,
     table: &mut UnificationTable<'db>,
     constraints: PredicateListId<'db>,
-) -> Option<ProbeBounds> {
-    let mut ready = constraints.list(db).to_vec();
-    let mut delayed = Vec::new();
+) -> Probe<Choice<Witnessed<'db, ()>>> {
+    let mut goals = Subgoals::from(constraints.list(db).to_vec());
+    let mut proof = ProofEvidence::default();
     loop {
-        while let Some(goal) = ready.pop() {
+        while let Some(goal) = goals.ready.pop() {
             let goal = goal.fold_with(db, table);
             let query = CanonicalGoalQuery::new(db, goal, cx.assumptions());
-            match is_goal_query_satisfiable(db, cx, &query) {
-                GoalSatisfiability::UnSat(_) => return None,
+            let (answer, evidence) = super::trait_resolution::is_query_satisfiable(
+                db,
+                cx.origin_view(),
+                query.canonical(),
+                TRACE,
+            );
+            match answer {
+                GoalSatisfiability::UnSat(_) => return Ok(Choice::Absent),
                 GoalSatisfiability::Satisfied(solution) => {
-                    let solved = query.extract_solution(table, solution).inst;
-                    let _ = table.unify(goal, solved);
+                    let solved = query.extract_solution(table, *solution).inst;
+                    match table.unify(goal, solved) {
+                        Ok(()) => {}
+                        Err(super::unify::UnificationError::PendingDependency) => {
+                            goals.delayed.push((goal, Some(PendingReason::Input)));
+                            continue;
+                        }
+                        Err(_) => return Ok(Choice::Absent),
+                    }
+                    proof.witnesses.extend(&evidence.witnesses);
                 }
-                GoalSatisfiability::PendingDependency(reason) => delayed.push((goal, Some(reason))),
-                GoalSatisfiability::NeedsConfirmation { .. }
-                | GoalSatisfiability::ContainsInvalid => delayed.push((goal, None)),
+                GoalSatisfiability::PendingDependency(reason) => {
+                    goals.delayed.push((goal, Some(*reason)))
+                }
+                GoalSatisfiability::NeedsConfirmation { .. } => goals.delayed.push((goal, None)),
+                GoalSatisfiability::ContainsInvalid => return Err(Stop::Fault(())),
             }
         }
-        delayed.retain(|(goal, _)| {
-            let folded = goal.fold_with(db, table);
-            if folded == *goal {
-                return true;
+        match goals.wake(db, table) {
+            Some(Some(reason)) => return Err(Stop::Wait(reason)),
+            Some(None) => return Ok(Choice::Ambiguous(())),
+            None if goals.ready.is_empty() => {
+                return Ok(Choice::Selected(Witnessed::new((), proof)));
             }
-            ready.push(folded);
-            false
-        });
-        if ready.is_empty() {
-            let mut result = ProbeBounds::default();
-            for (_, reason) in delayed {
-                if let Some(reason) = reason {
-                    reason.record(&mut result.pending);
-                } else {
-                    result.needs_confirmation = true;
-                }
-            }
-            return Some(result);
+            None => {}
         }
     }
 }
@@ -729,15 +727,21 @@ pub(crate) fn associated_item_impls<'db>(
         report_blocked,
         |table, inst, mut pending| {
             pending = pending.max(inst.pending_dependency(db));
-            let Some(bounds) = probe_impl_bounds(db, solve_cx, table, inst.constraints(db)) else {
-                return false;
-            };
-            pending = pending.max(bounds.pending);
+            let confirmed =
+                match probe_impl_bounds::<false>(db, solve_cx, table, inst.constraints(db)) {
+                    Ok(Choice::Absent) | Err(Stop::Fault(_)) => return false,
+                    Err(Stop::Wait(reason)) => {
+                        reason.record(&mut pending);
+                        false
+                    }
+                    Ok(Choice::Ambiguous(())) => false,
+                    Ok(Choice::Selected(_)) => true,
+                };
             if let Some(reason) = pending {
                 report_pending(inst.trait_(db).def(db), reason);
                 return false;
             }
-            !bounds.needs_confirmation
+            confirmed
         },
     )
 }

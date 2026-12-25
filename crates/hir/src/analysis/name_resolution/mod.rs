@@ -50,6 +50,14 @@ pub fn resolve_query<'db>(
     name_resolver.resolve_query(query)
 }
 
+pub(crate) fn walk_open<'db>(
+    db: &'db dyn HirAnalysisDb,
+    query: EarlyNameQueryId<'db>,
+    cx: &mut crate::core::meta_pending::CheckCx<'db>,
+) -> Result<NameResBucket<'db>, crate::hir_def::Mod<'db>> {
+    name_resolver::NameResolver::new(db, &DefaultImporter).walk(query, Some(cx))
+}
+
 /// Performs import resolution analysis. This pass only checks correctness of
 /// the imports and doesn't emit other name resolutions errors.
 pub struct ImportAnalysisPass {}

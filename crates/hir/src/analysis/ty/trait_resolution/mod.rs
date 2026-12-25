@@ -37,7 +37,7 @@ use salsa::SalsaValue;
 
 pub(crate) mod constraint;
 mod table_solver;
-pub(crate) use table_solver::{header_ty_may_unify, pending_header_may_match};
+pub(crate) use table_solver::{Subgoals, header_ty_may_unify, pending_header_may_match};
 
 pub(crate) use table_solver::answering_assumption;
 
@@ -254,6 +254,18 @@ impl<'db> TraitSolveCx<'db> {
         db: &'db dyn HirAnalysisDb,
         inst: TraitInstId<'db>,
     ) -> Selection<ImplementorId<'db>> {
+        self.select_with_proof(db, inst, false).0
+    }
+
+    pub(crate) fn select_with_proof(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        inst: TraitInstId<'db>,
+        trace: bool,
+    ) -> (Selection<ImplementorId<'db>>, ProofEvidence<'db>) {
+        let solve = |q: &CanonicalGoalQuery<'db>| {
+            is_query_satisfiable(db, self.origin_view(), q.canonical(), trace).clone()
+        };
         let scope = self.normalization_scope_for_trait_inst(db, inst);
         let inst = normalize_trait_inst_preserving_validity(db, inst, scope, self.assumptions);
         // An assumption proves a bound; it is not a second implementation.
@@ -265,7 +277,7 @@ impl<'db> TraitSolveCx<'db> {
                 .values()
                 .any(|ty| ty.has_var(db))
         {
-            is_goal_satisfiable(db, self, inst)
+            solve(&CanonicalGoalQuery::new(db, inst, self.assumptions))
         } else {
             let query = CanonicalGoalQuery::from_query(
                 db,
@@ -275,14 +287,17 @@ impl<'db> TraitSolveCx<'db> {
                     require_impl: true,
                 },
             );
-            match is_goal_query_satisfiable(db, self, &query) {
+            match solve(&query) {
                 // A bound with no provable implementation can still be supplied
                 // by the caller. Incomplete searches cannot establish this.
-                GoalSatisfiability::UnSat(_) => is_goal_satisfiable(db, self, inst),
+                (GoalSatisfiability::UnSat(_), _) => {
+                    solve(&CanonicalGoalQuery::new(db, inst, self.assumptions))
+                }
                 result => result,
             }
         };
-        match result {
+        let (result, proof) = result;
+        let selection = match result {
             GoalSatisfiability::Satisfied(solution) => {
                 Selection::Unique(solution.value.implementor)
             }
@@ -293,7 +308,8 @@ impl<'db> TraitSolveCx<'db> {
             GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => {
                 Selection::NotFound
             }
-        }
+        };
+        (selection, proof)
     }
 
     pub(crate) fn search_ingots_for_trait_inst(
@@ -397,17 +413,52 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     }
 }
 
-/// Only the associated values actually demanded by the solved goal
-/// contribute dependencies. Other members may have unrelated proofs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-pub(crate) struct ImplWitness<'db> {
-    pub item: ImplTrait<'db>,
-    pub binding: Option<IdentId<'db>>,
-}
-
 #[derive(Default, Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(crate) struct ProofEvidence<'db> {
-    pub witnesses: Vec<ImplWitness<'db>>,
+    pub witnesses: Vec<ImplTrait<'db>>,
+}
+
+impl<'db> ProofEvidence<'db> {
+    // Index construction must remain independent of solving. Discharge the
+    // retained inputs only for an admitted answer and its demanded bindings.
+    pub(crate) fn admit(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        item: ImplTrait<'db>,
+        bindings: Vec<IdentId<'db>>,
+    ) {
+        self.witnesses.push(item);
+        let Some((_, header)) = super::trait_lower::candidate_header(db, item) else {
+            return;
+        };
+        let mut normalise = |ty| {
+            let (_, proof) = super::normalize::normalize_reflection_input(
+                db,
+                ty,
+                item.scope(),
+                header.assumptions,
+            )
+            .into_parts();
+            self.witnesses.extend(proof.witnesses);
+        };
+        normalise(header.raw_self);
+        for inst in std::iter::once(header.inst).chain(header.assumptions.list(db).iter().copied())
+        {
+            for &ty in inst
+                .args(db)
+                .iter()
+                .skip(usize::from(inst == header.inst))
+                .chain(inst.assoc_type_bindings(db).values())
+            {
+                normalise(ty);
+            }
+        }
+        for name in bindings {
+            if let Some(ty) = super::trait_lower::lower_candidate_impl_assoc_ty(db, item, name) {
+                normalise(ty);
+            }
+        }
+    }
 }
 type QueryResult<'db> = (GoalSatisfiability<'db>, ProofEvidence<'db>);
 
@@ -415,7 +466,7 @@ type QueryResult<'db> = (GoalSatisfiability<'db>, ProofEvidence<'db>);
     cycle_initial = is_query_satisfiable_cycle_initial,
     cycle_fn = is_query_satisfiable_cycle_fn
 )]
-fn is_query_satisfiable<'db>(
+pub(super) fn is_query_satisfiable<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<TraitSolverQuery<'db>>,

@@ -5489,6 +5489,14 @@ impl<'db> ConstRef<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>, EvidenceList<'db>)> {
+        self.trait_const_body_with_support(&mut Default::default(), db)
+    }
+
+    pub(crate) fn trait_const_body_with_support(
+        self,
+        proof: &mut super::trait_resolution::ProofEvidence<'db>,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>, EvidenceList<'db>)> {
         let ConstRef::TraitConst {
             use_,
             evidence,
@@ -5500,6 +5508,37 @@ impl<'db> ConstRef<'db> {
         let resolved = instantiated_selection(db, evidence, use_.solve_cx(db), use_.inst())?;
         let (body, ty, subst) =
             selected_assoc_const_body_template(db, use_.solve_cx(db), resolved, use_.name())?;
+        if let super::trait_def::ImplementorOrigin::Hir(item) = resolved.selected().origin(db) {
+            proof.admit(
+                db,
+                item,
+                use_.inst()
+                    .assoc_type_bindings(db)
+                    .keys()
+                    .map(|k| k.name)
+                    .collect(),
+            );
+        }
+        if let Some(selection) = evidence
+            && let Evidence::Impl { conds, .. } = selection.data(db)
+        {
+            let mut work = conds.clone();
+            while let Some(id) = work.pop() {
+                match id.data(db) {
+                    Evidence::Impl {
+                        selected, conds, ..
+                    } => {
+                        if let super::trait_def::ImplementorOrigin::Hir(item) = selected.origin(db)
+                        {
+                            proof.admit(db, item, Vec::new());
+                        }
+                        work.extend(conds);
+                    }
+                    Evidence::AssocTyBound(owner) => work.push(*owner),
+                    Evidence::Assumption(_) => {}
+                }
+            }
+        }
         let default = use_
             .inst()
             .def(db)
