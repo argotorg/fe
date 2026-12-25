@@ -7991,7 +7991,15 @@ fn reflection_computed_field_support() {
     );
     check_witness_dependency(&extra, "", "core::reflect::field_type(Container, 0)", false);
     check_witness(&extra, "", "core::reflect::field_type(Container, 1)");
-    check_witness(&extra, "let _ = core::reflect::size_of(Container)", "u8");
+    for query in [
+        "core::intrinsic::size_of<Container>()",
+        "core::intrinsic::storage_slots<Container>()",
+        "core::reflect::size_of(Container)",
+    ] {
+        let binding = format!("let _ = {query}");
+        check_witness_dependency(&extra, &format!("if false {{ {binding} }}"), "u8", false);
+        check_witness(&extra, &binding, "u8");
+    }
 }
 
 #[test]

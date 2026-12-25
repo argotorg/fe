@@ -720,6 +720,11 @@ enum ReflectionRequirement {
     Implements,
 }
 
+enum TypeEvidenceDemand {
+    Reflection(ReflectionRequirement),
+    IntrinsicLayout,
+}
+
 struct CtfeMachine<'db, 'body> {
     db: &'db dyn HirAnalysisDb,
     config: CtfeConfig,
@@ -2595,7 +2600,33 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
             }
             SExpr::CodeRegionRef { .. } => Err(CtfeError::NotConstEvaluable { origin }.into()),
-            SExpr::Const(SConst::Value(value)) => Ok(CtfeValue::concrete(self.db, value)),
+            SExpr::Const(SConst::Value(value)) => {
+                // Lowering folds concrete layout calls to integers. Recover the
+                // instantiated operand only when execution reaches that constant.
+                use crate::analysis::ty::ty_check::{ConstIntrinsicKind, SemanticExprLowering};
+                if let SemOrigin::Expr(expr) = origin {
+                    let key = self.frames[frame_idx].body.owner.key(self.db);
+                    let typed = key.typed_body(self.db);
+                    if let Some(SemanticExprLowering::ConstIntrinsic {
+                        callable,
+                        kind: ConstIntrinsicKind::SizeOf | ConstIntrinsicKind::StorageSlots,
+                    }) = typed.semantic_expr_lowering(expr)
+                    {
+                        let ty = *callable
+                            .generic_args()
+                            .first()
+                            .ok_or(CtfeError::InvalidBody { origin })?;
+                        let ty = self.normalize_type_operand(
+                            ty,
+                            key.owner(self.db).scope(),
+                            typed.assumptions(),
+                            origin,
+                        )?;
+                        self.record_type_evidence(TypeEvidenceDemand::IntrinsicLayout, ty, origin)?;
+                    }
+                }
+                Ok(CtfeValue::concrete(self.db, value))
+            }
             SExpr::Const(SConst::Description(value)) => self.load_sem_const(value, origin),
             SExpr::Const(SConst::Evidence(value)) => {
                 let SemConstValue::Description(template) = value.value(self.db) else {
@@ -3320,31 +3351,37 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(CtfeConstValue::int(self.db, result_ty, value))
     }
 
+    fn intrinsic_layout_ty(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        args: &[CtfeConstValue<'db>],
+        origin: SemOrigin<'db>,
+    ) -> Result<TyId<'db>, CtfeError<'db>> {
+        if !args.is_empty() {
+            return Err(CtfeError::NotConstEvaluable { origin });
+        }
+        let key = instance.key(self.db);
+        let ty = *key
+            .subst(self.db)
+            .generic_args(self.db)
+            .first()
+            .ok_or(CtfeError::NotConstEvaluable { origin })?;
+        self.normalize_type_operand(
+            ty,
+            key.owner(self.db).scope(),
+            key.instantiate_typed_body(self.db).assumptions(),
+            origin,
+        )
+    }
+
     fn eval_intrinsic_size_of(
-        &self,
+        &mut self,
         instance: SemanticInstance<'db>,
         result_ty: TyId<'db>,
         args: &[CtfeConstValue<'db>],
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
-        if !args.is_empty() {
-            return Err(CtfeError::NotConstEvaluable { origin }.into());
-        }
-        let ty = *instance
-            .key(self.db)
-            .subst(self.db)
-            .generic_args(self.db)
-            .first()
-            .ok_or(CtfeError::NotConstEvaluable { origin })?;
-        let ty = normalize_ty(
-            self.db,
-            ty,
-            instance.key(self.db).owner(self.db).scope(),
-            instance
-                .key(self.db)
-                .instantiate_typed_body(self.db)
-                .assumptions(),
-        );
+        let ty = self.intrinsic_layout_ty(instance, args, origin)?;
         let size = runtime_size_bytes(self.db, ty)
             .map_err(|error| match error {
                 RuntimeSizeError::Overflow => CtfeError::ArithmeticOverflow { origin },
@@ -3364,6 +3401,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 ))
             })?;
+        self.record_type_evidence(TypeEvidenceDemand::IntrinsicLayout, ty, origin)?;
         Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
     }
 
@@ -3382,9 +3420,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
-    fn record_reflected_ty(
+    fn record_type_evidence(
         &mut self,
-        requirement: ReflectionRequirement,
+        demand: TypeEvidenceDemand,
         ty: TyId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, ()> {
@@ -3641,7 +3679,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Option<Vec<(AdtDef<'db>, TyId<'db>, crate::analysis::probe::Support<'db>)>>,
             work: Vec<CollectorAction<'db>>,
             db: &'db dyn HirAnalysisDb,
-            ingots: &'a mut Vec<Ingot<'db>>,
+            ingots: Option<&'a mut Vec<Ingot<'db>>>,
             expanded_tys: FxHashSet<TyId<'db>>,
             active_ty_depths: FxHashMap<TyId<'db>, usize>,
             active_adt_reentries: usize,
@@ -3767,10 +3805,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     depth,
                     previous,
                 });
-                if let Some(ingot) = ty.ingot(self.db)
-                    && !self.ingots.contains(&ingot)
+                if let Some(ingots) = &mut self.ingots
+                    && let Some(ingot) = ty.ingot(self.db)
+                    && !ingots.contains(&ingot)
                 {
-                    self.ingots.push(ingot);
+                    ingots.push(ingot);
                 }
                 // Walk arguments before pushing this ADT, including on incomplete retries.
                 self.work.push(ExpandAdt(ty, epoch));
@@ -3835,13 +3874,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let mut collector = IngotCollector {
             layout_inputs: matches!(
-                requirement,
-                ReflectionRequirement::SizeOf | ReflectionRequirement::Describe
+                demand,
+                TypeEvidenceDemand::IntrinsicLayout
+                    | TypeEvidenceDemand::Reflection(
+                        ReflectionRequirement::SizeOf | ReflectionRequirement::Describe
+                    )
             )
             .then(Vec::new),
             work: vec![EnterTy(ty, 0)],
             db: self.db,
-            ingots: &mut self.reflected_ingots,
+            ingots: matches!(demand, TypeEvidenceDemand::Reflection(_))
+                .then_some(&mut self.reflected_ingots),
             expanded_tys: FxHashSet::default(),
             active_ty_depths: FxHashMap::default(),
             active_adt_reentries: 0,
@@ -3955,7 +3998,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 origin,
             )));
         }
-        self.record_reflected_ty(requirement, ty, origin)?;
+        self.record_type_evidence(TypeEvidenceDemand::Reflection(requirement), ty, origin)?;
         Ok(ty)
     }
 
@@ -4040,6 +4083,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )?;
                 let size = self.reflect_type_size_bytes(ty, origin)?;
+                self.record_type_evidence(TypeEvidenceDemand::IntrinsicLayout, ty, origin)?;
                 Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
             }
             ReflectIntrinsic::KindOf => {
@@ -7104,27 +7148,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn eval_intrinsic_storage_slots(
-        &self,
+        &mut self,
         instance: SemanticInstance<'db>,
         result_ty: TyId<'db>,
         args: &[CtfeConstValue<'db>],
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
-        if !args.is_empty() {
-            return Err(CtfeError::NotConstEvaluable { origin }.into());
-        }
-        let key = instance.key(self.db);
-        let ty = *key
-            .subst(self.db)
-            .generic_args(self.db)
-            .first()
-            .ok_or(CtfeError::NotConstEvaluable { origin })?;
-        let ty = normalize_ty(
-            self.db,
-            ty,
-            key.owner(self.db).scope(),
-            key.instantiate_typed_body(self.db).assumptions(),
-        );
+        let ty = self.intrinsic_layout_ty(instance, args, origin)?;
         let slots = storage_slot_span(self.db, ty)
             .map_err(|_| CtfeError::InvalidOperation {
                 origin,
@@ -7138,6 +7168,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 ))
             })?;
+        self.record_type_evidence(TypeEvidenceDemand::IntrinsicLayout, ty, origin)?;
         Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(slots)))
     }
 
@@ -9702,8 +9733,11 @@ impl<T> Trait for Container<T> { type Output = A0<Container<Container<T>>> }
                 ..CtfeConfig::default()
             },
         );
-        let result =
-            machine.record_reflected_ty(ReflectionRequirement::Ground, ty, SemOrigin::Synthetic);
+        let result = machine.record_type_evidence(
+            TypeEvidenceDemand::Reflection(ReflectionRequirement::Ground),
+            ty,
+            SemOrigin::Synthetic,
+        );
         assert!(
             matches!(
                 result,
