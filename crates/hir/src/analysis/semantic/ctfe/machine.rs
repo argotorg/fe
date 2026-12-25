@@ -4083,7 +4083,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )?;
                 let size = self.reflect_type_size_bytes(ty, origin)?;
-                self.record_type_evidence(TypeEvidenceDemand::IntrinsicLayout, ty, origin)?;
                 Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
             }
             ReflectIntrinsic::KindOf => {

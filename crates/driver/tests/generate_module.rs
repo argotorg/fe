@@ -8062,6 +8062,30 @@ impl Outer for [u8; 1] {{}}"
 }
 
 #[test]
+fn reflection_irrefutable_or_pattern_support() {
+    for (declaration, flag) in [
+        ("", "Holder<Identity<DepYes>>::FLAG"),
+        ("const FLAG: bool = Holder<Identity<DepYes>>::FLAG", "FLAG"),
+    ] {
+        for reached in [true, false] {
+            let extra = format!(
+                "type Identity<T: Mark> = T
+impl<T> Holder<T> {{ pub const FLAG: bool = true }}
+{declaration}
+const fn length() -> usize {{
+    if {reached} {{
+        let (false | {flag}, _) = (true, true)
+        1
+    }} else {{ 1 }}
+}}
+impl Outer for [u8; length()] {{}}"
+            );
+            check_witness_dependency(&extra, "", "[u8; 1]", reached);
+        }
+    }
+}
+
+#[test]
 fn reflection_pattern_alias_support() {
     for reached in [true, false] {
         let extra = format!(

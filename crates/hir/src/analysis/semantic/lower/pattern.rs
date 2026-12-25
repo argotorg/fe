@@ -370,8 +370,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 }
             }
             ValidatedPatKind::Or(pats) => {
-                if let Some(&first) = pats.first() {
-                    self.emit_binding_support(first);
+                for &alternative in pats {
+                    self.emit_binding_support(alternative);
                 }
             }
             ValidatedPatKind::Wildcard { .. } => {}
