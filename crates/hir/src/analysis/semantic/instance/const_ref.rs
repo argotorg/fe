@@ -34,7 +34,7 @@ use crate::{
             ty_check::{
                 BodyOwner, Callable, ConstRef, EffectParamSite, EffectProviderSpecialization,
             },
-            ty_def::{BorrowKind, TyFlags, TyId},
+            ty_def::{BorrowKind, TyData, TyFlags, TyId},
             ty_lower::{ParamKey, ParamSchemaId},
             visitor::{TyVisitable, TyVisitor, collect_flags},
         },
@@ -323,6 +323,7 @@ fn signatures_match<'db>(
 }
 
 pub(crate) struct SemanticCallCallee<'db> {
+    pub written_args: GenericSubst<'db>,
     pub dispatch: Option<DispatchProof<'db>>,
     pub key: SemanticInstanceKey<'db>,
     /// Whether the callee body is known without deferring to a generic bound.
@@ -787,6 +788,7 @@ fn semantic_callee_key_with_assumptions<'db>(
                 ImplEnv::empty(db, owner.scope()),
                 EvidenceList::none(db),
             ),
+            written_args: subst,
             dispatch: None,
             concrete_dispatch: true,
             effect_pairs,
@@ -1092,6 +1094,18 @@ fn semantic_callee_key_with_assumptions<'db>(
     // Checked call arguments can contain structural default templates. Resolve
     // ground nested consts before they become part of the callee's identity.
     let canon_env = ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None);
+    // Keep the argument computations on the call site, outside the canonical key.
+    let mut written_args = subst_args.clone();
+    let offset = CallableDef::Func(body_func).offset_to_explicit_params_position(db);
+    for &(index, operand) in &callable.const_operands {
+        if let Some(slot) = written_args.get_mut(offset + index)
+            && let TyData::ConstTy(term) = operand.data(db)
+            && let TyData::ConstTy(checked) = slot.data(db)
+        {
+            *slot = TyId::const_ty(db, term.swap_ty(db, checked.ty(db)));
+        }
+    }
+    let written_args = GenericSubst::for_owner(db, body_func.into(), written_args);
     for arg in &mut subst_args {
         *arg = canonicalize_ty_for_mode(db, *arg, canon_env, ConstCanonMode::Identity);
     }
@@ -1330,6 +1344,7 @@ fn semantic_callee_key_with_assumptions<'db>(
         evidence
     };
     Ok(Some(SemanticCallCallee {
+        written_args,
         dispatch: selected_trait_method.map(|(resolved, goal)| DispatchProof {
             selected: resolved.selected(),
             goal,

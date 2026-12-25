@@ -732,7 +732,7 @@ struct CtfeMachine<'db, 'body> {
     /// evaluation, deduplicated in encounter order.
     reflected_ingots: Vec<Ingot<'db>>,
     /// Cache body support separately from each reference's dispatch proof.
-    const_support: FxHashMap<SemanticInstanceKey<'db>, Vec<crate::hir_def::ImplTrait<'db>>>,
+    const_support: FxHashMap<SemanticInstanceKey<'db>, ValueSupport<'db>>,
     /// Working proof for the expression being evaluated. A constant computation
     /// returns its result proof. A generator reports only reflection judgments.
     term_support: Option<crate::analysis::ty::trait_resolution::ProofEvidence<'db>>,
@@ -763,6 +763,8 @@ type Witnesses<'db> = Vec<crate::hir_def::ImplTrait<'db>>;
 struct ValueSupport<'db> {
     inputs: Witnesses<'db>,
     fields: FxHashMap<usize, ValueSupport<'db>>,
+    // Repeated arrays share the element until a store creates an exception.
+    repeated: Option<(usize, Rc<ValueSupport<'db>>)>,
 }
 
 impl<'db> ValueSupport<'db> {
@@ -776,9 +778,23 @@ impl<'db> ValueSupport<'db> {
 
     fn collect(&self, out: &mut Witnesses<'db>) {
         out.extend(&self.inputs);
+        if let Some((len, element)) = &self.repeated
+            && self.fields.len() < *len
+        {
+            element.collect(out);
+        }
         for field in self.fields.values() {
             field.collect(out);
         }
+    }
+
+    fn component_mut(&mut self, index: usize) -> &mut Self {
+        self.fields.entry(index).or_insert_with(|| {
+            self.repeated
+                .as_ref()
+                .map(|(_, element)| element.as_ref().clone())
+                .unwrap_or_default()
+        })
     }
 
     fn projected(&self, path: &[CtfePathElem]) -> Self {
@@ -786,12 +802,17 @@ impl<'db> ValueSupport<'db> {
         let mut support = Self::default();
         for step in path {
             support.extend(current.inputs.iter().copied());
-            let Some(child) = current.fields.get(&step.component()) else {
+            let Some(child) = current
+                .fields
+                .get(&step.component())
+                .or_else(|| current.repeated.as_ref().map(|(_, v)| v.as_ref()))
+            else {
                 return support;
             };
             current = child;
         }
         support.extend(current.inputs.iter().copied());
+        support.repeated.clone_from(&current.repeated);
         support.fields.clone_from(&current.fields);
         support
     }
@@ -829,10 +850,19 @@ fn control_joins(body: &SemanticBody<'_>) -> Vec<Option<usize>> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct CallInputs<'a, 'db> {
+    frame: usize,
+    operands: &'a [SOperand],
+    written_args: Option<GenericSubst<'db>>,
+}
+
 struct CtfeFrame<'db, 'body> {
     body: &'body SemanticBody<'db>,
     locals: Vec<CtfeSlot<'db>>,
     support: FxHashMap<SLocalId, ValueSupport<'db>>,
+    written_args: Option<GenericSubst<'db>>,
+    const_inputs: FxHashMap<usize, Witnesses<'db>>,
     joins: Option<Vec<Option<usize>>>,
     control: FxHashMap<usize, ValueSupport<'db>>,
     // Structured result of a copy, construction or projection.
@@ -857,6 +887,8 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
             body,
             locals,
             support: FxHashMap::default(),
+            written_args: None,
+            const_inputs: FxHashMap::default(),
             joins: None,
             control: FxHashMap::default(),
             result_support: ValueSupport::default(),
@@ -1783,6 +1815,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     /// memoized per machine so shared sub-consts are evaluated once.
     fn eval_const_ref_value(
         &mut self,
+        caller: usize,
         cref: SemanticConstRef<'db>,
     ) -> EvalResult<'db, SemConstId<'db>> {
         let origin = cref.origin(self.db);
@@ -1792,10 +1825,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let key = cref.instance(self.db);
         if let Some(result) = self.const_results.get(&key) {
-            if let Some(proof) = &mut self.term_support
-                && let Some(support) = self.const_support.get(&key)
-            {
-                proof.witnesses.extend(support);
+            if let Some(support) = self.const_support.get(&key) {
+                self.frames[caller].result_support = support.clone();
             }
             return result.clone();
         }
@@ -1818,7 +1849,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 SemanticInstance::new(self.db, key),
                 Vec::new(),
                 Vec::new(),
-                None,
+                Some(CallInputs {
+                    frame: caller,
+                    operands: &[],
+                    written_args: None,
+                }),
                 origin,
             )
             .and_then(|value| match value {
@@ -1842,11 +1877,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         self.config.profile = saved_profile;
         self.const_stack.pop();
-        if let (Some(start), Some(proof)) = (start, &self.term_support)
-            && start < proof.witnesses.len()
-        {
-            self.const_support
-                .insert(key, proof.witnesses[start..].to_vec());
+        if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
+            let support = &mut self.frames[caller].result_support;
+            support.extend(proof.witnesses.drain(start..));
+            self.const_support.insert(key, support.clone());
         }
         self.const_results.insert(key, result.clone());
         result
@@ -1857,7 +1891,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         instance: SemanticInstance<'db>,
         args: Vec<CtfeValue<'db>>,
         effects: Vec<(u32, CtfeValue<'db>)>,
-        caller: Option<(usize, &[SOperand])>,
+        caller: Option<CallInputs<'_, 'db>>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
         let owner = instance.key(self.db).owner(self.db);
@@ -1955,7 +1989,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let mut support = FxHashMap::default();
         for ((index, local), arg) in arg_locals.into_iter().zip(args) {
-            if let Some((frame, operands)) = caller
+            if let Some(CallInputs {
+                frame, operands, ..
+            }) = caller
                 && let Some(inputs) = self.frames[frame].support.get(&operands[index].value)
             {
                 support.insert(local, inputs.clone());
@@ -2105,9 +2141,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let frame_idx = self.frames.len();
         let mut frame = CtfeFrame::new(body, locals).with_call_origin(origin);
         frame.support = support;
+        frame.written_args = caller.and_then(|call| call.written_args);
         self.frames.push(frame);
         let mut result = self
-            .run_frame(frame_idx, caller.map(|(idx, _)| idx))
+            .run_frame(frame_idx, caller.map(|call| call.frame))
             .and_then(|value| {
                 // A projection's frame outlives the call: its caller's `end`
                 // runs the slide, and the yield may name the frame's locals.
@@ -2309,6 +2346,49 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    // A skipped write selects the old value. Mark the incoming definitions
+    // before taking the edge. Executed assignments replace them as usual.
+    fn guard_skipped_writes(
+        frame: &mut CtfeFrame<'db, 'body>,
+        branch: usize,
+        join: usize,
+        inputs: &Witnesses<'db>,
+    ) {
+        let mut pending = frame.body.blocks[branch].terminator.kind.successors();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(next) = pending.pop() {
+            let block_idx = next.index();
+            if block_idx == join || block_idx == branch || !seen.insert(block_idx) {
+                continue;
+            }
+            let block = &frame.body.blocks[block_idx];
+            pending.extend(block.terminator.kind.successors());
+            for stmt in &block.stmts {
+                let (local, path) = match &stmt.kind {
+                    SStmtKind::Assign { dst, .. } => (*dst, None),
+                    SStmtKind::Store { dst, .. } => (dst.local, Some(&dst.path)),
+                    _ => continue,
+                };
+                if !matches!(frame.locals[local.index()], CtfeSlot::Init(_)) {
+                    continue;
+                }
+                let mut support = frame.support.entry(local).or_default();
+                if let Some(path) = path {
+                    for step in path.iter() {
+                        let component = match step {
+                            Projection::Field(i)
+                            | Projection::VariantField { field_idx: i, .. }
+                            | Projection::Index(IndexSource::Constant(i)) => *i,
+                            _ => break,
+                        };
+                        support = support.component_mut(component);
+                    }
+                }
+                support.extend(inputs.iter().copied());
+            }
+        }
+    }
+
     fn run_frame(
         &mut self,
         frame_idx: usize,
@@ -2349,8 +2429,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     default,
                     ..
                 } => {
-                    let value = self.load_value(frame_idx, *value, term_origin)?;
-                    let tag = self.load_enum_variant(&value, term_origin)?;
+                    let tag = self.read_discriminant(frame_idx, *value, term_origin)?;
                     self.frames[frame_idx].current = cases
                         .iter()
                         .find(|(variant, _)| *variant == tag)
@@ -2428,11 +2507,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let frame = &mut self.frames[frame_idx];
                 let join = frame.joins.get_or_insert_with(|| control_joins(body))[current]
                     .unwrap_or(body.blocks.len());
-                frame
-                    .control
-                    .entry(join)
-                    .or_default()
-                    .extend(proof.witnesses.drain(start..));
+                let inputs = proof.witnesses.split_off(start);
+                Self::guard_skipped_writes(frame, current, join, &inputs);
+                frame.control.entry(join).or_default().extend(inputs);
             }
         }
     }
@@ -2450,7 +2527,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     let mut result = std::mem::take(&mut self.frames[frame_idx].result_support);
                     self.finish_support(frame_idx, &mut result, start);
                     let support = &mut self.frames[frame_idx].support;
-                    if result.inputs.is_empty() && result.fields.is_empty() {
+                    if result.inputs.is_empty()
+                        && result.fields.is_empty()
+                        && result.repeated.is_none()
+                    {
                         support.remove(&dst);
                     } else {
                         support.insert(dst, result);
@@ -2478,12 +2558,53 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .cloned()
                         .unwrap_or_default();
                     self.finish_support(frame_idx, &mut result, start);
+                    // The address determines which old element survives. Keep
+                    // that proof independent of the value copied into the slot.
+                    let mut indices = Vec::new();
+                    if start < source_start {
+                        let prefix = place.path.len() - dst.path.len();
+                        for (offset, step) in dst.path.iter().enumerate() {
+                            if let Projection::Index(IndexSource::Dynamic(index)) = step
+                                && let Some(inputs) = self.frames[frame_idx].support.get(index)
+                            {
+                                let mut address = Vec::new();
+                                inputs.collect(&mut address);
+                                let depth = prefix + offset;
+                                let array = self.load_ref_value(
+                                    &CtfeRef {
+                                        frame: place.frame,
+                                        root: place.root,
+                                        path: place.path[..depth].into(),
+                                    },
+                                    origin,
+                                )?;
+                                indices.push((
+                                    depth,
+                                    array.ty(self.db).array_len(self.db),
+                                    address,
+                                ));
+                            }
+                        }
+                    }
                     let mut target = self.frames[place.frame]
                         .support
                         .entry(place.root)
                         .or_default();
-                    for step in &place.path {
-                        target = target.fields.entry(step.component()).or_default();
+                    for (depth, step) in place.path.iter().enumerate() {
+                        if let Some((_, len, address)) = indices.iter().find(|(d, ..)| *d == depth)
+                        {
+                            if let Some(len) = len {
+                                let (_, default) =
+                                    target.repeated.get_or_insert_with(|| (*len, Rc::default()));
+                                Rc::make_mut(default).extend(address.iter().copied());
+                                for element in target.fields.values_mut() {
+                                    element.extend(address.iter().copied());
+                                }
+                            } else {
+                                target.extend(address.iter().copied());
+                            }
+                        }
+                        target = target.component_mut(step.component());
                     }
                     *target = result;
                 }
@@ -2583,13 +2704,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     evidence.record(self.db, goals, proof);
                     if let Some(dispatch) = callee.dispatch {
                         dispatch.record(self.db, proof);
+                    } else if let BodyOwner::Func(func, _) = callee.key.owner(self.db)
+                        && let Some(crate::hir_def::ItemKind::Impl(item)) =
+                            func.scope().parent_item(self.db)
+                    {
+                        let support = crate::analysis::ty::const_ty::inherent_receiver_proof(
+                            self.db,
+                            item,
+                            callee.key.subst(self.db).generic_args(self.db),
+                        );
+                        proof.witnesses.extend(support.witnesses);
                     }
                 }
                 match self.eval_instance(
                     instance,
                     args,
                     effects,
-                    Some((frame_idx, &operands)),
+                    Some(CallInputs {
+                        frame: frame_idx,
+                        operands: &operands,
+                        written_args: Some(callee.written_args),
+                    }),
                     origin,
                 ) {
                     Ok(value) => Ok(value),
@@ -2607,30 +2742,34 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
             }
             SExpr::Const(SConst::Ref(cref)) => {
-                let value = self.eval_const_ref_value(cref).map_err(|stop| match stop {
-                    // Re-originating recursion errors at the reference site
-                    // keeps the origin an expression of the body being
-                    // evaluated, so the eventual diagnostic anchors in the
-                    // right body. (It also keeps the error shape stable if
-                    // an outer salsa fixpoint iteration replays this site.)
-                    EvalStop::Failed(EvalFailure::Ctfe(err)) if err.root_is_recursive_const() => {
-                        CtfeError::RecursiveConst {
-                            origin: cref.origin(self.db),
-                        }
-                        .into()
-                    }
-                    EvalStop::Failed(EvalFailure::Ctfe(err)) => CtfeError::CalleeError {
-                        origin: cref.origin(self.db),
-                        callee: SemanticInstance::new(self.db, cref.instance(self.db)),
-                        source: Box::new(err),
-                    }
-                    .into(),
-                    EvalStop::Blocked(mut info) => {
-                        info.trace.push(cref.instance(self.db));
-                        EvalStop::Blocked(info)
-                    }
-                    failure => failure,
-                })?;
+                let value =
+                    self.eval_const_ref_value(frame_idx, cref)
+                        .map_err(|stop| match stop {
+                            // Re-originating recursion errors at the reference site
+                            // keeps the origin an expression of the body being
+                            // evaluated, so the eventual diagnostic anchors in the
+                            // right body. (It also keeps the error shape stable if
+                            // an outer salsa fixpoint iteration replays this site.)
+                            EvalStop::Failed(EvalFailure::Ctfe(err))
+                                if err.root_is_recursive_const() =>
+                            {
+                                CtfeError::RecursiveConst {
+                                    origin: cref.origin(self.db),
+                                }
+                                .into()
+                            }
+                            EvalStop::Failed(EvalFailure::Ctfe(err)) => CtfeError::CalleeError {
+                                origin: cref.origin(self.db),
+                                callee: SemanticInstance::new(self.db, cref.instance(self.db)),
+                                source: Box::new(err),
+                            }
+                            .into(),
+                            EvalStop::Blocked(mut info) => {
+                                info.trace.push(cref.instance(self.db));
+                                EvalStop::Blocked(info)
+                            }
+                            failure => failure,
+                        })?;
                 self.load_sem_const(value, origin)
             }
             expr => self.eval_value_expr(frame_idx, result_ty, expr, origin),
@@ -2646,6 +2785,53 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> EvalResult<'db, CtfeValue<'db>> {
         self.bump(origin)?;
         let start = self.term_support.as_ref().map(|p| p.witnesses.len());
+        // Reification may already have replaced a formal by its scalar value.
+        // Follow the template identity, never equality of canonical values.
+        if let Some(start) = start
+            && matches!(expr, SExpr::Const(_))
+            && let Some(args) = self.frames[frame_idx].written_args
+            && let SemOrigin::Expr(id) = origin
+            && let Some(crate::analysis::ty::ty_check::ValuePathRef::TypeConst(ty)) = infer_body(
+                self.db,
+                self.frames[frame_idx]
+                    .body
+                    .owner
+                    .key(self.db)
+                    .owner(self.db),
+            )
+            .1
+            .value_path_ref(id)
+            && let TyData::ConstTy(formal) = ty.data(self.db)
+            && let ConstTyData::TyParam(param, _) = formal.data(self.db)
+            && let Some(&arg) = args.generic_args(self.db).get(param.idx)
+            && let TyData::ConstTy(term) = arg.data(self.db)
+            && arg
+                != self.frames[frame_idx]
+                    .body
+                    .owner
+                    .key(self.db)
+                    .subst(self.db)
+                    .generic_args(self.db)[param.idx]
+        {
+            if let Some(inputs) = self.frames[frame_idx].const_inputs.get(&param.idx) {
+                self.term_support
+                    .as_mut()
+                    .expect("tracing constant")
+                    .witnesses
+                    .extend(inputs);
+            } else {
+                self.force_term(*term, ConstDemandKind::Value, origin)?;
+                let inputs = self
+                    .term_support
+                    .as_ref()
+                    .expect("tracing constant")
+                    .witnesses[start..]
+                    .to_vec();
+                self.frames[frame_idx]
+                    .const_inputs
+                    .insert(param.idx, inputs);
+            }
+        }
         let mut projection = None;
         let mut fields = None;
         if start.is_some() {
@@ -2860,9 +3046,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 )))
             }
             SExpr::ArrayRepeat { ty, value } => {
+                let operand = value.value;
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
                     return Err(CtfeError::InvalidBorrow { origin }.into());
                 };
+                if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
+                    proof.witnesses.truncate(start);
+                }
                 CtfeError::check_pending(self.db, origin, ty)?;
                 if !ty.is_array(self.db) || ty.has_invalid(self.db) {
                     return Err(CtfeError::InvalidBody { origin }.into());
@@ -2893,6 +3083,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .checked_add(len)
                     .filter(|steps| *steps <= self.config.step_limit)
                     .ok_or(CtfeError::StepLimitExceeded { origin })?;
+                if let Some(element) = self.frames[frame_idx].support.get(&operand).cloned() {
+                    self.frames[frame_idx].result_support.repeated = Some((len, Rc::new(element)));
+                }
                 Ok(self.make_aggregate_value(result_ty, vec![value; len]))
             }
             SExpr::EnumMake {
@@ -2968,8 +3161,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Ok(CtfeValue::Ref(r#ref))
             }
             SExpr::GetEnumTag { value } => {
-                let value = self.load_value(frame_idx, value, origin)?;
-                let variant = self.load_enum_variant(&value, origin)?;
+                let variant = self.read_discriminant(frame_idx, value, origin)?;
                 Ok(CtfeValue::Value(CtfeConstValue::int(
                     self.db,
                     result_ty,
@@ -2977,8 +3169,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 )))
             }
             SExpr::IsEnumVariant { value, variant } => {
-                let value = self.load_value(frame_idx, value, origin)?;
-                let actual = self.load_enum_variant(&value, origin)?;
+                let actual = self.read_discriminant(frame_idx, value, origin)?;
                 Ok(CtfeValue::Value(CtfeConstValue::bool(actual == variant)))
             }
             SExpr::ExtractEnumField {
@@ -7392,6 +7583,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn read_discriminant(
+        &mut self,
+        frame: usize,
+        op: SOperand,
+        origin: SemOrigin<'db>,
+    ) -> Result<VariantIndex, CtfeError<'db>> {
+        if let Some(proof) = &mut self.term_support
+            && let Some(support) = self.frames[frame].support.get(&op.value)
+        {
+            proof.witnesses.extend(&support.inputs);
+        }
+        let value = match self.slot_value(frame, op.value, op.sem_origin(origin))? {
+            CtfeValue::Value(value) => value,
+            CtfeValue::Ref(reference) => self.load_ref_value(&reference, origin)?,
+        };
+        self.load_enum_variant(&value, origin)
+    }
+
     fn read_slot(
         &mut self,
         frame_idx: usize,
@@ -7403,6 +7612,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         {
             inputs.collect(&mut proof.witnesses);
         }
+        self.slot_value(frame_idx, local, origin)
+    }
+
+    fn slot_value(
+        &self,
+        frame_idx: usize,
+        local: SLocalId,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeValue<'db>, CtfeError<'db>> {
         match self.frames[frame_idx].locals.get(local.index()) {
             Some(CtfeSlot::Init(value)) => Ok(value.clone()),
             Some(CtfeSlot::Uninit) | None => Err(CtfeError::UninitializedLocal { origin }),

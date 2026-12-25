@@ -96,6 +96,18 @@ fn record_implementation<'db>(
     goal: TraitInstId<'db>,
 ) {
     if let ImplementorOrigin::Hir(item) = selected.origin(db) {
+        // The requested equality and the provider's definition may each
+        // require independent projections to reach the same type.
+        for &rhs in goal.assoc_type_bindings(db).values() {
+            let (_, support) = super::normalize::normalize_reflection_input(
+                db,
+                rhs,
+                item.scope(),
+                PredicateListId::empty_list(db),
+            )
+            .into_parts();
+            proof.witnesses.extend(support.witnesses);
+        }
         proof.admit(
             db,
             item,

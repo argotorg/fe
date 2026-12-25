@@ -3285,6 +3285,23 @@ pub(crate) fn inherent_const_expected_ty<'db>(
         .map(|ty| super::binder::Binder::bind(impl_.into(), ty).instantiate(db, &impl_args))
 }
 
+/// Both constants and methods select the impl through its written receiver.
+/// A method's own parameters follow the impl parameters in its substitution.
+pub(crate) fn inherent_receiver_proof<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: crate::hir_def::Impl<'db>,
+    args: &[TyId<'db>],
+) -> super::trait_resolution::ProofEvidence<'db> {
+    let (raw, assumptions) = item.written_receiver(db);
+    let count = super::ty_lower::collect_generic_params(db, item.into())
+        .params(db)
+        .len();
+    let raw = super::binder::Binder::bind(item.into(), raw).instantiate(db, &args[..count]);
+    super::normalize::normalize_reflection_input(db, raw, item.scope(), assumptions)
+        .into_parts()
+        .1
+}
+
 type InherentCapture<'db> = Probe<Choice<Witnessed<'db, Vec<TyId<'db>>>>>;
 
 // Path lookup and execution share the solved capture whenever the receiver
@@ -3309,11 +3326,7 @@ pub(crate) fn probe_inherent_const<'db>(
         (_, Some(reason)) => return Err(Stop::Wait(reason)),
         (Choice::Selected(result), None) => {
             let args = args.fold_with(db, &mut table);
-            let (raw, assumptions) = impl_.written_receiver(db);
-            let raw = super::binder::Binder::bind(impl_.into(), raw).instantiate(db, &args);
-            let (_, mut proof) =
-                super::normalize::normalize_reflection_input(db, raw, impl_.scope(), assumptions)
-                    .into_parts();
+            let mut proof = inherent_receiver_proof(db, impl_, &args);
             proof.witnesses.extend(result.into_parts().1.witnesses);
             Choice::Selected(Witnessed::new(args, proof))
         }

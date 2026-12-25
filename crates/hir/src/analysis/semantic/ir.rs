@@ -269,6 +269,7 @@ pub struct SBlock<'db> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct SemanticCalleeRef<'db> {
+    pub(crate) written_args: super::instance::GenericSubst<'db>,
     pub(crate) dispatch: Option<crate::analysis::ty::evidence::DispatchProof<'db>>,
     pub key: SemanticInstanceKey<'db>,
 }

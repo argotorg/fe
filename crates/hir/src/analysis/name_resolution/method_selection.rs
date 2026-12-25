@@ -33,6 +33,9 @@ use crate::analysis::{
 use crate::core::semantic::trait_self_predicate;
 use crate::hir_def::{CallableDef, Func, ItemKind};
 
+/// A probe owns its inference variables. Export only a canonical solution.
+pub(crate) type PendingMethod<'db> = (Func<'db>, Canonical<Vec<TyId<'db>>>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum MethodCandidate<'db> {
     InherentMethod(ProbedMethod<'db>),
@@ -152,7 +155,7 @@ pub(crate) fn select_callable_value_method<'db>(
     receiver: &Canonicalized<'db, TyId<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-    mut accepts_override: impl FnMut((Func<'db>, Vec<TyId<'db>>)) -> bool,
+    mut accepts_override: impl FnMut(PendingMethod<'db>) -> bool,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
     let mut select = |mut_receiver| {
         let callable = CallableTrait { mut_receiver };
@@ -184,7 +187,7 @@ pub(crate) fn select_filtered_method<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     filter: TraitFilter<'db>,
-    accepts_override: impl FnMut((Func<'db>, Vec<TyId<'db>>)) -> bool,
+    accepts_override: impl FnMut(PendingMethod<'db>) -> bool,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
     let receiver_ty = receiver.original();
     if receiver_ty.is_ty_var(db) {
@@ -322,26 +325,44 @@ pub(super) fn pending_impl_may_apply<'db>(
     ty: TyId<'db>,
     owner: crate::hir_def::GenericParamOwner<'db>,
 ) -> bool {
+    pending_impl_solution(
+        db,
+        receiver,
+        scope,
+        assumptions,
+        ty,
+        owner,
+        Some(Vec::new()),
+    )
+    .is_some()
+}
+
+fn pending_impl_solution<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver: Canonical<TyId<'db>>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+    owner: crate::hir_def::GenericParamOwner<'db>,
+    trait_args: Option<Vec<TyId<'db>>>,
+) -> Option<Canonical<Vec<TyId<'db>>>> {
     let mut table = UnificationTable::new(db);
     let receiver = receiver.extract_identity(&mut table);
     let constraints =
-        crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(db, owner)
-            .instantiate_identity();
-    let MethodProbe {
-        receiver: ty,
-        assumptions: constraints,
-    } = table.instantiate_with_fresh_vars(MethodProbe {
-        receiver: ty,
-        assumptions: constraints,
-    });
+        crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(db, owner);
+    // Share one substitution across the header, bounds and method signature.
+    let params = crate::analysis::ty::ty_lower::collect_generic_params(db, owner).params(db);
+    let params = table.instantiate_with_fresh_vars(params.to_vec());
+    let ty = Binder::bind(owner, ty).instantiate(db, &params);
+    let constraints = constraints.instantiate(db, &params);
     // Bind rigid operands first, then normalize projections using bindings
     // from both the receiver and the impl predicates.
     if !pending_header_may_match(db, &mut table, ty, receiver) {
-        return false;
+        return None;
     }
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     match probe_impl_bounds::<false>(db, cx, &mut table, constraints) {
-        Ok(Choice::Absent) | Err(Stop::Fault(_)) => return false,
+        Ok(Choice::Absent) | Err(Stop::Fault(_)) => return None,
         Ok(Choice::Selected(_) | Choice::Ambiguous(())) | Err(Stop::Wait(_)) => {}
     }
     if ty.has_projection(db) || receiver.has_projection(db) {
@@ -355,9 +376,16 @@ pub(super) fn pending_impl_may_apply<'db>(
         };
         let lhs = normalize(ty);
         let rhs = normalize(receiver);
-        return pending_header_may_match(db, &mut table, lhs, rhs);
+        if !pending_header_may_match(db, &mut table, lhs, rhs) {
+            return None;
+        }
     }
-    true
+    // A default inherits the trait arguments, an override the impl parameters.
+    let args = match trait_args {
+        Some(args) => Binder::bind(owner, args).instantiate(db, &params),
+        None => params,
+    };
+    Some(Canonical::new(db, args.fold_with(db, &mut table)))
 }
 
 impl<'db, 'a> CandidateAssembler<'db, 'a> {
@@ -608,17 +636,18 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                             ),
                             _ => (self.receiver.canonical(), item.ty(db)),
                         };
-                        if pending_impl_may_apply(
+                        if let Some(args) = pending_impl_solution(
                             db,
                             receiver,
                             self.scope,
                             self.assumptions,
                             header,
                             item.into(),
+                            method.is_none().then_some(args),
                         ) {
                             self.candidates
                                 .pending_trait_paths
-                                .push(method.map_or((required, args), |f| (f, vec![])));
+                                .push((method.unwrap_or(required), args));
                         }
                         if method.is_some() {
                             break;
@@ -711,7 +740,7 @@ struct MethodSelector<'db, 'a> {
 impl<'db, 'a> MethodSelector<'db, 'a> {
     fn select(
         self,
-        mut accepts_override: impl FnMut((Func<'db>, Vec<TyId<'db>>)) -> bool,
+        mut accepts_override: impl FnMut(PendingMethod<'db>) -> bool,
     ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
         match self.select_inherent_method() {
             Ok(Choice::Absent) => {}
@@ -1253,7 +1282,7 @@ pub enum MethodSelectionError<'db> {
 
 #[derive(Default)]
 struct AssembledCandidates<'db> {
-    pending_trait_paths: Vec<(Func<'db>, Vec<TyId<'db>>)>,
+    pending_trait_paths: Vec<PendingMethod<'db>>,
     inherent_methods: FxHashSet<ProbedMethod<'db>>,
     traits: IndexSet<AssembledTraitMethodCand<'db>>,
 }

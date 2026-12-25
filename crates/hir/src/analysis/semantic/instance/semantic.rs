@@ -684,6 +684,7 @@ fn provisional_call_site<'db>(
         Some(plan) => (
             Some(SemanticCalleeRef {
                 key: plan.key,
+                written_args: plan.written_args,
                 dispatch: plan.dispatch,
             }),
             plan.effect_pairs,
@@ -1129,6 +1130,7 @@ fn replan_call_site<'db>(
         site.provider_pairs = callee.provider_pairs.into_boxed_slice();
         site.drops_receiver = callee.drops_receiver;
         site.callee = Some(SemanticCalleeRef {
+            written_args: callee.written_args,
             dispatch: callee.dispatch,
             key: callee.key.with_param_spaces(db, param_spaces),
         });

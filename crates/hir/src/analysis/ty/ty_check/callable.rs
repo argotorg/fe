@@ -317,6 +317,19 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         _ => lowered,
     })
     .collect();
+    // Completion may evaluate explicit constants to solve later arguments.
+    // Keep their operands indexed by source parameter across method dispatch.
+    if matches!(phase, CallGenericArgPhase::Check(_)) {
+        callable.const_operands = provided
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(idx, ty)| {
+                !matches!(given[*idx], GenericArg::Infer)
+                    && matches!(ty.data(db), TyData::ConstTy(_))
+            })
+            .collect();
+    }
     let completed_args = match callable.callable_def {
         CallableDef::Func(func) => {
             let param_set = collect_generic_params(db, func.into());
@@ -393,6 +406,7 @@ pub(super) struct UnresolvedSpread<'db> {
 pub struct Callable<'db> {
     pub callable_def: CallableDef<'db>,
     base_ty: TyId<'db>,
+    pub(crate) const_operands: Vec<(usize, TyId<'db>)>,
     generic_args: Vec<TyId<'db>>,
     effect_providers: Vec<EffectProviderSpecialization<'db>>,
     checked_input_tys: Option<Vec<TyId<'db>>>,
@@ -446,6 +460,11 @@ impl<'db> TyFoldable<'db> for Callable<'db> {
         Self {
             callable_def: self.callable_def,
             base_ty: self.base_ty,
+            const_operands: self
+                .const_operands
+                .into_iter()
+                .map(|(i, ty)| (i, ty.fold_with(db, folder)))
+                .collect(),
             generic_args: self.generic_args.fold_with(db, folder),
             effect_providers: self.effect_providers.fold_with(db, folder),
             checked_input_tys: self
@@ -505,6 +524,7 @@ impl<'db> Callable<'db> {
             callable_def,
             base_ty: base,
             generic_args: args.to_vec(),
+            const_operands: Vec::new(),
             effect_providers: Vec::new(),
             checked_input_tys: None,
             variadic_arg_tys: Vec::new(),
@@ -526,6 +546,7 @@ impl<'db> Callable<'db> {
             callable_def,
             base_ty: TyId::func(db, callable_def),
             generic_args,
+            const_operands: Vec::new(),
             effect_providers: Vec::new(),
             checked_input_tys: None,
             variadic_arg_tys: Vec::new(),

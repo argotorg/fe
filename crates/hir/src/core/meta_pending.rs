@@ -211,13 +211,13 @@ fn mod_scope_reexport_pending<'db>(
 ) -> Option<Mod<'db>> {
     if let Some(from) = glob_from {
         // A glob filters each layer for visibility before applying precedence.
-        let visible = wanted
-            .map(|name| glob_resolutions(db, mod_scope, from, name))
-            .unwrap_or_default();
         return collect_pending_imports(db, mod_scope, wanted, domain, Some(from), cx)
             .into_iter()
             .find(|i| {
-                !visible.iter().any(|r| {
+                let Some(name) = wanted.or_else(|| use_bound_name(db, i.source)) else {
+                    return true;
+                };
+                !glob_resolutions(db, mod_scope, from, name).iter().any(|r| {
                     r.domain.intersects(domain)
                         && r.derivation.cmp_precedence(&i.derivation(db)).is_gt()
                 })

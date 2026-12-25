@@ -101,8 +101,8 @@ use crate::analysis::{
         diagnostics::PathResDiag,
         is_scope_visible_from,
         method_selection::{
-            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitFilter,
-            TraitMethodCand, select_callable_value_method, select_filtered_method,
+            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, PendingMethod,
+            TraitFilter, TraitMethodCand, select_callable_value_method, select_filtered_method,
             select_method_candidate, select_trait_method_candidates,
         },
         resolve_name_res_with_minter, resolve_query,
@@ -4691,7 +4691,7 @@ impl<'db> TyChecker<'db> {
 
     fn pending_override_fits(
         &mut self,
-        (method, inherited): (Func<'db>, Vec<TyId<'db>>),
+        (method, inherited): PendingMethod<'db>,
         receiver: ExprId,
         args: &[HirCallArg<'db>],
         method_span: DynLazySpan<'db>,
@@ -4725,7 +4725,7 @@ impl<'db> TyChecker<'db> {
             let Ok(mut callable) = Callable::new(db, func_ty, method_span, None) else {
                 return false;
             };
-            let inherited = self.table.instantiate_with_fresh_vars(inherited);
+            let inherited = inherited.extract_identity(&mut self.table);
             for (&param, arg) in callable.generic_args().iter().zip(inherited) {
                 if !arg.has_invalid(db) && !self.probe_method_types(param, arg) {
                     return false;
@@ -5794,7 +5794,11 @@ impl<'db> TyChecker<'db> {
 
                     self.env
                         .register_value_path_ref(expr, ValuePathRef::FunctionItem);
-                    ExprProp::new(callable.ty(self.db), true)
+                    let ty = callable.ty(self.db);
+                    if is_call_callee && !callable.const_operands.is_empty() {
+                        self.env.register_callable(expr, callable);
+                    }
+                    ExprProp::new(ty, true)
                 }
                 PathRes::Trait(trait_) => {
                     let diag = BodyDiag::NotValue {

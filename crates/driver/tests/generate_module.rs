@@ -7197,3 +7197,158 @@ impl Outer for [u8; length()] {{}}"
         );
     }
 }
+
+#[test]
+fn reflection_shadowed_trait_glob() {
+    settled_extent(
+        "pub trait First { const N: usize }
+impl First for Target { const N: usize = 1 }
+mod sub {
+ pub trait Other {}
+ pub use ingot::generated::Other
+}
+use ingot::sub::*
+impl Mark for [u8; Target::N] {}
+static_assert(Target::N == 1)",
+        "pub trait Other {}",
+    );
+}
+
+#[test]
+fn reflection_solved_default_signature() {
+    settled_extent(
+        "pub trait Bind { type Out }
+impl Bind for Target { type Out = u256 }
+pub struct W<T> { x: T }
+pub trait First { const fn read(self, _ n: bool) -> usize }
+impl First for W<Target> { const fn read(self, _ n: bool) -> usize { 1 } }
+pub trait Second<U> { const fn read(self, _ n: U) -> usize { 2 } }
+impl<T, U> generated::Pick<U> for W<T> where T: Bind<Out = U> {}
+const fn length() -> usize { W { x: Target {} }.read(true) }
+impl Mark for [u8; length()] {}
+static_assert(length() == 1)",
+        "pub use ingot::Second as Pick",
+    );
+}
+
+#[test]
+fn reflection_conditional_write() {
+    check_extent_dependency(
+        "var n: usize = 1
+ if Holder<DepYes>::N == 2 { n = 2 }
+ n",
+        true,
+    );
+    check_extent_dependency(
+        "var pair: (usize, usize) = (1, 1)
+ if Holder<DepYes>::N == 2 { pair.0 = 2 }
+ pair.1",
+        false,
+    );
+}
+
+#[test]
+fn reflection_inherent_method_projection() {
+    check_witness(
+        "impl Holder<Holder<DepYes>::Out> { pub const fn size() -> usize { 1 } }
+impl Outer for [u8; Holder<bool>::size()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_requested_binding_projection() {
+    check_witness(
+        "pub trait More { type Out }
+impl More for bool { type Out = bool }
+const fn length<T: More<Out = Holder<DepYes>::Out>>() -> usize { 1 }
+impl Outer for [u8; length<bool>()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_const_argument() {
+    for (body, expected) in [("N", true), ("1", false)] {
+        check_witness_dependency(
+            &format!(
+                "{EXTENT_IMPL}
+const fn measure<const N: usize>() -> usize {{ {body} }}
+impl Outer for [u8; measure<{{ Holder<DepYes>::N }}>()] {{}}"
+            ),
+            "",
+            "[u8; 1]",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn reflection_dynamic_store() {
+    check_extent_dependency(
+        "var vals: [usize; 2] = [1, 1]
+ vals[Holder<DepYes>::N] = 2
+ vals[0]",
+        true,
+    );
+    check_extent_dependency(
+        "var vals: [usize; 2] = [1, 1]
+ vals[Holder<DepYes>::N] = 2
+ vals[0] = 1
+ vals[0]",
+        false,
+    );
+}
+
+#[test]
+fn reflection_named_pair() {
+    for (field, expected) in [(1, false), (0, true)] {
+        check_witness_dependency(
+            &format!(
+                "{EXTENT_IMPL}
+const PAIR: (usize, usize) = (Holder<DepYes>::N, 1)
+const fn length() -> usize {{
+ let unused = PAIR.0
+ PAIR.{field}
+}}
+impl Outer for [u8; length()] {{}}"
+            ),
+            "",
+            "[u8; 1]",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn reflection_repeated_element() {
+    for (index, expected) in [(0, false), (1, true)] {
+        check_extent_dependency(
+            &format!(
+                "var vals: [usize; 2] = [Holder<DepYes>::N; 2]
+ vals[0] = 1
+ vals[{index}]"
+            ),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn reflection_enum_tag() {
+    check_witness_dependency(
+        &format!(
+            "{EXTENT_IMPL}
+pub enum E {{ A(usize), B }}
+const fn length() -> usize {{
+ match E::A(Holder<DepYes>::N) {{ E::A(_) => 1, E::B => 2 }}
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+        false,
+    );
+}
