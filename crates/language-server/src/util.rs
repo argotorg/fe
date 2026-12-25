@@ -54,29 +54,33 @@ fn utf16_column_to_byte_offset(text: &str, utf16_column: usize) -> usize {
     text.len()
 }
 
+/// Convert a byte offset to an LSP position, whose column counts UTF-16 code units.
+///
+/// `line_offsets` is the result of [`calculate_line_offsets`] for `text`. An offset inside a
+/// multi-byte character maps to the start of that character, and one past the end of `text`
+/// maps to the end.
+pub fn to_position_from_offset(offset: usize, text: &str, line_offsets: &[usize]) -> Position {
+    let line = line_offsets.partition_point(|&start| start <= offset) - 1;
+    let line_start = line_offsets[line];
+    let character: usize = text[line_start..]
+        .char_indices()
+        .take_while(|(i, ch)| line_start + i + ch.len_utf8() <= offset)
+        .map(|(_, ch)| ch.len_utf16())
+        .sum();
+
+    Position::new(line as u32, character as u32)
+}
+
 pub fn to_lsp_range_from_span(
     span: Span,
     db: &dyn InputDb,
 ) -> Result<async_lsp::lsp_types::Range, Box<dyn std::error::Error>> {
     let text = span.file.text(db);
     let line_offsets = calculate_line_offsets(text);
-    let start = span.range.start();
-    let end = span.range.end();
-
-    let start_line = line_offsets
-        .binary_search(&start.into())
-        .unwrap_or_else(|x| x - 1);
-
-    let end_line = line_offsets
-        .binary_search(&end.into())
-        .unwrap_or_else(|x| x - 1);
-
-    let start_character: usize = usize::from(span.range.start()) - line_offsets[start_line];
-    let end_character: usize = usize::from(span.range.end()) - line_offsets[end_line];
 
     Ok(async_lsp::lsp_types::Range {
-        start: Position::new(start_line as u32, start_character as u32),
-        end: Position::new(end_line as u32, end_character as u32),
+        start: to_position_from_offset(span.range.start().into(), text, &line_offsets),
+        end: to_position_from_offset(span.range.end().into(), text, &line_offsets),
     })
 }
 
@@ -279,7 +283,7 @@ impl DummyFilePathConversion for async_lsp::lsp_types::Url {
 
 #[cfg(test)]
 mod tests {
-    use super::to_offset_from_position;
+    use super::{calculate_line_offsets, to_offset_from_position, to_position_from_offset};
     use async_lsp::lsp_types::Position;
 
     #[test]
@@ -306,5 +310,46 @@ mod tests {
         let offset = to_offset_from_position(Position::new(u32::MAX, 0), text);
 
         assert_eq!(usize::from(offset), text.len());
+    }
+
+    fn position(text: &str, offset: usize) -> Position {
+        to_position_from_offset(offset, text, &calculate_line_offsets(text))
+    }
+
+    #[test]
+    fn to_position_from_offset_counts_utf16_units() {
+        let text = "é = 1\n\"é😀\" + x";
+
+        assert_eq!(position(text, text.find('=').unwrap()), Position::new(0, 2));
+        // The quotes and `é` are one unit each, the emoji is two.
+        assert_eq!(position(text, text.find('+').unwrap()), Position::new(1, 6));
+
+        for (offset, _) in text.char_indices() {
+            let round_trip = to_offset_from_position(position(text, offset), text);
+            assert_eq!(usize::from(round_trip), offset);
+        }
+    }
+
+    #[test]
+    fn to_position_from_offset_clamps_inside_multibyte_char_to_char_start() {
+        let text = "a😀b";
+
+        for offset in 1..5 {
+            assert_eq!(position(text, offset), Position::new(0, 1));
+        }
+        assert_eq!(position(text, 5), Position::new(0, 3));
+    }
+
+    #[test]
+    fn to_position_from_offset_handles_file_and_line_ends() {
+        assert_eq!(position("", 0), Position::new(0, 0));
+        assert_eq!(position("é", 2), Position::new(0, 1));
+        assert_eq!(position("é", 10), Position::new(0, 1));
+        assert_eq!(position("é\n", 3), Position::new(1, 0));
+
+        let crlf = "é\r\né";
+        assert_eq!(position(crlf, 2), Position::new(0, 1));
+        assert_eq!(position(crlf, 4), Position::new(1, 0));
+        assert_eq!(position(crlf, crlf.len()), Position::new(1, 1));
     }
 }

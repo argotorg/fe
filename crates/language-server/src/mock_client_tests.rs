@@ -2187,3 +2187,94 @@ static_assert(N == 1)
     assert!(client.wait_for_diagnostics(clean).await);
     client.shutdown().await;
 }
+
+/// Columns and lengths sent to the client count UTF-16 units, not bytes.
+#[tokio::test]
+async fn mock_lsp_reports_utf16_columns() {
+    let mut client = MockLspClient::start().await;
+    let link_support = TextDocumentClientCapabilities {
+        definition: Some(GotoCapability {
+            link_support: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    client
+        .server
+        .initialize(InitializeParams {
+            capabilities: ClientCapabilities {
+                text_document: Some(link_support),
+                ..Default::default()
+            },
+            workspace_folders: Some(vec![WorkspaceFolder {
+                uri: fixture_url(),
+                name: "test".into(),
+            }]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    client.server.initialized(InitializedParams {}).unwrap();
+
+    let uri = lib_url();
+    let code = r#"fn callee(a: String<8>, b: u256) -> u256 { b }
+fn main() -> u256 {
+    let (text, num) = ("é😀", callee("é", callee("", 1)))
+    callee(text, num)
+} // é😀"#;
+    client.did_open(&uri, code);
+    client.wait_for_text(&uri, code).await;
+
+    let edits = client.format(&uri).await.unwrap().expect("no format edits");
+    assert_eq!(
+        edits[0].range,
+        Range::new(Position::new(0, 0), Position::new(4, 8))
+    );
+
+    let tokens = client
+        .server
+        .semantic_tokens_full(SemanticTokensParams {
+            text_document: text_document(&uri),
+            partial_result_params: PartialResultParams::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        })
+        .await
+        .unwrap();
+    let Some(SemanticTokensResult::Tokens(tokens)) = tokens else {
+        panic!("expected semantic tokens, got {tokens:?}");
+    };
+    let mut position = Position::new(0, 0);
+    let mut functions = Vec::new();
+    for token in tokens.data {
+        if token.delta_line > 0 {
+            position.character = 0;
+        }
+        position.line += token.delta_line;
+        position.character += token.delta_start;
+        if token.token_type == 2 {
+            functions.push((position, token.length));
+        }
+    }
+    assert_eq!(
+        functions,
+        [
+            (Position::new(2, 30), 6),
+            (Position::new(2, 42), 6),
+            (Position::new(3, 4), 6),
+        ]
+    );
+
+    // An item's own name is not a reference, so its range comes from the text.
+    let code = "#[doc = \"é😀\"] fn callee() {}\n";
+    client.did_change(&uri, 2, code);
+    client.wait_for_text(&uri, code).await;
+    let definition = client.goto_definition(&uri, 0, 20).await.unwrap();
+    let Some(GotoDefinitionResponse::Link(links)) = definition else {
+        panic!("expected a definition link, got {definition:?}");
+    };
+    let name = Range::new(Position::new(0, 18), Position::new(0, 24));
+    assert_eq!(links[0].origin_selection_range, Some(name));
+    assert_eq!(links[0].target_range, name);
+
+    client.shutdown().await;
+}

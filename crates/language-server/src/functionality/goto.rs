@@ -105,19 +105,14 @@ pub async fn handle_goto_definition(
                 return None;
             }
             let start = text[..offset]
-                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .map_or(0, |i| i + 1);
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .len();
             let end = text[offset..]
                 .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .map_or(text.len(), |i| i + offset);
             let line_offsets = crate::util::calculate_line_offsets(text);
-            let to_pos = |off: usize| -> async_lsp::lsp_types::Position {
-                let line = line_offsets
-                    .partition_point(|&o| o <= off)
-                    .saturating_sub(1);
-                let col = off - line_offsets[line];
-                async_lsp::lsp_types::Position::new(line as u32, col as u32)
-            };
+            let to_pos =
+                |off: usize| crate::util::to_position_from_offset(off, text, &line_offsets);
             Some(async_lsp::lsp_types::Range::new(to_pos(start), to_pos(end)))
         });
 

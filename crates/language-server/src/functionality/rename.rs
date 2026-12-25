@@ -357,6 +357,32 @@ fn get_x(p: Point) -> i32 {
     }
 
     #[test]
+    fn rename_after_non_ascii_string_edits_only_the_symbol() {
+        let code = r#"fn f(a: String<8>, b: u256) -> u256 { b }
+
+fn main(count: u256) -> u256 {
+    f("é", count) + f("😀", count)
+}
+"#;
+        // From the parameter and from its last use.
+        for (line, col) in [(2, 8), (3, 28)] {
+            let RenameOutcome::Edits(changes) = run_rename(code, line, col, "total") else {
+                panic!("expected edits when renaming from {line}:{col}");
+            };
+            let mut edits: Vec<_> = changes.into_values().flatten().collect();
+            edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+
+            let mut renamed = code.to_string();
+            for edit in edits {
+                let start = usize::from(to_offset_from_position(edit.range.start, code));
+                let end = usize::from(to_offset_from_position(edit.range.end, code));
+                renamed.replace_range(start..end, &edit.new_text);
+            }
+            assert_eq!(renamed, code.replace("count", "total"));
+        }
+    }
+
+    #[test]
     fn rename_binding_in_destructured_recv_field() {
         let code = r#"msg M {
     #[selector = 0x01]

@@ -12,7 +12,10 @@ use hir::{
 };
 use std::collections::HashMap;
 
-use crate::{backend::Backend, util::to_offset_from_position};
+use crate::{
+    backend::Backend,
+    util::{calculate_line_offsets, to_offset_from_position, to_position_from_offset},
+};
 
 pub async fn handle_code_action(
     backend: &Backend,
@@ -151,29 +154,11 @@ fn find_return_type_insert_position<'db>(
 ) -> Option<Position> {
     // Get the function's params span
     let params_span = func.span().params().resolve(db)?;
-    let params_end = params_span.range.end();
-
-    // Convert to line/column position
-    let mut line = 0u32;
-    let mut col = 0u32;
-    let params_end_offset = usize::from(params_end);
-
-    for (i, c) in file_text.char_indices() {
-        if i >= params_end_offset {
-            break;
-        }
-        if c == '\n' {
-            line += 1;
-            col = 0;
-        } else {
-            col += 1;
-        }
-    }
-
-    Some(Position {
-        line,
-        character: col,
-    })
+    Some(to_position_from_offset(
+        params_span.range.end().into(),
+        file_text,
+        &calculate_line_offsets(file_text),
+    ))
 }
 
 #[cfg(test)]
@@ -212,5 +197,19 @@ mod tests {
             assert!(action.title.starts_with("Add return type:"));
             assert!(action.edit.is_some());
         }
+    }
+
+    #[test]
+    fn return_type_insert_position_counts_utf16_units() {
+        let mut db = DriverDataBase::default();
+        let url = url::Url::parse("file:///test.fe").unwrap();
+        let code = "#[doc = \"é😀\"] fn f(x: u256) { x }\n";
+        let file = db.workspace().touch(&mut db, url, Some(code.to_string()));
+        let top_mod = map_file_to_mod(&db, file);
+        let func = top_mod.all_funcs(&db)[0];
+
+        let position = find_return_type_insert_position(&db, func, code);
+        // `é` is one UTF-16 unit and the emoji is two.
+        assert_eq!(position, Some(Position::new(0, 28)));
     }
 }

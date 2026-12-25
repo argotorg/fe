@@ -1,4 +1,7 @@
-use crate::{backend::Backend, util::to_offset_from_position};
+use crate::{
+    backend::Backend,
+    util::{calculate_line_offsets, to_offset_from_position, to_position_from_offset},
+};
 use async_lsp::ResponseError;
 use async_lsp::lsp_types::{
     CompletionItem, CompletionItemKind, CompletionParams, CompletionResponse, InsertTextFormat,
@@ -522,7 +525,6 @@ fn find_import_position_after_brace(full_file_text: &str, brace_offset: usize) -
     // Find the line after the opening brace
     // The use statement should go on the next line after '{'
     let mut line = 0u32;
-    let mut last_newline_offset = 0;
 
     for (i, ch) in full_file_text.char_indices() {
         if i >= brace_offset {
@@ -536,14 +538,14 @@ fn find_import_position_after_brace(full_file_text: &str, brace_offset: usize) -
                 };
             }
             // No newline after brace, insert right after brace
-            return Position {
-                line,
-                character: (brace_offset - last_newline_offset + 1) as u32,
-            };
+            return to_position_from_offset(
+                brace_offset + 1,
+                full_file_text,
+                &calculate_line_offsets(full_file_text),
+            );
         }
         if ch == '\n' {
             line += 1;
-            last_newline_offset = i + 1;
         }
     }
 
@@ -1579,6 +1581,13 @@ mod tests {
         // For top-level modules, we insert at line 0
         let position = find_import_insertion_position(file_text);
         assert_eq!(position.line, 0, "Expected insertion at start of file");
+    }
+
+    #[test]
+    fn import_position_after_brace_counts_utf16_units() {
+        let text = "/* é😀 */ mod inner { fn f() {} }";
+        let position = find_import_position_after_brace(text, text.find('{').unwrap());
+        assert_eq!(position, Position::new(0, 21));
     }
 
     /// Extract cursor markers (<|>) and their positions from source text.
