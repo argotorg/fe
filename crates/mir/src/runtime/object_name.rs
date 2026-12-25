@@ -169,6 +169,39 @@ impl<'db> IngotContract<'db> {
             _ => None,
         }
     }
+
+    /// The item that declares the contract: the `contract` item, or for a
+    /// contract made of manual roots, its `#[contract_runtime]` function, or its
+    /// `#[contract_init]` function when it has no runtime root.
+    pub fn definition(&self, db: &'db dyn MirDb) -> Option<ItemKind<'db>> {
+        match &self.id {
+            ObjectId::Contract(contract) => Some(ItemKind::Contract(*contract)),
+            ObjectId::ManualContract { top_mod, name } => {
+                let mut init = None;
+                for &func in top_mod.all_funcs(db) {
+                    if func.top_mod(db) != *top_mod {
+                        continue;
+                    }
+                    match func.manual_contract_root_attr(db) {
+                        Some(ManualContractRootAttr::Runtime { contract_name })
+                            if sanitize_object_name(contract_name.data(db)) == *name =>
+                        {
+                            return Some(ItemKind::Func(func));
+                        }
+                        Some(ManualContractRootAttr::Init { contract_name })
+                            if init.is_none()
+                                && sanitize_object_name(contract_name.data(db)) == *name =>
+                        {
+                            init = Some(ItemKind::Func(func));
+                        }
+                        _ => {}
+                    }
+                }
+                init
+            }
+            ObjectId::Main | ObjectId::Test(_) | ObjectId::TestSuite => None,
+        }
+    }
 }
 
 /// The contracts declared in `ingot`, with the names their objects and

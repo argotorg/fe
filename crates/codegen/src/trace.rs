@@ -135,6 +135,14 @@ fn emit_observable_package_trace_facts(
         source_text,
         Some(0),
     );
+    let ingot_contracts = mir::ingot_contracts(db, top_mod.ingot(db));
+    let mut emitted_source_files = facts
+        .iter()
+        .filter_map(|fact| match fact {
+            TraceFact::SourceFile(source) => Some(source.file_key.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
     let module_key = top_mod.name(db).data(db).to_string();
     let sonatina_owner = sonatina_module_owner_key(input_owner_key, &module_key);
     let traced = crate::sonatina::emit_runtime_package_sonatina_bytecode_with_trace(
@@ -161,6 +169,20 @@ fn emit_observable_package_trace_facts(
         facts.extend(sonatina_facts);
         facts.extend(observed);
         let contract_name = contract_name.as_str();
+        // The source range that defines the contract, recorded on its
+        // `bytecode.contract` node.
+        if let Some(definition) = ingot_contracts
+            .iter()
+            .find(|contract| contract.top_mod == top_mod && contract.name == contract_name)
+            .and_then(|contract| contract.definition(db))
+        {
+            facts.extend(hir::trace::emit_definition_source_span_facts(
+                db,
+                definition,
+                bytecode_contract_key(input_owner_key, &module_key, contract_name),
+                &mut emitted_source_files,
+            ));
+        }
         let owner_key = bytecode_runtime_owner_key(input_owner_key, &module_key, contract_name);
         let code_object = bytecode_code_object_key(&owner_key);
         if let Some(span) = whole_file_source_span(code_object, source_file.clone(), source_text) {
@@ -211,13 +233,16 @@ pub fn push_standalone_source_file_facts(
         )
     });
     if !has_source_file {
-        facts.push(TraceFact::SourceFile(SourceFileFact::new(
-            source_file.clone(),
-            uri.into(),
-            display_name.into(),
-            trace_content_hash(content.as_bytes()),
-            source_id,
-        )));
+        facts.push(TraceFact::SourceFile(
+            SourceFileFact::new(
+                source_file.clone(),
+                uri.into(),
+                display_name.into(),
+                trace_content_hash(content.as_bytes()),
+                source_id,
+            )
+            .with_contents(content),
+        ));
     }
 }
 

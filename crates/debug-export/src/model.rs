@@ -83,6 +83,8 @@ pub struct DebugSourceFile {
     pub display_name: String,
     pub content_hash: String,
     pub source_id: Option<u32>,
+    /// The full source text, when the trace records it.
+    pub contents: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +158,8 @@ pub struct DebugInstruction {
     pub code_object: Option<OriginExportKey>,
     pub pc_range: PcRange,
     pub opcode_or_mnemonic: String,
+    /// The immediate of a `PUSHn` as `0x`-prefixed hex, when the trace records the opcode.
+    pub immediate: Option<String>,
     pub primary_source: Option<OriginExportKey>,
     pub all_origins: Vec<OriginExportKey>,
     pub classification: InstructionClassification,
@@ -303,6 +307,7 @@ impl<'a> DebugFactIndex<'a> {
                         display_name: source.display_name.clone(),
                         content_hash: source.content_hash.clone(),
                         source_id: source.source_id,
+                        contents: source.contents.clone(),
                     })
                 } else {
                     None
@@ -490,6 +495,10 @@ impl<'a> DebugFactIndex<'a> {
                 .cloned(),
             pc_range: self.instruction_pc_range(instruction),
             opcode_or_mnemonic: instruction.mnemonic.clone(),
+            immediate: self
+                .opcodes
+                .get(&instruction.instruction)
+                .and_then(|opcode| opcode.immediate.clone()),
             primary_source,
             all_origins: source_candidates.all_origins(),
             classification,
@@ -1000,6 +1009,8 @@ mod tests {
             AttributionGapReason::Unknown,
             AttributionGapReason::MissingPcMapEntry,
         ] {
+            let source_file = key("source.file", "demo", "demo.fe");
+            let text = "contract Demo {}\n";
             let contract = key("bytecode.contract", "demo", "Demo");
             let object = key("code.object", "demo", "runtime");
             let function = key("bytecode.function", "demo", "runtime");
@@ -1009,6 +1020,27 @@ mod tests {
                 node(object.clone()),
                 node(function.clone()),
                 node(instruction.clone()),
+                node(source_file.clone()),
+                TraceFact::SourceFile(
+                    SourceFileFact::new(
+                        source_file.clone(),
+                        "file:///demo.fe",
+                        "demo.fe",
+                        format!("blake3:{}", blake3::hash(text.as_bytes()).to_hex()),
+                        None,
+                    )
+                    .with_contents(text),
+                ),
+                TraceFact::SourceSpan(SourceSpanFact::new(
+                    contract.clone(),
+                    source_file,
+                    0,
+                    16,
+                    1,
+                    1,
+                    1,
+                    17,
+                )),
                 TraceFact::CodeObject(trace_facts::CodeObjectFact::new(
                     object.clone(),
                     CodeObjectKind::EvmRuntimeBytecode,
