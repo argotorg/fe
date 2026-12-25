@@ -3414,6 +3414,8 @@ fn check_witness(extra: &str, setup: &str, subject: &str) {
     check_witness_dependency(extra, setup, subject, true);
 }
 
+// impl_ingots is a monotone read log of evaluated proofs. Discarding a value
+// keeps its witnesses, while skipped code and rejected candidates add none.
 fn check_witness_dependency(extra: &str, setup: &str, subject: &str, expect_dep: bool) {
     check_predicate_dependency(extra, setup, "Outer", subject, expect_dep);
 }
@@ -6993,7 +6995,7 @@ fn reflection_unrelated_const_witness() {
         EXTENT_IMPL,
         "let unrelated = Holder<DepYes>::N",
         "bool",
-        false,
+        true,
     );
 }
 
@@ -7013,7 +7015,7 @@ impl Outer for [u8; length()] {{}}"
         ),
         "",
         "[u8; 1]",
-        false,
+        true,
     );
 }
 
@@ -7141,7 +7143,7 @@ fn reflection_branch_subject() {
 
 #[test]
 fn reflection_unused_type_projection() {
-    check_witness_dependency("", "let unused: Type = Holder<DepYes>::Out", "bool", false);
+    check_witness_dependency("", "let unused: Type = Holder<DepYes>::Out", "bool", true);
 }
 
 fn check_extent_dependency(body: &str, expected: bool) {
@@ -7160,11 +7162,16 @@ impl Outer for [u8; length()] {{}}"
 }
 
 #[test]
+fn reflection_unevaluated_branch_has_no_witness() {
+    check_extent_dependency("if false { Holder<DepYes>::N } else { 1 }", false);
+}
+
+#[test]
 fn reflection_unused_branch() {
     check_extent_dependency(
         "let unused: usize = if Holder<DepYes>::N == 1 { 1 } else { 2 }
  1",
-        false,
+        true,
     );
 }
 
@@ -7174,7 +7181,7 @@ fn reflection_overwritten_field() {
         "var vals: (usize, usize) = (Holder<DepYes>::N, 1)
  vals.0 = 1
  vals.0",
-        false,
+        true,
     );
 }
 
@@ -7183,13 +7190,13 @@ fn reflection_sibling_field() {
     check_extent_dependency(
         "let vals: (usize, usize) = (Holder<DepYes>::N, 1)
  vals.1",
-        false,
+        true,
     );
 }
 
 #[test]
 fn reflection_nested_returned_fields() {
-    for (field, expected) in [(0, true), (1, false)] {
+    for field in [0, 1] {
         check_witness_dependency(
             &format!(
                 "{EXTENT_IMPL}
@@ -7204,7 +7211,7 @@ impl Outer for [u8; length()] {{}}"
             ),
             "",
             "[u8; 1]",
-            expected,
+            true,
         );
     }
 }
@@ -7254,7 +7261,7 @@ fn reflection_conditional_write() {
         "var pair: (usize, usize) = (1, 1)
  if Holder<DepYes>::N == 2 { pair.0 = 2 }
  pair.1",
-        false,
+        true,
     );
 }
 
@@ -7282,7 +7289,7 @@ impl Outer for [u8; length<bool>()] {}",
 
 #[test]
 fn reflection_const_argument() {
-    for (body, expected) in [("N", true), ("1", false)] {
+    for body in ["N", "1"] {
         check_witness_dependency(
             &format!(
                 "{EXTENT_IMPL}
@@ -7291,7 +7298,7 @@ impl Outer for [u8; measure<{{ Holder<DepYes>::N }}>()] {{}}"
             ),
             "",
             "[u8; 1]",
-            expected,
+            true,
         );
     }
 }
@@ -7309,13 +7316,13 @@ fn reflection_dynamic_store() {
  vals[Holder<DepYes>::N] = 2
  vals[0] = 1
  vals[0]",
-        false,
+        true,
     );
 }
 
 #[test]
 fn reflection_named_pair() {
-    for (field, expected) in [(1, false), (0, true)] {
+    for field in [1, 0] {
         check_witness_dependency(
             &format!(
                 "{EXTENT_IMPL}
@@ -7328,21 +7335,21 @@ impl Outer for [u8; length()] {{}}"
             ),
             "",
             "[u8; 1]",
-            expected,
+            true,
         );
     }
 }
 
 #[test]
 fn reflection_repeated_element() {
-    for (index, expected) in [(0, false), (1, true)] {
+    for index in [0, 1] {
         check_extent_dependency(
             &format!(
                 "var vals: [usize; 2] = [Holder<DepYes>::N; 2]
  vals[0] = 1
  vals[{index}]"
             ),
-            expected,
+            true,
         );
     }
 }
@@ -7360,7 +7367,7 @@ impl Outer for [u8; length()] {{}}"
         ),
         "",
         "[u8; 1]",
-        false,
+        true,
     );
 }
 
@@ -7460,7 +7467,7 @@ fn reflection_input_unused_formal() {
         "pub fn give<T, U>() -> Type { U }",
         "",
         "give<Holder<DepYes>::Out, bool>()",
-        false,
+        true,
     );
 }
 
@@ -7479,7 +7486,7 @@ impl Outer for [u8; length()] {{}}"
         ),
         "",
         "[u8; 1]",
-        false,
+        true,
     );
 }
 
@@ -7580,14 +7587,10 @@ impl Outer for [u8; length()] {{}}"
         "",
         "[u8; 1]",
     );
-    for (value, pattern, expected) in [
-        (
-            "if Holder<DepYes>::N == 1 { E::A(1) } else { E::B }",
-            "_",
-            true,
-        ),
-        ("E::A(Holder<DepYes>::N)", "_", false),
-        ("E::A(Holder<DepYes>::N)", "1", true),
+    for (value, pattern) in [
+        ("if Holder<DepYes>::N == 1 { E::A(1) } else { E::B }", "_"),
+        ("E::A(Holder<DepYes>::N)", "_"),
+        ("E::A(Holder<DepYes>::N)", "1"),
     ] {
         check_witness_dependency(
             &format!(
@@ -7604,7 +7607,7 @@ impl Outer for [u8; length()] {{}}"
             ),
             "",
             "[u8; 1]",
-            expected,
+            true,
         );
     }
 }
@@ -7679,6 +7682,6 @@ impl Outer for [u8; length()] {{}}"
         ),
         "",
         "[u8; 1]",
-        false,
+        true,
     );
 }
