@@ -6523,7 +6523,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn into_evidence(self) -> EvalEvidence<'db> {
         let mut impl_ingots = Vec::new();
-        for item in self.selected {
+        for item in &self.selected {
             let ingot = item.top_mod(self.db).ingot(self.db);
             if !impl_ingots.contains(&ingot) {
                 impl_ingots.push(ingot);
@@ -6531,6 +6531,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         EvalEvidence {
             reflected_ingots: self.reflected_ingots,
+            witnesses: self.selected.into_iter().collect(),
             impl_ingots,
         }
     }
@@ -8108,6 +8109,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                 })?;
                         }
                         support = lowering.take_support();
+                        if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db)
+                            && operands.len() == adt.param_set(self.db).params(self.db).len()
+                        {
+                            use crate::analysis::ty::trait_resolution::constraint::{
+                                collect_constraints, owner_declaration_support,
+                            };
+                            let owner = adt.as_generic_param_owner(self.db);
+                            support.append(owner_declaration_support(
+                                self.db,
+                                owner,
+                                collect_constraints(self.db, owner).instantiate_identity(),
+                                &operands,
+                            ));
+                        }
                         let mut forms = lowering.take_formed_types();
                         forms.extend_from_slice(&operands);
                         Some((

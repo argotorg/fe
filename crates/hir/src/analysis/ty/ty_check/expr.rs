@@ -5397,7 +5397,9 @@ impl<'db> TyChecker<'db> {
             _ => return None,
         };
         let mut args = Vec::with_capacity(generic_args.data(self.db).len());
-        let operand_cx = self.operand_lowering_context();
+        let operand_cx = self
+            .operand_lowering_context()
+            .recording_const_dependencies();
         for ((arg, arg_span), binding) in
             crate::analysis::ty::ty_error::path_generic_args(self.db, path, path_span).zip(bindings)
         {
@@ -5453,6 +5455,7 @@ impl<'db> TyChecker<'db> {
                 }
                 _ => return None,
             };
+            operand_cx.record_const_operand(self.db, lowered, expected_const_ty);
             let lowered = lowered
                 .check_argument_const(self.db, expected_const_ty, true)
                 .unwrap_or_else(|failure| TyId::invalid(self.db, failure.into_cause()));
@@ -5487,6 +5490,14 @@ impl<'db> TyChecker<'db> {
             cur_kind = next_kind;
             args.push(TypeConstructArg::Static(lowered));
         }
+
+        let support = crate::analysis::ty::ty_lower::finish_lowering_support(
+            self.db,
+            self.env.scope(),
+            self.env.assumptions(),
+            operand_cx,
+        );
+        self.record_support(crate::analysis::semantic::SemOrigin::Expr(expr), support);
 
         // Alias instantiation fills defaults or rejects missing parameters.
         if let TypeConstructor::Alias(alias) = &base {

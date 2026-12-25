@@ -8430,3 +8430,38 @@ static_assert(Target::N == 1)",
         "pub use ingot::new::Base as Other",
     );
 }
+
+#[test]
+fn reflection_dynamic_application_support() {
+    let aliases = "type Identity<T: Mark> = T
+type Apply<T, U> = T
+trait Accept<T> {}
+impl<T> Accept<DepYes> for T {}
+struct Wrap<T: Accept<Identity<DepYes>>> { value: T }
+type Checked<T: Accept<Identity<DepYes>>> = T";
+    let predicates = format!(
+        "{EXTENT_IMPL}
+struct Bounded<const N: usize> where N == Holder<DepYes>::N {{ value: u256 }}
+type Sized<T, const N: usize> = T"
+    );
+    for (extra, setup, subject) in [
+        (aliases, "let t: Type = bool", "Apply<t, Identity<DepYes>>"),
+        (aliases, "let t: Type = bool", "Wrap<t>"),
+        (aliases, "let t: Type = bool", "Checked<t>"),
+        (&predicates, "let n: usize = 1", "Bounded<n>"),
+        (
+            &predicates,
+            "let t: Type = bool",
+            "Sized<t, { Holder<DepYes>::N }>",
+        ),
+    ] {
+        for taken in [true, false] {
+            check_witness_dependency(
+                extra,
+                &format!("{setup}\n if {taken} {{ let _ = {subject} }}"),
+                "bool",
+                taken,
+            );
+        }
+    }
+}

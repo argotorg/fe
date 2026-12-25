@@ -468,9 +468,9 @@ impl<'db> RequirementFailure<'db> {
 }
 
 /// Whether a use's const requirement holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub(super) enum Discharge<'db> {
-    Holds,
+    Holds(Vec<crate::hir_def::ImplTrait<'db>>),
     Fails(RequirementFailure<'db>),
 }
 
@@ -1792,6 +1792,12 @@ pub(crate) fn instantiate_constructed_alias<'db>(
             .clone()
         })
         .unwrap_or_default();
+    support.append(
+        crate::analysis::ty::trait_resolution::constraint::written_declaration_support(
+            db, owner, bounds,
+        )
+        .clone(),
+    );
     // Like the RHS, erased default operands must see the enclosing
     // substitution before the alias arguments are inserted.
     use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
@@ -1844,7 +1850,15 @@ pub(crate) fn constructed_type_is_valid<'db>(
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     crate::analysis::ty::trait_resolution::check_ty_wf_inner(db, solve_cx, ty, Some(evidence))
         .is_wf()
-        && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
+        && check_type_requirements_inner(
+            db,
+            ty,
+            premise_scope,
+            &FxHashSet::default(),
+            &mut FxHashSet::default(),
+            &mut evidence.witnesses,
+        )
+        .is_none()
 }
 
 /// Returns the first unmet requirement in `ty`. Failures of the
@@ -1856,7 +1870,14 @@ fn check_type_requirements<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
-    check_type_requirements_inner(db, ty, scope, reported, &mut FxHashSet::default())
+    check_type_requirements_inner(
+        db,
+        ty,
+        scope,
+        reported,
+        &mut FxHashSet::default(),
+        &mut Vec::new(),
+    )
 }
 
 fn check_type_requirements_inner<'db>(
@@ -1865,13 +1886,16 @@ fn check_type_requirements_inner<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
     seen: &mut FxHashSet<TyId<'db>>,
+    witnesses: &mut Vec<crate::hir_def::ImplTrait<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
     if !seen.insert(ty) {
         return None;
     }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements_inner(db, arg, scope, reported, seen) {
+        if let Some(failure) =
+            check_type_requirements_inner(db, arg, scope, reported, seen, witnesses)
+        {
             return Some(failure);
         }
     }
@@ -1914,7 +1938,10 @@ fn check_type_requirements_inner<'db>(
         .filter(|&&predicate| checked_at_uses(db, predicate))
         .find_map(|&predicate| {
             match discharge_requirement(db, declaration, predicate, args.to_vec(), caller) {
-                Discharge::Holds => None,
+                Discharge::Holds(selected) => {
+                    witnesses.extend(selected);
+                    None
+                }
                 Discharge::Fails(failure) => Some(TypeRequirementFailure {
                     ty,
                     predicate,
@@ -1924,7 +1951,7 @@ fn check_type_requirements_inner<'db>(
         })
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=requirement_cycle_initial)]
+#[salsa::tracked(returns(clone), cycle_initial=requirement_cycle_initial)]
 fn discharge_requirement<'db>(
     db: &'db dyn HirAnalysisDb,
     declaration: WhereClauseOwner<'db>,
@@ -1978,7 +2005,7 @@ fn discharge_requirement<'db>(
             );
             let subst = GenericSubst::for_body_owner(db, owner, use_args);
             match condition_outcome_in(db, owner, subst, impl_env) {
-                ConditionOutcome::True => return Discharge::Holds,
+                ConditionOutcome::True(selected) => return Discharge::Holds(selected),
                 ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
                 // A body that fails its analysis fails whatever the arguments.
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
@@ -1998,7 +2025,7 @@ fn discharge_requirement<'db>(
                 && a == b
                 && matches!(a, SizePath::Param(_))
             {
-                return Discharge::Holds;
+                return Discharge::Holds(Vec::new());
             }
             if let Some(caller) = caller {
                 let Ok(premises) = caller_premises(db, caller) else {
@@ -2015,7 +2042,7 @@ fn discharge_requirement<'db>(
                         return not_instantiable;
                     };
                     if premise_key.as_ref() == Some(key) {
-                        return Discharge::Holds;
+                        return Discharge::Holds(Vec::new());
                     }
                     if size_goal.is_some()
                         && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
@@ -2027,7 +2054,7 @@ fn discharge_requirement<'db>(
                 if let Some((a, b)) = size_goal
                     && sizes_connected(&edges, a, b)
                 {
-                    return Discharge::Holds;
+                    return Discharge::Holds(Vec::new());
                 }
             }
         }
@@ -2039,7 +2066,7 @@ fn discharge_requirement<'db>(
     }
     let owner = BodyOwner::const_predicate(db, predicate);
     match condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args)) {
-        ConditionOutcome::True => Discharge::Holds,
+        ConditionOutcome::True(selected) => Discharge::Holds(selected),
         ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
         ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
             Discharge::Fails(RequirementFailure::NotEstablished)

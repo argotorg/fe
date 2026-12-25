@@ -38,6 +38,7 @@ pub enum ConstDemandKind {
 /// ingot using the same mechanism as constant evaluation from that package.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
 pub struct EvalEvidence<'db> {
+    pub(crate) witnesses: Vec<crate::hir_def::ImplTrait<'db>>,
     pub reflected_ingots: Vec<Ingot<'db>>,
     pub impl_ingots: Vec<Ingot<'db>>,
 }

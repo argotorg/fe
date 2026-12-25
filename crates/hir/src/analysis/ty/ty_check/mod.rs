@@ -127,7 +127,7 @@ use crate::analysis::semantic::{
     EffectProviderSubst, EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow,
     RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticDiagnosticId,
     SemanticInstance, SemanticInstanceKey, UnaryOp, const_computation_for_instance,
-    describe_const_computation, eval_body_owner_const, eval_const_instance,
+    describe_const_computation, eval_body_owner_const, eval_const_instance_with_evidence,
     reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
 use crate::analysis::ty::ty_def::{ClosureDef, ClosureTy, TyBase, TyData};
@@ -743,7 +743,7 @@ pub(crate) fn check_where_const_predicates<'db>(
 /// What a boolean compile-time condition evaluated to. Only `True` holds: a
 /// blocked or failed evaluation never counts as a satisfied condition.
 pub(super) enum ConditionOutcome<'db> {
-    True,
+    True(Vec<crate::hir_def::ImplTrait<'db>>),
     False,
     /// Evaluation finished with a value that is not a `bool`.
     NotBool,
@@ -756,7 +756,7 @@ pub(super) fn condition_outcome<'db>(
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
 ) -> ConditionOutcome<'db> {
-    condition_outcome_from(db, owner, eval_body_owner_const(db, owner, subst))
+    condition_outcome_in(db, owner, subst, ImplEnv::empty(db, owner.scope()))
 }
 
 /// `condition_outcome` with `impl_env` deciding the impls `subst` selects:
@@ -776,18 +776,20 @@ pub(super) fn condition_outcome_in<'db>(
         impl_env,
         EvidenceList::none(db),
     );
-    let outcome = eval_const_instance(db, SemanticInstance::new(db, key));
-    condition_outcome_from(db, owner, outcome)
+    let profile = crate::analysis::ty::const_check::requested_eval_profile_for_owner(db, owner);
+    let report = eval_const_instance_with_evidence(db, SemanticInstance::new(db, key), profile);
+    condition_outcome_from(db, owner, report.outcome, report.evidence.witnesses)
 }
 
 fn condition_outcome_from<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     outcome: EvalOutcome<'db, SemConstId<'db>>,
+    witnesses: Vec<crate::hir_def::ImplTrait<'db>>,
 ) -> ConditionOutcome<'db> {
     match outcome {
         EvalOutcome::Ready(value) => match static_assert_bool_value(db, value) {
-            Some(true) => ConditionOutcome::True,
+            Some(true) => ConditionOutcome::True(witnesses),
             Some(false) => ConditionOutcome::False,
             None => ConditionOutcome::NotBool,
         },
@@ -834,7 +836,7 @@ fn const_predicate_outcome_diag<'db>(
 ) -> Option<FuncBodyDiag<'db>> {
     let unknown = || BodyDiag::ConstValueMustBeKnown(predicate.span().into()).into();
     Some(match outcome {
-        ConditionOutcome::True => return None,
+        ConditionOutcome::True(_) => return None,
         ConditionOutcome::False => {
             BodyDiag::WhereConstPredicateFailed(predicate.span().into()).into()
         }
@@ -1253,7 +1255,7 @@ pub fn check_static_assert<'db>(
     }
 
     match condition_outcome(db, owner, GenericSubst::none(db)) {
-        ConditionOutcome::True => Vec::new(),
+        ConditionOutcome::True(_) => Vec::new(),
         ConditionOutcome::False => {
             let mut diags = body_diags.clone();
             let comparison = if body_diags.is_empty() {

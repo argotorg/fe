@@ -383,7 +383,7 @@ pub(crate) fn owner_declaration_support<'db>(
 }
 
 #[salsa::tracked(returns(ref), cycle_initial=written_support_initial)]
-fn written_declaration_support<'db>(
+pub(crate) fn written_declaration_support<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     assumptions: PredicateListId<'db>,

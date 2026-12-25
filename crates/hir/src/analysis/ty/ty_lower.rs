@@ -89,6 +89,18 @@ pub(crate) fn with_lowering_support<'db, T>(
 ) -> (T, crate::analysis::probe::Support<'db>) {
     let lowering_cx = cx.recording_const_dependencies();
     let ty = lower(&lowering_cx);
+    (
+        ty,
+        finish_lowering_support(db, scope, assumptions, lowering_cx),
+    )
+}
+
+pub(crate) fn finish_lowering_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: LoweringContext<'db>,
+) -> crate::analysis::probe::Support<'db> {
     let residual = lowering_cx
         .take_const_dependencies()
         .into_iter()
@@ -108,7 +120,7 @@ pub(crate) fn with_lowering_support<'db, T>(
             .seal(env)
             .1,
     );
-    (ty, support)
+    support
 }
 
 fn lower_const_body_type_cycle_initial<'db>(
