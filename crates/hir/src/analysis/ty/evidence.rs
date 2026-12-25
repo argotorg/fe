@@ -111,6 +111,7 @@ fn record_implementation<'db>(
         proof.admit(
             db,
             item,
+            goal,
             goal.assoc_type_bindings(db)
                 .keys()
                 .map(|k| k.name)

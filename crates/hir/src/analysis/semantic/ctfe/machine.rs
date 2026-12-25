@@ -2636,13 +2636,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::ConstructType { op, args } => {
                 let args = self.eval_value_args(frame_idx, &args, origin)?;
-                Ok(self.eval_construct_type(
+                self.eval_construct_type(
                     self.frames[frame_idx].body.owner,
                     result_ty,
                     op,
                     args,
                     origin,
-                )?)
+                )
             }
             SExpr::ItemQuote { expression, holes } => {
                 use crate::core::meta::{
@@ -4604,7 +4604,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 use crate::analysis::ty::trait_resolution::{
                     GoalSatisfiability, TraitSolveCx, reflected_goal,
                 };
-                use crate::analysis::ty::ty_def::family_goal;
+                use crate::analysis::ty::ty_def::family_goal_in;
 
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
@@ -4651,7 +4651,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
-                let result = family_goal(self.db, applied);
+                let (result, support) = crate::analysis::ty::ty_lower::with_const_body_support(
+                    self.db,
+                    solve_scope,
+                    empty_assumptions,
+                    |cx| family_goal_in(self.db, applied, cx),
+                );
+                let result = &result;
                 if let Some(Err(crate::analysis::ty::trait_lower::TraitArgError::InvalidArg {
                     arg,
                     ..
@@ -4666,6 +4672,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 };
+                self.commit_support(&support, origin)?;
                 let goal = *goal;
                 let mut norm_args = Vec::with_capacity(goal.args(self.db).len());
                 for &arg in goal.args(self.db) {
@@ -7880,7 +7887,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         op: crate::analysis::semantic::TypeConstructOp<'db>,
         args: Vec<CtfeConstValue<'db>>,
         origin: SemOrigin<'db>,
-    ) -> Result<CtfeValue<'db>, CtfeError<'db>> {
+    ) -> EvalResult<'db, CtfeValue<'db>> {
         use crate::analysis::semantic::TypeConstructOp;
         use crate::analysis::ty::ty_def::{Kind, PrimTy, TyBase, TyData};
 
@@ -7893,7 +7900,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )?;
                 if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
-                    return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                    return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
                 }
                 ty
             }
@@ -7936,6 +7943,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 use crate::analysis::ty::trait_resolution::{
                     PredicateListId, TraitSolveCx, WfEvidence, check_goals_wf_inner,
                 };
+                let mut support = Default::default();
                 let application = match base {
                     TypeConstructor::Base(ty) => {
                         use crate::analysis::ty::{
@@ -7958,6 +7966,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                     message: "invalid compile-time ADT arguments".into(),
                                 })?;
                         }
+                        support = lowering.take_support();
                         let mut forms = lowering.take_formed_types();
                         forms.extend_from_slice(&operands);
                         Some((
@@ -7973,6 +7982,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         &alias,
                         key.subst(self.db).mapping(self.db).as_ref(),
                         &operands,
+                        &mut support,
                     ),
                 };
                 if let Some((ty, ..)) = &application {
@@ -7984,11 +7994,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "invalid compile-time type application".into(),
-                    });
+                    }
+                    .into());
                 };
                 let mut evidence = WfEvidence::default();
                 let solve_cx = TraitSolveCx::new(self.db, scope).with_assumptions(assumptions);
-                let require_wf = |valid: bool, log: &WfEvidence<'db>, message: &str| {
+                let require_wf = |valid: bool,
+                                  log: &WfEvidence<'db>,
+                                  message: &str|
+                 -> Result<(), CtfeError<'db>> {
                     if let Some(reason) = log.pending {
                         return Err(CtfeError::PendingDependency {
                             origin,
@@ -8051,7 +8065,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "incomplete compile-time type application".into(),
-                    });
+                    }
+                    .into());
                 }
                 let valid = crate::analysis::ty::ty_check::constructed_type_is_valid(
                     self.db,
@@ -8066,6 +8081,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     &evidence,
                     "compile-time type application does not satisfy its declaration requirements",
                 )?;
+                self.commit_support(&support, origin)?;
                 self.selected.extend(evidence.witnesses);
                 acc
             }
@@ -8076,7 +8092,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         return Err(CtfeError::InvalidOperation {
                             origin,
                             message: "tuple type construction expects `Type` operands".into(),
-                        });
+                        }
+                        .into());
                     };
                     elem_tys.push(ty);
                 }
@@ -8087,26 +8104,30 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "array type construction expects element type and length".into(),
-                    });
+                    }
+                    .into());
                 }
                 let CtfeConstKind::Type(elem_ty) = args[0].kind else {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "array type construction expects a `Type` element".into(),
-                    });
+                    }
+                    .into());
                 };
                 let CtfeConstKind::Int { value: ref len, .. } = args[1].kind else {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "array type construction expects an integer length".into(),
-                    });
+                    }
+                    .into());
                 };
                 let len_bigint = len.to_bigint();
                 if len_bigint.sign() == Sign::Minus {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "array type length cannot be negative".into(),
-                    });
+                    }
+                    .into());
                 }
                 let len_const = ConstTyId::integer(self.db, TyId::usize(self.db), len_bigint);
                 let array_base = TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::Array)));
@@ -8120,7 +8141,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "invalid compile-time array type".into(),
-                    });
+                    }
+                    .into());
                 }
                 array_ty
             }
@@ -8132,7 +8154,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::InvalidOperation {
                 origin,
                 message: message.into(),
-            });
+            }
+            .into());
         }
         Ok(CtfeValue::Value(CtfeConstValue {
             kind: CtfeConstKind::Type(ty),

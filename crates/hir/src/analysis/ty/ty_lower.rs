@@ -77,7 +77,17 @@ pub(crate) fn with_const_body_support<'db, T>(
     assumptions: PredicateListId<'db>,
     lower: impl FnOnce(&LoweringContext<'db>) -> T,
 ) -> (T, crate::analysis::probe::Support<'db>) {
-    let lowering_cx = LoweringContext::new().recording_const_dependencies();
+    with_lowering_support(db, scope, assumptions, LoweringContext::new(), lower)
+}
+
+pub(crate) fn with_lowering_support<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    cx: LoweringContext<'db>,
+    lower: impl FnOnce(&LoweringContext<'db>) -> T,
+) -> (T, crate::analysis::probe::Support<'db>) {
+    let lowering_cx = cx.recording_const_dependencies();
     let ty = lower(&lowering_cx);
     let residual = lowering_cx
         .take_const_dependencies()

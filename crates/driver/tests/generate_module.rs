@@ -8190,3 +8190,55 @@ const fn omitted<T = Wrap<DepYes>>() -> Type { bool }";
     check_witness_dependency(extra, "", "omitted<u8>()", false);
     check_witness(extra, "let _: Wrap<DepYes> = Wrap { x: DepYes {} }", "bool");
 }
+
+#[test]
+fn reflection_omitted_trait_default_support() {
+    let extra = "type Identity<T: Mark> = T
+trait With<A = Identity<DepYes>> {}
+impl With<DepYes> for bool {}
+impl With<bool> for bool {}";
+    check_predicate_dependency(extra, "", "With", "bool", true);
+    check_predicate_dependency(extra, "", "With<bool>", "bool", false);
+}
+
+#[test]
+fn reflection_selected_associated_type_support() {
+    let extra = "type Identity<T: Mark> = T
+struct Local {}
+impl Outer for DepYes {}
+impl Pick for Local { type Out = Identity<DepYes> }
+trait PickDefault { type Inherited = Identity<DepYes> }
+impl PickDefault for Local {}
+struct Other {}
+impl Pick for Other { type Out = bool }
+impl PickDefault for Other { type Inherited = bool }";
+    for name in ["Out", "Inherited"] {
+        check_witness(extra, "", &format!("Local::{name}"));
+        check_witness_dependency(extra, "", &format!("Other::{name}"), false);
+    }
+}
+
+#[test]
+fn reflection_constructed_alias_support() {
+    let extra = "type Identity<T: Mark> = T
+type Apply<T, U = Identity<DepYes>> = T
+type Nested<T> = Identity<DepYes>
+impl Outer for DepYes {}";
+    check_witness(extra, "let t: Type = bool", "Apply<t>");
+    check_witness_dependency(extra, "let t: Type = bool", "Apply<t, bool>", false);
+    check_witness(extra, "let t: Type = bool", "Nested<t>");
+}
+
+#[test]
+fn reflection_nested_selected_binding_support() {
+    let extra = "type Identity<T: Mark> = T
+struct Source {}
+struct Step<T> { value: T }
+impl Pick for Source { type Out = Step<DepYes> }
+trait Next { type End }
+impl Next for Step<DepYes> { type End = Identity<DepYes> }
+impl Next for Step<bool> { type End = bool }
+impl Outer for DepYes {}";
+    check_witness(extra, "", "<Source::Out as Next>::End");
+    check_witness_dependency(extra, "", "Step<bool>::End", false);
+}

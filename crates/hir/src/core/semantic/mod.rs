@@ -4581,6 +4581,21 @@ impl<'db> Impl<'db> {
         normalize_impl_self_ty(db, ty, self.scope(), assumptions)
     }
 
+    pub(crate) fn receiver_support(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+        args: &[TyId<'db>],
+    ) -> crate::analysis::probe::Support<'db> {
+        crate::analysis::ty::ty_lower::declaration_support(
+            db,
+            self.into(),
+            self.type_ref(db).to_opt(),
+            assumptions,
+            args,
+        )
+    }
+
     pub(crate) fn written_receiver(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -4884,6 +4899,34 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
         self.trait_inst_result_in_mode(db, true).map(|pair| pair.0)
+    }
+
+    pub(crate) fn header_support(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        self_ty: TyId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> crate::analysis::probe::Support<'db> {
+        use crate::analysis::ty::{
+            trait_lower::lower_trait_ref_with_minter, ty_lower::with_const_body_support,
+        };
+        let (_, support) = with_const_body_support(db, self.scope(), assumptions, |cx| {
+            if let Some(hir) = self.type_ref(db).to_opt() {
+                lower_hir_ty_with_minter(db, hir, self.scope(), assumptions, cx);
+            }
+            if let Some(tr) = self.trait_ref(db).to_opt() {
+                let _ = lower_trait_ref_with_minter(
+                    db,
+                    self_ty,
+                    tr,
+                    self.scope(),
+                    assumptions,
+                    None,
+                    cx,
+                );
+            }
+        });
+        support
     }
 
     fn lower_impl_header(
@@ -5500,14 +5543,26 @@ impl<'db> ImplAssocTypeView<'db> {
         assumptions: PredicateListId<'db>,
         lowering_cx: LoweringContext<'db>,
     ) -> Option<TyId<'db>> {
+        self.lower_in(
+            db,
+            assumptions,
+            &lowering_cx.for_impl_assoc_type(self.owner),
+        )
+    }
+
+    pub(crate) fn lower_in(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+        lowering_cx: &LoweringContext<'db>,
+    ) -> Option<TyId<'db>> {
         let def = self.owner.types(db)[self.idx];
         let hir = def.type_ref.to_opt()?;
-        let lowering_cx = lowering_cx.for_impl_assoc_type(self.owner);
         let scope = self.owner.scope();
         Some(if def.is_shape {
-            lower_shape_value(db, hir, scope, assumptions, &lowering_cx)
+            lower_shape_value(db, hir, scope, assumptions, lowering_cx)
         } else {
-            lower_hir_ty_with_minter(db, hir, scope, assumptions, &lowering_cx)
+            lower_hir_ty_with_minter(db, hir, scope, assumptions, lowering_cx)
         })
     }
 

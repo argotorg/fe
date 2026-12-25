@@ -201,6 +201,10 @@ impl<'db> LoweringContext<'db> {
         self
     }
 
+    pub(crate) fn take_support(&self) -> crate::analysis::probe::Support<'db> {
+        self.support.take()
+    }
+
     pub(super) fn records_support(&self) -> bool {
         !self.support_paused.get()
             && (self.formed_types.is_some() || self.records_const_dependencies())
@@ -254,17 +258,14 @@ impl<'db> LoweringContext<'db> {
                     let args = args.as_deref().unwrap_or_default();
                     if args.len() == alias.param_set.explicit_param_count(db)
                         && let Some((_, forms, bounds)) =
-                            super::ty_check::instantiate_constructed_alias(db, alias, None, args)
+                            super::ty_check::instantiate_constructed_alias(
+                                db,
+                                alias,
+                                None,
+                                args,
+                                &mut self.support.borrow_mut(),
+                            )
                     {
-                        let owner = alias.alias.into();
-                        let rhs = super::ty_lower::declaration_support(
-                            db,
-                            owner,
-                            alias.alias.type_ref(db).to_opt(),
-                            collect_constraints(db, owner).instantiate_identity(),
-                            args,
-                        );
-                        self.support.borrow_mut().append(rhs);
                         residual.extend(forms.into_iter().map(Demand::Normalize));
                         Some(bounds)
                     } else {
@@ -3375,9 +3376,12 @@ pub(crate) fn inherent_receiver_proof<'db>(
         .params(db)
         .len();
     let raw = super::binder::Binder::bind(item.into(), raw).instantiate(db, &args[..count]);
-    super::normalize::normalize_reflection_input(db, raw, item.scope(), assumptions)
-        .into_parts()
-        .1
+    let mut proof =
+        super::normalize::normalize_reflection_input(db, raw, item.scope(), assumptions)
+            .into_parts()
+            .1;
+    proof.record_support(db, item.receiver_support(db, assumptions, &args[..count]));
+    proof
 }
 
 type InherentCapture<'db> = Probe<Choice<Witnessed<'db, Vec<TyId<'db>>>>>;

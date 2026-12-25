@@ -419,18 +419,57 @@ pub(crate) struct ProofEvidence<'db> {
 }
 
 impl<'db> ProofEvidence<'db> {
+    pub(crate) fn record_support(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        support: crate::analysis::probe::Support<'db>,
+    ) {
+        use crate::analysis::probe::Demand;
+        self.witnesses.extend(support.witnesses());
+        for demand in support.value() {
+            let scope = demand.env.normalization_scope(db);
+            let assumptions = demand.env.assumptions(db);
+            let ty = match demand.term {
+                Demand::Prove(goal) => {
+                    let mut log = WfEvidence::default();
+                    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+                    if check_goals_wf_inner(db, cx, Some(&mut log), &[goal]).is_wf() {
+                        self.witnesses.extend(log.witnesses);
+                    }
+                    continue;
+                }
+                Demand::Normalize(ty) => ty,
+                Demand::Force(c, expected) => TyId::const_ty(db, c.with_ty(db, expected)),
+            };
+            let (_, proof) =
+                super::normalize::normalize_reflection_input(db, ty, scope, assumptions)
+                    .into_parts();
+            self.witnesses.extend(proof.witnesses);
+        }
+    }
+
     // Index construction must remain independent of solving. Discharge the
     // retained inputs only for an admitted answer and its demanded bindings.
     pub(crate) fn admit(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         item: ImplTrait<'db>,
+        goal: TraitInstId<'db>,
         bindings: Vec<IdentId<'db>>,
     ) {
         self.witnesses.insert(item);
-        let Some((_, header)) = super::trait_lower::candidate_header(db, item) else {
+        let Some((selected, header)) = super::trait_lower::candidate_header(db, item) else {
             return;
         };
+        use super::const_ty::LoweringContext;
+        use super::ty_lower::{
+            lower_hir_ty_with_minter, with_const_body_support, with_lowering_support,
+        };
+        let instance = super::trait_def::instantiate_selected_impl(db, selected, goal);
+        let args = instance.map_or_else(|| selected.params(db).as_slice(), |i| i.impl_args(db));
+        let assumptions = crate::core::semantic::constraints_for(db, item.into());
+        let support = item.header_support(db, header.inst.self_ty(db), assumptions);
+        self.record_support(db, Binder::bind(item.into(), support).instantiate(db, args));
         let mut normalise = |ty| {
             let (_, proof) = super::normalize::normalize_reflection_input(
                 db,
@@ -453,10 +492,46 @@ impl<'db> ProofEvidence<'db> {
                 normalise(ty);
             }
         }
-        for name in bindings {
+        for &name in &bindings {
             if let Some(ty) = super::trait_lower::lower_candidate_impl_assoc_ty(db, item, name) {
                 normalise(ty);
             }
+        }
+        for name in bindings {
+            let support = if let Some(assoc) = item
+                .assoc_types(db)
+                .find(|assoc| assoc.name(db) == Some(name))
+            {
+                let (_, support) = with_lowering_support(
+                    db,
+                    item.scope(),
+                    assumptions,
+                    LoweringContext::new().for_impl_assoc_type(item),
+                    |cx| assoc.lower_in(db, assumptions, cx),
+                );
+                Binder::bind(item.into(), support).instantiate(db, args)
+            } else {
+                let tr = goal.def(db);
+                let Some(assoc) = tr
+                    .assoc_types(db)
+                    .find(|assoc| assoc.name(db) == Some(name))
+                else {
+                    continue;
+                };
+                let Some(hir) = assoc.default_hir(db) else {
+                    continue;
+                };
+                let assumptions = crate::core::semantic::constraints_for(db, tr.into());
+                let (_, support) = with_const_body_support(db, tr.scope(), assumptions, |cx| {
+                    if assoc.is_shape(db) {
+                        super::shape::lower_shape_value(db, hir, tr.scope(), assumptions, cx)
+                    } else {
+                        lower_hir_ty_with_minter(db, hir, tr.scope(), assumptions, cx)
+                    }
+                });
+                Binder::bind(tr.into(), support).instantiate(db, goal.args(db))
+            };
+            self.record_support(db, support);
         }
     }
 }

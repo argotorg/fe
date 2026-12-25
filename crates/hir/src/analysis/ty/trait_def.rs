@@ -443,6 +443,9 @@ pub(crate) fn instantiate_selected_impl<'db>(
     // normalization relates to the implementation's; its arguments follow
     // from the trait's.
     let mut table = UnificationTable::new(db);
+    // A selected answer can still contain canonical variables. Allocate
+    // them in this table before introducing the impl's fresh parameters.
+    let inst = Canonical::new(db, inst).extract_identity(&mut table);
     let instantiated = table.instantiate_with_fresh_vars(selected);
     for (&impl_arg, &arg) in instantiated
         .trait_inst(db)

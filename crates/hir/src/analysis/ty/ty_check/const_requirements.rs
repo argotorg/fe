@@ -1766,6 +1766,7 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
     enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
     args: &[TyId<'db>],
+    out: &mut crate::analysis::probe::Support<'db>,
 ) -> Option<(TyId<'db>, Vec<TyId<'db>>, PredicateListId<'db>)> {
     if args.len() > alias.param_set.explicit_param_count(db) {
         return None;
@@ -1776,10 +1777,30 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let mut ty = alias.alias_to(db).instantiate_identity();
     let mut forms = alias.formed_types(db).to_vec();
     let mut bounds = collect_constraints(db, owner).instantiate_identity();
+    let mut support = alias
+        .alias
+        .type_ref(db)
+        .to_opt()
+        .map(|hir| {
+            crate::analysis::ty::ty_lower::lower_const_body_type(
+                db,
+                hir,
+                alias.alias.scope(),
+                bounds,
+            )
+            .1
+            .clone()
+        })
+        .unwrap_or_default();
     // Like the RHS, erased default operands must see the enclosing
     // substitution before the alias arguments are inserted.
     use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
     for index in args.len()..alias.param_set.explicit_param_count(db) {
+        support.append(crate::analysis::ty::generic_defaults::default_support(
+            db,
+            owner,
+            crate::analysis::ty::ty_lower::SourceParamIndex(index),
+        ));
         if let Some(GenericDefault::Type { formed_types, .. }) =
             generic_default(db, owner, index).as_ref().ok()?
         {
@@ -1790,6 +1811,7 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let application = if let Some(enclosing) = enclosing {
         // These templates still contain the alias's own parameters. The
         // enclosing substitution must never see the caller's operands.
+        support = substitute_complete(db, support, enclosing).ok()?;
         ty = substitute_complete(db, ty, enclosing).ok()?;
         forms = substitute_complete(db, forms, enclosing).ok()?;
         bounds = substitute_complete(db, bounds, enclosing).ok()?;
@@ -1807,6 +1829,7 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let bounds = substitute_complete(db, bounds, &subst).ok()?;
     // Computed defaults must be checked even when the RHS erases them.
     forms.extend_from_slice(subst.values());
+    out.append(substitute_complete(db, support, &subst).ok()?);
     Some((ty, forms, bounds))
 }
 
@@ -3141,7 +3164,8 @@ fn recursive_call_preserves_swapped_alias_operand() {
     let alias = lower_type_alias(&db, module.all_type_aliases(&db)[0]);
     let swapped = CompleteSubst::for_owner(&db, func.into(), vec![u, t]).unwrap();
     // In the recursive call, the callee's T has already evaluated to U.
-    let actual = instantiate_constructed_alias(&db, alias, Some(&swapped), &[u]);
+    let actual =
+        instantiate_constructed_alias(&db, alias, Some(&swapped), &[u], &mut Default::default());
     let default = TyId::tuple_with_elems(&db, &[t, u]);
     assert_eq!(
         actual.map(|(ty, ..)| ty),

@@ -670,6 +670,40 @@ impl<'db> GenericParamTypeSet<'db> {
     }
 }
 
+// A default only sees the preceding arguments, but its declaration's
+// assumptions may mention Self and later parameters. Keep those at identity.
+fn support_subst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    subst: &CompleteSubst<'db>,
+) -> CompleteSubst<'db> {
+    let full = ParamDomainId::full(db, subst.domain().schema(db));
+    let prefix = subst.clone().with_leading_formals(db);
+    CompleteSubst::with_prefix(db, full, prefix.values())
+}
+
+pub(crate) fn default_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+) -> crate::analysis::probe::Support<'db> {
+    let hir = match owner.param_view(db, index.0).param {
+        GenericParam::Type(param) => param.default_ty,
+        GenericParam::Const(param) => param.ty.to_opt(),
+    };
+    if let Some(hir) = hir {
+        // The substitution covers only the preceding parameters.
+        let (_, support) = super::ty_lower::lower_const_body_type(
+            db,
+            hir,
+            owner.scope(),
+            default_assumptions(db, owner),
+        );
+        support.clone()
+    } else {
+        Default::default()
+    }
+}
+
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
 /// of the arguments preceding it. A failure retrieving the declaration
 /// carries its diagnostic owner into the application.
@@ -722,20 +756,10 @@ fn default_arg<'db>(
         && let Some(cx) = application.lowering_cx()
         && cx.records_support()
     {
-        let hir = match owner.param_view(db, index.0).param {
-            GenericParam::Type(param) => param.default_ty,
-            GenericParam::Const(param) => param.ty.to_opt(),
-        };
-        if let Some(hir) = hir {
-            // The substitution covers only the preceding parameters.
-            let (_, support) = super::ty_lower::lower_const_body_type(
-                db,
-                hir,
-                owner.scope(),
-                default_assumptions(db, owner),
-            );
-            let support = Binder::bind(owner, support.clone())
-                .instantiate_subst(db, subst)
+        let support = default_support(db, owner, index);
+        if !support.is_empty() {
+            let support = Binder::bind(owner, support)
+                .instantiate_subst(db, &support_subst(db, subst))
                 .unwrap_or_else(|error| panic!("invalid default support for {owner:?}: {error:?}"));
             cx.support.borrow_mut().append(support);
         }
@@ -1228,7 +1252,11 @@ pub(crate) fn complete_closed_family_defaults<'db>(
         completed_prefix.push(checked);
     }
 
-    let deferred_cx = LoweringContext::deferred();
+    let deferred_cx = if lowering_cx.records_support() {
+        LoweringContext::deferred().recording_const_dependencies()
+    } else {
+        LoweringContext::deferred()
+    };
     let application = DefaultApplication::StructuralMetadata(&deferred_cx);
     for param_idx in initial_len..total_explicit {
         if !trait_default_is_closed_and_self_free(db, trait_, param_idx) {
@@ -1255,6 +1283,12 @@ pub(crate) fn complete_closed_family_defaults<'db>(
         let Ok(checked) = check_argument(db, arg, formal.kind(db), expected, false) else {
             break;
         };
+        if lowering_cx.records_support() {
+            lowering_cx
+                .support
+                .borrow_mut()
+                .append(deferred_cx.take_support());
+        }
         completed_prefix.push(checked);
         args.push(checked);
     }
@@ -1368,7 +1402,7 @@ fn instantiate_type_default<'db>(
                 );
                 lowered.seal(env).1
             })
-            .instantiate_subst(db, subst)
+            .instantiate_subst(db, &support_subst(db, subst))
             .unwrap_or_else(|error| panic!("invalid default support for {owner:?}: {error:?}"));
         cx.support.borrow_mut().append(support);
     }
@@ -1429,9 +1463,7 @@ fn instantiate_const_default<'db>(
         // The capture and expected value already contain the supplied prefix.
         // Only the declaration's support and assumptions still need substitution.
         // Assumptions may mention later parameters. Keep those at identity.
-        let full = ParamDomainId::full(db, subst.domain().schema(db));
-        let prefix = subst.clone().with_leading_formals(db);
-        let subst = &CompleteSubst::with_prefix(db, full, prefix.values());
+        let subst = &support_subst(db, subst);
         if let GenericParam::Const(param) = owner.param_view(db, index.0).param
             && let Some(hir) = param.ty.to_opt()
         {

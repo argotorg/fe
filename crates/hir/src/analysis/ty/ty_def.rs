@@ -3269,6 +3269,14 @@ pub(crate) fn family_goal<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
 ) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
+    family_goal_in(db, ty, &LoweringContext::new())
+}
+
+pub(crate) fn family_goal_in<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    cx: &LoweringContext<'db>,
+) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
     let (head, args) = ty.decompose_ty_app(db);
     let TyData::TyBase(TyBase::TraitFamily(family)) = head.data(db) else {
         return None;
@@ -3286,14 +3294,8 @@ pub(crate) fn family_goal<'db>(
         .zip(args[written..written + bindings.len()].iter().copied())
         .collect();
     Some(
-        complete_trait_args(
-            db,
-            trait_,
-            subject,
-            &args[..written],
-            &LoweringContext::new(),
-        )
-        .map(|completed| TraitInstId::new(db, trait_, completed, assoc, ModeMarker::None)),
+        complete_trait_args(db, trait_, subject, &args[..written], cx)
+            .map(|completed| TraitInstId::new(db, trait_, completed, assoc, ModeMarker::None)),
     )
 }
 

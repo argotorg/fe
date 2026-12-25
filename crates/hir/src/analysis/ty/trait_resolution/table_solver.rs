@@ -4734,24 +4734,36 @@ impl<'db> UnresolvedGoalObserver<'db> {
             };
             if let Some(item) = item {
                 let mut bindings = Vec::new();
-                let mut record = |name| bindings.push(name);
-                match goal {
+                let inst = match goal {
                     SolverGoal::Trait(q) => {
-                        for binding in q.goal.assoc_type_bindings(db).keys() {
-                            record(binding.name);
-                        }
+                        bindings.extend(
+                            q.goal
+                                .assoc_type_bindings(db)
+                                .keys()
+                                .map(|binding| binding.name),
+                        );
+                        let SolverAnswer::Trait(TraitAnswer::Solved(sol)) = answer else {
+                            unreachable!()
+                        };
+                        sol.value.inst
                     }
-                    SolverGoal::NormalizesTo(q) => record(q.name),
+                    SolverGoal::NormalizesTo(q) => {
+                        bindings.push(q.name);
+                        q.trait_ref.as_predicate(db)
+                    }
                     SolverGoal::NormalizeEither(left, right) => {
-                        if let SolverAnswer::NormalizeEither(sol) = answer {
-                            record(match sol.value.side {
-                                EitherSide::Left => left.name,
-                                EitherSide::Right => right.name,
-                            });
-                        }
+                        let SolverAnswer::NormalizeEither(sol) = answer else {
+                            unreachable!()
+                        };
+                        let q = match sol.value.side {
+                            EitherSide::Left => left,
+                            EitherSide::Right => right,
+                        };
+                        bindings.push(q.name);
+                        q.trait_ref.as_predicate(db)
                     }
-                }
-                out.admit(db, item, bindings);
+                };
+                out.admit(db, item, inst, bindings);
             }
             while let Some(provenance) = step {
                 work.push(provenance.answer.index());
