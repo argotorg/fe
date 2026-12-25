@@ -1500,44 +1500,92 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
     }?;
     // Finish the key before querying the declaration, which may itself
     // require evaluating other constants.
-    let support =
-        crate::analysis::probe::Witnessed::new((), proof).and_then(|()| match const_ref {
-            ConstRef::Const(item) => item.ty_with_support(db).1,
-            ConstRef::InherentConst(use_) => {
-                let owner = use_.impl_();
-                crate::analysis::ty::ty_lower::declaration_support(
-                    db,
-                    owner.into(),
-                    owner.const_(db, use_.name()).and_then(|c| c.hir_ty(db)),
-                    crate::core::semantic::constraints_for(db, owner.into()),
-                    instance.subst(db).generic_args(db),
-                )
-            }
-            ConstRef::TraitConst { use_, .. } => {
-                let owner = use_.inst().def(db);
-                let mut support = crate::analysis::ty::ty_lower::declaration_support(
-                    db,
-                    owner.into(),
-                    owner.const_(db, use_.name()).and_then(|c| c.hir_ty(db)),
-                    crate::core::semantic::constraints_for(db, owner.into()),
-                    use_.inst().args(db),
-                );
-                if let BodyOwner::AnonConstBody { body, .. } = instance.owner(db)
-                    && let Some(crate::hir_def::ItemKind::ImplTrait(impl_)) =
-                        body.scope().parent_item(db)
-                {
-                    support.append(crate::analysis::ty::ty_lower::declaration_support(
-                        db,
-                        impl_.into(),
-                        impl_.const_(db, use_.name()).and_then(|c| c.hir_ty(db)),
-                        crate::core::semantic::constraints_for(db, impl_.into()),
-                        instance.subst(db).generic_args(db),
-                    ));
-                }
-                support
-            }
-        });
+    let support = crate::analysis::probe::Witnessed::new((), proof)
+        .and_then(|()| const_declaration_support(db, instance));
     Some(SemanticConstRef::new(db, support, instance, ty, origin))
+}
+
+/// Both resolved references and forced terms execute associated initializers
+/// as anonymous bodies. Match the exact initializer, since other constant
+/// expressions in the same item do not depend on its declaration.
+pub(crate) fn const_declaration_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstanceKey<'db>,
+) -> crate::analysis::probe::Support<'db> {
+    use crate::{
+        analysis::ty::ty_lower::declaration_support, core::semantic::constraints_for,
+        hir_def::ItemKind,
+    };
+    let body = match instance.owner(db) {
+        BodyOwner::Const(item) => return item.ty_with_support(db).1,
+        BodyOwner::AnonConstBody { body, .. } => body,
+        _ => return Default::default(),
+    };
+    let args = instance.subst(db).generic_args(db);
+    let mut support = crate::analysis::probe::Support::default();
+    let (trait_, name) = match body.scope().parent_item(db) {
+        Some(ItemKind::Const(item)) if item.body(db).to_opt() == Some(body) => {
+            return item.ty_with_support(db).1;
+        }
+        Some(ItemKind::Impl(owner)) => {
+            if let Some(c) = owner
+                .assoc_consts(db)
+                .find(|c| c.value_body(db) == Some(body))
+            {
+                support = declaration_support(
+                    db,
+                    owner.into(),
+                    c.hir_ty(db),
+                    constraints_for(db, owner.into()),
+                    args,
+                );
+            }
+            return support;
+        }
+        Some(ItemKind::ImplTrait(owner)) => {
+            let Some(c) = owner
+                .assoc_consts(db)
+                .find(|c| c.value_body(db) == Some(body))
+            else {
+                return support;
+            };
+            support = declaration_support(
+                db,
+                owner.into(),
+                c.hir_ty(db),
+                constraints_for(db, owner.into()),
+                args,
+            );
+            let Some(inst) = owner.trait_inst(db) else {
+                return support;
+            };
+            (inst.def(db), c.name(db))
+        }
+        Some(ItemKind::Trait(owner)) => (
+            owner,
+            owner
+                .assoc_consts(db)
+                .find(|c| c.default_body(db) == Some(body))
+                .and_then(|c| c.name(db)),
+        ),
+        _ => return support,
+    };
+    if let Some(c) = name.and_then(|n| trait_.const_(db, n))
+        && let Some(inst) = instance
+            .impl_env(db)
+            .witnesses(db)
+            .iter()
+            .find(|inst| inst.def(db) == trait_)
+    {
+        support.append(declaration_support(
+            db,
+            trait_.into(),
+            c.hir_ty(db),
+            constraints_for(db, trait_.into()),
+            inst.args(db),
+        ));
+    }
+    support
 }
 
 fn semantic_const_key_for_const<'db>(

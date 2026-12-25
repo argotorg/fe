@@ -1538,10 +1538,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         effects: Vec<EffectBinding<'db>>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, SemConstId<'db>> {
-        let declaration = self.constant_declaration(instance);
-        if let Some(item) = declaration {
-            self.commit_support(&item.ty_with_support(self.db).1, origin)?;
-        }
+        let support = crate::analysis::semantic::instance::const_declaration_support(
+            self.db,
+            instance.key(self.db),
+        );
+        self.commit_support(&support, origin)?;
         self.eval_supported_root(instance, args, effects, origin)
     }
 
@@ -8433,6 +8434,61 @@ const V: if Holder<Yes>::N == 1 { u8 } else { u16 } = 0
             );
             assert!(machine.const_results.contains_key(&reference.instance(&db)));
         }
+    }
+
+    #[test]
+    fn forced_associated_term_includes_initializer_declaration_proofs() {
+        use crate::analysis::ty::{
+            assoc_const::AssocConstUse, const_ty::abstract_const_ty_from_assoc_const_use,
+        };
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "forced_declaration.fe".into(),
+            r#"
+trait Mark {}
+struct Yes {}
+impl Mark for Yes {}
+struct Holder<T> { pub value: T }
+trait Through { const N: usize }
+impl<T: Mark> Through for Holder<T> { const N: usize = 1 }
+struct Foo {}
+trait Size { const N: usize }
+impl Size for Foo { const N: if Holder<Yes>::N == 1 { usize } else { u256 } = 1 }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let impls = module.all_impl_traits(&db);
+        let size = impls
+            .iter()
+            .find(|item| {
+                item.trait_inst(&db)
+                    .unwrap()
+                    .def(&db)
+                    .name(&db)
+                    .unwrap()
+                    .data(&db)
+                    == "Size"
+            })
+            .unwrap();
+        let name = size.assoc_consts(&db).next().unwrap().name(&db).unwrap();
+        let use_ = AssocConstUse::new(
+            size.scope(),
+            PredicateListId::empty_list(&db),
+            size.trait_inst(&db).unwrap(),
+            name,
+        );
+        let term = abstract_const_ty_from_assoc_const_use(&db, use_, TyId::usize(&db));
+        let mut selected = vec![];
+        let result = force_const_term_value_with_steps(
+            &db,
+            term,
+            CtfeConfig::default(),
+            SemOrigin::Synthetic,
+            &mut 0,
+            &mut selected,
+        );
+        assert!(matches!(result, EvalOutcome::Ready(_)), "{result:?}");
+        assert!(impls.iter().all(|item| selected.contains(item)));
     }
 
     #[test]

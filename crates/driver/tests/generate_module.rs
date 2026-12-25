@@ -8011,3 +8011,35 @@ impl Outer for [u8; 1] {{}}"
     check_witness(&extra, "", "Sized");
     check_witness_dependency(&extra, "", "Sized<1>", false);
 }
+
+#[test]
+fn reflection_associated_extent_declaration_support() {
+    let ty = "if Holder<DepYes>::N == 1 { usize } else { u256 }";
+    for declaration in [
+        format!("trait Size {{ const N: {ty} }}\nimpl Size for Foo {{ const N: {ty} = 1 }}"),
+        format!("impl Foo {{ const N: {ty} = 1 }}"),
+    ] {
+        check_witness(
+            &format!("{EXTENT_IMPL}\nstruct Foo {{}}\n{declaration}\nimpl Outer for [u8; 1] {{}}"),
+            "",
+            "[u8; Foo::N]",
+        );
+    }
+}
+
+#[test]
+fn reflection_associated_extent_receiver_support() {
+    for (bound, expect_dep) in [(": Mark", true), ("", false)] {
+        check_witness_dependency(
+            &format!(
+                "type Identity<T{bound}> = T
+trait Size {{ const N: usize }}
+impl Size for DepYes {{ const N: usize = 1 }}
+impl Outer for [u8; 1] {{}}"
+            ),
+            "",
+            "[u8; Identity<DepYes>::N]",
+            expect_dep,
+        );
+    }
+}

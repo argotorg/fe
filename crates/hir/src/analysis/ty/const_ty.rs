@@ -143,8 +143,8 @@ pub(crate) struct LoweringContext<'db> {
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
     pub(super) support: std::cell::RefCell<crate::analysis::probe::Support<'db>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
-    /// Set while lowering resolves a path that an anonymous constant's body
-    /// writes (`without_recording`).
+    /// Formal trait arguments suppress support as well as body records.
+    support_paused: std::cell::Cell<bool>,
     recording_paused: std::cell::Cell<bool>,
 }
 
@@ -169,6 +169,7 @@ impl<'db> LoweringContext<'db> {
             formed_types: None,
             support: Default::default(),
             const_dependencies: None,
+            support_paused: std::cell::Cell::new(false),
             recording_paused: std::cell::Cell::new(false),
         }
     }
@@ -201,7 +202,7 @@ impl<'db> LoweringContext<'db> {
     }
 
     pub(super) fn records_support(&self) -> bool {
-        !self.recording_paused.get()
+        !self.support_paused.get()
             && (self.formed_types.is_some() || self.records_const_dependencies())
     }
 
@@ -310,10 +311,27 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
-    /// Runs `resolve` without recording its resolutions. A path written in
-    /// an anonymous constant's body belongs to that body, whose inference
-    /// records it, so a type lowering that reads the constant does not.
+    /// Suppress support even inside nested direct const paths.
     pub(crate) fn without_recording<R>(&self, resolve: impl FnOnce() -> R) -> R {
+        let paused = self.support_paused.replace(true);
+        let result = self.without_body_records(resolve);
+        self.support_paused.set(paused);
+        result
+    }
+
+    /// Only direct terms bypass body inference. Discard speculative support
+    /// if the path falls back to checking the anonymous body.
+    pub(super) fn try_const_path<R>(&self, resolve: impl FnOnce() -> Option<R>) -> Option<R> {
+        let mut outer = self.support.take();
+        let result = self.without_body_records(resolve);
+        if result.is_some() {
+            outer.append(self.support.take());
+        }
+        *self.support.borrow_mut() = outer;
+        result
+    }
+
+    fn without_body_records<R>(&self, resolve: impl FnOnce() -> R) -> R {
         let paused = self.recording_paused.replace(true);
         let result = resolve();
         self.recording_paused.set(paused);

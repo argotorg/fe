@@ -832,63 +832,67 @@ pub(crate) fn lower_const_body_path<'db>(
 ) -> Option<ConstTyId<'db>> {
     let path = const_body_simple_path(db, body)?;
     let assumptions = with_enclosing_trait_self_predicate(db, scope, assumptions);
-    Some(
-        match lowering_cx.without_recording(|| {
-            resolve_path_with_minter(db, path, scope, assumptions, true, lowering_cx)
-        }) {
-            Ok(PathRes::Const(const_def, ty)) => {
-                if let Some(body) = const_def.body(db).to_opt() {
-                    ConstTyId::from_body(db, body, Some(ty), Some(const_def))
-                } else {
-                    ConstTyId::invalid(db, InvalidCause::ParseError)
+    lowering_cx.try_const_path(|| {
+        Some(
+            match resolve_path_with_minter(db, path, scope, assumptions, true, lowering_cx) {
+                Ok(PathRes::Const(const_def, ty)) => {
+                    if let Some(body) = const_def.body(db).to_opt() {
+                        ConstTyId::from_body(db, body, Some(ty), Some(const_def))
+                    } else {
+                        ConstTyId::invalid(db, InvalidCause::ParseError)
+                    }
                 }
-            }
-            Ok(PathRes::TraitConst(recv_ty, inst, name)) => {
-                let mut args = inst.args(db).clone();
-                if let Some(self_arg) = args.first_mut() {
-                    *self_arg = recv_ty;
-                }
-                let inst = TraitInstId::new(
-                    db,
-                    inst.def(db),
-                    args,
-                    inst.assoc_type_bindings(db).clone(),
-                    inst.mode(db),
-                );
+                Ok(PathRes::TraitConst(recv_ty, inst, name)) => {
+                    let mut args = inst.args(db).clone();
+                    if let Some(self_arg) = args.first_mut() {
+                        *self_arg = recv_ty;
+                    }
+                    let inst = TraitInstId::new(
+                        db,
+                        inst.def(db),
+                        args,
+                        inst.assoc_type_bindings(db).clone(),
+                        inst.mode(db),
+                    );
 
-                if let Some(expected_ty) = inst
-                    .def(db)
-                    .const_(db, name)
-                    .and_then(|v| v.ty_binder(db))
-                    .map(|b| b.instantiate(db, inst.args(db)))
-                {
-                    // Defer evaluation: the use position's expected type may
-                    // differ in integer shape from the const's declared type
-                    // (e.g. a `u256` trait const used as an array length).
-                    let assoc = AssocConstUse::new(scope, assumptions, inst, name);
-                    super::const_ty::abstract_const_ty_from_assoc_const_use(db, assoc, expected_ty)
-                } else {
-                    ConstTyId::invalid(db, InvalidCause::Other)
+                    if let Some(expected_ty) = inst
+                        .def(db)
+                        .const_(db, name)
+                        .and_then(|v| v.ty_binder(db))
+                        .map(|b| b.instantiate(db, inst.args(db)))
+                    {
+                        // Defer evaluation: the use position's expected type may
+                        // differ in integer shape from the const's declared type
+                        // (e.g. a `u256` trait const used as an array length).
+                        let assoc = AssocConstUse::new(scope, assumptions, inst, name);
+                        super::const_ty::abstract_const_ty_from_assoc_const_use(
+                            db,
+                            assoc,
+                            expected_ty,
+                        )
+                    } else {
+                        ConstTyId::invalid(db, InvalidCause::Other)
+                    }
                 }
-            }
-            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => match ty.data(db) {
-                TyData::ConstTy(const_ty) => *const_ty,
+                Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => match ty.data(db) {
+                    TyData::ConstTy(const_ty) => *const_ty,
+                    _ => return None,
+                },
+                Ok(PathRes::EnumVariant(variant)) if variant.ty.is_unit_variant_only_enum(db) => {
+                    const_ty_from_sem_const(
+                        db,
+                        enum_const(
+                            db,
+                            variant.ty,
+                            VariantIndex(variant.variant.idx),
+                            Box::new([]),
+                        ),
+                    )
+                }
                 _ => return None,
             },
-            Ok(PathRes::EnumVariant(variant)) if variant.ty.is_unit_variant_only_enum(db) => {
-                const_ty_from_sem_const(
-                    db,
-                    enum_const(
-                        db,
-                        variant.ty,
-                        VariantIndex(variant.variant.idx),
-                        Box::new([]),
-                    ),
-                )
-            }
-            _ => return None,
-        },
-    )
+        )
+    })
 }
 
 fn lower_path_impl<'db>(
