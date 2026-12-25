@@ -554,14 +554,15 @@ impl<'db> TypeNormalizer<'db> {
     fn fold_uncached(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         if let Some(proof) = &mut self.proof
             && let TyData::ConstTy(term) = ty.data(db)
-            && let ConstTyData::UnEvaluated { .. } = term.data(db)
+            && term.needs_evaluation(db)
+            // Trait constants need the projection guard and the current environment below.
+            && !matches!(term.data(db), ConstTyData::Abstract(expr, _) if matches!(expr.data(db), ConstExpr::TraitConst(_)))
         {
-            proof.witnesses.extend(
-                super::const_ty::evaluate_witnessed(db, *term)
-                    .into_parts()
-                    .1
-                    .witnesses,
-            );
+            let (value, evidence) = super::const_ty::evaluate_witnessed(db, *term).into_parts();
+            proof.witnesses.extend(evidence.witnesses);
+            if value != *term {
+                return TyId::const_ty(db, value);
+            }
         }
         match ty.data(self.db) {
             TyData::TyParam(p @ TyParam { owner, .. }) if p.is_trait_self() => {

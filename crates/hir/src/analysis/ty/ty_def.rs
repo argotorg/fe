@@ -3952,6 +3952,7 @@ pub(crate) fn decompose_ty_app<'db>(
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct TyFlags: u8 {
+        const HAS_DEFERRED_CONST = 0b0100_0000;
         const HAS_PENDING = 0b0010_0000;
         const HAS_INVALID = 0b0000_0001;
         const HAS_VAR = 0b0000_0010;
@@ -3996,6 +3997,9 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
         }
 
         fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if const_ty.needs_evaluation(self.db) {
+                self.flags.insert(TyFlags::HAS_DEFERRED_CONST);
+            }
             // An identity capture reads its owner's formals without
             // spelling them, so the body still depends on parameters. A
             // capture with no formals, such as the `4` in

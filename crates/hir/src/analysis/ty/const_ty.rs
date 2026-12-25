@@ -3472,6 +3472,15 @@ pub(crate) fn check_const_argument_type<'db>(
 }
 
 impl<'db> ConstTyId<'db> {
+    pub(super) fn needs_evaluation(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(
+            self.data(db),
+            ConstTyData::UnEvaluated { .. }
+                | ConstTyData::Abstract(..)
+                | ConstTyData::Computation { .. }
+        )
+    }
+
     /// Construct a type-level integer from a trusted literal payload.
     pub fn integer(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, value: BigInt) -> Self {
         const_ty_from_sem_const(db, int_const(db, ty, value))
@@ -3584,7 +3593,7 @@ impl<'db> ConstTyId<'db> {
         evaluate_const_ty(db, self, expected_ty).0
     }
 
-    pub(super) fn from_body(
+    pub(crate) fn from_body(
         db: &'db dyn HirAnalysisDb,
         body: Body<'db>,
         ty: Option<TyId<'db>>,

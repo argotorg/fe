@@ -5746,6 +5746,35 @@ impl<'db> TyChecker<'db> {
                         } else {
                             TyId::type_of_kind(self.db, candidate.kind(self.db).clone())
                         };
+                        // Expansion can erase every argument that justified an alias
+                        // bound. Replay the resolved application just like a dynamic one.
+                        use super::{TypeConstructArg, TypeConstructLowering, TypeConstructor};
+                        let application = match reso {
+                            PathRes::TyAlias(alias, _, Some(args)) if !args.is_empty() => {
+                                Some((TypeConstructor::Alias(alias), args))
+                            }
+                            PathRes::Ty(_)
+                                if matches!(
+                                    candidate.base_ty(self.db).data(self.db),
+                                    TyData::TyBase(TyBase::Adt(_))
+                                ) && !candidate.generic_args(self.db).is_empty() =>
+                            {
+                                Some((
+                                    TypeConstructor::Base(candidate.base_ty(self.db)),
+                                    candidate.generic_args(self.db).to_vec(),
+                                ))
+                            }
+                            _ => None,
+                        };
+                        if let Some((base, args)) = application {
+                            self.env.register_type_construct_lowering(
+                                expr,
+                                TypeConstructLowering::Apply {
+                                    base,
+                                    args: args.into_iter().map(TypeConstructArg::Static).collect(),
+                                },
+                            );
+                        }
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeValue(candidate));
                         ExprProp::new(actual_ty, true)

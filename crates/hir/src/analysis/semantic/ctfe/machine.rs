@@ -2662,7 +2662,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     MetaValue::Code(code),
                 )))
             }
-            SExpr::ArrayRepeat { ty, value } => {
+            SExpr::ArrayRepeat { ty, value, length } => {
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
                     return Err(CtfeError::InvalidBorrow { origin }.into());
                 };
@@ -2670,13 +2670,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if !ty.is_array(self.db) || ty.has_invalid(self.db) {
                     return Err(CtfeError::InvalidBody { origin }.into());
                 }
-                let Some(length) = ty.generic_args(self.db).get(1) else {
-                    return Err(CtfeError::InvalidBody { origin }.into());
-                };
-                let TyData::ConstTy(length) = length.data(self.db) else {
-                    return Err(CtfeError::InvalidBody { origin }.into());
-                };
-                let length = self.force_term(*length, ConstDemandKind::ArrayLength, origin)?;
+                let length = self.force_term(length, ConstDemandKind::ArrayLength, origin)?;
                 let SemConstValue::Scalar {
                     value: SemConstScalar::Int { value: length },
                     ..

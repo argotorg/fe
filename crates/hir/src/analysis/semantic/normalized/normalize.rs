@@ -936,7 +936,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                     NExpr::ScalarCast { value, to }
                 }
             }
-            SExpr::ArrayRepeat { ty, value } => {
+            SExpr::ArrayRepeat { ty, value, .. } => {
                 let ty = self.instance.normalized_ty(self.db, *ty);
                 let element_ty = ty
                     .decompose_ty_app(self.db)

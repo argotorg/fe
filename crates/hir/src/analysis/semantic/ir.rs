@@ -628,6 +628,8 @@ pub enum SExpr<'db> {
     },
     ArrayRepeat {
         ty: TyId<'db>,
+        /// The written length, before array type normalization selects impls.
+        length: crate::analysis::ty::const_ty::ConstTyId<'db>,
         value: SOperand,
     },
     AggregateMake {

@@ -1501,9 +1501,16 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     .collect();
                 self.emit_expr_with_origin(origin, ty, SExpr::AggregateMake { ty, fields })
             }
-            Expr::ArrayRep(elem, _) => {
+            Expr::ArrayRep(elem, len) => {
                 let value = self.lower_expr_operand(*elem);
-                self.emit_expr_with_origin(origin, ty, SExpr::ArrayRepeat { ty, value })
+                let template = ConstTyId::from_body(
+                    self.db,
+                    len.to_opt().expect("checked array repeat has a length"),
+                    Some(TyId::usize(self.db)),
+                    None,
+                );
+                let length = instantiate_const_template(self.db, self.instance, template);
+                self.emit_expr_with_origin(origin, ty, SExpr::ArrayRepeat { ty, value, length })
             }
             Expr::RecordInit(path, fields) => self.lower_record_init(expr, *path, fields),
             Expr::Field(base, _) => {
@@ -1865,7 +1872,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     }
 
     fn lower_type_value(&self, ty: TyId<'db>) -> SExpr<'db> {
-        if ty.has_projection(self.db) {
+        use crate::analysis::ty::ty_def::TyFlags;
+        if ty
+            .flags(self.db)
+            .intersects(TyFlags::HAS_PROJECTION | TyFlags::HAS_DEFERRED_CONST)
+        {
             SExpr::ConstructType {
                 op: crate::analysis::semantic::TypeConstructOp::Normalize(ty),
                 args: Box::new([]),

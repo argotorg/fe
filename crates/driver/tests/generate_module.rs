@@ -7751,6 +7751,29 @@ pub struct Wrap<T: Gate> { x: T }",
 }
 
 #[test]
+fn reflection_written_alias_extent() {
+    check_witness(
+        &format!("{EXTENT_IMPL}\ntype A = [u8; Holder<DepYes>::N]\nimpl Outer for [u8; 1] {{}}"),
+        "",
+        "A",
+    );
+}
+
+#[test]
+fn reflection_static_application_bounds_record_witnesses() {
+    check_witness(
+        "type Identity<T: Mark> = T\nimpl Outer for DepYes {}",
+        "",
+        "Identity<DepYes>",
+    );
+}
+
+#[test]
+fn reflection_repeat_length_records_witnesses() {
+    check_extent_dependency("let a = [1; Holder<DepYes>::N]\n a[0]", true);
+}
+
+#[test]
 fn reflection_written_subject_computed_alias() {
     check_witness(
         &format!("{EXTENT_IMPL}\ntype Chosen = if Holder<DepYes>::N == 1 {{ bool }} else {{ u8 }}"),
