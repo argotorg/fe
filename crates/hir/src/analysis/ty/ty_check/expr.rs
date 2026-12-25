@@ -881,7 +881,7 @@ impl<'db> TyChecker<'db> {
                 )));
                 Shape::Owned(TyId::invalid(self.db, InvalidCause::Other))
             } else {
-                self.closure_param(param, expected, param_span.clone().ty())
+                self.closure_param(expr, param, expected, param_span.clone().ty())
             };
             // A product parameter's binding owns the carriers of its parts,
             // which its pattern takes apart.
@@ -910,7 +910,11 @@ impl<'db> TyChecker<'db> {
             param_shapes.push(shape);
         }
         let ret = match ret_ty {
-            Some(ret_ty) => self.lower_ty(ret_ty, closure_span.ret_ty()),
+            Some(ret_ty) => self.lower_ty_at(
+                ret_ty,
+                closure_span.ret_ty(),
+                crate::analysis::semantic::SemOrigin::Expr(expr),
+            ),
             None => expectation
                 .and_then(|expectation| expectation.ret)
                 .unwrap_or_else(|| self.fresh_ty()),
@@ -1089,6 +1093,7 @@ impl<'db> TyChecker<'db> {
     /// infers the type.
     fn closure_param(
         &mut self,
+        expr: ExprId,
         param: &FuncParam<'db>,
         expected: Option<&Shape<'db>>,
         span: LazyTySpan<'db>,
@@ -1140,6 +1145,7 @@ impl<'db> TyChecker<'db> {
                     diags.into_iter().for_each(|diag| self.push_diag(diag));
                     return Shape::Owned(TyId::invalid(db, InvalidCause::Other));
                 }
+                self.annotation(ty, crate::analysis::semantic::SemOrigin::Expr(expr));
                 lower_param_product(db, ty, scope, assumptions, self.env.owner().mode())
                     .expect("a product lowers to its shape")
                     .map_tys(self.db, &mut |ty| self.normalize_ty(ty))
@@ -1156,10 +1162,15 @@ impl<'db> TyChecker<'db> {
                         self.env.owner().mode(),
                     ) =>
             {
+                self.annotation(ty, crate::analysis::semantic::SemOrigin::Expr(expr));
                 opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             Some(ty) => {
-                let lowered = self.lower_ty(ty, payload_span);
+                let lowered = self.lower_ty_at(
+                    ty,
+                    payload_span,
+                    crate::analysis::semantic::SemOrigin::Expr(expr),
+                );
                 match expected {
                     // A mode-free annotation constrains a product's type and
                     // keeps its parts' modes.
@@ -1466,7 +1477,11 @@ impl<'db> TyChecker<'db> {
         };
 
         let span = expr.span(self.body()).into_cast_expr().ty();
-        let target_ty = self.lower_ty(hir_target_ty, span);
+        let target_ty = self.lower_ty_at(
+            hir_target_ty,
+            span,
+            crate::analysis::semantic::SemOrigin::Expr(expr),
+        );
         if target_ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
@@ -6327,12 +6342,8 @@ impl<'db> TyChecker<'db> {
             if let Some(crate::hir_def::body::QuoteExprInfo::FieldOwner(owner)) =
                 self.body().quote_info(self.db).expressions.get(&expr)
             {
-                let owner = crate::analysis::ty::ty_lower::lower_hir_ty(
-                    self.db,
-                    *owner,
-                    self.env.scope(),
-                    self.env.assumptions(),
-                );
+                let owner =
+                    self.annotation(*owner, crate::analysis::semantic::SemOrigin::Expr(expr));
                 self.equate_ty(resolved_field.base_ty, owner, expr.span(self.body()).into());
             }
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
@@ -6413,12 +6424,7 @@ impl<'db> TyChecker<'db> {
 
         let expected = match self.body().quote_info(self.db).expressions.get(&expr) {
             Some(crate::hir_def::body::QuoteExprInfo::TupleConstructor(ty)) => {
-                crate::analysis::ty::ty_lower::lower_hir_ty(
-                    self.db,
-                    *ty,
-                    self.env.scope(),
-                    self.env.assumptions(),
-                )
+                self.annotation(*ty, crate::analysis::semantic::SemOrigin::Expr(expr))
             }
             _ => expected,
         };

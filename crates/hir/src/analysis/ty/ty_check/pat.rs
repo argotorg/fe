@@ -430,12 +430,7 @@ impl<'db> TyChecker<'db> {
             unreachable!()
         };
         let expected = if let Some(ty) = self.body().quote_info(self.db).tuple_patterns.get(&pat) {
-            let ty = crate::analysis::ty::ty_lower::lower_hir_ty(
-                self.db,
-                *ty,
-                self.env.scope(),
-                self.env.assumptions(),
-            );
+            let ty = self.annotation(*ty, crate::analysis::semantic::SemOrigin::Pat(pat));
             self.equate_ty(ty, expected, pat.span(self.body()).into())
         } else {
             expected

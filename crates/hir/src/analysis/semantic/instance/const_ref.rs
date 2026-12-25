@@ -1509,7 +1509,39 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
     let support =
         crate::analysis::probe::Witnessed::new((), proof).and_then(|()| match const_ref {
             ConstRef::Const(item) => item.ty_with_support(db).1,
-            _ => crate::analysis::probe::Witnessed::new(Vec::new(), Default::default()),
+            ConstRef::InherentConst(use_) => {
+                let owner = use_.impl_();
+                crate::analysis::ty::ty_lower::declaration_support(
+                    db,
+                    owner.into(),
+                    owner.const_(db, use_.name()).and_then(|c| c.hir_ty(db)),
+                    crate::core::semantic::constraints_for(db, owner.into()),
+                    instance.subst(db).generic_args(db),
+                )
+            }
+            ConstRef::TraitConst { use_, .. } => {
+                let owner = use_.inst().def(db);
+                let mut support = crate::analysis::ty::ty_lower::declaration_support(
+                    db,
+                    owner.into(),
+                    owner.const_(db, use_.name()).and_then(|c| c.hir_ty(db)),
+                    crate::core::semantic::constraints_for(db, owner.into()),
+                    use_.inst().args(db),
+                );
+                if let BodyOwner::AnonConstBody { body, .. } = instance.owner(db)
+                    && let Some(crate::hir_def::ItemKind::ImplTrait(impl_)) =
+                        body.scope().parent_item(db)
+                {
+                    support.append(crate::analysis::ty::ty_lower::declaration_support(
+                        db,
+                        impl_.into(),
+                        impl_.const_(db, use_.name()).and_then(|c| c.hir_ty(db)),
+                        crate::core::semantic::constraints_for(db, impl_.into()),
+                        instance.subst(db).generic_args(db),
+                    ));
+                }
+                support
+            }
         });
     Some(SemanticConstRef::new(db, support, instance, ty, origin))
 }

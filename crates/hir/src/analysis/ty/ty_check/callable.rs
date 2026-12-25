@@ -358,6 +358,10 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         tc.env
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
+        tc.record_support(
+            crate::analysis::semantic::SemOrigin::Expr(expr),
+            lowering_cx.support.take(),
+        );
         // Expansion can erase an entire nested application, including its bounds.
         callable.written_aliases = lowering_cx
             .into_resolutions()

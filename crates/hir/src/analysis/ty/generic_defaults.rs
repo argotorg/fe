@@ -1321,9 +1321,33 @@ fn instantiate_type_default<'db>(
     subst: &CompleteSubst<'db>,
     application: DefaultApplication<'_, 'db>,
 ) -> TyId<'db> {
+    // Retain the deferred operand under the same binder as its value.
+    // Only completion of an omitted slot reaches this point.
     let applied = template
         .instantiate_subst(db, subst)
         .unwrap_or_else(|error| panic!("invalid default template for {owner:?}: {error:?}"));
+    if let Some(cx) = application.lowering_cx()
+        && cx.records_support()
+        && (applied.contains_type_eval(db) || applied.has_projection(db) || applied.has_pending(db))
+    {
+        let env = crate::analysis::semantic::ImplEnv::new(
+            db,
+            owner.scope(),
+            default_assumptions(db, owner),
+            vec![],
+        );
+        let support = template
+            .map(|ty| {
+                let mut lowered = crate::analysis::probe::Lowered::pure(());
+                lowered
+                    .residual
+                    .push(crate::analysis::probe::Demand::Normalize(ty));
+                lowered.seal(env).1
+            })
+            .instantiate_subst(db, subst)
+            .unwrap_or_else(|error| panic!("invalid default support for {owner:?}: {error:?}"));
+        cx.support.borrow_mut().append(support);
+    }
     if matches!(application, DefaultApplication::Evaluate(_)) {
         canonicalize_ty_for_mode(
             db,

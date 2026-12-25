@@ -7916,3 +7916,71 @@ impl Outer for [u8; length()] {{}}"
         "[u8; 1]",
     );
 }
+
+#[test]
+fn reflection_computed_signature_support() {
+    let ty = "if Holder<DepYes>::N == 1 { u8 } else { u16 }";
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}\nimpl Outer for u8 {{}}\nconst fn helper(_ x: {ty}) -> Type {{ u8 }}"
+        ),
+        "",
+        "helper(0)",
+    );
+    check_witness(
+        &format!("{EXTENT_IMPL}\nimpl Outer for u8 {{}}\nconst fn helper() -> {ty} {{ 0 }}"),
+        "let _ = helper()",
+        "u8",
+    );
+}
+
+#[test]
+fn reflection_computed_cast_support() {
+    for taken in [true, false] {
+        check_witness_dependency(
+            &format!("{EXTENT_IMPL}\nimpl Outer for u8 {{}}"),
+            &format!(
+                "if {taken} {{ let _ = 0 as (if Holder<DepYes>::N == 1 {{ u8 }} else {{ u16 }}) }}"
+            ),
+            "u8",
+            taken,
+        );
+    }
+}
+
+#[test]
+fn reflection_computed_default_support() {
+    let extra = format!(
+        "{EXTENT_IMPL}\nimpl Outer for u8 {{}}\nimpl Outer for u16 {{}}\nconst fn f<T = if Holder<DepYes>::N == 1 {{ u8 }} else {{ u16 }}>() -> Type {{ T }}"
+    );
+    check_witness_dependency(&extra, "", "f<u16>()", false);
+    check_witness(&extra, "", "f()");
+}
+
+#[test]
+fn reflection_computed_associated_constant_support() {
+    let ty = "if Holder<DepYes>::N == 1 { u8 } else { u16 }";
+    for declaration in [
+        format!("impl Foo {{ const V: {ty} = 0 }}"),
+        format!("trait Value {{ const V: {ty} }}\nimpl Value for Foo {{ const V: u8 = 0 }}"),
+        format!("trait Value {{ const V: u8 }}\nimpl Value for Foo {{ const V: {ty} = 0 }}"),
+    ] {
+        check_witness(
+            &format!(
+                "{EXTENT_IMPL}\nimpl Outer for u8 {{}}\nconst fn type_of<T>(_: T) -> Type {{ T }}\nstruct Foo {{}}\n{declaration}"
+            ),
+            "",
+            "type_of(Foo::V)",
+        );
+    }
+}
+
+#[test]
+fn reflection_computed_field_support() {
+    let extra = format!(
+        "{EXTENT_IMPL}\nimpl Outer for u8 {{}}\npub struct Container {{ pub plain: u8, pub computed: if Holder<DepYes>::N == 1 {{ u8 }} else {{ u16 }} }}"
+    );
+    check_witness_dependency(&extra, "", "core::reflect::field_type(Container, 0)", false);
+    check_witness(&extra, "", "core::reflect::field_type(Container, 1)");
+    check_witness(&extra, "let _ = core::reflect::size_of(Container)", "u8");
+}

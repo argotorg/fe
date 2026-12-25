@@ -65,7 +65,7 @@ pub(crate) fn lower_const_body_type<'db>(
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> Lowered<'db, TyId<'db>> {
+) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
     let lowering_cx = LoweringContext::new().recording_const_dependencies();
     let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
     let residual = lowering_cx
@@ -80,10 +80,17 @@ pub(crate) fn lower_const_body_type<'db>(
             _ => Some(Demand::Normalize(t)),
         })
         .collect();
-    Lowered {
-        answer: Witnessed::new(ty, lowering_cx.proof.into_inner()),
-        residual,
-    }
+    let mut support = lowering_cx.support.into_inner();
+    let env = crate::analysis::semantic::ImplEnv::new(db, scope, assumptions, vec![]);
+    support.append(
+        Lowered {
+            answer: Witnessed::new((), Default::default()),
+            residual,
+        }
+        .seal(env)
+        .1,
+    );
+    (ty, support)
 }
 
 fn lower_const_body_type_cycle_initial<'db>(
@@ -92,8 +99,28 @@ fn lower_const_body_type_cycle_initial<'db>(
     _ty: HirTyId<'db>,
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
-) -> Lowered<'db, TyId<'db>> {
-    Lowered::pure(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
+) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
+    (
+        TyId::invalid(db, InvalidCause::TypeLoweringCycle),
+        Default::default(),
+    )
+}
+
+pub(crate) fn declaration_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    hir: Option<HirTyId<'db>>,
+    assumptions: PredicateListId<'db>,
+    args: &[TyId<'db>],
+) -> crate::analysis::probe::Support<'db> {
+    let Some(hir) = hir else {
+        return Default::default();
+    };
+    let (_, support) = lower_const_body_type(db, hir, owner.scope(), assumptions);
+    if support.is_empty() {
+        return Default::default();
+    }
+    Binder::bind(owner, support.clone()).instantiate(db, args)
 }
 
 fn lower_hir_ty_impl<'db>(
@@ -161,11 +188,12 @@ fn lower_hir_ty_impl<'db>(
         HirTyKind::Expr(body, generic_args) => {
             let lowered = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
             let (base, proof) = lowered.answer.into_parts();
-            lowering_cx
-                .proof
-                .borrow_mut()
-                .witnesses
-                .extend(proof.witnesses);
+            if lowering_cx.records_support() {
+                lowering_cx
+                    .support
+                    .borrow_mut()
+                    .append(Witnessed::new(vec![], proof));
+            }
             lowering_cx.record_const_dependencies(|out| {
                 out.extend(lowered.residual.into_iter().map(|term| term.operand(db)))
             });

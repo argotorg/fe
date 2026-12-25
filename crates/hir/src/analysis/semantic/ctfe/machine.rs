@@ -772,6 +772,28 @@ struct CtfeMachine<'db, 'body> {
 
 type EffectBinding<'db> = (u32, CtfeValue<'db>);
 
+fn signature_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+) -> crate::analysis::probe::Support<'db> {
+    let mut support = Witnessed::new(vec![], Default::default());
+    if let BodyOwner::Func(func, _) = key.owner(db) {
+        let params = func
+            .params(db)
+            .filter_map(|param| param.hir(db)?.ty.to_opt());
+        for hir in params.chain(func.ret_type_ref(db)) {
+            support.append(crate::analysis::ty::ty_lower::declaration_support(
+                db,
+                func.into(),
+                hir.without_mode(db).to_opt(),
+                func.assumptions(db),
+                key.subst(db).generic_args(db),
+            ));
+        }
+    }
+    support
+}
+
 struct CtfeFrame<'db, 'body> {
     body: &'body SemanticBody<'db>,
     locals: Vec<CtfeSlot<'db>>,
@@ -2046,6 +2068,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             locals[local.index()] = CtfeSlot::Init(value);
         }
+        self.commit_support(&signature_support(self.db, instance.key(self.db)), origin)?;
         let frame_idx = self.frames.len();
         let frame = CtfeFrame::new(body, locals).with_call_origin(origin);
         self.frames.push(frame);
@@ -2866,6 +2889,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::Field { base, field } => {
                 let value = self.load_value(frame_idx, base, origin)?;
+                self.commit_field(value.ty(self.db), 0, field.0 as usize, origin)?;
                 Ok(self
                     .project_value(&value, CtfePathElem::Field(field), origin)
                     .map(CtfeValue::Value)?)
@@ -2920,6 +2944,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 field,
             } => {
                 let value = self.load_value(frame_idx, value, origin)?;
+                self.commit_field(
+                    value.ty(self.db),
+                    variant.0 as usize,
+                    field.0 as usize,
+                    origin,
+                )?;
                 Ok(self
                     .enum_extract(&value, variant, field, origin)
                     .map(CtfeValue::Value)?)
@@ -3676,12 +3706,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         enum CollectorAction<'db> {
             EnterTy(TyId<'db>, usize),
             ExpandAdt(TyId<'db>, usize),
-            Field(
-                AdtDef<'db>,
-                &'db [TyId<'db>],
-                crate::analysis::ty::binder::Binder<'db, TyId<'db>>,
-                usize,
-            ),
+            Field(AdtDef<'db>, &'db [TyId<'db>], usize, usize, usize),
             PopAdt(AdtDef<'db>),
             FinishTy {
                 ty: TyId<'db>,
@@ -3691,7 +3716,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         use CollectorAction::*;
         struct IngotCollector<'db, 'a> {
-            layout_inputs: Option<Vec<(AdtDef<'db>, TyId<'db>)>>,
+            layout_inputs:
+                Option<Vec<(AdtDef<'db>, TyId<'db>, crate::analysis::probe::Support<'db>)>>,
             work: Vec<CollectorAction<'db>>,
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
@@ -3745,17 +3771,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     match action {
                         EnterTy(ty, epoch) => self.enter(ty, epoch),
                         ExpandAdt(ty, epoch) => self.expand_adt(ty, epoch),
-                        Field(adt, args, field, epoch) => {
+                        Field(adt, args, variant, index, epoch) => {
+                            let fields = &adt.fields(self.db)[variant];
+                            let field = fields.ty(self.db, index);
                             let inst = field.instantiate(self.db, args);
                             if !self.check_nesting(inst) {
                                 break;
                             }
                             // Keep the raw field until we can validate its selected impls.
                             // The normalized layout alone loses that evidence.
-                            if let Some(inputs) = &mut self.layout_inputs
-                                && (inst.has_projection(self.db) || inst.has_pending(self.db))
-                            {
-                                inputs.push((adt, inst));
+                            if let Some(inputs) = &mut self.layout_inputs {
+                                let support = fields.field_support(self.db, index, args);
+                                if !support.is_empty()
+                                    || inst.has_projection(self.db)
+                                    || inst.has_pending(self.db)
+                                {
+                                    inputs.push((adt, inst, support));
+                                }
                             }
                             let inst = normalize_ty(
                                 self.db,
@@ -3867,13 +3899,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 path.push((self.active_ty_depths.len() - 1, projection_epoch, args));
                 self.work.push(PopAdt(*adt));
                 let start = self.work.len();
-                for fields in adt.fields(self.db) {
-                    for field in fields.iter_types(self.db) {
+                for (variant, fields) in adt.fields(self.db).iter().enumerate() {
+                    for index in 0..fields.num_types() {
                         // Charge before queuing even when the field type is already cached.
                         if !self.charge_step() {
                             return;
                         }
-                        self.work.push(Field(*adt, args, field, projection_epoch));
+                        self.work
+                            .push(Field(*adt, args, variant, index, projection_epoch));
                     }
                 }
                 self.work[start..].reverse();
@@ -3907,7 +3940,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let IngotCollector { layout_inputs, .. } = collector;
         if let Some(inputs) = layout_inputs {
-            for (adt, input) in inputs {
+            for (adt, input, support) in inputs {
+                self.commit_support(&support, origin)?;
                 self.normalize_type_operand(
                     input,
                     adt.scope(self.db),
@@ -6814,11 +6848,31 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn commit_field(
+        &mut self,
+        owner: TyId<'db>,
+        variant: usize,
+        index: usize,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        let db = self.db;
+        let owner = owner.as_view(db).unwrap_or(owner);
+        if let Some(adt) = owner.adt_def(db)
+            && let Some(fields) = adt.fields(db).get(variant)
+        {
+            self.commit_support(
+                &fields.field_support(db, index, owner.generic_args(db)),
+                origin,
+            )?;
+        }
+        Ok(())
+    }
+
     fn reflected_field_type(
         &mut self,
         field: &crate::core::meta::FieldHandle<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<TyId<'db>, CtfeError<'db>> {
+    ) -> EvalResult<'db, TyId<'db>> {
         use crate::core::meta::FieldOwner;
         let db = self.db;
         let (owner, variant) = match &field.owner {
@@ -6830,6 +6884,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let adt = owner
             .adt_def(db)
             .ok_or(CtfeError::NotConstEvaluable { origin })?;
+        self.commit_field(owner, variant, field.index, origin)?;
         let raw = crate::analysis::ty::adt_def::instantiate_adt_field_shape(
             db,
             adt,
@@ -6837,12 +6892,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             field.index,
             owner.generic_args(db),
         );
-        self.normalize_type_operand(
+        Ok(self.normalize_type_operand(
             raw,
             adt.scope(db),
             crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
             origin,
-        )
+        )?)
     }
 
     fn eval_reflect_field_type(
@@ -7351,7 +7406,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         frame_idx: usize,
         place: &SPlace<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<CtfeRef, CtfeError<'db>> {
+    ) -> EvalResult<'db, CtfeRef> {
         let root = self.slot_value(frame_idx, place.local, origin)?;
         let mut resolved = match root {
             CtfeValue::Ref(reference) => reference,
@@ -7362,7 +7417,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             },
         };
         for elem in place.path.iter() {
-            resolved.path.push(match elem {
+            let projection = match elem {
                 Projection::Field(field) => {
                     CtfePathElem::Field(FieldIndex((*field).try_into().map_err(|_| {
                         CtfeError::InvalidOperation {
@@ -7392,21 +7447,40 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "analysis wildcard index is not valid in CTFE".into(),
-                    });
+                    }
+                    .into());
                 }
                 Projection::Entry(_) => {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "an entry of a storage collection is not available in CTFE".into(),
-                    });
+                    }
+                    .into());
                 }
                 Projection::Deref | Projection::Discriminant => {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "invalid CTFE place projection".into(),
-                    });
+                    }
+                    .into());
                 }
-            });
+            };
+            let field = match projection {
+                CtfePathElem::Field(field) => Some((0, field)),
+                CtfePathElem::VariantField { variant, field } => Some((variant.0 as usize, field)),
+                CtfePathElem::Index(_) => None,
+            };
+            if let Some((variant, field)) = field {
+                let owner = match self.ref_target(&resolved, origin)? {
+                    CtfeProjected::Local(value) => value.ty(self.db),
+                    CtfeProjected::Interned(value) => sem_const_ty(self.db, value.value()),
+                    CtfeProjected::Byte(_) => {
+                        return Err(CtfeError::InvalidBorrow { origin }.into());
+                    }
+                };
+                self.commit_field(owner, variant, field.0 as usize, origin)?;
+            }
+            resolved.path.push(projection);
         }
         Ok(resolved)
     }

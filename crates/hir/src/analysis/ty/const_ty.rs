@@ -141,7 +141,7 @@ pub(crate) struct LoweringContext<'db> {
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
-    pub(super) proof: std::cell::RefCell<super::trait_resolution::ProofEvidence<'db>>,
+    pub(super) support: std::cell::RefCell<crate::analysis::probe::Support<'db>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
@@ -167,7 +167,7 @@ impl<'db> LoweringContext<'db> {
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,
-            proof: Default::default(),
+            support: Default::default(),
             const_dependencies: None,
             recording_paused: std::cell::Cell::new(false),
         }
@@ -198,6 +198,11 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn recording_const_dependencies(mut self) -> Self {
         self.const_dependencies = Some(Default::default());
         self
+    }
+
+    pub(super) fn records_support(&self) -> bool {
+        !self.recording_paused.get()
+            && (self.formed_types.is_some() || self.records_const_dependencies())
     }
 
     pub(crate) fn records_const_dependencies(&self) -> bool {

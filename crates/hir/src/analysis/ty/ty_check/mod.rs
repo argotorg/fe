@@ -1975,7 +1975,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
-        binding_support: Default::default(),
+        site_support: Default::default(),
         const_dependencies: Vec::new(),
     }
     .into()
@@ -4026,7 +4026,11 @@ impl<'db> TyChecker<'db> {
         // with the message's.
         let arm_ret_span = arm_span.clone().ret_ty();
         let annotated = arm.ret_ty.map(|hir_ty| {
-            let ty = self.lower_ty(hir_ty, arm_ret_span.clone());
+            let ty = self.lower_ty_at(
+                hir_ty,
+                arm_ret_span.clone(),
+                crate::analysis::semantic::SemOrigin::Expr(self.body().expr(self.db)),
+            );
             if written_type_bounds(self.db, ItemKind::Contract(contract)).is_ill_formed(hir_ty) {
                 TyId::invalid(self.db, InvalidCause::Other)
             } else {
@@ -4203,40 +4207,49 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn lower_ty(&mut self, hir_ty: HirTyId<'db>, span: LazyTySpan<'db>) -> TyId<'db> {
-        self.lower_ty_at(hir_ty, span, None)
+    fn record_support(
+        &mut self,
+        site: crate::analysis::semantic::SemOrigin<'db>,
+        support: crate::analysis::probe::Support<'db>,
+    ) {
+        if !support.is_empty() {
+            self.env
+                .site_support
+                .entry(site)
+                .or_default()
+                .append(support);
+        }
+    }
+
+    fn annotation(
+        &mut self,
+        hir_ty: HirTyId<'db>,
+        site: crate::analysis::semantic::SemOrigin<'db>,
+    ) -> TyId<'db> {
+        let scope = self.env.scope();
+        let assumptions = self.env.assumptions();
+        let (ty, support) =
+            super::ty_lower::lower_const_body_type(self.db, hir_ty, scope, assumptions);
+        if self.records_const_dependencies() {
+            self.env.const_dependencies.extend(
+                support
+                    .value()
+                    .iter()
+                    .map(|demand| demand.term.operand(self.db)),
+            );
+        }
+        self.record_support(site, support.clone());
+        *ty
     }
 
     fn lower_ty_at(
         &mut self,
         hir_ty: HirTyId<'db>,
         span: LazyTySpan<'db>,
-        site: Option<StmtId>,
+        site: crate::analysis::semantic::SemOrigin<'db>,
     ) -> TyId<'db> {
         let scope = self.env.scope();
-        let assumptions = self.env.assumptions();
-        let ty = if site.is_some() || self.records_const_dependencies() {
-            let lowered =
-                super::ty_lower::lower_const_body_type(self.db, hir_ty, scope, assumptions);
-            if self.records_const_dependencies() {
-                self.env
-                    .const_dependencies
-                    .extend(lowered.residual.iter().map(|term| term.operand(self.db)));
-            }
-            if let Some(stmt) = site {
-                let env =
-                    crate::analysis::semantic::ImplEnv::new(self.db, scope, assumptions, vec![]);
-                let (ty, support) = lowered.clone().seal(env);
-                if !support.is_empty() {
-                    self.env.binding_support[stmt] = Some(support);
-                }
-                ty
-            } else {
-                *lowered.answer.value()
-            }
-        } else {
-            lower_hir_ty(self.db, hir_ty, scope, assumptions)
-        };
+        let ty = self.annotation(hir_ty, site);
 
         if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, ty) {
             self.env.defer_for(reason);
@@ -5205,6 +5218,12 @@ impl<'db> TyChecker<'db> {
         self.env
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
+        if let BodyPathSite::Expr(_, expr) = site_node {
+            self.record_support(
+                crate::analysis::semantic::SemOrigin::Expr(expr),
+                lowering_cx.support.take(),
+            );
+        }
 
         if let Some((path, deriv_span)) = invisible {
             let span = span.clone().segment(path.segment_index(self.db));
@@ -5805,8 +5824,10 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
-        pub(super) binding_support:
-            SecondaryMap<crate::hir_def::StmtId, Option<crate::analysis::probe::Support<'db>>>,
+        pub(super) site_support: common::indexmap::IndexMap<
+            crate::analysis::semantic::SemOrigin<'db>,
+            crate::analysis::probe::Support<'db>,
+        >,
         pub(super) const_dependencies: Vec<TyId<'db>>,
     }
 }
@@ -6246,7 +6267,7 @@ impl<'db> TypedBody<'db> {
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
         self.tables.result_ty.visit_with(visitor);
-        for support in self.tables.binding_support.values().flatten() {
+        for support in self.tables.site_support.values() {
             support.visit_with(visitor);
         }
         for (ty, _) in &self.tables.written_target_types {
@@ -6319,7 +6340,7 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         // another `TypedBody` still shares them.
         let mut this = Arc::unwrap_or_clone(self.tables);
         this.result_ty = this.result_ty.fold_with(db, folder);
-        for support in this.binding_support.values_mut().flatten() {
+        for support in this.site_support.values_mut() {
             *support = support.clone().fold_with(db, folder);
         }
         for (ty, _) in &mut this.written_target_types {
@@ -6470,11 +6491,11 @@ impl<'db> TypedBody<'db> {
         &self.tables.path_applications
     }
 
-    pub(crate) fn binding_support(
+    pub(crate) fn site_support(
         &self,
-        stmt: StmtId,
+        site: crate::analysis::semantic::SemOrigin<'db>,
     ) -> Option<&crate::analysis::probe::Support<'db>> {
-        self.tables.binding_support.get(stmt)?.as_ref()
+        self.tables.site_support.get(&site)
     }
 
     pub(super) fn const_dependency_operands(&self) -> &[TyId<'db>] {
@@ -8584,7 +8605,7 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
-            binding_support: Default::default(),
+            site_support: Default::default(),
             const_dependencies: Vec::new(),
         }
         .into()

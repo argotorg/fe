@@ -357,6 +357,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     }
 
     pub(super) fn bind_pattern(&mut self, pat: PatId, source: PatternSource<'db>) {
+        self.emit_support(SemOrigin::Pat(pat));
         let root = self.validated_root(pat);
         match source {
             PatternSource::Value(value) => self.bind_validated_pattern(root, value),
@@ -400,6 +401,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         then_bb: SBlockId,
         else_bb: SBlockId,
     ) {
+        self.emit_support(SemOrigin::Pat(pat));
         let root = self.validated_root(pat);
         let pattern_store = self.typed_body.pattern_store();
         let tree = build_pattern_branch_decision_tree(self.db, pattern_store, root);
@@ -814,6 +816,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     self.push_drop_scope(true);
                     self.bind_decision_tree_leaf(leaf, projections);
                     let arm = &arms[leaf.arm_index];
+                    self.emit_support(SemOrigin::Pat(arm.pat));
                     let arm_value = self.lower_expr(arm.body);
                     let falls = !self.is_terminated(self.current);
                     if falls {

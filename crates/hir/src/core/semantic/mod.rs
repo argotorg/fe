@@ -5849,7 +5849,7 @@ impl<'db> Const<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
         let env = crate::analysis::semantic::ImplEnv::empty(db, self.scope());
-        let lowered = match self.type_ref(db).to_opt() {
+        match self.type_ref(db).to_opt() {
             Some(ty) => crate::analysis::ty::ty_lower::lower_const_body_type(
                 db,
                 ty,
@@ -5857,11 +5857,11 @@ impl<'db> Const<'db> {
                 env.assumptions(db),
             )
             .clone(),
-            None => {
-                crate::analysis::probe::Lowered::pure(TyId::invalid(db, InvalidCause::ParseError))
-            }
-        };
-        lowered.seal(env)
+            None => (
+                TyId::invalid(db, InvalidCause::ParseError),
+                Default::default(),
+            ),
+        }
     }
 }
 

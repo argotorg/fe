@@ -139,7 +139,13 @@ impl<'db> TyChecker<'db> {
 
         let span = stmt.span(self.env.body()).into_let_stmt();
 
-        let ascription = ascription.map(|ty| self.lower_ty_at(ty, span.clone().ty(), Some(stmt)));
+        let ascription = ascription.map(|ty| {
+            self.lower_ty_at(
+                ty,
+                span.clone().ty(),
+                crate::analysis::semantic::SemOrigin::Stmt(stmt),
+            )
+        });
 
         if let Some(expr) = expr {
             let prop = if let Some(ascription) = ascription {

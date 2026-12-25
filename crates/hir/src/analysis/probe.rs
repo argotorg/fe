@@ -81,7 +81,18 @@ pub(crate) struct Lowered<'db, T> {
     pub residual: Vec<Demand<'db>>,
 }
 
-impl Support<'_> {
+impl Default for Support<'_> {
+    fn default() -> Self {
+        Self::new(vec![], Default::default())
+    }
+}
+
+impl<'db> Support<'db> {
+    pub(crate) fn append(&mut self, other: Self) {
+        self.value.extend(other.value);
+        self.proof.witnesses.extend(other.proof.witnesses);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.proof.witnesses.is_empty() && self.value.is_empty()
     }

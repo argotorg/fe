@@ -759,9 +759,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 leaf = field_ty;
             }
             let read = self.emit_expr_with_origin(origin, leaf, SExpr::ReadPlace { place });
+            self.emit_support(origin);
             return self.lower_cast(origin, SOperand::expr(read, value), leaf, to);
         }
         let operand = self.lower_expr_operand(value);
+        self.emit_support(origin);
         self.lower_cast(origin, operand, from, to)
     }
 
@@ -1448,11 +1450,22 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         self.yield_value(compound.expr, built);
     }
 
+    pub(super) fn emit_support(&mut self, origin: SemOrigin<'db>) {
+        if let Some(support) = self.typed_body.site_support(origin) {
+            let block = &mut self.blocks[self.current.index()];
+            block
+                .support_points
+                .push((block.stmts.len(), origin, support.clone()));
+        }
+    }
     fn lower_expr_inner(&mut self, expr: ExprId) -> SValueId {
         let Partial::Present(expr_data) = expr.data(self.db, self.body) else {
             panic!("cannot lower absent expression")
         };
         let origin = SemOrigin::Expr(expr);
+        if !matches!(expr_data, Expr::Cast(..)) {
+            self.emit_support(origin);
+        }
         let ty = self.expr_ty(expr);
 
         // A projection used as a value is read through its grant.
@@ -1626,8 +1639,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 let from = self.expr_ty(*value);
                 self.lower_cast_expr(origin, *value, from, ty)
             }
-            Expr::Call(_, args) => {
-                self.lower_call(expr, self.typed_body.call_receiver(self.db, expr), args)
+            Expr::Call(callee, args) => {
+                let receiver = self.typed_body.call_receiver(self.db, expr);
+                // Direct calls erase the function item expression.
+                if receiver != Some(*callee) {
+                    self.emit_support(SemOrigin::Expr(*callee));
+                }
+                self.lower_call(expr, receiver, args)
             }
             Expr::Assert(args) => self.lower_assert(expr, args),
             Expr::UnsupportedMacroCall => {
@@ -3103,12 +3121,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
         match stmt_data {
             Stmt::Let(pat, _, init, else_) => {
-                if let Some(support) = self.typed_body.binding_support(stmt) {
-                    let block = &mut self.blocks[self.current.index()];
-                    block
-                        .support_points
-                        .push((block.stmts.len(), origin, support.clone()));
-                }
+                self.emit_support(origin);
                 if let Some(init) = init {
                     let value = if matches!(
                         pat.data(self.db, self.body),

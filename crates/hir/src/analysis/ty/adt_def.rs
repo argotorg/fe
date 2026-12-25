@@ -762,6 +762,24 @@ impl<'db> AdtField<'db> {
         }
     }
 
+    pub(crate) fn field_support(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        index: usize,
+        args: &[TyId<'db>],
+    ) -> crate::analysis::probe::Support<'db> {
+        let Some(owner) = GenericParamOwner::from_item_opt(self.scope.item()) else {
+            return crate::analysis::probe::Witnessed::new(vec![], Default::default());
+        };
+        super::ty_lower::declaration_support(
+            db,
+            owner,
+            self.tys.get(index).and_then(|ty| ty.to_opt()),
+            self.assumptions(db),
+            args,
+        )
+    }
+
     /// Iterates all field types of this variant.
     pub fn iter_types<'a>(
         &'a self,
