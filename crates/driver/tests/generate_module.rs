@@ -7751,6 +7751,27 @@ pub struct Wrap<T: Gate> { x: T }",
 }
 
 #[test]
+fn reflection_written_subject_computed_alias() {
+    check_witness(
+        &format!("{EXTENT_IMPL}\ntype Chosen = if Holder<DepYes>::N == 1 {{ bool }} else {{ u8 }}"),
+        "",
+        "Chosen",
+    );
+}
+
+#[test]
+fn reflection_written_subject_signature_bound() {
+    // N keeps the call deferred until substitution. Only the signature needs Mark.
+    check_witness(
+        "pub fn pick<T: Mark>(_ n: usize) -> Type { if n == 1 { bool } else { u8 } }
+type Chosen<T: Mark, const N: usize> = pick<T>(N)
+pub fn give<T>() -> Type { T }",
+        "",
+        "give<Chosen<DepYes, 1>>()",
+    );
+}
+
+#[test]
 fn reflection_written_computed_type() {
     for chosen in [
         "if Holder<DepYes>::N == 1 { u8 } else { u16 }",

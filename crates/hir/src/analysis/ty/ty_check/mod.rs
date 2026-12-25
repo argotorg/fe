@@ -4189,7 +4189,11 @@ impl<'db> TyChecker<'db> {
     }
 
     fn operand_lowering_context(&self) -> LoweringContext<'db> {
-        let cx = LoweringContext::new().recording_formed_types();
+        self.record_operands(LoweringContext::new())
+    }
+
+    fn record_operands(&self, cx: LoweringContext<'db>) -> LoweringContext<'db> {
+        let cx = cx.recording_formed_types();
         if self.records_const_dependencies() {
             cx.recording_const_dependencies()
         } else {

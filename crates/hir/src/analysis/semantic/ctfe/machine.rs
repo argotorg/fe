@@ -2410,25 +2410,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }),
                     origin,
                 )?;
-                let mut proof = ProofEvidence::default();
-                // Closed bounds are proved at instantiation, even when the
-                // callee never dispatches a method through the bound.
-                let goals = callee.key.typed_body(self.db).signature();
-                let evidence = callee.key.signature_evidence(self.db, goals);
-                evidence.record(self.db, goals, &mut proof);
-                if let Some(dispatch) = callee.dispatch {
-                    dispatch.record(self.db, &mut proof);
-                } else if let BodyOwner::Func(func, _) = callee.key.owner(self.db)
-                    && let Some(crate::hir_def::ItemKind::Impl(item)) =
-                        func.scope().parent_item(self.db)
-                {
-                    let support = crate::analysis::ty::const_ty::inherent_receiver_proof(
-                        self.db,
-                        item,
-                        callee.key.subst(self.db).generic_args(self.db),
-                    );
-                    proof.witnesses.extend(support.witnesses);
-                }
+                let proof = callee.key.call_proof(db, callee.dispatch);
                 self.selected.extend(proof.witnesses);
                 if let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db)
                     && func.is_extern(self.db)

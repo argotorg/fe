@@ -157,6 +157,34 @@ impl<'db> SemanticInstanceKey<'db> {
         )
     }
 
+    pub(crate) fn call_proof(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        dispatch: Option<crate::analysis::ty::evidence::DispatchProof<'db>>,
+    ) -> crate::analysis::ty::trait_resolution::ProofEvidence<'db> {
+        use crate::analysis::ty::trait_resolution::ProofEvidence;
+
+        let mut proof = ProofEvidence::default();
+        // Closed bounds are proved at instantiation, even when the
+        // callee never dispatches a method through the bound.
+        let goals = self.typed_body(db).signature();
+        let evidence = self.signature_evidence(db, goals);
+        evidence.record(db, goals, &mut proof);
+        if let Some(dispatch) = dispatch {
+            dispatch.record(db, &mut proof);
+        } else if let BodyOwner::Func(func, _) = self.owner(db)
+            && let Some(crate::hir_def::ItemKind::Impl(item)) = func.scope().parent_item(db)
+        {
+            let support = crate::analysis::ty::const_ty::inherent_receiver_proof(
+                db,
+                item,
+                self.subst(db).generic_args(db),
+            );
+            proof.witnesses.extend(support.witnesses);
+        }
+        proof
+    }
+
     pub fn typed_body(self, db: &'db dyn HirAnalysisDb) -> &'db TypedBody<'db> {
         instantiated_typed_body(db, self)
     }

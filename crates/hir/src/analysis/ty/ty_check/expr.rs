@@ -5515,7 +5515,18 @@ impl<'db> TyChecker<'db> {
         let idx = path.segment_index(self.db);
         let generic_args = path.generic_args(self.db);
         let generic_args_span = path_span.clone().segment(idx).generic_args();
-        let lowering_cx = self.operand_lowering_context();
+        // Keep computations inside Type operands until CTFE can record their
+        // selections, including aliases nested in the path's type arguments.
+        let lowering_cx = if !is_call_callee
+            && expected
+                .fold_with(self.db, &mut self.table)
+                .is_type_val(self.db)
+                .is_some()
+        {
+            self.record_operands(LoweringContext::deferred())
+        } else {
+            self.operand_lowering_context()
+        };
         if !is_call_callee
             && let Some(prop) = self.try_check_dynamic_type_app(
                 expr,

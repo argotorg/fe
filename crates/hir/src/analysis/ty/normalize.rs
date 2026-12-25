@@ -1190,6 +1190,8 @@ fn eval_type_eval_inner<'db>(
                 profile,
                 ..CtfeConfig::default()
             };
+            // A compact call runs as a root, bypassing the machine's call instruction.
+            selected.extend(key.call_proof(db, None).witnesses);
             match describe_const_computation_with_selections(db, request, config, selected) {
                 EvalOutcome::Ready(desc) => match desc.repr() {
                     ConstRepr::Value(verified) => match verified.value().value(db) {
