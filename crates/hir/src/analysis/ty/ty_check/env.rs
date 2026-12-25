@@ -1645,7 +1645,12 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn set_pattern_status(&mut self, pat: PatId, status: PatternAnalysisStatus) {
         match status {
-            PatternAnalysisStatus::Ready(root) => self.pattern_store.set_root(pat, root),
+            PatternAnalysisStatus::Ready(root) => self.pattern_store.set_root(
+                pat,
+                root,
+                self.site_support
+                    .contains_key(&crate::analysis::semantic::SemOrigin::Pat(pat)),
+            ),
             PatternAnalysisStatus::Invalid => self.pattern_store.clear_root(pat),
         }
         self.pattern_status[pat] = status;

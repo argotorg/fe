@@ -19,9 +19,9 @@ pub struct BindingRef<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub struct ValidatedPat<'db> {
+    pub(crate) support_site: Option<PatId>,
     // Match-analysis type only. This intentionally stays separate from the final
     // binding type and from the carrier/source type used during semantic lowering.
-    pub(crate) support: Vec<crate::hir_def::ImplTrait<'db>>,
     match_ty: TyId<'db>,
     kind: ValidatedPatKind<'db>,
 }
@@ -31,7 +31,7 @@ impl<'db> ValidatedPat<'db> {
         Self {
             match_ty,
             kind,
-            support: Vec::new(),
+            support_site: None,
         }
     }
 
@@ -96,7 +96,8 @@ impl<'db> PatternStore<'db> {
         &self.nodes[id.index()]
     }
 
-    pub fn set_root(&mut self, pat: PatId, root: ValidatedPatId) {
+    pub fn set_root(&mut self, pat: PatId, root: ValidatedPatId, has_support: bool) {
+        self.nodes[root.index()].support_site = has_support.then_some(pat);
         self.roots_by_pat.insert(pat, root);
     }
 

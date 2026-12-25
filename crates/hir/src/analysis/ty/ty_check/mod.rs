@@ -5216,12 +5216,12 @@ impl<'db> TyChecker<'db> {
         self.env
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
-        if let BodyPathSite::Expr(_, expr) = site_node {
-            self.record_support(
-                crate::analysis::semantic::SemOrigin::Expr(expr),
-                lowering_cx.support.take(),
-            );
-        }
+        use crate::analysis::semantic::SemOrigin;
+        let origin = match site_node {
+            BodyPathSite::Expr(_, expr) => SemOrigin::Expr(expr),
+            BodyPathSite::Pat(_, pat) => SemOrigin::Pat(pat),
+        };
+        self.record_support(origin, lowering_cx.support.take());
 
         if let Some((path, deriv_span)) = invisible {
             let span = span.clone().segment(path.segment_index(self.db));

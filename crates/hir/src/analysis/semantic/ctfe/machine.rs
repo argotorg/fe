@@ -2364,7 +2364,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
-            self.selected.extend(&block.terminator.pattern_support);
             match &block.terminator.kind {
                 STerminatorKind::Goto(bb) => self.frames[frame_idx].current = bb.index(),
                 STerminatorKind::Branch {

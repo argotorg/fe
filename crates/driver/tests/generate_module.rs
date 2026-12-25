@@ -8043,3 +8043,50 @@ impl Outer for [u8; 1] {{}}"
         );
     }
 }
+
+#[test]
+fn reflection_pattern_alias_support() {
+    for reached in [true, false] {
+        let extra = format!(
+            "type Identity<T: Mark> = T
+impl<T> Holder<T> {{ pub const N: usize = 1 }}
+const fn length() -> usize {{
+    let x: usize = 1
+    if {reached} {{ match x {{ Holder<Identity<DepYes>>::N => 1, _ => 2 }} }} else {{ 1 }}
+}}
+impl Outer for [u8; length()] {{}}"
+        );
+        check_witness_dependency(&extra, "", "[u8; 1]", reached);
+    }
+}
+
+#[test]
+fn reflection_access_call_alias_support() {
+    check_witness(
+        "type Identity<T: Mark> = T
+const fn project<T>(_ x: ref usize) -> ref usize { x }
+const fn length() -> usize {
+    let x: usize = 1
+    let r = project<Identity<DepYes>>(ref x)
+    r
+}
+impl Outer for [u8; length()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_variant_pattern_alias_support() {
+    check_witness(
+        "type Identity<T: Mark> = T
+enum Choice<T> { Empty, Full(T) }
+const fn length() -> usize {
+    let x = Choice<DepYes>::Empty
+    match x { Choice<Identity<DepYes>>::Empty => 1, _ => 2 }
+}
+impl Outer for [u8; length()] {}",
+        "",
+        "[u8; 1]",
+    );
+}

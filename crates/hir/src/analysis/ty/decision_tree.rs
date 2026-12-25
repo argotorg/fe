@@ -47,7 +47,7 @@ pub struct LeafNode<'db> {
 /// A switch node in the decision tree
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchNode<'db> {
-    pub(crate) support: Vec<crate::hir_def::ImplTrait<'db>>,
+    pub(crate) support: Vec<crate::hir_def::PatId>,
     pub occurrence: ProjectionPath<'db>,
     pub arms: Vec<(Case<'db>, DecisionTree<'db>)>,
 }
@@ -156,7 +156,7 @@ fn build<'db>(db: &'db dyn HirAnalysisDb, mut matrix: DecisionMatrix<'db>) -> De
         arms.push((Case::Default, build(db, matrix.d_specialize())));
     }
 
-    // Only constants tested in this column govern this decision.
+    // Only patterns tested in this column govern this decision.
     let support = matrix
         .patterns
         .rows()
@@ -253,12 +253,12 @@ fn collect_pattern_data<'db>(
     pat: ValidatedPatId,
     path: &ProjectionPath<'db>,
     bindings: &mut IndexMap<BindingRef<'db>, ProjectionPath<'db>>,
-    support: &mut Vec<(ProjectionPath<'db>, crate::hir_def::ImplTrait<'db>)>,
+    support: &mut Vec<(ProjectionPath<'db>, crate::hir_def::PatId)>,
 ) {
     support.extend(
         store
             .node(pat)
-            .support
+            .support_site
             .iter()
             .map(|item| (path.clone(), *item)),
     );
@@ -291,7 +291,7 @@ fn collect_pattern_data<'db>(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ArmData<'db> {
-    support: Vec<(ProjectionPath<'db>, crate::hir_def::ImplTrait<'db>)>,
+    support: Vec<(ProjectionPath<'db>, crate::hir_def::PatId)>,
     arm_index: usize,
     bindings: IndexMap<BindingRef<'db>, ProjectionPath<'db>>,
 }

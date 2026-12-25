@@ -33,10 +33,25 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         capture: bool,
     ) -> Option<SPlace<'db>> {
         if let Partial::Present(Expr::Un(inner, UnOp::Deref)) = expr.data(self.db, self.body) {
+            self.emit_support(SemOrigin::Expr(expr));
             let ptr = self.lower_place_operand(*inner, capture);
             return Some(SPlace::deref(ptr));
         }
         if let Some(place) = self.typed_body.expr_place(expr) {
+            // Binding-based places flatten their bases. Index operands are
+            // evaluated separately by lower_place_source.
+            let mut base = expr;
+            loop {
+                self.emit_support(SemOrigin::Expr(base));
+                match base.data(self.db, self.body) {
+                    Partial::Present(
+                        Expr::Field(inner, _)
+                        | Expr::Bin(inner, _, BinOp::Index)
+                        | Expr::Un(inner, _),
+                    ) => base = *inner,
+                    _ => break,
+                }
+            }
             return Some(self.lower_place_source(place, capture));
         }
         // The frontend's binding-based Place cannot name a temporary pointer.
@@ -55,6 +70,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 } else {
                     self.try_lower_place_expr(*base, capture)?
                 };
+                self.emit_support(SemOrigin::Expr(expr));
                 place.push_field(FieldIndex(field));
                 Some(place)
             }
@@ -62,6 +78,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 if self.typed_body.semantic_expr_lowering(expr).is_none() =>
             {
                 let mut place = self.try_lower_place_expr(*base, capture)?;
+                self.emit_support(SemOrigin::Expr(expr));
                 let index = self.lower_place_operand(*index, capture);
                 if self.typed_body.is_place_entry(expr) {
                     place.push_entry(index);

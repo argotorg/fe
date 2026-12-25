@@ -356,9 +356,31 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             .is_irrefutable(self.db, self.validated_root(pat))
     }
 
+    // Irrefutable bindings have no decision tree. Visit even the fields
+    // that binding extraction skips because they introduce no names.
+    fn emit_binding_support(&mut self, root: ValidatedPatId) {
+        let node = self.typed_body.pattern_store().node(root);
+        if let Some(site) = node.support_site {
+            self.emit_support(SemOrigin::Pat(site));
+        }
+        match node.kind() {
+            ValidatedPatKind::Constructor { fields, .. } => {
+                for &child in fields {
+                    self.emit_binding_support(child);
+                }
+            }
+            ValidatedPatKind::Or(pats) => {
+                if let Some(&first) = pats.first() {
+                    self.emit_binding_support(first);
+                }
+            }
+            ValidatedPatKind::Wildcard { .. } => {}
+        }
+    }
+
     pub(super) fn bind_pattern(&mut self, pat: PatId, source: PatternSource<'db>) {
-        self.emit_support(SemOrigin::Pat(pat));
         let root = self.validated_root(pat);
+        self.emit_binding_support(root);
         match source {
             PatternSource::Value(value) => self.bind_validated_pattern(root, value),
             PatternSource::Place {
@@ -401,7 +423,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         then_bb: SBlockId,
         else_bb: SBlockId,
     ) {
-        self.emit_support(SemOrigin::Pat(pat));
         let root = self.validated_root(pat);
         let pattern_store = self.typed_body.pattern_store();
         let tree = build_pattern_branch_decision_tree(self.db, pattern_store, root);
@@ -816,7 +837,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     self.push_drop_scope(true);
                     self.bind_decision_tree_leaf(leaf, projections);
                     let arm = &arms[leaf.arm_index];
-                    self.emit_support(SemOrigin::Pat(arm.pat));
                     let arm_value = self.lower_expr(arm.body);
                     let falls = !self.is_terminated(self.current);
                     if falls {
@@ -865,6 +885,9 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         projections: &mut DecisionTreeProjectionCache<'db>,
         target: DecisionTreeTarget<'_>,
     ) -> bool {
+        for &pat in &switch.support {
+            self.emit_support(SemOrigin::Pat(pat));
+        }
         // A struct or tuple has one constructor, so an inspected place's tests
         // read only the components they test below it.
         if projections.inspected
@@ -932,9 +955,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     default,
                 },
             );
-            if let Some(term) = &mut self.blocks[self.current.index()].terminator {
-                term.pattern_support = switch.support.clone().into_boxed_slice();
-            }
         } else {
             let mut dispatch_bb = self.current;
             for (idx, (case, case_tree, case_bb)) in case_blocks.iter().enumerate() {
@@ -987,9 +1007,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                                 else_bb: next_bb,
                             },
                         );
-                        if let Some(term) = &mut self.blocks[self.current.index()].terminator {
-                            term.pattern_support = switch.support.clone().into_boxed_slice();
-                        }
                         dispatch_bb = next_bb;
                     }
                 }

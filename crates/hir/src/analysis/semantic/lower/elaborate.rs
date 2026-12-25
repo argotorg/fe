@@ -178,7 +178,6 @@ pub(super) fn elaborate_ends<'db>(
             support_points: vec![],
             stmts: ends,
             terminator: STerminator {
-                pattern_support: Box::default(),
                 origin: SemOrigin::Synthetic,
                 kind: STerminatorKind::Goto(successor),
             },

@@ -800,7 +800,6 @@ pub enum SStmtKind<'db> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct STerminator<'db> {
-    pub(crate) pattern_support: Box<[crate::hir_def::ImplTrait<'db>]>,
     pub origin: SemOrigin<'db>,
     pub kind: STerminatorKind<'db>,
 }

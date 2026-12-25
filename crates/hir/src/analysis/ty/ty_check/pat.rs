@@ -242,16 +242,14 @@ impl<'db> TyChecker<'db> {
         &mut self,
         ty: TyId<'db>,
         lit: LitKind<'db>,
-        support: Vec<crate::hir_def::ImplTrait<'db>>,
     ) -> PatternAnalysisStatus {
-        let mut node = ValidatedPat::new(
+        let node = ValidatedPat::new(
             ty,
             ValidatedPatKind::Constructor {
                 ctor: ConstructorKind::Literal(lit, ty),
                 fields: Vec::new(),
             },
         );
-        node.support = support;
         PatternAnalysisStatus::Ready(self.env.alloc_validated_pat(node))
     }
 
@@ -269,11 +267,13 @@ impl<'db> TyChecker<'db> {
             .as_capability(self.db)
             .map_or(expected, |(_, inner)| inner);
         let primary: DynLazySpan<'db> = pat.span(self.body()).into();
-        let mut support = Vec::new();
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
                 let (outcome, proof) = eval_const_ref_with_support(self.db, cref).into_parts();
-                support.extend(proof.witnesses);
+                self.record_support(
+                    SemOrigin::Pat(pat),
+                    crate::analysis::probe::Support::new(Vec::new(), proof),
+                );
                 let owner = cref.instance(self.db).owner(self.db);
                 (owner, outcome)
             }) {
@@ -353,7 +353,7 @@ impl<'db> TyChecker<'db> {
                 return PatternAnalysisStatus::Invalid;
             }
         };
-        self.literal_constructor_status(expected, lit, support)
+        self.literal_constructor_status(expected, lit)
     }
 
     fn consume_rest_pat(&mut self, pat: PatId, ty: TyId<'db>) {
@@ -408,7 +408,7 @@ impl<'db> TyChecker<'db> {
                     }
                     lit => lit,
                 };
-                let analysis = self.literal_constructor_status(expected, ctor, Vec::new());
+                let analysis = self.literal_constructor_status(expected, ctor);
                 self.finish_pat_check(pat, expected, lit_ty, analysis)
             }
             Partial::Absent => self.finish_pat_check(
