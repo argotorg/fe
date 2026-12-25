@@ -5,7 +5,7 @@ use fe_driver::DriverDataBase;
 use hir::{
     analysis::{analysis_pass::GenerationDiag, diagnostics::DiagnosticVoucher},
     core::generation::{
-        RequestEvalOutcome, eval_module_request, file_generation_requests,
+        RequestEvalOutcome, eval_derive_interface, eval_module_request, file_generation_requests,
         ingot_generation_diagnostics,
     },
 };
@@ -3427,33 +3427,7 @@ fn check_predicate_dependency(
     subject: &str,
     expect_dep: bool,
 ) {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dep_dir = tmp.path().join("dep_impl");
-    let app_dir = tmp.path().join("app_probe");
-    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
-    std::fs::create_dir_all(app_dir.join("src")).unwrap();
-    std::fs::write(
-        dep_dir.join("fe.toml"),
-        "[ingot]\nname = \"dep_impl\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dep_dir.join("src/lib.fe"),
-        r#"
-pub trait Mark {}
-pub struct DepYes {}
-impl Mark for DepYes {}
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        app_dir.join("fe.toml"),
-        "[ingot]\nname = \"app_probe\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_impl = { path = \"../dep_impl\" }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        app_dir.join("src/lib.fe"),
-        r#"
+    let source = r#"
 use core::meta::{Code, Generate, Item}
 use core::reflect::{Reflect, implements}
 use dep_impl::{DepYes, Mark}
@@ -3481,12 +3455,39 @@ impl Generate for CrossProbeGen {
 pub mod cross_probe with (CrossProbeGen)
 static_assert(cross_probe::FOUND)
 "#
-        .replace("PREDICATE", predicate)
-        .replace("EXTRA", extra)
-        .replace("SETUP", setup)
-        .replace("SUBJECT", subject),
+    .replace("PREDICATE", predicate)
+    .replace("EXTRA", extra)
+    .replace("SETUP", setup)
+    .replace("SUBJECT", subject);
+    check_request_dependency(&source, expect_dep);
+}
+
+fn check_request_dependency(source: &str, expect_dep: bool) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dep_dir = tmp.path().join("dep_impl");
+    let app_dir = tmp.path().join("app_probe");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+    std::fs::write(
+        dep_dir.join("fe.toml"),
+        "[ingot]\nname = \"dep_impl\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
+    std::fs::write(
+        dep_dir.join("src/lib.fe"),
+        r#"
+pub trait Mark {}
+pub struct DepYes {}
+impl Mark for DepYes {}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app_probe\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_impl = { path = \"../dep_impl\" }\n",
+    )
+    .unwrap();
+    std::fs::write(app_dir.join("src/lib.fe"), source).unwrap();
     let dep_url = Url::from_directory_path(&dep_dir).unwrap();
     let app_url = Url::from_directory_path(&app_dir).unwrap();
     let mut cross_db = DriverDataBase::default();
@@ -3508,14 +3509,22 @@ static_assert(cross_probe::FOUND)
         .expect("app_probe src/lib.fe");
     let slots = file_generation_requests(&cross_db, lib_file);
     let matching_plan = slots.iter().any(|&slot| {
-        matches!(
-            eval_module_request(&cross_db, app_ingot, slot),
-            RequestEvalOutcome::Ok(plan) if plan.impl_ingots.contains(&dep_url) == expect_dep && plan.impl_ingots.contains(&app_url)
-        )
+        use common::generation::RequestKind;
+        let ingots = match slot.kind {
+            RequestKind::Module => match eval_module_request(&cross_db, app_ingot, slot) {
+                RequestEvalOutcome::Ok(plan) => &plan.impl_ingots,
+                _ => return false,
+            },
+            RequestKind::Derive => match eval_derive_interface(&cross_db, app_ingot, slot) {
+                RequestEvalOutcome::Ok(plan) => &plan.impl_ingots,
+                _ => return false,
+            },
+        };
+        ingots.contains(&dep_url) == expect_dep && ingots.contains(&app_url)
     });
     assert!(
         matching_plan,
-        "expected impl witnesses for {subject} to include {app_url}, dependency {dep_url} expected = {expect_dep}"
+        "expected impl witnesses for {source} to include {app_url}, dependency {dep_url} expected = {expect_dep}"
     );
 }
 
@@ -8089,4 +8098,64 @@ impl Outer for [u8; length()] {}",
         "",
         "[u8; 1]",
     );
+}
+
+#[test]
+fn reflection_provider_argument_support() {
+    let common = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, implements}
+use core::derive::Derive
+use dep_impl::{DepYes, Mark}
+type Identity<T: Mark> = T
+pub struct Gen<T> {}
+pub trait Outer {}
+impl Outer for bool {}
+pub trait Tag {}
+pub struct Target {}
+"#;
+    for request in [
+        r#"
+impl<T> Generate for Gen<T> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Outer>(bool)
+        core::meta::empty<Item>()
+    }
+}
+pub mod generated with (Gen<Identity<DepYes>>)
+"#,
+        r#"
+impl<T> Derive<trait Tag> for Gen<T> {
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = implements<trait Outer>(bool)
+        core::meta::empty<Item>()
+    }
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        core::meta::empty<Item>()
+    }
+}
+impl Tag for Target with (Gen<Identity<DepYes>>)
+"#,
+    ] {
+        let source = format!("{common}{request}");
+        check_request_dependency(&source, true);
+        check_request_dependency(&source.replace("Identity<DepYes>", "DepYes"), false);
+    }
+}
+
+#[test]
+fn reflection_computed_field_construction_support() {
+    let computed = "if Holder<DepYes>::N == 1 { u8 } else { u16 }";
+    let extra = format!(
+        "{EXTENT_IMPL}
+impl Outer for u8 {{}}
+const fn type_of<T>(_: T) -> Type {{ T }}
+pub struct Container {{ pub computed: {computed} }}
+pub enum Choice {{ Plain, Data {{ computed: {computed} }} }}"
+    );
+    for ctor in ["Container", "Choice::Data"] {
+        let setup = format!("let n = 0; let _ = {ctor} {{ computed: n }}");
+        check_witness(&extra, &setup, "type_of(n)");
+        check_witness_dependency(&extra, &format!("if false {{ {setup} }}"), "u8", false);
+    }
 }

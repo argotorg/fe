@@ -1,6 +1,7 @@
 //! Compile-time reflection handles, quotation syntax classification, and
 //! hygienic code-fragment values (`core::meta::*` and `core::reflect::*`).
 
+use crate::analysis::probe::Support;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -2110,6 +2111,7 @@ fn freeze_field_ref<'db>(
 /// `impl ... with (Provider)` request.
 pub struct ResolvedDeriveProvider<'db> {
     pub derive_trait: crate::hir_def::Trait<'db>,
+    request_support: Support<'db>,
     pub provider_impl: crate::hir_def::ImplTrait<'db>,
     pub provider_args: Vec<TyId<'db>>,
     pub trait_args: Vec<TyId<'db>>,
@@ -2341,6 +2343,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
             grants,
             self.subject_ty,
             self.request_scope,
+            &self.request_support,
         );
         finish_evaluated_hook(db, report, expected_kind, &self.header_params, &label)
     }
@@ -2350,6 +2353,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
 /// `[pub] mod name with (Provider)` request.
 pub struct ResolvedModuleProvider<'db> {
     pub generate_trait: crate::hir_def::Trait<'db>,
+    request_support: Support<'db>,
     pub provider_impl: crate::hir_def::ImplTrait<'db>,
     pub provider_args: Vec<TyId<'db>>,
     pub request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
@@ -2388,6 +2392,7 @@ impl<'db> ResolvedModuleProvider<'db> {
             subst,
             grants,
             self.request_scope,
+            &self.request_support,
         );
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
@@ -2538,9 +2543,11 @@ fn checked_provider_ty<'db>(
     scope: ScopeId<'db>,
     span: crate::span::types::LazyTySpan<'db>,
     assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
-) -> Result<TyId<'db>, HookEvalDiag<'db>> {
-    use crate::analysis::ty::{const_ty::ConstBodyLowering, ty_error, ty_lower::lower_hir_ty};
-    let lowered = lower_hir_ty(db, ty, scope, assumptions);
+) -> Result<(TyId<'db>, Support<'db>), HookEvalDiag<'db>> {
+    use crate::analysis::ty::{
+        const_ty::ConstBodyLowering, ty_error, ty_lower::lower_const_body_type,
+    };
+    let (lowered, support) = lower_const_body_type(db, ty, scope, assumptions).clone();
     if lowered.has_pending(db) {
         let mut diag = HookEvalDiag::pending_dependency();
         if let Some(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(_, Some(m))) =
@@ -2562,7 +2569,7 @@ fn checked_provider_ty<'db>(
     if !errors.is_empty() {
         return Err("generation provider type is not visible from this scope".into());
     }
-    Ok(lowered)
+    Ok((lowered, support))
 }
 
 /// Resolves the `core::derive::Derive<trait Tr>` provider for an authored
@@ -2573,9 +2580,10 @@ pub fn resolve_derive_provider<'db>(
 ) -> Result<ResolvedDeriveProvider<'db>, HookEvalDiag<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
-        trait_lower::lower_trait_ref,
+        trait_lower::lower_trait_ref_with_minter,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
         ty_def::{FamilyCon, TyBase, TyData, TyId},
+        ty_lower::{lower_const_body_type, with_const_body_support},
     };
 
     let Some(provider_hir_ty) = impl_trait.derive_provider(db) else {
@@ -2595,7 +2603,7 @@ pub fn resolve_derive_provider<'db>(
     {
         return Err(HookEvalDiag::pending_dependency());
     }
-    let provider_ty = checked_provider_ty(
+    let (provider_ty, mut request_support) = checked_provider_ty(
         db,
         provider_hir_ty,
         scope,
@@ -2605,7 +2613,14 @@ pub fn resolve_derive_provider<'db>(
     if provider_ty.has_invalid(db) {
         return Err("could not resolve derive provider type".into());
     }
-    let subject_ty = impl_trait.ty(db);
+    let subject = impl_trait
+        .type_ref(db)
+        .to_opt()
+        .ok_or("missing derived impl target type")?;
+    let (subject_ty, support) = lower_const_body_type(db, subject, scope, assumptions).clone();
+    let subject_ty =
+        crate::core::semantic::normalize_impl_self_ty(db, subject_ty, scope, assumptions);
+    request_support.append(support);
     if subject_ty.has_pending(db) {
         return Err(HookEvalDiag::pending_dependency());
     }
@@ -2615,14 +2630,17 @@ pub fn resolve_derive_provider<'db>(
     let Some(hir_trait_ref) = impl_trait.hir_trait_ref(db).to_opt() else {
         return Err("derived `impl` is missing a trait reference".into());
     };
-    let trait_inst = lower_trait_ref(db, subject_ty, hir_trait_ref, scope, assumptions, None)
-        .map_err(|err| {
-            if err.is_pending() {
-                HookEvalDiag::pending_dependency()
-            } else {
-                "could not resolve derived `impl` trait reference".into()
-            }
-        })?;
+    let (trait_inst, support) = with_const_body_support(db, scope, assumptions, |cx| {
+        lower_trait_ref_with_minter(db, subject_ty, hir_trait_ref, scope, assumptions, None, cx)
+    });
+    request_support.append(support);
+    let trait_inst = trait_inst.map_err(|err| {
+        if err.is_pending() {
+            HookEvalDiag::pending_dependency()
+        } else {
+            "could not resolve derived `impl` trait reference".into()
+        }
+    })?;
     if crate::analysis::ty::visitor::collect_flags(db, trait_inst)
         .contains(crate::analysis::ty::ty_def::TyFlags::HAS_PENDING)
     {
@@ -2661,6 +2679,7 @@ pub fn resolve_derive_provider<'db>(
             let trait_args = vec![provider_ty, family_ty];
             Ok(ResolvedDeriveProvider {
                 derive_trait,
+                request_support,
                 provider_impl,
                 provider_args,
                 trait_args,
@@ -2740,7 +2759,7 @@ pub fn resolve_module_provider<'db>(
     };
     let parent_scope = mod_.scope().parent(db).unwrap_or_else(|| mod_.scope());
     let assumptions = PredicateListId::empty_list(db);
-    let provider_ty = checked_provider_ty(
+    let (provider_ty, request_support) = checked_provider_ty(
         db,
         provider_hir_ty,
         parent_scope,
@@ -2768,6 +2787,7 @@ pub fn resolve_module_provider<'db>(
             let provider_args = instantiate_provider_args(db, implementor, goal);
             Ok(ResolvedModuleProvider {
                 generate_trait,
+                request_support,
                 provider_impl,
                 provider_args,
                 request_scope: parent_scope,

@@ -4762,7 +4762,7 @@ fn is_assoc_ty_projection<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> boo
 /// `impl Tr for <S as Get>::Out` is `impl Tr for u256` and
 /// `impl Foo<<S as Get>::Out>` is `impl Foo<u256>`, to its ingot check,
 /// overlap checks, impl selection, method lookup and `Self` alike.
-fn normalize_impl_self_ty<'db>(
+pub(super) fn normalize_impl_self_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,

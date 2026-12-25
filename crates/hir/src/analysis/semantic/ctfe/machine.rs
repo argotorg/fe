@@ -434,15 +434,16 @@ pub(crate) fn eval_derive_hook<'db>(
     grants: crate::core::meta::HookEffects<'db>,
     subject_ty: TyId<'db>,
     request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    support: &crate::analysis::probe::Support<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
     eval_meta_hook(
         db,
         owner,
         subst,
         grants,
-        request_scope.ingot(db),
         Some((subject_ty, request_scope)),
-        Some(request_scope),
+        request_scope,
+        support,
     )
 }
 
@@ -455,16 +456,9 @@ pub(crate) fn eval_generate_hook<'db>(
     subst: GenericSubst<'db>,
     grants: crate::core::meta::HookEffects<'db>,
     request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    support: &crate::analysis::probe::Support<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    eval_meta_hook(
-        db,
-        owner,
-        subst,
-        grants,
-        request_scope.ingot(db),
-        None,
-        Some(request_scope),
-    )
+    eval_meta_hook(db, owner, subst, grants, None, request_scope, support)
 }
 
 fn eval_meta_hook<'db>(
@@ -472,9 +466,9 @@ fn eval_meta_hook<'db>(
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
     grants: crate::core::meta::HookEffects<'db>,
-    root: common::ingot::Ingot<'db>,
     subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
-    request_scope: Option<crate::hir_def::scope_graph::ScopeId<'db>>,
+    request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    support: &crate::analysis::probe::Support<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
     use crate::analysis::ty::ty_check::EffectParamSite;
     use crate::analysis::ty::{AddressSpace, ProviderKind, ProviderSemantics};
@@ -537,28 +531,21 @@ fn eval_meta_hook<'db>(
     };
     let origin = SemOrigin::Body(owner);
     let mut machine = CtfeMachine::new(db, config);
-    machine.trust_root = Some(root);
+    machine.trust_root = Some(request_scope.ingot(db));
     machine.derive_subject_delegation = subject_delegation;
-    machine.request_scope = request_scope;
-    let outcome = match subject_delegation {
-        Some((subject_ty, _)) => {
-            let subject_arg = crate::analysis::semantic::consts::type_const(db, subject_ty);
-            match machine.load_sem_const(subject_arg, origin) {
-                Ok(arg) => machine
-                    .eval_root_with_effects(
-                        SemanticInstance::new(db, key),
-                        vec![arg],
-                        effects,
-                        origin,
-                    )
-                    .into(),
-                Err(stop) => EvalOutcome::from(Err(stop)),
-            }
-        }
-        None => machine
-            .eval_root_with_effects(SemanticInstance::new(db, key), Vec::new(), effects, origin)
-            .into(),
-    };
+    machine.request_scope = Some(request_scope);
+    let outcome = machine
+        .commit_support(support, origin)
+        .and_then(|()| {
+            let args = if let Some((subject_ty, _)) = subject_delegation {
+                let subject_arg = crate::analysis::semantic::consts::type_const(db, subject_ty);
+                vec![machine.load_sem_const(subject_arg, origin)?]
+            } else {
+                Vec::new()
+            };
+            machine.eval_root_with_effects(SemanticInstance::new(db, key), args, effects, origin)
+        })
+        .into();
     EvalReport {
         outcome,
         evidence: machine.into_evidence(),
@@ -2642,6 +2629,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::AggregateMake { fields, .. } => {
                 let fields = self.eval_value_args(frame_idx, &fields, origin)?;
+                for index in 0..fields.len() {
+                    self.commit_field(result_ty, 0, index, origin)?;
+                }
                 Ok(self.make_aggregate_value(result_ty, fields))
             }
             SExpr::ConstructType { op, args } => {
@@ -2807,6 +2797,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 variant, fields, ..
             } => {
                 let fields = self.eval_value_args(frame_idx, &fields, origin)?;
+                for index in 0..fields.len() {
+                    self.commit_field(result_ty, variant.0 as usize, index, origin)?;
+                }
                 Ok(CtfeValue::Value(CtfeConstValue::enum_(
                     result_ty, variant, fields,
                 )))

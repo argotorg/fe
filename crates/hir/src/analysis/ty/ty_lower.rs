@@ -66,8 +66,19 @@ pub(crate) fn lower_const_body_type<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
+    with_const_body_support(db, scope, assumptions, |cx| {
+        lower_hir_ty_impl(db, ty, scope, assumptions, cx)
+    })
+}
+
+pub(crate) fn with_const_body_support<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lower: impl FnOnce(&LoweringContext<'db>) -> T,
+) -> (T, crate::analysis::probe::Support<'db>) {
     let lowering_cx = LoweringContext::new().recording_const_dependencies();
-    let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
+    let ty = lower(&lowering_cx);
     let residual = lowering_cx
         .take_const_dependencies()
         .into_iter()
