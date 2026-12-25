@@ -83,12 +83,9 @@ pub(crate) fn lower_const_body_type<'db>(
     let mut support = lowering_cx.support.into_inner();
     let env = crate::analysis::semantic::ImplEnv::new(db, scope, assumptions, vec![]);
     support.append(
-        Lowered {
-            answer: Witnessed::new((), Default::default()),
-            residual,
-        }
-        .seal(env)
-        .1,
+        Lowered::new(Witnessed::new((), Default::default()), residual)
+            .seal(env)
+            .1,
     );
     (ty, support)
 }
@@ -187,7 +184,8 @@ fn lower_hir_ty_impl<'db>(
 
         HirTyKind::Expr(body, generic_args) => {
             let lowered = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
-            let (base, proof) = lowered.answer.into_parts();
+            let (answer, residual) = lowered.into_parts();
+            let (base, proof) = answer.into_parts();
             if lowering_cx.records_support() {
                 lowering_cx
                     .support
@@ -195,7 +193,7 @@ fn lower_hir_ty_impl<'db>(
                     .append(Witnessed::new(vec![], proof));
             }
             lowering_cx.record_const_dependencies(|out| {
-                out.extend(lowered.residual.into_iter().map(|term| term.operand(db)))
+                out.extend(residual.into_iter().map(|term| term.operand(db)))
             });
             if generic_args.data(db).is_empty() {
                 base
@@ -545,10 +543,7 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
     } else {
         vec![]
     };
-    Lowered {
-        answer: Witnessed::new(ty, proof),
-        residual,
-    }
+    Lowered::new(Witnessed::new(ty, proof), residual)
 }
 
 fn lower_type_expr_body_with_capture_cycle_initial<'db>(
@@ -735,7 +730,7 @@ pub(super) fn build_stuck_type_eval<'db>(
     let (_, typed_body) = infer_body(db, owner);
     let root_expr = body.expr(db);
 
-    if let Some(Expr::Call(_, call_args)) = body
+    if let Some(Expr::Call(callee, call_args)) = body
         .exprs(db)
         .get(root_expr)
         .and_then(|e| e.clone().to_opt())
@@ -743,9 +738,11 @@ pub(super) fn build_stuck_type_eval<'db>(
         && typed_body.call_receiver(db, root_expr).is_none()
         && let Some(callable) = typed_body.callable_expr(root_expr)
         && callable.trait_inst().is_none()
-        // The compact call stores only completed arguments. Keep the expression
-        // when completion erased a written projection or constant computation.
-        && callable.written_args(db, callable.callable_def(), callable.generic_args()) == callable.generic_args()
+        // Compact calls have no execution points for erased expression support.
+        && [root_expr, callee]
+            .into_iter()
+            .chain(call_args.iter().map(|arg| arg.expr))
+            .all(|expr| typed_body.site_support(crate::analysis::semantic::SemOrigin::Expr(expr)).is_none())
     {
         let mut extracted_args = Vec::with_capacity(call_args.len());
         let mut all_extracted = true;

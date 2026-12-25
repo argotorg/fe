@@ -28,6 +28,7 @@ pub(crate) enum Stop<K, E> {
 pub(crate) type Probe<T, K = PendingReason, E = ()> = Result<T, Stop<K, E>>;
 
 /// A selected answer and the ordered set of impls used to obtain it.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct Witnessed<'db, T> {
     value: T,
@@ -76,9 +77,10 @@ pub struct ScopedDemand<'db> {
 pub(crate) type Support<'db> = Witnessed<'db, Vec<ScopedDemand<'db>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+#[must_use]
 pub(crate) struct Lowered<'db, T> {
-    pub answer: Witnessed<'db, T>,
-    pub residual: Vec<Demand<'db>>,
+    answer: Witnessed<'db, T>,
+    residual: Vec<Demand<'db>>,
 }
 
 impl Default for Support<'_> {
@@ -99,6 +101,15 @@ impl<'db> Support<'db> {
 }
 
 impl<'db, T> Lowered<'db, T> {
+    pub(crate) fn new(answer: Witnessed<'db, T>, residual: Vec<Demand<'db>>) -> Self {
+        Self { answer, residual }
+    }
+    pub(crate) fn into_parts(self) -> (Witnessed<'db, T>, Vec<Demand<'db>>) {
+        (self.answer, self.residual)
+    }
+    pub(crate) fn discard_witnesses_for_diagnostic(self) -> T {
+        self.answer.value
+    }
     pub(crate) fn pure(value: T) -> Self {
         Self {
             answer: Witnessed::new(value, Default::default()),

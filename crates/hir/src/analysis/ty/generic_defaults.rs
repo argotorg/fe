@@ -1338,10 +1338,10 @@ fn instantiate_type_default<'db>(
         );
         let support = template
             .map(|ty| {
-                let mut lowered = crate::analysis::probe::Lowered::pure(());
-                lowered
-                    .residual
-                    .push(crate::analysis::probe::Demand::Normalize(ty));
+                let lowered = crate::analysis::probe::Lowered::new(
+                    crate::analysis::probe::Witnessed::new((), Default::default()),
+                    vec![crate::analysis::probe::Demand::Normalize(ty)],
+                );
                 lowered.seal(env).1
             })
             .instantiate_subst(db, subst)

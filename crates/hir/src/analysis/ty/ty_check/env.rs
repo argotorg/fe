@@ -1872,31 +1872,6 @@ impl<'db> TyCheckEnv<'db> {
                 }
             });
         let assumptions = self.assumptions.fold_with(self.db, &mut prober);
-        // Function item paths have no call lowering. Retain their operands
-        // separately from the completed type of the fieldless item.
-        let mut function_item_args = BTreeMap::new();
-        for (expr, callable) in self.callables.iter() {
-            if let Some(callable) = callable
-                && !callable.explicit_operands.is_empty()
-                && matches!(self.value_path_refs[expr], Some(ValuePathRef::FunctionItem))
-            {
-                let args = callable.written_args(
-                    self.db,
-                    callable.callable_def(),
-                    callable.generic_args(),
-                );
-                function_item_args.insert(
-                    expr,
-                    super::WrittenOperands {
-                        args: args.fold_with(self.db, &mut prober),
-                        aliases: callable
-                            .written_aliases
-                            .clone()
-                            .fold_with(self.db, &mut prober),
-                    },
-                );
-            }
-        }
         let signature = self.signature.fold_with(self.db, &mut prober);
         let pattern_store = self.pattern_store.fold_with(self.db, &mut prober);
 
@@ -1993,7 +1968,6 @@ impl<'db> TyCheckEnv<'db> {
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
-            function_item_args,
             type_construct_lowerings: self.type_construct_lowerings,
             semantic_expr_lowering: self.semantic_expr_lowering,
             record_init_lowering: self.record_init_lowering,

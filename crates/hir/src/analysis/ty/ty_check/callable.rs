@@ -317,16 +317,9 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         _ => lowered,
     })
     .collect();
-    // Completion can normalize projections and evaluate constants. Keep
-    // the written operands indexed by source parameter across dispatch.
-    if matches!(phase, CallGenericArgPhase::Check(_)) {
-        callable.explicit_operands = provided
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(idx, _)| !matches!(given[*idx], GenericArg::Infer))
-            .collect();
-    }
+    // Preserve the source operand until completion supplies the expected
+    // const type. Only the resulting demands cross the checking boundary.
+    let written = matches!(phase, CallGenericArgPhase::Check(_)).then(|| provided.clone());
     let completed_args = match callable.callable_def {
         CallableDef::Func(func) => {
             let param_set = collect_generic_params(db, func.into());
@@ -351,30 +344,54 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
             Ok(provided)
         }
     };
-    if let CallGenericArgPhase::Check(expr) = phase {
+    if let (CallGenericArgPhase::Check(expr), Some(written)) = (phase, written) {
         let site = BodyPathSite::Expr(tc.body(), expr);
         tc.env
             .register_path_formed_types(site, lowering_cx.take_formed_types());
         tc.env
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
-        tc.record_support(
-            crate::analysis::semantic::SemOrigin::Expr(expr),
-            lowering_cx.support.take(),
-        );
-        // Expansion can erase an entire nested application, including its bounds.
-        callable.written_aliases = lowering_cx
-            .into_resolutions()
-            .into_iter()
-            .filter_map(|(_, res)| match res {
-                crate::analysis::name_resolution::PathRes::TyAlias(alias, ty, Some(args))
-                    if !args.is_empty() =>
-                {
-                    Some(WrittenAlias { alias, ty, args })
+        use crate::analysis::probe::{Demand, Lowered, Witnessed};
+        let mut support = lowering_cx.support.take();
+        let mut residual = Vec::new();
+        if let Ok(completed) = &completed_args {
+            for ((arg, source), checked) in written.into_iter().zip(given).zip(completed) {
+                if matches!(source, GenericArg::Infer) {
+                    continue;
                 }
-                _ => None,
-            })
-            .collect();
+                match (arg.data(db), checked.data(db)) {
+                    (TyData::ConstTy(term), TyData::ConstTy(value)) => {
+                        residual.push(Demand::Force(*term, value.ty(db)));
+                    }
+                    _ if !arg.flags(db).is_empty() || arg != *checked => {
+                        residual.push(Demand::Normalize(arg));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (_, resolution) in lowering_cx.into_resolutions() {
+            if let crate::analysis::name_resolution::PathRes::TyAlias(alias, _, Some(args)) =
+                resolution
+                && let Some((_, forms, bounds)) =
+                    super::instantiate_constructed_alias(db, &alias, None, &args)
+            {
+                residual.extend(bounds.list(db).iter().copied().map(Demand::Prove));
+                residual.extend(forms.into_iter().map(Demand::Normalize));
+            }
+        }
+        let env = crate::analysis::semantic::ImplEnv::new(
+            db,
+            tc.env.scope(),
+            tc.env.assumptions(),
+            vec![],
+        );
+        support.append(
+            Lowered::new(Witnessed::new((), Default::default()), residual)
+                .seal(env)
+                .1,
+        );
+        tc.record_support(crate::analysis::semantic::SemOrigin::Expr(expr), support);
     }
     let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
@@ -403,36 +420,6 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
-pub(crate) struct WrittenAlias<'db> {
-    pub alias: crate::analysis::ty::ty_lower::TyAlias<'db>,
-    pub ty: TyId<'db>,
-    pub args: Vec<TyId<'db>>,
-}
-
-impl<'db> TyFoldable<'db> for WrittenAlias<'db> {
-    fn super_fold_with<F: TyFolder<'db>>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self {
-        Self {
-            ty: self.ty.fold_with(db, folder),
-            args: self.args.fold_with(db, folder),
-            ..self
-        }
-    }
-}
-
-impl<'db> TyVisitable<'db> for WrittenAlias<'db> {
-    fn visit_with<V: TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
-        self.ty.visit_with(visitor);
-        self.args.visit_with(visitor);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
-pub(crate) struct WrittenOperands<'db> {
-    pub args: Vec<TyId<'db>>,
-    pub aliases: Vec<WrittenAlias<'db>>,
-}
-
 /// A parameter of a call: its label, and the shape of the argument it takes,
 /// an owned value, a view or `mut` access, or a product's parts.
 #[derive(Debug, Clone)]
@@ -450,8 +437,6 @@ pub(super) struct UnresolvedSpread<'db> {
 pub struct Callable<'db> {
     pub callable_def: CallableDef<'db>,
     base_ty: TyId<'db>,
-    pub(crate) written_aliases: Vec<WrittenAlias<'db>>,
-    pub(crate) explicit_operands: Vec<(usize, TyId<'db>)>,
     generic_args: Vec<TyId<'db>>,
     effect_providers: Vec<EffectProviderSpecialization<'db>>,
     checked_input_tys: Option<Vec<TyId<'db>>>,
@@ -479,7 +464,6 @@ impl<'db> TyVisitable<'db> for Callable<'db> {
     where
         V: TyVisitor<'db> + ?Sized,
     {
-        self.written_aliases.visit_with(visitor);
         self.generic_args.visit_with(visitor);
         self.effect_providers.visit_with(visitor);
         if let Some(inputs) = &self.checked_input_tys {
@@ -506,12 +490,6 @@ impl<'db> TyFoldable<'db> for Callable<'db> {
         Self {
             callable_def: self.callable_def,
             base_ty: self.base_ty,
-            written_aliases: self.written_aliases.fold_with(db, folder),
-            explicit_operands: self
-                .explicit_operands
-                .into_iter()
-                .map(|(i, ty)| (i, ty.fold_with(db, folder)))
-                .collect(),
             generic_args: self.generic_args.fold_with(db, folder),
             effect_providers: self.effect_providers.fold_with(db, folder),
             checked_input_tys: self
@@ -571,8 +549,6 @@ impl<'db> Callable<'db> {
             callable_def,
             base_ty: base,
             generic_args: args.to_vec(),
-            written_aliases: Vec::new(),
-            explicit_operands: Vec::new(),
             effect_providers: Vec::new(),
             checked_input_tys: None,
             variadic_arg_tys: Vec::new(),
@@ -594,8 +570,6 @@ impl<'db> Callable<'db> {
             callable_def,
             base_ty: TyId::func(db, callable_def),
             generic_args,
-            written_aliases: Vec::new(),
-            explicit_operands: Vec::new(),
             effect_providers: Vec::new(),
             checked_input_tys: None,
             variadic_arg_tys: Vec::new(),
@@ -622,28 +596,6 @@ impl<'db> Callable<'db> {
     /// passes after its parameters.
     pub fn variadic_arg_tys(&self) -> &[TyId<'db>] {
         &self.variadic_arg_tys
-    }
-
-    /// Restore source operands after completion, keeping the checked const types.
-    pub(crate) fn written_args(
-        &self,
-        db: &'db dyn HirAnalysisDb,
-        target: CallableDef<'db>,
-        checked: &[TyId<'db>],
-    ) -> Vec<TyId<'db>> {
-        let mut written_args = checked.to_vec();
-        let offset = target.offset_to_explicit_params_position(db);
-        for &(index, operand) in &self.explicit_operands {
-            if let Some(slot) = written_args.get_mut(offset + index) {
-                *slot = match (operand.data(db), slot.data(db)) {
-                    (TyData::ConstTy(term), TyData::ConstTy(checked)) => {
-                        TyId::const_ty(db, term.swap_ty(db, checked.ty(db)))
-                    }
-                    _ => operand,
-                };
-            }
-        }
-        written_args
     }
 
     pub fn generic_args_mut(&mut self) -> &mut Vec<TyId<'db>> {

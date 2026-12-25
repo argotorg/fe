@@ -2446,73 +2446,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
-    fn replay_generic_args(
-        &mut self,
-        frame_idx: usize,
-        args: impl IntoIterator<Item = TyId<'db>>,
-        origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, ()> {
-        let scope = self.frames[frame_idx].body.template_owner.scope();
-        for arg in args {
-            if let TyData::ConstTy(term) = arg.data(self.db) {
-                self.force_term(*term, ConstDemandKind::Value, origin)?;
-            } else {
-                self.normalize_type_operand(arg, scope, self.active_assumptions(), origin)?;
-            }
-        }
-        Ok(())
-    }
-
-    // Replay only when execution reaches the item or call. Use the same
-    // declaration checks as an explicit type construction, even if the
-    // resulting type no longer mentions any of the alias parameters.
-    fn replay_written_operands(
-        &mut self,
-        frame_idx: usize,
-        written: &crate::analysis::ty::ty_check::WrittenOperands<'db>,
-        origin: SemOrigin<'db>,
-    ) -> EvalResult<'db, ()> {
-        let body = self.frames[frame_idx].body;
-        for application in &written.aliases {
-            use crate::analysis::{semantic::TypeConstructOp, ty::ty_check::TypeConstructor};
-            let mut operands = Vec::with_capacity(application.args.len());
-            for &arg in &application.args {
-                operands.push(if let TyData::ConstTy(term) = arg.data(self.db) {
-                    let value = self.force_term(*term, ConstDemandKind::Value, origin)?;
-                    CtfeConstValue::concrete(self.db, value)
-                } else {
-                    let ty = self.normalize_type_operand(
-                        arg,
-                        body.template_owner.scope(),
-                        self.active_assumptions(),
-                        origin,
-                    )?;
-                    CtfeConstValue {
-                        kind: CtfeConstKind::Type(ty),
-                    }
-                });
-            }
-            self.eval_construct_type(
-                body.owner,
-                TyId::type_of_kind(self.db, application.ty.kind(self.db).clone()),
-                TypeConstructOp::Apply {
-                    base: TypeConstructor::Alias(application.alias.clone()),
-                },
-                operands,
-                origin,
-            )?;
-        }
-        self.replay_generic_args(frame_idx, written.args.iter().copied(), origin)
-    }
-
     fn exec_stmt(&mut self, frame_idx: usize, stmt: SStmt<'db>) -> EvalResult<'db, ()> {
         let origin = stmt.origin;
         match stmt.kind {
             SStmtKind::Assign { dst, expr } => {
                 let body = self.frames[frame_idx].body;
-                if let Some(written) = body.written_operands.get(&dst) {
-                    self.replay_written_operands(frame_idx, written, origin)?;
-                }
                 let ty = body.locals[dst.index()].ty;
                 let value = self.eval_expr(frame_idx, ty, expr, origin)?;
                 if let Some(session) = self.opened_session.take() {
@@ -2583,16 +2521,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let args = self.eval_args(frame_idx, &args, origin)?;
                 let instance = self.instance_for_key(callee.key);
                 let db = self.db;
-                let written = callee.written_args.generic_args(db);
-                let checked = callee.key.subst(self.db).generic_args(self.db);
-                self.replay_generic_args(
-                    frame_idx,
-                    written.iter().zip(checked).filter_map(|(&arg, &resolved)| {
-                        (arg != resolved || !matches!(arg.data(db), TyData::ConstTy(_)))
-                            .then_some(arg)
-                    }),
-                    origin,
-                )?;
                 let proof = callee.key.call_proof(db, callee.dispatch);
                 self.selected.extend(proof.witnesses);
                 if let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db)

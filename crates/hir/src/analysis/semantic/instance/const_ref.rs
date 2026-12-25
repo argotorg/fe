@@ -323,7 +323,6 @@ fn signatures_match<'db>(
 }
 
 pub(crate) struct SemanticCallCallee<'db> {
-    pub written_args: GenericSubst<'db>,
     pub dispatch: Option<DispatchProof<'db>>,
     pub key: SemanticInstanceKey<'db>,
     /// Whether the callee body is known without deferring to a generic bound.
@@ -788,7 +787,6 @@ fn semantic_callee_key_with_assumptions<'db>(
                 ImplEnv::empty(db, owner.scope()),
                 EvidenceList::none(db),
             ),
-            written_args: subst,
             dispatch: None,
             concrete_dispatch: true,
             effect_pairs,
@@ -1094,9 +1092,6 @@ fn semantic_callee_key_with_assumptions<'db>(
     // Checked call arguments can contain structural default templates. Resolve
     // ground nested consts before they become part of the callee's identity.
     let canon_env = ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None);
-    // Keep the argument computations on the call site, outside the canonical key.
-    let written_args = callable.written_args(db, CallableDef::Func(body_func), &subst_args);
-    let written_args = GenericSubst::for_owner(db, body_func.into(), written_args);
     for arg in &mut subst_args {
         *arg = canonicalize_ty_for_mode(db, *arg, canon_env, ConstCanonMode::Identity);
     }
@@ -1335,7 +1330,6 @@ fn semantic_callee_key_with_assumptions<'db>(
         evidence
     };
     Ok(Some(SemanticCallCallee {
-        written_args,
         dispatch: selected_trait_method.map(|(resolved, goal)| DispatchProof {
             selected: resolved.selected(),
             goal,
