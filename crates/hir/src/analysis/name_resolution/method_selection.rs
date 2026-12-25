@@ -151,8 +151,9 @@ pub(crate) fn select_callable_value_method<'db>(
     receiver: &Canonicalized<'db, TyId<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    mut accepts_override: impl FnMut(Func<'db>) -> bool,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
-    let select = |mut_receiver| {
+    let mut select = |mut_receiver| {
         let callable = CallableTrait { mut_receiver };
         let def = callable
             .trait_(db, scope)
@@ -166,7 +167,7 @@ pub(crate) fn select_callable_value_method<'db>(
             scope,
             assumptions,
             TraitFilter::CallableTraits(def),
-            |_| true,
+            &mut accepts_override,
         )
     };
     match select(false) {
@@ -597,26 +598,22 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                             header = TyId::tuple_with_elems(db, &[header, other]);
                         }
                     }
-                    // With an existing visible provider, an absent override
-                    // can only compete via a visible trait's default. Hidden
+                    // With an existing visible provider, overrides and
+                    // defaults both need a compatible visible trait. Hidden
                     // providers and unsettled imports are handled at selection.
-                    else if method.is_none()
-                        && !traits_available_for_selection(
-                            db,
-                            self.scope,
-                            self.assumptions.implied_trait_defs(db),
-                        )
-                        .into_iter()
-                        .any(|def| {
-                            def.method_defs(db)
-                                .get(&self.method_name)
-                                .is_some_and(|f| f.body(db).is_some())
-                                && crate::analysis::ty::trait_lower::pending_impl_args(
-                                    db, item, def,
-                                )
+                    else if !traits_available_for_selection(
+                        db,
+                        self.scope,
+                        self.assumptions.implied_trait_defs(db),
+                    )
+                    .into_iter()
+                    .any(|def| {
+                        def.method_defs(db)
+                            .get(&self.method_name)
+                            .is_some_and(|f| method.is_some() || f.body(db).is_some())
+                            && crate::analysis::ty::trait_lower::pending_impl_args(db, item, def)
                                 .is_some()
-                        })
-                    {
+                    }) {
                         continue;
                     }
                     if pending_impl_may_apply(

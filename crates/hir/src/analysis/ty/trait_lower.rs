@@ -693,6 +693,47 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     ))
 }
 
+/// Only compare rigid type constructors. Parameters, projections and
+/// unsettled types can still agree after substitution and normalization.
+fn signatures_may_match<'db>(
+    db: &'db dyn HirAnalysisDb,
+    required: Func<'db>,
+    actual: Func<'db>,
+) -> bool {
+    use crate::hir_def::CallableDef;
+    fn compatible<'db>(db: &'db dyn HirAnalysisDb, a: TyId<'db>, b: TyId<'db>) -> bool {
+        if a == b || a.has_invalid(db) || b.has_invalid(db) {
+            return true;
+        }
+        let (left, xs) = a.decompose_ty_app(db);
+        let (right, ys) = b.decompose_ty_app(db);
+        if !matches!(
+            (left.data(db), right.data(db)),
+            (TyData::TyBase(_), TyData::TyBase(_))
+        ) {
+            return true;
+        }
+        left == right && xs.iter().zip(ys).all(|(&x, &y)| compatible(db, x, y))
+    }
+    if !compatible(db, required.return_ty(db), actual.return_ty(db)) {
+        return false;
+    }
+    let prefix = |f| {
+        let def = CallableDef::Func(f);
+        let args = def.arg_tys(db);
+        let spread = def.spread(db);
+        (&args[..spread.unwrap_or(args.len())], spread.is_some())
+    };
+    let (expected, open) = prefix(required);
+    let (given, variadic) = prefix(actual);
+    (open || given.len() <= expected.len())
+        && (variadic || expected.len() <= given.len())
+        && expected
+            .iter()
+            .zip(given)
+            .all(|(a, b)| compatible(db, a.instantiate_identity(), b.instantiate_identity()))
+}
+
 /// Interpret an unresolved impl path against a prospective trait. Reject
 /// impossible arities but preserve the written prefix if completion is pending.
 pub(crate) fn pending_impl_args<'db>(
@@ -703,6 +744,7 @@ pub(crate) fn pending_impl_args<'db>(
     // A re-export can change the trait's spelling, but cannot add members
     // to it. In particular an impl defining Out cannot block normalization
     // of a different trait that does not declare Out.
+    let methods = def.method_defs(db);
     if item
         .assoc_types(db)
         .filter_map(|assoc| assoc.name(db))
@@ -710,13 +752,38 @@ pub(crate) fn pending_impl_args<'db>(
         || item
             .methods(db)
             .filter_map(|method| method.name(db).to_opt())
-            .any(|name| !def.method_defs(db).contains_key(&name))
+            .any(|name| !methods.contains_key(&name))
         || item
             .assoc_consts(db)
             .filter_map(|assoc| assoc.name(db))
             .any(|name| def.const_(db, name).is_none())
     {
         return None;
+    }
+    if !item.is_pending_derive(db) {
+        for (name, required) in methods {
+            match item
+                .methods(db)
+                .find(|method| method.name(db).to_opt() == Some(name))
+            {
+                Some(actual) if !signatures_may_match(db, required, actual) => return None,
+                None if required.body(db).is_none() => return None,
+                _ => {}
+            }
+        }
+        if def.assoc_types(db).any(|assoc| {
+            assoc.default_hir(db).is_none()
+                && assoc
+                    .name(db)
+                    .is_some_and(|name| !item.assoc_types(db).any(|a| a.name(db) == Some(name)))
+        }) || def.assoc_consts(db).any(|assoc| {
+            !assoc.has_default(db)
+                && assoc
+                    .name(db)
+                    .is_some_and(|name| item.const_(db, name).is_none())
+        }) {
+            return None;
+        }
     }
     let path = item.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
     let lowering_cx = LoweringContext::deferred();

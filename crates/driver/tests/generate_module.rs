@@ -6532,3 +6532,162 @@ impl Outer for Box<u256> {}",
         false,
     );
 }
+
+#[test]
+fn provider_block_shadow() {
+    pending_extent(
+        "pub mod sub { pub const N: usize = 2 }
+const fn length() -> usize {
+    use generated::sub
+    use sub::N
+    N
+}
+impl Mark for [u8; length()] {}",
+        "pub mod sub { pub const N: usize = 1 }",
+    );
+}
+
+fn settled_extent(items: &str, output: &str) {
+    let errors = generation_query(items, output, "Mark", "[u8; 1]");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_callable_shape() {
+    for (trait_name, method, mutable) in [("Fn", "call", ""), ("FnMut", "call_mut", "mut ")] {
+        for (args, params) in [("(u256,)", ", _ b: u256"), ("()", "")] {
+            settled_extent(
+                &format!(
+                    "impl core::functional::{trait_name}<(bool,)> for Target {{
+    type Out = usize
+    const fn {method}({mutable}self, _ b: bool) -> usize {{ 1 }}
+}}
+impl generated::{trait_name}<{args}> for Target {{
+    type Out = usize
+    const fn {method}({mutable}self{params}) -> usize {{ 2 }}
+}}
+const fn length() -> usize {{
+    let {mutable}f = Target {{}}
+    f(true)
+}}
+impl Mark for [u8; length()] {{}}"
+                ),
+                &format!("pub use core::functional::{trait_name}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn provider_hidden_override() {
+    settled_extent(
+        &format!(
+            "{FIRST_READ}
+impl generated::Second for Target {{
+ const fn read(self) -> usize {{ 2 }}
+ const X: usize = 1
+}}"
+        ),
+        "pub trait Second { const fn read(self) -> usize
+ const X: usize }",
+    );
+}
+
+#[test]
+fn provider_unrelated_associated_items() {
+    for items in [
+        "pub trait First { const N: usize }
+impl First for Target { const N: usize = 1 }
+impl Mark for [u8; Target::N] {}",
+        "pub trait First { type Out }
+impl First for Target { type Out = u8 }
+impl Mark for [Target::Out; 1] {}",
+    ] {
+        settled_extent(
+            &format!(
+                "{items}
+impl generated::Other for Target {{ const X: usize = 1 }}"
+            ),
+            "pub trait Other { const X: usize }",
+        );
+    }
+}
+
+#[test]
+fn provider_required_members() {
+    for (required, decl, member) in [
+        ("const fn read(self) -> usize", "", ""),
+        ("type Out", "", ""),
+        ("const N: usize", "", ""),
+        (
+            "const fn read(self) -> usize",
+            "const fn read(self) -> bool",
+            "const fn read(self) -> bool { true }",
+        ),
+    ] {
+        let errors = generation_query(
+            &format!(
+                "pub trait Known {{ {required} }}
+impl generated::Other for Target {{ {member} }}"
+            ),
+            &format!("pub trait Other {{ {decl} }}"),
+            "Known",
+            "Target",
+        );
+        assert!(errors.is_empty(), "{errors}");
+    }
+}
+
+#[test]
+fn provider_inherent_constant_bounds() {
+    for predicates in [
+        "U: Missing, T: Bind<Out = U>",
+        "T: Bind<Out = U>, U: Missing",
+    ] {
+        settled_extent(
+            &format!(
+                "pub trait Missing {{}}
+pub struct W<T> {{ x:T }}
+impl<T,U> W<T> where {predicates} {{ pub const N: usize = 2 }}
+pub trait Bind {{ type Out }}
+impl Bind for Target {{ type Out = bool }}
+pub trait First {{ const N: usize }}
+impl First for W<Target> {{ const N: usize = 1 }}
+impl Mark for [u8; W<Target>::N] {{}}"
+            ),
+            "pub struct Ready {}",
+        );
+    }
+}
+
+#[test]
+fn provider_trait_argument_witness() {
+    check_witness(
+        "pub trait Through<T> {}
+impl Through<Holder<DepYes>::Out> for u256 {}
+impl<T: Through<bool>> Outer for (T,) {}",
+        "",
+        "(u256,)",
+    );
+}
+
+const EXTENT_IMPL: &str = "pub trait Through { const N: usize }
+impl<T: Mark> Through for Holder<T> { const N: usize = 1 }";
+
+#[test]
+fn provider_subject_extent_witness() {
+    check_witness(
+        &format!("{EXTENT_IMPL}\nimpl Outer for [u8; 1] {{}}"),
+        "",
+        "[u8; Holder<DepYes>::N]",
+    );
+}
+
+#[test]
+fn provider_header_extent_witness() {
+    check_witness(
+        &format!("{EXTENT_IMPL}\nimpl Outer for [u8; Holder<DepYes>::N] {{}}"),
+        "",
+        "[u8; 1]",
+    );
+}

@@ -2462,11 +2462,22 @@ impl<'db> TyChecker<'db> {
             callee_prop.ty
         };
         let canonical = Canonicalized::new(self.db, callee_ty);
+        let mut args_typed = false;
         let candidate = match select_callable_value_method(
             self.db,
             &canonical,
             self.env.scope(),
             self.env.assumptions(),
+            |method| {
+                self.pending_override_fits(
+                    method,
+                    callee,
+                    args,
+                    callee_span.clone(),
+                    None,
+                    &mut args_typed,
+                )
+            },
         ) {
             Ok(candidate) => candidate,
             Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
@@ -2477,7 +2488,7 @@ impl<'db> TyChecker<'db> {
                     &canonical,
                     ambiguous,
                     args,
-                    false,
+                    args_typed,
                     callee_span,
                 );
             }
@@ -2532,7 +2543,7 @@ impl<'db> TyChecker<'db> {
             args,
             call_span.clone().args(),
             Some((callee, callee_prop)),
-            false,
+            args_typed,
         );
         callable.process_constraints(self, expr, call_span.callee().into());
         self.check_callable_effects(expr, &mut callable);
@@ -2555,6 +2566,7 @@ impl<'db> TyChecker<'db> {
                     &Canonicalized::new(self.db, field_ty),
                     self.env.scope(),
                     self.env.assumptions(),
+                    |_| true,
                 ),
                 Err(MethodSelectionError::NotFound | MethodSelectionError::ReceiverTypeMustBeKnown)
             )
@@ -4677,6 +4689,80 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    fn pending_override_fits(
+        &mut self,
+        method: Func<'db>,
+        receiver: ExprId,
+        args: &[HirCallArg<'db>],
+        method_span: DynLazySpan<'db>,
+        method_context: Option<(crate::hir_def::GenericArgListId<'db>, TyId<'db>)>,
+        args_typed: &mut bool,
+    ) -> bool {
+        let def = CallableDef::Func(method);
+        if def.spread(self.db).is_none() && method.arg_tys(self.db).len() != args.len() + 1 {
+            return false;
+        }
+        // Type context-independent arguments once, before a
+        // candidate can constrain them. Leave contextual forms
+        // for the normal argument checker.
+        if !*args_typed {
+            for arg in args {
+                if !matches!(
+                    self.env.expr_data(arg.expr),
+                    Partial::Present(Expr::Path(_) | Expr::Lit(_) | Expr::Closure { .. })
+                ) {
+                    self.check_expr_unknown(arg.expr);
+                }
+            }
+            *args_typed = true;
+        }
+        let snapshot = self.snapshot_state();
+        let fits = (|| {
+            let db = self.db;
+            let func_ty = self
+                .table
+                .instantiate_to_term(TyId::func(db, CallableDef::Func(method)));
+            let Ok(mut callable) = Callable::new(db, func_ty, method_span, None) else {
+                return false;
+            };
+            if let Some((generic_args, _)) = method_context
+                && let Err(error) = super::unify_explicit_call_generic_args(
+                    &mut callable,
+                    self,
+                    generic_args,
+                    super::CallGenericArgPhase::Probe,
+                    |tc, _, given, current| tc.probe_method_types(given, *current),
+                )
+            {
+                return matches!(error, super::CallGenericArgUnifyError::InvalidArgument(error) if matches!(error.cause, InvalidCause::PendingDependency(..)));
+            }
+            let params = match callable.params_resolving(db, |ty| self.normalize_ty(ty)) {
+                Ok(params) if params.len() == args.len() + 1 => params,
+                Err(unresolved) if unresolved.prefix.len() <= args.len() + 1 => unresolved.prefix,
+                _ => return false,
+            };
+            for (arg, param) in std::iter::once(receiver)
+                .chain(args.iter().map(|arg| arg.expr))
+                .zip(params)
+            {
+                let param = self.normalize_ty(param.shape.erased_ty(db));
+                let Some(given) = self.override_argument_ty(&callable, arg, param) else {
+                    continue;
+                };
+                if !self.probe_method_types(given, param) {
+                    return false;
+                }
+            }
+            let Some((_, expected)) = method_context else {
+                return true;
+            };
+            let ret = self.normalize_ty(callable.ret_ty(db));
+            self.probe_method_types(expected, ret)
+        })();
+        self.rollback_state(snapshot);
+        fits
+    }
+
     fn check_method_call(
         &mut self,
         expr: ExprId,
@@ -4949,65 +5035,14 @@ impl<'db> TyChecker<'db> {
                     method_assumptions,
                     TraitFilter::Any,
                     |method| {
-                        let params = method.arg_tys(self.db);
-                        if params.len() != args.len() + 1 {
-                            return false;
-                        }
-                        // Type context-independent arguments once, before a
-                        // candidate can constrain them. Leave contextual forms
-                        // for the normal argument checker.
-                        if !args_typed {
-                            for arg in args {
-                                if !matches!(
-                                    self.env.expr_data(arg.expr),
-                                    Partial::Present(
-                                        Expr::Path(_) | Expr::Lit(_) | Expr::Closure { .. }
-                                    )
-                                ) {
-                                    self.check_expr_unknown(arg.expr);
-                                }
-                            }
-                            args_typed = true;
-                        }
-                        let snapshot = self.snapshot_state();
-                        let fits = (|| {
-                            let db = self.db;
-                            let func_ty = self
-                                .table
-                                .instantiate_to_term(TyId::func(db, CallableDef::Func(method)));
-                            let Ok(mut callable) =
-                                Callable::new(db, func_ty, method_span.clone(), None)
-                            else {
-                                return false;
-                            };
-                            if let Err(error) = super::unify_explicit_call_generic_args(
-                                &mut callable,
-                                self,
-                                *generic_args,
-                                super::CallGenericArgPhase::Probe,
-                                |tc, _, given, current| tc.probe_method_types(given, *current),
-                            ) {
-                                return matches!(error, super::CallGenericArgUnifyError::InvalidArgument(error) if matches!(error.cause, InvalidCause::PendingDependency(..)));
-                            }
-                            for (arg, param) in std::iter::once(*receiver)
-                                .chain(args.iter().map(|arg| arg.expr))
-                                .zip(params)
-                            {
-                                let param = self
-                                    .normalize_ty(param.instantiate(db, callable.generic_args()));
-                                let Some(given) = self.override_argument_ty(&callable, arg, param)
-                                else {
-                                    continue;
-                                };
-                                if !self.probe_method_types(given, param) {
-                                    return false;
-                                }
-                            }
-                            let ret = self.normalize_ty(callable.ret_ty(db));
-                            self.probe_method_types(expected, ret)
-                        })();
-                        self.rollback_state(snapshot);
-                        fits
+                        self.pending_override_fits(
+                            method,
+                            *receiver,
+                            args,
+                            method_span.clone(),
+                            Some((*generic_args, expected)),
+                            &mut args_typed,
+                        )
                     },
                 )
             };
@@ -7508,6 +7543,14 @@ fn resolve_ident_expr<'db>(
         let Ok(res) = bucket.pick_any(&[NameDomain::VALUE, NameDomain::TYPE]) else {
             return ResolvedPathInBody::Invalid;
         };
+        // Block lookup can succeed through an import whose prefix
+        // currently resolves to a shadowed outer item.
+        if res.derivation.use_stmt().is_some()
+            && let Some(module) =
+                crate::core::meta_pending::pending_name(db, scope, ident, NameDomain::VALUE)
+        {
+            return ResolvedPathInBody::PendingDependency(module);
+        }
         let Ok(reso) =
             resolve_name_res_with_minter(db, res, path, scope, env.assumptions(), lowering_cx)
         else {

@@ -4769,6 +4769,12 @@ fn normalize_impl_self_ty<'db>(
     }
 }
 
+struct LoweredImplHeader<'db> {
+    raw_self: TyId<'db>,
+    inst: TraitInstId<'db>,
+    assumptions: PredicateListId<'db>,
+}
+
 impl<'db> ImplTrait<'db> {
     /// Semantic self type of this impl-trait block.
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
@@ -4873,35 +4879,38 @@ impl<'db> ImplTrait<'db> {
         self.trait_inst_result_in_mode(db, true)
     }
 
-    /// The input to candidate header normalization, also used to replay
-    /// its proof once the solver has selected this impl.
-    pub(crate) fn candidate_self_input(
+    /// Replay only selected headers, using the same defaults and
+    /// assumptions as candidate lowering, before reducing their arguments.
+    pub(crate) fn candidate_header_inputs(
         self,
         db: &'db dyn HirAnalysisDb,
-    ) -> Option<(TyId<'db>, PredicateListId<'db>)> {
-        let hir_ty = self.type_ref(db).to_opt()?;
-        let assumptions = collect_candidate_constraints(db, self.into()).instantiate_identity();
-        Some((
-            lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions),
-            assumptions,
-        ))
+    ) -> Option<(Vec<TyId<'db>>, PredicateListId<'db>)> {
+        let header = self.lower_impl_header(db, true).ok()?;
+        let mut args = header.inst.args(db).clone();
+        args[0] = header.raw_self;
+        Some((args, header.assumptions))
     }
 
-    fn trait_inst_result_in_mode(
+    fn lower_impl_header(
         self,
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
-    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        let (ty, assumptions) = if defer_const_bodies {
-            let (ty, assumptions) = self
-                .candidate_self_input(db)
+    ) -> Result<LoweredImplHeader<'db>, TraitRefLowerError<'db>> {
+        let (raw_self, ty, assumptions) = if defer_const_bodies {
+            let hir_ty = self
+                .type_ref(db)
+                .to_opt()
                 .ok_or(TraitRefLowerError::Ignored)?;
+            let assumptions = collect_candidate_constraints(db, self.into()).instantiate_identity();
+            let raw = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
             (
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions),
+                raw,
+                normalize_impl_self_ty(db, raw, self.scope(), assumptions),
                 assumptions,
             )
         } else {
-            (self.ty(db), constraints_for(db, self.into()))
+            let ty = self.ty(db);
+            (ty, ty, constraints_for(db, self.into()))
         };
 
         // Preserve the existing "parse error / invalid type -> early return
@@ -4923,6 +4932,24 @@ impl<'db> ImplTrait<'db> {
         } else {
             lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
         };
+        Ok(LoweredImplHeader {
+            raw_self,
+            inst: trait_inst,
+            assumptions,
+        })
+    }
+
+    fn trait_inst_result_in_mode(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        defer_const_bodies: bool,
+    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+        let LoweredImplHeader {
+            inst: trait_inst,
+            assumptions,
+            ..
+        } = self.lower_impl_header(db, defer_const_bodies)?;
+        let ty = trait_inst.self_ty(db);
         let trait_inst = if trait_inst
             .args(db)
             .get(1..)

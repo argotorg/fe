@@ -1602,8 +1602,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         if sem_const_dependency(self.db, value).is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));
-            let value = self.force_term(term, ConstDemandKind::Value, origin)?;
-            return Ok(CtfeValue::concrete(self.db, value));
+            let value_id = self.force_term(term, ConstDemandKind::Value, origin)?;
+            if self.config.profile.allows_reflection()
+                && let SemConstValue::Description(input) = value.value(self.db)
+                && let Some(proof) =
+                    crate::analysis::ty::const_ty::const_selection_proof(self.db, *input)
+            {
+                self.record_impl_proof(proof, origin)?;
+            }
+            return Ok(CtfeValue::concrete(self.db, value_id));
         }
         let value =
             VerifiedConstValueId::from_complete_execution(self.db, value).map_err(|message| {
@@ -6243,16 +6250,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 continue;
             }
             self.bump(origin)?;
-            if let Some((ty, assumptions)) = witness.candidate_self_input(self.db)
-                && ty.has_projection(self.db)
-            {
-                let (_, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
-                    self.db,
-                    ty,
-                    witness.scope(),
-                    assumptions,
-                );
-                work.extend(proof.witnesses);
+            if let Some((args, assumptions)) = witness.candidate_header_inputs(self.db) {
+                for ty in args {
+                    let (_, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
+                        self.db,
+                        ty,
+                        witness.scope(),
+                        assumptions,
+                    );
+                    work.extend(proof.witnesses);
+                }
             }
             let ingot = witness.top_mod(self.db).ingot(self.db);
             if !self.impl_ingots.contains(&ingot) {

@@ -52,9 +52,9 @@ use crate::analysis::{
             lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
         },
         trait_resolution::{
-            GoalSatisfiability, PendingReason, PredicateListId, Selection, TraitSolveCx,
+            PendingReason, PredicateListId, Selection, TraitSolveCx,
             assoc_type_implied_supertrait_bounds, constraint::collect_constraints,
-            explicit_trait_ref_arg_count, is_goal_satisfiable,
+            explicit_trait_ref_arg_count,
         },
         ty_def::{
             ArgumentFailureOrigin, AssocTy, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags,
@@ -3153,15 +3153,13 @@ fn select_inherent_const_candidate<'db>(
             let constraints = collect_constraints(db, impl_.into())
                 .instantiate(db, &fresh_args)
                 .fold_with(db, &mut table);
-            let satisfied = constraints.list(db).iter().all(|&constraint| {
-                matches!(
-                    is_goal_satisfiable(db, solve_cx, constraint),
-                    GoalSatisfiability::Satisfied(_)
-                        | GoalSatisfiability::PendingDependency(_)
-                        | GoalSatisfiability::ContainsInvalid
-                )
-            });
-            if satisfied {
+            if let Some(bounds) = crate::analysis::ty::trait_def::probe_impl_bounds(
+                db,
+                solve_cx,
+                &mut table,
+                constraints,
+            ) && !bounds.needs_confirmation
+            {
                 return Ok(Some(impl_));
             }
         }
@@ -3472,9 +3470,15 @@ fn select_assoc_const_candidate<'db>(
     receiver.with_materialized(db, |cx| {
         let receiver_ty = cx.query();
         for view in search_views.into_iter().flatten() {
-            if pending_associated_item(db, view, receiver.canonical(), scope, assumptions) {
-                pending.push((None, PendingReason::PendingTraitPath));
-            }
+            pending_associated_items(
+                db,
+                view,
+                receiver.canonical(),
+                scope,
+                assumptions,
+                |def| def.const_(db, name).is_some(),
+                &mut pending,
+            );
             for candidate in associated_item_impls(
                 db,
                 view,
@@ -3533,22 +3537,34 @@ fn select_assoc_const_candidate<'db>(
     }
 }
 
-/// An unresolved trait has no definition for visibility filtering yet.
-/// Even an empty impl can inherit a type or constant from that trait.
-fn pending_associated_item<'db>(
+/// A pending path may re-export any compatible visible trait, including
+/// one providing a default. Keep a hidden possibility for sole-provider
+/// lookup and projections, which do not require an import.
+fn pending_associated_items<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
     receiver: crate::analysis::ty::canonical::Canonical<TyId<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> bool {
-    view.stage(db) == common::ingot::Stage::InterfaceInput
-        && crate::analysis::ty::trait_def::ingot_trait_env(db, view)
-            .pending_trait_impls
-            .iter()
-            .any(|&item| {
-                pending_impl_may_apply(db, receiver, scope, assumptions, item.ty(db), item.into())
-            })
+    declares: impl Fn(Trait<'db>) -> bool,
+    pending: &mut Vec<(Option<Trait<'db>>, PendingReason)>,
+) {
+    if view.stage(db) != common::ingot::Stage::InterfaceInput {
+        return;
+    }
+    for &item in &crate::analysis::ty::trait_def::ingot_trait_env(db, view).pending_trait_impls {
+        if pending_impl_may_apply(db, receiver, scope, assumptions, item.ty(db), item.into()) {
+            let visible =
+                traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db))
+                    .into_iter()
+                    .find(|&def| {
+                        declares(def)
+                            && crate::analysis::ty::trait_lower::pending_impl_args(db, item, def)
+                                .is_some()
+                    });
+            pending.push((visible, PendingReason::PendingTraitPath));
+        }
+    }
 }
 
 /// The candidates a `Type::Item` path in `scope` chooses among (see
@@ -3583,7 +3599,7 @@ fn visible_trait_candidates<'db, T>(
     }
     if let Some(reason) = pending
         .into_iter()
-        .filter(|(def, _)| !has_visible || def.is_none_or(|def| available.contains(&def)))
+        .filter(|(def, _)| !has_visible || def.is_some_and(|def| available.contains(&def)))
         .map(|(_, reason)| reason)
         .max()
     {
@@ -3800,9 +3816,15 @@ fn find_associated_type_in_mode<'db>(
         // traits on external types and external traits on local types are both visible.
         if search_impls {
             for view in search_views.into_iter().flatten() {
-                if pending_associated_item(db, view, canonical_ty, scope, assumptions) {
-                    pending.push((None, PendingReason::PendingTraitPath));
-                }
+                pending_associated_items(
+                    db,
+                    view,
+                    canonical_ty,
+                    scope,
+                    assumptions,
+                    |def| def.assoc_ty(db, name).is_some(),
+                    &mut pending,
+                );
                 for impl_ in associated_item_impls(
                     db,
                     view,

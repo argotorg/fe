@@ -1996,6 +1996,48 @@ pub(super) fn evaluate_const_ty_in_context<'db>(
     expected_ty: Option<TyId<'db>>,
     caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    let (value, origin, _) = evaluate_with_selection(db, const_ty, expected_ty, caller);
+    (value, origin)
+}
+
+// Keep the use that selected the value separate from value identity. Equal
+// integers can have different proofs. Only reflection asks for the trace.
+type ConstEvaluation<'db> = (
+    ConstTyId<'db>,
+    ArgumentFailureOrigin,
+    Option<AssocConstUse<'db>>,
+);
+
+pub(crate) fn const_selection_proof<'db>(
+    db: &'db dyn HirAnalysisDb,
+    term: ConstTyId<'db>,
+) -> Option<&'db super::trait_resolution::ProofEvidence<'db>> {
+    if !matches!(
+        term.data(db),
+        ConstTyData::UnEvaluated { .. } | ConstTyData::Abstract(..)
+    ) {
+        return None;
+    }
+    let (value, _, selected) = evaluate_with_selection(db, term, None, None);
+    let selected = selected?;
+    if value.ty(db).has_invalid(db) {
+        return None;
+    }
+    let (answer, proof) =
+        super::trait_resolution::reflected_goal(db, selected.solve_cx(db), selected.inst());
+    matches!(
+        answer,
+        super::trait_resolution::GoalSatisfiability::Satisfied(_)
+    )
+    .then_some(proof)
+}
+
+fn evaluate_with_selection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    caller: Option<CallerContext<'db>>,
+) -> ConstEvaluation<'db> {
     let caller_policy = match const_ty.data(db) {
         ConstTyData::UnEvaluated { policy, .. } => Some(*policy),
         _ => None,
@@ -2028,9 +2070,10 @@ pub(super) fn evaluate_const_ty_in_context<'db>(
         }
         _ => (const_ty, expected_ty),
     };
-    let (evaluated, origin) = evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, caller);
+    let (evaluated, origin, selected) =
+        evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, caller);
     if evaluated == key_const_ty {
-        (const_ty, origin)
+        (const_ty, origin, selected)
     } else if let Some(policy) = caller_policy
         && let ConstTyData::UnEvaluated {
             body,
@@ -2053,9 +2096,9 @@ pub(super) fn evaluate_const_ty_in_context<'db>(
                 policy,
             },
         );
-        (restored, origin)
+        (restored, origin, selected)
     } else {
-        (evaluated, origin)
+        (evaluated, origin, selected)
     }
 }
 
@@ -2069,10 +2112,18 @@ fn evaluate_const_ty_tracked<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
     caller: Option<CallerContext<'db>>,
-) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+) -> ConstEvaluation<'db> {
     let mut origin = ArgumentFailureOrigin::Application;
-    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, caller, &mut origin);
-    (evaluated, origin)
+    let mut selected = None;
+    let evaluated = evaluate_const_ty_impl(
+        db,
+        const_ty,
+        expected_ty,
+        caller,
+        &mut origin,
+        &mut selected,
+    );
+    (evaluated, origin, selected)
 }
 
 fn evaluate_const_ty_impl<'db>(
@@ -2081,6 +2132,7 @@ fn evaluate_const_ty_impl<'db>(
     expected_ty: Option<TyId<'db>>,
     caller: Option<CallerContext<'db>>,
     origin: &mut ArgumentFailureOrigin,
+    selected: &mut Option<AssocConstUse<'db>>,
 ) -> ConstTyId<'db> {
     let evaluate = |value, expected, origin: &mut _| {
         let (value, source) = evaluate_const_ty_in_context(db, value, expected, caller);
@@ -2160,6 +2212,7 @@ fn evaluate_const_ty_impl<'db>(
         && let ConstExpr::TraitConst(assoc) = expr.data(db)
     {
         if let Some(resolved) = const_ty_from_assoc_const_use(db, *assoc) {
+            *selected = Some(*assoc);
             let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin);
             if evaluated.ty(db).has_invalid(db) {
                 return evaluated;
@@ -2288,21 +2341,11 @@ fn evaluate_const_ty_impl<'db>(
                     let inst = capture.specialize(db, inst);
                     let assumptions = capture.specialize_assumptions(db, assumptions);
 
-                    let mk_abstract = |expected_ty: TyId<'db>| {
-                        let expr = ConstExprId::new(
-                            db,
-                            ConstExpr::TraitConst(AssocConstUse::new(
-                                use_scope,
-                                assumptions,
-                                inst,
-                                name,
-                            )),
-                        );
-                        ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
-                    };
-
-                    let solve_cx = TraitSolveCx::new(db, use_scope).with_assumptions(assumptions);
-                    if let Some(const_ty) = const_ty_from_trait_const(db, solve_cx, inst, name) {
+                    let assoc = AssocConstUse::new(use_scope, assumptions, inst, name);
+                    let mk_abstract =
+                        |expected| abstract_const_ty_from_assoc_const_use(db, assoc, expected);
+                    if let Some(const_ty) = const_ty_from_assoc_const_use(db, assoc) {
+                        *selected = Some(assoc);
                         let evaluated = evaluate(const_ty, expected_ty, origin);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
@@ -2809,8 +2852,8 @@ fn evaluate_const_ty_cycle_initial<'db>(
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
     _caller: Option<CallerContext<'db>>,
-) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    (const_ty, ArgumentFailureOrigin::Application)
+) -> ConstEvaluation<'db> {
+    (const_ty, ArgumentFailureOrigin::Application, None)
 }
 
 fn non_cycle_const_failure<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
@@ -2830,12 +2873,12 @@ fn non_cycle_const_failure<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<
 fn evaluate_const_ty_cycle_fn<'db>(
     db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &(ConstTyId<'db>, ArgumentFailureOrigin),
-    value: (ConstTyId<'db>, ArgumentFailureOrigin),
+    last: &ConstEvaluation<'db>,
+    value: ConstEvaluation<'db>,
     _const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
     _caller: Option<CallerContext<'db>>,
-) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+) -> ConstEvaluation<'db> {
     if last.0.ty(db).has_pending(db)
         || (!value.0.ty(db).has_pending(db)
             && cycle.iteration() >= 8

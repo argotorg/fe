@@ -20,7 +20,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 struct CheckCx<'db> {
     use_memo: FxHashMap<Use<'db>, Option<Mod<'db>>>,
     use_visited: FxHashSet<Use<'db>>,
-    use_depth: usize,
 }
 
 fn mod_display_name(db: &dyn HirAnalysisDb, m: Mod<'_>) -> String {
@@ -80,21 +79,17 @@ fn use_crosses_pending_mod<'db>(
     if let Some(&cached) = cx.use_memo.get(&use_item) {
         return cached;
     }
+    let is_top = cx.use_visited.is_empty();
     if !cx.use_visited.insert(use_item) {
         return None;
     }
-    let is_top = cx.use_depth == 0;
-    cx.use_depth += 1;
     let result = use_crosses_pending_mod_uncached(db, use_item, cx);
-    cx.use_depth -= 1;
+    // A settled prefix can shadow a pending glob inspected on the way.
+    // Its negative answer says nothing about those nested imports.
+    if is_top || result.is_some() {
+        cx.use_memo.insert(use_item, result);
+    }
     if is_top {
-        if let Some(m) = result {
-            cx.use_memo.insert(use_item, Some(m));
-        } else {
-            for visited in cx.use_visited.drain() {
-                cx.use_memo.insert(visited, None);
-            }
-        }
         cx.use_visited.clear();
     }
     result
@@ -132,6 +127,13 @@ fn use_crosses_pending_mod_uncached<'db>(
         let Some(prefix) = cur else {
             continue;
         };
+        // A block import can shadow a resolved outer prefix. Keep the
+        // current traversal so mutually dependent imports terminate.
+        if idx == 0
+            && let Some(m) = lexical_pending_import(db, scope, *ident, NameDomain::TYPE, true, cx)
+        {
+            return Some(m);
+        }
         if let Some(NameResKind::Scope(mod_scope)) = resolve_type_path_definition(db, prefix, scope)
         {
             if let ScopeId::Item(ItemKind::Mod(m)) = mod_scope
@@ -145,8 +147,7 @@ fn use_crosses_pending_mod_uncached<'db>(
                 return Some(m);
             }
         } else if idx == 0 {
-            // Stay in the current traversal so cyclic imports terminate.
-            return lexical_pending_import(db, scope, *ident, NameDomain::TYPE, true, cx);
+            return None;
         }
     }
     None
