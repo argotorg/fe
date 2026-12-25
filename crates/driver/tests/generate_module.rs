@@ -7984,3 +7984,30 @@ fn reflection_computed_field_support() {
     check_witness(&extra, "", "core::reflect::field_type(Container, 1)");
     check_witness(&extra, "let _ = core::reflect::size_of(Container)", "u8");
 }
+
+#[test]
+fn reflection_alias_declaration_support() {
+    let extra = "type Identity<T: Mark> = T
+const V: Identity<DepYes> = DepYes {}
+const fn type_of<T>(_: T) -> Type { T }
+impl Outer for DepYes {}";
+    let binding = "let n: Identity<DepYes> = DepYes {}";
+    check_witness(extra, binding, "type_of(n)");
+    check_witness(extra, "", "type_of(V)");
+    check_witness_dependency(extra, &format!("if false {{ {binding} }}"), "DepYes", false);
+}
+
+#[test]
+fn reflection_const_default_support() {
+    let extra = format!(
+        "{EXTENT_IMPL}
+const fn f<const N: usize = {{ Holder<DepYes>::N }}>() -> usize {{ N }}
+pub struct Sized<const N: usize = {{ Holder<DepYes>::N }}> {{}}
+impl Outer for Sized<1> {{}}
+impl Outer for [u8; 1] {{}}"
+    );
+    check_witness(&extra, "", "[u8; f()]");
+    check_witness_dependency(&extra, "", "[u8; f<1>()]", false);
+    check_witness(&extra, "", "Sized");
+    check_witness_dependency(&extra, "", "Sized<1>", false);
+}

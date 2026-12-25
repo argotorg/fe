@@ -1397,6 +1397,40 @@ fn instantiate_const_default<'db>(
         capture,
         application.const_policy(),
     );
+    if let Some(cx) = application.lowering_cx()
+        && cx.records_support()
+    {
+        use crate::analysis::probe::{Demand, Lowered, Witnessed};
+        let assumptions = default_assumptions(db, owner);
+        // The capture and expected value already contain the supplied prefix.
+        // Only the declaration's support and assumptions still need substitution.
+        // Assumptions may mention later parameters. Keep those at identity.
+        let full = ParamDomainId::full(db, subst.domain().schema(db));
+        let prefix = subst.clone().with_leading_formals(db);
+        let subst = &CompleteSubst::with_prefix(db, full, prefix.values());
+        if let GenericParam::Const(param) = owner.param_view(db, index.0).param
+            && let Some(hir) = param.ty.to_opt()
+        {
+            let (_, support) =
+                super::ty_lower::lower_const_body_type(db, hir, owner.scope(), assumptions);
+            let support = Binder::bind(owner, support.clone())
+                .instantiate_subst(db, subst)
+                .expect("valid const parameter type support");
+            cx.support.borrow_mut().append(support);
+        }
+        let assumptions = Binder::bind(owner, assumptions)
+            .instantiate_subst(db, subst)
+            .expect("valid const default assumptions");
+        let env = crate::analysis::semantic::ImplEnv::new(db, owner.scope(), assumptions, vec![]);
+        cx.support.borrow_mut().append(
+            Lowered::new(
+                Witnessed::new((), Default::default()),
+                vec![Demand::Force(value, expected)],
+            )
+            .seal(env)
+            .1,
+        );
+    }
     TyId::const_ty(db, value)
 }
 

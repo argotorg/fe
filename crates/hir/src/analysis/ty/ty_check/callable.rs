@@ -284,7 +284,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     let db = tc.db;
     let lowering_cx = match phase {
         CallGenericArgPhase::Probe => LoweringContext::new(),
-        CallGenericArgPhase::Check(_) => tc.operand_lowering_context().recording_resolutions(),
+        CallGenericArgPhase::Check(_) => tc.operand_lowering_context(),
     };
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
@@ -368,16 +368,6 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                     }
                     _ => {}
                 }
-            }
-        }
-        for (_, resolution) in lowering_cx.into_resolutions() {
-            if let crate::analysis::name_resolution::PathRes::TyAlias(alias, _, Some(args)) =
-                resolution
-                && let Some((_, forms, bounds)) =
-                    super::instantiate_constructed_alias(db, &alias, None, &args)
-            {
-                residual.extend(bounds.list(db).iter().copied().map(Demand::Prove));
-                residual.extend(forms.into_iter().map(Demand::Normalize));
             }
         }
         let env = crate::analysis::semantic::ImplEnv::new(

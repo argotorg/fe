@@ -241,8 +241,30 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn record_const_resolution(
         &self,
         db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
         resolution: &PathRes<'db>,
     ) {
+        if self.records_support()
+            && let PathRes::TyAlias(alias, _, Some(args)) = resolution
+            && let Some((_, forms, bounds)) =
+                super::ty_check::instantiate_constructed_alias(db, alias, None, args)
+        {
+            use crate::analysis::probe::{Demand, Lowered, Witnessed};
+            let residual = bounds
+                .list(db)
+                .iter()
+                .copied()
+                .map(Demand::Prove)
+                .chain(forms.into_iter().map(Demand::Normalize))
+                .collect();
+            let env = crate::analysis::semantic::ImplEnv::new(db, scope, assumptions, vec![]);
+            self.support.borrow_mut().append(
+                Lowered::new(Witnessed::new((), Default::default()), residual)
+                    .seal(env)
+                    .1,
+            );
+        }
         self.record_const_dependencies(|out| {
             if let PathRes::TyAlias(_, _, Some(args)) = resolution {
                 out.extend(args.iter().copied());
