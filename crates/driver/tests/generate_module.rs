@@ -8159,3 +8159,34 @@ pub enum Choice {{ Plain, Data {{ computed: {computed} }} }}"
         check_witness_dependency(&extra, &format!("if false {{ {setup} }}"), "u8", false);
     }
 }
+
+#[test]
+fn reflection_omitted_alias_default_support() {
+    let extra = "type Identity<T: Mark> = T
+impl Outer for DepYes {}
+impl Outer for u8 {}
+const fn f<T = Identity<DepYes>>() -> Type { T }";
+    check_witness(extra, "", "f()");
+    check_witness_dependency(extra, "", "f<u8>()", false);
+}
+
+#[test]
+fn reflection_nested_alias_rhs_support() {
+    let extra = "type Identity<T: Mark> = T
+type Chosen = Identity<DepYes>";
+    let binding = "let n: Chosen = DepYes {}";
+    check_witness(extra, binding, "bool");
+    check_witness_dependency(extra, &format!("if false {{ {binding} }}"), "bool", false);
+}
+
+#[test]
+fn reflection_nominal_argument_support() {
+    let extra = "struct Wrap<T: Mark> { x: T }
+const fn give<T>() -> Type { bool }
+const fn omitted<T = Wrap<DepYes>>() -> Type { bool }";
+    check_witness(extra, "", "give<Wrap<DepYes>>()");
+    check_witness(extra, "", "give<Holder<Wrap<DepYes>>>()");
+    check_witness(extra, "", "omitted()");
+    check_witness_dependency(extra, "", "omitted<u8>()", false);
+    check_witness(extra, "let _: Wrap<DepYes> = Wrap { x: DepYes {} }", "bool");
+}

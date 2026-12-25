@@ -246,25 +246,56 @@ impl<'db> LoweringContext<'db> {
         assumptions: PredicateListId<'db>,
         resolution: &PathRes<'db>,
     ) {
-        if self.records_support()
-            && let PathRes::TyAlias(alias, _, Some(args)) = resolution
-            && let Some((_, forms, bounds)) =
-                super::ty_check::instantiate_constructed_alias(db, alias, None, args)
-        {
+        if self.records_support() {
             use crate::analysis::probe::{Demand, Lowered, Witnessed};
-            let residual = bounds
-                .list(db)
-                .iter()
-                .copied()
-                .map(Demand::Prove)
-                .chain(forms.into_iter().map(Demand::Normalize))
-                .collect();
-            let env = crate::analysis::semantic::ImplEnv::new(db, scope, assumptions, vec![]);
-            self.support.borrow_mut().append(
-                Lowered::new(Witnessed::new((), Default::default()), residual)
-                    .seal(env)
-                    .1,
-            );
+            let mut residual = Vec::new();
+            let bounds = match resolution {
+                PathRes::TyAlias(alias, ty, args) if !ty.has_invalid(db) => {
+                    let args = args.as_deref().unwrap_or_default();
+                    if args.len() == alias.param_set.explicit_param_count(db)
+                        && let Some((_, forms, bounds)) =
+                            super::ty_check::instantiate_constructed_alias(db, alias, None, args)
+                    {
+                        let owner = alias.alias.into();
+                        let rhs = super::ty_lower::declaration_support(
+                            db,
+                            owner,
+                            alias.alias.type_ref(db).to_opt(),
+                            collect_constraints(db, owner).instantiate_identity(),
+                            args,
+                        );
+                        self.support.borrow_mut().append(rhs);
+                        residual.extend(forms.into_iter().map(Demand::Normalize));
+                        Some(bounds)
+                    } else {
+                        None
+                    }
+                }
+                PathRes::Ty(ty) if !ty.has_invalid(db) => {
+                    residual.extend(
+                        super::trait_resolution::application_constraints(db, *ty)
+                            .iter()
+                            .copied()
+                            .map(Demand::Prove),
+                    );
+                    None
+                }
+                PathRes::Trait(inst) => Some(
+                    collect_constraints(db, inst.def(db).into()).instantiate(db, inst.args(db)),
+                ),
+                _ => None,
+            };
+            if let Some(bounds) = bounds {
+                residual.extend(bounds.list(db).iter().copied().map(Demand::Prove));
+            }
+            if !residual.is_empty() {
+                let env = crate::analysis::semantic::ImplEnv::new(db, scope, assumptions, vec![]);
+                self.support.borrow_mut().append(
+                    Lowered::new(Witnessed::new((), Default::default()), residual)
+                        .seal(env)
+                        .1,
+                );
+            }
         }
         self.record_const_dependencies(|out| {
             if let PathRes::TyAlias(_, _, Some(args)) = resolution {

@@ -716,6 +716,30 @@ fn default_arg<'db>(
             }),
         }
     })?;
+    // Replay the written type only for an omitted slot. Expansion can
+    // erase obligations even when the substituted result is a plain type.
+    if default.is_some()
+        && let Some(cx) = application.lowering_cx()
+        && cx.records_support()
+    {
+        let hir = match owner.param_view(db, index.0).param {
+            GenericParam::Type(param) => param.default_ty,
+            GenericParam::Const(param) => param.ty.to_opt(),
+        };
+        if let Some(hir) = hir {
+            // The substitution covers only the preceding parameters.
+            let (_, support) = super::ty_lower::lower_const_body_type(
+                db,
+                hir,
+                owner.scope(),
+                default_assumptions(db, owner),
+            );
+            let support = Binder::bind(owner, support.clone())
+                .instantiate_subst(db, subst)
+                .unwrap_or_else(|error| panic!("invalid default support for {owner:?}: {error:?}"));
+            cx.support.borrow_mut().append(support);
+        }
+    }
     Ok(default.map(|default| match default {
         GenericDefault::Type { ty, .. } => {
             instantiate_type_default(db, owner, *ty, subst, application)

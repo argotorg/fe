@@ -1047,6 +1047,14 @@ fn check_structural_inner<'db>(
         );
     }
 
+    check_goals_wf_inner(db, solve_cx, evidence, &application_constraints(db, ty))
+}
+
+/// Goals shared by structural checking and witness recording.
+pub(crate) fn application_constraints<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> std::borrow::Cow<'db, [TraitInstId<'db>]> {
     let constraints = ty_constraints(db, ty).list(db);
     if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
         // `ty_constraints` fills missing parameters of a partial application
@@ -1057,9 +1065,9 @@ fn check_structural_inner<'db>(
             .copied()
             .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
             .collect();
-        check_goals_wf_inner(db, solve_cx, evidence, &goals)
+        goals.into()
     } else {
-        check_goals_wf_inner(db, solve_cx, evidence, constraints)
+        constraints.into()
     }
 }
 
