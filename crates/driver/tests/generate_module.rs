@@ -7760,7 +7760,34 @@ fn reflection_written_alias_extent() {
 }
 
 #[test]
+fn reflection_named_constant_pattern_records_witnesses() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+const ONE: usize = Holder<DepYes>::N
+const fn length() -> usize {{
+    let x: usize = 1
+    match x {{ ONE => 1, _ => 2 }}
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
 fn reflection_static_application_bounds_record_witnesses() {
+    for subject in ["give<Identity<DepYes>>()", "give<Wrap<Identity<DepYes>>>()"] {
+        check_witness(
+            "type Identity<T: Mark> = T
+type Wrap<T> = T
+pub fn give<T>() -> Type { T }
+impl Outer for DepYes {}",
+            "",
+            subject,
+        );
+    }
     check_witness(
         "type Identity<T: Mark> = T\nimpl Outer for DepYes {}",
         "",

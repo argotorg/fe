@@ -321,34 +321,51 @@ pub fn eval_const_instance<'db>(
     eval_const_instance_with_profile(db, instance, profile)
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=eval_const_ref_cycle_initial)]
 pub fn eval_const_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     cref: SemanticConstRef<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
+    eval_const_ref_with_support(db, cref).into_parts().0
+}
+
+#[salsa::tracked(returns(clone), cycle_initial=eval_const_ref_cycle_initial)]
+pub(crate) fn eval_const_ref_with_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cref: SemanticConstRef<'db>,
+) -> Witnessed<'db, EvalOutcome<'db, SemConstId<'db>>> {
     let profile = requested_eval_profile_for_owner(db, cref.instance(db).owner(db));
     let config = CtfeConfig {
         profile,
         ..CtfeConfig::default()
     };
     let mut machine = CtfeMachine::new(db, config);
-    machine
+    machine.selected.extend(cref.support(db));
+    let outcome = machine
         .eval_root(
             SemanticInstance::new(db, cref.instance(db)),
             Vec::new(),
             cref.origin(db),
         )
-        .into()
+        .into();
+    Witnessed::new(
+        outcome,
+        ProofEvidence {
+            witnesses: machine.selected.into_iter().collect(),
+        },
+    )
 }
 
 fn eval_const_ref_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     cref: SemanticConstRef<'db>,
-) -> EvalOutcome<'db, SemConstId<'db>> {
-    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
-        origin: cref.origin(db),
-    }))
+) -> Witnessed<'db, EvalOutcome<'db, SemConstId<'db>>> {
+    Witnessed::new(
+        EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
+            origin: cref.origin(db),
+        })),
+        ProofEvidence::default(),
+    )
 }
 
 pub fn eval_body_owner_const_with_evidence<'db>(
@@ -2322,13 +2339,55 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(())
     }
 
+    // Replay only when execution reaches the item or call. Use the same
+    // declaration checks as an explicit type construction, even if the
+    // resulting type no longer mentions any of the alias parameters.
+    fn replay_written_operands(
+        &mut self,
+        frame_idx: usize,
+        written: &crate::analysis::ty::ty_check::WrittenOperands<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        let body = self.frames[frame_idx].body;
+        for application in &written.aliases {
+            use crate::analysis::{semantic::TypeConstructOp, ty::ty_check::TypeConstructor};
+            let mut operands = Vec::with_capacity(application.args.len());
+            for &arg in &application.args {
+                operands.push(if let TyData::ConstTy(term) = arg.data(self.db) {
+                    let value = self.force_term(*term, ConstDemandKind::Value, origin)?;
+                    CtfeConstValue::concrete(self.db, value)
+                } else {
+                    let ty = self.normalize_type_operand(
+                        arg,
+                        body.template_owner.scope(),
+                        self.active_assumptions(),
+                        origin,
+                    )?;
+                    CtfeConstValue {
+                        kind: CtfeConstKind::Type(ty),
+                    }
+                });
+            }
+            self.eval_construct_type(
+                body.owner,
+                TyId::type_of_kind(self.db, application.ty.kind(self.db).clone()),
+                TypeConstructOp::Apply {
+                    base: TypeConstructor::Alias(application.alias.clone()),
+                },
+                operands,
+                origin,
+            )?;
+        }
+        self.replay_generic_args(frame_idx, written.args.iter().copied(), origin)
+    }
+
     fn exec_stmt(&mut self, frame_idx: usize, stmt: SStmt<'db>) -> EvalResult<'db, ()> {
         let origin = stmt.origin;
         match stmt.kind {
             SStmtKind::Assign { dst, expr } => {
                 let body = self.frames[frame_idx].body;
-                if let Some(args) = body.function_item_args.get(&dst) {
-                    self.replay_generic_args(frame_idx, args.iter().copied(), origin)?;
+                if let Some(written) = body.written_operands.get(&dst) {
+                    self.replay_written_operands(frame_idx, written, origin)?;
                 }
                 let ty = body.locals[dst.index()].ty;
                 let value = self.eval_expr(frame_idx, ty, expr, origin)?;

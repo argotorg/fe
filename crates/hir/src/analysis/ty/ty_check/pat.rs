@@ -21,7 +21,7 @@ use crate::analysis::{
         PathResError, QueryDirective, ResolvedVariant,
     },
     semantic::{
-        EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, eval_const_ref,
+        EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, ctfe::eval_const_ref_with_support,
         instance::resolve_semantic_const_ref, normalize_int_to_shape,
     },
     ty::adt_def::instantiate_adt_field_shape,
@@ -272,9 +272,10 @@ impl<'db> TyChecker<'db> {
         let mut support = Vec::new();
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
-                support.extend(cref.support(self.db));
+                let (outcome, proof) = eval_const_ref_with_support(self.db, cref).into_parts();
+                support.extend(proof.witnesses);
                 let owner = cref.instance(self.db).owner(self.db);
-                (owner, eval_const_ref(self.db, cref))
+                (owner, outcome)
             }) {
             Some((_, EvalOutcome::Ready(value))) => match value.value(self.db) {
                 SemConstValue::Scalar {

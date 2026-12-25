@@ -1880,7 +1880,16 @@ impl<'db> TyCheckEnv<'db> {
                     callable.callable_def(),
                     callable.generic_args(),
                 );
-                function_item_args.insert(expr, args.fold_with(self.db, &mut prober));
+                function_item_args.insert(
+                    expr,
+                    super::WrittenOperands {
+                        args: args.fold_with(self.db, &mut prober),
+                        aliases: callable
+                            .written_aliases
+                            .clone()
+                            .fold_with(self.db, &mut prober),
+                    },
+                );
             }
         }
         let signature = self.signature.fold_with(self.db, &mut prober);

@@ -284,7 +284,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     let db = tc.db;
     let lowering_cx = match phase {
         CallGenericArgPhase::Probe => LoweringContext::new(),
-        CallGenericArgPhase::Check(_) => tc.operand_lowering_context(),
+        CallGenericArgPhase::Check(_) => tc.operand_lowering_context().recording_resolutions(),
     };
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
@@ -358,6 +358,19 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         tc.env
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
+        // Expansion can erase an entire nested application, including its bounds.
+        callable.written_aliases = lowering_cx
+            .into_resolutions()
+            .into_iter()
+            .filter_map(|(_, res)| match res {
+                crate::analysis::name_resolution::PathRes::TyAlias(alias, ty, Some(args))
+                    if !args.is_empty() =>
+                {
+                    Some(WrittenAlias { alias, ty, args })
+                }
+                _ => None,
+            })
+            .collect();
     }
     let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
@@ -386,6 +399,36 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct WrittenAlias<'db> {
+    pub alias: crate::analysis::ty::ty_lower::TyAlias<'db>,
+    pub ty: TyId<'db>,
+    pub args: Vec<TyId<'db>>,
+}
+
+impl<'db> TyFoldable<'db> for WrittenAlias<'db> {
+    fn super_fold_with<F: TyFolder<'db>>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self {
+        Self {
+            ty: self.ty.fold_with(db, folder),
+            args: self.args.fold_with(db, folder),
+            ..self
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for WrittenAlias<'db> {
+    fn visit_with<V: TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
+        self.ty.visit_with(visitor);
+        self.args.visit_with(visitor);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct WrittenOperands<'db> {
+    pub args: Vec<TyId<'db>>,
+    pub aliases: Vec<WrittenAlias<'db>>,
+}
+
 /// A parameter of a call: its label, and the shape of the argument it takes,
 /// an owned value, a view or `mut` access, or a product's parts.
 #[derive(Debug, Clone)]
@@ -403,6 +446,7 @@ pub(super) struct UnresolvedSpread<'db> {
 pub struct Callable<'db> {
     pub callable_def: CallableDef<'db>,
     base_ty: TyId<'db>,
+    pub(crate) written_aliases: Vec<WrittenAlias<'db>>,
     pub(crate) explicit_operands: Vec<(usize, TyId<'db>)>,
     generic_args: Vec<TyId<'db>>,
     effect_providers: Vec<EffectProviderSpecialization<'db>>,
@@ -431,6 +475,7 @@ impl<'db> TyVisitable<'db> for Callable<'db> {
     where
         V: TyVisitor<'db> + ?Sized,
     {
+        self.written_aliases.visit_with(visitor);
         self.generic_args.visit_with(visitor);
         self.effect_providers.visit_with(visitor);
         if let Some(inputs) = &self.checked_input_tys {
@@ -457,6 +502,7 @@ impl<'db> TyFoldable<'db> for Callable<'db> {
         Self {
             callable_def: self.callable_def,
             base_ty: self.base_ty,
+            written_aliases: self.written_aliases.fold_with(db, folder),
             explicit_operands: self
                 .explicit_operands
                 .into_iter()
@@ -521,6 +567,7 @@ impl<'db> Callable<'db> {
             callable_def,
             base_ty: base,
             generic_args: args.to_vec(),
+            written_aliases: Vec::new(),
             explicit_operands: Vec::new(),
             effect_providers: Vec::new(),
             checked_input_tys: None,
@@ -543,6 +590,7 @@ impl<'db> Callable<'db> {
             callable_def,
             base_ty: TyId::func(db, callable_def),
             generic_args,
+            written_aliases: Vec::new(),
             explicit_operands: Vec::new(),
             effect_providers: Vec::new(),
             checked_input_tys: None,
