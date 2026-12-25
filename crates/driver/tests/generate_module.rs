@@ -7749,3 +7749,51 @@ pub struct Wrap<T: Gate> { x: T }",
         );
     }
 }
+
+#[test]
+fn reflection_written_computed_type() {
+    for chosen in [
+        "if Holder<DepYes>::N == 1 { u8 } else { u16 }",
+        "choose()",
+        "select<{ Holder<DepYes>::N }>()",
+        "pick<Holder<DepYes>::Out>()",
+    ] {
+        check_witness(
+            &format!(
+                "{EXTENT_IMPL}
+pub fn choose() -> Type {{ if Holder<DepYes>::N == 1 {{ u8 }} else {{ u16 }} }}
+pub fn select<const N: usize>() -> Type {{ if N == 1 {{ u8 }} else {{ u16 }} }}
+pub fn pick<T>() -> Type {{ u8 }}
+type Chosen = {chosen}
+impl Outer for Chosen {{}}"
+            ),
+            "",
+            "u8",
+        );
+    }
+}
+
+#[test]
+fn reflection_written_function_item() {
+    for call in ["f()", "invoke(f)"] {
+        check_witness(
+            &format!(
+                "{EXTENT_IMPL}
+const fn read<const N: usize>() -> usize {{ N }}
+const fn invoke<F: Fn() -> usize>(_ f: F) -> usize uses F::E {{ f() }}
+const fn length() -> usize {{
+    let f = read<{{ Holder<DepYes>::N }}>
+    {call}
+}}
+impl Outer for [u8; length()] {{}}"
+            ),
+            "",
+            "[u8; 1]",
+        );
+    }
+    check_witness(
+        "pub fn give<T>() -> Type { T }",
+        "let f = give<Holder<DepYes>::Out>",
+        "f()",
+    );
+}

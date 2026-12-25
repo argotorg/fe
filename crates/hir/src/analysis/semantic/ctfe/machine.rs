@@ -2305,11 +2305,32 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn replay_generic_args(
+        &mut self,
+        frame_idx: usize,
+        args: impl IntoIterator<Item = TyId<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        let scope = self.frames[frame_idx].body.template_owner.scope();
+        for arg in args {
+            if let TyData::ConstTy(term) = arg.data(self.db) {
+                self.force_term(*term, ConstDemandKind::Value, origin)?;
+            } else {
+                self.normalize_type_operand(arg, scope, self.active_assumptions(), origin)?;
+            }
+        }
+        Ok(())
+    }
+
     fn exec_stmt(&mut self, frame_idx: usize, stmt: SStmt<'db>) -> EvalResult<'db, ()> {
         let origin = stmt.origin;
         match stmt.kind {
             SStmtKind::Assign { dst, expr } => {
-                let ty = self.frames[frame_idx].body.locals[dst.index()].ty;
+                let body = self.frames[frame_idx].body;
+                if let Some(args) = body.function_item_args.get(&dst) {
+                    self.replay_generic_args(frame_idx, args.iter().copied(), origin)?;
+                }
+                let ty = body.locals[dst.index()].ty;
                 let value = self.eval_expr(frame_idx, ty, expr, origin)?;
                 if let Some(session) = self.opened_session.take() {
                     self.frames[frame_idx].sessions.insert(stmt.id, session);
@@ -2378,21 +2399,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
                 let args = self.eval_args(frame_idx, &args, origin)?;
                 let instance = self.instance_for_key(callee.key);
-                let scope = self.frames[frame_idx].body.template_owner.scope();
-                for (&arg, &resolved) in callee
-                    .written_args
-                    .generic_args(self.db)
-                    .iter()
-                    .zip(callee.key.subst(self.db).generic_args(self.db))
-                {
-                    if let TyData::ConstTy(term) = arg.data(self.db) {
-                        if arg != resolved {
-                            self.force_term(*term, ConstDemandKind::Value, origin)?;
-                        }
-                    } else {
-                        self.normalize_type_operand(arg, scope, self.active_assumptions(), origin)?;
-                    }
-                }
+                let db = self.db;
+                let written = callee.written_args.generic_args(db);
+                let checked = callee.key.subst(self.db).generic_args(self.db);
+                self.replay_generic_args(
+                    frame_idx,
+                    written.iter().zip(checked).filter_map(|(&arg, &resolved)| {
+                        (arg != resolved || !matches!(arg.data(db), TyData::ConstTy(_)))
+                            .then_some(arg)
+                    }),
+                    origin,
+                )?;
                 let mut proof = ProofEvidence::default();
                 // Closed bounds are proved at instantiation, even when the
                 // callee never dispatches a method through the bound.

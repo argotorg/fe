@@ -13,12 +13,13 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         semantic::{
-            BinaryOp, CallSiteId, FailReason, FieldIndex, LayoutBackingSource, Mutability, SBlock,
-            SBlockId, SConst, SExpr, SLocal, SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind,
-            STerminator, STerminatorKind, SValueId, SemConstId, SemConstValue, SemOrigin,
-            SemanticBody, SemanticCodeRegionTarget, SemanticLocalRole, VariantIndex, bool_const,
-            bytes_const, consts::instantiate_const_template, int_const, reify_runtime_const_for_ty,
-            runtime_size_bytes, sem_const_from_ty, struct_const, unit_const,
+            BinaryOp, CallSiteId, FailReason, FieldIndex, FunctionItemArgs, LayoutBackingSource,
+            Mutability, SBlock, SBlockId, SConst, SExpr, SLocal, SLocalId, SOperand, SPlace, SStmt,
+            SStmtId, SStmtKind, STerminator, STerminatorKind, SValueId, SemConstId, SemConstValue,
+            SemOrigin, SemanticBody, SemanticCodeRegionTarget, SemanticLocalRole, VariantIndex,
+            bool_const, bytes_const, consts::instantiate_const_template, int_const,
+            reify_runtime_const_for_ty, runtime_size_bytes, sem_const_from_ty, struct_const,
+            unit_const,
         },
         ty::{
             const_expr::{ConstExpr, ConstExprId, ConstInvocation},
@@ -145,6 +146,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
                 },
                 unroll_hint: None,
             }],
+            function_item_args: Default::default(),
             unsafe_splits: Vec::new(),
         };
     };
@@ -269,6 +271,7 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
     /// enclose the statement.
     slide: Option<(SBlockId, usize)>,
     /// The components of each unsafe split lowered so far.
+    function_item_args: FunctionItemArgs<'db>,
     unsafe_splits: Vec<Vec<SValueId>>,
     /// The scopes enclosing the code being lowered, innermost last, with the
     /// owners each destroys where control leaves it (`drops`).
@@ -400,6 +403,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             prepared_receivers: FxHashMap::default(),
             compounds: Vec::new(),
             slide: None,
+            function_item_args: Default::default(),
             unsafe_splits: Vec::new(),
             drop_scopes: Vec::new(),
             temp_scopes: Vec::new(),
@@ -433,6 +437,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             entry_locals: self.entry_locals,
             locals: self.locals,
             blocks,
+            function_item_args: self.function_item_args,
             unsafe_splits: self.unsafe_splits,
         }
     }
@@ -2059,14 +2064,18 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 );
                 // A function item value is the fieldless record of its item
                 // type, a constant rather than an aggregate construction.
-                self.emit_expr_with_origin(
+                let item = self.emit_expr_with_origin(
                     SemOrigin::Expr(expr),
                     ty,
                     SExpr::Const(SConst::from_trusted_source(
                         self.db,
                         struct_const(self.db, ty, Box::new([])),
                     )),
-                )
+                );
+                if let Some(args) = self.typed_body.function_item_args(expr) {
+                    self.function_item_args.insert(item, args.to_vec());
+                }
+                item
             }
             None => panic!(
                 "typed path expression is missing semantic value-path classification: owner={:?} expr={expr:?} data={:?} ty={} ty_data={:?} binding={:?} const_ref={:?} code_region_ref={:?}",

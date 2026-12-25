@@ -663,9 +663,13 @@ impl<'db> TypeNormalizer<'db> {
                 };
                 let folded_eval = TypeEvalId::new(db, data, kind, eval.profile(db));
                 if self.resolve_impls
-                    && let Some(reduced) =
-                        eval_type_eval(db, folded_eval, self.scope, self.assumptions)
+                    && let (Some(reduced), evidence) =
+                        type_eval_with_proof(db, folded_eval, self.scope, self.assumptions)
+                            .into_parts()
                 {
+                    if let Some(proof) = &mut self.proof {
+                        proof.witnesses.extend(evidence.witnesses);
+                    }
                     if let Some(state) = &mut self.state {
                         state.work += 1;
                         if state.work > PROJECTION_WORK_LIMIT || state.budget == 0 {
@@ -1065,12 +1069,38 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
 /// Evaluates a stuck `TyData::TypeEval` node under `EvalProfile::PureType`
 /// once its control-flow inputs are concrete. Returns `None` if evaluation is
 /// still blocked on generic parameters or inference variables.
-#[salsa::tracked(returns(copy), cycle_initial = eval_type_eval_cycle_initial)]
 pub(crate) fn eval_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     eval: super::ty_def::TypeEvalId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    *type_eval_with_proof(db, eval, scope, assumptions).value()
+}
+
+#[salsa::tracked(returns(clone), cycle_initial = eval_type_eval_cycle_initial)]
+fn type_eval_with_proof<'db>(
+    db: &'db dyn HirAnalysisDb,
+    eval: super::ty_def::TypeEvalId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> crate::analysis::probe::Witnessed<'db, Option<TyId<'db>>> {
+    let mut selected = Vec::new();
+    let result = eval_type_eval_inner(db, eval, scope, assumptions, &mut selected);
+    crate::analysis::probe::Witnessed::new(
+        result,
+        ProofEvidence {
+            witnesses: selected.into_iter().collect(),
+        },
+    )
+}
+
+fn eval_type_eval_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    eval: super::ty_def::TypeEvalId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    selected: &mut super::const_ty::ConstSelections<'db>,
 ) -> Option<TyId<'db>> {
     use super::const_ty::{
         ConstCaptureEnv, UnevaluatedConstPolicy, invalid_cause_from_eval_failure,
@@ -1080,7 +1110,7 @@ pub(crate) fn eval_type_eval<'db>(
     use crate::analysis::semantic::{
         ConstComputationId, ConstDesc, ConstEntry, ConstRepr, CtfeConfig, EffectProviderSubst,
         EvalOutcome, GenericSubst, ImplEnv, SemConstValue, SemOrigin, SemanticInstanceKey,
-        VerifiedConstValueId, describe_const_computation, type_const,
+        VerifiedConstValueId, describe_const_computation_with_selections, type_const,
     };
     use crate::analysis::ty::evidence::EvidenceList;
     use crate::hir_def::{CallableDef, Partial};
@@ -1124,7 +1154,9 @@ pub(crate) fn eval_type_eval<'db>(
                         if TyId::const_ty(db, *const_ty).has_var(db) {
                             return None;
                         }
-                        let evaluated = const_ty.evaluate(db, None);
+                        let (evaluated, proof) =
+                            super::const_ty::evaluate_witnessed(db, *const_ty).into_parts();
+                        selected.extend(proof.witnesses);
                         match evaluated.data(db) {
                             ConstTyData::Value(verified) => {
                                 inputs.push(ConstDesc::value(db, *verified, func.scope()));
@@ -1158,7 +1190,7 @@ pub(crate) fn eval_type_eval<'db>(
                 profile,
                 ..CtfeConfig::default()
             };
-            match describe_const_computation(db, request, config) {
+            match describe_const_computation_with_selections(db, request, config, selected) {
                 EvalOutcome::Ready(desc) => match desc.repr() {
                     ConstRepr::Value(verified) => match verified.value().value(db) {
                         SemConstValue::Type(result_ty) => Some(*result_ty),
@@ -1195,13 +1227,14 @@ pub(crate) fn eval_type_eval<'db>(
                 capture.clone(),
                 UnevaluatedConstPolicy::Evaluate,
             );
-            let evaluated = super::const_ty::evaluate_const_ty_in_context(
+            let ((evaluated, _), proof) = super::const_ty::evaluate_with_selection(
                 db,
                 const_ty,
                 Some(expected),
                 Some((scope, assumptions)),
             )
-            .0;
+            .into_parts();
+            selected.extend(proof.witnesses);
             match evaluated.data(db) {
                 ConstTyData::Value(verified) => match verified.value().value(db) {
                     SemConstValue::Type(result_ty) => Some(*result_ty),
@@ -1220,8 +1253,11 @@ fn eval_type_eval_cycle_initial<'db>(
     _: super::ty_def::TypeEvalId<'db>,
     _: ScopeId<'db>,
     _: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
+) -> crate::analysis::probe::Witnessed<'db, Option<TyId<'db>>> {
+    crate::analysis::probe::Witnessed::new(
+        Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle)),
+        ProofEvidence::default(),
+    )
 }
 
 #[cfg(test)]

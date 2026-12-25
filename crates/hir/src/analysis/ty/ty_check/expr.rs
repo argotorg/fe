@@ -5795,7 +5795,7 @@ impl<'db> TyChecker<'db> {
                     self.env
                         .register_value_path_ref(expr, ValuePathRef::FunctionItem);
                     let ty = callable.ty(self.db);
-                    if is_call_callee && !callable.explicit_operands.is_empty() {
+                    if !callable.explicit_operands.is_empty() {
                         self.env.register_callable(expr, callable);
                     }
                     ExprProp::new(ty, true)

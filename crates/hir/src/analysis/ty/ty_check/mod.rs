@@ -1955,6 +1955,7 @@ fn typed_body_for_bodyless_func<'db>(
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
         type_construct_lowerings: BTreeMap::new(),
+        function_item_args: BTreeMap::new(),
         semantic_expr_lowering: BTreeMap::new(),
         record_init_lowering: SecondaryMap::new(),
         closure_infos: SecondaryMap::new(),
@@ -5742,6 +5743,7 @@ mod typed_body_tables {
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
         pub(super) type_construct_lowerings: BTreeMap<ExprId, TypeConstructLowering<'db>>,
+        pub(super) function_item_args: BTreeMap<ExprId, Vec<TyId<'db>>>,
         pub(super) semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
         pub(super) closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
@@ -6231,6 +6233,9 @@ impl<'db> TypedBody<'db> {
         for value_path in self.tables.value_path_refs.values().flatten() {
             value_path.visit_with(visitor);
         }
+        for args in self.tables.function_item_args.values() {
+            args.visit_with(visitor);
+        }
         for lowering in self.tables.type_construct_lowerings.values() {
             lowering.visit_with(visitor);
         }
@@ -6304,6 +6309,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .values_mut()
             .flatten()
             .for_each(|path| *path = (*path).fold_with(db, folder));
+        for arg in this.function_item_args.values_mut().flatten() {
+            *arg = arg.fold_with(db, folder);
+        }
         this.type_construct_lowerings
             .values_mut()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
@@ -6798,6 +6806,10 @@ impl<'db> TypedBody<'db> {
 
     pub fn expr_const_ref(&self, expr: ExprId) -> Option<ConstRef<'db>> {
         self.tables.const_refs[expr]
+    }
+
+    pub(crate) fn function_item_args(&self, expr: ExprId) -> Option<&[TyId<'db>]> {
+        self.tables.function_item_args.get(&expr).map(Vec::as_slice)
     }
 
     pub fn value_path_ref(&self, expr: ExprId) -> Option<ValuePathRef<'db>> {
@@ -8507,6 +8519,7 @@ impl<'db> TypedBody<'db> {
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             type_construct_lowerings: BTreeMap::new(),
+            function_item_args: BTreeMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),

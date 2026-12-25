@@ -2019,7 +2019,7 @@ pub(super) fn evaluate_witnessed<'db>(
     evaluate_with_selection(db, term, None, None).map(|(value, _)| value)
 }
 
-fn evaluate_with_selection<'db>(
+pub(super) fn evaluate_with_selection<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,

@@ -34,7 +34,7 @@ use crate::{
             ty_check::{
                 BodyOwner, Callable, ConstRef, EffectParamSite, EffectProviderSpecialization,
             },
-            ty_def::{BorrowKind, TyData, TyFlags, TyId},
+            ty_def::{BorrowKind, TyFlags, TyId},
             ty_lower::{ParamKey, ParamSchemaId},
             visitor::{TyVisitable, TyVisitor, collect_flags},
         },
@@ -1095,18 +1095,7 @@ fn semantic_callee_key_with_assumptions<'db>(
     // ground nested consts before they become part of the callee's identity.
     let canon_env = ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None);
     // Keep the argument computations on the call site, outside the canonical key.
-    let mut written_args = subst_args.clone();
-    let offset = CallableDef::Func(body_func).offset_to_explicit_params_position(db);
-    for &(index, operand) in &callable.explicit_operands {
-        if let Some(slot) = written_args.get_mut(offset + index) {
-            *slot = match (operand.data(db), slot.data(db)) {
-                (TyData::ConstTy(term), TyData::ConstTy(checked)) => {
-                    TyId::const_ty(db, term.swap_ty(db, checked.ty(db)))
-                }
-                _ => operand,
-            };
-        }
-    }
+    let written_args = callable.written_args(db, CallableDef::Func(body_func), &subst_args);
     let written_args = GenericSubst::for_owner(db, body_func.into(), written_args);
     for arg in &mut subst_args {
         *arg = canonicalize_ty_for_mode(db, *arg, canon_env, ConstCanonMode::Identity);

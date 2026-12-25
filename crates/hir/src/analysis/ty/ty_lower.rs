@@ -683,6 +683,9 @@ pub(super) fn build_stuck_type_eval<'db>(
         && typed_body.call_receiver(db, root_expr).is_none()
         && let Some(callable) = typed_body.callable_expr(root_expr)
         && callable.trait_inst().is_none()
+        // The compact call stores only completed arguments. Keep the expression
+        // when completion erased a written projection or constant computation.
+        && callable.written_args(db, callable.callable_def(), callable.generic_args()) == callable.generic_args()
     {
         let mut extracted_args = Vec::with_capacity(call_args.len());
         let mut all_extracted = true;

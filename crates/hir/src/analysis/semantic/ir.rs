@@ -50,6 +50,8 @@ pub struct SStmtId(u32);
 entity_impl!(SStmtId);
 
 pub type SValueId = SLocalId;
+
+pub(crate) type FunctionItemArgs<'db> = std::collections::BTreeMap<SLocalId, Vec<TyId<'db>>>;
 pub type SemanticProjectionPath<'db> = ProjectionPath<TyId<'db>, VariantIndex, SLocalId>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
@@ -60,6 +62,8 @@ pub struct SemanticBody<'db> {
     pub entry_locals: Vec<SLocalId>,
     pub locals: Vec<SLocal<'db>>,
     pub blocks: Vec<SBlock<'db>>,
+    /// Written arguments of fieldless function item temporaries.
+    pub(crate) function_item_args: FunctionItemArgs<'db>,
     /// The components of each unsafe split, which one session grants.
     pub unsafe_splits: Vec<Vec<SValueId>>,
 }

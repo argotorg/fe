@@ -572,6 +572,28 @@ impl<'db> Callable<'db> {
         &self.variadic_arg_tys
     }
 
+    /// Restore source operands after completion, keeping the checked const types.
+    pub(crate) fn written_args(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        target: CallableDef<'db>,
+        checked: &[TyId<'db>],
+    ) -> Vec<TyId<'db>> {
+        let mut written_args = checked.to_vec();
+        let offset = target.offset_to_explicit_params_position(db);
+        for &(index, operand) in &self.explicit_operands {
+            if let Some(slot) = written_args.get_mut(offset + index) {
+                *slot = match (operand.data(db), slot.data(db)) {
+                    (TyData::ConstTy(term), TyData::ConstTy(checked)) => {
+                        TyId::const_ty(db, term.swap_ty(db, checked.ty(db)))
+                    }
+                    _ => operand,
+                };
+            }
+        }
+        written_args
+    }
+
     pub fn generic_args_mut(&mut self) -> &mut Vec<TyId<'db>> {
         &mut self.generic_args
     }
