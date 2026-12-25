@@ -32,4 +32,7 @@ pub use service::{
     force_const_description, specialize_const_computation, specialize_const_description,
 };
 
-pub(crate) use service::force_const_term_value;
+pub(crate) use service::{
+    describe_const_computation_with_selections, force_const_description_with_selections,
+    force_const_term_value, force_const_term_value_with_steps,
+};

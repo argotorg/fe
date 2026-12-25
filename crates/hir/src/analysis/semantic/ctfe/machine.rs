@@ -557,7 +557,15 @@ pub(super) fn execute_resolved_const_computation<'db>(
     config: CtfeConfig,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
-    execute_resolved_const_computation_with_steps(db, key, args, config, origin, &mut 0)
+    execute_resolved_const_computation_with_steps(
+        db,
+        key,
+        args,
+        config,
+        origin,
+        &mut 0,
+        &mut vec![],
+    )
 }
 
 pub(super) fn execute_resolved_const_computation_with_steps<'db>(
@@ -567,6 +575,7 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
     config: CtfeConfig,
     origin: SemOrigin<'db>,
     steps: &mut usize,
+    selected: &mut crate::analysis::ty::const_ty::ConstSelections<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
     let mut machine = CtfeMachine::new(db, config);
     machine.steps = *steps;
@@ -581,6 +590,7 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
         Err(stop) => EvalOutcome::from(Err(stop)),
     };
     *steps = machine.steps;
+    selected.extend(machine.selected);
     outcome
 }
 
@@ -727,6 +737,7 @@ struct CtfeMachine<'db, 'body> {
     /// Defining ingots of trait impls witnessed by `implements<P>` queries
     /// during this evaluation, deduplicated in encounter order.
     impl_ingots: Vec<Ingot<'db>>,
+    selected: crate::analysis::ty::const_ty::ConstSelections<'db>,
     /// Monotonic counter for lexically closed compile-time bindings and pattern scopes.
     next_scope_id: u64,
     /// Active cross-package `Derive` subject visibility delegation:
@@ -1435,6 +1446,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             const_stack: Vec::new(),
             reflected_ingots: Vec::new(),
             impl_ingots: Vec::new(),
+            selected: vec![],
             next_scope_id: 1,
             derive_subject_delegation: None,
             trust_root: None,
@@ -1608,7 +1620,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 && let Some(proof) =
                     crate::analysis::ty::const_ty::const_selection_proof(self.db, *input)
             {
-                self.record_impl_proof(proof, origin)?;
+                self.record_impl_proof(&proof, origin)?;
             }
             return Ok(CtfeValue::concrete(self.db, value_id));
         }
@@ -1635,15 +1647,22 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .saturating_sub(self.frames.len().saturating_sub(self.const_stack.len())),
             ..self.config
         };
-        force_const_term_value_with_steps(self.db, term, config, origin, &mut self.steps)
-            .into_result()
-            .map_err(|stop| match stop {
-                EvalStop::Blocked(mut info) => {
-                    info.demand = demand;
-                    EvalStop::Blocked(info)
-                }
-                stop => stop,
-            })
+        force_const_term_value_with_steps(
+            self.db,
+            term,
+            config,
+            origin,
+            &mut self.steps,
+            &mut self.selected,
+        )
+        .into_result()
+        .map_err(|stop| match stop {
+            EvalStop::Blocked(mut info) => {
+                info.demand = demand;
+                EvalStop::Blocked(info)
+            }
+            stop => stop,
+        })
     }
 
     fn eval_expr_with_locals(
@@ -1695,6 +1714,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::RecursiveConst { origin }.into());
         }
 
+        let env = key.impl_env(self.db);
+        let cx = crate::analysis::ty::trait_resolution::TraitSolveCx::new(
+            self.db,
+            env.normalization_scope(self.db),
+        )
+        .with_assumptions(env.assumptions(self.db));
+        self.selected
+            .extend(env.witnesses(self.db).iter().map(|&goal| (cx, goal)));
         self.const_stack.push(key);
         let saved_budget = self.isolate_const_ref_budget.then(|| {
             let saved = (self.steps, self.config.step_limit);
@@ -6250,18 +6277,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 continue;
             }
             self.bump(origin)?;
-            if let Some((args, assumptions)) = witness.candidate_header_inputs(self.db) {
+            if let Some((args, assumptions)) = witness
+                .item
+                .candidate_header_inputs(self.db, witness.binding)
+            {
                 for ty in args {
                     let (_, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
                         self.db,
                         ty,
-                        witness.scope(),
+                        witness.item.scope(),
                         assumptions,
                     );
                     work.extend(proof.witnesses);
                 }
             }
-            let ingot = witness.top_mod(self.db).ingot(self.db);
+            let ingot = witness.item.top_mod(self.db).ingot(self.db);
             if !self.impl_ingots.contains(&ingot) {
                 self.impl_ingots.push(ingot);
             }

@@ -397,9 +397,17 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     }
 }
 
+/// Only the associated values actually demanded by the solved goal
+/// contribute dependencies. Other members may have unrelated proofs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ImplWitness<'db> {
+    pub item: ImplTrait<'db>,
+    pub binding: Option<IdentId<'db>>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(crate) struct ProofEvidence<'db> {
-    pub witnesses: Vec<ImplTrait<'db>>,
+    pub witnesses: Vec<ImplWitness<'db>>,
 }
 type QueryResult<'db> = (GoalSatisfiability<'db>, ProofEvidence<'db>);
 

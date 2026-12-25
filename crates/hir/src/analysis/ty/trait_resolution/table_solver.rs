@@ -1939,7 +1939,7 @@ impl<'db> RootNormalizeStop<'db> {
 
 #[derive(Default)]
 struct NestedEvidence<'db> {
-    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<ImplTrait<'db>>>,
+    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<super::ImplWitness<'db>>>,
 }
 
 struct TraitResolutionContext<'db> {
@@ -4733,7 +4733,32 @@ impl<'db> UnresolvedGoalObserver<'db> {
                 | SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => None,
             };
             if let Some(item) = item {
-                out.witnesses.push(item);
+                out.witnesses.push(super::ImplWitness {
+                    item,
+                    binding: None,
+                });
+                let mut record = |name| {
+                    out.witnesses.push(super::ImplWitness {
+                        item,
+                        binding: Some(name),
+                    })
+                };
+                match goal {
+                    SolverGoal::Trait(q) => {
+                        for binding in q.goal.assoc_type_bindings(db).keys() {
+                            record(binding.name);
+                        }
+                    }
+                    SolverGoal::NormalizesTo(q) => record(q.name),
+                    SolverGoal::NormalizeEither(left, right) => {
+                        if let SolverAnswer::NormalizeEither(sol) = answer {
+                            record(match sol.value.side {
+                                EitherSide::Left => left.name,
+                                EitherSide::Right => right.name,
+                            });
+                        }
+                    }
+                }
             }
             while let Some(provenance) = step {
                 work.push(provenance.answer.index());

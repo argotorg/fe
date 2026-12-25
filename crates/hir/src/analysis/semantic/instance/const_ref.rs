@@ -12,8 +12,8 @@ use crate::{
             binder::Binder,
             closure::{callee_closure, callee_function_item, closure_template_ty},
             const_ty::{
-                ConstCanonEnv, ConstCanonMode, canonicalize_ty_for_mode,
-                inherent_const_body_and_impl_args, inherent_const_decl_ty,
+                ConstCanonEnv, ConstCanonMode, ConstTyData, canonicalize_ty_for_mode,
+                select_inherent_const,
             },
             corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
             effects::{
@@ -1506,15 +1506,34 @@ fn semantic_const_key_for_inherent_const<'db>(
     db: &'db dyn HirAnalysisDb,
     use_: InherentConstUse<'db>,
 ) -> Option<SemanticInstanceKey<'db>> {
-    let (body, impl_args) =
-        inherent_const_body_and_impl_args(db, use_.impl_(), use_.receiver_ty(), use_.name())?;
-    let ty = inherent_const_decl_ty(db, use_.impl_(), use_.name())?;
+    let mut selected = vec![];
+    let term = select_inherent_const(db, use_, &mut selected)?;
+    let ConstTyData::UnEvaluated {
+        body,
+        template_ty: Some(ty),
+        capture,
+        ..
+    } = term.data(db)
+    else {
+        return None;
+    };
     Some(SemanticInstanceKey::of(
         db,
-        BodyOwner::AnonConstBody { body, expected: ty },
-        GenericSubst::for_owner(db, use_.impl_().into(), impl_args),
+        BodyOwner::AnonConstBody {
+            body: *body,
+            expected: *ty,
+        },
+        capture.generic_subst(db),
         EffectProviderSubst::empty(db),
-        ImplEnv::new(db, use_.origin_scope(), use_.assumptions(), vec![]),
+        ImplEnv::new(
+            db,
+            use_.origin_scope(),
+            use_.assumptions(),
+            selected
+                .into_iter()
+                .map(|(_, goal)| goal)
+                .collect::<Vec<_>>(),
+        ),
         EvidenceList::none(db),
     ))
 }

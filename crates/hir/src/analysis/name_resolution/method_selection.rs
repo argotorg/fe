@@ -151,7 +151,7 @@ pub(crate) fn select_callable_value_method<'db>(
     receiver: &Canonicalized<'db, TyId<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-    mut accepts_override: impl FnMut(Func<'db>) -> bool,
+    mut accepts_override: impl FnMut((Func<'db>, Vec<TyId<'db>>)) -> bool,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
     let mut select = |mut_receiver| {
         let callable = CallableTrait { mut_receiver };
@@ -183,7 +183,7 @@ pub(crate) fn select_filtered_method<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     filter: TraitFilter<'db>,
-    accepts_override: impl FnMut(Func<'db>) -> bool,
+    accepts_override: impl FnMut((Func<'db>, Vec<TyId<'db>>)) -> bool,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
     let receiver_ty = receiver.original();
     if receiver_ty.is_ty_var(db) {
@@ -572,6 +572,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                     let method = item
                         .methods(db)
                         .find(|f| f.name(db).to_opt() == Some(self.method_name));
+                    let mut candidates = Vec::new();
                     let mut receiver = self.receiver.canonical();
                     let mut header = item.ty(db);
                     if let Some(def) = self.filter.definition() {
@@ -597,23 +598,28 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                             );
                             header = TyId::tuple_with_elems(db, &[header, other]);
                         }
+                        candidates.push(method.map_or((required, args), |f| (f, vec![])));
+                    } else {
+                        for def in traits_available_for_selection(
+                            db,
+                            self.scope,
+                            self.assumptions.implied_trait_defs(db),
+                        ) {
+                            if let Some(&required) = def.method_defs(db).get(&self.method_name)
+                                && (method.is_some() || required.body(db).is_some())
+                                && let Some((args, _)) =
+                                    crate::analysis::ty::trait_lower::pending_impl_args(
+                                        db, item, def,
+                                    )
+                            {
+                                candidates.push(method.map_or((required, args), |f| (f, vec![])));
+                                if method.is_some() {
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    // With an existing visible provider, overrides and
-                    // defaults both need a compatible visible trait. Hidden
-                    // providers and unsettled imports are handled at selection.
-                    else if !traits_available_for_selection(
-                        db,
-                        self.scope,
-                        self.assumptions.implied_trait_defs(db),
-                    )
-                    .into_iter()
-                    .any(|def| {
-                        def.method_defs(db)
-                            .get(&self.method_name)
-                            .is_some_and(|f| method.is_some() || f.body(db).is_some())
-                            && crate::analysis::ty::trait_lower::pending_impl_args(db, item, def)
-                                .is_some()
-                    }) {
+                    if candidates.is_empty() {
                         continue;
                     }
                     if pending_impl_may_apply(
@@ -624,7 +630,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                         header,
                         item.into(),
                     ) {
-                        self.candidates.pending_trait_paths.push(method);
+                        self.candidates.pending_trait_paths.extend(candidates);
                     }
                 }
             }
@@ -713,7 +719,7 @@ struct MethodSelector<'db, 'a> {
 impl<'db, 'a> MethodSelector<'db, 'a> {
     fn select(
         self,
-        mut accepts_override: impl FnMut(Func<'db>) -> bool,
+        mut accepts_override: impl FnMut((Func<'db>, Vec<TyId<'db>>)) -> bool,
     ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
         if self.candidates.pending_inherent {
             return Err(MethodSelectionError::PendingDependency(
@@ -728,7 +734,8 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             .candidates
             .pending_trait_paths
             .iter()
-            .any(|method| method.is_none_or(&mut accepts_override))
+            .cloned()
+            .any(&mut accepts_override)
         {
             return Err(MethodSelectionError::PendingDependency(
                 PendingReason::PendingTraitPath,
@@ -1286,7 +1293,7 @@ pub enum MethodSelectionError<'db> {
 #[derive(Default)]
 struct AssembledCandidates<'db> {
     pending_inherent: bool,
-    pending_trait_paths: Vec<Option<Func<'db>>>,
+    pending_trait_paths: Vec<(Func<'db>, Vec<TyId<'db>>)>,
     inherent_methods: FxHashSet<ProbedMethod<'db>>,
     traits: IndexSet<AssembledTraitMethodCand<'db>>,
 }

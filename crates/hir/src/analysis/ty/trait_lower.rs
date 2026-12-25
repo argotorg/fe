@@ -316,7 +316,7 @@ pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
     })
 }
 
-pub(super) fn candidate_binding<'db>(
+pub(crate) fn candidate_binding<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
@@ -695,27 +695,68 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
 
 /// Only compare rigid type constructors. Parameters, projections and
 /// unsettled types can still agree after substitution and normalization.
+fn compatible<'db>(db: &'db dyn HirAnalysisDb, a: TyId<'db>, b: TyId<'db>) -> bool {
+    if a == b || a.has_invalid(db) || b.has_invalid(db) {
+        return true;
+    }
+    if matches!(
+        (a.data(db), b.data(db)),
+        (TyData::ConstTy(_), TyData::ConstTy(_))
+    ) {
+        use super::const_ty::normalize_const_tys_for_comparison;
+        return super::trait_resolution::header_ty_may_unify(
+            db,
+            normalize_const_tys_for_comparison(db, a),
+            normalize_const_tys_for_comparison(db, b),
+        );
+    }
+    let (left, xs) = a.decompose_ty_app(db);
+    let (right, ys) = b.decompose_ty_app(db);
+    if !matches!(
+        (left.data(db), right.data(db)),
+        (TyData::TyBase(_), TyData::TyBase(_))
+    ) {
+        return true;
+    }
+    left == right && xs.iter().zip(ys).all(|(&x, &y)| compatible(db, x, y))
+}
+
 fn signatures_may_match<'db>(
     db: &'db dyn HirAnalysisDb,
     required: Func<'db>,
     actual: Func<'db>,
+    inst: TraitInstId<'db>,
 ) -> bool {
     use crate::hir_def::CallableDef;
-    fn compatible<'db>(db: &'db dyn HirAnalysisDb, a: TyId<'db>, b: TyId<'db>) -> bool {
-        if a == b || a.has_invalid(db) || b.has_invalid(db) {
-            return true;
-        }
-        let (left, xs) = a.decompose_ty_app(db);
-        let (right, ys) = b.decompose_ty_app(db);
-        if !matches!(
-            (left.data(db), right.data(db)),
-            (TyData::TyBase(_), TyData::TyBase(_))
-        ) {
-            return true;
-        }
-        left == right && xs.iter().zip(ys).all(|(&x, &y)| compatible(db, x, y))
+    let trait_m = CallableDef::Func(required);
+    let impl_m = CallableDef::Func(actual);
+    if trait_m.explicit_params(db).len() != impl_m.explicit_params(db).len()
+        || required.is_unsafe(db) != actual.is_unsafe(db)
+    {
+        return false;
     }
-    if !compatible(db, required.return_ty(db), actual.return_ty(db)) {
+    for (&a, &b) in trait_m
+        .explicit_params(db)
+        .iter()
+        .zip(impl_m.explicit_params(db))
+    {
+        if !a.has_invalid(db)
+            && !b.has_invalid(db)
+            && (a.const_ty_ty(db).is_some() != b.const_ty_ty(db).is_some()
+                || !a.kind(db).does_match(b.kind(db)))
+        {
+            return false;
+        }
+    }
+    let subst =
+        super::method_cmp::trait_to_impl_param_subst(db, (impl_m, None), (trait_m, None), inst)
+            .0
+            .residualize(db);
+    let matches = |a: Binder<'db, TyId<'db>>, b: Binder<'db, TyId<'db>>| {
+        a.instantiate_subst(db, &subst)
+            .map_or(true, |ty| compatible(db, ty, b.instantiate_identity()))
+    };
+    if !matches(trait_m.ret_ty(db), impl_m.ret_ty(db)) {
         return false;
     }
     let prefix = |f| {
@@ -728,10 +769,10 @@ fn signatures_may_match<'db>(
     let (given, variadic) = prefix(actual);
     (open || given.len() <= expected.len())
         && (variadic || expected.len() <= given.len())
-        && expected
-            .iter()
-            .zip(given)
-            .all(|(a, b)| compatible(db, a.instantiate_identity(), b.instantiate_identity()))
+        && (open
+            || variadic
+            || super::method_cmp::compare_arg_label(db, impl_m, trait_m, &mut vec![]))
+        && expected.iter().zip(given).all(|(a, b)| matches(*a, *b))
 }
 
 /// Interpret an unresolved impl path against a prospective trait. Reject
@@ -760,31 +801,6 @@ pub(crate) fn pending_impl_args<'db>(
     {
         return None;
     }
-    if !item.is_pending_derive(db) {
-        for (name, required) in methods {
-            match item
-                .methods(db)
-                .find(|method| method.name(db).to_opt() == Some(name))
-            {
-                Some(actual) if !signatures_may_match(db, required, actual) => return None,
-                None if required.body(db).is_none() => return None,
-                _ => {}
-            }
-        }
-        if def.assoc_types(db).any(|assoc| {
-            assoc.default_hir(db).is_none()
-                && assoc
-                    .name(db)
-                    .is_some_and(|name| !item.assoc_types(db).any(|a| a.name(db) == Some(name)))
-        }) || def.assoc_consts(db).any(|assoc| {
-            !assoc.has_default(db)
-                && assoc
-                    .name(db)
-                    .is_some_and(|name| item.const_(db, name).is_none())
-        }) {
-            return None;
-        }
-    }
     let path = item.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
     let lowering_cx = LoweringContext::deferred();
     let constraints =
@@ -812,6 +828,43 @@ pub(crate) fn pending_impl_args<'db>(
         }
         Err(_) => return None,
     };
+    if !item.is_pending_derive(db) {
+        let inst = TraitInstId::new(db, def, args.clone(), parts.bindings, ModeMarker::None);
+        for (name, required) in methods {
+            match item
+                .methods(db)
+                .find(|method| method.name(db).to_opt() == Some(name))
+            {
+                Some(actual) if !signatures_may_match(db, required, actual, inst) => return None,
+                None if required.body(db).is_none() => return None,
+                _ => {}
+            }
+        }
+        if args.len() == def.params(db).len() {
+            for actual in item.assoc_consts(db) {
+                if let Some(required) = actual.name(db).and_then(|name| def.const_(db, name))
+                    && let Some(expected) = required.ty_binder(db)
+                    && let Some(given) = actual.ty(db)
+                    && !compatible(db, expected.instantiate(db, &args), given)
+                {
+                    return None;
+                }
+            }
+        }
+        if def.assoc_types(db).any(|assoc| {
+            assoc.default_hir(db).is_none()
+                && assoc
+                    .name(db)
+                    .is_some_and(|name| !item.assoc_types(db).any(|a| a.name(db) == Some(name)))
+        }) || def.assoc_consts(db).any(|assoc| {
+            !assoc.has_default(db)
+                && assoc
+                    .name(db)
+                    .is_some_and(|name| item.const_(db, name).is_none())
+        }) {
+            return None;
+        }
+    }
     Some((args, constraints))
 }
 

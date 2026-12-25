@@ -4691,7 +4691,7 @@ impl<'db> TyChecker<'db> {
 
     fn pending_override_fits(
         &mut self,
-        method: Func<'db>,
+        (method, inherited): (Func<'db>, Vec<TyId<'db>>),
         receiver: ExprId,
         args: &[HirCallArg<'db>],
         method_span: DynLazySpan<'db>,
@@ -4725,6 +4725,12 @@ impl<'db> TyChecker<'db> {
             let Ok(mut callable) = Callable::new(db, func_ty, method_span, None) else {
                 return false;
             };
+            let inherited = self.table.instantiate_with_fresh_vars(inherited);
+            for (&param, arg) in callable.generic_args().iter().zip(inherited) {
+                if !arg.has_invalid(db) && !self.probe_method_types(param, arg) {
+                    return false;
+                }
+            }
             if let Some((generic_args, _)) = method_context
                 && let Err(error) = super::unify_explicit_call_generic_args(
                     &mut callable,
@@ -7569,6 +7575,11 @@ fn resolve_ident_expr<'db>(
         }
 
         let scope = block.scope;
+        if ref_frame.is_none()
+            && let Some(module) = crate::core::meta_pending::pending_block_value(db, scope, ident)
+        {
+            return ResolvedPathInBody::PendingDependency(module);
+        }
         let directive = QueryDirective::for_scope(db, scope).disallow_lex();
         let query = EarlyNameQueryId::new(db, ident, scope, directive);
         let bucket = resolve_query(db, query);

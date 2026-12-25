@@ -6691,3 +6691,207 @@ fn provider_header_extent_witness() {
         "[u8; 1]",
     );
 }
+
+#[test]
+fn reflection_inner_import_shadows_local() {
+    for import in ["N", "*"] {
+        assert_pending_query(
+            &format!(
+                "const fn length() -> usize {{
+ let N: usize = 2
+ {{ use generated::{import}
+ N }}
+}}
+impl Mark for [u8; length()] {{}}"
+            ),
+            "pub const N: usize = 1",
+            "Mark",
+            "[u8; 2]",
+        );
+    }
+}
+
+#[test]
+fn reflection_inner_import_shadows_parameter() {
+    for import in ["N", "*"] {
+        assert_pending_query(
+            &format!(
+                "const fn length<const N: usize>() -> usize {{
+ use generated::{import}
+ N
+}}
+impl Mark for [u8; length<2>()] {{}}"
+            ),
+            "pub const N: usize = 1",
+            "Mark",
+            "[u8; 2]",
+        );
+    }
+}
+
+#[test]
+fn reflection_explicit_reexport_member() {
+    settled_extent(
+        "mod middle {
+ pub const N: usize = 1
+ pub use ingot::generated::*
+}
+use middle::N
+impl Mark for [u8; N] {}",
+        "pub const N: usize = 2",
+    );
+}
+
+#[test]
+fn reflection_solved_inherent_bounds() {
+    for predicates in [
+        "U: Missing, T: Bind<Out = U>",
+        "T: Bind<Out = U>, U: Missing",
+    ] {
+        let errors = generation_query(
+            &format!(
+                "pub trait Missing {{}}
+impl Missing for bool {{}}
+pub struct W<T> {{ x:T }}
+impl<T,U> W<T> where {predicates} {{ pub const N: usize = 2 }}
+pub trait Bind {{ type Out }}
+impl Bind for Target {{ type Out = bool }}
+impl Mark for [u8; W<Target>::N] {{}}
+static_assert(W<Target>::N == 2)"
+            ),
+            "pub struct Ready {}",
+            "Mark",
+            "[u8; 2]",
+        );
+        assert!(errors.is_empty(), "{errors}");
+    }
+}
+
+#[test]
+fn reflection_incompatible_default() {
+    for method in [
+        "read(self, _ n: bool) -> usize { 2 }",
+        "read(self) -> bool { true }",
+    ] {
+        settled_extent(
+            &format!(
+                "{FIRST_READ}
+pub trait Second {{ const fn {method} }}
+impl generated::Pick for Target {{}}"
+            ),
+            "pub use ingot::Second as Pick",
+        );
+    }
+}
+
+#[test]
+fn reflection_incompatible_methods() {
+    for (params, required, decl, method, goal) in [
+        (
+            "",
+            "read(self, _ n: [u8; 1])",
+            "read(self, _ n: [u8; 2])",
+            "read(self, _ n: [u8; 2]) {}",
+            "Known",
+        ),
+        (
+            "",
+            "read(self)",
+            "read<T>(self)",
+            "read<T>(self) {}",
+            "Known",
+        ),
+        (
+            "<T>",
+            "read(self) -> T",
+            "read(self) -> usize",
+            "read(self) -> usize { 1 }",
+            "Known<bool>",
+        ),
+    ] {
+        let errors = generation_query(
+            &format!(
+                "pub trait Known{params} {{ const fn {required} }}
+impl generated::Other{} for Target {{ const fn {method} }}",
+                if params.is_empty() { "" } else { "<bool>" }
+            ),
+            &format!("pub trait Other{params} {{ const fn {decl} }}"),
+            goal,
+            "Target",
+        );
+        assert!(errors.is_empty(), "{errors}");
+    }
+}
+
+#[test]
+fn reflection_incompatible_constant() {
+    let errors = generation_query(
+        "pub trait Known { const X: bool }
+impl generated::Other for Target { const X: usize = 1 }",
+        "pub trait Other { const X: usize }",
+        "Known",
+        "Target",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn reflection_nested_extent_witness() {
+    for (items, extent, subject) in [
+        ("const SIZE: usize = Holder<DepYes>::N", "SIZE", "[u8; 1]"),
+        (
+            "const fn size() -> usize { Holder<DepYes>::N }",
+            "size()",
+            "[u8; 1]",
+        ),
+        ("", "Holder<DepYes>::N + 1", "[u8; 2]"),
+    ] {
+        check_witness(
+            &format!("{EXTENT_IMPL}\n{items}\nimpl Outer for [u8; {extent}] {{}}"),
+            "",
+            subject,
+        );
+    }
+}
+
+#[test]
+fn reflection_predicate_extent_witness() {
+    for items in [
+        "pub trait Through2<A> {}
+impl Through2<[u8; 1]> for u256 {}
+impl<T: Through2<[u8; Holder<DepYes>::N]>> Outer for (T,) {}",
+        "pub trait Through2 { type Out }
+impl Through2 for u256 { type Out = [u8; 1] }
+impl<T: Through2<Out = [u8; Holder<DepYes>::N]>> Outer for (T,) {}",
+        "pub trait Through2 { type Item }
+impl Through2 for u256 { type Item = [u8; Holder<DepYes>::N] }
+impl<T: Through2<Item = [u8; 1]>> Outer for (T,) {}",
+    ] {
+        check_witness(&format!("{EXTENT_IMPL}\n{items}"), "", "(u256,)");
+    }
+}
+
+#[test]
+fn reflection_inherent_extent_witness() {
+    check_witness(
+        "impl<T: Mark> Holder<T> { pub const N: usize = 1 }
+impl Outer for [u8; Holder<DepYes>::N] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_unused_binding_has_no_witness() {
+    check_witness_dependency(
+        &format!(
+            "{EXTENT_IMPL}
+pub trait Through2 {{ type Item }}
+impl Through2 for u256 {{ type Item = [u8; Holder<DepYes>::N] }}
+impl<T: Through2> Outer for (T,) {{}}"
+        ),
+        "",
+        "(u256,)",
+        false,
+    );
+}

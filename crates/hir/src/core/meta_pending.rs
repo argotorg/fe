@@ -18,8 +18,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Default)]
 struct CheckCx<'db> {
-    use_memo: FxHashMap<Use<'db>, Option<Mod<'db>>>,
-    use_visited: FxHashSet<Use<'db>>,
+    use_memo: FxHashMap<(Use<'db>, NameDomain), Option<Mod<'db>>>,
+    use_visited: FxHashSet<(Use<'db>, NameDomain)>,
 }
 
 fn mod_display_name(db: &dyn HirAnalysisDb, m: Mod<'_>) -> String {
@@ -74,20 +74,21 @@ struct PendingImport<'db> {
 fn use_crosses_pending_mod<'db>(
     db: &'db dyn HirAnalysisDb,
     use_item: Use<'db>,
+    domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
-    if let Some(&cached) = cx.use_memo.get(&use_item) {
+    if let Some(&cached) = cx.use_memo.get(&(use_item, domain)) {
         return cached;
     }
     let is_top = cx.use_visited.is_empty();
-    if !cx.use_visited.insert(use_item) {
+    if !cx.use_visited.insert((use_item, domain)) {
         return None;
     }
-    let result = use_crosses_pending_mod_uncached(db, use_item, cx);
+    let result = use_crosses_pending_mod_uncached(db, use_item, domain, cx);
     // A settled prefix can shadow a pending glob inspected on the way.
     // Its negative answer says nothing about those nested imports.
     if is_top || result.is_some() {
-        cx.use_memo.insert(use_item, result);
+        cx.use_memo.insert((use_item, domain), result);
     }
     if is_top {
         cx.use_visited.clear();
@@ -98,6 +99,7 @@ fn use_crosses_pending_mod<'db>(
 fn use_crosses_pending_mod_uncached<'db>(
     db: &'db dyn HirAnalysisDb,
     use_item: Use<'db>,
+    domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
     let path = use_item.path(db).to_opt()?;
@@ -111,9 +113,7 @@ fn use_crosses_pending_mod_uncached<'db>(
         let Partial::Present(UsePathSegment::Ident(name)) = last else {
             return None;
         };
-        return [NameDomain::TYPE, NameDomain::VALUE]
-            .into_iter()
-            .find_map(|domain| lexical_pending_import(db, scope, *name, domain, true, cx));
+        return lexical_pending_import(db, scope, *name, domain, true, cx);
     }
     let mut cur: Option<PathId<'db>> = None;
     for (idx, seg) in prefixes.iter().enumerate() {
@@ -143,7 +143,17 @@ fn use_crosses_pending_mod_uncached<'db>(
             }
             // Follow re-export chains inside `mod_scope` for the next segment.
             let next_seg = segs.get(idx + 1);
-            if let Some(m) = mod_scope_reexport_pending(db, mod_scope, next_seg, cx) {
+            if let Some(m) = mod_scope_reexport_pending(
+                db,
+                mod_scope,
+                next_seg,
+                if idx + 1 == prefixes.len() {
+                    domain
+                } else {
+                    NameDomain::TYPE
+                },
+                cx,
+            ) {
                 return Some(m);
             }
         } else if idx == 0 {
@@ -157,6 +167,7 @@ fn mod_scope_reexport_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
     next_seg: Option<&Partial<UsePathSegment<'db>>>,
+    domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
     let s_graph = mod_scope.scope_graph(db);
@@ -166,12 +177,14 @@ fn mod_scope_reexport_pending<'db>(
         };
         let bound = use_bound_name(db, u);
         let matches = match (bound, next_seg) {
-            (None, _) => true,
+            (None, Some(Partial::Present(UsePathSegment::Ident(want)))) => {
+                !has_explicit_settled_binding(db, mod_scope, *want, domain, cx)
+            }
             (_, Some(Partial::Present(UsePathSegment::Glob))) => true,
             (Some(b), Some(Partial::Present(UsePathSegment::Ident(want)))) => b == *want,
             _ => false,
         };
-        if matches && let Some(m) = use_crosses_pending_mod(db, u, cx) {
+        if matches && let Some(m) = use_crosses_pending_mod(db, u, domain, cx) {
             return Some(m);
         }
     }
@@ -182,6 +195,7 @@ fn collect_pending_imports<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
     wanted: Option<IdentId<'db>>,
+    domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Vec<PendingImport<'db>> {
     let mut out = Vec::new();
@@ -194,7 +208,7 @@ fn collect_pending_imports<'db>(
         if wanted.is_some() && bound_name.is_some() && wanted != bound_name {
             continue;
         }
-        if let Some(pending_mod) = use_crosses_pending_mod(db, u, cx) {
+        if let Some(pending_mod) = use_crosses_pending_mod(db, u, domain, cx) {
             out.push(PendingImport {
                 pending_mod,
                 bound_name,
@@ -223,7 +237,7 @@ pub(crate) fn pending_trait_import<'db>(
     }
     let mut cx = CheckCx::default();
     std::iter::successors(Some(scope), |s| s.parent(db)).find_map(|s| {
-        collect_pending_imports(db, s, None, &mut cx)
+        collect_pending_imports(db, s, None, NameDomain::TYPE, &mut cx)
             .first()
             .map(|import| import.pending_mod)
     })
@@ -331,7 +345,7 @@ fn has_explicit_settled_binding<'db>(
         if let ItemKind::Use(u) = child {
             if !u.is_glob(db)
                 && use_bound_name(db, u) == Some(ident)
-                && use_crosses_pending_mod(db, u, cx).is_none()
+                && use_crosses_pending_mod(db, u, domain, cx).is_none()
                 && settled_use_occupies_domain(db, u, mod_scope, domain)
             {
                 return true;
@@ -343,33 +357,24 @@ fn has_explicit_settled_binding<'db>(
     false
 }
 
-/// Returns `true` if `ident` is a generic parameter in any lexically enclosing
-/// item of `scope` occupying `domain`.
 fn is_generic_param_in_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     ident: IdentId<'db>,
     domain: NameDomain,
 ) -> bool {
-    let mut cur = Some(scope);
-    while let Some(s) = cur {
-        if let ScopeId::Item(item) = s
-            && let Some(owner) = GenericParamOwner::from_item_opt(item)
-        {
-            for param in owner.params_list(db).data(db) {
-                let param_domain = match param {
-                    GenericParam::Type(_) => NameDomain::TYPE,
-                    GenericParam::Const(_) => NameDomain::VALUE,
-                };
-                if param_domain == domain && param.name().to_opt() == Some(ident) {
-                    return true;
-                }
+    if let ScopeId::Item(item) = scope
+        && let Some(owner) = GenericParamOwner::from_item_opt(item)
+    {
+        for param in owner.params_list(db).data(db) {
+            let param_domain = match param {
+                GenericParam::Type(_) => NameDomain::TYPE,
+                GenericParam::Const(_) => NameDomain::VALUE,
+            };
+            if param_domain == domain && param.name().to_opt() == Some(ident) {
+                return true;
             }
         }
-        if matches!(s, ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))) {
-            break;
-        }
-        cur = s.parent(db);
     }
     false
 }
@@ -456,40 +461,74 @@ fn lexical_pending_import<'db>(
     include_globs: bool,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
-    if is_generic_param_in_scope(db, scope, ident, domain) {
-        return None;
-    }
     // Search blocks from the inside out. A module does not inherit
     // imports from its parent.
     let mut current = scope;
     loop {
+        if is_generic_param_in_scope(db, current, ident, domain) {
+            return None;
+        }
         let module = matches!(
             current,
             ScopeId::Item(ItemKind::TopMod(_) | ItemKind::Mod(_))
         );
-        if module || matches!(current, ScopeId::Block(..)) {
-            let imports = collect_pending_imports(db, current, Some(ident), cx);
-            if let Some(import) = imports.iter().find(|imp| imp.bound_name == Some(ident)) {
-                return Some(import.pending_mod);
-            }
-            if (!module || !imports.is_empty())
-                && has_explicit_settled_binding(db, current, ident, domain, cx)
-            {
-                return None;
-            }
-            if include_globs
-                && let Some(glob) = imports.iter().find(|imp| imp.bound_name.is_none())
-                && !is_builtin_or_primitive_name(ident.data(db).as_str(), domain)
-                && !resolves_to_builtin_prelude(db, current, ident, domain)
-            {
-                return Some(glob.pending_mod);
-            }
-            if module {
-                return None;
-            }
+        if (module || matches!(current, ScopeId::Block(..)))
+            && let Some(result) = import_at_scope(db, current, ident, domain, include_globs, cx)
+        {
+            return result;
+        }
+        if module {
+            return None;
         }
         current = current.parent(db)?;
     }
+}
+
+pub(crate) fn pending_block_value<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ident: IdentId<'db>,
+) -> Option<Mod<'db>> {
+    if !matches!(scope, ScopeId::Block(..)) || !may_generate_provider(db, scope) {
+        return None;
+    }
+    import_at_scope(
+        db,
+        scope,
+        ident,
+        NameDomain::VALUE,
+        true,
+        &mut CheckCx::default(),
+    )
+    .flatten()
+}
+
+// None continues the lexical search. A settled binding stops it.
+fn import_at_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    current: ScopeId<'db>,
+    ident: IdentId<'db>,
+    domain: NameDomain,
+    include_globs: bool,
+    cx: &mut CheckCx<'db>,
+) -> Option<Option<Mod<'db>>> {
+    let imports = collect_pending_imports(db, current, Some(ident), domain, cx);
+    if let Some(import) = imports.iter().find(|imp| imp.bound_name == Some(ident)) {
+        return Some(Some(import.pending_mod));
+    }
+    if (matches!(current, ScopeId::Block(..)) || !imports.is_empty())
+        && has_explicit_settled_binding(db, current, ident, domain, cx)
+    {
+        return Some(None);
+    }
+    if include_globs
+        && let Some(glob) = imports.iter().find(|imp| imp.bound_name.is_none())
+        && !is_builtin_or_primitive_name(ident.data(db).as_str(), domain)
+        && !resolves_to_builtin_prelude(db, current, ident, domain)
+    {
+        return Some(Some(glob.pending_mod));
+    }
+    None
 }
 
 fn scope_is_inside_mod<'db>(

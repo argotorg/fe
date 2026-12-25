@@ -4884,10 +4884,22 @@ impl<'db> ImplTrait<'db> {
     pub(crate) fn candidate_header_inputs(
         self,
         db: &'db dyn HirAnalysisDb,
+        binding: Option<IdentId<'db>>,
     ) -> Option<(Vec<TyId<'db>>, PredicateListId<'db>)> {
         let header = self.lower_impl_header(db, true).ok()?;
+        if let Some(name) = binding {
+            let ty = crate::analysis::ty::trait_lower::candidate_binding(db, self, name, || {
+                Some(header.inst)
+            })?;
+            return Some((vec![ty], header.assumptions));
+        }
         let mut args = header.inst.args(db).clone();
         args[0] = header.raw_self;
+        args.extend(header.inst.assoc_type_bindings(db).values().copied());
+        for predicate in header.assumptions.list(db) {
+            args.extend(predicate.args(db).iter().copied());
+            args.extend(predicate.assoc_type_bindings(db).values().copied());
+        }
         Some((args, header.assumptions))
     }
 
