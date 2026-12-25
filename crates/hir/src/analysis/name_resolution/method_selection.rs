@@ -6,16 +6,15 @@ use thin_vec::ThinVec;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::{
-        is_scope_visible_from,
-        traits_in_scope::{traits_available_for_selection, visible_candidates},
-    },
+    name_resolution::traits_in_scope::{traits_available_for_selection, visible_candidates},
     ty::{
         binder::Binder,
         canonical::{Canonical, Canonicalized, Solution},
         closure::{CallableTrait, callable_insts},
         fold::TyFoldable as _,
-        method_table::{MethodProbe, ProbedMethod, collect_methods, probe_method},
+        method_table::{
+            MethodProbe, ProbedMethod, collect_methods, is_inherent_method_visible, probe_method,
+        },
         normalize::normalize_from_assumptions,
         trait_def::{
             ImplementorId, ImplementorOrigin, TraitInstId, method_impls_for_ty, probe_impl_bounds,
@@ -404,25 +403,6 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
             .original()
             .ingot_view(self.db)
             .unwrap_or_else(|| self.scope.ingot_view(self.db));
-        if view.stage(self.db) == common::ingot::Stage::InterfaceInput
-            && collect_methods(self.db, view)
-                .pending_impls
-                .iter()
-                .any(|item| {
-                    item.funcs(self.db)
-                        .any(|f| f.name(self.db).to_opt() == Some(self.method_name))
-                        && pending_impl_may_apply(
-                            self.db,
-                            self.receiver.canonical(),
-                            self.scope,
-                            self.assumptions,
-                            item.ty(self.db),
-                            (*item).into(),
-                        )
-                })
-        {
-            return Err(PendingReason::Input);
-        }
         self.candidates.inherent_methods = probe_method(
             self.db,
             view,
@@ -435,6 +415,38 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
         )?
         .into_iter()
         .collect();
+        // A hidden method can affect the visibility diagnostic only when
+        // there is no visible inherent match.
+        let has_visible = self
+            .candidates
+            .inherent_methods
+            .iter()
+            .any(|m| is_inherent_method_visible(self.db, m.def, self.scope));
+        if view.stage(self.db) == common::ingot::Stage::InterfaceInput
+            && collect_methods(self.db, view)
+                .pending_impls
+                .iter()
+                .any(|item| {
+                    item.funcs(self.db).any(|f| {
+                        f.name(self.db).to_opt() == Some(self.method_name)
+                            && (!has_visible
+                                || is_inherent_method_visible(
+                                    self.db,
+                                    CallableDef::Func(f),
+                                    self.scope,
+                                ))
+                    }) && pending_impl_may_apply(
+                        self.db,
+                        self.receiver.canonical(),
+                        self.scope,
+                        self.assumptions,
+                        item.ty(self.db),
+                        (*item).into(),
+                    )
+                })
+        {
+            return Err(PendingReason::Input);
+        }
         Ok(())
     }
 
@@ -771,7 +783,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let methods = &self.candidates.inherent_methods;
         let mut visible = methods
             .iter()
-            .filter(|m| self.is_inherent_method_visible(m.def));
+            .filter(|m| is_inherent_method_visible(self.db, m.def, self.scope));
         match (visible.next(), visible.next()) {
             (Some(_), Some(_)) => Ok(Choice::Ambiguous(methods.iter().map(|m| m.def).collect())),
             (Some(&method), None) => Ok(Choice::Selected(MethodCandidate::InherentMethod(method))),
@@ -1234,10 +1246,6 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 ))
             }
         }
-    }
-
-    fn is_inherent_method_visible(&self, def: CallableDef) -> bool {
-        is_scope_visible_from(self.db, def.scope(), self.scope)
     }
 
     /// Which trait candidates count among several: those of a trait in

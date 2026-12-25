@@ -119,6 +119,14 @@ fn collect_methods_cycle_initial<'db>(
     MethodTable::new()
 }
 
+pub(crate) fn is_inherent_method_visible(
+    db: &dyn HirAnalysisDb,
+    def: CallableDef,
+    scope: ScopeId,
+) -> bool {
+    crate::analysis::name_resolution::is_scope_visible_from(db, def.scope(), scope)
+}
+
 pub(crate) fn probe_method<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
@@ -244,6 +252,7 @@ impl<'db> MethodBucket<'db> {
     ) -> ProbeResult<'db> {
         let db = table.db;
         let mut result = ProbeResult::default();
+        let mut hidden_pending = false;
         let ty = saturate_ty_for_method_probe(table, query.receiver);
         for (&cand_key, funcs) in self.methods.iter() {
             let Some(&func) = funcs.get(&name) else {
@@ -265,7 +274,13 @@ impl<'db> MethodBucket<'db> {
             let key_ty = table.instantiate_to_term(key_ty);
 
             let status = match_probe_key(table, key_ty, ty, scope, query.assumptions);
-            result.pending |= matches!(status, Err(UnificationError::PendingDependency));
+            if matches!(status, Err(UnificationError::PendingDependency)) {
+                if is_inherent_method_visible(db, func, scope) {
+                    result.pending = true;
+                } else {
+                    hidden_pending = true;
+                }
+            }
             if status.is_ok() {
                 let bound = canonical_query.canonicalize_solution(
                     db,
@@ -283,6 +298,14 @@ impl<'db> MethodBucket<'db> {
             table.rollback_to(snapshot);
         }
 
+        if hidden_pending
+            && !result
+                .methods
+                .iter()
+                .any(|&(def, _)| is_inherent_method_visible(db, def, scope))
+        {
+            result.pending = true;
+        }
         result
     }
 }

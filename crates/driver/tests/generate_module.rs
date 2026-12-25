@@ -6526,6 +6526,25 @@ fn provider_incompatible_members() {
 }
 
 #[test]
+fn provider_pending_inherent_method_visibility() {
+    let items = r#"
+impl Target { pub const fn read(self) -> usize { 1 } }
+pub mod sibling {
+    impl ingot::generated::Ready {
+        VIS const fn read(self) -> usize { 2 }
+    }
+}
+const fn length() -> usize { Target {}.read() }
+impl Mark for [u8; length()] {}
+"#;
+    let output = "pub struct Ready {}";
+    let errors = generation_query(&items.replace("VIS", ""), output, "Mark", "[u8; 1]");
+    assert!(errors.is_empty(), "{errors}");
+
+    pending_extent(&items.replace("VIS", "pub"), output);
+}
+
+#[test]
 fn provider_unrelated_method() {
     let errors = generation_query(
         &format!(
