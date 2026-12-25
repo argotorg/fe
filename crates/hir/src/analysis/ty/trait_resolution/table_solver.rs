@@ -175,8 +175,11 @@ fn pending_header_may_match<'db>(
     lhs: TyId<'db>,
     rhs: TyId<'db>,
 ) -> bool {
-    let lhs = lhs.fold_with(db, table);
-    let rhs = rhs.fold_with(db, table);
+    let mut operand = |ty: TyId<'db>| {
+        super::super::const_ty::normalize_const_tys_for_comparison(db, ty.fold_with(db, table))
+    };
+    let lhs = operand(lhs);
+    let rhs = operand(rhs);
     match (lhs.data(db), rhs.data(db)) {
         (TyData::TyApp(lf, lx), TyData::TyApp(rf, rx)) => {
             pending_header_may_match(db, table, *lf, *rf)
@@ -1429,6 +1432,9 @@ enum CandidateKind<'db> {
 /// Retain the form last submitted and retry only after a substitution changes it.
 #[derive(Clone)]
 struct Subgoals<'db> {
+    // Projection comparisons skipped during rigid header matching need
+    // the substitutions established by the rest of this branch.
+    header: Option<(TraitInstId<'db>, TraitInstId<'db>)>,
     ready: Vec<TraitInstId<'db>>,
     delayed: Vec<(TraitInstId<'db>, super::PendingReason)>,
 }
@@ -1438,6 +1444,7 @@ impl<'db> From<Vec<TraitInstId<'db>>> for Subgoals<'db> {
         Self {
             ready,
             delayed: Vec::new(),
+            header: None,
         }
     }
 }
@@ -2039,7 +2046,10 @@ impl<'db> TraitResolutionContext<'db> {
         let mut bindings = common::indexmap::IndexMap::new();
         for binding in goal.assoc_type_bindings(db).keys() {
             if let Some(ty) =
-                super::super::trait_lower::lower_candidate_impl_assoc_ty(db, item, binding.name)
+                super::super::trait_lower::candidate_binding(db, item, binding.name, || {
+                    (args.len() == goal.args(db).len())
+                        .then(|| TraitInstId::new_simple(db, goal.def(db), args.clone()))
+                })
             {
                 bindings.insert(AssocBinding::of(binding.name), ty);
             }
@@ -2051,28 +2061,52 @@ impl<'db> TraitResolutionContext<'db> {
             assumptions: constraints,
             require_impl: false,
         });
-        if !probe
-            .goal
-            .args(db)
-            .iter()
-            .zip(goal.args(db))
-            .all(|(&a, &b)| pending_header_may_match(db, &mut table, a, b))
-        {
-            return Transition::Reject;
-        }
-        for (&binding, &expected) in goal.assoc_type_bindings(db) {
-            if let Some(actual) = probe.goal.bound_assoc_ty(db, binding)
-                && !pending_header_may_match(db, &mut table, actual, expected)
-            {
-                return Transition::Reject;
-            }
-        }
+        let mut goals = Subgoals::from(probe.assumptions.list(db).to_vec());
+        goals.header = Some((probe.goal, goal));
         self.continue_pending(
             table,
-            probe.assumptions.list(db).to_vec().into(),
+            goals,
             assumptions,
             super::PendingReason::PendingTraitPath,
         )
+    }
+
+    fn match_pending_header(
+        &self,
+        table: &mut PersistentUnificationTable<'db>,
+        candidate: TraitInstId<'db>,
+        goal: TraitInstId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        let db = self.db;
+        let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
+            db,
+            self.origin_ingot,
+            goal,
+        );
+        let args = candidate
+            .args(db)
+            .iter()
+            .copied()
+            .zip(goal.args(db).iter().copied());
+        let bindings = goal
+            .assoc_type_bindings(db)
+            .iter()
+            .filter_map(|(&key, &expected)| Some((candidate.bound_assoc_ty(db, key)?, expected)));
+        let mut deferred = Vec::new();
+        for (a, b) in args.chain(bindings) {
+            if !pending_header_may_match(db, table, a, b) {
+                return false;
+            }
+            if a.has_projection(db) || b.has_projection(db) {
+                deferred.push((a, b));
+            }
+        }
+        deferred.into_iter().all(|(a, b)| {
+            let a = normalize_for_comparison(db, a.fold_with(db, table), scope, assumptions, true);
+            let b = normalize_for_comparison(db, b.fold_with(db, table), scope, assumptions, true);
+            pending_header_may_match(db, table, a, b)
+        })
     }
 
     fn continue_pending(
@@ -2082,6 +2116,11 @@ impl<'db> TraitResolutionContext<'db> {
         assumptions: PredicateListId<'db>,
         reason: super::PendingReason,
     ) -> ContextTransition<Self> {
+        if let Some((candidate, goal)) = remaining_goals.header
+            && !self.match_pending_header(&mut table, candidate, goal, assumptions)
+        {
+            return Transition::Reject;
+        }
         if let Some(other) = remaining_goals.wake(self.db, &mut table) {
             return Transition::Answer(SolverAnswer::Pending(reason.max(other)));
         }
@@ -2784,6 +2823,10 @@ impl<'db> TraitResolutionContext<'db> {
         assumptions: PredicateListId<'db>,
         reason: super::PendingReason,
     ) -> ContextTransition<Self> {
+        self.continue_pending(table, self.pending_goals(kind), assumptions, reason)
+    }
+
+    fn pending_goals(&self, kind: CandidateKind<'db>) -> Subgoals<'db> {
         let goals = match kind {
             CandidateKind::TraitImpl {
                 constraints,
@@ -2797,7 +2840,7 @@ impl<'db> TraitResolutionContext<'db> {
             CandidateKind::NormalizeImpl { constraints, .. } => constraints.list(self.db).to_vec(),
             _ => Vec::new(),
         };
-        self.continue_pending(table, goals.into(), assumptions, reason)
+        goals.into()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2816,25 +2859,6 @@ impl<'db> TraitResolutionContext<'db> {
         let candidate_flags = collect_flags(self.db, candidate_inst);
         let target_flags = collect_flags(self.db, target_inst);
         if (candidate_flags | target_flags).contains(TyFlags::HAS_PENDING) {
-            if !candidate_inst
-                .args(self.db)
-                .iter()
-                .zip(target_inst.args(self.db))
-                .all(|(&candidate, &target)| {
-                    pending_header_may_match(self.db, &mut table, candidate, target)
-                })
-            {
-                return Transition::Reject;
-            }
-            // Requested bindings share the substitutions from the positional
-            // arguments, just as in unify_trait_inst_parts.
-            for (&binding, &target) in target_inst.assoc_type_bindings(self.db) {
-                if let Some(candidate) = candidate_inst.bound_assoc_ty(self.db, binding)
-                    && !pending_header_may_match(self.db, &mut table, candidate, target)
-                {
-                    return Transition::Reject;
-                }
-            }
             let reason = match super::super::visitor::pending_reason(self.db, candidate_inst) {
                 Some(super::PendingReason::GeneratedModule) => super::PendingReason::AuthoredImpl,
                 Some(other) => other,
@@ -2842,7 +2866,9 @@ impl<'db> TraitResolutionContext<'db> {
             };
             let reason = super::super::visitor::pending_reason(self.db, target_inst)
                 .map_or(reason, |other| reason.max(other));
-            return self.pending_candidate(table, kind, assumptions, reason);
+            let mut goals = self.pending_goals(kind);
+            goals.header = Some((candidate_inst, target_inst));
+            return self.continue_pending(table, goals, assumptions, reason);
         }
         let can_skip_projection_scan = !candidate_flags.contains(TyFlags::HAS_PROJECTION)
             && !target_flags.contains(TyFlags::HAS_PROJECTION)

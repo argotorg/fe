@@ -138,6 +138,9 @@ fn use_crosses_pending_mod_uncached<'db>(
             if let Some(m) = mod_scope_reexport_pending(db, mod_scope, next_seg, None, cx) {
                 return Some(m);
             }
+        } else if idx == 0 {
+            // Stay in the current traversal so cyclic imports terminate.
+            return mod_scope_reexport_pending(db, scope, Some(seg), Some(NameDomain::TYPE), cx);
         }
     }
     None

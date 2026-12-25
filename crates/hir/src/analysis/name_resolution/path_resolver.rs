@@ -2657,19 +2657,20 @@ fn resolve_type_member<'db>(
     // Implementations and variants are indexed by the resulting constructor.
     // Normalize computed receivers (`TyData::TypeEval`) for candidate discovery
     // while retaining the written receiver `ty` for diagnostics and call checking.
-    let lookup_ty =
-        if ty.contains_type_eval(db) && lowering_cx.const_bodies() == ConstBodyLowering::Eager {
-            let normalized = normalize_ty(db, ty, scope, assumptions);
-            if normalized.has_invalid(db) {
-                return Err(PathResError::new(
-                    PathResErrorKind::InvalidReceiverType(normalized),
-                    path.parent(db).unwrap_or(path),
-                ));
-            }
-            normalized
-        } else {
-            ty
-        };
+    let lookup_ty = if (ty.contains_type_eval(db) || ty.has_projection(db))
+        && lowering_cx.const_bodies() == ConstBodyLowering::Eager
+    {
+        let normalized = normalize_ty(db, ty, scope, assumptions);
+        if normalized.has_invalid(db) {
+            return Err(PathResError::new(
+                PathResErrorKind::InvalidReceiverType(normalized),
+                path.parent(db).unwrap_or(path),
+            ));
+        }
+        normalized
+    } else {
+        ty
+    };
 
     // Try to resolve as an enum variant. Variants take precedence over
     // associated consts so that a const sharing a variant's name can
@@ -2867,18 +2868,15 @@ fn resolve_type_member<'db>(
     let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
     let record_operands = lowering_cx.records_const_dependencies();
     for (inst, ty_candidate) in assoc_tys.iter().copied() {
-        // Type values need the selected projection to record its proof at CTFE.
-        // A concrete type's associated shape is its projection, as
-        // `<T as Tr>::Step`'s is, which its mode applies to; the
-        // impl's value it normalizes to has none.
-        let ty_candidate = match inst.project_assoc_ty(db, ident) {
-            Some(projection)
-                if (resolve_tail_as_value && is_tail || *ty_candidate.kind(db) == Kind::Shape)
-                    && !matches!(ty_candidate.data(db), TyData::AssocTy(_)) =>
-            {
-                projection
-            }
-            _ => ty_candidate,
+        // Preserve the proof through aliases, fields and nested arguments.
+        // Lookup can need a normalized receiver, but the projection must
+        // retain the written receiver and its prerequisite projections.
+        let ty_candidate = if matches!(ty_candidate.data(db), TyData::AssocTy(_)) {
+            ty_candidate
+        } else {
+            inst.with_self_ty(db, ty)
+                .project_assoc_ty(db, ident)
+                .unwrap_or(ty_candidate)
         };
         let mut faults = Vec::new();
         let mut operands = Vec::new();
@@ -3584,7 +3582,7 @@ fn visible_trait_candidates<'db, T>(
     if let Some(reason) = pending
         .into_iter()
         .filter(|(def, _)| {
-            !has_visible || def.is_some_and(|def| available.contains(&def)) || imports_pending
+            !has_visible || def.is_none_or(|def| available.contains(&def)) || imports_pending
         })
         .map(|(_, reason)| reason)
         .max()

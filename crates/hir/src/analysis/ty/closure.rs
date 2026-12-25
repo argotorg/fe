@@ -53,7 +53,11 @@ impl CallableTrait {
         (this.trait_(db, trait_.scope()) == Some(trait_)).then_some(this)
     }
 
-    fn trait_<'db>(self, db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Option<Trait<'db>> {
+    pub(crate) fn trait_<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+    ) -> Option<Trait<'db>> {
         let name = if self.mut_receiver { "FnMut" } else { "Fn" };
         resolve_core_trait(db, scope, &["functional", name])
     }

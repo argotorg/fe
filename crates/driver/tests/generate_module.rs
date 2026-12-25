@@ -3489,7 +3489,7 @@ static_assert(cross_probe::FOUND)
     });
     assert!(
         recorded_dep,
-        "expected `FrozenModulePlan.impl_ingots` to record both `{app_url}` and `{dep_url}`"
+        "expected `FrozenModulePlan.impl_ingots` for {subject} to record both `{app_url}` and `{dep_url}`"
     );
 }
 
@@ -6123,15 +6123,208 @@ impl Mark for [u8; length()] {}",
     assert!(errors.is_empty(), "{errors}");
 }
 
-#[test]
-fn provider_selected_operator_binary() {
-    pending_extent(
-        "impl generated::Add for Target { const fn add(own self, _ other: own Target) -> Target { self } }
+const BINARY_ADD: &str = "impl generated::Add for Target { const fn add(own self, _ other: own Target) -> Target { self } }
 const fn length() -> usize {
-    let _ = Target {} + Target {}
+    let a = Target {}
+    let b = Target {}
+    let _ = a + b
     1
 }
+impl Mark for [u8; length()] {}";
+
+#[test]
+fn provider_selected_operator_binary() {
+    let output = "pub use core::ops::Add";
+    let errors = check_generated(
+        &format!("quote {{ {output} }}"),
+        &format!("pub struct Target {{}}\npub trait Mark {{}}\n{BINARY_ADD}"),
+    );
+    assert!(errors.is_empty(), "{errors}");
+    pending_extent(BINARY_ADD, output);
+}
+
+#[test]
+fn provider_overloaded_binary() {
+    let items = format!(
+        "impl core::ops::Add<bool> for Target {{ const fn add(own self, _ other: own bool) -> Target {{ self }} }}\n{BINARY_ADD}"
+    );
+    let output = "pub use core::ops::Add";
+    pending_extent(&items, output);
+
+    // Only the settled overload accepts a boolean RHS.
+    let errors = generation_query(
+        &items.replace("let b = Target {}", "let b = true"),
+        output,
+        "Mark",
+        "[u8; 1]",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_callable_value() {
+    pending_extent(
+        "impl generated::Fn<()> for Target {
+    type Out = usize
+    const fn call(self) -> usize { 1 }
+}
+const fn length() -> usize {
+    let f = Target {}
+    f()
+}
 impl Mark for [u8; length()] {}",
-        "pub use core::ops::Add",
+        "pub use core::functional::Fn",
+    );
+    pending_extent(
+        "impl generated::FnMut<()> for Target {
+    type Out = usize
+    const fn call_mut(mut self) -> usize { 1 }
+}
+const fn length() -> usize {
+    let mut f = Target {}
+    f()
+}
+impl Mark for [u8; length()] {}",
+        "pub use core::functional::FnMut",
+    );
+}
+
+#[test]
+fn provider_rejected_only_method() {
+    pending_extent(
+        "pub struct W<T> { pub x: T }
+pub trait Missing {}
+pub trait First { const fn read(self) -> usize }
+impl<T: Missing> First for W<T> { const fn read(self) -> usize { 2 } }
+const fn length() -> usize { W { x: Target {} }.read() }
+impl Mark for [u8; length()] {}",
+        "pub trait Second { const fn read(self) -> usize }
+impl self::Second for ingot::W<ingot::Target> { const fn read(self) -> usize { 1 } }",
+    );
+}
+
+#[test]
+fn provider_import_prefix() {
+    assert_pending_query(
+        "use generated::sub\nuse sub::Known\nimpl Known for Target {}",
+        "pub mod sub { pub use ingot::Mark as Known }",
+        "Mark",
+        "Target",
+    );
+    assert_pending_query(
+        "use generated::sub\nuse sub::Known\nimpl Mark for Known {}",
+        "pub mod sub { pub type Known = bool }",
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn provider_method_sibling_bounds() {
+    for predicates in [
+        "T: Bind<Out = U>, U: Missing",
+        "U: Missing, T: Bind<Out = U>",
+    ] {
+        let errors = generation_query(
+            &format!(
+                "pub struct W<T> {{ x: T }}
+pub trait Bind {{ type Out }}
+impl Bind for Target {{ type Out = bool }}
+pub trait Missing {{}}
+pub trait First {{ const fn read(self) -> usize }}
+impl First for W<Target> {{ const fn read(self) -> usize {{ 1 }} }}
+impl<T, U> generated::Second<T> for W<T> where {predicates} {{ const fn read(self) -> usize {{ 2 }} }}
+const fn length() -> usize {{ W {{ x: Target {{}} }}.read() }}
+impl Mark for [u8; length()] {{}}"
+            ),
+            "pub trait Second<T> { const fn read(self) -> usize }",
+            "Mark",
+            "[u8; 1]",
+        );
+        assert!(errors.is_empty(), "{errors}");
+    }
+}
+
+fn ruled_out_header(items: &str, goal: &str) {
+    let errors = generation_query(items, "pub use ingot::Known as Pick", goal, "Target");
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn provider_inherited_binding() {
+    ruled_out_header(
+        "pub trait Known { type Out = bool }\nimpl generated::Pick for Target {}",
+        "Known<Out = u256>",
+    );
+}
+
+#[test]
+fn provider_const_binding() {
+    ruled_out_header(
+        "pub trait Known { type Out }\nimpl generated::Pick for Target { type Out = [u8; 1] }",
+        "Known<Out = [u8; 2]>",
+    );
+    ruled_out_header(
+        "pub trait Known<T> {}\nimpl generated::Pick<[u8; 1]> for Target {}",
+        "Known<[u8; 2]>",
+    );
+}
+
+#[test]
+fn provider_normalized_binding() {
+    ruled_out_header(
+        "pub trait Pick { type Item }
+impl Pick for Target { type Item = bool }
+pub trait Known { type Out }
+impl generated::Pick for Target { type Out = <Target as Pick>::Item }",
+        "Known<Out = u256>",
+    );
+}
+
+#[test]
+fn provider_nested_witness() {
+    check_witness("type Get = Holder<DepYes>::Out", "", "Get");
+    check_witness(
+        "pub struct Box<T> { value: T }\nimpl Outer for Box<bool> {}",
+        "",
+        "Box<Holder<DepYes>::Out>",
+    );
+    check_witness(
+        "pub trait Next { type Item }\nimpl Next for bool { type Item = bool }",
+        "",
+        "Holder<DepYes>::Out::Item",
+    );
+    check_witness(
+        "use core::reflect::{field, field_ty}\npub struct Record { x: Holder<DepYes>::Out }",
+        "",
+        "field_ty(field(Record, 0))",
+    );
+}
+
+#[test]
+fn provider_visible_reexport() {
+    assert_pending_query(
+        "pub trait First { type Out }
+pub trait Second { type Out }
+impl First for Target { type Out = bool }
+impl generated::Other for Target { type Out = u256 }
+impl Mark for Target::Out {}",
+        "pub use ingot::Second as Other",
+        "Mark",
+        "bool",
+    );
+}
+
+#[test]
+fn provider_hidden_competitor() {
+    pending_extent(
+        "pub mod hidden {
+    pub trait First { const fn read(self) -> usize }
+    impl self::First for ingot::Target { const fn read(self) -> usize { 2 } }
+}
+const fn length() -> usize { Target {}.read() }
+impl Mark for [u8; length()] {}",
+        "pub trait Second { const fn read(self) -> usize }
+impl self::Second for ingot::Target { const fn read(self) -> usize { 1 } }",
     );
 }

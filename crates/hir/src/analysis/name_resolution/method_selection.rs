@@ -152,7 +152,12 @@ pub(crate) fn select_callable_value_method<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
-    let select = |name: &str| {
+    let select = |mut_receiver| {
+        let callable = CallableTrait { mut_receiver };
+        let def = callable
+            .trait_(db, scope)
+            .ok_or(MethodSelectionError::NotFound)?;
+        let name = callable.method();
         let name = IdentId::new(db, name.to_string());
         select_filtered_method(
             db,
@@ -160,12 +165,12 @@ pub(crate) fn select_callable_value_method<'db>(
             name,
             scope,
             assumptions,
-            TraitFilter::CallableTraits,
+            TraitFilter::CallableTraits(def),
             |_| true,
         )
     };
-    match select("call") {
-        Err(MethodSelectionError::NotFound) => select("call_mut"),
+    match select(false) {
+        Err(MethodSelectionError::NotFound) => select(true),
         selected => selected,
     }
 }
@@ -208,7 +213,18 @@ pub(crate) enum TraitFilter<'db> {
     Trait(Trait<'db>),
     /// The methods of the core callable traits, which are visible
     /// whether or not they are in scope.
-    CallableTraits,
+    CallableTraits(Trait<'db>),
+    /// Both operands constrain a speculative binary impl.
+    Binary(Trait<'db>, TyId<'db>),
+}
+
+impl<'db> TraitFilter<'db> {
+    fn definition(self) -> Option<Trait<'db>> {
+        match self {
+            Self::Any => None,
+            Self::Trait(def) | Self::CallableTraits(def) | Self::Binary(def, _) => Some(def),
+        }
+    }
 }
 
 pub(crate) fn select_trait_method_candidates<'db>(
@@ -218,13 +234,14 @@ pub(crate) fn select_trait_method_candidates<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     trait_: Trait<'db>,
+    rhs: TyId<'db>,
 ) -> Result<AmbiguousTraitMethods<'db>, MethodSelectionError<'db>> {
     let receiver_ty = receiver.original();
     if receiver_ty.is_ty_var(db) {
         return Err(MethodSelectionError::ReceiverTypeMustBeKnown);
     }
 
-    let filter = TraitFilter::Trait(trait_);
+    let filter = TraitFilter::Binary(trait_, rhs);
     let candidates =
         assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter);
 
@@ -242,12 +259,12 @@ pub(crate) fn select_trait_method_candidates<'db>(
     // them. Multiple candidates are impls for different generic arguments,
     // like `Div<u256>` and `Div<Wei>`, and the caller disambiguates them.
     let traits = &selector.candidates.traits;
+    if !selector.candidates.pending_trait_paths.is_empty() {
+        return Err(MethodSelectionError::PendingDependency(
+            PendingReason::PendingTraitPath,
+        ));
+    }
     if traits.is_empty() {
-        if !selector.candidates.pending_trait_paths.is_empty() {
-            return Err(MethodSelectionError::PendingDependency(
-                PendingReason::PendingTraitPath,
-            ));
-        }
         return Err(MethodSelectionError::NotFound);
     }
     Ok(selector.trait_method_candidates(traits.iter().copied()))
@@ -322,14 +339,35 @@ pub(super) fn pending_impl_may_apply<'db>(
         return false;
     }
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    constraints.list(db).iter().all(|constraint| {
-        let goal = constraint.fold_with(db, &mut table);
-        let query = CanonicalGoalQuery::new(db, goal, assumptions);
-        !matches!(
-            is_goal_query_satisfiable(db, cx, &query),
-            GoalSatisfiability::UnSat(_)
-        )
-    })
+    // Keep substitutions local to this impl. A sibling may bind an open
+    // argument, making an earlier undecided goal decidable.
+    let mut ready = constraints.list(db).to_vec();
+    let mut delayed = Vec::new();
+    loop {
+        while let Some(goal) = ready.pop() {
+            let goal = goal.fold_with(db, &mut table);
+            let query = CanonicalGoalQuery::new(db, goal, assumptions);
+            match is_goal_query_satisfiable(db, cx, &query) {
+                GoalSatisfiability::UnSat(_) => return false,
+                GoalSatisfiability::Satisfied(solution) => {
+                    let solved = query.extract_solution(&mut table, solution).inst;
+                    let _ = table.unify(goal, solved);
+                }
+                _ => delayed.push(goal),
+            }
+        }
+        delayed.retain(|goal| {
+            let folded = goal.fold_with(db, &mut table);
+            if folded == *goal {
+                return true;
+            }
+            ready.push(folded);
+            false
+        });
+        if ready.is_empty() {
+            return true;
+        }
+    }
 }
 
 impl<'db, 'a> CandidateAssembler<'db, 'a> {
@@ -539,47 +577,52 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
         for view in search_views.into_iter().flatten() {
             // A pending trait path has no lowered implementor yet. Its
             // authored methods can still compete for this receiver.
-            if view.stage(self.db) == common::ingot::Stage::InterfaceInput
-                && self.filter != TraitFilter::CallableTraits
-            {
-                let env = crate::analysis::ty::trait_def::ingot_trait_env(self.db, view);
+            if view.stage(self.db) == common::ingot::Stage::InterfaceInput {
+                let db = self.db;
+                let env = crate::analysis::ty::trait_def::ingot_trait_env(db, view);
                 for &item in &env.pending_trait_impls {
+                    let method = item
+                        .methods(db)
+                        .find(|f| f.name(db).to_opt() == Some(self.method_name));
+                    let mut receiver = self.receiver.canonical();
+                    let mut header = item.ty(db);
+                    if let Some(def) = self.filter.definition() {
+                        let Some(required) = def.method_defs(db).get(&self.method_name).copied()
+                        else {
+                            continue;
+                        };
+                        if method.is_none() && required.body(db).is_none() {
+                            continue;
+                        }
+                        let Some((args, _)) =
+                            crate::analysis::ty::trait_lower::pending_impl_args(db, item, def)
+                        else {
+                            continue;
+                        };
+                        if let TraitFilter::Binary(_, rhs) = self.filter
+                            && let Some(&other) = args.get(1)
+                        {
+                            // Freshen both operands together, including a default RHS of Self.
+                            receiver = Canonical::new(
+                                db,
+                                TyId::tuple_with_elems(db, &[self.receiver.original(), rhs]),
+                            );
+                            header = TyId::tuple_with_elems(db, &[header, other]);
+                        }
+                    }
                     if pending_impl_may_apply(
-                        self.db,
-                        self.receiver.canonical(),
+                        db,
+                        receiver,
                         self.scope,
                         self.assumptions,
-                        item.ty(self.db),
+                        header,
                         item.into(),
                     ) {
-                        // An absent override can inherit a default from the
-                        // unresolved trait. Explicit signatures can be probed.
-                        let method = item
-                            .methods(self.db)
-                            .find(|f| f.name(self.db).to_opt() == Some(self.method_name));
-                        if let TraitFilter::Trait(def) = self.filter {
-                            let Some(required) =
-                                def.method_defs(self.db).get(&self.method_name).copied()
-                            else {
-                                continue;
-                            };
-                            if (method.is_none() && required.body(self.db).is_none())
-                                || crate::analysis::ty::trait_lower::pending_impl_args(
-                                    self.db, item, def,
-                                )
-                                .is_none()
-                            {
-                                continue;
-                            }
-                        }
                         self.candidates.pending_trait_paths.push(method);
                     }
                 }
             }
-            let trait_def = match self.filter {
-                TraitFilter::Trait(def) => Some(def),
-                _ => None,
-            };
+            let trait_def = self.filter.definition();
             let implementors =
                 method_impls_for_ty(self.db, view, trait_def, self.receiver.canonical());
             for &imp in implementors {
@@ -589,11 +632,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
     }
 
     fn allow_trait(&self, trait_def: Trait<'db>) -> bool {
-        match self.filter {
-            TraitFilter::Any => true,
-            TraitFilter::Trait(trait_) => trait_ == trait_def,
-            TraitFilter::CallableTraits => CallableTrait::of(self.db, trait_def).is_some(),
-        }
+        self.filter.definition().is_none_or(|def| def == trait_def)
     }
 
     fn insert_impl_trait_method_cand(&mut self, implementor: ImplementorId<'db>) {
@@ -770,13 +809,20 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         // override can remove the sole provider's exemption from imports.
         if self.filter == TraitFilter::Any {
             let applicable = || checked.iter().filter(|(_, check)| check.is_applicable());
-            let pending =
-                if applicable().count() == 1 && !self.candidates.pending_trait_paths.is_empty() {
-                    Some(PendingReason::PendingTraitPath)
-                } else {
-                    crate::core::meta_pending::pending_trait_import(self.db, self.scope)
-                        .map(|_| PendingReason::GeneratedModule)
-                };
+            // Empty method probes on paths must fall through to type lookup.
+            // A dot call handles NotFound after it exhausts those alternatives.
+            let count = applicable().count();
+            let pending = if count == 1 && !self.candidates.pending_trait_paths.is_empty() {
+                Some(PendingReason::PendingTraitPath)
+            } else if !checked.is_empty()
+                && count <= 1
+                && crate::core::meta_pending::may_generate_provider(self.db, self.scope)
+            {
+                Some(PendingReason::GeneratedModule)
+            } else {
+                crate::core::meta_pending::pending_trait_import(self.db, self.scope)
+                    .map(|_| PendingReason::GeneratedModule)
+            };
             if let Some(reason) = pending
                 && !applicable().any(self.trait_visible())
             {
@@ -1214,7 +1260,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         &self,
     ) -> impl Fn(&(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)) -> bool {
         let available = self.available_traits();
-        let callable = self.filter == TraitFilter::CallableTraits;
+        let callable = matches!(self.filter, TraitFilter::CallableTraits(_));
         move |(cand, _)| callable || available.contains(&cand.trait_def(self.db))
     }
 

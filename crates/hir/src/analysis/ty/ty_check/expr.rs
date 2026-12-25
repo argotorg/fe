@@ -2485,6 +2485,10 @@ impl<'db> TyChecker<'db> {
                 self.push_diag(BodyDiag::TypeMustBeKnown(callee_span));
                 return ExprProp::invalid(self.db);
             }
+            Err(MethodSelectionError::PendingDependency(reason)) => {
+                self.env.defer_for(reason);
+                return ExprProp::invalid(self.db);
+            }
             Err(_) => {
                 self.push_diag(BodyDiag::NotCallable(callee_span, callee_ty));
                 return ExprProp::invalid(self.db);
@@ -6863,6 +6867,17 @@ impl<'db> TyChecker<'db> {
                 }
                 _ => vec![lhs_ty],
             };
+            let rhs = self
+                .env
+                .typed_expr(rhs_expr)
+                .unwrap_or_else(|| self.check_expr_unknown(rhs_expr));
+            if rhs.ty.has_invalid(self.db) {
+                return ExprProp::invalid(self.db);
+            }
+            if self.refuse_waiting_literal(rhs.ty, rhs_expr.span(self.body()).into()) {
+                return ExprProp::invalid(self.db);
+            }
+
             let mut candidates = Vec::new();
             let mut selection_err = None;
             for &candidate_ty in &lhs_candidates {
@@ -6874,6 +6889,7 @@ impl<'db> TyChecker<'db> {
                     self.env.scope(),
                     method_assumptions,
                     trait_def,
+                    rhs.ty,
                 ) {
                     Ok(methods) => candidates.extend(
                         methods
@@ -6915,17 +6931,6 @@ impl<'db> TyChecker<'db> {
                 }
                 _ => {}
             }
-            let rhs = self
-                .env
-                .typed_expr(rhs_expr)
-                .unwrap_or_else(|| self.check_expr_unknown(rhs_expr));
-            if rhs.ty.has_invalid(self.db) {
-                return ExprProp::invalid(self.db);
-            }
-            if self.refuse_waiting_literal(rhs.ty, rhs_expr.span(self.body()).into()) {
-                return ExprProp::invalid(self.db);
-            }
-
             let mut viable = if lhs_candidates.len() == 1 && candidates.len() == 1 {
                 candidates
             } else {

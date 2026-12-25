@@ -311,6 +311,17 @@ pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    candidate_binding(db, impl_trait, name, || {
+        impl_trait.candidate_trait_inst_result(db).ok()
+    })
+}
+
+pub(super) fn candidate_binding<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+    name: IdentId<'db>,
+    instance: impl FnOnce() -> Option<TraitInstId<'db>>,
+) -> Option<TyId<'db>> {
     if impl_trait.is_pending_derive(db) {
         return Some(TyId::invalid(
             db,
@@ -327,7 +338,7 @@ pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
         return assoc.candidate_ty(db).map(|ty| without_cycle(db, ty));
     }
 
-    let trait_inst = impl_trait.candidate_trait_inst_result(db).ok()?;
+    let trait_inst = instance()?;
     let default = trait_inst
         .def(db)
         .assoc_types(db)
@@ -689,6 +700,16 @@ pub(crate) fn pending_impl_args<'db>(
     item: ImplTrait<'db>,
     def: Trait<'db>,
 ) -> Option<(Vec<TyId<'db>>, PredicateListId<'db>)> {
+    // A re-export can change the trait's spelling, but cannot add members
+    // to it. In particular an impl defining Out cannot block normalization
+    // of a different trait that does not declare Out.
+    if item
+        .assoc_types(db)
+        .filter_map(|assoc| assoc.name(db))
+        .any(|name| def.assoc_ty(db, name).is_none())
+    {
+        return None;
+    }
     let path = item.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
     let lowering_cx = LoweringContext::deferred();
     let constraints =
