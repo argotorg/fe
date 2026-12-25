@@ -134,6 +134,7 @@ pub(crate) struct LoweringContext<'db> {
     /// segments still resolve with their own arguments and defaults.
     pub(crate) constructor_head: Option<PathId<'db>>,
     const_bodies: ConstBodyLowering,
+    pub(crate) normalize_projection_receivers: bool,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
     impl_assoc_type: Option<ImplTrait<'db>>,
@@ -160,9 +161,19 @@ impl<'db> LoweringContext<'db> {
         Self::for_const_bodies(ConstBodyLowering::Deferred)
     }
 
+    /// A Type operand defers const bodies for CTFE, but unlike an item
+    /// signature it can select impls to resolve a projection's next segment.
+    pub(crate) fn type_operand() -> Self {
+        Self {
+            normalize_projection_receivers: true,
+            ..Self::deferred()
+        }
+    }
+
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            normalize_projection_receivers: const_bodies == ConstBodyLowering::Eager,
             constructor_head: None,
             impl_assoc_type: None,
             resolutions: None,

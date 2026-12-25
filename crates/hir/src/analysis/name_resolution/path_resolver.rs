@@ -2669,8 +2669,9 @@ fn resolve_type_member<'db>(
     // Implementations and variants are indexed by the resulting constructor.
     // Normalize computed receivers (`TyData::TypeEval`) for candidate discovery
     // while retaining the written receiver `ty` for diagnostics and call checking.
-    let lookup_ty = if (ty.contains_type_eval(db) || ty.has_projection(db))
-        && lowering_cx.const_bodies() == ConstBodyLowering::Eager
+    let lookup_ty = if (ty.contains_type_eval(db)
+        && lowering_cx.const_bodies() == ConstBodyLowering::Eager)
+        || (ty.has_projection(db) && lowering_cx.normalize_projection_receivers)
     {
         let normalized = normalize_ty(db, ty, scope, assumptions);
         if normalized.has_invalid(db) {

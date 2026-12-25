@@ -5568,7 +5568,7 @@ impl<'db> TyChecker<'db> {
                 .is_type_val(self.db)
                 .is_some()
         {
-            self.record_operands(LoweringContext::deferred())
+            self.record_operands(LoweringContext::type_operand())
         } else {
             self.operand_lowering_context()
         };
