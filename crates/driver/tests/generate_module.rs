@@ -7562,3 +7562,83 @@ fn reflection_alias_skipped_loop_store() {
         true,
     );
 }
+
+#[test]
+fn reflection_borrowed_match() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+const fn inspect(_ x: ref usize) -> usize {{
+ match x {{ 1 => 1, _ => 2 }}
+}}
+const fn length() -> usize {{
+ let n = Holder<DepYes>::N
+ inspect(ref n)
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+    for (value, expected) in [
+        ("if Holder<DepYes>::N == 1 { E::A(1) } else { E::B }", true),
+        ("E::A(Holder<DepYes>::N)", false),
+    ] {
+        check_witness_dependency(
+            &format!(
+                "{EXTENT_IMPL}
+pub enum E {{ A(usize), B }}
+const fn inspect(_ x: ref E) -> usize {{
+ match x {{ E::A(_) => 1, E::B => 2 }}
+}}
+const fn length() -> usize {{
+ let e = {value}
+ inspect(ref e)
+}}
+impl Outer for [u8; length()] {{}}"
+            ),
+            "",
+            "[u8; 1]",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn reflection_conditional_destination() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+const fn pick(_ pair: mut (usize, usize), _ first: bool) -> mut usize {{
+ if first {{ mut pair.0 }} else {{ mut pair.1 }}
+}}
+const fn length() -> usize {{
+ var pair: (usize, usize) = (1, 1)
+ let slot = mut pick(mut pair, Holder<DepYes>::N == 1)
+ slot = 2
+ pair.1
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_unused_provider_field() {
+    check_witness_dependency(
+        &format!(
+            "{EXTENT_IMPL}
+struct Provider {{ first: usize, second: usize }}
+const fn read_second() -> usize uses (p: Provider) {{ p.second }}
+const fn length() -> usize {{
+ with (Provider = Provider {{ first: Holder<DepYes>::N, second: 1 }}) {{ read_second() }}
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+        false,
+    );
+}
