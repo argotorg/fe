@@ -1843,6 +1843,9 @@ impl<'db> TyCheckEnv<'db> {
     ///
     pub(super) fn finish(mut self, table: &mut UnificationTable<'db>) -> TypedBody<'db> {
         let mut prober = Prober::new(table, self.scope());
+        for support in self.site_support.values_mut() {
+            *support = support.clone().fold_with(self.db, &mut prober);
+        }
 
         self.expr_ty
             .values_mut()

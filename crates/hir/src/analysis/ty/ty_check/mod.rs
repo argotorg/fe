@@ -4205,6 +4205,40 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    // Path resolution can see a partial application. Keep the constructor's
+    // inference variables here so finalization folds any later constraints too.
+    fn record_constructor_bounds(
+        &mut self,
+        site: crate::analysis::semantic::SemOrigin<'db>,
+        ty: TyId<'db>,
+    ) {
+        use crate::analysis::probe::Demand;
+        if ty.has_invalid(self.db) {
+            return;
+        }
+        let goals = super::trait_resolution::application_constraints(self.db, ty);
+        self.record_demands(site, goals.iter().copied().map(Demand::Prove).collect());
+    }
+
+    fn record_demands(
+        &mut self,
+        site: crate::analysis::semantic::SemOrigin<'db>,
+        residual: Vec<crate::analysis::probe::Demand<'db>>,
+    ) {
+        use crate::analysis::probe::{Lowered, Witnessed};
+        if residual.is_empty() {
+            return;
+        }
+        let env = crate::analysis::semantic::ImplEnv::new(
+            self.db,
+            self.env.scope(),
+            self.env.assumptions(),
+            vec![],
+        );
+        let (_, support) = Lowered::new(Witnessed::new((), Default::default()), residual).seal(env);
+        self.record_support(site, support);
+    }
+
     fn record_support(
         &mut self,
         site: crate::analysis::semantic::SemOrigin<'db>,

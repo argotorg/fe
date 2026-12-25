@@ -8253,6 +8253,16 @@ type Chosen = Identity<DepYes>";
 }
 
 #[test]
+fn reflection_projected_declaration_bound_support() {
+    let extra = "trait Through { type Out }
+impl Through for DepYes { type Out = Holder<DepYes>::Out }
+struct Projected<T: Through> where T::Out: Outer { x: T }
+const fn give<T: Through>() -> Type where T::Out: Outer { bool }";
+    check_witness(extra, "", "give<DepYes>()");
+    check_witness(extra, "let _ = Projected { x: DepYes {} }", "bool");
+}
+
+#[test]
 fn reflection_nominal_argument_support() {
     let extra = "struct Wrap<T: Mark> { x: T }
 const fn give<T>() -> Type { bool }
@@ -8262,6 +8272,26 @@ const fn omitted<T = Wrap<DepYes>>() -> Type { bool }";
     check_witness(extra, "", "omitted()");
     check_witness_dependency(extra, "", "omitted<u8>()", false);
     check_witness(extra, "let _: Wrap<DepYes> = Wrap { x: DepYes {} }", "bool");
+    let extra = format!(
+        "{extra}
+struct Pair<T: Mark>(T)
+enum Choice<T: Mark> {{ One(T) }}
+const fn make<T: Mark>(_ x: own T) -> Wrap<T> {{ Wrap {{ x }} }}"
+    );
+    for value in [
+        "Wrap { x: DepYes {} }",
+        "Pair(DepYes {})",
+        "Choice::One(DepYes {})",
+        "make(DepYes {})",
+    ] {
+        check_witness(&extra, &format!("let _ = {value}"), "bool");
+        check_witness_dependency(
+            &extra,
+            &format!("if false {{ let _ = {value} }}"),
+            "bool",
+            false,
+        );
+    }
 }
 
 #[test]

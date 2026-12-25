@@ -1518,6 +1518,19 @@ impl<'db> Callable<'db> {
                 continue;
             }
             let constraint = constraint.at_mode(db, self.mode);
+            // The checked obligation retains the reduced goal. Preserve the
+            // projections needed to reach it at the call that uses the bound.
+            tc.record_demands(
+                crate::analysis::semantic::SemOrigin::Expr(call_expr),
+                constraint
+                    .args(db)
+                    .iter()
+                    .chain(constraint.assoc_type_bindings(db).values())
+                    .copied()
+                    .filter(|ty| ty.has_projection(db))
+                    .map(crate::analysis::probe::Demand::Normalize)
+                    .collect(),
+            );
             let constraint = self.normalize_with_trait_evidence(db, constraint);
             let constraint = tc.normalize_trait_goal(constraint);
             if collect_flags(db, constraint).contains(TyFlags::HAS_INVALID) {

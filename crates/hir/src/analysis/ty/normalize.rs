@@ -46,12 +46,12 @@ where
     ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
 }
 
-pub(crate) fn normalize_reflection_input<'db>(
+pub(crate) fn normalize_reflection_input<'db, T: TyFoldable<'db>>(
     db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
+    ty: T,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> crate::analysis::probe::Witnessed<'db, TyId<'db>> {
+) -> crate::analysis::probe::Witnessed<'db, T> {
     let mut normalizer = TypeNormalizer::new(db, scope, assumptions, true);
     normalizer.proof = Some(ProofEvidence::default());
     let ty = ty.fold_with(db, &mut normalizer);

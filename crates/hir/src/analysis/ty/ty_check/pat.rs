@@ -162,10 +162,16 @@ impl<'db> TyChecker<'db> {
 
     fn ready_constructor(
         &mut self,
+        pat: PatId,
         ty: TyId<'db>,
         ctor: ConstructorKind<'db>,
         fields: Vec<PatternAnalysisStatus>,
     ) -> PatternAnalysisStatus {
+        if let ConstructorKind::Type(nominal) | ConstructorKind::Variant(_, nominal) = ctor
+            && nominal.adt_def(self.db).is_some()
+        {
+            self.record_constructor_bounds(crate::analysis::semantic::SemOrigin::Pat(pat), nominal);
+        }
         let fields = match self.collect_ready_roots(fields) {
             Ok(fields) => fields,
             Err(status) => return status,
@@ -468,7 +474,7 @@ impl<'db> TyChecker<'db> {
         let fields = self.check_tuple_like_pattern_elems(pat_tup, &elem_tys, rest_range, None);
         let ctor = self.type_constructor_kind(unified, expected);
         let analysis = if is_valid {
-            self.ready_constructor(expected, ctor, fields)
+            self.ready_constructor(pat, expected, ctor, fields)
         } else {
             PatternAnalysisStatus::Invalid
         };
@@ -635,7 +641,7 @@ impl<'db> TyChecker<'db> {
                 } else {
                     {
                         let ctor = self.type_constructor_kind(ty, expected);
-                        (ty, self.ready_constructor(expected, ctor, Vec::new()))
+                        (ty, self.ready_constructor(pat, expected, ctor, Vec::new()))
                     }
                 }
             }
@@ -771,6 +777,7 @@ impl<'db> TyChecker<'db> {
                             PatternAnalysisStatus::Invalid
                         } else {
                             self.ready_constructor(
+                                pat,
                                 semantic_ty,
                                 ConstructorKind::Variant(variant.variant, semantic_ty),
                                 Vec::new(),
@@ -951,7 +958,7 @@ impl<'db> TyChecker<'db> {
         } else if semantic_ty.has_invalid(self.db) || !unpacked.is_valid || !is_valid {
             PatternAnalysisStatus::Invalid
         } else {
-            self.ready_constructor(semantic_ty, ctor, fields)
+            self.ready_constructor(pat, semantic_ty, ctor, fields)
         };
         self.finish_pat_check(pat, expected, semantic_ty, analysis)
     }
@@ -1226,7 +1233,10 @@ impl<'db> TyChecker<'db> {
             }
             Partial::Present(Pat::Path(..)) if expected.field_types(self.db).is_empty() => {
                 let ctor = ConstructorKind::Type(expected);
-                (expected, self.ready_constructor(expected, ctor, Vec::new()))
+                (
+                    expected,
+                    self.ready_constructor(pat, expected, ctor, Vec::new()),
+                )
             }
             Partial::Present(Pat::Path(..)) => (
                 self.emit_unit_variant_expected(pat, record_like),
@@ -1376,7 +1386,7 @@ impl<'db> TyChecker<'db> {
         if invalid {
             PatternAnalysisStatus::Invalid
         } else {
-            self.ready_constructor(semantic_ty, ctor, canonical_fields)
+            self.ready_constructor(pat, semantic_ty, ctor, canonical_fields)
         }
     }
 

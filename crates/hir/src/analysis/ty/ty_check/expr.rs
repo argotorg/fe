@@ -5258,6 +5258,15 @@ impl<'db> TyChecker<'db> {
     fn finish_call(&mut self, expr: ExprId, callable: Callable<'db>) -> ExprProp<'db> {
         self.check_drop_call(expr, callable.callable_def());
         let ret_ty = callable.ret_ty(self.db);
+        if matches!(
+            callable.callable_def(),
+            CallableDef::StructCtor(_) | CallableDef::VariantCtor(_)
+        ) {
+            self.record_constructor_bounds(
+                crate::analysis::semantic::SemOrigin::Expr(expr),
+                ret_ty,
+            );
+        }
         let ret_ty = self.normalize_ty(ret_ty);
         // black_box returns its argument type. Diagnose known non-scalar
         // arguments here, while the source call span is still available.
@@ -6205,6 +6214,10 @@ impl<'db> TyChecker<'db> {
                     self.env
                         .register_record_init_lowering(expr, RecordInitLowering::Struct);
                     self.check_record_init_fields(&record_like, expr);
+                    self.record_constructor_bounds(
+                        crate::analysis::semantic::SemOrigin::Expr(expr),
+                        ty,
+                    );
                     ExprProp::new(ty, true)
                 } else {
                     let diag =
@@ -6251,6 +6264,10 @@ impl<'db> TyChecker<'db> {
                         RecordInitLowering::EnumVariant(variant),
                     );
                     self.check_record_init_fields(&record_like, expr);
+                    self.record_constructor_bounds(
+                        crate::analysis::semantic::SemOrigin::Expr(expr),
+                        ty,
+                    );
                     ExprProp::new(ty, true)
                 } else {
                     let diag = BodyDiag::record_expected(self.db, span.path().into(), None);

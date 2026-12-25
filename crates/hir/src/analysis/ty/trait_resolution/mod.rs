@@ -1048,6 +1048,25 @@ fn check_ty_wf_structural<'db>(
     check_structural_inner(db, solve_cx, ty, None)
 }
 
+impl<'db> WfEvidence<'db> {
+    fn normalize<T: TyFoldable<'db> + super::visitor::TyVisitable<'db> + Copy>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        input: T,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> T {
+        let (value, proof) =
+            super::normalize::normalize_reflection_input(db, input, scope, assumptions)
+                .into_parts();
+        self.witnesses.extend(proof.witnesses);
+        if let Some(reason) = super::visitor::pending_reason(db, value) {
+            reason.record(&mut self.pending);
+        }
+        value
+    }
+}
+
 fn check_structural_inner<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
@@ -1108,12 +1127,12 @@ fn check_structural_inner<'db>(
     }
 
     if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_) | TyData::TypeEval(_)) {
-        let normalized = normalize_ty(
-            db,
-            ty,
-            solve_cx.origin_scope(db),
-            solve_cx.assumptions().extend_all_bounds(db),
-        );
+        let scope = solve_cx.origin_scope(db);
+        let assumptions = solve_cx.assumptions().extend_all_bounds(db);
+        let normalized = match evidence.as_deref_mut() {
+            Some(log) => log.normalize(db, ty, scope, assumptions),
+            None => normalize_ty(db, ty, scope, assumptions),
+        };
         return check_goals_wf_inner(
             db,
             solve_cx,
@@ -1205,7 +1224,10 @@ pub(crate) fn check_goals_wf_inner<'db>(
     goals
         .iter()
         .find_map(|&goal| {
-            let goal = goal.normalize(db, scope, solve_cx.assumptions());
+            let goal = match evidence.as_deref_mut() {
+                Some(log) => log.normalize(db, goal, scope, solve_cx.assumptions()),
+                None => goal.normalize(db, scope, solve_cx.assumptions()),
+            };
             unsatisfied_goal(db, solve_cx, goal, evidence.as_deref_mut())
         })
         .unwrap_or(WellFormedness::WellFormed)
