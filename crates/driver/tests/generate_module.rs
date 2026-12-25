@@ -7482,3 +7482,47 @@ impl Outer for [u8; length()] {{}}"
         false,
     );
 }
+
+#[test]
+fn reflection_alias_dynamic_index() {
+    check_extent_dependency(
+        "var vals: [usize; 2] = [1, 1]
+ let slot = mut vals[Holder<DepYes>::N]
+ slot = 2
+ vals[0]",
+        true,
+    );
+}
+
+#[test]
+fn reflection_alias_skipped_store() {
+    check_extent_dependency(
+        "var n: usize = 1
+ if Holder<DepYes>::N == 2 {
+     let alias = mut n
+     alias = 2
+ }
+ n",
+        true,
+    );
+}
+
+#[test]
+fn reflection_alias_materialized_after_store() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+const fn write(_ n: mut usize) -> usize {{
+ n = Holder<DepYes>::N
+ n
+}}
+const fn length() -> usize {{
+ var n: usize = 2
+ write(mut n)
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+}

@@ -960,7 +960,7 @@ enum CtfeSlot<'db> {
 #[derive(Clone)]
 enum CtfeValue<'db> {
     Value(CtfeConstValue<'db>),
-    Ref(CtfeRef),
+    Ref(CtfeRef<'db>),
 }
 
 #[derive(Clone)]
@@ -1475,10 +1475,12 @@ impl<'db> CtfeValue<'db> {
 }
 
 #[derive(Clone)]
-struct CtfeRef {
+struct CtfeRef<'db> {
     frame: usize,
     root: SLocalId,
-    path: Box<[CtfePathElem]>,
+    path: Vec<CtfePathElem>,
+    // Keep each dynamic selection at its original depth across reborrows.
+    indices: Vec<(usize, Witnesses<'db>)>,
 }
 
 #[derive(Clone)]
@@ -2411,7 +2413,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use crate::analysis::ty::ty_def::{BorrowKind, CapabilityKind};
         let body = self.frames[frame_idx].body;
         let mut writes = Vec::new();
-        let mut mutable_args = Vec::new();
         let mut definitions = FxHashMap::default();
         let mut pending = body.blocks[branch].terminator.kind.successors();
         let mut seen = rustc_hash::FxHashSet::default();
@@ -2446,7 +2447,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                     .filter(|arg| arg.required_mut)
                                     .map(|arg| arg.place.clone()),
                             );
-                            mutable_args.extend(
+                            writes.extend(
                                 args.iter()
                                     .filter(|arg| {
                                         matches!(
@@ -2456,7 +2457,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                             Some((CapabilityKind::Mut, _))
                                         )
                                     })
-                                    .map(|arg| arg.value),
+                                    .map(|arg| SPlace::new(arg.value)),
                             );
                         }
                     }
@@ -2465,55 +2466,64 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
             }
         }
-        // A skipped borrow has no runtime slot. Follow its definitions back
-        // to the place passed to the call, including forwarded references.
+        // A skipped borrow has no runtime slot. Trace stores and mutable
+        // arguments back through the same definitions, preserving projections.
+        let mut pending = Vec::new();
         let mut visited = rustc_hash::FxHashSet::default();
-        while let Some(local) = mutable_args.pop() {
-            if !visited.insert(local) {
-                continue;
-            }
-            writes.push(SPlace::new(local));
-            for &expr in definitions.get(&local).into_iter().flatten() {
-                match expr {
-                    SExpr::Borrow {
-                        place,
-                        kind: BorrowKind::Mut,
-                        ..
-                    } => writes.push(place.clone()),
-                    SExpr::UseValue(op) | SExpr::Forward(op) => mutable_args.push(op.value),
-                    _ => {}
-                }
-            }
-        }
-        for place in writes {
-            let mut support = match &self.frames[frame_idx].locals[place.local.index()] {
-                CtfeSlot::Uninit => continue,
-                CtfeSlot::Init(CtfeValue::Value(_)) => self.frames[frame_idx]
-                    .support
-                    .entry(place.local)
-                    .or_default(),
-                CtfeSlot::Init(CtfeValue::Ref(reference)) => {
-                    let reference = reference.clone();
-                    let mut root = self.frames[reference.frame]
-                        .support
-                        .entry(reference.root)
-                        .or_default();
-                    for step in &reference.path {
-                        root = root.component_mut(step.component());
+        for write in writes {
+            visited.clear();
+            pending.push(write);
+            while let Some(place) = pending.pop() {
+                if matches!(
+                    self.frames[frame_idx].locals[place.local.index()],
+                    CtfeSlot::Uninit
+                ) && visited.insert(place.local)
+                {
+                    for &expr in definitions.get(&place.local).into_iter().flatten() {
+                        let mut base = match expr {
+                            SExpr::Borrow {
+                                place,
+                                kind: BorrowKind::Mut,
+                                ..
+                            } => place.clone(),
+                            SExpr::UseValue(op) | SExpr::Forward(op) => SPlace::new(op.value),
+                            _ => continue,
+                        };
+                        for step in place.path.iter() {
+                            base.path.push(step.clone());
+                        }
+                        pending.push(base);
                     }
-                    root
                 }
-            };
-            for step in place.path.iter() {
-                let component = match step {
-                    Projection::Field(i)
-                    | Projection::VariantField { field_idx: i, .. }
-                    | Projection::Index(IndexSource::Constant(i)) => *i,
-                    _ => break,
+                let mut support = match &self.frames[frame_idx].locals[place.local.index()] {
+                    CtfeSlot::Uninit => continue,
+                    CtfeSlot::Init(CtfeValue::Value(_)) => self.frames[frame_idx]
+                        .support
+                        .entry(place.local)
+                        .or_default(),
+                    CtfeSlot::Init(CtfeValue::Ref(reference)) => {
+                        let reference = reference.clone();
+                        let mut root = self.frames[reference.frame]
+                            .support
+                            .entry(reference.root)
+                            .or_default();
+                        for step in &reference.path {
+                            root = root.component_mut(step.component());
+                        }
+                        root
+                    }
                 };
-                support = support.component_mut(component);
+                for step in place.path.iter() {
+                    let component = match step {
+                        Projection::Field(i)
+                        | Projection::VariantField { field_idx: i, .. }
+                        | Projection::Index(IndexSource::Constant(i)) => *i,
+                        _ => break,
+                    };
+                    support = support.component_mut(component);
+                }
+                support.extend(inputs.iter().copied());
             }
-            support.extend(inputs.iter().copied());
         }
     }
 
@@ -2708,30 +2718,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     // The address determines which old element survives. Keep
                     // that proof independent of the value copied into the slot.
                     let mut indices = Vec::new();
-                    if start < source_start {
-                        let prefix = place.path.len() - dst.path.len();
-                        for (offset, step) in dst.path.iter().enumerate() {
-                            if let Projection::Index(IndexSource::Dynamic(index)) = step
-                                && let Some(inputs) = self.frames[frame_idx].support.get(index)
-                            {
-                                let mut address = Vec::new();
-                                inputs.collect(&mut address);
-                                let depth = prefix + offset;
-                                let array = self.load_ref_value(
-                                    &CtfeRef {
-                                        frame: place.frame,
-                                        root: place.root,
-                                        path: place.path[..depth].into(),
-                                    },
-                                    origin,
-                                )?;
-                                indices.push((
-                                    depth,
-                                    array.ty(self.db).array_len(self.db),
-                                    address,
-                                ));
-                            }
-                        }
+                    for &(depth, ref address) in &place.indices {
+                        let array = self.load_ref_value(
+                            &CtfeRef {
+                                frame: place.frame,
+                                root: place.root,
+                                path: place.path[..depth].into(),
+                                indices: Vec::new(),
+                            },
+                            origin,
+                        )?;
+                        indices.push((depth, array.ty(self.db).array_len(self.db), address));
                     }
                     let mut target = self.frames[place.frame]
                         .support
@@ -2806,16 +2803,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     {
                         root.projected(&place.path).collect(&mut proof.witnesses);
                     }
-                    let r#ref = CtfeRef {
-                        frame: place.frame,
-                        root: place.root,
-                        path: place.path.into_boxed_slice(),
-                    };
                     let value = if arg.required_mut {
-                        self.ref_target(&r#ref, origin)?;
-                        CtfeValue::Ref(r#ref)
+                        self.ref_target(&place, origin)?;
+                        CtfeValue::Ref(place)
                     } else {
-                        CtfeValue::Value(self.load_ref_value(&r#ref, origin)?)
+                        CtfeValue::Value(self.load_ref_value(&place, origin)?)
                     };
                     effects.push((arg.binding_idx, value));
                 }
@@ -3096,7 +3088,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     && result_ty.as_capability(self.db).is_none()
                     && let CtfeValue::Ref(r#ref) = &read
                 {
-                    Ok(CtfeValue::Value(self.load_ref_value(r#ref, origin)?))
+                    projection = None;
+                    self.materialize_place(frame_idx, r#ref, origin)
                 } else {
                     Ok(read)
                 }
@@ -3320,15 +3313,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::ReadPlace { place } | SExpr::InspectPlace { place } => {
                 let place = self.resolve_place(frame_idx, &place, origin)?;
-                if let Some(root) = self.frames[place.frame].support.get(&place.root) {
-                    self.frames[frame_idx].result_support = root.projected(&place.path);
-                }
-                let r#ref = CtfeRef {
-                    frame: place.frame,
-                    root: place.root,
-                    path: place.path.into_boxed_slice(),
-                };
-                Ok(self.load_ref_value(&r#ref, origin).map(CtfeValue::Value)?)
+                self.materialize_place(frame_idx, &place, origin)
             }
             SExpr::Field { base, field } => {
                 let value = self.load_value(frame_idx, base, origin)?;
@@ -3368,19 +3353,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidProviderUse { origin }.into());
                 }
                 let place = self.resolve_place(frame_idx, &place, origin)?;
-                let r#ref = CtfeRef {
-                    frame: place.frame,
-                    root: place.root,
-                    path: place.path.into_boxed_slice(),
-                };
-                if let Some(root) = self.frames[r#ref.frame].support.get(&r#ref.root) {
-                    self.frames[frame_idx].result_support = root.projected(&r#ref.path);
-                }
+                // Borrowing records the address. The target can change before a read.
                 // Forming a borrow checks its projections, as at runtime, even
                 // when the borrow is never read or written. The check copies
                 // nothing, so it costs no more than resolving the place did.
-                self.ref_target(&r#ref, origin)?;
-                Ok(CtfeValue::Ref(r#ref))
+                self.ref_target(&place, origin)?;
+                Ok(CtfeValue::Ref(place))
             }
             SExpr::GetEnumTag { value } => {
                 let variant = self.read_discriminant(frame_idx, value, origin)?;
@@ -7888,7 +7866,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         frame_idx: usize,
         place: &SPlace<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<ResolvedPlace, CtfeError<'db>> {
+    ) -> Result<CtfeRef<'db>, CtfeError<'db>> {
         let start = self.term_support.as_ref().map(|p| p.witnesses.len());
         let root = self.read_slot(frame_idx, place.local, origin)?;
         if let (Some(start), Some(proof), CtfeValue::Value(_)) =
@@ -7897,14 +7875,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             proof.witnesses.truncate(start);
         }
         let mut resolved = match root {
-            CtfeValue::Ref(r#ref) => ResolvedPlace {
-                frame: r#ref.frame,
-                root: r#ref.root,
-                path: r#ref.path.into_vec(),
-            },
-            CtfeValue::Value(_) => ResolvedPlace {
+            CtfeValue::Ref(reference) => reference,
+            CtfeValue::Value(_) => CtfeRef {
                 frame: frame_idx,
                 root: place.local,
+                indices: Vec::new(),
                 path: Vec::new(),
             },
         };
@@ -7931,6 +7906,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     })?),
                 },
                 Projection::Index(IndexSource::Dynamic(index)) => {
+                    if let Some(inputs) = self.frames[frame_idx].support.get(index) {
+                        let mut address = Vec::new();
+                        inputs.collect(&mut address);
+                        if !address.is_empty() {
+                            resolved.indices.push((resolved.path.len(), address));
+                        }
+                    }
                     let index = self.load_value(frame_idx, SOperand::synthetic(*index), origin)?;
                     CtfePathElem::Index(self.index_from_value(index, origin)?)
                 }
@@ -7958,9 +7940,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(resolved)
     }
 
+    // Address inputs have already been recorded while resolving the place
+    // or reading the capability. Only a load depends on the current contents.
+    fn materialize_place(
+        &mut self,
+        frame_idx: usize,
+        place: &CtfeRef<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeValue<'db>> {
+        if let Some(root) = self.frames[place.frame].support.get(&place.root) {
+            self.frames[frame_idx].result_support = root.projected(&place.path);
+        }
+        Ok(CtfeValue::Value(self.load_ref_value(place, origin)?))
+    }
+
     fn load_ref_value(
         &self,
-        r#ref: &CtfeRef,
+        r#ref: &CtfeRef<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
         Ok(self.ref_target(r#ref, origin)?.load(self.db))
@@ -7970,7 +7966,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     /// without copying the root, the target, or anything in between.
     fn ref_target(
         &self,
-        r#ref: &CtfeRef,
+        r#ref: &CtfeRef<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<CtfeProjected<'_, 'db>, CtfeError<'db>> {
         let Some(CtfeSlot::Init(CtfeValue::Value(root))) =
@@ -7988,7 +7984,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn store_place(
         &mut self,
-        place: ResolvedPlace,
+        place: CtfeRef<'db>,
         value: CtfeConstValue<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<(), CtfeError<'db>> {
@@ -8790,13 +8786,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 }
 
-#[derive(Clone)]
-struct ResolvedPlace {
-    frame: usize,
-    root: SLocalId,
-    path: Vec<CtfePathElem>,
-}
-
 /// Stream concrete type applications into the descriptor. Even a small
 /// interned tuple graph can have an exponentially long spelling.
 fn write_reflected_name<'db>(
@@ -8995,7 +8984,8 @@ mod tests {
         let live_reference = CtfeValue::Ref(CtfeRef {
             frame: 0,
             root: SLocalId::new(0),
-            path: Box::new([]),
+            path: Vec::new(),
+            indices: Vec::new(),
         });
         assert!(matches!(
             machine.eval_root(instance, vec![live_reference], SemOrigin::Synthetic),
@@ -9054,7 +9044,8 @@ mod tests {
         read_locals[src.value.index()] = CtfeSlot::Init(CtfeValue::Ref(CtfeRef {
             frame: 0,
             root,
-            path: Box::new([]),
+            path: Vec::new(),
+            indices: Vec::new(),
         }));
         let mut machine = CtfeMachine::new(&db, CtfeConfig::default());
         machine
@@ -9153,7 +9144,8 @@ mod tests {
         read_locals[src.value.index()] = CtfeSlot::Init(CtfeValue::Ref(CtfeRef {
             frame: 0,
             root,
-            path: Box::new([]),
+            path: Vec::new(),
+            indices: Vec::new(),
         }));
 
         let mut attempt = CtfeMachine::new(&db, CtfeConfig::default());
