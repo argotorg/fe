@@ -1892,6 +1892,65 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         effects: Vec<EffectBinding<'db>>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
+        let frame_idx = self.push_instance_frame(instance, args, effects, origin)?;
+        let mut result = self.run_frame(frame_idx).and_then(|value| {
+            // A projection's frame outlives the call: its caller's `end`
+            // runs the slide, and the yield may name the frame's locals.
+            if self.frames[frame_idx].suspended {
+                self.opened_session = Some(frame_idx);
+                return Ok(value);
+            }
+            if !self.frames[frame_idx].sessions.is_empty() {
+                return Err(EvalStop::Failed(EvalFailure::Invariant {
+                    origin,
+                    message: "CTFE frame returned with an open projection session".into(),
+                }));
+            }
+            // Returning an ordinary value reads the referent before its frame
+            // disappears. Returning a capability preserves the ref.
+            if let CtfeValue::Ref(r#ref) = &value
+                && instance
+                    .normalized_result_ty(self.db)
+                    .as_capability(self.db)
+                    .is_none()
+            {
+                return self
+                    .load_ref_value(r#ref, origin)
+                    .map(CtfeValue::Value)
+                    .map_err(Into::into);
+            }
+            // A callee may return a reference into a caller's frame, but never
+            // into the frame that is about to be removed.
+            if matches!(&value, CtfeValue::Product(_))
+                || matches!(&value, CtfeValue::Ref(r#ref) if r#ref.frame >= frame_idx)
+            {
+                Err(CtfeError::InvalidBorrow { origin }.into())
+            } else {
+                Ok(value)
+            }
+        });
+        if let Err(EvalStop::Blocked(info)) = &mut result {
+            let frame = &self.frames[frame_idx];
+            info.frontier.push(BlockedFrame {
+                key: instance.key(self.db),
+                block: frame.current,
+                statement: frame.statement,
+            });
+        }
+        if !(result.is_ok() && self.frames[frame_idx].suspended) {
+            self.frames.truncate(frame_idx);
+        }
+        result
+    }
+
+    // Finish admission and local initialization before recursing into the body.
+    fn push_instance_frame(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        args: Vec<CtfeValue<'db>>,
+        effects: Vec<EffectBinding<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, usize> {
         let owner = instance.key(self.db).owner(self.db);
         if let Err(message) = crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
             self.db,
@@ -2121,54 +2180,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let frame_idx = self.frames.len();
         let frame = CtfeFrame::new(body, locals).with_call_origin(origin);
         self.frames.push(frame);
-        let mut result = self.run_frame(frame_idx).and_then(|value| {
-            // A projection's frame outlives the call: its caller's `end`
-            // runs the slide, and the yield may name the frame's locals.
-            if self.frames[frame_idx].suspended {
-                self.opened_session = Some(frame_idx);
-                return Ok(value);
-            }
-            if !self.frames[frame_idx].sessions.is_empty() {
-                return Err(EvalStop::Failed(EvalFailure::Invariant {
-                    origin,
-                    message: "CTFE frame returned with an open projection session".into(),
-                }));
-            }
-            // Returning an ordinary value reads the referent before its frame
-            // disappears. Returning a capability preserves the ref.
-            if let CtfeValue::Ref(r#ref) = &value
-                && instance
-                    .normalized_result_ty(self.db)
-                    .as_capability(self.db)
-                    .is_none()
-            {
-                return self
-                    .load_ref_value(r#ref, origin)
-                    .map(CtfeValue::Value)
-                    .map_err(Into::into);
-            }
-            // A callee may return a reference into a caller's frame, but never
-            // into the frame that is about to be removed.
-            if matches!(&value, CtfeValue::Product(_))
-                || matches!(&value, CtfeValue::Ref(r#ref) if r#ref.frame >= frame_idx)
-            {
-                Err(CtfeError::InvalidBorrow { origin }.into())
-            } else {
-                Ok(value)
-            }
-        });
-        if let Err(EvalStop::Blocked(info)) = &mut result {
-            let frame = &self.frames[frame_idx];
-            info.frontier.push(BlockedFrame {
-                key: instance.key(self.db),
-                block: frame.current,
-                statement: frame.statement,
-            });
-        }
-        if !(result.is_ok() && self.frames[frame_idx].suspended) {
-            self.frames.truncate(frame_idx);
-        }
-        result
+        Ok(frame_idx)
     }
 
     /// Finishes the session `frame_idx` suspended: runs its slide, then
@@ -2544,6 +2556,47 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .normalized_ty(self.db, result_ty);
         // Keep the large value-operation frame off recursive call paths.
         match expr {
+            SExpr::Const(SConst::Ref(cref)) => {
+                let value = self.eval_const_ref_value(cref).map_err(|stop| match stop {
+                    // Re-originating recursion errors at the reference site
+                    // keeps the origin an expression of the body being
+                    // evaluated, so the eventual diagnostic anchors in the
+                    // right body. (It also keeps the error shape stable if
+                    // an outer salsa fixpoint iteration replays this site.)
+                    EvalStop::Failed(EvalFailure::Ctfe(err)) if err.root_is_recursive_const() => {
+                        CtfeError::RecursiveConst {
+                            origin: cref.origin(self.db),
+                        }
+                        .into()
+                    }
+                    EvalStop::Failed(EvalFailure::Ctfe(err)) => CtfeError::CalleeError {
+                        origin: cref.origin(self.db),
+                        callee: SemanticInstance::new(self.db, cref.instance(self.db)),
+                        source: Box::new(err),
+                    }
+                    .into(),
+                    EvalStop::Blocked(mut info) => {
+                        info.trace.push(cref.instance(self.db));
+                        EvalStop::Blocked(info)
+                    }
+                    failure => failure,
+                })?;
+                self.load_sem_const(value, origin)
+            }
+            expr => self.eval_non_ref_expr(frame_idx, result_ty, expr, origin),
+        }
+    }
+
+    // Named constants can form long chains. Keep call argument preparation
+    // and dispatch off the stack while following a constant reference.
+    fn eval_non_ref_expr(
+        &mut self,
+        frame_idx: usize,
+        result_ty: TyId<'db>,
+        expr: SExpr<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeValue<'db>> {
+        match expr {
             SExpr::Call {
                 callee,
                 args,
@@ -2597,33 +2650,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into()),
                     Err(stop) => Err(stop),
                 }
-            }
-            SExpr::Const(SConst::Ref(cref)) => {
-                let value = self.eval_const_ref_value(cref).map_err(|stop| match stop {
-                    // Re-originating recursion errors at the reference site
-                    // keeps the origin an expression of the body being
-                    // evaluated, so the eventual diagnostic anchors in the
-                    // right body. (It also keeps the error shape stable if
-                    // an outer salsa fixpoint iteration replays this site.)
-                    EvalStop::Failed(EvalFailure::Ctfe(err)) if err.root_is_recursive_const() => {
-                        CtfeError::RecursiveConst {
-                            origin: cref.origin(self.db),
-                        }
-                        .into()
-                    }
-                    EvalStop::Failed(EvalFailure::Ctfe(err)) => CtfeError::CalleeError {
-                        origin: cref.origin(self.db),
-                        callee: SemanticInstance::new(self.db, cref.instance(self.db)),
-                        source: Box::new(err),
-                    }
-                    .into(),
-                    EvalStop::Blocked(mut info) => {
-                        info.trace.push(cref.instance(self.db));
-                        EvalStop::Blocked(info)
-                    }
-                    failure => failure,
-                })?;
-                self.load_sem_const(value, origin)
             }
             expr => self.eval_value_expr(frame_idx, result_ty, expr, origin),
         }
