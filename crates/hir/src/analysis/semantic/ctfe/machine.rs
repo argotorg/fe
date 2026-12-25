@@ -8252,7 +8252,7 @@ mod tests {
             Witnessed::new(
                 Ok(value),
                 ProofEvidence {
-                    witnesses: vec![witnesses[1]],
+                    witnesses: [witnesses[1]].into_iter().collect(),
                 },
             ),
         );

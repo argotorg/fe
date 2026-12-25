@@ -1240,6 +1240,51 @@ mod tests {
     use crate::test_db::HirAnalysisTestDb;
 
     #[test]
+    fn reflected_projection_chain_has_one_witness_per_impl() {
+        use crate::analysis::ty::adt_def::AdtRef;
+        use std::fmt::Write;
+
+        const STEPS: usize = 30;
+        let mut source = String::from("trait Project { type Output }\n");
+        for i in 0..STEPS {
+            let rhs = if i + 1 == STEPS {
+                "u8".to_owned()
+            } else {
+                format!("<Node{} as Project>::Output", i + 1)
+            };
+            writeln!(source, "struct Node{i} {{}}").unwrap();
+            writeln!(source, "impl Project for Node{i} {{ type Output = {rhs} }}").unwrap();
+        }
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("chain.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let project = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Trait(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let nodes = module.all_structs(&db);
+        // Catch duplicate evidence on a short suffix before trying the full chain.
+        for depth in [3, STEPS] {
+            let node = TyId::adt(&db, AdtRef::Struct(nodes[STEPS - depth]).as_adt(&db));
+            let inst = TraitInstId::new_simple(&db, project, vec![node]);
+            let projection = TyId::assoc_ty(&db, inst.trait_ref(&db), IdentId::new(&db, "Output"));
+            let (ty, proof) = super::normalize_reflection_input(
+                &db,
+                projection,
+                module.scope(),
+                PredicateListId::new(&db, vec![]),
+            )
+            .into_parts();
+            assert_eq!(ty, TyId::u8(&db));
+            assert_eq!(proof.witnesses.len(), depth);
+        }
+    }
+
+    #[test]
     fn shared_dag_inside_projection() {
         use crate::analysis::ty::trait_def::AssocBinding;
         use crate::analysis::ty::{adt_def::AdtRef, ty_def::InvalidCause};

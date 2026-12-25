@@ -1509,12 +1509,15 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
             ))
         }
         ConstRef::InherentConst(use_) => {
-            semantic_const_key_for_inherent_const(db, use_, &mut proof.witnesses)
+            let mut selected = Vec::new();
+            let instance = semantic_const_key_for_inherent_const(db, use_, &mut selected);
+            proof.witnesses.extend(selected);
+            instance
         }
     }?;
     Some(SemanticConstRef::new(
         db,
-        proof.witnesses,
+        proof.witnesses.into_iter().collect::<Vec<_>>(),
         instance,
         ty,
         origin,

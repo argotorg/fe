@@ -1939,7 +1939,7 @@ impl<'db> RootNormalizeStop<'db> {
 
 #[derive(Default)]
 struct NestedEvidence<'db> {
-    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), Vec<ImplTrait<'db>>>,
+    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), IndexSet<ImplTrait<'db>>>,
 }
 
 struct TraitResolutionContext<'db> {

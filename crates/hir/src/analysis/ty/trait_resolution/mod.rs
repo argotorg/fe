@@ -415,7 +415,7 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(crate) struct ProofEvidence<'db> {
-    pub witnesses: Vec<ImplTrait<'db>>,
+    pub witnesses: common::indexmap::IndexSet<ImplTrait<'db>>,
 }
 
 impl<'db> ProofEvidence<'db> {
@@ -427,7 +427,7 @@ impl<'db> ProofEvidence<'db> {
         item: ImplTrait<'db>,
         bindings: Vec<IdentId<'db>>,
     ) {
-        self.witnesses.push(item);
+        self.witnesses.insert(item);
         let Some((_, header)) = super::trait_lower::candidate_header(db, item) else {
             return;
         };

@@ -2118,7 +2118,7 @@ fn evaluate_const_ty_tracked<'db>(
     Witnessed::new(
         (evaluated, origin),
         super::trait_resolution::ProofEvidence {
-            witnesses: selected,
+            witnesses: selected.into_iter().collect(),
         },
     )
 }
