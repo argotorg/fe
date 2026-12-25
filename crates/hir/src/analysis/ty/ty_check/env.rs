@@ -254,6 +254,8 @@ pub(crate) struct TyCheckEnv<'db> {
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
     path_formed_types: FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>>,
+    pub(super) binding_support:
+        SecondaryMap<crate::hir_def::StmtId, Option<crate::analysis::probe::Support<'db>>>,
     pub(super) const_dependencies: Vec<TyId<'db>>,
 
     /// The bounds of the alias parameters that resolving the body's paths
@@ -400,6 +402,7 @@ impl<'db> TyCheckEnv<'db> {
             path_applications: Vec::new(),
             path_formed_types: FxHashMap::default(),
             path_bounds: Vec::new(),
+            binding_support: Default::default(),
             const_dependencies: Vec::new(),
         };
 
@@ -2008,6 +2011,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            binding_support: self.binding_support,
             const_dependencies: self.const_dependencies,
         }
         .into()

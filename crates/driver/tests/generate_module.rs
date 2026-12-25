@@ -7868,3 +7868,51 @@ impl Outer for [u8; length()] {{}}"
         "f()",
     );
 }
+
+#[test]
+fn reflection_computed_binding_support() {
+    let extra =
+        format!("{EXTENT_IMPL}\nimpl Outer for u8 {{}}\nconst fn type_of<T>(_: T) -> Type {{ T }}");
+    let binding = "let n: if Holder<DepYes>::N == 1 { u8 } else { u16 } = 0";
+    check_witness(&extra, binding, "type_of(n)");
+    check_witness(
+        &extra,
+        "let n: if Holder<DepYes>::N == 1 { u8 } else { u16 }",
+        "u8",
+    );
+    for taken in [true, false] {
+        check_witness_dependency(
+            &extra,
+            &format!("if {taken} {{ {binding}\n let _ = type_of(n) }}"),
+            "u8",
+            taken,
+        );
+    }
+}
+
+#[test]
+fn reflection_computed_constant_support() {
+    let extra = format!(
+        "{EXTENT_IMPL}\nimpl Outer for u8 {{}}\nconst fn type_of<T>(_: T) -> Type {{ T }}\nconst V: if Holder<DepYes>::N == 1 {{ u8 }} else {{ u16 }} = 0"
+    );
+    for setup in ["", "let _ = V"] {
+        check_witness(&extra, setup, "type_of(V)");
+    }
+}
+
+#[test]
+fn reflection_computed_constant_pattern_support() {
+    check_witness(
+        &format!(
+            "{EXTENT_IMPL}
+const V: if Holder<DepYes>::N == 1 {{ u8 }} else {{ u16 }} = 0
+const fn length() -> usize {{
+    let x: u8 = 0
+    match x {{ V => 1, _ => 2 }}
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+    );
+}

@@ -138,6 +138,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
             entry_locals,
             locals,
             blocks: vec![SBlock {
+                support_points: vec![],
                 stmts: Vec::new(),
                 terminator: STerminator {
                     pattern_support: Box::default(),
@@ -284,6 +285,7 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
 }
 
 pub(super) struct BlockState<'db> {
+    support_points: Vec<(usize, SemOrigin<'db>, crate::analysis::probe::Support<'db>)>,
     pub(super) stmts: Vec<SStmt<'db>>,
     pub(super) terminator: Option<STerminator<'db>>,
     pub(super) unroll_hint: Option<bool>,
@@ -421,6 +423,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             .blocks
             .into_iter()
             .map(|block| SBlock {
+                support_points: block
+                    .support_points
+                    .into_iter()
+                    .map(|(index, origin, support)| {
+                        (block.stmts.get(index).map(|s| s.id), origin, support)
+                    })
+                    .collect(),
                 stmts: block.stmts,
                 terminator: block.terminator.unwrap_or(STerminator {
                     pattern_support: Box::default(),
@@ -618,6 +627,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     pub(super) fn new_block(&mut self) -> SBlockId {
         let id = SBlockId::from_u32(self.blocks.len() as u32);
         self.blocks.push(BlockState {
+            support_points: vec![],
             stmts: Vec::new(),
             terminator: None,
             unroll_hint: None,
@@ -3093,6 +3103,12 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
         match stmt_data {
             Stmt::Let(pat, _, init, else_) => {
+                if let Some(support) = self.typed_body.binding_support(stmt) {
+                    let block = &mut self.blocks[self.current.index()];
+                    block
+                        .support_points
+                        .push((block.stmts.len(), origin, support.clone()));
+                }
                 if let Some(init) = init {
                     let value = if matches!(
                         pat.data(self.db, self.body),

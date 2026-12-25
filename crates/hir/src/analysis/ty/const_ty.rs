@@ -141,6 +141,7 @@ pub(crate) struct LoweringContext<'db> {
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
+    pub(super) proof: std::cell::RefCell<super::trait_resolution::ProofEvidence<'db>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
@@ -166,6 +167,7 @@ impl<'db> LoweringContext<'db> {
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,
+            proof: Default::default(),
             const_dependencies: None,
             recording_paused: std::cell::Cell::new(false),
         }

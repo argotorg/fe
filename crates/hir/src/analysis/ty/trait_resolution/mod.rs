@@ -413,7 +413,7 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     }
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq, SalsaValue)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) struct ProofEvidence<'db> {
     pub witnesses: common::indexmap::IndexSet<ImplTrait<'db>>,
 }

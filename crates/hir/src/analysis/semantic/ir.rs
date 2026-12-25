@@ -267,6 +267,12 @@ impl<'db> SemanticLocalRole<'db> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct SBlock<'db> {
+    /// Commit before the indicated statement, or before the terminator for a trailing binding.
+    pub(crate) support_points: Vec<(
+        Option<SStmtId>,
+        SemOrigin<'db>,
+        crate::analysis::probe::Support<'db>,
+    )>,
     pub stmts: Vec<SStmt<'db>>,
     pub terminator: STerminator<'db>,
     pub unroll_hint: Option<bool>,
@@ -298,7 +304,7 @@ pub enum CallSiteId {
 #[salsa::interned]
 #[derive(Debug)]
 pub struct SemanticConstRef<'db> {
-    pub(crate) support: Vec<crate::hir_def::ImplTrait<'db>>,
+    pub(crate) support: crate::analysis::probe::Support<'db>,
     #[returns(copy)]
     pub instance: SemanticInstanceKey<'db>,
     #[returns(copy)]

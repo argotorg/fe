@@ -1422,12 +1422,14 @@ impl<'db> TyId<'db> {
             }
             (None, TyData::ConstTy(const_ty)) => {
                 if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
-                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
+                    let evaluated = *super::ty_lower::lower_type_expr_body_with_capture(
                         db,
                         crate::hir_def::Partial::Present(*body),
                         capture.clone(),
                         super::const_ty::ConstBodyLowering::Eager,
-                    );
+                    )
+                    .answer
+                    .value();
                     if !evaluated.has_invalid(db) {
                         return Ok(evaluated);
                     }
@@ -1578,12 +1580,14 @@ impl<'db> TyId<'db> {
 
             (None, TyData::ConstTy(const_ty)) => {
                 if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
-                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
+                    let evaluated = *super::ty_lower::lower_type_expr_body_with_capture(
                         db,
                         crate::hir_def::Partial::Present(*body),
                         capture.clone(),
                         super::const_ty::ConstBodyLowering::Eager,
-                    );
+                    )
+                    .answer
+                    .value();
                     if !evaluated.has_invalid(db) {
                         return Ok(evaluated);
                     }

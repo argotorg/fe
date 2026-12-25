@@ -175,6 +175,7 @@ pub(super) fn elaborate_ends<'db>(
         }
         let edge = SBlockId::from_u32(body.blocks.len() as u32);
         body.blocks.push(SBlock {
+            support_points: vec![],
             stmts: ends,
             terminator: STerminator {
                 pattern_support: Box::default(),

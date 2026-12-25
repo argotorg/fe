@@ -339,13 +339,16 @@ pub(crate) fn eval_const_ref_with_support<'db>(
         ..CtfeConfig::default()
     };
     let mut machine = CtfeMachine::new(db, config);
-    machine.selected.extend(cref.support(db));
     let outcome = machine
-        .eval_root(
-            SemanticInstance::new(db, cref.instance(db)),
-            Vec::new(),
-            cref.origin(db),
-        )
+        .commit_support(cref.support(db), cref.origin(db))
+        .and_then(|()| {
+            machine.eval_supported_root(
+                SemanticInstance::new(db, cref.instance(db)),
+                Vec::new(),
+                Vec::new(),
+                cref.origin(db),
+            )
+        })
         .into();
     Witnessed::new(
         outcome,
@@ -1488,7 +1491,39 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         self.eval_root_with_effects(instance, args, Vec::new(), origin)
     }
 
+    fn constant_declaration(
+        &self,
+        instance: SemanticInstance<'db>,
+    ) -> Option<crate::hir_def::Const<'db>> {
+        match instance.key(self.db).owner(self.db) {
+            BodyOwner::Const(item) => Some(item),
+            BodyOwner::AnonConstBody { body, .. } => match body.scope().parent_item(self.db) {
+                Some(crate::hir_def::ItemKind::Const(item))
+                    if item.body(self.db).to_opt() == Some(body) =>
+                {
+                    Some(item)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn eval_root_with_effects(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        args: Vec<CtfeValue<'db>>,
+        effects: Vec<EffectBinding<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, SemConstId<'db>> {
+        let declaration = self.constant_declaration(instance);
+        if let Some(item) = declaration {
+            self.commit_support(&item.ty_with_support(self.db).1, origin)?;
+        }
+        self.eval_supported_root(instance, args, effects, origin)
+    }
+
+    fn eval_supported_root(
         &mut self,
         instance: SemanticInstance<'db>,
         args: Vec<CtfeValue<'db>>,
@@ -1715,7 +1750,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let origin = cref.origin(self.db);
         self.bump(origin)?;
         // Dispatch belongs to this reference. Only the body is shared by key.
-        self.selected.extend(cref.support(self.db));
+        self.commit_support(cref.support(self.db), origin)?;
         let key = cref.instance(self.db);
         if let Some(cached) = self.const_results.get(&key) {
             let (result, proof) = cached.clone().into_parts();
@@ -1891,18 +1926,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         // Supply the root `Reflect` capability for `const ... uses (Reflect)`
         // items evaluated under `EvalProfile::Reflect`.
-        let owner_const = match instance.key(self.db).owner(self.db) {
-            BodyOwner::Const(const_) => Some(const_),
-            BodyOwner::AnonConstBody { body, .. } => match body.scope().parent_item(self.db) {
-                Some(crate::hir_def::ItemKind::Const(const_))
-                    if const_.body(self.db).to_opt() == Some(body) =>
-                {
-                    Some(const_)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
+        let owner_const = self.constant_declaration(instance);
         if let Some(const_) = owner_const {
             for &local in &body.entry_locals {
                 let Some(local_info) = body.local(local) else {
@@ -2226,16 +2250,93 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn commit_support(
+        &mut self,
+        support: &crate::analysis::probe::Support<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        use crate::analysis::{
+            probe::Demand,
+            ty::trait_resolution::{TraitSolveCx, WfEvidence, check_goals_wf_inner},
+        };
+        let db = self.db;
+        self.selected.extend(support.witnesses());
+        for demand in support.value() {
+            let scope = demand.env.normalization_scope(db);
+            let assumptions = demand.env.assumptions(db);
+            match demand.term {
+                Demand::Normalize(t) => {
+                    use crate::analysis::ty::ty_error::{
+                        demanded_ground_const_cause, first_invalid_ty_cause,
+                    };
+                    let ty = self.normalize_type_operand(t, scope, assumptions, origin)?;
+                    if ty.contains_type_eval(db) {
+                        return Err(EvalStop::Blocked(BlockedInfo::new(
+                            ConstDemandKind::Value,
+                            ConstDependency::Type(ty),
+                            origin,
+                        )));
+                    }
+                    if let Some(cause) = first_invalid_ty_cause(db, ty)
+                        .or_else(|| demanded_ground_const_cause(db, ty))
+                    {
+                        return Err(CtfeError::from_invalid_type(db, origin, cause).into());
+                    }
+                }
+                Demand::Force(c, expected) => {
+                    let term = if c.ty(db) == expected {
+                        c
+                    } else {
+                        c.swap_ty(db, expected)
+                    };
+                    self.force_term(term, ConstDemandKind::Value, origin)?;
+                }
+                Demand::Prove(goal) => {
+                    let mut log = WfEvidence::default();
+                    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+                    let valid = check_goals_wf_inner(db, cx, Some(&mut log), &[goal]).is_wf();
+                    if let Some(reason) = log.pending {
+                        return Err(CtfeError::PendingDependency {
+                            origin,
+                            message: reason.message().into(),
+                        }
+                        .into());
+                    }
+                    if !valid {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "unsatisfied declaration bound".into(),
+                        }
+                        .into());
+                    }
+                    self.selected.extend(log.witnesses);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn run_frame(&mut self, frame_idx: usize) -> EvalResult<'db, CtfeValue<'db>> {
         let body = self.frames[frame_idx].body;
         loop {
             let current = self.frames[frame_idx].current;
             let block = &body.blocks[current];
             self.frames[frame_idx].statement = 0;
+            // Access elaboration may insert statements. Anchor points by stable id.
+            let mut points = block.support_points.iter().peekable();
             for stmt in &block.stmts {
+                while let Some((_, origin, support)) =
+                    points.next_if(|(id, _, _)| *id == Some(stmt.id))
+                {
+                    self.commit_support(support, *origin)?;
+                }
                 self.bump(stmt.origin)?;
                 self.exec_stmt(frame_idx, stmt.clone())?;
                 self.frames[frame_idx].statement += 1;
+            }
+            for (id, origin, support) in points {
+                debug_assert!(id.is_none());
+                self.commit_support(support, *origin)?;
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
@@ -8273,6 +8374,66 @@ mod tests {
     };
 
     #[test]
+    fn computed_declaration_support_survives_root_and_warm_reference() {
+        use crate::analysis::{
+            semantic::instance::resolve_semantic_const_ref, ty::ty_check::ConstRef,
+        };
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "declaration.fe".into(),
+            r#"
+trait Mark {}
+struct Yes {}
+impl Mark for Yes {}
+struct Holder<T> { pub value: T }
+trait Through { const N: usize }
+impl<T: Mark> Through for Holder<T> { const N: usize = 1 }
+const V: if Holder<Yes>::N == 1 { u8 } else { u16 } = 0
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let item = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            })
+            .unwrap();
+        let root = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(item),
+            GenericSubst::none(&db),
+            EvalProfile::PureType,
+        );
+        let EvalOutcome::Ready(value) = root.outcome else {
+            panic!("{:?}", root.outcome)
+        };
+        assert_eq!(
+            root.evidence.impl_ingots,
+            vec![item.top_mod(&db).ingot(&db)]
+        );
+        let reference = resolve_semantic_const_ref(
+            &db,
+            ConstRef::Const(item),
+            item.ty(&db),
+            SemOrigin::Synthetic,
+        )
+        .unwrap();
+        let mut machine = CtfeMachine::new(&db, CtfeConfig::default());
+        for _ in 0..2 {
+            machine.selected.clear();
+            assert_eq!(machine.eval_const_ref_value(reference).unwrap(), value);
+            assert!(
+                module
+                    .all_impl_traits(&db)
+                    .iter()
+                    .all(|item| machine.selected.contains(item))
+            );
+            assert!(machine.const_results.contains_key(&reference.instance(&db)));
+        }
+    }
+
+    #[test]
     fn cached_const_replays_body_and_dispatch_witnesses_once() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(
@@ -8293,7 +8454,12 @@ mod tests {
         let key = identity_semantic_instance_key(&db, owner);
         let reference = SemanticConstRef::new(
             &db,
-            vec![witnesses[0]],
+            Witnessed::new(
+                vec![],
+                ProofEvidence {
+                    witnesses: [witnesses[0]].into_iter().collect(),
+                },
+            ),
             key,
             TyId::bool(&db),
             SemOrigin::Synthetic,

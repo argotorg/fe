@@ -1,3 +1,4 @@
+use crate::analysis::probe::{Demand, Lowered, Witnessed};
 use crate::core::hir_def::{
     Body, CallableDef, Expr, GenericArg, GenericArgListId, GenericParam, GenericParamOwner,
     GenericParamView, IdentId, ItemKind, KindBound as HirKindBound, Partial, PathId, Stmt,
@@ -59,15 +60,30 @@ pub fn lower_hir_ty<'db>(
 }
 
 #[salsa::tracked(returns(ref), cycle_initial=lower_const_body_type_cycle_initial)]
-pub(super) fn lower_const_body_type<'db>(
+pub(crate) fn lower_const_body_type<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> (TyId<'db>, Vec<TyId<'db>>) {
+) -> Lowered<'db, TyId<'db>> {
     let lowering_cx = LoweringContext::new().recording_const_dependencies();
     let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
-    (ty, lowering_cx.take_const_dependencies())
+    let residual = lowering_cx
+        .take_const_dependencies()
+        .into_iter()
+        // Keep open operands for specialization and generic-default scans.
+        // A closed, plain type has no work to replay at the binding.
+        .filter_map(|t| match t.data(db) {
+            TyData::ConstTy(c) => Some(Demand::Force(*c, c.ty(db))),
+            TyData::QualifiedTy(goal) => Some(Demand::Prove(*goal)),
+            _ if t.flags(db).is_empty() => None,
+            _ => Some(Demand::Normalize(t)),
+        })
+        .collect();
+    Lowered {
+        answer: Witnessed::new(ty, lowering_cx.proof.into_inner()),
+        residual,
+    }
 }
 
 fn lower_const_body_type_cycle_initial<'db>(
@@ -76,11 +92,8 @@ fn lower_const_body_type_cycle_initial<'db>(
     _ty: HirTyId<'db>,
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
-) -> (TyId<'db>, Vec<TyId<'db>>) {
-    (
-        TyId::invalid(db, InvalidCause::TypeLoweringCycle),
-        Vec::new(),
-    )
+) -> Lowered<'db, TyId<'db>> {
+    Lowered::pure(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
 }
 
 fn lower_hir_ty_impl<'db>(
@@ -146,7 +159,16 @@ fn lower_hir_ty_impl<'db>(
         }
 
         HirTyKind::Expr(body, generic_args) => {
-            let base = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
+            let lowered = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
+            let (base, proof) = lowered.answer.into_parts();
+            lowering_cx
+                .proof
+                .borrow_mut()
+                .witnesses
+                .extend(proof.witnesses);
+            lowering_cx.record_const_dependencies(|out| {
+                out.extend(lowered.residual.into_iter().map(|term| term.operand(db)))
+            });
             if generic_args.data(db).is_empty() {
                 base
             } else {
@@ -401,14 +423,14 @@ pub(crate) fn lower_opt_const_body<'db>(
         .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = lower_type_expr_body_cycle_initial)]
+#[salsa::tracked(returns(clone), cycle_initial = lower_type_expr_body_cycle_initial)]
 pub(crate) fn lower_type_expr_body<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Partial<Body<'db>>,
     mode: ConstBodyLowering,
-) -> TyId<'db> {
+) -> Lowered<'db, TyId<'db>> {
     let Some(body) = body.to_opt() else {
-        return TyId::invalid(db, InvalidCause::ParseError);
+        return Lowered::pure(TyId::invalid(db, InvalidCause::ParseError));
     };
     lower_type_expr_body_with_capture(
         db,
@@ -419,7 +441,7 @@ pub(crate) fn lower_type_expr_body<'db>(
 }
 
 #[salsa::tracked(
-    returns(copy),
+    returns(clone),
     cycle_initial = lower_type_expr_body_with_capture_cycle_initial
 )]
 pub(crate) fn lower_type_expr_body_with_capture<'db>(
@@ -427,9 +449,9 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
     body: Partial<Body<'db>>,
     capture: ConstCaptureEnv<'db>,
     mode: ConstBodyLowering,
-) -> TyId<'db> {
+) -> Lowered<'db, TyId<'db>> {
     let Some(body) = body.to_opt() else {
-        return TyId::invalid(db, InvalidCause::ParseError);
+        return Lowered::pure(TyId::invalid(db, InvalidCause::ParseError));
     };
     if mode == ConstBodyLowering::Deferred {
         // Structural scans treat a neutral expression as holding every parameter.
@@ -442,11 +464,11 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         } else {
             Kind::Star
         };
-        return TyId::type_eval(
+        return Lowered::pure(TyId::type_eval(
             db,
             super::ty_def::TypeEvalData::Expr { body, capture },
             kind,
-        );
+        ));
     }
     let expected = infer_type_expr_expected_ty(db, body);
     let const_ty = ConstTyId::unevaluated(
@@ -457,8 +479,9 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         capture.clone(),
         super::const_ty::UnevaluatedConstPolicy::Evaluate,
     );
-    let evaluated = const_ty.evaluate(db, Some(expected));
-    match evaluated.data(db) {
+    let ((evaluated, _), proof) =
+        super::const_ty::evaluate_with_selection(db, const_ty, Some(expected), None).into_parts();
+    let ty = match evaluated.data(db) {
         ConstTyData::Value(value) => match value.value().value(db) {
             crate::analysis::semantic::SemConstValue::Type(ty) => *ty,
             _ => TyId::invalid(
@@ -488,6 +511,15 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         }
         ConstTyData::Invalid(ty) => *ty,
         _ => build_stuck_type_eval(db, body, expected, capture),
+    };
+    let residual = if matches!(ty.data(db), TyData::TypeEval(_)) {
+        vec![Demand::Normalize(ty)]
+    } else {
+        vec![]
+    };
+    Lowered {
+        answer: Witnessed::new(ty, proof),
+        residual,
     }
 }
 
@@ -497,8 +529,8 @@ fn lower_type_expr_body_with_capture_cycle_initial<'db>(
     _: Partial<Body<'db>>,
     _: ConstCaptureEnv<'db>,
     _: ConstBodyLowering,
-) -> TyId<'db> {
-    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+) -> Lowered<'db, TyId<'db>> {
+    Lowered::pure(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
 }
 
 pub(super) fn infer_type_expr_expected_ty<'db>(
@@ -759,8 +791,8 @@ fn lower_type_expr_body_cycle_initial<'db>(
     _: salsa::Id,
     _: Partial<Body<'db>>,
     _: ConstBodyLowering,
-) -> TyId<'db> {
-    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+) -> Lowered<'db, TyId<'db>> {
+    Lowered::pure(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
 }
 
 /// How an anonymous constant that is a lone path lowers: to the constant,

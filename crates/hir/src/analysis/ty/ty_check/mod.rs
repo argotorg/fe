@@ -1975,6 +1975,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
+        binding_support: Default::default(),
         const_dependencies: Vec::new(),
     }
     .into()
@@ -4203,13 +4204,36 @@ impl<'db> TyChecker<'db> {
     }
 
     fn lower_ty(&mut self, hir_ty: HirTyId<'db>, span: LazyTySpan<'db>) -> TyId<'db> {
+        self.lower_ty_at(hir_ty, span, None)
+    }
+
+    fn lower_ty_at(
+        &mut self,
+        hir_ty: HirTyId<'db>,
+        span: LazyTySpan<'db>,
+        site: Option<StmtId>,
+    ) -> TyId<'db> {
         let scope = self.env.scope();
         let assumptions = self.env.assumptions();
-        let ty = if self.records_const_dependencies() {
-            let (ty, operands) =
+        let ty = if site.is_some() || self.records_const_dependencies() {
+            let lowered =
                 super::ty_lower::lower_const_body_type(self.db, hir_ty, scope, assumptions);
-            self.env.const_dependencies.extend(operands);
-            *ty
+            if self.records_const_dependencies() {
+                self.env
+                    .const_dependencies
+                    .extend(lowered.residual.iter().map(|term| term.operand(self.db)));
+            }
+            if let Some(stmt) = site {
+                let env =
+                    crate::analysis::semantic::ImplEnv::new(self.db, scope, assumptions, vec![]);
+                let (ty, support) = lowered.clone().seal(env);
+                if !support.is_empty() {
+                    self.env.binding_support[stmt] = Some(support);
+                }
+                ty
+            } else {
+                *lowered.answer.value()
+            }
         } else {
             lower_hir_ty(self.db, hir_ty, scope, assumptions)
         };
@@ -5781,6 +5805,8 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+        pub(super) binding_support:
+            SecondaryMap<crate::hir_def::StmtId, Option<crate::analysis::probe::Support<'db>>>,
         pub(super) const_dependencies: Vec<TyId<'db>>,
     }
 }
@@ -6220,6 +6246,9 @@ impl<'db> TypedBody<'db> {
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
         self.tables.result_ty.visit_with(visitor);
+        for support in self.tables.binding_support.values().flatten() {
+            support.visit_with(visitor);
+        }
         for (ty, _) in &self.tables.written_target_types {
             ty.visit_with(visitor);
         }
@@ -6290,6 +6319,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         // another `TypedBody` still shares them.
         let mut this = Arc::unwrap_or_clone(self.tables);
         this.result_ty = this.result_ty.fold_with(db, folder);
+        for support in this.binding_support.values_mut().flatten() {
+            *support = support.clone().fold_with(db, folder);
+        }
         for (ty, _) in &mut this.written_target_types {
             *ty = ty.fold_with(db, folder);
         }
@@ -6436,6 +6468,13 @@ impl<'db> TypedBody<'db> {
     /// path it is.
     pub(super) fn path_applications(&self) -> &[(DynLazySpan<'db>, TyId<'db>)] {
         &self.tables.path_applications
+    }
+
+    pub(crate) fn binding_support(
+        &self,
+        stmt: StmtId,
+    ) -> Option<&crate::analysis::probe::Support<'db>> {
+        self.tables.binding_support.get(stmt)?.as_ref()
     }
 
     pub(super) fn const_dependency_operands(&self) -> &[TyId<'db>] {
@@ -8545,6 +8584,7 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
+            binding_support: Default::default(),
             const_dependencies: Vec::new(),
         }
         .into()

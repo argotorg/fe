@@ -1504,13 +1504,14 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
             instance
         }
     }?;
-    Some(SemanticConstRef::new(
-        db,
-        proof.witnesses.into_iter().collect::<Vec<_>>(),
-        instance,
-        ty,
-        origin,
-    ))
+    // Finish the key before querying the declaration, which may itself
+    // require evaluating other constants.
+    let support =
+        crate::analysis::probe::Witnessed::new((), proof).and_then(|()| match const_ref {
+            ConstRef::Const(item) => item.ty_with_support(db).1,
+            _ => crate::analysis::probe::Witnessed::new(Vec::new(), Default::default()),
+        });
+    Some(SemanticConstRef::new(db, support, instance, ty, origin))
 }
 
 fn semantic_const_key_for_const<'db>(

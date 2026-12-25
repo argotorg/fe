@@ -5841,10 +5841,27 @@ impl<'db> Const<'db> {
 
     /// Semantic type of this const definition.
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
-        let Some(hir_ty) = self.type_ref(db).to_opt() else {
-            return TyId::invalid(db, InvalidCause::ParseError);
+        self.ty_with_support(db).0
+    }
+
+    pub(crate) fn ty_with_support(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
+        let env = crate::analysis::semantic::ImplEnv::empty(db, self.scope());
+        let lowered = match self.type_ref(db).to_opt() {
+            Some(ty) => crate::analysis::ty::ty_lower::lower_const_body_type(
+                db,
+                ty,
+                self.scope(),
+                env.assumptions(db),
+            )
+            .clone(),
+            None => {
+                crate::analysis::probe::Lowered::pure(TyId::invalid(db, InvalidCause::ParseError))
+            }
         };
-        lower_hir_ty(db, hir_ty, self.scope(), PredicateListId::empty_list(db))
+        lowered.seal(env)
     }
 }
 
