@@ -5598,6 +5598,16 @@ pub mod probe with (Probe)
 }
 
 fn generation_query(items: &str, output: &str, goal: &str, subject: &str) -> String {
+    generation_query_with_setup(items, output, goal, "", subject)
+}
+
+fn generation_query_with_setup(
+    items: &str,
+    output: &str,
+    goal: &str,
+    setup: &str,
+    subject: &str,
+) -> String {
     header_diagnostics(&format!(
         r#"
 use core::meta::{{Code, Generate, Item}}
@@ -5615,6 +5625,7 @@ pub mod generated with (Maker)
 pub struct Probe {{}}
 impl Generate for Probe {{
     fn generate() -> Code<Item> uses (Reflect) {{
+        {setup}
         let _ = implements<trait {goal}>({subject})
         core::meta::empty<Item>()
     }}
@@ -7684,4 +7695,38 @@ impl Outer for [u8; length()] {{}}"
         "[u8; 1]",
         true,
     );
+}
+
+#[test]
+fn reflection_constructed_bounds_record_witnesses() {
+    check_witness(
+        "type Identity<T: Mark> = T\nimpl Outer for DepYes {}",
+        "let t: Type = DepYes",
+        "Identity<t>",
+    );
+    check_witness(
+        "pub struct Wrap<T: Mark> { x: T }\nimpl Outer for Wrap<DepYes> {}",
+        "let t: Type = DepYes",
+        "Wrap<t>",
+    );
+}
+
+#[test]
+fn reflection_constructed_bounds_defer_pending_providers() {
+    for subject in ["Identity<t>", "Wrap<t>"] {
+        let errors = generation_query_with_setup(
+            "pub trait Gate {}
+impl Gate for generated::Ready {}
+type Identity<T: Gate> = T
+pub struct Wrap<T: Gate> { x: T }",
+            "pub type Ready = Target",
+            "Mark",
+            "let t: Type = Target",
+            subject,
+        );
+        assert!(
+            errors.contains("19-0000") && errors.matches("error[").count() == 1,
+            "{subject}: {errors}"
+        );
+    }
 }

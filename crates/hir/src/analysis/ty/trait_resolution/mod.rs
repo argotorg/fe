@@ -813,7 +813,27 @@ pub(crate) fn check_ty_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
-    let wf = check_ty_wf_structural(db, solve_cx, ty);
+    check_ty_wf_inner(db, solve_cx, ty, None)
+}
+
+/// A single constructed application checks all its forms in the same solver context.
+#[derive(Default)]
+pub(crate) struct WfEvidence<'db> {
+    seen: FxHashSet<TyId<'db>>,
+    pub witnesses: Vec<ImplTrait<'db>>,
+    pub pending: Option<PendingReason>,
+}
+
+pub(crate) fn check_ty_wf_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: TyId<'db>,
+    evidence: Option<&mut WfEvidence<'db>>,
+) -> WellFormedness<'db> {
+    let wf = match evidence {
+        Some(log) => check_structural_inner(db, solve_cx, ty, Some(log)),
+        None => check_ty_wf_structural(db, solve_cx, ty),
+    };
     if !wf.is_wf() || !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
         return wf;
     }
@@ -950,11 +970,30 @@ fn check_ty_wf_structural<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
+    check_structural_inner(db, solve_cx, ty, None)
+}
+
+fn check_structural_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: TyId<'db>,
+    mut evidence: Option<&mut WfEvidence<'db>>,
+) -> WellFormedness<'db> {
+    // The evidence path bypasses the tracked structural query. Visit shared
+    // arguments once, even in deeply nested DAGs.
+    if let Some(log) = evidence.as_deref_mut()
+        && !log.seen.insert(ty)
+    {
+        return WellFormedness::WellFormed;
+    }
     // Check the arguments and the structural content of the application base
     // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        let wf = check_ty_wf_structural(db, solve_cx, arg);
+        let wf = match evidence.as_deref_mut() {
+            Some(log) => check_structural_inner(db, solve_cx, arg, Some(log)),
+            None => check_ty_wf_structural(db, solve_cx, arg),
+        };
         if !wf.is_wf() {
             return wf;
         }
@@ -1000,7 +1039,12 @@ fn check_ty_wf_structural<'db>(
             solve_cx.origin_scope(db),
             solve_cx.assumptions().extend_all_bounds(db),
         );
-        return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
+        return check_goals_wf_inner(
+            db,
+            solve_cx,
+            evidence,
+            ty_constraints(db, normalized).list(db),
+        );
     }
 
     let constraints = ty_constraints(db, ty).list(db);
@@ -1013,9 +1057,9 @@ fn check_ty_wf_structural<'db>(
             .copied()
             .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
             .collect();
-        check_goals_wf(db, solve_cx, &goals)
+        check_goals_wf_inner(db, solve_cx, evidence, &goals)
     } else {
-        check_goals_wf(db, solve_cx, constraints)
+        check_goals_wf_inner(db, solve_cx, evidence, constraints)
     }
 }
 
@@ -1065,15 +1109,21 @@ pub(crate) fn check_goals_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     goals: &[TraitInstId<'db>],
 ) -> WellFormedness<'db> {
+    check_goals_wf_inner(db, solve_cx, None, goals)
+}
+
+pub(crate) fn check_goals_wf_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    mut evidence: Option<&mut WfEvidence<'db>>,
+    goals: &[TraitInstId<'db>],
+) -> WellFormedness<'db> {
     let scope = solve_cx.origin_scope(db);
     goals
         .iter()
         .find_map(|&goal| {
-            unsatisfied_goal(
-                db,
-                solve_cx,
-                goal.normalize(db, scope, solve_cx.assumptions()),
-            )
+            let goal = goal.normalize(db, scope, solve_cx.assumptions());
+            unsatisfied_goal(db, solve_cx, goal, evidence.as_deref_mut())
         })
         .unwrap_or(WellFormedness::WellFormed)
 }
@@ -1273,18 +1323,31 @@ fn check_projected_trait_use_wf<'db>(
         }
     }
 
-    unsatisfied_goal(db, solve_cx, inst).unwrap_or(WellFormedness::WellFormed)
+    unsatisfied_goal(db, solve_cx, inst, None).unwrap_or(WellFormedness::WellFormed)
 }
 
 fn unsatisfied_goal<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
+    evidence: Option<&mut WfEvidence<'db>>,
 ) -> Option<WellFormedness<'db>> {
-    let assumptions = solve_cx.assumptions();
-    let mut table = UnificationTable::new(db);
-    let query = CanonicalGoalQuery::new(db, goal, assumptions);
-    if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query) {
+    let query = CanonicalGoalQuery::new(db, goal, solve_cx.assumptions());
+    let (answer, proof) = is_query_satisfiable(
+        db,
+        solve_cx.origin_view(),
+        query.canonical(),
+        evidence.is_some(),
+    );
+    if let Some(log) = evidence {
+        match answer {
+            GoalSatisfiability::PendingDependency(reason) => reason.record(&mut log.pending),
+            GoalSatisfiability::Satisfied(_) => log.witnesses.extend(&proof.witnesses),
+            _ => {}
+        }
+    }
+    if let GoalSatisfiability::UnSat(subgoal) = answer {
+        let mut table = UnificationTable::new(db);
         let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
         Some(WellFormedness::IllFormed { goal, subgoal })
     } else {

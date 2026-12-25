@@ -7785,6 +7785,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .normalization_scope(self.db)
                 });
                 let is_alias = matches!(base, TypeConstructor::Alias(_));
+                use crate::analysis::ty::trait_resolution::{
+                    PredicateListId, TraitSolveCx, WfEvidence, check_goals_wf_inner,
+                };
                 let application = match base {
                     TypeConstructor::Base(ty) => {
                         use crate::analysis::ty::{
@@ -7814,6 +7817,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                                 .into_iter()
                                 .fold(adt_base, |ty, arg| TyId::app(self.db, ty, arg)),
                             forms,
+                            PredicateListId::empty_list(self.db),
                         ))
                     }
                     TypeConstructor::Alias(alias) => instantiate_constructed_alias(
@@ -7821,21 +7825,44 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         &alias,
                         key.subst(self.db).mapping(self.db).as_ref(),
                         &operands,
-                        scope,
-                        premise_scope,
-                        assumptions,
                     ),
                 };
-                if let Some((ty, _)) = &application {
+                if let Some((ty, ..)) = &application {
                     CtfeError::check_pending(self.db, origin, *ty)?;
                 }
-                let Some((acc, forms)) = application.filter(|(ty, _)| !ty.has_invalid(self.db))
+                let Some((acc, forms, bounds)) =
+                    application.filter(|(ty, ..)| !ty.has_invalid(self.db))
                 else {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "invalid compile-time type application".into(),
                     });
                 };
+                let mut evidence = WfEvidence::default();
+                let solve_cx = TraitSolveCx::new(self.db, scope).with_assumptions(assumptions);
+                let require_wf = |valid: bool, log: &WfEvidence<'db>, message: &str| {
+                    if let Some(reason) = log.pending {
+                        return Err(CtfeError::PendingDependency {
+                            origin,
+                            message: reason.message().into(),
+                        });
+                    }
+                    if !valid {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: message.into(),
+                        });
+                    }
+                    Ok(())
+                };
+                let valid = check_goals_wf_inner(
+                    self.db,
+                    solve_cx,
+                    Some(&mut evidence),
+                    bounds.list(self.db),
+                )
+                .is_wf();
+                require_wf(valid, &evidence, "invalid compile-time type application")?;
                 let normalize_checked = |machine: &mut Self, form| {
                     use crate::analysis::ty::ty_error::{
                         demanded_ground_const_cause, first_invalid_ty_cause,
@@ -7850,19 +7877,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 for form in forms {
                     let form = normalize_checked(self, form)?;
-                    if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                    let valid = crate::analysis::ty::ty_check::constructed_type_is_valid(
                         self.db,
                         form,
                         scope,
                         premise_scope,
                         assumptions,
-                    ) {
-                        return Err(CtfeError::InvalidOperation {
-                            origin,
-                            message: "invalid type formed during compile-time type application"
-                                .into(),
-                        });
-                    }
+                        &mut evidence,
+                    );
+                    require_wf(
+                        valid,
+                        &evidence,
+                        "invalid type formed during compile-time type application",
+                    )?;
                 }
                 // The alias RHS can fault independently of its operands, even
                 // when the constructed type value is never read.
@@ -7878,18 +7905,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "incomplete compile-time type application".into(),
                     });
                 }
-                if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                let valid = crate::analysis::ty::ty_check::constructed_type_is_valid(
                     self.db,
                     acc,
                     scope,
                     premise_scope,
                     assumptions,
-                ) {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "compile-time type application does not satisfy its declaration requirements".into(),
-                    });
-                }
+                    &mut evidence,
+                );
+                require_wf(
+                    valid,
+                    &evidence,
+                    "compile-time type application does not satisfy its declaration requirements",
+                )?;
+                self.selected.extend(evidence.witnesses);
                 acc
             }
             TypeConstructOp::Tuple => {

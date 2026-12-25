@@ -1085,7 +1085,8 @@ struct Container { value: Apply<Phantom, Type> }
             ty,
             scope,
             scope,
-            assumptions
+            assumptions,
+            &mut Default::default(),
         ));
         assert!(check_ty_wf(&db, TraitSolveCx::new(&db, scope), ty).is_wf());
     }

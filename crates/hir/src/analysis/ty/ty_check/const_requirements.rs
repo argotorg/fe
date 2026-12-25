@@ -1766,10 +1766,7 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
     enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
     args: &[TyId<'db>],
-    scope: ScopeId<'db>,
-    premise_scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
+) -> Option<(TyId<'db>, Vec<TyId<'db>>, PredicateListId<'db>)> {
     if args.len() > alias.param_set.explicit_param_count(db) {
         return None;
     }
@@ -1806,21 +1803,11 @@ pub(crate) fn instantiate_constructed_alias<'db>(
         .ok()?;
     let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
     let ty = substitute_complete(db, ty, &subst).ok()?;
-    let forms = substitute_complete(db, forms, &subst).ok()?;
+    let mut forms = substitute_complete(db, forms, &subst).ok()?;
     let bounds = substitute_complete(db, bounds, &subst).ok()?;
-    let args = subst.values();
-    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    (check_goals_wf(db, cx, bounds.list(db)).is_wf()
-        // A computed default can itself fault even if the RHS erases it
-        // and none of its nested forms have requirements.
-        && args.iter().all(|&arg| {
-            use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
-            let arg = normalize_ty(db, arg, scope, assumptions);
-            first_invalid_ty_cause(db, arg).is_none()
-                && demanded_ground_const_cause(db, arg).is_none()
-                && constructed_type_is_valid(db, arg, scope, premise_scope, assumptions)
-        }))
-    .then_some((ty, forms))
+    // Computed defaults must be checked even when the RHS erases them.
+    forms.extend_from_slice(subst.values());
+    Some((ty, forms, bounds))
 }
 
 pub(crate) fn constructed_type_is_valid<'db>(
@@ -1829,9 +1816,11 @@ pub(crate) fn constructed_type_is_valid<'db>(
     scope: ScopeId<'db>,
     premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    evidence: &mut crate::analysis::ty::trait_resolution::WfEvidence<'db>,
 ) -> bool {
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    check_ty_wf(db, solve_cx, ty).is_wf()
+    crate::analysis::ty::trait_resolution::check_ty_wf_inner(db, solve_cx, ty, Some(evidence))
+        .is_wf()
         && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
 }
 
@@ -3152,18 +3141,10 @@ fn recursive_call_preserves_swapped_alias_operand() {
     let alias = lower_type_alias(&db, module.all_type_aliases(&db)[0]);
     let swapped = CompleteSubst::for_owner(&db, func.into(), vec![u, t]).unwrap();
     // In the recursive call, the callee's T has already evaluated to U.
-    let actual = instantiate_constructed_alias(
-        &db,
-        alias,
-        Some(&swapped),
-        &[u],
-        func.scope(),
-        func.scope(),
-        PredicateListId::empty_list(&db),
-    );
+    let actual = instantiate_constructed_alias(&db, alias, Some(&swapped), &[u]);
     let default = TyId::tuple_with_elems(&db, &[t, u]);
     assert_eq!(
-        actual.map(|(ty, _)| ty),
+        actual.map(|(ty, ..)| ty),
         Some(TyId::tuple_with_elems(&db, &[u, u, default]))
     );
 }
