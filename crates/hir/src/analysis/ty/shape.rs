@@ -633,6 +633,27 @@ pub fn lower_param_product<'db>(
     lower_param_product_with_minter(db, ty, scope, assumptions, mode, &LoweringContext::new())
 }
 
+pub(crate) fn witnessed_param_product<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    mode: Option<BorrowKind>,
+) -> Option<(Shape<'db>, crate::analysis::probe::Support<'db>)> {
+    if !is_param_product(db, ty) {
+        return None;
+    }
+    Some(super::ty_lower::with_const_body_support(
+        db,
+        scope,
+        assumptions,
+        |cx| {
+            lower_param_product_with_minter(db, ty, scope, assumptions, mode, cx)
+                .expect("a product lowers to its shape")
+        },
+    ))
+}
+
 fn lower_param_product_with_minter<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,

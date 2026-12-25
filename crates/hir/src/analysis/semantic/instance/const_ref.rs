@@ -12,15 +12,15 @@ use crate::{
             binder::Binder,
             closure::{callee_closure, callee_function_item, closure_template_ty},
             const_ty::{
-                ConstCanonEnv, ConstCanonMode, canonicalize_ty_for_mode,
-                inherent_const_body_and_impl_args, inherent_const_decl_ty,
+                ConstCanonEnv, ConstCanonMode, ConstTyData, canonicalize_ty_for_mode,
+                select_inherent_const,
             },
             corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
             effects::{
                 place_effect_provider_param_index_map,
                 rows::{RowExpansion, RowKey, RowPath, expand_rows},
             },
-            evidence::{Evidence, EvidenceList, impl_method_bound_evidence},
+            evidence::{DispatchProof, Evidence, EvidenceList, impl_method_bound_evidence},
             fold::{TyFoldable, TyFolder},
             method_cmp::{normalize_compare_assoc_consts, normalize_predicate_for_comparison},
             normalize::normalize_ty,
@@ -323,6 +323,7 @@ fn signatures_match<'db>(
 }
 
 pub(crate) struct SemanticCallCallee<'db> {
+    pub dispatch: Option<DispatchProof<'db>>,
     pub key: SemanticInstanceKey<'db>,
     /// Whether the callee body is known without deferring to a generic bound.
     pub concrete_dispatch: bool,
@@ -786,6 +787,7 @@ fn semantic_callee_key_with_assumptions<'db>(
                 ImplEnv::empty(db, owner.scope()),
                 EvidenceList::none(db),
             ),
+            dispatch: None,
             concrete_dispatch: true,
             effect_pairs,
             provider_pairs,
@@ -1328,6 +1330,11 @@ fn semantic_callee_key_with_assumptions<'db>(
         evidence
     };
     Ok(Some(SemanticCallCallee {
+        dispatch: selected_trait_method.map(|(resolved, goal)| DispatchProof {
+            selected: resolved.selected(),
+            goal,
+            evidence: callable.evidence(),
+        }),
         concrete_dispatch: callable.trait_inst().is_none() || selected_impl,
         key: SemanticInstanceKey::of(
             db,
@@ -1458,10 +1465,12 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
     ty: TyId<'db>,
     origin: SemOrigin<'db>,
 ) -> Option<SemanticConstRef<'db>> {
+    let mut proof = crate::analysis::ty::trait_resolution::ProofEvidence::default();
     let instance = match const_ref {
         ConstRef::Const(const_) => semantic_const_key_for_const(db, const_),
         ConstRef::TraitConst { use_, .. } => {
-            let (body, ty, subst, evidence) = const_ref.trait_const_body(db)?;
+            let (body, ty, subst, evidence) =
+                const_ref.trait_const_body_with_support(&mut proof, db)?;
             let evidence = if collect_flags(db, evidence).contains(TyFlags::HAS_PROJECTION) {
                 normalize_ty(db, evidence, use_.origin_scope(), use_.assumptions())
             } else {
@@ -1482,9 +1491,101 @@ pub(crate) fn resolve_semantic_const_ref<'db>(
                 evidence,
             ))
         }
-        ConstRef::InherentConst(use_) => semantic_const_key_for_inherent_const(db, use_),
+        ConstRef::InherentConst(use_) => {
+            let mut selected = Vec::new();
+            let instance = semantic_const_key_for_inherent_const(db, use_, &mut selected);
+            proof.witnesses.extend(selected);
+            instance
+        }
     }?;
-    Some(SemanticConstRef::new(db, instance, ty, origin))
+    // Finish the key before querying the declaration, which may itself
+    // require evaluating other constants.
+    let support = crate::analysis::probe::Witnessed::new((), proof)
+        .and_then(|()| const_declaration_support(db, instance));
+    Some(SemanticConstRef::new(db, support, instance, ty, origin))
+}
+
+/// Both resolved references and forced terms execute associated initializers
+/// as anonymous bodies. Match the exact initializer, since other constant
+/// expressions in the same item do not depend on its declaration.
+pub(crate) fn const_declaration_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstanceKey<'db>,
+) -> crate::analysis::probe::Support<'db> {
+    use crate::{
+        analysis::ty::ty_lower::declaration_support, core::semantic::constraints_for,
+        hir_def::ItemKind,
+    };
+    let body = match instance.owner(db) {
+        BodyOwner::Const(item) => return item.ty_with_support(db).1,
+        BodyOwner::AnonConstBody { body, .. } => body,
+        _ => return Default::default(),
+    };
+    let args = instance.subst(db).generic_args(db);
+    let mut support = crate::analysis::probe::Support::default();
+    let (trait_, name) = match body.scope().parent_item(db) {
+        Some(ItemKind::Const(item)) if item.body(db).to_opt() == Some(body) => {
+            return item.ty_with_support(db).1;
+        }
+        Some(ItemKind::Impl(owner)) => {
+            if let Some(c) = owner
+                .assoc_consts(db)
+                .find(|c| c.value_body(db) == Some(body))
+            {
+                support = declaration_support(
+                    db,
+                    owner.into(),
+                    c.hir_ty(db),
+                    constraints_for(db, owner.into()),
+                    args,
+                );
+            }
+            return support;
+        }
+        Some(ItemKind::ImplTrait(owner)) => {
+            let Some(c) = owner
+                .assoc_consts(db)
+                .find(|c| c.value_body(db) == Some(body))
+            else {
+                return support;
+            };
+            support = declaration_support(
+                db,
+                owner.into(),
+                c.hir_ty(db),
+                constraints_for(db, owner.into()),
+                args,
+            );
+            let Some(inst) = owner.trait_inst(db) else {
+                return support;
+            };
+            (inst.def(db), c.name(db))
+        }
+        Some(ItemKind::Trait(owner)) => (
+            owner,
+            owner
+                .assoc_consts(db)
+                .find(|c| c.default_body(db) == Some(body))
+                .and_then(|c| c.name(db)),
+        ),
+        _ => return support,
+    };
+    if let Some(c) = name.and_then(|n| trait_.const_(db, n))
+        && let Some(inst) = instance
+            .impl_env(db)
+            .witnesses(db)
+            .iter()
+            .find(|inst| inst.def(db) == trait_)
+    {
+        support.append(declaration_support(
+            db,
+            trait_.into(),
+            c.hir_ty(db),
+            constraints_for(db, trait_.into()),
+            inst.args(db),
+        ));
+    }
+    support
 }
 
 fn semantic_const_key_for_const<'db>(
@@ -1505,16 +1606,38 @@ fn semantic_const_key_for_const<'db>(
 fn semantic_const_key_for_inherent_const<'db>(
     db: &'db dyn HirAnalysisDb,
     use_: InherentConstUse<'db>,
+    selected: &mut crate::analysis::ty::const_ty::ConstSelections<'db>,
 ) -> Option<SemanticInstanceKey<'db>> {
-    let (body, impl_args) =
-        inherent_const_body_and_impl_args(db, use_.impl_(), use_.receiver_ty(), use_.name())?;
-    let ty = inherent_const_decl_ty(db, use_.impl_(), use_.name())?;
+    let term = select_inherent_const(db, use_, selected)?;
+    let ConstTyData::UnEvaluated {
+        body,
+        template_ty: Some(ty),
+        capture,
+        ..
+    } = term.data(db)
+    else {
+        return None;
+    };
     Some(SemanticInstanceKey::of(
         db,
-        BodyOwner::AnonConstBody { body, expected: ty },
-        GenericSubst::for_owner(db, use_.impl_().into(), impl_args),
+        BodyOwner::AnonConstBody {
+            body: *body,
+            expected: *ty,
+        },
+        capture.generic_subst(db),
         EffectProviderSubst::empty(db),
-        ImplEnv::new(db, use_.origin_scope(), use_.assumptions(), vec![]),
+        ImplEnv::new(
+            db,
+            use_.origin_scope(),
+            use_.assumptions(),
+            crate::analysis::ty::trait_resolution::constraint::collect_decl_constraints(
+                db,
+                use_.impl_().into(),
+            )
+            .instantiate(db, capture.generic_subst(db).generic_args(db))
+            .list(db)
+            .to_vec(),
+        ),
         EvidenceList::none(db),
     ))
 }

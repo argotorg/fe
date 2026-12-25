@@ -217,7 +217,7 @@ fn is_scope_nameable_by_plain_path_impl<'db>(
 }
 
 /// Return `true` if the given `use_` is visible from the `ref_scope`.
-pub(super) fn is_use_visible(db: &dyn HirAnalysisDb, ref_scope: ScopeId, use_: Use) -> bool {
+pub(crate) fn is_use_visible(db: &dyn HirAnalysisDb, ref_scope: ScopeId, use_: Use) -> bool {
     let use_scope = ScopeId::from_item(use_.into());
     is_scope_visible_from(db, use_scope, ref_scope)
 }

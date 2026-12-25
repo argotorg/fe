@@ -356,8 +356,31 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             .is_irrefutable(self.db, self.validated_root(pat))
     }
 
+    // Irrefutable bindings have no decision tree. Visit even the fields
+    // that binding extraction skips because they introduce no names.
+    fn emit_binding_support(&mut self, root: ValidatedPatId) {
+        let node = self.typed_body.pattern_store().node(root);
+        if let Some(site) = node.support_site {
+            self.emit_support(SemOrigin::Pat(site));
+        }
+        match node.kind() {
+            ValidatedPatKind::Constructor { fields, .. } => {
+                for &child in fields {
+                    self.emit_binding_support(child);
+                }
+            }
+            ValidatedPatKind::Or(pats) => {
+                for &alternative in pats {
+                    self.emit_binding_support(alternative);
+                }
+            }
+            ValidatedPatKind::Wildcard { .. } => {}
+        }
+    }
+
     pub(super) fn bind_pattern(&mut self, pat: PatId, source: PatternSource<'db>) {
         let root = self.validated_root(pat);
+        self.emit_binding_support(root);
         match source {
             PatternSource::Value(value) => self.bind_validated_pattern(root, value),
             PatternSource::Place {
@@ -862,6 +885,9 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         projections: &mut DecisionTreeProjectionCache<'db>,
         target: DecisionTreeTarget<'_>,
     ) -> bool {
+        for &pat in &switch.support {
+            self.emit_support(SemOrigin::Pat(pat));
+        }
         // A struct or tuple has one constructor, so an inspected place's tests
         // read only the components they test below it.
         if projections.inspected

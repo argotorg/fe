@@ -6,7 +6,9 @@
 //! The visitor checks the declaration before reporting that refusal.
 
 use crate::analysis::name_resolution::{
-    NameResKind, diagnostics::PathResDiag, resolve_type_path_definition,
+    NameResKind,
+    diagnostics::PathResDiag,
+    path_resolver::{PathResErrorKind, early_type_definition},
 };
 use crate::{
     analysis::{
@@ -65,7 +67,14 @@ fn is_plain_const_param_ty<'db>(
     }) {
         return false;
     }
-    match resolve_type_path_definition(db, *path, scope) {
+    let definition = match early_type_definition(db, *path, scope, true) {
+        // The evaluated parameter type carries the dependency. Its shape
+        // cannot be rejected until the definition is available.
+        Err(PathResErrorKind::PendingDependency(..)) => return true,
+        Err(_) => return false,
+        Ok(definition) => definition,
+    };
+    match definition {
         Some(NameResKind::Prim(_)) => true,
         Some(NameResKind::Scope(ScopeId::Item(ItemKind::Struct(struct_)))) => {
             GenericParamOwner::Struct(struct_)
@@ -148,7 +157,14 @@ pub(crate) fn refused_family_params<'db>(
     let set = trait_.param_set(db);
     let schema = ParamSchemaId::full(db, trait_.into());
     let mut prefix = PartialSubst::new(db, ParamDomainId::full(db, schema));
-    let lowered = lower_generic_arg_list(db, list, scope, assumptions, lowering_cx);
+    let lowered = lower_generic_arg_list(
+        db,
+        list,
+        Some(trait_.into()),
+        scope,
+        assumptions,
+        lowering_cx,
+    );
     list.data(db)
         .iter()
         .zip(lowered)

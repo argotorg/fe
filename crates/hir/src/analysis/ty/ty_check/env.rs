@@ -140,6 +140,7 @@ pub(crate) fn func_row_components<'db>(
 }
 
 pub(crate) struct TyCheckEnv<'db> {
+    pub(super) pending_dependency: Option<String>,
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     owner_scope: ScopeId<'db>,
@@ -253,6 +254,10 @@ pub(crate) struct TyCheckEnv<'db> {
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
     path_formed_types: FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>>,
+    pub(super) site_support: common::indexmap::IndexMap<
+        crate::analysis::semantic::SemOrigin<'db>,
+        crate::analysis::probe::Support<'db>,
+    >,
     pub(super) const_dependencies: Vec<TyId<'db>>,
 
     /// The bounds of the alias parameters that resolving the body's paths
@@ -300,6 +305,14 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    pub(super) fn defer_for(
+        &mut self,
+        reason: crate::analysis::ty::trait_resolution::PendingReason,
+    ) {
+        self.pending_dependency
+            .get_or_insert_with(|| reason.message().into());
+    }
+
     pub(super) fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Result<Self, ()> {
         let Some(body) = owner.body(db) else {
             return Err(());
@@ -335,6 +348,7 @@ impl<'db> TyCheckEnv<'db> {
             body,
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            pending_dependency: None,
             rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
@@ -390,6 +404,7 @@ impl<'db> TyCheckEnv<'db> {
             path_applications: Vec::new(),
             path_formed_types: FxHashMap::default(),
             path_bounds: Vec::new(),
+            site_support: Default::default(),
             const_dependencies: Vec::new(),
         };
 
@@ -1630,7 +1645,12 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn set_pattern_status(&mut self, pat: PatId, status: PatternAnalysisStatus) {
         match status {
-            PatternAnalysisStatus::Ready(root) => self.pattern_store.set_root(pat, root),
+            PatternAnalysisStatus::Ready(root) => self.pattern_store.set_root(
+                pat,
+                root,
+                self.site_support
+                    .contains_key(&crate::analysis::semantic::SemOrigin::Pat(pat)),
+            ),
             PatternAnalysisStatus::Invalid => self.pattern_store.clear_root(pat),
         }
         self.pattern_status[pat] = status;
@@ -1822,10 +1842,10 @@ impl<'db> TyCheckEnv<'db> {
     /// the unification table.
     ///
     pub(super) fn finish(mut self, table: &mut UnificationTable<'db>) -> TypedBody<'db> {
-        let mut prober = Prober {
-            table,
-            scope: self.scope(),
-        };
+        let mut prober = Prober::new(table, self.scope());
+        for support in self.site_support.values_mut() {
+            *support = support.clone().fold_with(self.db, &mut prober);
+        }
 
         self.expr_ty
             .values_mut()
@@ -1931,6 +1951,9 @@ impl<'db> TyCheckEnv<'db> {
         );
 
         TypedBodyTables {
+            pending_dependency: self
+                .pending_dependency
+                .or_else(|| prober.pending.map(|reason| reason.message().to_owned())),
             written_target_types: Vec::new(),
             body: Some(self.body),
             result_ty,
@@ -1972,6 +1995,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            site_support: self.site_support,
             const_dependencies: self.const_dependencies,
         }
         .into()
@@ -2896,13 +2920,18 @@ impl<'db> LocalBinding<'db> {
 }
 
 pub(super) struct Prober<'db, 'a> {
+    pending: Option<crate::analysis::ty::trait_resolution::PendingReason>,
     table: &'a mut UnificationTable<'db>,
     scope: ScopeId<'db>,
 }
 
 impl<'db, 'a> Prober<'db, 'a> {
     pub(super) fn new(table: &'a mut UnificationTable<'db>, scope: ScopeId<'db>) -> Self {
-        Self { table, scope }
+        Self {
+            table,
+            scope,
+            pending: None,
+        }
     }
 }
 
@@ -2924,6 +2953,13 @@ pub(super) fn string_literal_default_ty<'db>(
 impl<'db> TyFolder<'db> for Prober<'db, '_> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         let ty = self.table.fold_ty(db, ty);
+        if let TyData::Invalid(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(
+            reason,
+            _,
+        )) = ty.data(db)
+        {
+            self.pending.get_or_insert(*reason);
+        }
         if let TyData::ConstTy(const_ty) = ty.data(db)
             && let ConstTyData::TyVar(var, len_ty) = const_ty.data(db)
             && let Some(TyVarSort::StringLen { min_len }) = self.table.unbound_sort(var.key)
@@ -2987,6 +3023,7 @@ pub(super) struct PendingMethodCandidate<'db> {
     pub inst: TraitInstId<'db>,
     pub method: Func<'db>,
     pub needs_confirmation: bool,
+    pub pending: Option<crate::analysis::ty::trait_resolution::PendingReason>,
     /// Its `Self` is an open string literal: it fits only a type that
     /// implements the trait.
     pub literal_self: bool,

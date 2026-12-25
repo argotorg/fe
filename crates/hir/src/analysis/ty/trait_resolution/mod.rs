@@ -37,6 +37,7 @@ use salsa::SalsaValue;
 
 pub(crate) mod constraint;
 mod table_solver;
+pub(crate) use table_solver::{Subgoals, header_ty_may_unify, pending_header_may_match};
 
 pub(crate) use table_solver::answering_assumption;
 
@@ -213,6 +214,7 @@ impl<'db> CanonicalGoalQuery<'db> {
 
 #[derive(Debug, Clone)]
 pub enum Selection<T> {
+    PendingDependency(PendingReason),
     Unique(T),
     Ambiguous(IndexSet<T>),
     NotFound,
@@ -252,6 +254,18 @@ impl<'db> TraitSolveCx<'db> {
         db: &'db dyn HirAnalysisDb,
         inst: TraitInstId<'db>,
     ) -> Selection<ImplementorId<'db>> {
+        self.select_with_proof(db, inst, false).0
+    }
+
+    pub(crate) fn select_with_proof(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        inst: TraitInstId<'db>,
+        trace: bool,
+    ) -> (Selection<ImplementorId<'db>>, ProofEvidence<'db>) {
+        let solve = |q: &CanonicalGoalQuery<'db>| {
+            is_query_satisfiable(db, self.origin_view(), q.canonical(), trace).clone()
+        };
         let scope = self.normalization_scope_for_trait_inst(db, inst);
         let inst = normalize_trait_inst_preserving_validity(db, inst, scope, self.assumptions);
         // An assumption proves a bound; it is not a second implementation.
@@ -263,7 +277,7 @@ impl<'db> TraitSolveCx<'db> {
                 .values()
                 .any(|ty| ty.has_var(db))
         {
-            is_goal_satisfiable(db, self, inst)
+            solve(&CanonicalGoalQuery::new(db, inst, self.assumptions))
         } else {
             let query = CanonicalGoalQuery::from_query(
                 db,
@@ -273,24 +287,29 @@ impl<'db> TraitSolveCx<'db> {
                     require_impl: true,
                 },
             );
-            match is_goal_query_satisfiable(db, self, &query) {
+            match solve(&query) {
                 // A bound with no provable implementation can still be supplied
                 // by the caller. Incomplete searches cannot establish this.
-                GoalSatisfiability::UnSat(_) => is_goal_satisfiable(db, self, inst),
+                (GoalSatisfiability::UnSat(_), _) => {
+                    solve(&CanonicalGoalQuery::new(db, inst, self.assumptions))
+                }
                 result => result,
             }
         };
-        match result {
+        let (result, proof) = result;
+        let selection = match result {
             GoalSatisfiability::Satisfied(solution) => {
                 Selection::Unique(solution.value.implementor)
             }
             GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
                 Selection::Ambiguous(solutions.iter().map(|s| s.value.implementor).collect())
             }
+            GoalSatisfiability::PendingDependency(reason) => Selection::PendingDependency(reason),
             GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => {
                 Selection::NotFound
             }
-        }
+        };
+        (selection, proof)
     }
 
     pub(crate) fn search_ingots_for_trait_inst(
@@ -384,27 +403,169 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
             .values()
             .copied()
             .any(|ty| ty.has_invalid(db));
-    if !original_has_invalid && normalized_has_invalid {
+    if !original_has_invalid
+        && normalized_has_invalid
+        && !collect_flags(db, normalized).contains(TyFlags::HAS_PENDING)
+    {
         inst
     } else {
         normalized
     }
 }
 
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ProofEvidence<'db> {
+    pub witnesses: common::indexmap::IndexSet<ImplTrait<'db>>,
+}
+
+impl<'db> ProofEvidence<'db> {
+    pub(crate) fn record_support(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        support: crate::analysis::probe::Support<'db>,
+    ) {
+        use crate::analysis::probe::Demand;
+        self.witnesses.extend(support.witnesses());
+        for demand in support.value() {
+            let scope = demand.env.normalization_scope(db);
+            let assumptions = demand.env.assumptions(db);
+            let ty = match demand.term {
+                Demand::Prove(goal) => {
+                    let mut log = WfEvidence::default();
+                    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+                    if check_goals_wf_inner(db, cx, Some(&mut log), &[goal]).is_wf() {
+                        self.witnesses.extend(log.witnesses);
+                    }
+                    continue;
+                }
+                Demand::Normalize(ty) => ty,
+                Demand::Force(c, expected) => TyId::const_ty(db, c.with_ty(db, expected)),
+            };
+            let (_, proof) =
+                super::normalize::normalize_reflection_input(db, ty, scope, assumptions)
+                    .into_parts();
+            self.witnesses.extend(proof.witnesses);
+        }
+    }
+
+    // Index construction must remain independent of solving. Discharge the
+    // retained inputs only for an admitted answer and its demanded bindings.
+    pub(crate) fn admit(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        item: ImplTrait<'db>,
+        goal: TraitInstId<'db>,
+        bindings: Vec<IdentId<'db>>,
+    ) {
+        self.witnesses.insert(item);
+        let Some((selected, header)) = super::trait_lower::candidate_header(db, item) else {
+            return;
+        };
+        use super::const_ty::LoweringContext;
+        use super::ty_lower::{
+            lower_hir_ty_with_minter, with_const_body_support, with_lowering_support,
+        };
+        let instance = super::trait_def::instantiate_selected_impl(db, selected, goal);
+        let args = instance.map_or_else(|| selected.params(db).as_slice(), |i| i.impl_args(db));
+        let assumptions = crate::core::semantic::constraints_for(db, item.into());
+        let support = item.header_support(db, header.inst.self_ty(db), assumptions, args);
+        self.record_support(db, support);
+        let mut normalise = |ty| {
+            let (_, proof) = super::normalize::normalize_reflection_input(
+                db,
+                ty,
+                item.scope(),
+                header.assumptions,
+            )
+            .into_parts();
+            self.witnesses.extend(proof.witnesses);
+        };
+        normalise(header.raw_self);
+        for inst in std::iter::once(header.inst).chain(header.assumptions.list(db).iter().copied())
+        {
+            for &ty in inst
+                .args(db)
+                .iter()
+                .skip(usize::from(inst == header.inst))
+                .chain(inst.assoc_type_bindings(db).values())
+            {
+                normalise(ty);
+            }
+        }
+        for &name in &bindings {
+            if let Some(ty) = super::trait_lower::lower_candidate_impl_assoc_ty(db, item, name) {
+                normalise(ty);
+            }
+        }
+        for name in bindings {
+            let support = if let Some(assoc) = item
+                .assoc_types(db)
+                .find(|assoc| assoc.name(db) == Some(name))
+            {
+                let (_, support) = with_lowering_support(
+                    db,
+                    item.scope(),
+                    assumptions,
+                    LoweringContext::new().for_impl_assoc_type(item),
+                    |cx| assoc.lower_in(db, assumptions, cx),
+                );
+                Binder::bind(item.into(), support).instantiate(db, args)
+            } else {
+                let tr = goal.def(db);
+                let Some(assoc) = tr
+                    .assoc_types(db)
+                    .find(|assoc| assoc.name(db) == Some(name))
+                else {
+                    continue;
+                };
+                let Some(hir) = assoc.default_hir(db) else {
+                    continue;
+                };
+                let assumptions = crate::core::semantic::constraints_for(db, tr.into());
+                let (_, support) = with_const_body_support(db, tr.scope(), assumptions, |cx| {
+                    if assoc.is_shape(db) {
+                        super::shape::lower_shape_value(db, hir, tr.scope(), assumptions, cx)
+                    } else {
+                        lower_hir_ty_with_minter(db, hir, tr.scope(), assumptions, cx)
+                    }
+                });
+                Binder::bind(tr.into(), support).instantiate(db, goal.args(db))
+            };
+            self.record_support(db, support);
+        }
+    }
+}
+type QueryResult<'db> = (GoalSatisfiability<'db>, ProofEvidence<'db>);
+
 #[salsa::tracked(
     cycle_initial = is_query_satisfiable_cycle_initial,
     cycle_fn = is_query_satisfiable_cycle_fn
 )]
-fn is_query_satisfiable<'db>(
+pub(super) fn is_query_satisfiable<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
+    trace: bool,
+) -> QueryResult<'db> {
+    if query.flags(db).contains(TyFlags::HAS_PENDING) {
+        return (
+            GoalSatisfiability::PendingDependency(
+                super::visitor::pending_reason(db, query.value().goal)
+                    .unwrap_or(PendingReason::Input),
+            ),
+            ProofEvidence::default(),
+        );
+    }
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
-        return GoalSatisfiability::ContainsInvalid;
+        return (
+            GoalSatisfiability::ContainsInvalid,
+            ProofEvidence::default(),
+        );
     };
 
-    solve(db, origin_view, query)
+    let mut dependencies = ProofEvidence::default();
+    let result = solve(db, origin_view, query, trace.then_some(&mut dependencies));
+    (result, dependencies)
 }
 
 fn is_query_satisfiable_cycle_initial<'db>(
@@ -412,30 +573,37 @@ fn is_query_satisfiable_cycle_initial<'db>(
     _: salsa::Id,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
+    _trace: bool,
+) -> QueryResult<'db> {
     // A cycle can arise while collecting an impl whose constraints contain an associated-type
     // projection: resolving the projection needs the trait environment that is currently being
     // assembled for the outer goal. Treat the incomplete pass as ambiguous so callers keep the
     // candidate alive; the next fixpoint iteration can decide it once impl collection converges.
-    GoalSatisfiability::NeedsConfirmation {
-        solutions: IndexSet::default(),
-        completion: TraitSolveCompletion::Cycle,
-    }
+    (
+        GoalSatisfiability::NeedsConfirmation {
+            solutions: IndexSet::default(),
+            completion: TraitSolveCompletion::Cycle,
+        },
+        ProofEvidence::default(),
+    )
 }
 
 fn is_query_satisfiable_cycle_fn<'db>(
     _db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &GoalSatisfiability<'db>,
-    value: GoalSatisfiability<'db>,
+    last: &QueryResult<'db>,
+    value: QueryResult<'db>,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
-    if cycle.iteration() >= 8
-        && matches!(
-            last,
-            GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
-        )
+    _trace: bool,
+) -> QueryResult<'db> {
+    if matches!(last.0, GoalSatisfiability::PendingDependency(_))
+        || (!matches!(value.0, GoalSatisfiability::PendingDependency(_))
+            && cycle.iteration() >= 8
+            && matches!(
+                last.0,
+                GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
+            ))
     {
         last.clone()
     } else {
@@ -443,8 +611,9 @@ fn is_query_satisfiable_cycle_fn<'db>(
     }
 }
 
+type ProjectionResult<'db> = (Solution<ProjectionStep<'db>>, ProofEvidence<'db>);
+
 #[salsa::tracked(
-    returns(copy),
     cycle_initial = normalize_projection_step_cycle_initial,
     cycle_fn = normalize_projection_step_cycle_fn
 )]
@@ -452,14 +621,36 @@ fn normalize_projection_step_query<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
+    trace: bool,
+) -> ProjectionResult<'db> {
+    let mut proof = ProofEvidence::default();
+    if let Some(reason) = super::visitor::pending_reason(db, query.value().trait_ref) {
+        return (
+            Solution {
+                value: ProjectionStep::Resolved {
+                    ty: TyId::invalid(
+                        db,
+                        super::ty_def::InvalidCause::PendingDependency(reason, None),
+                    ),
+                    origin: None,
+                },
+            },
+            proof,
+        );
+    }
     if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
-        return Solution {
-            value: ProjectionStep::Unresolved,
-        };
+        return (
+            Solution {
+                value: ProjectionStep::Unresolved,
+            },
+            proof,
+        );
     }
 
-    solve_normalize(db, origin_view, query)
+    (
+        solve_normalize(db, origin_view, query, trace.then_some(&mut proof)),
+        proof,
+    )
 }
 
 fn normalize_projection_step_cycle_initial<'db>(
@@ -467,24 +658,33 @@ fn normalize_projection_step_cycle_initial<'db>(
     _: salsa::Id,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
-    Solution {
-        value: ProjectionStep::Unresolved,
-    }
+    _trace: bool,
+) -> ProjectionResult<'db> {
+    (
+        Solution {
+            value: ProjectionStep::Unresolved,
+        },
+        ProofEvidence::default(),
+    )
 }
 
 fn normalize_projection_step_cycle_fn<'db>(
-    _db: &'db dyn HirAnalysisDb,
+    db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &Solution<ProjectionStep<'db>>,
-    value: Solution<ProjectionStep<'db>>,
+    last: &ProjectionResult<'db>,
+    value: ProjectionResult<'db>,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
-    if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
-        Solution {
-            value: ProjectionStep::Unresolved,
-        }
+    _trace: bool,
+) -> ProjectionResult<'db> {
+    if matches!(last.0.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+        return last.clone();
+    }
+    if matches!(value.0.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+        return value;
+    }
+    if cycle.iteration() >= 8 && matches!(last.0.value, ProjectionStep::Unresolved) {
+        last.clone()
     } else {
         value
     }
@@ -496,6 +696,7 @@ pub(crate) fn normalize_projection_step<'db>(
     assoc: &AssocTy<'db>,
     scope: ScopeId<'db>,
     resolve_impls: bool,
+    proof: Option<&mut ProofEvidence<'db>>,
 ) -> ProjectionStep<'db> {
     let assumptions = if resolve_impls {
         solve_cx.assumptions().extend_all_bounds(db)
@@ -511,10 +712,17 @@ pub(crate) fn normalize_projection_step<'db>(
         resolve_impls,
     };
     let canonicalized = Canonicalized::new(db, query);
-    let sol =
-        normalize_projection_step_query(db, solve_cx.origin_view(), canonicalized.canonical());
+    let (sol, evidence) = normalize_projection_step_query(
+        db,
+        solve_cx.origin_view(),
+        canonicalized.canonical(),
+        proof.is_some(),
+    );
+    if let Some(proof) = proof {
+        proof.witnesses.extend(&evidence.witnesses);
+    }
     let mut table = UnificationTable::new(db);
-    canonicalized.extract_solution(&mut table, sol)
+    canonicalized.extract_solution(&mut table, *sol)
 }
 
 #[salsa::tracked(
@@ -529,6 +737,9 @@ fn query_has_solution<'db>(
     target: Canonical<TraitInstId<'db>>,
     relation: TargetSolutionMatch,
 ) -> TargetSolutionStatus {
+    if query.flags(db).contains(TyFlags::HAS_PENDING) {
+        return TargetSolutionStatus::Incomplete;
+    }
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
         return TargetSolutionStatus::NotFound;
     }
@@ -605,7 +816,19 @@ pub fn is_goal_query_satisfiable<'db>(
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
 ) -> GoalSatisfiability<'db> {
-    is_query_satisfiable(db, solve_cx.origin_view(), query.canonical()).clone()
+    is_query_satisfiable(db, solve_cx.origin_view(), query.canonical(), false)
+        .0
+        .clone()
+}
+
+/// Collect the solver's actual proof only for reflection requests.
+pub(crate) fn reflected_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+) -> &'db QueryResult<'db> {
+    let query = CanonicalGoalQuery::new(db, goal, solve_cx.assumptions());
+    is_query_satisfiable(db, solve_cx.origin_view(), query.canonical(), true)
 }
 
 pub fn is_goal_satisfiable<'db>(
@@ -626,12 +849,20 @@ pub fn goal_holds<'db>(
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
 ) -> bool {
-    match is_goal_satisfiable(db, solve_cx, goal) {
-        GoalSatisfiability::Satisfied(_) => true,
-        GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
-            !solutions.is_empty() && !goal.args(db).iter().any(|ty| ty.has_var(db))
+    is_goal_satisfiable(db, solve_cx, goal).proves(db, goal)
+}
+
+impl<'db> GoalSatisfiability<'db> {
+    pub(crate) fn proves(&self, db: &'db dyn HirAnalysisDb, goal: TraitInstId<'db>) -> bool {
+        match self {
+            GoalSatisfiability::Satisfied(_) => true,
+            GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
+                !solutions.is_empty() && !goal.args(db).iter().any(|ty| ty.has_var(db))
+            }
+            GoalSatisfiability::PendingDependency(_)
+            | GoalSatisfiability::ContainsInvalid
+            | GoalSatisfiability::UnSat(_) => false,
         }
-        GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => false,
     }
 }
 
@@ -657,7 +888,27 @@ pub(crate) fn check_ty_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
-    let wf = check_ty_wf_structural(db, solve_cx, ty);
+    check_ty_wf_inner(db, solve_cx, ty, None)
+}
+
+/// A single constructed application checks all its forms in the same solver context.
+#[derive(Default)]
+pub(crate) struct WfEvidence<'db> {
+    seen: FxHashSet<TyId<'db>>,
+    pub witnesses: Vec<ImplTrait<'db>>,
+    pub pending: Option<PendingReason>,
+}
+
+pub(crate) fn check_ty_wf_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: TyId<'db>,
+    evidence: Option<&mut WfEvidence<'db>>,
+) -> WellFormedness<'db> {
+    let wf = match evidence {
+        Some(log) => check_structural_inner(db, solve_cx, ty, Some(log)),
+        None => check_ty_wf_structural(db, solve_cx, ty),
+    };
     if !wf.is_wf() || !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
         return wf;
     }
@@ -794,11 +1045,49 @@ fn check_ty_wf_structural<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
+    check_structural_inner(db, solve_cx, ty, None)
+}
+
+impl<'db> WfEvidence<'db> {
+    fn normalize<T: TyFoldable<'db> + super::visitor::TyVisitable<'db> + Copy>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        input: T,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> T {
+        let (value, proof) =
+            super::normalize::normalize_reflection_input(db, input, scope, assumptions)
+                .into_parts();
+        self.witnesses.extend(proof.witnesses);
+        if let Some(reason) = super::visitor::pending_reason(db, value) {
+            reason.record(&mut self.pending);
+        }
+        value
+    }
+}
+
+fn check_structural_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: TyId<'db>,
+    mut evidence: Option<&mut WfEvidence<'db>>,
+) -> WellFormedness<'db> {
+    // The evidence path bypasses the tracked structural query. Visit shared
+    // arguments once, even in deeply nested DAGs.
+    if let Some(log) = evidence.as_deref_mut()
+        && !log.seen.insert(ty)
+    {
+        return WellFormedness::WellFormed;
+    }
     // Check the arguments and the structural content of the application base
     // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        let wf = check_ty_wf_structural(db, solve_cx, arg);
+        let wf = match evidence.as_deref_mut() {
+            Some(log) => check_structural_inner(db, solve_cx, arg, Some(log)),
+            None => check_ty_wf_structural(db, solve_cx, arg),
+        };
         if !wf.is_wf() {
             return wf;
         }
@@ -838,15 +1127,28 @@ fn check_ty_wf_structural<'db>(
     }
 
     if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_) | TyData::TypeEval(_)) {
-        let normalized = normalize_ty(
+        let scope = solve_cx.origin_scope(db);
+        let assumptions = solve_cx.assumptions().extend_all_bounds(db);
+        let normalized = match evidence.as_deref_mut() {
+            Some(log) => log.normalize(db, ty, scope, assumptions),
+            None => normalize_ty(db, ty, scope, assumptions),
+        };
+        return check_goals_wf_inner(
             db,
-            ty,
-            solve_cx.origin_scope(db),
-            solve_cx.assumptions().extend_all_bounds(db),
+            solve_cx,
+            evidence,
+            ty_constraints(db, normalized).list(db),
         );
-        return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
     }
 
+    check_goals_wf_inner(db, solve_cx, evidence, &application_constraints(db, ty))
+}
+
+/// Goals shared by structural checking and witness recording.
+pub(crate) fn application_constraints<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> std::borrow::Cow<'db, [TraitInstId<'db>]> {
     let constraints = ty_constraints(db, ty).list(db);
     if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
         // `ty_constraints` fills missing parameters of a partial application
@@ -857,9 +1159,9 @@ fn check_ty_wf_structural<'db>(
             .copied()
             .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
             .collect();
-        check_goals_wf(db, solve_cx, &goals)
+        goals.into()
     } else {
-        check_goals_wf(db, solve_cx, constraints)
+        constraints.into()
     }
 }
 
@@ -909,15 +1211,24 @@ pub(crate) fn check_goals_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     goals: &[TraitInstId<'db>],
 ) -> WellFormedness<'db> {
+    check_goals_wf_inner(db, solve_cx, None, goals)
+}
+
+pub(crate) fn check_goals_wf_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    mut evidence: Option<&mut WfEvidence<'db>>,
+    goals: &[TraitInstId<'db>],
+) -> WellFormedness<'db> {
     let scope = solve_cx.origin_scope(db);
     goals
         .iter()
         .find_map(|&goal| {
-            unsatisfied_goal(
-                db,
-                solve_cx,
-                goal.normalize(db, scope, solve_cx.assumptions()),
-            )
+            let goal = match evidence.as_deref_mut() {
+                Some(log) => log.normalize(db, goal, scope, solve_cx.assumptions()),
+                None => goal.normalize(db, scope, solve_cx.assumptions()),
+            };
+            unsatisfied_goal(db, solve_cx, goal, evidence.as_deref_mut())
         })
         .unwrap_or(WellFormedness::WellFormed)
 }
@@ -1117,18 +1428,31 @@ fn check_projected_trait_use_wf<'db>(
         }
     }
 
-    unsatisfied_goal(db, solve_cx, inst).unwrap_or(WellFormedness::WellFormed)
+    unsatisfied_goal(db, solve_cx, inst, None).unwrap_or(WellFormedness::WellFormed)
 }
 
 fn unsatisfied_goal<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
+    evidence: Option<&mut WfEvidence<'db>>,
 ) -> Option<WellFormedness<'db>> {
-    let assumptions = solve_cx.assumptions();
-    let mut table = UnificationTable::new(db);
-    let query = CanonicalGoalQuery::new(db, goal, assumptions);
-    if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query) {
+    let query = CanonicalGoalQuery::new(db, goal, solve_cx.assumptions());
+    let (answer, proof) = is_query_satisfiable(
+        db,
+        solve_cx.origin_view(),
+        query.canonical(),
+        evidence.is_some(),
+    );
+    if let Some(log) = evidence {
+        match answer {
+            GoalSatisfiability::PendingDependency(reason) => reason.record(&mut log.pending),
+            GoalSatisfiability::Satisfied(_) => log.witnesses.extend(&proof.witnesses),
+            _ => {}
+        }
+    }
+    if let GoalSatisfiability::UnSat(subgoal) = answer {
+        let mut table = UnificationTable::new(db);
         let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
         Some(WellFormedness::IllFormed { goal, subgoal })
     } else {
@@ -1654,8 +1978,44 @@ impl TraitSolveCompletion {
     }
 }
 
+/// The order chooses one diagnostic when multiple inputs are pending.
+/// In particular, a matching derive gives more information than an open
+/// goal that a generated module could satisfy. The join is independent
+/// of the order in which tables and candidates are visited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]
+pub enum PendingReason {
+    Input,
+    AuthoredImpl,
+    GeneratedModule,
+    PendingTraitPath,
+    Derive,
+}
+
+impl PendingReason {
+    pub(crate) fn record(self, pending: &mut Option<Self>) {
+        *pending = (*pending).max(Some(self));
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Derive => {
+                "matching derive request has unsettled `requires` bounds or associated items"
+            }
+            Self::PendingTraitPath => {
+                "an authored `impl` names its trait through an unsettled import or pending module"
+            }
+            Self::AuthoredImpl => "an authored `impl` depends on pending generated declarations",
+            Self::GeneratedModule => {
+                "cannot decide trait resolution while generated modules are pending"
+            }
+            Self::Input => "type depends on an unsettled derive interface or pending module",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub enum GoalSatisfiability<'db> {
+    PendingDependency(PendingReason),
     /// Goal is satisfied with the unique solution.
     Satisfied(Solution<TraitGoalSolution<'db>>),
     /// The goal has multiple complete answers or resolution stopped before

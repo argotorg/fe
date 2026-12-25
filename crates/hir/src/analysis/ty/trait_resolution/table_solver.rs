@@ -52,7 +52,10 @@ use crate::analysis::{
             AssocTy, BorrowKind, ClosureTy, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId,
             TyParam, collect_variables,
         },
-        unify::{PersistentUnificationTable, UnificationError, UnificationResult},
+        unify::{
+            PersistentUnificationTable, UnificationError, UnificationResult, UnificationStore,
+            UnificationTableBase,
+        },
         visitor::{
             TyVisitable, TyVisitor, collect_flags, walk_assoc_ty, walk_closure_ty, walk_const_ty,
             walk_ty, walk_ty_base,
@@ -91,9 +94,21 @@ pub(crate) enum TraitAnswer<'db> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) enum SolverAnswer<'db> {
+    /// A viable alternative without a proven substitution. Consumers must
+    /// still discharge the other obligations on their own branch.
+    Pending(super::PendingReason),
     Trait(TraitAnswer<'db>),
     NormalizesTo(Solution<NormalizeAnswer<'db>>),
     NormalizeEither(Solution<EitherNormalizeAnswer<'db>>),
+}
+
+impl SolverAnswer<'_> {
+    fn pending_reason(self) -> Option<super::PendingReason> {
+        match self {
+            Self::Pending(reason) => Some(reason),
+            _ => None,
+        }
+    }
 }
 
 /// The predicate's trait and arguments, without its associated equalities
@@ -121,6 +136,77 @@ fn is_shape_eval_head<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     )
 }
 
+pub(crate) fn header_ty_may_unify<'db>(
+    db: &'db dyn HirAnalysisDb,
+    header: TyId<'db>,
+    goal: TyId<'db>,
+) -> bool {
+    match (header.data(db), goal.data(db)) {
+        (TyData::ConstTy(a), TyData::ConstTy(b))
+            if matches!(a.data(db), ConstTyData::Value(_))
+                && matches!(b.data(db), ConstTyData::Value(_)) =>
+        {
+            a == b
+        }
+        (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
+            header_ty_may_unify(db, *header_abs, *goal_abs)
+                && header_ty_may_unify(db, *header_arg, *goal_arg)
+        }
+        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
+            header == goal
+        }
+        // Concrete impl headers cannot unify with a rigid type parameter
+        // in the goal, except shape evaluations whose reduction can yield
+        // a parameter or variable.
+        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
+            if !is_shape_eval_head(db, header)
+                && (!param.is_trait_self()
+                    || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Probe a candidate that cannot be selected yet. Share one table across
+/// all rigid arguments so repeated parameters must agree. The caller
+/// discards the probe and never uses it as evidence for an answer.
+pub(crate) fn pending_header_may_match<'db, S: UnificationStore<'db>>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut UnificationTableBase<'db, S>,
+    lhs: TyId<'db>,
+    rhs: TyId<'db>,
+) -> bool {
+    let mut operand = |ty: TyId<'db>| {
+        super::super::const_ty::normalize_const_tys_for_comparison(db, ty.fold_with(db, table))
+    };
+    let lhs = operand(lhs);
+    let rhs = operand(rhs);
+    match (lhs.data(db), rhs.data(db)) {
+        (TyData::TyApp(lf, lx), TyData::TyApp(rf, rx)) => {
+            pending_header_may_match(db, table, *lf, *rf)
+                && pending_header_may_match(db, table, *lx, *rx)
+        }
+        (TyData::ConstTy(c), _) | (_, TyData::ConstTy(c))
+            if !matches!(c.data(db), ConstTyData::Value(_) | ConstTyData::TyVar(..)) =>
+        {
+            true
+        }
+        _ if lhs.has_invalid(db)
+            || rhs.has_invalid(db)
+            || lhs.contains_type_eval(db)
+            || rhs.contains_type_eval(db) =>
+        {
+            header_ty_may_unify(db, lhs, rhs)
+        }
+        _ => !matches!(
+            unify_non_projection_parts(db, table, lhs, rhs),
+            Err(UnificationError::TypeMismatch | UnificationError::OccursCheckFailed)
+        ),
+    }
+}
+
 /// Whether the impl `header` can match the `goal`, checked before the header
 /// is instantiated and normalized.
 fn impl_header_may_match<'db>(
@@ -128,39 +214,17 @@ fn impl_header_may_match<'db>(
     header: ImplementorId<'db>,
     goal: TraitInstId<'db>,
 ) -> bool {
-    fn may_unify<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
-        match (header.data(db), goal.data(db)) {
-            (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
-                may_unify(db, *header_abs, *goal_abs) && may_unify(db, *header_arg, *goal_arg)
-            }
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
-                header == goal
-            }
-            // Concrete impl headers cannot unify with a rigid type parameter
-            // in the goal, except shape evaluations whose reduction can yield
-            // a parameter or variable.
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
-                if !is_shape_eval_head(db, header)
-                    && (!param.is_trait_self()
-                        || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
-            {
-                false
-            }
-            _ => true,
-        }
-    }
-
     let inst = header.trait_(db);
     inst.args(db)
         .iter()
         .chain(inst.assoc_type_bindings(db).values())
         .chain(header.types(db).values())
-        .any(|ty| ty.has_invalid(db))
+        .any(|ty| ty.has_invalid(db) && !ty.has_pending(db))
         || inst
             .args(db)
             .iter()
             .zip(goal.args(db))
-            .all(|(&header, &goal)| may_unify(db, header, goal))
+            .all(|(&header, &goal)| header_ty_may_unify(db, header, goal))
 }
 
 /// Lightweight structural pre-normalization for use inside `tablesolve`.
@@ -289,6 +353,17 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
             {
                 self.normalize_trait_consts(ty)
             }
+            TyData::ConstTy(c)
+                if self.resolve_impls
+                    && (matches!(
+                        c.data(db),
+                        ConstTyData::UnEvaluated { ty: Some(_), .. }
+                            | ConstTyData::Computation { .. }
+                    ) || matches!(c.data(db), ConstTyData::Abstract(expr, _) if matches!(expr.data(db), ConstExpr::Invocation(_)))) =>
+            {
+                let folded = ty.super_fold_with(db, self);
+                crate::analysis::ty::const_ty::normalize_const_tys_for_comparison(db, folded)
+            }
             TyData::ConstTy(const_ty) if matches!(const_ty.data(db), ConstTyData::TyParam(..)) => {
                 let canon = crate::analysis::ty::ty_check::canonical_size_equality_const(
                     db, self.scope, *const_ty,
@@ -370,7 +445,10 @@ fn structural_normalize_trait_inst_preserving_validity<'db>(
         return inst;
     }
     let original_has_invalid = collect_flags(db, inst).contains(TyFlags::HAS_INVALID);
-    if !original_has_invalid && collect_flags(db, normalized).contains(TyFlags::HAS_INVALID) {
+    if !original_has_invalid
+        && collect_flags(db, normalized).intersection(TyFlags::HAS_INVALID | TyFlags::HAS_PENDING)
+            == TyFlags::HAS_INVALID
+    {
         inst
     } else {
         normalized
@@ -389,7 +467,10 @@ fn structural_normalize_trait_ref_preserving_validity<'db>(
         return trait_ref;
     }
     let original_has_invalid = collect_flags(db, trait_ref).contains(TyFlags::HAS_INVALID);
-    if !original_has_invalid && collect_flags(db, normalized).contains(TyFlags::HAS_INVALID) {
+    if !original_has_invalid
+        && collect_flags(db, normalized).intersection(TyFlags::HAS_INVALID | TyFlags::HAS_PENDING)
+            == TyFlags::HAS_INVALID
+    {
         trait_ref
     } else {
         normalized
@@ -788,9 +869,9 @@ fn has_distinct_projection_pair<'db>(
 
 /// Unifies all pairs of `(lhs, rhs)` that do not involve normalizable `AssocTy`s,
 /// rejecting immediately if any non-projection part cannot unify.
-fn unify_non_projection_parts<'db>(
+fn unify_non_projection_parts<'db, S: UnificationStore<'db>>(
     db: &'db dyn HirAnalysisDb,
-    table: &mut PersistentUnificationTable<'db>,
+    table: &mut UnificationTableBase<'db, S>,
     lhs: TyId<'db>,
     rhs: TyId<'db>,
 ) -> UnificationResult {
@@ -1009,6 +1090,8 @@ pub(crate) enum TargetSolutionMatch {
 
 #[derive(Clone, Copy)]
 enum Clause<'db> {
+    Pending(super::PendingReason),
+    PendingImpl(ImplTrait<'db>),
     NormalizeGoalProjection(AssocTy<'db>),
     Implementor(ImplementorId<'db>),
     Assumption(usize),
@@ -1348,12 +1431,59 @@ enum CandidateKind<'db> {
     },
 }
 
+/// An open goal can be pending solely because its subject is unknown.
+/// Retain the form last submitted and retry only after a substitution changes it.
+#[derive(Clone)]
+pub(crate) struct Subgoals<'db, R = super::PendingReason> {
+    // Projection comparisons skipped during rigid header matching need
+    // the substitutions established by the rest of this branch.
+    header: Option<(TraitInstId<'db>, TraitInstId<'db>)>,
+    pub(crate) ready: Vec<TraitInstId<'db>>,
+    pub(crate) delayed: Vec<(TraitInstId<'db>, R)>,
+}
+
+impl<'db, R: Ord + Copy> From<Vec<TraitInstId<'db>>> for Subgoals<'db, R> {
+    fn from(ready: Vec<TraitInstId<'db>>) -> Self {
+        Self {
+            ready,
+            delayed: Vec::new(),
+            header: None,
+        }
+    }
+}
+
+impl<'db, R: Ord + Copy> Subgoals<'db, R> {
+    pub(crate) fn wake<S: UnificationStore<'db>>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        table: &mut UnificationTableBase<'db, S>,
+    ) -> Option<R> {
+        self.delayed.retain(|&(goal, _)| {
+            if goal.fold_with(db, table) == goal {
+                return true;
+            }
+            self.ready.push(goal);
+            false
+        });
+        if self.ready.is_empty() {
+            self.delayed.iter().map(|&(_, reason)| reason).max()
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Branch<'db> {
+    Pending {
+        table: PersistentUnificationTable<'db>,
+        remaining_goals: Subgoals<'db>,
+        reason: super::PendingReason,
+    },
     TraitSubgoals {
         table: PersistentUnificationTable<'db>,
         root_goal: TraitInstId<'db>,
-        remaining_goals: Vec<TraitInstId<'db>>,
+        remaining_goals: Subgoals<'db>,
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
         deferred_header: Option<DeferredHeader<'db>>,
@@ -1407,9 +1537,10 @@ enum Branch<'db> {
         assoc_ty: TyId<'db>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
+        pending: Option<super::PendingReason>,
         header_answer: Option<Solution<NormalizeAnswer<'db>>>,
         force_binds_query_var: bool,
-        remaining_goals: Vec<TraitInstId<'db>>,
+        remaining_goals: Subgoals<'db>,
         assumptions: PredicateListId<'db>,
         deferred_header: Option<DeferredHeader<'db>>,
     },
@@ -1707,7 +1838,7 @@ impl<'db> RootNormalizeStop<'db> {
             if matches!(transition, Transition::Suspend { .. }) {
                 self.suspended_root_non_impl = true;
             }
-        } else if matches!(clause, Clause::NormalizeImpl(..)) {
+        } else if matches!(clause, Clause::NormalizeImpl(..) | Clause::PendingImpl(_)) {
             self.unstarted_impl_clauses = self.unstarted_impl_clauses.saturating_sub(1);
             match transition {
                 Transition::Suspend {
@@ -1806,6 +1937,11 @@ impl<'db> RootNormalizeStop<'db> {
     }
 }
 
+#[derive(Default)]
+struct NestedEvidence<'db> {
+    witnesses: FxHashMap<(SolverGoal<'db>, SolverAnswer<'db>), IndexSet<ImplTrait<'db>>>,
+}
+
 struct TraitResolutionContext<'db> {
     db: &'db dyn HirAnalysisDb,
     origin_ingot: crate::hir_def::IngotView<'db>,
@@ -1815,6 +1951,7 @@ struct TraitResolutionContext<'db> {
     normalize_work_remaining: usize,
     root_normalize_stop: Option<Box<RootNormalizeStop<'db>>>,
     nested_depth: usize,
+    nested_dependencies: Option<NestedEvidence<'db>>,
     header_checks_remaining: usize,
     active_keys: FxHashSet<Key<'db>>,
     seen_candidate_states: FxHashSet<CandidateStateKey<'db>>,
@@ -1836,6 +1973,7 @@ impl<'db> TraitResolutionContext<'db> {
             normalize_work_remaining: PROJECTION_WORK_LIMIT,
             root_normalize_stop: None,
             nested_depth: 0,
+            nested_dependencies: None,
             header_checks_remaining: MAX_HEADER_SUBGOAL_CHECKS,
             active_keys: FxHashSet::default(),
             seen_candidate_states: FxHashSet::default(),
@@ -1860,9 +1998,149 @@ impl<'db> TraitResolutionContext<'db> {
                 canonical_query.value(),
             ))),
             nested_depth: 0,
+            nested_dependencies: None,
             header_checks_remaining: MAX_HEADER_SUBGOAL_CHECKS,
             active_keys: FxHashSet::default(),
             seen_candidate_states: FxHashSet::default(),
+        }
+    }
+
+    fn pending_clauses(&self, goal: TraitInstId<'db>, clauses: &mut Vec<Clause<'db>>) {
+        let db = self.db;
+        if self.origin_ingot.stage(db) != common::ingot::Stage::InterfaceInput {
+            return;
+        }
+        if let Some(reason) = super::super::visitor::pending_reason(db, goal) {
+            clauses.push(Clause::Pending(reason));
+        }
+        let modules = crate::core::meta_pending::collect_pending_mods(db, self.origin_ingot);
+        if modules.is_empty() {
+            return;
+        }
+        if modules
+            .iter()
+            .any(|&m| crate::core::meta_pending::owns_trait_goal(db, m, goal))
+            || goal.args(db).iter().any(|ty| ty.has_var(db))
+        {
+            clauses.push(Clause::Pending(super::PendingReason::GeneratedModule));
+        }
+        let env = crate::analysis::ty::trait_def::ingot_trait_env(db, self.origin_ingot);
+        clauses.extend(
+            env.pending_trait_impls
+                .iter()
+                .copied()
+                .map(Clause::PendingImpl),
+        );
+    }
+
+    fn probe_pending_impl(
+        &self,
+        item: ImplTrait<'db>,
+        goal: TraitInstId<'db>,
+        mut table: PersistentUnificationTable<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> ContextTransition<Self> {
+        let db = self.db;
+        let Some((args, constraints)) =
+            super::super::trait_lower::pending_impl_args(db, item, goal.def(db))
+        else {
+            return Transition::Reject;
+        };
+        let mut bindings = common::indexmap::IndexMap::new();
+        for binding in goal.assoc_type_bindings(db).keys() {
+            if let Some(ty) =
+                super::super::trait_lower::candidate_binding(db, item, binding.name, || {
+                    (args.len() == goal.args(db).len())
+                        .then(|| TraitInstId::new_simple(db, goal.def(db), args.clone()))
+                })
+            {
+                bindings.insert(AssocBinding::of(binding.name), ty);
+            }
+        }
+        // Freshen the written header and bounds together so rigid receiver
+        // components constrain the same variables in the prerequisites.
+        let probe = table.instantiate_with_fresh_vars(TraitSolverQuery {
+            goal: TraitInstId::new(db, goal.def(db), args, bindings, goal.mode(db)),
+            assumptions: constraints,
+            require_impl: false,
+        });
+        let mut goals = Subgoals::from(probe.assumptions.list(db).to_vec());
+        goals.header = Some((probe.goal, goal));
+        self.continue_pending(
+            table,
+            goals,
+            assumptions,
+            super::PendingReason::PendingTraitPath,
+        )
+    }
+
+    fn match_pending_header(
+        &self,
+        table: &mut PersistentUnificationTable<'db>,
+        candidate: TraitInstId<'db>,
+        goal: TraitInstId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        let db = self.db;
+        let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
+            db,
+            self.origin_ingot,
+            goal,
+        );
+        let args = candidate
+            .args(db)
+            .iter()
+            .copied()
+            .zip(goal.args(db).iter().copied());
+        let bindings = goal
+            .assoc_type_bindings(db)
+            .iter()
+            .filter_map(|(&key, &expected)| Some((candidate.bound_assoc_ty(db, key)?, expected)));
+        let mut deferred = Vec::new();
+        for (a, b) in args.chain(bindings) {
+            if !pending_header_may_match(db, table, a, b) {
+                return false;
+            }
+            if a.has_projection(db) || b.has_projection(db) {
+                deferred.push((a, b));
+            }
+        }
+        deferred.into_iter().all(|(a, b)| {
+            let a = normalize_for_comparison(db, a.fold_with(db, table), scope, assumptions, true);
+            let b = normalize_for_comparison(db, b.fold_with(db, table), scope, assumptions, true);
+            pending_header_may_match(db, table, a, b)
+        })
+    }
+
+    fn continue_pending(
+        &self,
+        mut table: PersistentUnificationTable<'db>,
+        mut remaining_goals: Subgoals<'db>,
+        assumptions: PredicateListId<'db>,
+        reason: super::PendingReason,
+    ) -> ContextTransition<Self> {
+        if let Some((candidate, goal)) = remaining_goals.header
+            && !self.match_pending_header(&mut table, candidate, goal, assumptions)
+        {
+            return Transition::Reject;
+        }
+        if let Some(other) = remaining_goals.wake(self.db, &mut table) {
+            return Transition::Answer(SolverAnswer::Pending(reason.max(other)));
+        }
+        let Some(goal) = remaining_goals.ready.pop() else {
+            return Transition::Answer(SolverAnswer::Pending(reason));
+        };
+        Transition::Suspend {
+            goal: SolverGoal::Trait(TraitSolverQuery {
+                goal: goal.fold_with(self.db, &mut table),
+                assumptions: assumptions.fold_with(self.db, &mut table),
+                require_impl: false,
+            }),
+            state: Branch::Pending {
+                table,
+                remaining_goals,
+                reason,
+            },
         }
     }
 
@@ -2008,14 +2286,15 @@ impl<'db> TraitResolutionContext<'db> {
         }
     }
 
-    fn unify_assoc_bound_owner_answer(
+    fn unify_subgoal_answer(
         &self,
         table: &mut PersistentUnificationTable<'db>,
         answer: SolverAnswer<'db>,
         rebase: &CanonicalSolverGoal<'db>,
-    ) -> Result<(bool, PredicateListId<'db>), ()> {
+        assumption_only: bool,
+    ) -> Result<(bool, PredicateListId<'db>), UnificationError> {
         let SolverGoal::Trait(pending_query) = rebase.goal() else {
-            unreachable!("assoc-bound subgoal only suspends on Trait");
+            unreachable!("trait subgoal only suspends on Trait");
         };
         let SolverAnswer::Trait(sub_answer) = answer else {
             unreachable!("Trait goal only produces Trait answer");
@@ -2023,11 +2302,13 @@ impl<'db> TraitResolutionContext<'db> {
         let (solution, is_undecided) = match sub_answer {
             TraitAnswer::Solved(sol) => {
                 let sub = rebase.extract_solution(table, sol);
-                if !matches!(
-                    sub.implementor.origin(self.db),
-                    ImplementorOrigin::Assumption
-                ) {
-                    return Err(());
+                if assumption_only
+                    && !matches!(
+                        sub.implementor.origin(self.db),
+                        ImplementorOrigin::Assumption
+                    )
+                {
+                    return Err(UnificationError::TypeMismatch);
                 }
                 (sub.inst, false)
             }
@@ -2052,9 +2333,7 @@ impl<'db> TraitResolutionContext<'db> {
             pending_query.assumptions,
             true,
         );
-        table
-            .unify(pending_folded, solution_folded)
-            .map_err(|_| ())?;
+        table.unify(pending_folded, solution_folded)?;
         Ok((is_undecided, pending_query.assumptions))
     }
 
@@ -2158,7 +2437,7 @@ impl<'db> TraitResolutionContext<'db> {
             ref mut table,
             root_goal: _,
             ref mut remaining_goals,
-            selected_impl: _,
+            selected_impl,
             saw_undecided: _,
             deferred_header: _,
         } = branch
@@ -2166,7 +2445,12 @@ impl<'db> TraitResolutionContext<'db> {
             unreachable!("continue_trait_branch requires TraitSubgoals");
         };
 
-        let Some(next_goal) = remaining_goals.pop() else {
+        if let Some(reason) = remaining_goals.wake(self.db, table) {
+            return Transition::Answer(SolverAnswer::Pending(
+                reason.max(selected_impl.pending_dependency(self.db).unwrap_or(reason)),
+            ));
+        }
+        let Some(next_goal) = remaining_goals.ready.pop() else {
             let Branch::TraitSubgoals {
                 mut table,
                 root_goal,
@@ -2178,6 +2462,11 @@ impl<'db> TraitResolutionContext<'db> {
             else {
                 unreachable!();
             };
+            // Only a viable branch depends on the missing bounds. Let the
+            // ordinary subgoal machinery reject impossible candidates first.
+            if let Some(reason) = selected_impl.pending_dependency(self.db) {
+                return Transition::Answer(SolverAnswer::Pending(reason));
+            }
             if let Some(deferred) = deferred_header {
                 let (folded_candidate, folded_target) = match self.prepare_deferred_header_recheck(
                     &mut table,
@@ -2255,6 +2544,7 @@ impl<'db> TraitResolutionContext<'db> {
         let Branch::NormalizeImplSubgoals {
             ref mut table,
             header_answer,
+            pending,
             ref mut remaining_goals,
             assumptions,
             ..
@@ -2263,12 +2553,18 @@ impl<'db> TraitResolutionContext<'db> {
             unreachable!("continue_normalize_impl_branch requires NormalizeImplSubgoals");
         };
 
-        if remaining_goals.len() == 1
+        if let Some(reason) = remaining_goals.wake(self.db, table) {
+            return Transition::Answer(SolverAnswer::Pending(
+                reason.max(pending.unwrap_or(reason)),
+            ));
+        }
+        if remaining_goals.delayed.is_empty()
+            && remaining_goals.ready.len() == 1
             && let Some(sol) = header_answer
             && self.nested_depth < MAX_HEADER_SUBGOAL_CHECK_DEPTH
             && self.header_checks_remaining > 0
         {
-            let goal = remaining_goals[0].fold_with(self.db, table);
+            let goal = remaining_goals.ready[0].fold_with(self.db, table);
             if collect_flags(self.db, goal).contains(TyFlags::HAS_VAR)
                 && !has_normalizable_assoc_ty(self.db, goal)
             {
@@ -2284,17 +2580,24 @@ impl<'db> TraitResolutionContext<'db> {
                 );
                 let mut active_keys = self.active_keys.clone();
                 active_keys.insert(*parent);
-                match solve_with_budget(
+                let mut trace = self
+                    .nested_dependencies
+                    .as_ref()
+                    .map(|_| super::ProofEvidence::default());
+                let result = solve_with_budget(
                     self.db,
                     self.origin_ingot,
                     goal_query,
                     self.type_depth_budget,
                     self.nested_depth + 1,
                     active_keys,
-                ) {
-                    GoalSatisfiability::Satisfied(_) => {
-                        return Transition::Answer(SolverAnswer::NormalizesTo(sol));
+                    trace.as_mut(),
+                );
+                let accepted = match result {
+                    GoalSatisfiability::PendingDependency(reason) => {
+                        return Transition::Answer(SolverAnswer::Pending(reason));
                     }
+                    GoalSatisfiability::Satisfied(_) => true,
                     GoalSatisfiability::NeedsConfirmation {
                         solutions,
                         completion,
@@ -2303,7 +2606,7 @@ impl<'db> TraitResolutionContext<'db> {
                         TraitSolveCompletion::Cycle | TraitSolveCompletion::MaximumTypeDepth
                     ) && !solutions.is_empty() =>
                     {
-                        return Transition::Answer(SolverAnswer::NormalizesTo(sol));
+                        true
                     }
                     GoalSatisfiability::NeedsConfirmation {
                         solutions,
@@ -2314,12 +2617,21 @@ impl<'db> TraitResolutionContext<'db> {
                     GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => {
                         return Transition::Reject;
                     }
-                    GoalSatisfiability::NeedsConfirmation { .. } => {}
+                    GoalSatisfiability::NeedsConfirmation { .. } => false,
+                };
+                if accepted {
+                    if let (Some(nested), Some(trace)) = (&mut self.nested_dependencies, trace) {
+                        nested
+                            .witnesses
+                            .entry((parent.value(), SolverAnswer::NormalizesTo(sol)))
+                            .or_insert(trace.witnesses);
+                    }
+                    return Transition::Answer(SolverAnswer::NormalizesTo(sol));
                 }
             }
         }
 
-        if let Some(next_goal) = remaining_goals.pop() {
+        if let Some(next_goal) = remaining_goals.ready.pop() {
             let next_goal = next_goal.fold_with(self.db, table);
             let assumptions = assumptions.fold_with(self.db, table);
             return Transition::Suspend {
@@ -2338,6 +2650,7 @@ impl<'db> TraitResolutionContext<'db> {
             assoc_ty,
             mode,
             origin,
+            pending,
             header_answer,
             force_binds_query_var,
             assumptions,
@@ -2347,6 +2660,10 @@ impl<'db> TraitResolutionContext<'db> {
         else {
             unreachable!();
         };
+
+        if let Some(reason) = pending {
+            return Transition::Answer(SolverAnswer::Pending(reason));
+        }
 
         if let Some(deferred) = deferred_header {
             let (folded_candidate, folded_target) =
@@ -2502,6 +2819,33 @@ impl<'db> TraitResolutionContext<'db> {
         })
     }
 
+    fn pending_candidate(
+        &self,
+        table: PersistentUnificationTable<'db>,
+        kind: CandidateKind<'db>,
+        assumptions: PredicateListId<'db>,
+        reason: super::PendingReason,
+    ) -> ContextTransition<Self> {
+        self.continue_pending(table, self.pending_goals(kind), assumptions, reason)
+    }
+
+    fn pending_goals(&self, kind: CandidateKind<'db>) -> Subgoals<'db> {
+        let goals = match kind {
+            CandidateKind::TraitImpl {
+                constraints,
+                goal_mode,
+                ..
+            } => constraints
+                .list(self.db)
+                .iter()
+                .map(|goal| goal.at_mode(self.db, goal_mode))
+                .collect(),
+            CandidateKind::NormalizeImpl { constraints, .. } => constraints.list(self.db).to_vec(),
+            _ => Vec::new(),
+        };
+        goals.into()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn unify_or_normalize_candidate(
         &mut self,
@@ -2517,13 +2861,34 @@ impl<'db> TraitResolutionContext<'db> {
     ) -> ContextTransition<Self> {
         let candidate_flags = collect_flags(self.db, candidate_inst);
         let target_flags = collect_flags(self.db, target_inst);
+        if (candidate_flags | target_flags).contains(TyFlags::HAS_PENDING) {
+            let reason = match super::super::visitor::pending_reason(self.db, candidate_inst) {
+                Some(super::PendingReason::GeneratedModule) => super::PendingReason::AuthoredImpl,
+                Some(other) => other,
+                None => super::PendingReason::Input,
+            };
+            let reason = super::super::visitor::pending_reason(self.db, target_inst)
+                .map_or(reason, |other| reason.max(other));
+            let mut goals = self.pending_goals(kind);
+            goals.header = Some((candidate_inst, target_inst));
+            return self.continue_pending(table, goals, assumptions, reason);
+        }
         let can_skip_projection_scan = !candidate_flags.contains(TyFlags::HAS_PROJECTION)
             && !target_flags.contains(TyFlags::HAS_PROJECTION)
             && (visited.len() == 1
                 || (!candidate_flags.contains(TyFlags::HAS_VAR)
                     && !target_flags.contains(TyFlags::HAS_VAR)));
         if can_skip_projection_scan {
-            if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok() {
+            let result = unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst);
+            if matches!(result, Err(UnificationError::PendingDependency)) {
+                return self.pending_candidate(
+                    table,
+                    kind,
+                    assumptions,
+                    super::PendingReason::Input,
+                );
+            }
+            if result.is_ok() {
                 if visited.len() > 1
                     && !self.record_candidate_state(
                         parent,
@@ -2553,7 +2918,16 @@ impl<'db> TraitResolutionContext<'db> {
             has_distinct_projection_pair(self.db, &mut table, candidate_inst, target_inst);
         if !distinct_projection_pair {
             let snapshot = table.snapshot();
-            if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok() {
+            let result = unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst);
+            if matches!(result, Err(UnificationError::PendingDependency)) {
+                return self.pending_candidate(
+                    table,
+                    kind,
+                    assumptions,
+                    super::PendingReason::Input,
+                );
+            }
+            if result.is_ok() {
                 table.commit(snapshot);
                 if visited.len() > 1
                     && !self.record_candidate_state(
@@ -2582,6 +2956,9 @@ impl<'db> TraitResolutionContext<'db> {
 
         let mismatch_snapshot = table.snapshot();
         match first_mismatching_projection(self.db, &mut table, candidate_inst, target_inst) {
+            Err(UnificationError::PendingDependency) => {
+                self.pending_candidate(table, kind, assumptions, super::PendingReason::Input)
+            }
             Ok(Some(projection)) => {
                 table.commit(mismatch_snapshot);
                 let candidate_inst = candidate_inst.fold_with(self.db, &mut table);
@@ -2636,8 +3013,17 @@ impl<'db> TraitResolutionContext<'db> {
                 }
             }
             Ok(None) if distinct_projection_pair => {
-                if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok()
-                {
+                let result =
+                    unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst);
+                if matches!(result, Err(UnificationError::PendingDependency)) {
+                    return self.pending_candidate(
+                        table,
+                        kind,
+                        assumptions,
+                        super::PendingReason::Input,
+                    );
+                }
+                if result.is_ok() {
                     table.commit(mismatch_snapshot);
                     if visited.len() > 1
                         && !self.record_candidate_state(
@@ -2701,7 +3087,7 @@ impl<'db> TraitResolutionContext<'db> {
                 let branch = Branch::TraitSubgoals {
                     table,
                     root_goal,
-                    remaining_goals,
+                    remaining_goals: remaining_goals.into(),
                     selected_impl,
                     saw_undecided,
                     deferred_header,
@@ -2731,7 +3117,7 @@ impl<'db> TraitResolutionContext<'db> {
                 let branch = Branch::TraitSubgoals {
                     table,
                     root_goal,
-                    remaining_goals,
+                    remaining_goals: remaining_goals.into(),
                     selected_impl,
                     saw_undecided,
                     deferred_header: None,
@@ -2841,7 +3227,9 @@ impl<'db> TraitResolutionContext<'db> {
                 let mut header_table = table.clone();
                 let header_bound_query_var =
                     binds_query_var(self.db, &mut header_table, query.trait_ref);
-                let header_answer = if sole_impl_candidate
+                let pending = selected_impl.pending_dependency(self.db);
+                let header_answer = if pending.is_none()
+                    && sole_impl_candidate
                     && !saw_undecided
                     && deferred_header.is_none()
                     && !header_bound_query_var
@@ -2889,9 +3277,10 @@ impl<'db> TraitResolutionContext<'db> {
                     assoc_ty,
                     mode: query.mode,
                     origin,
+                    pending,
                     header_answer,
                     force_binds_query_var: saw_undecided,
-                    remaining_goals,
+                    remaining_goals: remaining_goals.into(),
                     assumptions,
                     deferred_header,
                 };
@@ -3009,6 +3398,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 ..
             } => {
                 let mut clauses = Vec::new();
+                self.pending_clauses(structural_goal, &mut clauses);
                 let head_self =
                     head_normalizable_assoc_ty(self.db, structural_goal.self_ty(self.db));
                 if let Some(assoc) = head_self {
@@ -3117,6 +3507,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 }
 
                 let mut clauses = Vec::new();
+                self.pending_clauses(structural_trait_ref.as_predicate(self.db), &mut clauses);
                 let head_self =
                     head_normalizable_assoc_ty(self.db, structural_trait_ref.self_ty(self.db));
                 if let Some(inner) = head_self {
@@ -3237,7 +3628,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         .count();
                     stop.unstarted_impl_clauses = clauses
                         .iter()
-                        .filter(|clause| matches!(clause, Clause::NormalizeImpl(..)))
+                        .filter(|clause| {
+                            matches!(clause, Clause::NormalizeImpl(..) | Clause::PendingImpl(_))
+                        })
                         .count();
                 }
 
@@ -3275,6 +3668,15 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     BorrowKind::Ref
                 });
                 match clause {
+                    Clause::Pending(reason) => {
+                        Ok(Transition::Answer(SolverAnswer::Pending(reason)))
+                    }
+                    Clause::PendingImpl(item) => Ok(self.probe_pending_impl(
+                        item,
+                        structural_goal,
+                        table,
+                        query.assumptions,
+                    )),
                     Clause::NormalizeGoalProjection(assoc) => {
                         let norm_query = NormalizeQuery {
                             trait_ref: assoc.trait_,
@@ -3414,7 +3816,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         let branch = Branch::TraitSubgoals {
                             table,
                             root_goal: query.goal,
-                            remaining_goals,
+                            remaining_goals: remaining_goals.into(),
                             selected_impl,
                             saw_undecided: false,
                             deferred_header: None,
@@ -3477,6 +3879,13 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     },
                 );
                 let transition = match clause {
+                    Clause::Pending(reason) => Transition::Answer(SolverAnswer::Pending(reason)),
+                    Clause::PendingImpl(item) => self.probe_pending_impl(
+                        item,
+                        structural_trait_ref.as_predicate(self.db),
+                        table,
+                        query.assumptions,
+                    ),
                     Clause::NormalizeInner(inner) => {
                         let norm_query = NormalizeQuery {
                             trait_ref: inner.trait_,
@@ -3690,7 +4099,68 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
         answer: Self::Answer,
         rebase: Self::Rebase,
     ) -> Result<ContextTransition<Self>, Self::Error> {
+        if let SolverAnswer::Pending(reason) = answer {
+            let SolverGoal::Trait(query) = rebase.goal() else {
+                if let Branch::NormalizingCandidate {
+                    table,
+                    kind,
+                    assumptions,
+                    ..
+                } = branch
+                {
+                    return Ok(self.pending_candidate(table, kind, assumptions, reason));
+                }
+                return Ok(Transition::Answer(answer));
+            };
+            let mut branch = branch;
+            match &mut branch {
+                Branch::Pending {
+                    remaining_goals, ..
+                }
+                | Branch::TraitSubgoals {
+                    remaining_goals, ..
+                }
+                | Branch::NormalizeImplSubgoals {
+                    remaining_goals, ..
+                } => {
+                    remaining_goals.delayed.push((query.goal, reason));
+                }
+                _ => return Ok(Transition::Answer(answer)),
+            }
+            return Ok(match branch {
+                Branch::Pending {
+                    table,
+                    remaining_goals,
+                    reason,
+                } => self.continue_pending(table, remaining_goals, query.assumptions, reason),
+                Branch::TraitSubgoals { .. } => {
+                    self.continue_trait_branch(parent, branch, query.assumptions)
+                }
+                Branch::NormalizeImplSubgoals { .. } => {
+                    self.continue_normalize_impl_branch(parent, branch)
+                }
+                _ => unreachable!(),
+            });
+        }
         let transition = match branch {
+            Branch::Pending {
+                mut table,
+                remaining_goals,
+                reason,
+            } => {
+                let assumptions =
+                    match self.unify_subgoal_answer(&mut table, answer, &rebase, false) {
+                        Ok((_, assumptions)) => assumptions,
+                        Err(UnificationError::PendingDependency) => {
+                            let SolverGoal::Trait(query) = rebase.goal() else {
+                                unreachable!()
+                            };
+                            query.assumptions
+                        }
+                        Err(_) => return Ok(Transition::Reject),
+                    };
+                self.continue_pending(table, remaining_goals, assumptions, reason)
+            }
             Branch::TraitSubgoals {
                 mut table,
                 root_goal,
@@ -3699,44 +4169,24 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 saw_undecided,
                 deferred_header,
             } => {
-                let SolverGoal::Trait(pending_query) = rebase.goal() else {
-                    unreachable!("TraitSubgoals only suspends on Trait");
-                };
-                let SolverAnswer::Trait(sub_answer) = answer else {
-                    unreachable!("Trait goal only produces Trait answer");
-                };
-                let (solution, is_undecided) = match sub_answer {
-                    TraitAnswer::Solved(sol) => {
-                        (rebase.extract_solution(&mut table, sol).inst, false)
-                    }
-                    TraitAnswer::UndecidedProjection(sol) => {
-                        (rebase.extract_solution(&mut table, sol), true)
-                    }
-                };
-                let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
-                    self.db,
-                    self.origin_ingot,
-                    pending_query.goal,
-                );
-                let pending_folded = structural_normalize_trait_inst_preserving_validity(
-                    self.db,
-                    pending_query.goal.fold_with(self.db, &mut table),
-                    scope,
-                    pending_query.assumptions,
-                    true,
-                );
-                let solution_folded = structural_normalize_trait_inst_preserving_validity(
-                    self.db,
-                    solution.fold_with(self.db, &mut table),
-                    scope,
-                    pending_query.assumptions,
-                    true,
-                );
-                if table.unify(pending_folded, solution_folded).is_err() {
-                    return Ok(Transition::Reject);
-                }
+                let (is_undecided, assumptions) =
+                    match self.unify_subgoal_answer(&mut table, answer, &rebase, false) {
+                        Ok(result) => result,
+                        Err(UnificationError::PendingDependency) => {
+                            let SolverGoal::Trait(query) = rebase.goal() else {
+                                unreachable!()
+                            };
+                            return Ok(self.continue_pending(
+                                table,
+                                remaining_goals,
+                                query.assumptions,
+                                super::PendingReason::Input,
+                            ));
+                        }
+                        Err(_) => return Ok(Transition::Reject),
+                    };
                 let resumed_root = root_goal.fold_with(self.db, &mut table);
-                let resumed_assumptions = pending_query.assumptions.fold_with(self.db, &mut table);
+                let resumed_assumptions = assumptions.fold_with(self.db, &mut table);
                 if self.type_depth_budget.exceeded_goal(
                     self.db,
                     SolverGoal::Trait(TraitSolverQuery {
@@ -3759,7 +4209,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     saw_undecided: saw_undecided || is_undecided,
                     deferred_header,
                 };
-                self.continue_trait_branch(parent, branch, pending_query.assumptions)
+                self.continue_trait_branch(parent, branch, assumptions)
             }
             Branch::NormalizingGoalProjection {
                 mut table,
@@ -3860,8 +4310,13 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     assumptions,
                     true,
                 );
-                if table.unify(updated_folded, sub_inst_folded).is_err() {
-                    return Ok(Transition::Reject);
+                if let Err(error) = table.unify(updated_folded, sub_inst_folded) {
+                    return Ok(match error {
+                        UnificationError::PendingDependency => {
+                            Transition::Answer(SolverAnswer::Pending(super::PendingReason::Input))
+                        }
+                        _ => Transition::Reject,
+                    });
                 }
                 let root_goal = root_goal.fold_with(self.db, &mut table);
                 if let Some(implementor) = sub_implementor {
@@ -4082,48 +4537,29 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 assoc_ty,
                 mode,
                 origin,
+                pending,
                 header_answer,
                 force_binds_query_var,
                 remaining_goals,
                 assumptions: _,
                 deferred_header,
             } => {
-                let SolverGoal::Trait(pending_query) = rebase.goal() else {
-                    unreachable!("NormalizeImplSubgoals only suspends on Trait");
-                };
-                let SolverAnswer::Trait(sub_answer) = answer else {
-                    unreachable!("Trait goal only produces Trait answer");
-                };
-                let (solution, is_undecided) = match sub_answer {
-                    TraitAnswer::Solved(sol) => {
-                        (rebase.extract_solution(&mut table, sol).inst, false)
-                    }
-                    TraitAnswer::UndecidedProjection(sol) => {
-                        (rebase.extract_solution(&mut table, sol), true)
-                    }
-                };
-                let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
-                    self.db,
-                    self.origin_ingot,
-                    pending_query.goal,
-                );
-                let pending_folded = structural_normalize_trait_inst_preserving_validity(
-                    self.db,
-                    pending_query.goal.fold_with(self.db, &mut table),
-                    scope,
-                    pending_query.assumptions,
-                    true,
-                );
-                let solution_folded = structural_normalize_trait_inst_preserving_validity(
-                    self.db,
-                    solution.fold_with(self.db, &mut table),
-                    scope,
-                    pending_query.assumptions,
-                    true,
-                );
-                if table.unify(pending_folded, solution_folded).is_err() {
-                    return Ok(Transition::Reject);
-                }
+                let (is_undecided, assumptions) =
+                    match self.unify_subgoal_answer(&mut table, answer, &rebase, false) {
+                        Ok(result) => result,
+                        Err(UnificationError::PendingDependency) => {
+                            let SolverGoal::Trait(query) = rebase.goal() else {
+                                unreachable!()
+                            };
+                            return Ok(self.continue_pending(
+                                table,
+                                remaining_goals,
+                                query.assumptions,
+                                super::PendingReason::Input,
+                            ));
+                        }
+                        Err(_) => return Ok(Transition::Reject),
+                    };
                 let force_binds_query_var = force_binds_query_var || is_undecided;
                 let header_answer = if force_binds_query_var {
                     None
@@ -4136,10 +4572,11 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     assoc_ty,
                     mode,
                     origin,
+                    pending,
                     header_answer,
                     force_binds_query_var,
                     remaining_goals,
-                    assumptions: pending_query.assumptions,
+                    assumptions,
                     deferred_header,
                 };
                 self.continue_normalize_impl_branch(parent, branch)
@@ -4150,7 +4587,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 saw_undecided,
             } => {
                 let Ok((is_undecided, pending_assumptions)) =
-                    self.unify_assoc_bound_owner_answer(&mut table, answer, &rebase)
+                    self.unify_subgoal_answer(&mut table, answer, &rebase, true)
                 else {
                     return Ok(Transition::Reject);
                 };
@@ -4183,8 +4620,8 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 orig_assoc_ty,
                 bound,
                 saw_undecided,
-            } => match self.unify_assoc_bound_owner_answer(&mut table, answer, &rebase) {
-                Err(()) => Transition::Reject,
+            } => match self.unify_subgoal_answer(&mut table, answer, &rebase, true) {
+                Err(_) => Transition::Reject,
                 Ok((is_undecided, _)) => {
                     if saw_undecided
                         || is_undecided
@@ -4242,12 +4679,99 @@ struct SuspendedGoal<'db> {
 
 #[derive(Default)]
 struct UnresolvedGoalObserver<'db> {
+    dependencies: Option<Vec<SolverGoal<'db>>>,
+    answers: Vec<(
+        tablesolve::TableId,
+        SolverAnswer<'db>,
+        Option<ResumeProvenance>,
+    )>,
+    predecessors: Vec<Option<ResumeProvenance>>,
+    root_answer: Option<tablesolve::AnswerId>,
     root_table: Option<tablesolve::TableId>,
     root_children: Vec<ConsumerId>,
     suspended: Vec<Option<SuspendedGoal<'db>>>,
 }
 
 impl<'db> UnresolvedGoalObserver<'db> {
+    /// Follow the admitted root answer back through the exact consumer
+    /// resumptions that produced it, excluding rejected candidates.
+    fn collect_witnesses(
+        &self,
+        root_answer: usize,
+        nested: &NestedEvidence<'db>,
+        db: &'db dyn HirAnalysisDb,
+        out: &mut super::ProofEvidence<'db>,
+    ) {
+        let mut work = vec![root_answer];
+        let mut seen = FxHashSet::default();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let (table, answer, mut step) = self.answers[id];
+            let goal = self.dependencies.as_ref().expect("traced solve")[table.index()];
+            if let Some(items) = nested.witnesses.get(&(goal, answer)) {
+                out.witnesses.extend(items);
+            }
+            let normalization = |answer| match answer {
+                NormalizeAnswer::Resolved {
+                    source: NormalizeSource::Impl(item),
+                    ..
+                } => item,
+                _ => None,
+            };
+            let item = match answer {
+                SolverAnswer::Trait(TraitAnswer::Solved(sol)) => {
+                    match sol.value.implementor.origin(db) {
+                        ImplementorOrigin::Hir(item) => Some(item),
+                        _ => None,
+                    }
+                }
+                SolverAnswer::NormalizesTo(sol) => normalization(sol.value),
+                SolverAnswer::NormalizeEither(sol) => normalization(sol.value.answer),
+                SolverAnswer::Pending(_)
+                | SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => None,
+            };
+            if let Some(item) = item {
+                let mut bindings = Vec::new();
+                let inst = match goal {
+                    SolverGoal::Trait(q) => {
+                        bindings.extend(
+                            q.goal
+                                .assoc_type_bindings(db)
+                                .keys()
+                                .map(|binding| binding.name),
+                        );
+                        let SolverAnswer::Trait(TraitAnswer::Solved(sol)) = answer else {
+                            unreachable!()
+                        };
+                        sol.value.inst
+                    }
+                    SolverGoal::NormalizesTo(q) => {
+                        bindings.push(q.name);
+                        q.trait_ref.as_predicate(db)
+                    }
+                    SolverGoal::NormalizeEither(left, right) => {
+                        let SolverAnswer::NormalizeEither(sol) = answer else {
+                            unreachable!()
+                        };
+                        let q = match sol.value.side {
+                            EitherSide::Left => left,
+                            EitherSide::Right => right,
+                        };
+                        bindings.push(q.name);
+                        q.trait_ref.as_predicate(db)
+                    }
+                };
+                out.admit(db, item, inst, bindings);
+            }
+            while let Some(provenance) = step {
+                work.push(provenance.answer.index());
+                step = self.predecessors[provenance.consumer.index()];
+            }
+        }
+    }
+
     fn record_suspension(
         &mut self,
         consumer: ConsumerId,
@@ -4312,8 +4836,26 @@ impl<'db> UnresolvedGoalObserver<'db> {
 impl<'db> Observer<TraitResolutionContext<'db>> for UnresolvedGoalObserver<'db> {
     fn observe(&mut self, event: Event<'_, TraitResolutionContext<'db>>) {
         match event {
-            Event::TableCreated { table_id, .. } if self.root_table.is_none() => {
-                self.root_table = Some(table_id);
+            Event::TableCreated { table_id, key, .. } => {
+                self.root_table.get_or_insert(table_id);
+                if let Some(goals) = &mut self.dependencies {
+                    goals.push(key.value());
+                }
+            }
+            Event::AnswerAdded {
+                table_id,
+                answer_id,
+                answer,
+                produced_by,
+                ..
+            } if self.dependencies.is_some() => {
+                if self.root_table == Some(table_id)
+                    && matches!(answer, SolverAnswer::Trait(TraitAnswer::Solved(_)))
+                {
+                    self.root_answer.get_or_insert(answer_id);
+                }
+                debug_assert_eq!(self.answers.len(), answer_id.index());
+                self.answers.push((table_id, *answer, produced_by));
             }
             Event::Suspended {
                 consumer_id,
@@ -4322,7 +4864,13 @@ impl<'db> Observer<TraitResolutionContext<'db>> for UnresolvedGoalObserver<'db> 
                 state,
                 rebase,
                 ..
-            } => self.record_suspension(consumer_id, predecessor, parent_table_id, state, rebase),
+            } => {
+                if self.dependencies.is_some() {
+                    debug_assert_eq!(self.predecessors.len(), consumer_id.index());
+                    self.predecessors.push(predecessor);
+                }
+                self.record_suspension(consumer_id, predecessor, parent_table_id, state, rebase)
+            }
             _ => {}
         }
     }
@@ -4350,11 +4898,20 @@ pub(super) fn solve<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
+    dependencies: Option<&mut super::ProofEvidence<'db>>,
 ) -> GoalSatisfiability<'db> {
     let mut root_table = PersistentUnificationTable::new(db);
     let root_goal = SolverGoal::Trait(query.extract_identity(&mut root_table));
     let budget = TypeDepthBudget::new(db, root_goal, None);
-    solve_with_budget(db, origin_ingot, query, budget, 0, FxHashSet::default())
+    solve_with_budget(
+        db,
+        origin_ingot,
+        query,
+        budget,
+        0,
+        FxHashSet::default(),
+        dependencies,
+    )
 }
 
 fn solve_with_budget<'db>(
@@ -4364,6 +4921,7 @@ fn solve_with_budget<'db>(
     type_depth_budget: TypeDepthBudget<'db>,
     nested_depth: usize,
     active_keys: FxHashSet<Key<'db>>,
+    dependencies: Option<&mut super::ProofEvidence<'db>>,
 ) -> GoalSatisfiability<'db> {
     let mut root_table = PersistentUnificationTable::new(db);
     let root_goal = SolverGoal::Trait(query.extract_identity(&mut root_table));
@@ -4376,6 +4934,7 @@ fn solve_with_budget<'db>(
         normalize_work_remaining: PROJECTION_WORK_LIMIT,
         root_normalize_stop: None,
         nested_depth,
+        nested_dependencies: dependencies.as_ref().map(|_| Default::default()),
         header_checks_remaining: if nested_depth == 0 {
             MAX_HEADER_SUBGOAL_CHECKS
         } else {
@@ -4384,7 +4943,10 @@ fn solve_with_budget<'db>(
         active_keys,
         seen_candidate_states: FxHashSet::default(),
     };
-    let mut observer = UnresolvedGoalObserver::default();
+    let mut observer = UnresolvedGoalObserver {
+        dependencies: dependencies.as_ref().map(|_| Vec::new()),
+        ..Default::default()
+    };
     let config = Config {
         scheduling: if nested_depth > 0 {
             Scheduling::Fair
@@ -4407,6 +4969,14 @@ fn solve_with_budget<'db>(
         Ok(report) => report,
         Err(never) => match never {},
     };
+    if let Some(reason) = report
+        .answers
+        .iter()
+        .filter_map(|ans| ans.pending_reason())
+        .max()
+    {
+        return GoalSatisfiability::PendingDependency(reason);
+    }
     let root = report.root;
     let mut solutions = IndexSet::new();
     let mut saw_undecided = false;
@@ -4418,6 +4988,7 @@ fn solve_with_budget<'db>(
             SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => {
                 saw_undecided = true;
             }
+            SolverAnswer::Pending(_) => unreachable!("pending answers handled above"),
             SolverAnswer::NormalizesTo(_) | SolverAnswer::NormalizeEither(..) => {
                 unreachable!("Trait query only produces Trait answers")
             }
@@ -4430,6 +5001,18 @@ fn solve_with_budget<'db>(
         completion => completion,
     };
 
+    // An open header check accepts any solved witness, even when several
+    // substitutions are possible. Retain one complete proof for that case.
+    if !solutions.is_empty()
+        && let Some(out) = dependencies
+    {
+        observer.collect_witnesses(
+            observer.root_answer.expect("solved root answer").index(),
+            context.nested_dependencies.as_ref().expect("traced solve"),
+            db,
+            out,
+        );
+    }
     match (completion, solutions.len()) {
         (TraitSolveCompletion::Saturated, 1) => {
             GoalSatisfiability::Satisfied(solutions.into_iter().next().unwrap())
@@ -4448,6 +5031,7 @@ pub(super) fn solve_normalize<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
+    proof: Option<&mut super::ProofEvidence<'db>>,
 ) -> Solution<ProjectionStep<'db>> {
     let mut root_table = PersistentUnificationTable::new(db);
     let root_goal = SolverGoal::NormalizesTo(query.extract_identity(&mut root_table));
@@ -4457,11 +5041,36 @@ pub(super) fn solve_normalize<'db>(
         scheduling: Scheduling::Fair,
         ..Config::default()
     };
-    let report = match solve_with_options(&mut context, root_goal, config, options) {
+    let mut observer = UnresolvedGoalObserver {
+        dependencies: proof.as_ref().map(|_| Vec::new()),
+        ..Default::default()
+    };
+    context.nested_dependencies = proof.as_ref().map(|_| Default::default());
+    let report = match if proof.is_some() {
+        solve_with_observer_and_options(&mut context, root_goal, config, options, &mut observer)
+    } else {
+        solve_with_options(&mut context, root_goal, config, options)
+    } {
         Ok(report) => report,
         Err(never) => match never {},
     };
 
+    if let Some(reason) = report
+        .answers
+        .iter()
+        .filter_map(|ans| ans.pending_reason())
+        .max()
+    {
+        return Solution {
+            value: ProjectionStep::Resolved {
+                ty: TyId::invalid(
+                    db,
+                    crate::analysis::ty::ty_def::InvalidCause::PendingDependency(reason, None),
+                ),
+                origin: None,
+            },
+        };
+    }
     let hit_limit = matches!(
         report.completion,
         Completion::StepLimit { .. }
@@ -4566,6 +5175,31 @@ pub(super) fn solve_normalize<'db>(
 
     let dedup = dedup_normalized_answers(db, &impl_raw, q.scope, q.assumptions, q.resolve_impls);
     if dedup.len() == 1 {
+        if let Some(proof) = proof {
+            // Equal normalized types can have different proofs. Follow one
+            // admitted answer for the chosen origin, never a rejected branch.
+            let index = observer
+                .answers
+                .iter()
+                .position(|(table, answer, _)| {
+                    let SolverAnswer::NormalizesTo(sol) = answer else {
+                        return false;
+                    };
+                    Some(*table) == observer.root_table
+                        && matches!(
+                            sol.value,
+                            NormalizeAnswer::Resolved { source: NormalizeSource::Impl(origin), .. }
+                                if origin == dedup[0].1
+                        )
+                })
+                .expect("selected normalization answer");
+            observer.collect_witnesses(
+                index,
+                context.nested_dependencies.as_ref().expect("traced solve"),
+                db,
+                proof,
+            );
+        }
         Solution {
             value: ProjectionStep::Resolved {
                 ty: dedup[0].0,
@@ -4606,6 +5240,13 @@ pub(super) fn has_solution<'db>(
         Ok(report) => report,
         Err(never) => match never {},
     };
+    if report
+        .answers
+        .iter()
+        .any(|ans| ans.pending_reason().is_some())
+    {
+        return TargetSolutionStatus::Incomplete;
+    }
     let saw_undecided = report.answers.iter().any(|ans| {
         matches!(
             ans,

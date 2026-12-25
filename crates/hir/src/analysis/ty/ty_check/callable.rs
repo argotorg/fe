@@ -301,16 +301,25 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     // stays the inference variable the callee was instantiated with, as does
     // an omitted parameter without a default; one with a default takes it.
     let inferred = &callable.generic_args[offset..];
-    let mut provided: Vec<_> =
-        lower_generic_arg_list(db, args, tc.env.scope(), tc.env.assumptions(), &lowering_cx)
-            .into_iter()
-            .zip(given)
-            .zip(inferred)
-            .map(|((lowered, arg), &var)| match arg {
-                GenericArg::Infer => var,
-                _ => lowered,
-            })
-            .collect();
+    let mut provided: Vec<_> = lower_generic_arg_list(
+        db,
+        args,
+        Some(callable.callable_def.generic_owner()),
+        tc.env.scope(),
+        tc.env.assumptions(),
+        &lowering_cx,
+    )
+    .into_iter()
+    .zip(given)
+    .zip(inferred)
+    .map(|((lowered, arg), &var)| match arg {
+        GenericArg::Infer => var,
+        _ => lowered,
+    })
+    .collect();
+    // Preserve the source operand until completion supplies the expected
+    // const type. Only the resulting demands cross the checking boundary.
+    let written = matches!(phase, CallGenericArgPhase::Check(_)).then(|| provided.clone());
     let completed_args = match callable.callable_def {
         CallableDef::Func(func) => {
             let param_set = collect_generic_params(db, func.into());
@@ -322,9 +331,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                     &callable.generic_args[..offset],
                     &provided,
                     match phase {
-                        CallGenericArgPhase::Probe => {
-                            DefaultApplication::StructuralMetadata(&lowering_cx)
-                        }
+                        CallGenericArgPhase::Probe => DefaultApplication::CallProbe(&lowering_cx),
                         CallGenericArgPhase::Check(_) => {
                             DefaultApplication::CheckedMetadata(&lowering_cx)
                         }
@@ -337,16 +344,53 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
             Ok(provided)
         }
     };
-    if let CallGenericArgPhase::Check(expr) = phase {
+    if let (CallGenericArgPhase::Check(expr), Some(written)) = (phase, written) {
         let site = BodyPathSite::Expr(tc.body(), expr);
         tc.env
             .register_path_formed_types(site, lowering_cx.take_formed_types());
         tc.env
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
+        use crate::analysis::probe::{Demand, Lowered, Witnessed};
+        let mut support = lowering_cx.support.take();
+        let mut residual = Vec::new();
+        if let Ok(completed) = &completed_args {
+            for ((arg, source), checked) in written.into_iter().zip(given).zip(completed) {
+                if matches!(source, GenericArg::Infer) {
+                    continue;
+                }
+                match (arg.data(db), checked.data(db)) {
+                    (TyData::ConstTy(term), TyData::ConstTy(value)) => {
+                        residual.push(Demand::Force(*term, value.ty(db)));
+                    }
+                    _ if !arg.flags(db).is_empty() || arg != *checked => {
+                        residual.push(Demand::Normalize(arg));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let env = crate::analysis::semantic::ImplEnv::new(
+            db,
+            tc.env.scope(),
+            tc.env.assumptions(),
+            vec![],
+        );
+        support.append(
+            Lowered::new(Witnessed::new((), Default::default()), residual)
+                .seal(env)
+                .1,
+        );
+        tc.record_support(crate::analysis::semantic::SemOrigin::Expr(expr), support);
     }
     let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
+    if matches!(phase, CallGenericArgPhase::Probe)
+        && completed_args.iter().any(|arg| arg.has_pending(db))
+    {
+        tc.env
+            .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+    }
 
     for (idx, (completed, current)) in completed_args
         .into_iter()
@@ -372,6 +416,11 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
 pub struct CallParam<'db> {
     pub label: Option<IdentId<'db>>,
     pub shape: Shape<'db>,
+}
+
+pub(super) struct UnresolvedSpread<'db> {
+    pub prefix: Vec<CallParam<'db>>,
+    pub shape: TyId<'db>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -708,13 +757,13 @@ impl<'db> Callable<'db> {
 
     /// The parameters the call passes arguments to, at its mode: those the
     /// callee declares, with a spread expanded into those its instantiated
-    /// shape lists once `resolve` resolves it. The shape is the error if it
-    /// is no parameter list.
+    /// shape lists once `resolve` resolves it. If expansion fails, retain the fixed
+    /// parameters alongside the unresolved shape.
     pub(super) fn params_resolving(
         &self,
         db: &'db dyn HirAnalysisDb,
         resolve: impl FnOnce(TyId<'db>) -> TyId<'db>,
-    ) -> Result<Vec<CallParam<'db>>, TyId<'db>> {
+    ) -> Result<Vec<CallParam<'db>>, UnresolvedSpread<'db>> {
         let def = self.callable_def;
         let (declared, spread) = def.param_shapes(db, self.mode);
         let mut params: Vec<_> = declared
@@ -729,7 +778,12 @@ impl<'db> Callable<'db> {
         if let Some(spread) = spread {
             let shape = spread.instantiate(db, &self.generic_args);
             let shape = resolve(self.normalize_with_trait_evidence(db, shape));
-            let listed = shape.as_params_shape(db).ok_or(shape)?;
+            let Some(listed) = shape.as_params_shape(db) else {
+                return Err(UnresolvedSpread {
+                    prefix: params,
+                    shape,
+                });
+            };
             params.extend(
                 listed
                     .into_iter()
@@ -773,6 +827,11 @@ impl<'db> Callable<'db> {
             }
             Err(CallGenericArgUnifyError::UnificationFailed) => false,
             Err(CallGenericArgUnifyError::InvalidArgument(error)) => {
+                if matches!(error.cause, InvalidCause::PendingDependency(..)) {
+                    tc.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    return false;
+                }
                 // Invalid declarations are diagnosed once, at their default.
                 if error.diagnostic_owner.is_none() {
                     let error_span = if error.from_default {
@@ -840,6 +899,7 @@ impl<'db> Callable<'db> {
         };
 
         for (i, hir_arg) in call_args.iter().enumerate() {
+            let already_typed = already_typed && tc.env.typed_expr(hir_arg.expr).is_some();
             let arg_idx = if has_receiver { i + 1 } else { i };
             // An extra argument of a variadic call takes its own type.
             let Some(param) = params.get(arg_idx) else {
@@ -960,7 +1020,7 @@ impl<'db> Callable<'db> {
 
     /// The type of a string literal `expr` passed to a parameter of type
     /// `expected`, when it is a byte array.
-    fn compile_time_string_literal_arg_expected(
+    pub(super) fn compile_time_string_literal_arg_expected(
         &self,
         tc: &mut TyChecker<'db>,
         expr: ExprId,
@@ -1338,7 +1398,7 @@ impl<'db> TyChecker<'db> {
         let db = self.db;
         callable
             .params_resolving(db, |shape| self.normalize_ty(shape))
-            .map_err(|shape| {
+            .map_err(|UnresolvedSpread { shape, .. }| {
                 if *shape.kind(db) == Kind::Shape && !shape.has_invalid(db) {
                     self.push_diag(BodyDiag::SpreadNotKnown {
                         primary: span,
@@ -1423,6 +1483,14 @@ impl<'db> Callable<'db> {
     ) -> bool {
         let mut progressed = false;
         let db = tc.db;
+        if let Some(reason) =
+            crate::analysis::ty::trait_resolution::constraint::pending_callable_bound(
+                db,
+                self.callable_def,
+            )
+        {
+            tc.env.defer_for(reason);
+        }
         let constraints = collect_func_decl_constraints(db, self.callable_def, true);
         let declared = constraints.instantiate_identity();
         let instantiated = constraints.instantiate(db, &self.generic_args);
@@ -1450,6 +1518,19 @@ impl<'db> Callable<'db> {
                 continue;
             }
             let constraint = constraint.at_mode(db, self.mode);
+            // The checked obligation retains the reduced goal. Preserve the
+            // projections needed to reach it at the call that uses the bound.
+            tc.record_demands(
+                crate::analysis::semantic::SemOrigin::Expr(call_expr),
+                constraint
+                    .args(db)
+                    .iter()
+                    .chain(constraint.assoc_type_bindings(db).values())
+                    .copied()
+                    .filter(|ty| ty.has_projection(db))
+                    .map(crate::analysis::probe::Demand::Normalize)
+                    .collect(),
+            );
             let constraint = self.normalize_with_trait_evidence(db, constraint);
             let constraint = tc.normalize_trait_goal(constraint);
             if collect_flags(db, constraint).contains(TyFlags::HAS_INVALID) {

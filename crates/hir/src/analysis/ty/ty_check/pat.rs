@@ -17,17 +17,17 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes, PathResError,
-        ResolvedVariant, resolve_ident_to_bucket,
+        EarlyNameQueryId, ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes,
+        PathResError, QueryDirective, ResolvedVariant,
     },
     semantic::{
-        EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, eval_const_ref,
+        EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, ctfe::eval_const_ref_with_support,
         instance::resolve_semantic_const_ref, normalize_int_to_shape,
     },
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
         assoc_const::{AssocConstUse, InherentConstUse},
-        const_ty::{instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure},
+        const_ty::invalid_cause_from_eval_failure,
         diagnostics::{BodyDiag, RevealedBy, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable,
         pattern_ir::{
@@ -67,6 +67,17 @@ fn is_generated_func<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
 }
 
 impl<'db> TyChecker<'db> {
+    pub(super) fn check_refutable_pat(
+        &mut self,
+        pat: PatId,
+        expected: TyId<'db>,
+    ) -> PatCheckResult<'db> {
+        let previous = std::mem::replace(&mut self.refutable_pattern, true);
+        let result = self.check_pat(pat, expected);
+        self.refutable_pattern = previous;
+        result
+    }
+
     pub(super) fn check_pat(&mut self, pat: PatId, expected: TyId<'db>) -> PatCheckResult<'db> {
         let Partial::Present(pat_data) = pat.data(self.db, self.body()) else {
             return self.finish_pat_check(
@@ -105,8 +116,8 @@ impl<'db> TyChecker<'db> {
             Pat::Record(..) => self.check_record_pat(pat, pat_data, expected),
 
             Pat::Or(lhs_pat, rhs_pat) => {
-                let lhs = self.check_pat(*lhs_pat, expected);
-                let rhs = self.check_pat(*rhs_pat, expected);
+                let lhs = self.check_refutable_pat(*lhs_pat, expected);
+                let rhs = self.check_refutable_pat(*rhs_pat, expected);
                 let analysis =
                     if self.pattern_binds_any(*lhs_pat) || self.pattern_binds_any(*rhs_pat) {
                         self.push_diag(BodyDiag::BindingsInOrPat(pat.span(self.body()).into()));
@@ -151,10 +162,16 @@ impl<'db> TyChecker<'db> {
 
     fn ready_constructor(
         &mut self,
+        pat: PatId,
         ty: TyId<'db>,
         ctor: ConstructorKind<'db>,
         fields: Vec<PatternAnalysisStatus>,
     ) -> PatternAnalysisStatus {
+        if let ConstructorKind::Type(nominal) | ConstructorKind::Variant(_, nominal) = ctor
+            && nominal.adt_def(self.db).is_some()
+        {
+            self.record_constructor_bounds(crate::analysis::semantic::SemOrigin::Pat(pat), nominal);
+        }
         let fields = match self.collect_ready_roots(fields) {
             Ok(fields) => fields,
             Err(status) => return status,
@@ -232,7 +249,14 @@ impl<'db> TyChecker<'db> {
         ty: TyId<'db>,
         lit: LitKind<'db>,
     ) -> PatternAnalysisStatus {
-        self.ready_constructor(ty, ConstructorKind::Literal(lit, ty), Vec::new())
+        let node = ValidatedPat::new(
+            ty,
+            ValidatedPatKind::Constructor {
+                ctor: ConstructorKind::Literal(lit, ty),
+                fields: Vec::new(),
+            },
+        );
+        PatternAnalysisStatus::Ready(self.env.alloc_validated_pat(node))
     }
 
     /// The analysis of `pat`, which names the constant `cref` of type `ty`: a
@@ -251,8 +275,13 @@ impl<'db> TyChecker<'db> {
         let primary: DynLazySpan<'db> = pat.span(self.body()).into();
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
+                let (outcome, proof) = eval_const_ref_with_support(self.db, cref).into_parts();
+                self.record_support(
+                    SemOrigin::Pat(pat),
+                    crate::analysis::probe::Support::new(Vec::new(), proof),
+                );
                 let owner = cref.instance(self.db).owner(self.db);
-                (owner, eval_const_ref(self.db, cref))
+                (owner, outcome)
             }) {
             Some((_, EvalOutcome::Ready(value))) => match value.value(self.db) {
                 SemConstValue::Scalar {
@@ -291,6 +320,11 @@ impl<'db> TyChecker<'db> {
                 // failure can depend on the generic arguments of this use,
                 // as `G<0>::C` does with `const C: u256 = 1 / N`.
                 let cause = invalid_cause_from_eval_failure(self.db, owner, failure);
+                if matches!(cause, InvalidCause::PendingDependency(..)) {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    return PatternAnalysisStatus::Invalid;
+                }
                 match TyId::invalid(self.db, cause).emit_diag(self.db, primary.clone()) {
                     Some(fault) => {
                         self.push_diag(TyDiagCollection::from(TyLowerDiag::RevealedConstFault {
@@ -402,12 +436,7 @@ impl<'db> TyChecker<'db> {
             unreachable!()
         };
         let expected = if let Some(ty) = self.body().quote_info(self.db).tuple_patterns.get(&pat) {
-            let ty = crate::analysis::ty::ty_lower::lower_hir_ty(
-                self.db,
-                *ty,
-                self.env.scope(),
-                self.env.assumptions(),
-            );
+            let ty = self.annotation(*ty, crate::analysis::semantic::SemOrigin::Pat(pat));
             self.equate_ty(ty, expected, pat.span(self.body()).into())
         } else {
             expected
@@ -445,7 +474,7 @@ impl<'db> TyChecker<'db> {
         let fields = self.check_tuple_like_pattern_elems(pat_tup, &elem_tys, rest_range, None);
         let ctor = self.type_constructor_kind(unified, expected);
         let analysis = if is_valid {
-            self.ready_constructor(expected, ctor, fields)
+            self.ready_constructor(pat, expected, ctor, fields)
         } else {
             PatternAnalysisStatus::Invalid
         };
@@ -505,7 +534,30 @@ impl<'db> TyChecker<'db> {
             let named = if generated {
                 None
             } else {
-                let bucket = resolve_ident_to_bucket(self.db, *path, self.env.scope());
+                let query =
+                    EarlyNameQueryId::new(self.db, name, self.env.scope(), QueryDirective::new());
+                let bucket = match crate::core::meta_pending::lookup(
+                    self.db,
+                    query,
+                    NameDomain::VALUE,
+                    self.refutable_pattern,
+                ) {
+                    Ok(bucket) => bucket,
+                    Err(module) => {
+                        let reason =
+                            crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule;
+                        self.env.defer_for(reason);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(
+                                self.db,
+                                InvalidCause::PendingDependency(reason, Some(module)),
+                            ),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
+                };
                 [NameDomain::VALUE, NameDomain::TYPE]
                     .into_iter()
                     .find_map(|domain| match bucket.pick(domain) {
@@ -589,7 +641,7 @@ impl<'db> TyChecker<'db> {
                 } else {
                     {
                         let ctor = self.type_constructor_kind(ty, expected);
-                        (ty, self.ready_constructor(expected, ctor, Vec::new()))
+                        (ty, self.ready_constructor(pat, expected, ctor, Vec::new()))
                     }
                 }
             }
@@ -640,6 +692,23 @@ impl<'db> TyChecker<'db> {
                 if let Some(const_view) = trait_.const_(self.db, name)
                     && let Some(ty_binder) = const_view.ty_binder(self.db)
                 {
+                    let cx = crate::analysis::ty::trait_resolution::TraitSolveCx::new(
+                        self.db,
+                        self.env.scope(),
+                    )
+                    .with_assumptions(self.env.assumptions());
+                    if let crate::analysis::ty::trait_resolution::Selection::PendingDependency(
+                        reason,
+                    ) = cx.select_impl(self.db, inst)
+                    {
+                        self.env.defer_for(reason);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(self.db, InvalidCause::PendingDependency(reason, None)),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
                     let instantiated = ty_binder.instantiate(self.db, inst.args(self.db));
                     let ty = self.table.instantiate_to_term(instantiated);
                     let cref = ConstRef::TraitConst {
@@ -649,7 +718,7 @@ impl<'db> TyChecker<'db> {
                             inst,
                             name,
                         ),
-                        evidence: None,
+                        evidence: crate::analysis::ty::evidence::prove(self.db, cx, inst),
                         bound_evidence: None,
                     };
                     (ty, self.const_pattern_status(pat, cref, ty, expected))
@@ -662,13 +731,9 @@ impl<'db> TyChecker<'db> {
             }
 
             Ok(PathRes::InherentConst(recv_ty, impl_, name)) => {
-                if let Some(ty) = instantiate_inherent_const_decl_ty(
-                    self.db,
-                    &mut self.table,
-                    impl_,
-                    recv_ty,
-                    name,
-                ) {
+                if let Some(ty) =
+                    self.check_inherent_const(impl_, recv_ty, name, span.clone().into())
+                {
                     let cref = ConstRef::InherentConst(InherentConstUse::new(
                         self.env.scope(),
                         self.env.assumptions(),
@@ -712,6 +777,7 @@ impl<'db> TyChecker<'db> {
                             PatternAnalysisStatus::Invalid
                         } else {
                             self.ready_constructor(
+                                pat,
                                 semantic_ty,
                                 ConstructorKind::Variant(variant.variant, semantic_ty),
                                 Vec::new(),
@@ -892,7 +958,7 @@ impl<'db> TyChecker<'db> {
         } else if semantic_ty.has_invalid(self.db) || !unpacked.is_valid || !is_valid {
             PatternAnalysisStatus::Invalid
         } else {
-            self.ready_constructor(semantic_ty, ctor, fields)
+            self.ready_constructor(pat, semantic_ty, ctor, fields)
         };
         self.finish_pat_check(pat, expected, semantic_ty, analysis)
     }
@@ -1167,7 +1233,10 @@ impl<'db> TyChecker<'db> {
             }
             Partial::Present(Pat::Path(..)) if expected.field_types(self.db).is_empty() => {
                 let ctor = ConstructorKind::Type(expected);
-                (expected, self.ready_constructor(expected, ctor, Vec::new()))
+                (
+                    expected,
+                    self.ready_constructor(pat, expected, ctor, Vec::new()),
+                )
             }
             Partial::Present(Pat::Path(..)) => (
                 self.emit_unit_variant_expected(pat, record_like),
@@ -1317,7 +1386,7 @@ impl<'db> TyChecker<'db> {
         if invalid {
             PatternAnalysisStatus::Invalid
         } else {
-            self.ready_constructor(semantic_ty, ctor, canonical_fields)
+            self.ready_constructor(pat, semantic_ty, ctor, canonical_fields)
         }
     }
 

@@ -367,7 +367,7 @@ fn compare_generic_param_kind<'db>(
 /// Checks if the argument labels of the implemented method are the same as the
 /// argument labels of the trait method.
 /// Returns `false` if the comparison fails.
-fn compare_arg_label<'db>(
+pub(super) fn compare_arg_label<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_m: CallableDef<'db>,
     trait_m: CallableDef<'db>,
@@ -1275,7 +1275,9 @@ pub(crate) fn classify_constraint_entailment(
         GoalSatisfiability::NeedsConfirmation { solutions, .. } if !solutions.is_empty() => {
             ConstraintEntailment::Proven
         }
-        GoalSatisfiability::NeedsConfirmation { .. } => ConstraintEntailment::Incomplete,
+        GoalSatisfiability::PendingDependency(_) | GoalSatisfiability::NeedsConfirmation { .. } => {
+            ConstraintEntailment::Incomplete
+        }
         GoalSatisfiability::UnSat(_) => ConstraintEntailment::Disproven,
     }
 }

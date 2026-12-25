@@ -19,14 +19,12 @@ use url::Url;
 use crate::{
     analysis::HirAnalysisDb,
     core::{
-        meta::{CodeKind, resolve_derive_provider, resolve_module_provider},
-        meta_pending::{
-            PendingDiag, check_derive_request_pending, check_hook_body_pending,
-            check_module_request_pending, validate_generated_module_locality,
-        },
+        meta::{CodeKind, HookEvalDiag, resolve_derive_provider, resolve_module_provider},
+        meta_pending::validate_generated_module_locality,
     },
     hir_def::{ImplTrait, IngotView, ItemKind, Mod},
     lower::map_file_to_mod_at_stage_impl,
+    span::DynLazySpan,
 };
 
 /// Offset-free per-file identity of an authored generation request.
@@ -37,12 +35,38 @@ pub struct RequestSlot {
     pub ordinal: u32,
 }
 
+/// Generation diagnostic record carrying optional lazy spans for located
+/// compile-time failures (`DiagSite::fail`) without coupling tracked queries to
+/// `SpannedHirDb`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct GenerationDiagEntry<'db> {
+    pub frozen: FrozenGenerationDiag,
+    pub primary_site: Option<DynLazySpan<'db>>,
+    pub call_site: Option<DynLazySpan<'db>>,
+    pub request_note: Option<&'static str>,
+}
+
+impl<'db> GenerationDiagEntry<'db> {
+    pub fn from_frozen(frozen: FrozenGenerationDiag) -> Self {
+        Self {
+            frozen,
+            primary_site: None,
+            call_site: None,
+            request_note: None,
+        }
+    }
+}
+
 /// Result of evaluating a single generation request query.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum RequestEvalOutcome<T> {
+pub enum RequestEvalOutcome<'db, T> {
     Ok(T),
-    Err(Vec<FrozenGenerationDiag>),
+    Err(Vec<GenerationDiagEntry<'db>>),
 }
+
+// SAFETY: `T: 'static` contains no database-lifetime references, and
+// `Vec<GenerationDiagEntry<'db>>` implements `SalsaValue`.
+unsafe impl<T: 'static> salsa::SalsaValue for RequestEvalOutcome<'_, T> {}
 
 /// Lists all authored generation requests in `file` in deterministic DFS order.
 #[salsa::tracked]
@@ -193,27 +217,36 @@ fn stale_slot_diag(db: &dyn HirAnalysisDb, slot: RequestSlot) -> FrozenGeneratio
     }
 }
 
-fn plain_diag(key: &RequestKey, message: String) -> FrozenGenerationDiag {
-    FrozenGenerationDiag {
+fn plain_diag<'db>(key: &RequestKey, message: String) -> GenerationDiagEntry<'db> {
+    GenerationDiagEntry::from_frozen(FrozenGenerationDiag {
         message,
         file: key.file.clone(),
         range: key.range,
         is_pending_dependency: false,
         secondary_labels: Vec::new(),
+    })
+}
+
+fn hook_diag<'db>(
+    key: &RequestKey,
+    diag: HookEvalDiag<'db>,
+    request_note: &'static str,
+) -> GenerationDiagEntry<'db> {
+    GenerationDiagEntry {
+        frozen: FrozenGenerationDiag {
+            message: diag.message,
+            file: key.file.clone(),
+            range: key.range,
+            is_pending_dependency: diag.pending,
+            secondary_labels: Vec::new(),
+        },
+        primary_site: diag.primary_site,
+        call_site: diag.call_site,
+        request_note: Some(request_note),
     }
 }
 
-fn pending_diag(key: &RequestKey, pending: PendingDiag) -> FrozenGenerationDiag {
-    FrozenGenerationDiag {
-        message: pending.message,
-        file: key.file.clone(),
-        range: key.range,
-        is_pending_dependency: true,
-        secondary_labels: pending.secondary_labels,
-    }
-}
-
-fn merge_reflected_ingots(lists: &[&[Url]]) -> Vec<Url> {
+fn merge_ingot_urls(lists: &[&[Url]]) -> Vec<Url> {
     let mut out = Vec::new();
     for list in lists {
         for url in *list {
@@ -244,75 +277,41 @@ fn merge_contributors(
     out
 }
 
-/// Checks whether an authored derive request header depends on any pending generated module.
-#[salsa::tracked]
-pub fn derive_request_pending<'db>(
-    db: &'db dyn HirAnalysisDb,
-    _ingot: Ingot<'db>,
-    slot: RequestSlot,
-) -> Option<FrozenGenerationDiag> {
-    let (key, impl_trait) = resolve_derive_slot(db, slot, Stage::InterfaceInput)?;
-    check_derive_request_pending(db, impl_trait).map(|pending| pending_diag(&key, pending))
-}
-
-/// Checks whether an authored module generation request header depends on any pending generated module.
-#[salsa::tracked]
-pub fn module_request_pending<'db>(
-    db: &'db dyn HirAnalysisDb,
-    _ingot: Ingot<'db>,
-    slot: RequestSlot,
-) -> Option<FrozenGenerationDiag> {
-    let (key, mod_) = resolve_module_slot(db, slot, Stage::InterfaceInput)?;
-    check_module_request_pending(db, mod_).map(|pending| pending_diag(&key, pending))
-}
-
 /// Evaluates `Generate::generate` for a single module generation request at `Stage::InterfaceInput`.
 #[salsa::tracked]
 pub fn eval_module_request<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    _ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<FrozenModulePlan> {
-    if let Some(diag) = module_request_pending(db, ingot, slot) {
-        return RequestEvalOutcome::Err(vec![diag.clone()]);
-    }
+) -> RequestEvalOutcome<'db, FrozenModulePlan> {
     let Some((key, mod_)) = resolve_module_slot(db, slot, Stage::InterfaceInput) else {
-        return RequestEvalOutcome::Err(vec![stale_slot_diag(db, slot)]);
+        return RequestEvalOutcome::Err(vec![GenerationDiagEntry::from_frozen(stale_slot_diag(
+            db, slot,
+        ))]);
     };
     match resolve_module_provider(db, mod_) {
-        Ok(provider) => {
-            let pending_body = provider
-                .provider_impl
-                .methods(db)
-                .find(|f| {
-                    f.name(db)
-                        .to_opt()
-                        .is_some_and(|n| n.data(db) == "generate")
+        Ok(provider) => match provider.eval_generate(db) {
+            Ok(eval) => {
+                let mut contributors = Vec::new();
+                eval.code.collect_contributors(&mut contributors);
+                RequestEvalOutcome::Ok(FrozenModulePlan {
+                    items: eval.code,
+                    contributors,
+                    reflected_ingots: eval.reflected_ingots,
+                    impl_ingots: eval.impl_ingots,
                 })
-                .and_then(|hook_fn| {
-                    check_hook_body_pending(
-                        db,
-                        hook_fn,
-                        IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
-                    )
-                });
-            if let Some(pending) = pending_body {
-                return RequestEvalOutcome::Err(vec![pending_diag(&key, pending)]);
             }
-            match provider.eval_generate(db) {
-                Ok(eval) => {
-                    let mut contributors = Vec::new();
-                    eval.code.collect_contributors(&mut contributors);
-                    RequestEvalOutcome::Ok(FrozenModulePlan {
-                        items: eval.code,
-                        contributors,
-                        reflected_ingots: eval.reflected_ingots,
-                    })
-                }
-                Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
-            }
-        }
-        Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
+            Err(diag) => RequestEvalOutcome::Err(vec![hook_diag(
+                &key,
+                diag,
+                "while expanding this generated module request",
+            )]),
+        },
+        Err(diag) => RequestEvalOutcome::Err(vec![hook_diag(
+            &key,
+            diag,
+            "while resolving this generation request",
+        )]),
     }
 }
 
@@ -320,31 +319,16 @@ pub fn eval_module_request<'db>(
 #[salsa::tracked]
 pub fn eval_derive_interface<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    _ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<FrozenDerivePlan> {
-    if let Some(diag) = derive_request_pending(db, ingot, slot) {
-        return RequestEvalOutcome::Err(vec![diag.clone()]);
-    }
+) -> RequestEvalOutcome<'db, FrozenDerivePlan> {
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, Stage::InterfaceInput) else {
-        return RequestEvalOutcome::Err(vec![stale_slot_diag(db, slot)]);
+        return RequestEvalOutcome::Err(vec![GenerationDiagEntry::from_frozen(stale_slot_diag(
+            db, slot,
+        ))]);
     };
     match resolve_derive_provider(db, impl_trait) {
         Ok(provider) => {
-            for hook_name in ["requires", "interface"] {
-                if let Some(hook_fn) = provider
-                    .provider_impl
-                    .methods(db)
-                    .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == hook_name))
-                    && let Some(pending) = check_hook_body_pending(
-                        db,
-                        hook_fn,
-                        IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
-                    )
-                {
-                    return RequestEvalOutcome::Err(vec![pending_diag(&key, pending)]);
-                }
-            }
             let req_res = provider.eval_hook(db, "requires", CodeKind::Where);
             let iface_res = provider.eval_hook(db, "interface", CodeKind::Item);
             match (req_res, iface_res) {
@@ -352,10 +336,12 @@ pub fn eval_derive_interface<'db>(
                     let requires = (!req_eval.code.is_empty()).then_some(req_eval.code);
                     let interface_items = (!iface_eval.code.is_empty()).then_some(iface_eval.code);
                     let contributors = merge_contributors(&requires, &interface_items, &None);
-                    let reflected_ingots = merge_reflected_ingots(&[
+                    let reflected_ingots = merge_ingot_urls(&[
                         &req_eval.reflected_ingots,
                         &iface_eval.reflected_ingots,
                     ]);
+                    let impl_ingots =
+                        merge_ingot_urls(&[&req_eval.impl_ingots, &iface_eval.impl_ingots]);
                     RequestEvalOutcome::Ok(FrozenDerivePlan {
                         level: DerivePlanLevel::InterfaceOnly,
                         requires,
@@ -363,14 +349,21 @@ pub fn eval_derive_interface<'db>(
                         derive_items: None,
                         contributors,
                         reflected_ingots,
+                        impl_ingots,
                     })
                 }
-                (Err(msg), _) | (_, Err(msg)) => {
-                    RequestEvalOutcome::Err(vec![plain_diag(&key, msg)])
-                }
+                (Err(diag), _) | (_, Err(diag)) => RequestEvalOutcome::Err(vec![hook_diag(
+                    &key,
+                    diag,
+                    "while expanding this derive request",
+                )]),
             }
         }
-        Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
+        Err(diag) => RequestEvalOutcome::Err(vec![hook_diag(
+            &key,
+            diag,
+            "while resolving this generation request",
+        )]),
     }
 }
 
@@ -378,37 +371,28 @@ pub fn eval_derive_interface<'db>(
 #[salsa::tracked]
 pub fn eval_derive_body<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    _ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<crate::core::meta::EvaluatedHook> {
-    if let Some(diag) = derive_request_pending(db, ingot, slot) {
-        return RequestEvalOutcome::Err(vec![diag.clone()]);
-    }
+) -> RequestEvalOutcome<'db, crate::core::meta::EvaluatedHook> {
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, Stage::InterfaceInput) else {
-        return RequestEvalOutcome::Err(vec![stale_slot_diag(db, slot)]);
+        return RequestEvalOutcome::Err(vec![GenerationDiagEntry::from_frozen(stale_slot_diag(
+            db, slot,
+        ))]);
     };
     match resolve_derive_provider(db, impl_trait) {
-        Ok(provider) => {
-            let pending_body = provider
-                .provider_impl
-                .methods(db)
-                .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == "derive"))
-                .and_then(|hook_fn| {
-                    check_hook_body_pending(
-                        db,
-                        hook_fn,
-                        IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
-                    )
-                });
-            if let Some(pending) = pending_body {
-                return RequestEvalOutcome::Err(vec![pending_diag(&key, pending)]);
-            }
-            match provider.eval_hook(db, "derive", CodeKind::Item) {
-                Ok(derive_eval) => RequestEvalOutcome::Ok(derive_eval),
-                Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
-            }
-        }
-        Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
+        Ok(provider) => match provider.eval_hook(db, "derive", CodeKind::Item) {
+            Ok(derive_eval) => RequestEvalOutcome::Ok(derive_eval),
+            Err(diag) => RequestEvalOutcome::Err(vec![hook_diag(
+                &key,
+                diag,
+                "while expanding this derive request",
+            )]),
+        },
+        Err(diag) => RequestEvalOutcome::Err(vec![hook_diag(
+            &key,
+            diag,
+            "while resolving this generation request",
+        )]),
     }
 }
 
@@ -478,7 +462,7 @@ pub fn ingot_closed_interface_check<'db>(
                 && let Some(key) = mod_.generate_request_key(db)
                 && let Some(err) = validate_generated_module_locality(db, mod_, item)
             {
-                diags.push(plain_diag(key, err));
+                diags.push(plain_diag(key, err).frozen);
             }
         }
     }
@@ -524,7 +508,7 @@ pub fn ingot_generation_gate<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>)
 pub fn ingot_generation_diagnostics<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
-) -> Vec<FrozenGenerationDiag> {
+) -> Vec<GenerationDiagEntry<'db>> {
     let view = IngotView::new(db, ingot, Stage::InterfaceInput);
     if !has_generation_requests(db, view) {
         return Vec::new();
@@ -553,7 +537,11 @@ pub fn ingot_generation_diagnostics<'db>(
 
     let closed_diags = ingot_closed_interface_check(db, ingot);
     if !closed_diags.is_empty() {
-        return closed_diags.clone();
+        return closed_diags
+            .iter()
+            .cloned()
+            .map(GenerationDiagEntry::from_frozen)
+            .collect();
     }
 
     let mut body_diags = Vec::new();

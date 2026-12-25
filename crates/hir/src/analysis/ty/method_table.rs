@@ -9,7 +9,7 @@ use super::{
     normalize::normalize_ty,
     trait_resolution::PredicateListId,
     ty_def::{TyBase, TyId},
-    unify::UnificationTable,
+    unify::{UnificationError, UnificationTable},
     visitor::{TyVisitable, TyVisitor},
 };
 use crate::analysis::{HirAnalysisDb, ty::ty_def::TyData};
@@ -119,17 +119,37 @@ fn collect_methods_cycle_initial<'db>(
     MethodTable::new()
 }
 
+pub(crate) fn is_inherent_method_visible(
+    db: &dyn HirAnalysisDb,
+    def: CallableDef,
+    scope: ScopeId,
+) -> bool {
+    crate::analysis::name_resolution::is_scope_visible_from(db, def.scope(), scope)
+}
+
 pub(crate) fn probe_method<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
     query: MethodProbe<'db>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
-) -> Vec<ProbedMethod<'db>> {
-    probe_canonical_method(db, view, Canonical::new(db, query), scope, name)
+) -> Result<Vec<ProbedMethod<'db>>, super::trait_resolution::PendingReason> {
+    let result = probe_canonical_method(db, view, Canonical::new(db, query), scope, name);
+    if result.pending {
+        return Err(super::trait_resolution::PendingReason::Input);
+    }
+    let methods = result
+        .methods
         .iter()
         .map(|&(def, bound)| ProbedMethod { def, bound, query })
-        .collect()
+        .collect();
+    Ok(methods)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
+struct ProbeResult<'db> {
+    methods: Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)>,
+    pending: bool,
 }
 
 #[salsa::tracked]
@@ -139,13 +159,14 @@ fn probe_canonical_method<'db>(
     query: Canonical<MethodProbe<'db>>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
-) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
+) -> ProbeResult<'db> {
     let table = collect_methods(db, view);
     table.probe(db, query, scope, name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub struct MethodTable<'db> {
+    pub(crate) pending_impls: Vec<Impl<'db>>,
     buckets: FxHashMap<TyBase<'db>, MethodBucket<'db>>,
 }
 
@@ -156,25 +177,26 @@ impl<'db> MethodTable<'db> {
         query: Canonical<MethodProbe<'db>>,
         scope: ScopeId<'db>,
         name: IdentId<'db>,
-    ) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
+    ) -> ProbeResult<'db> {
         let mut table = UnificationTable::new(db);
         // The table is fresh, so the extracted receiver vars share keys with
         // the canonical query vars — the precondition for canonicalizing
         // solutions against `query` below.
         let extracted = query.extract_identity(&mut table);
         let Some(base) = Self::extract_ty_base(extracted.receiver, db) else {
-            return vec![];
+            return ProbeResult::default();
         };
 
         if let Some(bucket) = self.buckets.get(base) {
             bucket.probe(query, &mut table, extracted, scope, name)
         } else {
-            vec![]
+            ProbeResult::default()
         }
     }
 
     fn new() -> Self {
         Self {
+            pending_impls: Vec::new(),
             buckets: FxHashMap::default(),
         }
     }
@@ -227,9 +249,10 @@ impl<'db> MethodBucket<'db> {
         query: MethodProbe<'db>,
         scope: ScopeId<'db>,
         name: IdentId<'db>,
-    ) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
+    ) -> ProbeResult<'db> {
         let db = table.db;
-        let mut methods = vec![];
+        let mut result = ProbeResult::default();
+        let mut hidden_pending = false;
         let ty = saturate_ty_for_method_probe(table, query.receiver);
         for (&cand_key, funcs) in self.methods.iter() {
             let Some(&func) = funcs.get(&name) else {
@@ -250,7 +273,15 @@ impl<'db> MethodBucket<'db> {
             let key_ty = cand_key.instantiate(db, func_ty.generic_args(db));
             let key_ty = table.instantiate_to_term(key_ty);
 
-            if match_probe_key(table, key_ty, ty, scope, query.assumptions) {
+            let status = match_probe_key(table, key_ty, ty, scope, query.assumptions);
+            if matches!(status, Err(UnificationError::PendingDependency)) {
+                if is_inherent_method_visible(db, func, scope) {
+                    result.pending = true;
+                } else {
+                    hidden_pending = true;
+                }
+            }
+            if status.is_ok() {
                 let bound = canonical_query.canonicalize_solution(
                     db,
                     table,
@@ -262,12 +293,20 @@ impl<'db> MethodBucket<'db> {
                         assumptions: query.assumptions,
                     },
                 );
-                methods.push((func, bound));
+                result.methods.push((func, bound));
             }
             table.rollback_to(snapshot);
         }
 
-        methods
+        if hidden_pending
+            && !result
+                .methods
+                .iter()
+                .any(|&(def, _)| is_inherent_method_visible(db, def, scope))
+        {
+            result.pending = true;
+        }
+        result
     }
 }
 
@@ -280,7 +319,8 @@ fn match_probe_key<'db>(
     receiver: TyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> bool {
+) -> Result<(), UnificationError> {
+    let mut status = Ok(());
     let db = table.db;
     let mut pending = vec![(key, receiver)];
     loop {
@@ -295,12 +335,15 @@ fn match_probe_key<'db>(
                 pending.extend([(*la, *ra), (*lb, *rb)]);
             } else if lhs.has_projection(db) || rhs.has_projection(db) {
                 deferred.push((lhs, rhs));
-            } else if table.unify(lhs, rhs).is_err() {
-                return false;
+            } else if let Err(error) = table.unify(lhs, rhs) {
+                match error {
+                    UnificationError::PendingDependency => status = Err(error),
+                    _ => return Err(error),
+                }
             }
         }
         if deferred.is_empty() {
-            return true;
+            return status;
         }
 
         let mut progressed = false;
@@ -308,15 +351,22 @@ fn match_probe_key<'db>(
             let assumptions = assumptions.fold_with(db, table);
             let normalized_lhs = normalize_ty(db, lhs.fold_with(db, table), scope, assumptions);
             let normalized_rhs = normalize_ty(db, rhs.fold_with(db, table), scope, assumptions);
-            if table.unify(normalized_lhs, normalized_rhs).is_ok() {
-                progressed = true;
-            } else {
-                progressed |= (normalized_lhs, normalized_rhs) != (lhs, rhs);
-                pending.push((normalized_lhs, normalized_rhs));
+            match table.probe_method_match(normalized_lhs, normalized_rhs) {
+                Ok(()) => progressed = true,
+                Err(UnificationError::PendingDependency) => {
+                    status = Err(UnificationError::PendingDependency);
+                }
+                Err(_) => {
+                    progressed |= (normalized_lhs, normalized_rhs) != (lhs, rhs);
+                    pending.push((normalized_lhs, normalized_rhs));
+                }
             }
         }
+        if pending.is_empty() {
+            return status;
+        }
         if !progressed {
-            return false;
+            return Err(UnificationError::TypeMismatch);
         }
     }
 }
@@ -359,6 +409,9 @@ impl<'db> MethodCollector<'db> {
     fn collect_impls(&mut self, impls: &[Impl<'db>]) {
         for &impl_ in impls {
             let Some(ty) = impl_.admissible_inherent_impl_ty(self.db) else {
+                if impl_.ty(self.db).has_pending(self.db) {
+                    self.method_table.pending_impls.push(impl_);
+                }
                 continue;
             };
 
@@ -400,6 +453,7 @@ impl<'db> MethodCollector<'db> {
                 func.scope(),
                 func.name(self.db).expect("callable has name"),
             )
+            .methods
             .is_empty()
         {
             self.method_table.insert(self.db, ty, func)
@@ -456,7 +510,8 @@ fn context<T: Output<Item = U>, U>(value: Pair<u256, T>) {}
             },
             func.scope(),
             IdentId::new(&db, "selected"),
-        );
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1);
         let bound = candidates[0].extract(&mut table);
         assert_eq!(bound.key_ty, receiver);

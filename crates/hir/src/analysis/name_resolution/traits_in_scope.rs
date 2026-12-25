@@ -1,3 +1,5 @@
+use super::path_resolver::{early_type_definition, trait_from_definition};
+use crate::analysis::ty::trait_resolution::PendingReason;
 use crate::core::hir_def::{ItemKind, Trait, WhereClauseOwner, scope_graph::ScopeId};
 use common::indexmap::IndexSet;
 
@@ -8,12 +10,26 @@ use crate::analysis::{
     },
 };
 
-/// Returns the all traits that are available in the given scope.
+/// Returns all traits that are available in the given scope.
 pub fn available_traits_in_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
 ) -> &'db IndexSet<Trait<'db>> {
+    &trait_scope(db, scope).0
+}
+
+type VisibleTraits<'db> = (IndexSet<Trait<'db>>, Result<(), crate::hir_def::Mod<'db>>);
+fn trait_scope<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> &'db VisibleTraits<'db> {
     available_traits_in_scope_impl(db, TraitScope::new(db, item_scope(db, scope)))
+}
+
+pub(super) fn require_trait_imports<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Result<(), crate::analysis::ty::trait_resolution::PendingReason> {
+    trait_scope(db, scope)
+        .1
+        .map_err(|_| crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule)
 }
 
 /// The candidates a method call or `Type::Item` path chooses among: a sole
@@ -50,7 +66,7 @@ pub(crate) fn traits_available_for_selection<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     traits: impl IntoIterator<Item = Trait<'db>>,
-) -> IndexSet<Trait<'db>> {
+) -> Result<IndexSet<Trait<'db>>, PendingReason> {
     let mut pending: Vec<Trait<'db>> = available_traits_in_scope(db, scope)
         .iter()
         .copied()
@@ -61,9 +77,17 @@ pub(crate) fn traits_available_for_selection<'db>(
         if !available.insert(trait_def) {
             continue;
         }
-        pending.extend(declared_super_traits(db, trait_def));
+        for path in super_trait_paths(db, trait_def) {
+            let scope = trait_def.scope();
+            if let Some(definition) = early_type_definition(db, path, scope, true)
+                .map_err(|_| PendingReason::GeneratedModule)?
+                && let Some(parent) = trait_from_definition(db, path, scope, definition)
+            {
+                pending.push(parent);
+            }
+        }
     }
-    available
+    Ok(available)
 }
 
 /// The traits that the declaration of `trait_def` names as its super-traits,
@@ -74,6 +98,15 @@ pub(crate) fn declared_super_traits<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_def: Trait<'db>,
 ) -> Vec<Trait<'db>> {
+    super_trait_paths(db, trait_def)
+        .filter_map(|path| resolve_trait_path_definition(db, path, trait_def.scope()))
+        .collect()
+}
+
+fn super_trait_paths<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+) -> impl Iterator<Item = crate::hir_def::PathId<'db>> {
     let super_refs = trait_def
         .super_trait_refs(db)
         .map(|super_ref| super_ref.trait_ref(db));
@@ -84,18 +117,14 @@ pub(crate) fn declared_super_traits<'db>(
         .flat_map(|pred| pred.bounds(db).map(|bound| bound.trait_ref(db)));
     super_refs
         .chain(self_bounds)
-        .filter_map(|trait_ref| {
-            let path = trait_ref.path(db).to_opt()?;
-            resolve_trait_path_definition(db, path, trait_def.scope())
-        })
-        .collect()
+        .filter_map(|trait_ref| trait_ref.path(db).to_opt())
 }
 
 #[salsa::tracked]
 pub(crate) fn available_traits_in_scope_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     t_scope: TraitScope<'db>,
-) -> IndexSet<Trait<'db>> {
+) -> VisibleTraits<'db> {
     let mut traits = IndexSet::default();
     let scope = t_scope.scope(db);
 
@@ -138,12 +167,13 @@ pub(crate) fn available_traits_in_scope_impl<'db>(
         }
     }
 
+    let mut settled = crate::core::meta_pending::trait_imports(db, scope);
     if let Some(parent) = scope.parent(db) {
-        let parent_traits = available_traits_in_scope(db, parent);
-        traits.extend(parent_traits.iter().copied());
+        let (outer, status) = trait_scope(db, parent);
+        traits.extend(outer.iter().copied());
+        settled = settled.and(*status);
     }
-
-    traits
+    (traits, settled)
 }
 
 #[salsa::interned]

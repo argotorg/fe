@@ -168,8 +168,13 @@ pub(crate) fn generic_default<'db>(
                 .param_by_original_idx(db, param_idx)
                 .ok_or_else(|| DefaultLowerError::new(db, InvalidCause::TypeLoweringCycle, None))?;
             reject_forward_dependency(db, set, param_idx, ty)?;
-            let ty = check_argument(db, ty, formal.kind(db), None, false)
-                .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
+            // Keep the whole template under its binder. Application checks
+            // the substituted argument and decides whether to retain pending slots.
+            let ty = match check_argument(db, ty, formal.kind(db), None, false) {
+                Ok(checked) => checked,
+                Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(..))) => ty,
+                Err(failure) => return Err(DefaultLowerError::new(db, failure.into_cause(), None)),
+            };
             Ok(Some(GenericDefault::Type {
                 ty: Binder::bind(owner, ty),
                 formed_types: Binder::bind(owner, lowered.into_template_types(db)),
@@ -343,6 +348,7 @@ pub(crate) fn type_default_diags<'db>(
 /// Applications own fresh source identities; identity normalization does not.
 #[derive(Clone, Copy)]
 pub(crate) enum DefaultApplication<'a, 'db> {
+    CallProbe(&'a LoweringContext<'db>),
     StructuralMetadata(&'a LoweringContext<'db>),
     ConstructedAlias(&'a CompleteSubst<'db>),
     CheckedMetadata(&'a LoweringContext<'db>),
@@ -353,11 +359,36 @@ pub(crate) enum DefaultApplication<'a, 'db> {
 impl<'a, 'db> DefaultApplication<'a, 'db> {
     fn lowering_cx(self) -> Option<&'a LoweringContext<'db>> {
         match self {
-            Self::StructuralMetadata(lowering_cx)
+            Self::CallProbe(lowering_cx)
+            | Self::StructuralMetadata(lowering_cx)
             | Self::CheckedMetadata(lowering_cx)
             | Self::Evaluate(lowering_cx) => Some(lowering_cx),
             Self::Identity | Self::ConstructedAlias(_) => None,
         }
+    }
+
+    fn pending_slot(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        owner: GenericParamOwner<'db>,
+        cause: &InvalidCause<'db>,
+        arg: Option<TyId<'db>>,
+    ) -> Option<TyId<'db>> {
+        let retain = matches!(self, Self::CallProbe(_))
+            || matches!(
+                owner,
+                GenericParamOwner::Trait(_)
+                    | GenericParamOwner::TypeAlias(_)
+                    | GenericParamOwner::Struct(_)
+                    | GenericParamOwner::Enum(_)
+            );
+        if !retain || !matches!(cause, InvalidCause::PendingDependency(..)) {
+            return None;
+        }
+        Some(
+            arg.filter(|ty| ty.has_pending(db))
+                .unwrap_or_else(|| TyId::invalid(db, cause.clone())),
+        )
     }
 
     fn evaluates(self) -> bool {
@@ -396,7 +427,9 @@ impl<'db> GenericArgError<'db> {
     /// is diagnosed once, at its declaration, so an application that requests
     /// it holds an invalid type with no diagnostic of its own.
     pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
-        if self.diagnostic_owner.is_some() {
+        if self.diagnostic_owner.is_some()
+            && !matches!(self.cause, InvalidCause::PendingDependency(..))
+        {
             InvalidCause::Other
         } else {
             self.cause
@@ -562,15 +595,22 @@ impl<'db> GenericParamTypeSet<'db> {
                 // Deferred metadata and omitted defaults stay unevaluated.
                 let evaluate = application.evaluates()
                     || (!from_default && !arg.preserves_const_arg_metadata(db));
-                let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
-                    |failure| GenericArgError {
-                        index: source_param_idx,
-                        from_default,
-                        origin: failure.origin(),
-                        cause: failure.into_cause(),
-                        diagnostic_owner: None,
-                    },
-                )?;
+                let checked = check_argument(db, arg, formal.kind(db), expected, evaluate);
+                let checked = checked.map_err(|failure| GenericArgError {
+                    index: source_param_idx,
+                    from_default,
+                    origin: failure.origin(),
+                    cause: failure.into_cause(),
+                    diagnostic_owner: None,
+                });
+                // Call probes, ADT and trait applications retain every argument, including
+                // trailing defaults. Preserving a pending slot keeps the head
+                // usable for matching against the other, rigid arguments.
+                let arg = checked.or_else(|error| {
+                    application
+                        .pending_slot(db, owner, &error.cause, Some(arg))
+                        .ok_or(error)
+                })?;
                 args.push(arg);
             }
             Ok(())
@@ -630,6 +670,40 @@ impl<'db> GenericParamTypeSet<'db> {
     }
 }
 
+// A default only sees the preceding arguments, but its declaration's
+// assumptions may mention Self and later parameters. Keep those at identity.
+fn support_subst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    subst: &CompleteSubst<'db>,
+) -> CompleteSubst<'db> {
+    let full = ParamDomainId::full(db, subst.domain().schema(db));
+    let prefix = subst.clone().with_leading_formals(db);
+    CompleteSubst::with_prefix(db, full, prefix.values())
+}
+
+pub(crate) fn default_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+) -> crate::analysis::probe::Support<'db> {
+    let hir = match owner.param_view(db, index.0).param {
+        GenericParam::Type(param) => param.default_ty,
+        GenericParam::Const(param) => param.ty.to_opt(),
+    };
+    if let Some(hir) = hir {
+        // The substitution covers only the preceding parameters.
+        let (_, support) = super::ty_lower::lower_const_body_type(
+            db,
+            hir,
+            owner.scope(),
+            default_assumptions(db, owner),
+        );
+        support.clone()
+    } else {
+        Default::default()
+    }
+}
+
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
 /// of the arguments preceding it. A failure retrieving the declaration
 /// carries its diagnostic owner into the application.
@@ -651,6 +725,14 @@ fn default_arg<'db>(
             .as_ref()
             .map(Option::as_ref)
     };
+    let default = match default {
+        Err(error)
+            if let Some(slot) = application.pending_slot(db, owner, error.cause(db), None) =>
+        {
+            return Ok(Some(slot));
+        }
+        other => other,
+    };
     let default = default.map_err(|error| {
         let cause = error.cause(db).clone();
         // Structural discovery can still be in a cycle involving this
@@ -668,6 +750,20 @@ fn default_arg<'db>(
             }),
         }
     })?;
+    // Replay the written type only for an omitted slot. Expansion can
+    // erase obligations even when the substituted result is a plain type.
+    if default.is_some()
+        && let Some(cx) = application.lowering_cx()
+        && cx.records_support()
+    {
+        let support = default_support(db, owner, index);
+        if !support.is_empty() {
+            let support = Binder::bind(owner, support)
+                .instantiate_subst(db, &support_subst(db, subst))
+                .unwrap_or_else(|error| panic!("invalid default support for {owner:?}: {error:?}"));
+            cx.support.borrow_mut().append(support);
+        }
+    }
     Ok(default.map(|default| match default {
         GenericDefault::Type { ty, .. } => {
             instantiate_type_default(db, owner, *ty, subst, application)
@@ -1156,7 +1252,11 @@ pub(crate) fn complete_closed_family_defaults<'db>(
         completed_prefix.push(checked);
     }
 
-    let deferred_cx = LoweringContext::deferred();
+    let deferred_cx = if lowering_cx.records_support() {
+        LoweringContext::deferred().recording_const_dependencies()
+    } else {
+        LoweringContext::deferred()
+    };
     let application = DefaultApplication::StructuralMetadata(&deferred_cx);
     for param_idx in initial_len..total_explicit {
         if !trait_default_is_closed_and_self_free(db, trait_, param_idx) {
@@ -1183,6 +1283,12 @@ pub(crate) fn complete_closed_family_defaults<'db>(
         let Ok(checked) = check_argument(db, arg, formal.kind(db), expected, false) else {
             break;
         };
+        if lowering_cx.records_support() {
+            lowering_cx
+                .support
+                .borrow_mut()
+                .append(deferred_cx.take_support());
+        }
         completed_prefix.push(checked);
         args.push(checked);
     }
@@ -1273,9 +1379,33 @@ fn instantiate_type_default<'db>(
     subst: &CompleteSubst<'db>,
     application: DefaultApplication<'_, 'db>,
 ) -> TyId<'db> {
+    // Retain the deferred operand under the same binder as its value.
+    // Only completion of an omitted slot reaches this point.
     let applied = template
         .instantiate_subst(db, subst)
         .unwrap_or_else(|error| panic!("invalid default template for {owner:?}: {error:?}"));
+    if let Some(cx) = application.lowering_cx()
+        && cx.records_support()
+        && (applied.contains_type_eval(db) || applied.has_projection(db) || applied.has_pending(db))
+    {
+        let env = crate::analysis::semantic::ImplEnv::new(
+            db,
+            owner.scope(),
+            default_assumptions(db, owner),
+            vec![],
+        );
+        let support = template
+            .map(|ty| {
+                let lowered = crate::analysis::probe::Lowered::new(
+                    crate::analysis::probe::Witnessed::new((), Default::default()),
+                    vec![crate::analysis::probe::Demand::Normalize(ty)],
+                );
+                lowered.seal(env).1
+            })
+            .instantiate_subst(db, &support_subst(db, subst))
+            .unwrap_or_else(|error| panic!("invalid default support for {owner:?}: {error:?}"));
+        cx.support.borrow_mut().append(support);
+    }
     if matches!(application, DefaultApplication::Evaluate(_)) {
         canonicalize_ty_for_mode(
             db,
@@ -1325,6 +1455,38 @@ fn instantiate_const_default<'db>(
         capture,
         application.const_policy(),
     );
+    if let Some(cx) = application.lowering_cx()
+        && cx.records_support()
+    {
+        use crate::analysis::probe::{Demand, Lowered, Witnessed};
+        let assumptions = default_assumptions(db, owner);
+        // The capture and expected value already contain the supplied prefix.
+        // Only the declaration's support and assumptions still need substitution.
+        // Assumptions may mention later parameters. Keep those at identity.
+        let subst = &support_subst(db, subst);
+        if let GenericParam::Const(param) = owner.param_view(db, index.0).param
+            && let Some(hir) = param.ty.to_opt()
+        {
+            let (_, support) =
+                super::ty_lower::lower_const_body_type(db, hir, owner.scope(), assumptions);
+            let support = Binder::bind(owner, support.clone())
+                .instantiate_subst(db, subst)
+                .expect("valid const parameter type support");
+            cx.support.borrow_mut().append(support);
+        }
+        let assumptions = Binder::bind(owner, assumptions)
+            .instantiate_subst(db, subst)
+            .expect("valid const default assumptions");
+        let env = crate::analysis::semantic::ImplEnv::new(db, owner.scope(), assumptions, vec![]);
+        cx.support.borrow_mut().append(
+            Lowered::new(
+                Witnessed::new((), Default::default()),
+                vec![Demand::Force(value, expected)],
+            )
+            .seal(env)
+            .1,
+        );
+    }
     TyId::const_ty(db, value)
 }
 

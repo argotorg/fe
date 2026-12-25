@@ -438,10 +438,16 @@ fn admission_failure<'db>(
     match error {
         // Type checking leaves a faulting specialized extent to concrete
         // demand, so an expression it invalidates has no upstream report.
+        SemanticBodyAdmissionError::PendingDependency(_) => {
+            SemanticBodyAdmission::Blocked(BlockedSemanticBody {
+                instance,
+                causes: Box::new([]),
+            })
+        }
         SemanticBodyAdmissionError::BlockedByUpstreamDiagnostics(causes) => instance
             .concrete_layout_diagnostic(db, LayoutDemandBody::Expressions)
-            .map_or_else(
-                || SemanticBodyAdmission::Blocked(BlockedSemanticBody { instance, causes }),
+            .map_or(
+                SemanticBodyAdmission::Blocked(BlockedSemanticBody { instance, causes }),
                 SemanticBodyAdmission::Rejected,
             ),
         SemanticBodyAdmissionError::IncompleteLoweringPlan(causes) => {

@@ -99,28 +99,57 @@ impl ModuleAnalysisPass for ParsingPass {
     }
 }
 
-/// Diagnostic voucher wrapping a [`common::generation::FrozenGenerationDiag`].
+/// Diagnostic voucher wrapping a [`crate::core::generation::GenerationDiagEntry`].
 #[derive(Clone, Debug)]
-pub struct GenerationDiag(pub common::generation::FrozenGenerationDiag);
+pub struct GenerationDiag<'db>(pub crate::core::generation::GenerationDiagEntry<'db>);
 
-impl DiagnosticVoucher for GenerationDiag {
+impl DiagnosticVoucher for GenerationDiag<'_> {
     fn to_complete(
         &self,
         db: &dyn crate::analysis::diagnostics::SpannedHirAnalysisDb,
     ) -> common::diagnostics::CompleteDiagnostic {
-        let diag = &self.0;
-        let span = db.workspace().get(db, &diag.file).map(|file| {
+        use crate::span::LazySpan;
+
+        let entry = &self.0;
+        let diag = &entry.frozen;
+        let request_span = db.workspace().get(db, &diag.file).map(|file| {
             common::diagnostics::Span::new(
                 file,
                 diag.range,
                 common::diagnostics::SpanKind::Original,
             )
         });
+        let primary_resolved = entry.primary_site.as_ref().and_then(|s| s.resolve(db));
+        let call_resolved = entry.call_site.as_ref().and_then(|s| s.resolve(db));
+
+        let primary_span = primary_resolved.clone().or_else(|| request_span.clone());
         let mut subs = vec![common::diagnostics::SubDiagnostic::new(
             common::diagnostics::LabelStyle::Primary,
             diag.message.clone(),
-            span,
+            primary_span.clone(),
         )];
+
+        if let Some(call_span) = call_resolved
+            && primary_span.as_ref() != Some(&call_span)
+        {
+            subs.push(common::diagnostics::SubDiagnostic::new(
+                common::diagnostics::LabelStyle::Secondary,
+                "reported here".to_string(),
+                Some(call_span),
+            ));
+        }
+
+        if let Some(request_note) = entry.request_note
+            && let Some(req_span) = request_span
+            && primary_span.as_ref() != Some(&req_span)
+        {
+            subs.push(common::diagnostics::SubDiagnostic::new(
+                common::diagnostics::LabelStyle::Secondary,
+                request_note.to_string(),
+                Some(req_span),
+            ));
+        }
+
         for label in &diag.secondary_labels {
             let sec_span = db.workspace().get(db, &label.file).map(|file| {
                 common::diagnostics::Span::new(
@@ -173,7 +202,7 @@ impl ModuleAnalysisPass for GenerationAnalysisPass {
         let mut out: Vec<Box<dyn DiagnosticVoucher + 'db>> =
             crate::core::generation::ingot_generation_diagnostics(db, ingot)
                 .iter()
-                .filter(|diag| diag.file == file_url)
+                .filter(|diag| diag.frozen.file == file_url)
                 .map(|diag| Box::new(GenerationDiag(diag.clone())) as _)
                 .collect();
 
@@ -183,15 +212,17 @@ impl ModuleAnalysisPass for GenerationAnalysisPass {
             && crate::core::generation::ingot_generation_gate(db, ingot)
         {
             for (range, err) in &top_mod.scope_graph(db).generation_errors {
-                out.push(
-                    Box::new(GenerationDiag(common::generation::FrozenGenerationDiag {
-                        message: err.clone(),
-                        file: file_url.clone(),
-                        range: *range,
-                        is_pending_dependency: false,
-                        secondary_labels: Vec::new(),
-                    })) as _,
-                );
+                out.push(Box::new(GenerationDiag(
+                    crate::core::generation::GenerationDiagEntry::from_frozen(
+                        common::generation::FrozenGenerationDiag {
+                            message: err.clone(),
+                            file: file_url.clone(),
+                            range: *range,
+                            is_pending_dependency: false,
+                            secondary_labels: Vec::new(),
+                        },
+                    ),
+                )) as _);
             }
         }
         out

@@ -65,7 +65,101 @@ pub enum Evidence<'db> {
     AssocTyBound(EvidenceId<'db>),
 }
 
+/// The admitted dispatch and its prerequisites. Keep this on the use site:
+/// two calls to the same default body can have different proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct DispatchProof<'db> {
+    pub selected: ImplementorId<'db>,
+    pub goal: TraitInstId<'db>,
+    pub evidence: Option<EvidenceId<'db>>,
+}
+
+impl<'db> DispatchProof<'db> {
+    pub(crate) fn record(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    ) {
+        record_implementation(db, proof, self.selected, self.goal);
+        if let Some(selection) = self.evidence {
+            let mut work = Vec::new();
+            selection.push_conditions(db, &mut work);
+            record_prerequisites(db, proof, work);
+        }
+    }
+}
+
+fn record_implementation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    selected: ImplementorId<'db>,
+    goal: TraitInstId<'db>,
+) {
+    if let ImplementorOrigin::Hir(item) = selected.origin(db) {
+        // The requested equality and the provider's definition may each
+        // require independent projections to reach the same type.
+        for &rhs in goal.assoc_type_bindings(db).values() {
+            let (_, support) = super::normalize::normalize_reflection_input(
+                db,
+                rhs,
+                item.scope(),
+                PredicateListId::empty_list(db),
+            )
+            .into_parts();
+            proof.witnesses.extend(support.witnesses);
+        }
+        proof.admit(
+            db,
+            item,
+            goal,
+            goal.assoc_type_bindings(db)
+                .keys()
+                .map(|k| k.name)
+                .collect(),
+        );
+    }
+}
+
+// Evidence identities deliberately omit associated equalities. Pair each
+// proof with the instantiated goal at its use, including nested conditions.
+fn record_prerequisites<'db>(
+    db: &'db dyn HirAnalysisDb,
+    proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    mut work: Vec<(EvidenceId<'db>, TraitInstId<'db>)>,
+) {
+    while let Some((id, goal)) = work.pop() {
+        match id.data(db) {
+            Evidence::Impl { selected, .. } => {
+                record_implementation(db, proof, *selected, goal);
+                id.push_conditions(db, &mut work);
+            }
+            Evidence::AssocTyBound(owner) => {
+                if let TyData::AssocTy(projection) = goal.self_ty(db).data(db) {
+                    work.push((*owner, projection.trait_.as_predicate(db)));
+                }
+            }
+            Evidence::Assumption(_) => {}
+        }
+    }
+}
+
 impl<'db> EvidenceId<'db> {
+    fn push_conditions(self, db: &'db dyn HirAnalysisDb, work: &mut Vec<(Self, TraitInstId<'db>)>) {
+        if let Evidence::Impl {
+            instantiated,
+            conds,
+            ..
+        } = self.data(db)
+        {
+            work.extend(
+                conds
+                    .iter()
+                    .copied()
+                    .zip(instantiated.constraints(db).list(db).iter().copied()),
+            );
+        }
+    }
+
     /// The implementation this proof applies, answering `goal`; none for an
     /// assumption.
     pub fn answering(
@@ -165,6 +259,21 @@ pub struct EvidenceList<'db> {
 }
 
 impl<'db> EvidenceList<'db> {
+    pub(crate) fn record(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        goals: PredicateListId<'db>,
+        proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    ) {
+        let work = self
+            .entries(db)
+            .iter()
+            .zip(goals.list(db))
+            .filter_map(|(id, &goal)| id.map(|id| (id, goal)))
+            .collect();
+        record_prerequisites(db, proof, work);
+    }
+
     /// A list that supplies no proofs.
     pub fn none(db: &'db dyn HirAnalysisDb) -> Self {
         Self::new(db, Vec::new())
@@ -465,7 +574,7 @@ pub(crate) fn instantiated_selection<'db>(
         }
         None => match resolve_trait_impl_instance(db, solve_cx, inst) {
             Selection::Unique(resolved) => Some(resolved),
-            Selection::Ambiguous(_) | Selection::NotFound => None,
+            Selection::PendingDependency(_) | Selection::Ambiguous(_) | Selection::NotFound => None,
         },
     }
 }

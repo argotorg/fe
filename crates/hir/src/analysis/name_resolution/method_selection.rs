@@ -1,3 +1,4 @@
+use crate::analysis::probe::{Choice, Stop};
 use crate::core::hir_def::{IdentId, Trait, scope_graph::ScopeId};
 use common::indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxHashSet;
@@ -5,25 +6,24 @@ use thin_vec::ThinVec;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::{
-        is_scope_visible_from,
-        traits_in_scope::{traits_available_for_selection, visible_candidates},
-    },
+    name_resolution::traits_in_scope::{traits_available_for_selection, visible_candidates},
     ty::{
         binder::Binder,
         canonical::{Canonical, Canonicalized, Solution},
         closure::{CallableTrait, callable_insts},
         fold::TyFoldable as _,
-        method_table::{MethodProbe, ProbedMethod, probe_method},
+        method_table::{
+            MethodProbe, ProbedMethod, collect_methods, is_inherent_method_visible, probe_method,
+        },
         normalize::normalize_from_assumptions,
         trait_def::{
-            ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_and_ty, impls_for_ty,
+            ImplementorId, ImplementorOrigin, TraitInstId, method_impls_for_ty, probe_impl_bounds,
             resolve_trait_impl_instance,
         },
         trait_resolution::{
-            CanonicalGoalQuery, GoalSatisfiability, PredicateListId, Selection, TraitSolveCx,
-            assoc_type_implied_supertrait_bounds, goal_query_has_solution,
-            is_goal_query_satisfiable,
+            CanonicalGoalQuery, GoalSatisfiability, PendingReason, PredicateListId, Selection,
+            TraitSolveCx, assoc_type_implied_supertrait_bounds, goal_query_has_solution,
+            is_goal_query_satisfiable, pending_header_may_match,
         },
         ty_def::{TyData, TyId},
         unify::UnificationTable,
@@ -31,6 +31,9 @@ use crate::analysis::{
 };
 use crate::core::semantic::trait_self_predicate;
 use crate::hir_def::{CallableDef, Func, ItemKind};
+
+/// A probe owns its inference variables. Export only a canonical solution.
+pub(crate) type PendingMethod<'db> = (Func<'db>, Canonical<Vec<TyId<'db>>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum MethodCandidate<'db> {
@@ -98,6 +101,7 @@ impl<'db> AssembledTraitMethodCand<'db> {
 pub struct AmbiguousTraitMethodCand<'db> {
     pub cand: TraitMethodCand<'db>,
     pub needs_confirmation: bool,
+    pub pending: Option<PendingReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -110,8 +114,15 @@ pub struct AmbiguousTraitMethods<'db> {
 enum TraitCandidateCheck<'db> {
     Confirmed(TraitMethodCand<'db>),
     NeedsConfirmation(TraitMethodCand<'db>),
+    Pending(TraitMethodCand<'db>, PendingReason),
     Unsatisfied(TraitMethodCand<'db>),
     Rejected,
+}
+
+impl TraitCandidateCheck<'_> {
+    fn is_applicable(&self) -> bool {
+        !matches!(self, Self::Rejected | Self::Unsatisfied(_))
+    }
 }
 
 pub(crate) fn select_method_candidate<'db>(
@@ -123,7 +134,15 @@ pub(crate) fn select_method_candidate<'db>(
     trait_: Option<Trait<'db>>,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
     let filter = trait_.map_or(TraitFilter::Any, TraitFilter::Trait);
-    select_filtered_method(db, receiver, method_name, scope, assumptions, filter)
+    select_filtered_method(
+        db,
+        receiver,
+        method_name,
+        scope,
+        assumptions,
+        filter,
+        |_| true,
+    )
 }
 
 /// Selects the method a call `f(..)` of the value `receiver` runs: `call`
@@ -135,8 +154,14 @@ pub(crate) fn select_callable_value_method<'db>(
     receiver: &Canonicalized<'db, TyId<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    mut accepts_override: impl FnMut(PendingMethod<'db>) -> bool,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
-    let select = |name: &str| {
+    let mut select = |mut_receiver| {
+        let callable = CallableTrait { mut_receiver };
+        let def = callable
+            .trait_(db, scope)
+            .ok_or(MethodSelectionError::NotFound)?;
+        let name = callable.method();
         let name = IdentId::new(db, name.to_string());
         select_filtered_method(
             db,
@@ -144,22 +169,24 @@ pub(crate) fn select_callable_value_method<'db>(
             name,
             scope,
             assumptions,
-            TraitFilter::CallableTraits,
+            TraitFilter::CallableTraits(def),
+            &mut accepts_override,
         )
     };
-    match select("call") {
-        Err(MethodSelectionError::NotFound) => select("call_mut"),
+    match select(false) {
+        Err(MethodSelectionError::NotFound) => select(true),
         selected => selected,
     }
 }
 
-fn select_filtered_method<'db>(
+pub(crate) fn select_filtered_method<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
     method_name: IdentId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     filter: TraitFilter<'db>,
+    accepts_override: impl FnMut(PendingMethod<'db>) -> bool,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
     let receiver_ty = receiver.original();
     if receiver_ty.is_ty_var(db) {
@@ -167,7 +194,7 @@ fn select_filtered_method<'db>(
     }
 
     let candidates =
-        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter);
+        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter)?;
 
     let selector = MethodSelector {
         db,
@@ -178,19 +205,30 @@ fn select_filtered_method<'db>(
         filter,
     };
 
-    selector.select()
+    selector.select(accepts_override)
 }
 
 /// The methods a selection considers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TraitFilter<'db> {
+pub(crate) enum TraitFilter<'db> {
     /// Inherent methods, then the methods of every trait.
     Any,
     /// The methods of one trait.
     Trait(Trait<'db>),
     /// The methods of the core callable traits, which are visible
     /// whether or not they are in scope.
-    CallableTraits,
+    CallableTraits(Trait<'db>),
+    /// Both operands constrain a speculative binary impl.
+    Binary(Trait<'db>, TyId<'db>),
+}
+
+impl<'db> TraitFilter<'db> {
+    fn definition(self) -> Option<Trait<'db>> {
+        match self {
+            Self::Any => None,
+            Self::Trait(def) | Self::CallableTraits(def) | Self::Binary(def, _) => Some(def),
+        }
+    }
 }
 
 pub(crate) fn select_trait_method_candidates<'db>(
@@ -200,15 +238,16 @@ pub(crate) fn select_trait_method_candidates<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     trait_: Trait<'db>,
+    rhs: TyId<'db>,
 ) -> Result<AmbiguousTraitMethods<'db>, MethodSelectionError<'db>> {
     let receiver_ty = receiver.original();
     if receiver_ty.is_ty_var(db) {
         return Err(MethodSelectionError::ReceiverTypeMustBeKnown);
     }
 
-    let filter = TraitFilter::Trait(trait_);
+    let filter = TraitFilter::Binary(trait_, rhs);
     let candidates =
-        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter);
+        assemble_method_candidates(db, receiver, method_name, scope, assumptions, filter)?;
 
     let selector = MethodSelector {
         db,
@@ -224,6 +263,11 @@ pub(crate) fn select_trait_method_candidates<'db>(
     // them. Multiple candidates are impls for different generic arguments,
     // like `Div<u256>` and `Div<Wei>`, and the caller disambiguates them.
     let traits = &selector.candidates.traits;
+    if !selector.candidates.pending_trait_paths.is_empty() {
+        return Err(MethodSelectionError::PendingDependency(
+            PendingReason::PendingTraitPath,
+        ));
+    }
     if traits.is_empty() {
         return Err(MethodSelectionError::NotFound);
     }
@@ -237,7 +281,7 @@ fn assemble_method_candidates<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     filter: TraitFilter<'db>,
-) -> AssembledCandidates<'db> {
+) -> Result<AssembledCandidates<'db>, MethodSelectionError<'db>> {
     CandidateAssembler {
         db,
         receiver,
@@ -270,22 +314,96 @@ fn receiver_base<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         .base_ty(db)
 }
 
+/// An unresolved header can affect selection only if the known
+/// receiver components and independently decidable bounds permit it.
+pub(super) fn pending_impl_may_apply<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver: Canonical<TyId<'db>>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+    owner: crate::hir_def::GenericParamOwner<'db>,
+) -> bool {
+    pending_impl_solution(
+        db,
+        receiver,
+        scope,
+        assumptions,
+        ty,
+        owner,
+        Some(Vec::new()),
+    )
+    .is_some()
+}
+
+fn pending_impl_solution<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver: Canonical<TyId<'db>>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+    owner: crate::hir_def::GenericParamOwner<'db>,
+    trait_args: Option<Vec<TyId<'db>>>,
+) -> Option<Canonical<Vec<TyId<'db>>>> {
+    let mut table = UnificationTable::new(db);
+    let receiver = receiver.extract_identity(&mut table);
+    let constraints =
+        crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(db, owner);
+    // Share one substitution across the header, bounds and method signature.
+    let params = crate::analysis::ty::ty_lower::collect_generic_params(db, owner).params(db);
+    let params = table.instantiate_with_fresh_vars(params.to_vec());
+    let ty = Binder::bind(owner, ty).instantiate(db, &params);
+    let constraints = constraints.instantiate(db, &params);
+    // Bind rigid operands first, then normalize projections using bindings
+    // from both the receiver and the impl predicates.
+    if !pending_header_may_match(db, &mut table, ty, receiver) {
+        return None;
+    }
+    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    match probe_impl_bounds::<false>(db, cx, &mut table, constraints) {
+        Ok(Choice::Absent) | Err(Stop::Fault(_)) => return None,
+        Ok(Choice::Selected(_) | Choice::Ambiguous(())) | Err(Stop::Wait(_)) => {}
+    }
+    if ty.has_projection(db) || receiver.has_projection(db) {
+        let mut normalize = |operand: TyId<'db>| {
+            crate::analysis::ty::normalize::normalize_ty_preserving_validity(
+                db,
+                operand.fold_with(db, &mut table),
+                scope,
+                assumptions,
+            )
+        };
+        let lhs = normalize(ty);
+        let rhs = normalize(receiver);
+        if !pending_header_may_match(db, &mut table, lhs, rhs) {
+            return None;
+        }
+    }
+    // A default inherits the trait arguments, an override the impl parameters.
+    let args = match trait_args {
+        Some(args) => Binder::bind(owner, args).instantiate(db, &params),
+        None => params,
+    };
+    Some(Canonical::new(db, args.fold_with(db, &mut table)))
+}
+
 impl<'db, 'a> CandidateAssembler<'db, 'a> {
-    fn assemble(mut self) -> AssembledCandidates<'db> {
+    fn assemble(mut self) -> Result<AssembledCandidates<'db>, MethodSelectionError<'db>> {
         if self.filter == TraitFilter::Any {
-            self.assemble_inherent_method_candidates();
+            self.assemble_inherent_method_candidates()
+                .map_err(MethodSelectionError::PendingDependency)?;
         }
         self.assemble_trait_method_candidates();
-        self.candidates
+        Ok(self.candidates)
     }
 
-    fn assemble_inherent_method_candidates(&mut self) {
+    fn assemble_inherent_method_candidates(&mut self) -> Result<(), PendingReason> {
         let view = self
             .receiver
             .original()
             .ingot_view(self.db)
             .unwrap_or_else(|| self.scope.ingot_view(self.db));
-        for method in probe_method(
+        self.candidates.inherent_methods = probe_method(
             self.db,
             view,
             MethodProbe {
@@ -294,9 +412,42 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
             },
             self.scope,
             self.method_name,
-        ) {
-            self.candidates.insert_inherent_method(method);
+        )?
+        .into_iter()
+        .collect();
+        // A hidden method can affect the visibility diagnostic only when
+        // there is no visible inherent match.
+        let has_visible = self
+            .candidates
+            .inherent_methods
+            .iter()
+            .any(|m| is_inherent_method_visible(self.db, m.def, self.scope));
+        if view.stage(self.db) == common::ingot::Stage::InterfaceInput
+            && collect_methods(self.db, view)
+                .pending_impls
+                .iter()
+                .any(|item| {
+                    item.funcs(self.db).any(|f| {
+                        f.name(self.db).to_opt() == Some(self.method_name)
+                            && (!has_visible
+                                || is_inherent_method_visible(
+                                    self.db,
+                                    CallableDef::Func(f),
+                                    self.scope,
+                                ))
+                    }) && pending_impl_may_apply(
+                        self.db,
+                        self.receiver.canonical(),
+                        self.scope,
+                        self.assumptions,
+                        item.ty(self.db),
+                        (*item).into(),
+                    )
+                })
+        {
+            return Err(PendingReason::Input);
         }
+        Ok(())
     }
 
     fn assemble_trait_method_candidates(&mut self) {
@@ -456,11 +607,76 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                 .filter(|&view| view != scope_view),
         ];
         for view in search_views.into_iter().flatten() {
-            let implementors = if let TraitFilter::Trait(trait_def) = self.filter {
-                impls_for_trait_and_ty(self.db, view, trait_def, self.receiver.canonical())
-            } else {
-                impls_for_ty(self.db, view, self.receiver.canonical())
-            };
+            // A pending trait path has no lowered implementor yet. Its
+            // authored methods can still compete for this receiver.
+            if view.stage(self.db) == common::ingot::Stage::InterfaceInput {
+                let db = self.db;
+                let env = crate::analysis::ty::trait_def::ingot_trait_env(db, view);
+                for &item in &env.pending_trait_impls {
+                    let method = item
+                        .methods(db)
+                        .find(|f| f.name(db).to_opt() == Some(self.method_name));
+                    let defs = self.filter.definition().map_or_else(
+                        || {
+                            traits_available_for_selection(
+                                db,
+                                self.scope,
+                                self.assumptions.implied_trait_defs(db),
+                            )
+                        },
+                        |def| Ok(IndexSet::from_iter([def])),
+                    );
+                    let defs = match defs {
+                        Ok(defs) => defs,
+                        Err(reason) => {
+                            self.candidates.pending_visibility = Some(reason);
+                            continue;
+                        }
+                    };
+                    for def in defs {
+                        let Some(&required) = def.method_defs(db).get(&self.method_name) else {
+                            continue;
+                        };
+                        if method.is_none() && required.body(db).is_none() {
+                            continue;
+                        }
+                        let Some((args, _)) =
+                            crate::analysis::ty::trait_lower::pending_impl_args(db, item, def)
+                        else {
+                            continue;
+                        };
+                        let (receiver, header) = match (self.filter, args.get(1)) {
+                            (TraitFilter::Binary(_, rhs), Some(&other)) => (
+                                Canonical::new(
+                                    db,
+                                    TyId::tuple_with_elems(db, &[self.receiver.original(), rhs]),
+                                ),
+                                TyId::tuple_with_elems(db, &[item.ty(db), other]),
+                            ),
+                            _ => (self.receiver.canonical(), item.ty(db)),
+                        };
+                        if let Some(args) = pending_impl_solution(
+                            db,
+                            receiver,
+                            self.scope,
+                            self.assumptions,
+                            header,
+                            item.into(),
+                            method.is_none().then_some(args),
+                        ) {
+                            self.candidates
+                                .pending_trait_paths
+                                .push((method.unwrap_or(required), args));
+                        }
+                        if method.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let trait_def = self.filter.definition();
+            let implementors =
+                method_impls_for_ty(self.db, view, trait_def, self.receiver.canonical());
             for &imp in implementors {
                 self.insert_impl_trait_method_cand(imp);
             }
@@ -468,11 +684,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
     }
 
     fn allow_trait(&self, trait_def: Trait<'db>) -> bool {
-        match self.filter {
-            TraitFilter::Any => true,
-            TraitFilter::Trait(trait_) => trait_ == trait_def,
-            TraitFilter::CallableTraits => CallableTrait::of(self.db, trait_def).is_some(),
-        }
+        self.filter.definition().is_none_or(|def| def == trait_def)
     }
 
     fn insert_impl_trait_method_cand(&mut self, implementor: ImplementorId<'db>) {
@@ -545,59 +757,50 @@ struct MethodSelector<'db, 'a> {
 }
 
 impl<'db, 'a> MethodSelector<'db, 'a> {
-    fn select(self) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
-        if let Some(res) = self.select_inherent_method() {
-            return res;
+    fn select(
+        self,
+        mut accepts_override: impl FnMut(PendingMethod<'db>) -> bool,
+    ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
+        match self.select_inherent_method() {
+            Ok(Choice::Absent) => {}
+            Ok(Choice::Selected(method)) => return Ok(method),
+            Ok(Choice::Ambiguous(methods)) => {
+                return Err(MethodSelectionError::AmbiguousInherentMethod(methods));
+            }
+            Err(error) => return Err(error),
         }
-
+        if self
+            .candidates
+            .pending_trait_paths
+            .iter()
+            .cloned()
+            .any(&mut accepts_override)
+        {
+            return Err(MethodSelectionError::PendingDependency(
+                PendingReason::PendingTraitPath,
+            ));
+        }
         self.select_trait_methods()
     }
 
     fn select_inherent_method(
         &self,
-    ) -> Option<Result<MethodCandidate<'db>, MethodSelectionError<'db>>> {
-        let inherent_methods = &self.candidates.inherent_methods;
-        let visible_inherent_methods: Vec<_> = inherent_methods
+    ) -> Result<Choice<MethodCandidate<'db>, ThinVec<CallableDef<'db>>>, MethodSelectionError<'db>>
+    {
+        let methods = &self.candidates.inherent_methods;
+        let mut visible = methods
             .iter()
-            .copied()
-            .filter(|cand| self.is_inherent_method_visible(cand.def))
-            .collect();
-
-        match visible_inherent_methods.len() {
-            0 => {
-                if inherent_methods.is_empty() {
-                    None
-                } else {
-                    Some(Err(MethodSelectionError::InvisibleInherentMethod(
-                        inherent_methods.iter().next().unwrap().def,
-                    )))
-                }
-            }
-            1 => Some(Ok(MethodCandidate::InherentMethod(
-                visible_inherent_methods[0],
-            ))),
-
-            _ => Some(Err(MethodSelectionError::AmbiguousInherentMethod(
-                inherent_methods.iter().map(|cand| cand.def).collect(),
-            ))),
+            .filter(|m| is_inherent_method_visible(self.db, m.def, self.scope));
+        match (visible.next(), visible.next()) {
+            (Some(_), Some(_)) => Ok(Choice::Ambiguous(methods.iter().map(|m| m.def).collect())),
+            (Some(&method), None) => Ok(Choice::Selected(MethodCandidate::InherentMethod(method))),
+            _ => match methods.iter().next() {
+                Some(m) => Err(MethodSelectionError::InvisibleInherentMethod(m.def)),
+                None => Ok(Choice::Absent),
+            },
         }
     }
 
-    /// Selects the most appropriate trait method candidate.
-    ///
-    /// This function checks the available trait method candidates and attempts
-    /// to find the best match. If there is only one candidate, it is returned.
-    /// If there are multiple candidates, it checks for visibility and
-    /// ambiguity.
-    ///
-    /// **NOTE**: If there is no ambiguity, the trait does not need to be
-    /// visible.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(Candidate)` - The selected method candidate.
-    /// * `Err(MethodSelectionError)` - An error indicating the reason for
-    ///   failure.
     fn select_trait_methods(&self) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
         // For a fully-known receiver, drop trait candidates whose impl is
         // provably inapplicable: either the self type cannot unify
@@ -627,10 +830,59 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             .map(|cand| (cand, self.check_trait_cand(cand)))
             .collect();
         let checked = self.prune_inapplicable_trait_checks(checked);
-        let visible = match visible_candidates(checked, || self.trait_visible()) {
+        // Visibility precedes signature matching. Even an incompatible
+        // override can remove the sole provider's exemption from imports.
+        let mut available = IndexSet::default();
+        if self.filter == TraitFilter::Any {
+            if let Some(reason) = self.candidates.pending_visibility {
+                return Err(MethodSelectionError::PendingDependency(reason));
+            }
+            super::traits_in_scope::require_trait_imports(self.db, self.scope)
+                .map_err(MethodSelectionError::PendingDependency)?;
+            let applicable = || checked.iter().filter(|(_, check)| check.is_applicable());
+            // Empty method probes on paths must fall through to type lookup.
+            // A dot call handles NotFound after it exhausts those alternatives.
+            let count = applicable().count();
+            let pending = if count == 1 && !self.candidates.pending_trait_paths.is_empty() {
+                Some(PendingReason::PendingTraitPath)
+            } else if !checked.is_empty()
+                && count <= 1
+                && crate::core::meta_pending::may_generate_provider(self.db, self.scope)
+            {
+                Some(PendingReason::GeneratedModule)
+            } else {
+                None
+            };
+            if pending.is_some() || checked.len() >= 2 {
+                available = self
+                    .available_traits()
+                    .map_err(MethodSelectionError::PendingDependency)?;
+            }
+            if let Some(reason) = pending
+                && !applicable().any(|(cand, _)| available.contains(&cand.trait_def(self.db)))
+            {
+                return Err(MethodSelectionError::PendingDependency(reason));
+            }
+        }
+        let visible = match visible_candidates(checked, || {
+            |(cand, _)| {
+                self.filter != TraitFilter::Any || available.contains(&cand.trait_def(self.db))
+            }
+        }) {
             Ok(visible) => visible,
             // Suggests trait imports.
             Err(invisible) => {
+                // A sole remaining provider needs no import.
+                if let Some(reason) = invisible
+                    .iter()
+                    .filter_map(|(_, check)| match check {
+                        TraitCandidateCheck::Pending(_, reason) => Some(*reason),
+                        _ => None,
+                    })
+                    .max()
+                {
+                    return Err(MethodSelectionError::PendingDependency(reason));
+                }
                 return Err(MethodSelectionError::InvisibleTraitMethod(
                     invisible
                         .iter()
@@ -651,6 +903,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 // must still treat distinct methods as ambiguous so later return-type
                 // constraints can disambiguate them.
                 let mut selected = IndexMap::default();
+                let mut pending = IndexMap::default();
                 let mut unsatisfied = IndexSet::default();
                 for (_, check) in visible.iter().copied() {
                     match check {
@@ -659,6 +912,10 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                                 .entry(cand)
                                 .and_modify(|confirmed| *confirmed = true)
                                 .or_insert(true);
+                        }
+                        TraitCandidateCheck::Pending(cand, reason) => {
+                            reason.record(pending.entry(cand).or_default());
+                            selected.entry(cand).or_insert(false);
                         }
                         TraitCandidateCheck::NeedsConfirmation(cand) => {
                             selected.entry(cand).or_insert(false);
@@ -686,6 +943,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                             .map(|cand| AmbiguousTraitMethodCand {
                                 cand,
                                 needs_confirmation: true,
+                                pending: None,
                             })
                             .collect();
                         return Err(MethodSelectionError::AmbiguousTraitMethod(
@@ -712,6 +970,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     .filter_map(|(&cand, &confirmed)| confirmed.then_some(cand))
                     .collect();
                 if confirmed.len() == 1
+                    && pending.is_empty()
                     && (self.receiver.original().has_var(self.db)
                         || selected
                             .iter()
@@ -730,6 +989,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     .map(|(cand, confirmed)| AmbiguousTraitMethodCand {
                         cand,
                         needs_confirmation: !confirmed,
+                        pending: pending.get(&cand).copied().flatten(),
                     })
                     .collect();
                 Err(MethodSelectionError::AmbiguousTraitMethod(
@@ -751,7 +1011,8 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
     ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
         match check {
             TraitCandidateCheck::Confirmed(cand) => Ok(MethodCandidate::TraitMethod(cand)),
-            TraitCandidateCheck::NeedsConfirmation(cand)
+            TraitCandidateCheck::Pending(cand, _)
+            | TraitCandidateCheck::NeedsConfirmation(cand)
             | TraitCandidateCheck::Unsatisfied(cand) => {
                 Ok(MethodCandidate::NeedsConfirmation(cand))
             }
@@ -770,12 +1031,17 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 .collect(),
         );
         let mut selected = IndexMap::default();
+        let mut pending = IndexMap::default();
         let mut diagnostic_traits = ThinVec::new();
         for (cand, check) in checked {
             diagnostic_traits.push(cand.diagnostic_inst(self.db));
             match check {
                 TraitCandidateCheck::Confirmed(cand) => {
                     selected.insert(cand, true);
+                }
+                TraitCandidateCheck::Pending(cand, reason) => {
+                    reason.record(pending.entry(cand).or_default());
+                    selected.entry(cand).or_insert(false);
                 }
                 TraitCandidateCheck::NeedsConfirmation(cand)
                 | TraitCandidateCheck::Unsatisfied(cand) => {
@@ -790,6 +1056,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             .map(|(cand, confirmed)| AmbiguousTraitMethodCand {
                 cand,
                 needs_confirmation: !confirmed,
+                pending: pending.get(&cand).copied().flatten(),
             })
             .collect();
         AmbiguousTraitMethods {
@@ -823,12 +1090,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let applicable: Vec<_> = checked
             .iter()
             .copied()
-            .filter(|(_, check)| {
-                !matches!(
-                    check,
-                    TraitCandidateCheck::Rejected | TraitCandidateCheck::Unsatisfied(_)
-                )
-            })
+            .filter(|(_, check)| check.is_applicable())
             .collect();
         if applicable.is_empty() {
             checked
@@ -873,7 +1135,9 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     || (reached_answer_cutoff
                         && goal_query_has_solution(self.db, solve_cx, &query, confirmed))
             }
-            GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => false,
+            GoalSatisfiability::PendingDependency(_)
+            | GoalSatisfiability::ContainsInvalid
+            | GoalSatisfiability::UnSat(_) => false,
         }
     }
 
@@ -905,52 +1169,41 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let implementor = table.instantiate_with_fresh_vars(implementor);
         let impl_ty = table.instantiate_to_term(implementor.self_ty(self.db));
         let receiver_ty = table.instantiate_to_term(receiver_ty);
-        if table.unify(impl_ty, receiver_ty).is_err() {
-            return TraitCandidateCheck::Rejected;
+        let mut pending = implementor.pending_dependency(self.db);
+        let mut inst = implementor.trait_inst(self.db);
+        match table.probe_method_match(impl_ty, receiver_ty) {
+            Ok(()) => {}
+            Err(crate::analysis::ty::unify::UnificationError::PendingDependency) => {
+                // Confirm against the actual receiver, but still check the
+                // bounds using bindings from the known parts of its type.
+                inst = inst.with_self_ty(self.db, receiver_ty);
+                PendingReason::Input.record(&mut pending);
+            }
+            Err(_) => return TraitCandidateCheck::Rejected,
         }
 
         let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
-        let mut needs_confirmation = false;
-        let mut unsatisfied = false;
-        for &constraint in implementor.constraints(self.db).list(self.db) {
-            let constraint = constraint.fold_with(self.db, &mut table);
-            let query = CanonicalGoalQuery::new(self.db, constraint, self.assumptions);
-            match is_goal_query_satisfiable(self.db, solve_cx, &query) {
-                GoalSatisfiability::Satisfied(solution) => {
-                    // A unique solution can bind impl parameters that the self
-                    // type doesn't determine (e.g. a trait argument fixed only
-                    // by this bound). Unify it back into the table so the trait
-                    // instance built below reflects those bindings instead of
-                    // leaving them as unconstrained inference variables (which
-                    // would drop the bound from the inferred method signature).
-                    let solved = query.extract_solution(&mut table, solution).inst;
-                    let _ = table.unify(constraint, solved);
-                }
-                GoalSatisfiability::NeedsConfirmation { .. }
-                | GoalSatisfiability::ContainsInvalid => {
-                    needs_confirmation = true;
-                }
-                GoalSatisfiability::UnSat(_) => {
-                    unsatisfied = true;
-                    break;
-                }
-            }
-        }
-
-        let inst = implementor
-            .trait_inst(self.db)
-            .fold_with(self.db, &mut table);
+        let bounds = probe_impl_bounds::<false>(
+            self.db,
+            solve_cx,
+            &mut table,
+            implementor.constraints(self.db),
+        );
+        let inst = inst.fold_with(self.db, &mut table);
         let cand = TraitMethodCand::new(
             self.receiver
                 .canonicalize_solution(self.db, &mut table, inst),
             method,
         );
-        if unsatisfied {
-            TraitCandidateCheck::Unsatisfied(cand)
-        } else if needs_confirmation {
-            TraitCandidateCheck::NeedsConfirmation(cand)
-        } else {
-            TraitCandidateCheck::Confirmed(cand)
+        match bounds {
+            Ok(Choice::Absent) | Err(Stop::Fault(_)) => TraitCandidateCheck::Unsatisfied(cand),
+            Err(Stop::Wait(reason)) => TraitCandidateCheck::Pending(
+                cand,
+                pending.map_or(reason, |other| reason.max(other)),
+            ),
+            Ok(_) if let Some(reason) = pending => TraitCandidateCheck::Pending(cand, reason),
+            Ok(Choice::Ambiguous(())) => TraitCandidateCheck::NeedsConfirmation(cand),
+            Ok(Choice::Selected(_)) => TraitCandidateCheck::Confirmed(cand),
         }
     }
 
@@ -998,6 +1251,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             }
 
             GoalSatisfiability::NeedsConfirmation { .. }
+            | GoalSatisfiability::PendingDependency(_)
             | GoalSatisfiability::ContainsInvalid
             | GoalSatisfiability::UnSat(_) => {
                 let inst_self_ty = table.instantiate_to_term(inst.self_ty(self.db));
@@ -1014,21 +1268,8 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         }
     }
 
-    fn is_inherent_method_visible(&self, def: CallableDef) -> bool {
-        is_scope_visible_from(self.db, def.scope(), self.scope)
-    }
-
-    /// Which trait candidates count among several: those of a trait in
-    /// scope, or every one when only callable traits are asked for.
-    fn trait_visible(
-        &self,
-    ) -> impl Fn(&(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)) -> bool {
-        let available = self.available_traits();
-        let callable = self.filter == TraitFilter::CallableTraits;
-        move |(cand, _)| callable || available.contains(&cand.trait_def(self.db))
-    }
-
-    fn available_traits(&self) -> IndexSet<Trait<'db>> {
+    /// Traits visible for unqualified method selection.
+    fn available_traits(&self) -> Result<IndexSet<Trait<'db>>, PendingReason> {
         // A callable value's shapes are intrinsic to its type.
         let shapes = callable_insts(self.db, self.receiver.canonical().value());
         traits_available_for_selection(
@@ -1049,6 +1290,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum MethodSelectionError<'db> {
+    PendingDependency(PendingReason),
     AmbiguousInherentMethod(ThinVec<CallableDef<'db>>),
     AmbiguousTraitMethod(AmbiguousTraitMethods<'db>),
     NotFound,
@@ -1059,14 +1301,10 @@ pub enum MethodSelectionError<'db> {
 
 #[derive(Default)]
 struct AssembledCandidates<'db> {
+    pending_visibility: Option<PendingReason>,
+    pending_trait_paths: Vec<PendingMethod<'db>>,
     inherent_methods: FxHashSet<ProbedMethod<'db>>,
     traits: IndexSet<AssembledTraitMethodCand<'db>>,
-}
-
-impl<'db> AssembledCandidates<'db> {
-    fn insert_inherent_method(&mut self, method: ProbedMethod<'db>) {
-        self.inherent_methods.insert(method);
-    }
 }
 
 #[cfg(test)]

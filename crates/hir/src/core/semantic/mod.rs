@@ -4577,14 +4577,35 @@ impl<'db> Impl<'db> {
     /// Semantic implementor type of this inherent impl, normalized (see
     /// [`normalize_impl_self_ty`]).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
-        let assumptions = constraints_for(db, self.into());
-        self.type_ref(db).to_opt().map_or_else(
-            || TyId::invalid(db, InvalidCause::ParseError),
-            |hir_ty| {
-                let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-            },
+        let (ty, assumptions) = self.written_receiver(db);
+        normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+    }
+
+    pub(crate) fn receiver_support(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+        args: &[TyId<'db>],
+    ) -> crate::analysis::probe::Support<'db> {
+        crate::analysis::ty::ty_lower::declaration_support(
+            db,
+            self.into(),
+            self.type_ref(db).to_opt(),
+            assumptions,
+            args,
         )
+    }
+
+    pub(crate) fn written_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (TyId<'db>, PredicateListId<'db>) {
+        let assumptions = constraints_for(db, self.into());
+        let ty = self.type_ref(db).to_opt().map_or_else(
+            || TyId::invalid(db, InvalidCause::ParseError),
+            |hir_ty| lower_hir_ty(db, hir_ty, self.scope(), assumptions),
+        );
+        (ty, assumptions)
     }
 
     /// The errors in the implementor type where it is written (see
@@ -4756,7 +4777,7 @@ fn is_assoc_ty_projection<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> boo
 /// `impl Tr for <S as Get>::Out` is `impl Tr for u256` and
 /// `impl Foo<<S as Get>::Out>` is `impl Foo<u256>`, to its ingot check,
 /// overlap checks, impl selection, method lookup and `Self` alike.
-fn normalize_impl_self_ty<'db>(
+pub(super) fn normalize_impl_self_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
@@ -4767,6 +4788,13 @@ fn normalize_impl_self_ty<'db>(
     } else {
         ty
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct LoweredImplHeader<'db> {
+    pub(crate) raw_self: TyId<'db>,
+    pub(crate) inst: TraitInstId<'db>,
+    pub(crate) assumptions: PredicateListId<'db>,
 }
 
 impl<'db> ImplTrait<'db> {
@@ -4860,7 +4888,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, false)
+        self.trait_inst_result_in_mode(db, false).map(|pair| pair.0)
     }
 
     /// Candidate signatures retain anonymous const bodies without checking
@@ -4870,28 +4898,67 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, true)
+        self.trait_inst_result_in_mode(db, true).map(|pair| pair.0)
     }
 
-    fn trait_inst_result_in_mode(
+    pub(crate) fn header_support(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        self_ty: TyId<'db>,
+        assumptions: PredicateListId<'db>,
+        args: &[TyId<'db>],
+    ) -> crate::analysis::probe::Support<'db> {
+        use crate::analysis::ty::{
+            trait_lower::lower_trait_ref_with_minter, ty_lower::with_const_body_support,
+        };
+        let (_, support) = with_const_body_support(db, self.scope(), assumptions, |cx| {
+            if let Some(hir) = self.type_ref(db).to_opt() {
+                lower_hir_ty_with_minter(db, hir, self.scope(), assumptions, cx);
+            }
+            if let Some(tr) = self.trait_ref(db).to_opt() {
+                let _ = lower_trait_ref_with_minter(
+                    db,
+                    self_ty,
+                    tr,
+                    self.scope(),
+                    assumptions,
+                    None,
+                    cx,
+                );
+            }
+        });
+        let mut support = Binder::bind(self.into(), support).instantiate(db, args);
+        support.append(
+            crate::analysis::ty::trait_resolution::constraint::owner_declaration_support(
+                db,
+                self.into(),
+                assumptions,
+                args,
+            ),
+        );
+        support
+    }
+
+    fn lower_impl_header(
         self,
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
-    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        let assumptions = if defer_const_bodies {
-            collect_candidate_constraints(db, self.into()).instantiate_identity()
-        } else {
-            constraints_for(db, self.into())
-        };
-        let ty = if defer_const_bodies {
+    ) -> Result<LoweredImplHeader<'db>, TraitRefLowerError<'db>> {
+        let (raw_self, ty, assumptions) = if defer_const_bodies {
             let hir_ty = self
                 .type_ref(db)
                 .to_opt()
                 .ok_or(TraitRefLowerError::Ignored)?;
-            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+            let assumptions = collect_candidate_constraints(db, self.into()).instantiate_identity();
+            let raw = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
+            (
+                raw,
+                normalize_impl_self_ty(db, raw, self.scope(), assumptions),
+                assumptions,
+            )
         } else {
-            self.ty(db)
+            let ty = self.ty(db);
+            (ty, ty, constraints_for(db, self.into()))
         };
 
         // Preserve the existing "parse error / invalid type -> early return
@@ -4899,7 +4966,7 @@ impl<'db> ImplTrait<'db> {
         if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
             return Err(TraitRefLowerError::Ignored);
         }
-        if ty.has_invalid(db) {
+        if ty.has_invalid(db) && !(defer_const_bodies && ty.has_pending(db)) {
             return Err(TraitRefLowerError::Ignored);
         }
 
@@ -4913,6 +4980,24 @@ impl<'db> ImplTrait<'db> {
         } else {
             lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
         };
+        Ok(LoweredImplHeader {
+            raw_self,
+            inst: trait_inst,
+            assumptions,
+        })
+    }
+
+    pub(crate) fn trait_inst_result_in_mode(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        defer_const_bodies: bool,
+    ) -> Result<(TraitInstId<'db>, LoweredImplHeader<'db>), TraitRefLowerError<'db>> {
+        let header @ LoweredImplHeader {
+            inst: trait_inst,
+            assumptions,
+            ..
+        } = self.lower_impl_header(db, defer_const_bodies)?;
+        let ty = trait_inst.self_ty(db);
         let trait_inst = if trait_inst
             .args(db)
             .get(1..)
@@ -4935,6 +5020,16 @@ impl<'db> ImplTrait<'db> {
             trait_inst
         };
 
+        if defer_const_bodies
+            && (ty.has_pending(db)
+                || crate::analysis::ty::trait_resolution::constraint::candidate_bounds_pending(
+                    db,
+                    self.into(),
+                )
+                .is_some())
+        {
+            return Ok((trait_inst, header));
+        }
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
@@ -4945,7 +5040,7 @@ impl<'db> ImplTrait<'db> {
             }
         }
 
-        Ok(trait_inst)
+        Ok((trait_inst, header))
     }
 
     fn trait_impl_admissibility(
@@ -4994,8 +5089,11 @@ impl<'db> ImplTrait<'db> {
             return false;
         }
 
-        Self::marker_impls(db, marker)
-            .all(|impl_| Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot))
+        Self::marker_impls(db, marker).all(|impl_| {
+            (impl_.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+                && impl_.ty(db).has_pending(db))
+                || Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot)
+        })
     }
 
     /// Impls of `marker` in its own ingot. The raw trait index narrows the
@@ -5160,6 +5258,19 @@ impl<'db> ImplTrait<'db> {
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
         let trait_def = trait_inst.def(db);
+        if self.is_pending_derive(db) {
+            let pending = TyId::invalid(
+                db,
+                InvalidCause::PendingDependency(
+                    crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                    None,
+                ),
+            );
+            return trait_def
+                .assoc_types(db)
+                .filter_map(|assoc| assoc.name(db).map(|name| (name, pending)))
+                .collect();
+        }
         let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
             Some(expected) => TyId::invalid(
                 db,
@@ -5442,14 +5553,26 @@ impl<'db> ImplAssocTypeView<'db> {
         assumptions: PredicateListId<'db>,
         lowering_cx: LoweringContext<'db>,
     ) -> Option<TyId<'db>> {
+        self.lower_in(
+            db,
+            assumptions,
+            &lowering_cx.for_impl_assoc_type(self.owner),
+        )
+    }
+
+    pub(crate) fn lower_in(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+        lowering_cx: &LoweringContext<'db>,
+    ) -> Option<TyId<'db>> {
         let def = self.owner.types(db)[self.idx];
         let hir = def.type_ref.to_opt()?;
-        let lowering_cx = lowering_cx.for_impl_assoc_type(self.owner);
         let scope = self.owner.scope();
         Some(if def.is_shape {
-            lower_shape_value(db, hir, scope, assumptions, &lowering_cx)
+            lower_shape_value(db, hir, scope, assumptions, lowering_cx)
         } else {
-            lower_hir_ty_with_minter(db, hir, scope, assumptions, &lowering_cx)
+            lower_hir_ty_with_minter(db, hir, scope, assumptions, lowering_cx)
         })
     }
 
@@ -5783,10 +5906,27 @@ impl<'db> Const<'db> {
 
     /// Semantic type of this const definition.
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
-        let Some(hir_ty) = self.type_ref(db).to_opt() else {
-            return TyId::invalid(db, InvalidCause::ParseError);
-        };
-        lower_hir_ty(db, hir_ty, self.scope(), PredicateListId::empty_list(db))
+        self.ty_with_support(db).0
+    }
+
+    pub(crate) fn ty_with_support(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
+        let env = crate::analysis::semantic::ImplEnv::empty(db, self.scope());
+        match self.type_ref(db).to_opt() {
+            Some(ty) => crate::analysis::ty::ty_lower::lower_const_body_type(
+                db,
+                ty,
+                self.scope(),
+                env.assumptions(db),
+            )
+            .clone(),
+            None => (
+                TyId::invalid(db, InvalidCause::ParseError),
+                Default::default(),
+            ),
+        }
     }
 }
 

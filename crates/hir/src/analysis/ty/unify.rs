@@ -39,6 +39,7 @@ pub type UnificationResult = Result<(), UnificationError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnificationError {
+    PendingDependency,
     OccursCheckFailed,
     TypeMismatch,
 }
@@ -118,6 +119,34 @@ where
         }
     }
 
+    /// Compare method types in a speculative table. A pending component
+    /// cannot decide the match, but its siblings can still rule it out.
+    /// Retain bindings across components until the caller rolls back.
+    pub(crate) fn probe_method_match(
+        &mut self,
+        lhs: TyId<'db>,
+        rhs: TyId<'db>,
+    ) -> UnificationResult {
+        let db = self.db;
+        let lhs = lhs.fold_with(db, self);
+        let rhs = rhs.fold_with(db, self);
+        if let (TyData::TyApp(lf, lx), TyData::TyApp(rf, rx)) = (lhs.data(db), rhs.data(db)) {
+            let head = self.probe_method_match(*lf, *rf);
+            if matches!(head, Err(UnificationError::PendingDependency)) {
+                self.probe_method_match(*lx, *rx)?;
+                return head;
+            }
+            head?;
+            return self.probe_method_match(*lx, *rx);
+        }
+        if (lhs.has_pending(db) || rhs.has_pending(db))
+            && !super::trait_resolution::header_ty_may_unify(db, lhs, rhs)
+        {
+            return Err(UnificationError::TypeMismatch);
+        }
+        self.unify(lhs, rhs)
+    }
+
     /// Returns `Ok()` if the two types were unified, otherwise returns an
     /// error. This method doesn't roll back the unification table. Please
     /// refer to `unify`[Self::unify] if you need to roll back the table
@@ -126,6 +155,9 @@ where
         let ty1 = ty1.fold_with(self.db, self);
         let ty2 = ty2.fold_with(self.db, self);
 
+        if ty1.has_pending(self.db) || ty2.has_pending(self.db) {
+            return Err(UnificationError::PendingDependency);
+        }
         if !ty1.kind(self.db).does_match(ty2.kind(self.db)) {
             return Err(UnificationError::TypeMismatch);
         }
@@ -229,6 +261,9 @@ where
                 .data(self.db)
                 {
                     TyData::ConstTy(const_ty) => *const_ty,
+                    TyData::Invalid(
+                        crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
+                    ) => return Err(UnificationError::PendingDependency),
                     _ => *const_ty1,
                 };
                 let const_ty2 = match normalize_const_tys_for_comparison(
@@ -238,6 +273,9 @@ where
                 .data(self.db)
                 {
                     TyData::ConstTy(const_ty) => *const_ty,
+                    TyData::Invalid(
+                        crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
+                    ) => return Err(UnificationError::PendingDependency),
                     _ => *const_ty2,
                 };
                 self.unify_ty(const_ty1.ty(self.db), const_ty2.ty(self.db))?;

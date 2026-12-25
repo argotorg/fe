@@ -332,12 +332,35 @@ pub(crate) enum ReflectIntrinsic {
     IsRecordVariant,
     VariantFieldCount,
     VariantField,
+    TypeAttrCount,
+    TypeAttr,
+    FieldAttrCount,
+    FieldAttr,
+    VariantAttrCount,
+    VariantAttr,
+    AttrName,
+    AttrValueKind,
+    AttrValueIdent,
+    AttrValueInt,
+    AttrValueBool,
+    AttrValueStr,
+    AttrArgCount,
+    AttrArgHasKey,
+    AttrArgKey,
+    AttrArgValueKind,
+    AttrArgValueIdent,
+    AttrArgValueInt,
+    AttrArgValueBool,
+    AttrArgValueStr,
+    Implements,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum MetaExternIntrinsic {
     Ident,
     IdentOf,
+    IdentEq,
+    Fail,
     StringLiteral,
     Empty,
     Append,
@@ -505,10 +528,80 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         ))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_field") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantField))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TypeAttrCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TypeAttr))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FieldAttrCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldAttr))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::VariantAttrCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantAttr))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValueKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value_ident") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValueIdent,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value_int") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrValueInt))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value_bool") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValueBool,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value_str") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrValueStr))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrArgCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_has_key") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgHasKey,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_key") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrArgKey))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_value_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgValueKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_value_ident") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgValueIdent,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_value_int") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgValueInt,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_value_bool") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgValueBool,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_value_str") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgValueStr,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_implements") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Implements))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident_eq") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentEq))
+    } else if lib_func_matches(db, func, "core::meta::__meta_fail") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Fail))
     } else if lib_func_matches(db, func, "core::meta::__meta_string_literal") {
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::StringLiteral,

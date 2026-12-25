@@ -15,7 +15,7 @@ pub use machine::{
     eval_body_owner_const_with_evidence, eval_body_owner_const_with_profile, eval_const_instance,
     eval_const_instance_with_evidence, eval_const_instance_with_profile, eval_const_ref,
 };
-pub(crate) use machine::{eval_derive_hook, eval_generate_hook};
+pub(crate) use machine::{eval_const_ref_with_support, eval_derive_hook, eval_generate_hook};
 pub use outcome::{
     BlockedInfo, ConstDemandKind, ConstDependency, EvalEvidence, EvalFailure, EvalOutcome,
     EvalReport, FoldAttempt, FoldMissReason,
@@ -32,4 +32,7 @@ pub use service::{
     force_const_description, specialize_const_computation, specialize_const_description,
 };
 
-pub(crate) use service::force_const_term_value;
+pub(crate) use service::{
+    describe_const_computation_with_selections, force_const_description_with_selections,
+    force_const_term_value, force_const_term_value_with_steps,
+};

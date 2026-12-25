@@ -22,10 +22,7 @@ use crate::{
         },
         ty::{
             const_expr::{ConstExpr, ConstExprId, ConstInvocation},
-            const_ty::{
-                ConstTyData, ConstTyId, const_ty_or_abstract_from_assoc_const_use,
-                const_ty_or_abstract_from_inherent_const_use,
-            },
+            const_ty::{ConstTyData, ConstTyId},
             normalize::normalize_ty,
             shape::{Shape, SumKind, sum_kind},
             ty_check::{
@@ -140,6 +137,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
             entry_locals,
             locals,
             blocks: vec![SBlock {
+                support_points: vec![],
                 stmts: Vec::new(),
                 terminator: STerminator {
                     origin: SemOrigin::Body(template_owner),
@@ -283,6 +281,7 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
 }
 
 pub(super) struct BlockState<'db> {
+    support_points: Vec<(usize, SemOrigin<'db>, crate::analysis::probe::Support<'db>)>,
     pub(super) stmts: Vec<SStmt<'db>>,
     pub(super) terminator: Option<STerminator<'db>>,
     pub(super) unroll_hint: Option<bool>,
@@ -419,6 +418,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             .blocks
             .into_iter()
             .map(|block| SBlock {
+                support_points: block
+                    .support_points
+                    .into_iter()
+                    .map(|(index, origin, support)| {
+                        (block.stmts.get(index).map(|s| s.id), origin, support)
+                    })
+                    .collect(),
                 stmts: block.stmts,
                 terminator: block.terminator.unwrap_or(STerminator {
                     origin: SemOrigin::Body(self.template_owner),
@@ -614,6 +620,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     pub(super) fn new_block(&mut self) -> SBlockId {
         let id = SBlockId::from_u32(self.blocks.len() as u32);
         self.blocks.push(BlockState {
+            support_points: vec![],
             stmts: Vec::new(),
             terminator: None,
             unroll_hint: None,
@@ -741,9 +748,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 leaf = field_ty;
             }
             let read = self.emit_expr_with_origin(origin, leaf, SExpr::ReadPlace { place });
+            self.emit_support(origin);
             return self.lower_cast(origin, SOperand::expr(read, value), leaf, to);
         }
         let operand = self.lower_expr_operand(value);
+        self.emit_support(origin);
         self.lower_cast(origin, operand, from, to)
     }
 
@@ -991,6 +1000,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// Lowers `ref p`, `mut p` or a projection call to the carrier of the
     /// accesses it grants.
     pub(super) fn lower_access(&mut self, expr: ExprId) -> SValueId {
+        self.emit_expr_support(expr);
+        self.lower_access_inner(expr)
+    }
+
+    fn lower_access_inner(&mut self, expr: ExprId) -> SValueId {
         let prop = self.typed_body.expr_prop(self.db, expr);
         let shape = prop
             .shape
@@ -1192,7 +1206,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// the yield grants.
     fn lower_yield_leaf(&mut self, expr: ExprId, shape: Shape<'db>) -> SValueId {
         if self.typed_body.expr_prop(self.db, expr).shape.is_some() {
-            return self.lower_access(expr);
+            return self.lower_access_inner(expr);
         }
         if self.never_returns(expr) {
             return self.lower_expr_inner(expr);
@@ -1288,6 +1302,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// element an access comes out of is a yield site, and one that branches
     /// continues the constructor in each branch.
     pub(super) fn lower_expr(&mut self, expr: ExprId) -> SValueId {
+        self.emit_expr_support(expr);
         let yield_leaf = self
             .typed_body
             .yield_shape(expr)
@@ -1430,6 +1445,39 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         self.yield_value(compound.expr, built);
     }
 
+    pub(super) fn emit_support(&mut self, origin: SemOrigin<'db>) {
+        if let Some(support) = self.typed_body.site_support(origin) {
+            let block = &mut self.blocks[self.current.index()];
+            // A value can name a place at the same evaluation point.
+            if block
+                .support_points
+                .last()
+                .is_some_and(|(at, site, _)| *at == block.stmts.len() && *site == origin)
+            {
+                return;
+            }
+            block
+                .support_points
+                .push((block.stmts.len(), origin, support.clone()));
+        }
+    }
+
+    // Value, access and compound yield lowering all enter here. A cast
+    // commits its annotation only after its operand has returned.
+    fn emit_expr_support(&mut self, expr: ExprId) {
+        let data = expr.data(self.db, self.body);
+        if matches!(data, Partial::Present(Expr::Cast(..))) {
+            return;
+        }
+        self.emit_support(SemOrigin::Expr(expr));
+        // Direct calls erase the function item expression.
+        if let Partial::Present(Expr::Call(callee, _)) = data
+            && self.typed_body.call_receiver(self.db, expr) != Some(*callee)
+        {
+            self.emit_support(SemOrigin::Expr(*callee));
+        }
+    }
+
     fn lower_expr_inner(&mut self, expr: ExprId) -> SValueId {
         let Partial::Present(expr_data) = expr.data(self.db, self.body) else {
             panic!("cannot lower absent expression")
@@ -1442,7 +1490,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             && self.typed_body.yield_shape(expr).is_none()
             && self.typed_body.expr_prop(self.db, expr).shape.is_some()
         {
-            let carrier = self.lower_access(expr);
+            let carrier = self.lower_access_inner(expr);
             return self.emit_expr_with_origin(
                 origin,
                 ty,
@@ -1493,9 +1541,16 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     .collect();
                 self.emit_expr_with_origin(origin, ty, SExpr::AggregateMake { ty, fields })
             }
-            Expr::ArrayRep(elem, _) => {
+            Expr::ArrayRep(elem, len) => {
                 let value = self.lower_expr_operand(*elem);
-                self.emit_expr_with_origin(origin, ty, SExpr::ArrayRepeat { ty, value })
+                let template = ConstTyId::from_body(
+                    self.db,
+                    len.to_opt().expect("checked array repeat has a length"),
+                    Some(TyId::usize(self.db)),
+                    None,
+                );
+                let length = instantiate_const_template(self.db, self.instance, template);
+                self.emit_expr_with_origin(origin, ty, SExpr::ArrayRepeat { ty, value, length })
             }
             Expr::RecordInit(path, fields) => self.lower_record_init(expr, *path, fields),
             Expr::Field(base, _) => {
@@ -1535,7 +1590,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 let index = self.lower_expr_operand(*index);
                 self.emit_expr_with_origin(origin, ty, SExpr::Index { base, index })
             }
-            Expr::Un(_, UnOp::Mut | UnOp::MaybeMut | UnOp::Ref) => self.lower_access(expr),
+            Expr::Un(_, UnOp::Mut | UnOp::MaybeMut | UnOp::Ref) => self.lower_access_inner(expr),
             Expr::Un(_, UnOp::Deref) => {
                 let place = self.lower_place(expr);
                 self.emit_expr_with_origin(origin, ty, SExpr::ReadPlace { place })
@@ -1602,7 +1657,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 self.lower_cast_expr(origin, *value, from, ty)
             }
             Expr::Call(_, args) => {
-                self.lower_call(expr, self.typed_body.call_receiver(self.db, expr), args)
+                let receiver = self.typed_body.call_receiver(self.db, expr);
+                self.lower_call(expr, receiver, args)
             }
             Expr::Assert(args) => self.lower_assert(expr, args),
             Expr::UnsupportedMacroCall => {
@@ -1836,18 +1892,16 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         // Unresolved selection remains a typed description. Resolved constants
         // above retain their reference identity until the body is complete, so
         // evaluation can use the machine's const cycle detection.
-        let symbolic_const_ty = match const_ref {
-            ConstRef::TraitConst { use_: assoc, .. } => {
-                const_ty_or_abstract_from_assoc_const_use(self.db, assoc, ty)
-            }
-            ConstRef::InherentConst(use_) => {
-                const_ty_or_abstract_from_inherent_const_use(self.db, use_, ty)
-            }
-            ConstRef::Const(_) => None,
+        let term = match const_ref {
+            ConstRef::TraitConst { use_, .. } => ConstExpr::TraitConst(use_),
+            ConstRef::InherentConst(use_) => ConstExpr::InherentConst(use_),
+            ConstRef::Const(_) => unreachable!("named constant has a semantic instance"),
         };
-        if let Some(const_ty) = symbolic_const_ty
-            && let Some(symbolic) = sem_const_from_ty(self.db, TyId::const_ty(self.db, const_ty))
-        {
+        let const_ty = ConstTyId::new(
+            self.db,
+            ConstTyData::Abstract(ConstExprId::new(self.db, term), ty),
+        );
+        if let Some(symbolic) = sem_const_from_ty(self.db, TyId::const_ty(self.db, const_ty)) {
             return self.emit_expr_with_origin(
                 SemOrigin::Expr(expr),
                 ty,
@@ -1858,6 +1912,27 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         panic!("const ref should resolve to a semantic instance: {const_ref:?}");
     }
 
+    fn lower_type_value(&self, ty: TyId<'db>) -> SExpr<'db> {
+        use crate::analysis::ty::ty_def::TyFlags;
+        if ty
+            .flags(self.db)
+            .intersects(TyFlags::HAS_PROJECTION | TyFlags::HAS_DEFERRED_CONST)
+        {
+            SExpr::ConstructType {
+                op: crate::analysis::semantic::TypeConstructOp::Normalize(ty),
+                args: Box::new([]),
+            }
+        } else {
+            SExpr::Const(SConst::from_trusted_source(
+                self.db,
+                crate::analysis::semantic::type_const(
+                    self.db,
+                    self.instance.normalized_ty(self.db, ty),
+                ),
+            ))
+        }
+    }
+
     fn lower_type_construct(
         &mut self,
         expr: ExprId,
@@ -1866,7 +1941,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         ty: TyId<'db>,
         lowering: crate::analysis::ty::ty_check::TypeConstructLowering<'db>,
     ) -> SValueId {
-        use crate::analysis::semantic::{TypeConstructOp, type_const};
+        use crate::analysis::semantic::TypeConstructOp;
         use crate::analysis::ty::ty_check::{TypeConstructArg, TypeConstructLowering};
 
         let lower_arg = |this: &mut Self, arg: TypeConstructArg<'db>| -> SOperand {
@@ -1892,14 +1967,10 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                             SExpr::Const(SConst::from_trusted_source(this.db, value)),
                         )
                     } else {
-                        let arg_ty = this.instance.normalized_ty(this.db, arg_ty);
                         this.emit_expr_with_origin(
                             origin,
                             TyId::type_of_kind(this.db, arg_ty.kind(this.db).clone()),
-                            SExpr::Const(SConst::from_trusted_source(
-                                this.db,
-                                type_const(this.db, arg_ty),
-                            )),
+                            this.lower_type_value(arg_ty),
                         )
                     }
                 }
@@ -2032,17 +2103,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     )
                 }
             }
-            Some(ValuePathRef::TypeValue(ty)) => {
-                let ty = self.instance.normalized_ty(self.db, ty);
-                self.emit_expr_with_origin(
-                    SemOrigin::Expr(expr),
-                    self.expr_ty(expr),
-                    SExpr::Const(SConst::from_trusted_source(
-                        self.db,
-                        crate::analysis::semantic::type_const(self.db, ty),
-                    )),
-                )
-            }
+            Some(ValuePathRef::TypeValue(ty)) => self.emit_expr_with_origin(
+                SemOrigin::Expr(expr),
+                self.expr_ty(expr),
+                self.lower_type_value(ty),
+            ),
             Some(ValuePathRef::FunctionItem) => {
                 let ty = self.expr_ty(expr);
                 debug_assert!(
@@ -2268,6 +2333,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             SemanticExprLowering::CodeRegionIntrinsic {
                 region_arg, kind, ..
             } => {
+                self.emit_expr_support(*region_arg);
                 let target = self.lower_code_region_target(expr, *region_arg);
                 let lowered = match kind {
                     CodeRegionIntrinsicKind::Offset => SExpr::CodeRegionOffset { target },
@@ -2586,6 +2652,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             && let Some(access) = self.typed_body.binding_access(binding)
         {
             if receiver || !access.is_mut() {
+                self.emit_expr_support(expr);
                 return self.binding_locals[&binding];
             }
             if !ty_is_snapshot(self.db, scope, ty, self.assumptions)
@@ -2641,6 +2708,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         else {
             unreachable!("a product argument is a tuple of its parts")
         };
+        self.emit_expr_support(arg);
         for (&elem, part) in elems.iter().zip(parts) {
             let value = match part {
                 Shape::Tuple(_) => {
@@ -2701,6 +2769,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 Some(BindingAccess::Ref | BindingAccess::Mut)
             )
         {
+            self.emit_expr_support(elem);
             return self.binding_locals[&binding];
         }
         let ty = self.expr_ty(elem);
@@ -2739,6 +2808,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             && !self.capture_places.contains_key(&binding)
             && self.typed_body.binding_access(binding).is_some()
         {
+            self.emit_expr_support(receiver);
             return Receiver::Value(self.binding_locals[&binding]);
         }
         if self.typed_body.expr_place(receiver).is_some() || self.prepare_place_root(receiver) {
@@ -2870,6 +2940,9 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// sessions innermost first, taking the payload of an `unwrap` or a `?`
     /// after its own.
     fn open_access(&mut self, access: ExprId, prepared: Receiver<'db>) -> SValueId {
+        if !matches!(prepared, Receiver::Value(_)) {
+            self.emit_expr_support(access);
+        }
         let ty = || {
             self.typed_body
                 .expr_prop(self.db, access)
@@ -3053,6 +3126,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
         match stmt_data {
             Stmt::Let(pat, _, init, else_) => {
+                self.emit_support(origin);
                 if let Some(init) = init {
                     let value = if matches!(
                         pat.data(self.db, self.body),
@@ -3199,6 +3273,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 && !self.capture_places.contains_key(&binding)
                 && self.typed_body.binding_access(binding).is_some()
             {
+                self.emit_expr_support(base);
                 return LoopBase::Value(self.binding_locals[&binding]);
             }
             let template = &infer_body(self.db, self.template_owner).1;
@@ -3528,12 +3603,14 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
         match expr_data {
             Expr::Bin(lhs, rhs, BinOp::Logical(LogicalBinOp::And)) => {
+                self.emit_support(SemOrigin::Expr(expr));
                 let rhs_bb = self.new_block();
                 self.lower_expr_branch(*lhs, rhs_bb, else_bb);
                 self.switch_to(rhs_bb);
                 self.lower_expr_branch(*rhs, then_bb, else_bb);
             }
             Expr::Bin(lhs, rhs, BinOp::Logical(LogicalBinOp::Or)) => {
+                self.emit_support(SemOrigin::Expr(expr));
                 let rhs_bb = self.new_block();
                 self.lower_expr_branch(*lhs, then_bb, rhs_bb);
                 self.switch_to(rhs_bb);

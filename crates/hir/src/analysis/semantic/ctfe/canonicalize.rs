@@ -111,8 +111,14 @@ pub(crate) fn canonicalize_semantic_const_refs<'db>(
             expr: SExpr::Const(constant),
         } = &mut stmt.kind
         {
-            *constant =
-                canonicalize_const(db, instance, constant, original.locals[dst.index()].ty).0;
+            let ty = original.locals[dst.index()].ty;
+            // A runtime scalar stays a reference regardless of its value.
+            // Evaluating it here recursively admits every named dependency
+            // before the interpreter can execute the first reference.
+            if matches!(constant, SConst::Ref(_)) && (ty.is_integral(db) || ty.is_bool(db)) {
+                continue;
+            }
+            *constant = canonicalize_const(db, instance, constant, ty).0;
         }
     }
     body
@@ -196,6 +202,7 @@ fn canonicalize_block<'db>(
         }
     }
     SBlock {
+        support_points: block.support_points.clone(),
         stmts,
         terminator: block.terminator.clone(),
         unroll_hint: block.unroll_hint,

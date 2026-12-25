@@ -1,3 +1,4 @@
+use crate::analysis::probe::{Demand, Lowered, Witnessed};
 use crate::core::hir_def::{
     Body, CallableDef, Expr, GenericArg, GenericArgListId, GenericParam, GenericParamOwner,
     GenericParamView, IdentId, ItemKind, KindBound as HirKindBound, Partial, PathId, Stmt,
@@ -38,8 +39,7 @@ use super::{
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
     resolve_ident_to_bucket, resolve_path, resolve_path_with_minter, resolve_type_path_definition,
-    resolve_type_position_path_with_minter, resolve_valid_trait_path,
-    traits_in_scope::declared_super_traits,
+    resolve_type_position_path_with_minter, traits_in_scope::declared_super_traits,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -60,15 +60,67 @@ pub fn lower_hir_ty<'db>(
 }
 
 #[salsa::tracked(returns(ref), cycle_initial=lower_const_body_type_cycle_initial)]
-pub(super) fn lower_const_body_type<'db>(
+pub(crate) fn lower_const_body_type<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> (TyId<'db>, Vec<TyId<'db>>) {
-    let lowering_cx = LoweringContext::new().recording_const_dependencies();
-    let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
-    (ty, lowering_cx.take_const_dependencies())
+) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
+    with_const_body_support(db, scope, assumptions, |cx| {
+        lower_hir_ty_impl(db, ty, scope, assumptions, cx)
+    })
+}
+
+pub(crate) fn with_const_body_support<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lower: impl FnOnce(&LoweringContext<'db>) -> T,
+) -> (T, crate::analysis::probe::Support<'db>) {
+    with_lowering_support(db, scope, assumptions, LoweringContext::new(), lower)
+}
+
+pub(crate) fn with_lowering_support<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    cx: LoweringContext<'db>,
+    lower: impl FnOnce(&LoweringContext<'db>) -> T,
+) -> (T, crate::analysis::probe::Support<'db>) {
+    let lowering_cx = cx.recording_const_dependencies();
+    let ty = lower(&lowering_cx);
+    (
+        ty,
+        finish_lowering_support(db, scope, assumptions, lowering_cx),
+    )
+}
+
+pub(crate) fn finish_lowering_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: LoweringContext<'db>,
+) -> crate::analysis::probe::Support<'db> {
+    let residual = lowering_cx
+        .take_const_dependencies()
+        .into_iter()
+        // Keep open operands for specialization and generic-default scans.
+        // A closed, plain type has no work to replay at the binding.
+        .filter_map(|t| match t.data(db) {
+            TyData::ConstTy(c) => Some(Demand::Force(*c, c.ty(db))),
+            TyData::QualifiedTy(goal) => Some(Demand::Prove(*goal)),
+            _ if t.flags(db).is_empty() => None,
+            _ => Some(Demand::Normalize(t)),
+        })
+        .collect();
+    let mut support = lowering_cx.support.into_inner();
+    let env = crate::analysis::semantic::ImplEnv::new(db, scope, assumptions, vec![]);
+    support.append(
+        Lowered::new(Witnessed::new((), Default::default()), residual)
+            .seal(env)
+            .1,
+    );
+    support
 }
 
 fn lower_const_body_type_cycle_initial<'db>(
@@ -77,11 +129,28 @@ fn lower_const_body_type_cycle_initial<'db>(
     _ty: HirTyId<'db>,
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
-) -> (TyId<'db>, Vec<TyId<'db>>) {
+) -> (TyId<'db>, crate::analysis::probe::Support<'db>) {
     (
         TyId::invalid(db, InvalidCause::TypeLoweringCycle),
-        Vec::new(),
+        Default::default(),
     )
+}
+
+pub(crate) fn declaration_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    hir: Option<HirTyId<'db>>,
+    assumptions: PredicateListId<'db>,
+    args: &[TyId<'db>],
+) -> crate::analysis::probe::Support<'db> {
+    let Some(hir) = hir else {
+        return Default::default();
+    };
+    let (_, support) = lower_const_body_type(db, hir, owner.scope(), assumptions);
+    if support.is_empty() {
+        return Default::default();
+    }
+    Binder::bind(owner, support.clone()).instantiate(db, args)
 }
 
 fn lower_hir_ty_impl<'db>(
@@ -147,12 +216,29 @@ fn lower_hir_ty_impl<'db>(
         }
 
         HirTyKind::Expr(body, generic_args) => {
-            let base = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
+            let lowered = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
+            let (answer, residual) = lowered.into_parts();
+            let (base, proof) = answer.into_parts();
+            if lowering_cx.records_support() {
+                lowering_cx
+                    .support
+                    .borrow_mut()
+                    .append(Witnessed::new(vec![], proof));
+            }
+            lowering_cx.record_const_dependencies(|out| {
+                out.extend(residual.into_iter().map(|term| term.operand(db)))
+            });
             if generic_args.data(db).is_empty() {
                 base
             } else {
-                let args =
-                    lower_generic_arg_list(db, *generic_args, scope, assumptions, lowering_cx);
+                let args = lower_generic_arg_list(
+                    db,
+                    *generic_args,
+                    None,
+                    scope,
+                    assumptions,
+                    lowering_cx,
+                );
                 // An applied neutral needs its constructor kind before foldl.
                 // Keep unapplied structural scans independent of call resolution.
                 let base = if lowering_cx.const_bodies() == ConstBodyLowering::Deferred
@@ -396,14 +482,14 @@ pub(crate) fn lower_opt_const_body<'db>(
         .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = lower_type_expr_body_cycle_initial)]
+#[salsa::tracked(returns(clone), cycle_initial = lower_type_expr_body_cycle_initial)]
 pub(crate) fn lower_type_expr_body<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Partial<Body<'db>>,
     mode: ConstBodyLowering,
-) -> TyId<'db> {
+) -> Lowered<'db, TyId<'db>> {
     let Some(body) = body.to_opt() else {
-        return TyId::invalid(db, InvalidCause::ParseError);
+        return Lowered::pure(TyId::invalid(db, InvalidCause::ParseError));
     };
     lower_type_expr_body_with_capture(
         db,
@@ -414,7 +500,7 @@ pub(crate) fn lower_type_expr_body<'db>(
 }
 
 #[salsa::tracked(
-    returns(copy),
+    returns(clone),
     cycle_initial = lower_type_expr_body_with_capture_cycle_initial
 )]
 pub(crate) fn lower_type_expr_body_with_capture<'db>(
@@ -422,9 +508,9 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
     body: Partial<Body<'db>>,
     capture: ConstCaptureEnv<'db>,
     mode: ConstBodyLowering,
-) -> TyId<'db> {
+) -> Lowered<'db, TyId<'db>> {
     let Some(body) = body.to_opt() else {
-        return TyId::invalid(db, InvalidCause::ParseError);
+        return Lowered::pure(TyId::invalid(db, InvalidCause::ParseError));
     };
     if mode == ConstBodyLowering::Deferred {
         // Structural scans treat a neutral expression as holding every parameter.
@@ -437,11 +523,11 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         } else {
             Kind::Star
         };
-        return TyId::type_eval(
+        return Lowered::pure(TyId::type_eval(
             db,
             super::ty_def::TypeEvalData::Expr { body, capture },
             kind,
-        );
+        ));
     }
     let expected = infer_type_expr_expected_ty(db, body);
     let const_ty = ConstTyId::unevaluated(
@@ -452,8 +538,9 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         capture.clone(),
         super::const_ty::UnevaluatedConstPolicy::Evaluate,
     );
-    let evaluated = const_ty.evaluate(db, Some(expected));
-    match evaluated.data(db) {
+    let ((evaluated, _), proof) =
+        super::const_ty::evaluate_with_selection(db, const_ty, Some(expected), None).into_parts();
+    let ty = match evaluated.data(db) {
         ConstTyData::Value(value) => match value.value().value(db) {
             crate::analysis::semantic::SemConstValue::Type(ty) => *ty,
             _ => TyId::invalid(
@@ -483,7 +570,13 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         }
         ConstTyData::Invalid(ty) => *ty,
         _ => build_stuck_type_eval(db, body, expected, capture),
-    }
+    };
+    let residual = if matches!(ty.data(db), TyData::TypeEval(_)) {
+        vec![Demand::Normalize(ty)]
+    } else {
+        vec![]
+    };
+    Lowered::new(Witnessed::new(ty, proof), residual)
 }
 
 fn lower_type_expr_body_with_capture_cycle_initial<'db>(
@@ -492,8 +585,8 @@ fn lower_type_expr_body_with_capture_cycle_initial<'db>(
     _: Partial<Body<'db>>,
     _: ConstCaptureEnv<'db>,
     _: ConstBodyLowering,
-) -> TyId<'db> {
-    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+) -> Lowered<'db, TyId<'db>> {
+    Lowered::pure(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
 }
 
 pub(super) fn infer_type_expr_expected_ty<'db>(
@@ -590,6 +683,7 @@ fn probe_type_expr_result<'db>(
         let written = lower_generic_arg_list(
             db,
             callee_path.generic_args(db),
+            Some(owner),
             body.scope(),
             super::const_ty::assumptions_for_body(db, body),
             &cx,
@@ -669,7 +763,7 @@ pub(super) fn build_stuck_type_eval<'db>(
     let (_, typed_body) = infer_body(db, owner);
     let root_expr = body.expr(db);
 
-    if let Some(Expr::Call(_, call_args)) = body
+    if let Some(Expr::Call(callee, call_args)) = body
         .exprs(db)
         .get(root_expr)
         .and_then(|e| e.clone().to_opt())
@@ -677,6 +771,11 @@ pub(super) fn build_stuck_type_eval<'db>(
         && typed_body.call_receiver(db, root_expr).is_none()
         && let Some(callable) = typed_body.callable_expr(root_expr)
         && callable.trait_inst().is_none()
+        // Compact calls have no execution points for erased expression support.
+        && [root_expr, callee]
+            .into_iter()
+            .chain(call_args.iter().map(|arg| arg.expr))
+            .all(|expr| typed_body.site_support(crate::analysis::semantic::SemOrigin::Expr(expr)).is_none())
     {
         let mut extracted_args = Vec::with_capacity(call_args.len());
         let mut all_extracted = true;
@@ -750,8 +849,8 @@ fn lower_type_expr_body_cycle_initial<'db>(
     _: salsa::Id,
     _: Partial<Body<'db>>,
     _: ConstBodyLowering,
-) -> TyId<'db> {
-    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+) -> Lowered<'db, TyId<'db>> {
+    Lowered::pure(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
 }
 
 /// How an anonymous constant that is a lone path lowers: to the constant,
@@ -766,63 +865,67 @@ pub(crate) fn lower_const_body_path<'db>(
 ) -> Option<ConstTyId<'db>> {
     let path = const_body_simple_path(db, body)?;
     let assumptions = with_enclosing_trait_self_predicate(db, scope, assumptions);
-    Some(
-        match lowering_cx.without_recording(|| {
-            resolve_path_with_minter(db, path, scope, assumptions, true, lowering_cx)
-        }) {
-            Ok(PathRes::Const(const_def, ty)) => {
-                if let Some(body) = const_def.body(db).to_opt() {
-                    ConstTyId::from_body(db, body, Some(ty), Some(const_def))
-                } else {
-                    ConstTyId::invalid(db, InvalidCause::ParseError)
+    lowering_cx.try_const_path(|| {
+        Some(
+            match resolve_path_with_minter(db, path, scope, assumptions, true, lowering_cx) {
+                Ok(PathRes::Const(const_def, ty)) => {
+                    if let Some(body) = const_def.body(db).to_opt() {
+                        ConstTyId::from_body(db, body, Some(ty), Some(const_def))
+                    } else {
+                        ConstTyId::invalid(db, InvalidCause::ParseError)
+                    }
                 }
-            }
-            Ok(PathRes::TraitConst(recv_ty, inst, name)) => {
-                let mut args = inst.args(db).clone();
-                if let Some(self_arg) = args.first_mut() {
-                    *self_arg = recv_ty;
-                }
-                let inst = TraitInstId::new(
-                    db,
-                    inst.def(db),
-                    args,
-                    inst.assoc_type_bindings(db).clone(),
-                    inst.mode(db),
-                );
+                Ok(PathRes::TraitConst(recv_ty, inst, name)) => {
+                    let mut args = inst.args(db).clone();
+                    if let Some(self_arg) = args.first_mut() {
+                        *self_arg = recv_ty;
+                    }
+                    let inst = TraitInstId::new(
+                        db,
+                        inst.def(db),
+                        args,
+                        inst.assoc_type_bindings(db).clone(),
+                        inst.mode(db),
+                    );
 
-                if let Some(expected_ty) = inst
-                    .def(db)
-                    .const_(db, name)
-                    .and_then(|v| v.ty_binder(db))
-                    .map(|b| b.instantiate(db, inst.args(db)))
-                {
-                    // Defer evaluation: the use position's expected type may
-                    // differ in integer shape from the const's declared type
-                    // (e.g. a `u256` trait const used as an array length).
-                    let assoc = AssocConstUse::new(scope, assumptions, inst, name);
-                    super::const_ty::abstract_const_ty_from_assoc_const_use(db, assoc, expected_ty)
-                } else {
-                    ConstTyId::invalid(db, InvalidCause::Other)
+                    if let Some(expected_ty) = inst
+                        .def(db)
+                        .const_(db, name)
+                        .and_then(|v| v.ty_binder(db))
+                        .map(|b| b.instantiate(db, inst.args(db)))
+                    {
+                        // Defer evaluation: the use position's expected type may
+                        // differ in integer shape from the const's declared type
+                        // (e.g. a `u256` trait const used as an array length).
+                        let assoc = AssocConstUse::new(scope, assumptions, inst, name);
+                        super::const_ty::abstract_const_ty_from_assoc_const_use(
+                            db,
+                            assoc,
+                            expected_ty,
+                        )
+                    } else {
+                        ConstTyId::invalid(db, InvalidCause::Other)
+                    }
                 }
-            }
-            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => match ty.data(db) {
-                TyData::ConstTy(const_ty) => *const_ty,
+                Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => match ty.data(db) {
+                    TyData::ConstTy(const_ty) => *const_ty,
+                    _ => return None,
+                },
+                Ok(PathRes::EnumVariant(variant)) if variant.ty.is_unit_variant_only_enum(db) => {
+                    const_ty_from_sem_const(
+                        db,
+                        enum_const(
+                            db,
+                            variant.ty,
+                            VariantIndex(variant.variant.idx),
+                            Box::new([]),
+                        ),
+                    )
+                }
                 _ => return None,
             },
-            Ok(PathRes::EnumVariant(variant)) if variant.ty.is_unit_variant_only_enum(db) => {
-                const_ty_from_sem_const(
-                    db,
-                    enum_const(
-                        db,
-                        variant.ty,
-                        VariantIndex(variant.variant.idx),
-                        Box::new([]),
-                    ),
-                )
-            }
-            _ => return None,
-        },
-    )
+        )
+    })
 }
 
 fn lower_path_impl<'db>(
@@ -837,7 +940,22 @@ fn lower_path_impl<'db>(
         return TyId::invalid(db, InvalidCause::ParseError);
     };
     lower_type_position_path(db, path, scope, assumptions, position, lowering_cx)
-        .unwrap_or_else(|_| TyId::invalid(db, InvalidCause::PathResolutionFailed { path }))
+        .unwrap_or_else(|err| invalid_path_ty(db, path, err))
+}
+
+fn invalid_path_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    err: crate::analysis::name_resolution::path_resolver::PathResError<'db>,
+) -> TyId<'db> {
+    let cause = match err.kind {
+        crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(
+            reason,
+            module,
+        ) => InvalidCause::PendingDependency(reason, module),
+        _ => InvalidCause::PathResolutionFailed { path },
+    };
+    TyId::invalid(db, cause)
 }
 
 /// Lowers the family `trait Name<..>`: the head of the trait applied to the
@@ -858,8 +976,16 @@ fn lower_trait_family<'db>(
     let Some(path) = reference.to_opt().and_then(|r| r.path(db).to_opt()) else {
         return TyId::invalid(db, InvalidCause::ParseError);
     };
-    let Some(trait_) = resolve_valid_trait_path(db, path, scope, assumptions, lowering_cx) else {
-        return TyId::invalid(db, InvalidCause::PathResolutionFailed { path });
+    let trait_ = match crate::analysis::name_resolution::path_resolver::try_resolve_valid_trait_path(
+        db,
+        path,
+        scope,
+        assumptions,
+        lowering_cx,
+    ) {
+        Ok(Some(trait_)) => trait_,
+        Err(err) => return invalid_path_ty(db, path, err),
+        Ok(None) => return TyId::invalid(db, InvalidCause::PathResolutionFailed { path }),
     };
     if let Some(param) = first_non_plain_const_param(db, trait_) {
         return TyId::invalid(
@@ -912,8 +1038,14 @@ fn lower_trait_family<'db>(
     }
     // Never form a family on a trait whose const parameter type is invalid,
     // whatever its cause and regardless of how many arguments are written.
-    if first_invalid_const_param(db, trait_).is_some() {
-        return TyId::invalid(db, InvalidCause::Other);
+    if let Some((param, _)) = first_invalid_const_param(db, trait_) {
+        let formal = trait_.original_params(db)[param.param_idx];
+        let expected = formal.const_ty_ty(db).unwrap_or(formal);
+        let cause = super::visitor::pending_reason(db, expected)
+            .map_or(InvalidCause::Other, |reason| {
+                InvalidCause::PendingDependency(reason, None)
+            });
+        return TyId::invalid(db, cause);
     }
     let TraitRefParts {
         explicit: mut args,
@@ -1114,9 +1246,8 @@ fn lower_const_ty_ty<'db>(
     let Some(path) = path.to_opt() else {
         return TyId::invalid(db, InvalidCause::ParseError);
     };
-    if !path.generic_args(db).is_empty(db) {
-        return TyId::invalid(db, InvalidCause::InvalidConstParamTy);
-    }
+    // Validate the normalized type. A generic path can be an alias for a
+    // scalar, and an associated type can normalize to a unit-only enum.
     let ty = normalize_ty(
         db,
         lower_path_impl(
@@ -1288,6 +1419,54 @@ pub(crate) fn lower_type_alias_from_hir_deferred<'db>(
     lower_type_alias_from_hir_in_mode(db, alias, alias_type_ref, ConstBodyLowering::Deferred)
 }
 
+/// A recursive alias can occur beneath a constructor alongside pending
+/// inputs. Retaining that constructor would grow the type on each iteration.
+fn alias_cycle_cause<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: HirTypeAlias<'db>,
+    ty: TyId<'db>,
+) -> Option<InvalidCause<'db>> {
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        seen: FxHashSet<TyId<'db>>,
+        cause: Option<InvalidCause<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.cause.is_none() && ty.has_invalid(self.db) && self.seen.insert(ty) {
+                super::visitor::walk_ty(self, ty);
+            }
+        }
+
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            match cause {
+                InvalidCause::AliasCycle(_) => self.cause = Some(cause.clone()),
+                InvalidCause::TypeLoweringCycle | InvalidCause::ConstEvalRecursiveConst { .. } => {
+                    self.cause = Some(InvalidCause::AliasCycle(smallvec![]));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut finder = Finder {
+        db,
+        seen: FxHashSet::default(),
+        cause: None,
+    };
+    finder.visit_ty(ty);
+    if let Some(InvalidCause::AliasCycle(cycle)) = &mut finder.cause
+        && !cycle.contains(&alias)
+    {
+        cycle.push(alias);
+    }
+    finder.cause
+}
+
 fn lower_type_alias_from_hir_in_mode<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: HirTypeAlias<'db>,
@@ -1322,21 +1501,12 @@ fn lower_type_alias_from_hir_in_mode<'db>(
         const_bodies,
     );
     let alias_to = lowered.ty;
-    let alias_to = if let TyData::Invalid(InvalidCause::AliasCycle(cycle)) = alias_to.data(db) {
-        if cycle.contains(&alias) {
-            alias_to
-        } else {
-            let mut cycle = cycle.clone();
-            cycle.push(alias);
-            TyId::invalid(db, InvalidCause::AliasCycle(cycle))
-        }
-    } else if matches!(
-        alias_to.data(db),
-        TyData::Invalid(
-            InvalidCause::ConstEvalRecursiveConst { .. } | InvalidCause::TypeLoweringCycle
-        )
-    ) {
-        TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
+    let alias_to = if let Some(cause) = alias_cycle_cause(db, alias, alias_to) {
+        TyId::invalid(db, cause)
+    } else if alias_to.has_pending(db) {
+        // Instantiation still needs the rigid parts of the alias to decide
+        // whether a pending implementation can match.
+        alias_to
     } else if alias_to.has_invalid(db) {
         if let Some(ref cause @ InvalidCause::ConstEvalInvalidOperation { ref message, .. }) =
             crate::analysis::ty::ty_error::first_invalid_ty_cause(db, alias_to)
@@ -1526,21 +1696,24 @@ impl<'db> TyAlias<'db> {
 pub(crate) fn lower_generic_arg_list<'db>(
     db: &'db dyn HirAnalysisDb,
     args: GenericArgListId<'db>,
+    owner: Option<GenericParamOwner<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyId<'db>> {
-    lower_generic_arg_list_reporting(db, args, scope, assumptions, lowering_cx, |_, _| {})
+    lower_generic_arg_list_reporting(db, args, owner, scope, assumptions, lowering_cx, |_, _| {})
 }
 
 pub(crate) fn lower_generic_arg_list_reporting<'db>(
     db: &'db dyn HirAnalysisDb,
     args: GenericArgListId<'db>,
+    owner: Option<GenericParamOwner<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
     mut report: impl FnMut(usize, &InvalidCause<'db>),
 ) -> Vec<TyId<'db>> {
+    let mut params = owner.into_iter().flat_map(|owner| owner.params(db));
     let mut invalid_argument = |index, cause| {
         report(index, &cause);
         TyId::invalid(db, cause)
@@ -1548,24 +1721,48 @@ pub(crate) fn lower_generic_arg_list_reporting<'db>(
     args.data(db)
         .iter()
         .enumerate()
-        .map(|(index, arg)| match arg {
-            GenericArg::Type(ty_arg) => {
-                lower_type_arg(db, ty_arg.ty, scope, assumptions, lowering_cx)
-            }
-            GenericArg::Mode(_) => invalid_argument(index, InvalidCause::ModeArgNotShape),
-            // A call infers `_` itself, and nothing else takes it.
-            GenericArg::Infer => TyId::invalid(db, InvalidCause::InferArgOutsideCall),
-            GenericArg::Const(const_arg) => TyId::const_ty(
-                db,
-                lower_opt_const_body(db, const_arg.value, scope, assumptions, lowering_cx),
-            ),
+        .map(|(index, arg)| {
+            // Associated bindings do not consume positional parameters.
+            let param = if matches!(arg, GenericArg::AssocType(_)) {
+                None
+            } else {
+                params.next()
+            };
+            match arg {
+                // A declared type slot (e.g. K in Code<K>) looks up a type
+                // first. A pending value import cannot displace that type.
+                GenericArg::Type(ty_arg)
+                    if param.is_some_and(|view| matches!(view.param, GenericParam::Type(_)))
+                        && let Some(HirTyKind::Path(path)) =
+                            ty_arg.ty.to_opt().map(|ty| ty.data(db)) =>
+                {
+                    lower_path_impl(
+                        db,
+                        scope,
+                        *path,
+                        assumptions,
+                        TypePosition::Type,
+                        lowering_cx,
+                    )
+                }
+                GenericArg::Type(ty_arg) => {
+                    lower_type_arg(db, ty_arg.ty, scope, assumptions, lowering_cx)
+                }
+                GenericArg::Mode(_) => invalid_argument(index, InvalidCause::ModeArgNotShape),
+                // A call infers `_` itself, and nothing else takes it.
+                GenericArg::Infer => TyId::invalid(db, InvalidCause::InferArgOutsideCall),
+                GenericArg::Const(const_arg) => TyId::const_ty(
+                    db,
+                    lower_opt_const_body(db, const_arg.value, scope, assumptions, lowering_cx),
+                ),
 
-            // A trait path lowers its bindings itself.
-            GenericArg::AssocType(_) => {
-                invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
+                // A trait path lowers its bindings itself.
+                GenericArg::AssocType(_) => {
+                    invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
+                }
+                // Kind arguments are only valid on `Type<K>`, handled in path resolution.
+                GenericArg::Kind(_) => invalid_argument(index, InvalidCause::KindArgOutsideType),
             }
-            // Kind arguments are only valid on `Type<K>`, handled in path resolution.
-            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::KindArgOutsideType),
         })
         .collect()
 }
@@ -2507,6 +2704,7 @@ pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kin
 #[cfg(test)]
 mod trait_family_repr_tests {
     use super::*;
+    use crate::analysis::name_resolution::resolve_valid_trait_path;
     use crate::{
         hir_def::{
             AssocTypeGenericArg, PathKind, TraitRefId, TypeGenericArg, TypeId, TypeKind,

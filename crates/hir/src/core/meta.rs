@@ -1,6 +1,7 @@
 //! Compile-time reflection handles, quotation syntax classification, and
 //! hygienic code-fragment values (`core::meta::*` and `core::reflect::*`).
 
+use crate::analysis::probe::Support;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -260,6 +261,22 @@ pub struct FieldHandle<'db> {
     pub index: usize,
     pub name: Option<String>,
     pub ty: TyId<'db>,
+}
+
+/// Owning declaration of a reflected [`AttrHandle`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum AttrOwner<'db> {
+    Type(TyId<'db>),
+    Field(FieldHandle<'db>),
+    Variant(VariantHandle<'db>),
+}
+
+/// Compile-time handle for a reflected normal attribute (`core::reflect::Attr`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct AttrHandle<'db> {
+    pub owner: AttrOwner<'db>,
+    /// 0-based index among `Attr::Normal` entries on `owner`.
+    pub index: usize,
 }
 
 /// Checked Fe identifier spelling (`core::meta::Ident`).
@@ -808,6 +825,7 @@ pub fn sem_const_open_scopes<'db>(db: &'db dyn HirAnalysisDb, val: SemConstId<'d
 pub enum MetaValue<'db> {
     Field(FieldHandle<'db>),
     Variant(VariantHandle<'db>),
+    Attr(AttrHandle<'db>),
     Ident(IdentHandle),
     Code(ItemCode<'db>),
 }
@@ -816,28 +834,48 @@ impl<'db> MetaValue<'db> {
     pub fn has_unclosed_scopes(&self) -> bool {
         match self {
             Self::Code(code) => code.has_unclosed_scopes(),
-            Self::Field(_) | Self::Variant(_) | Self::Ident(_) => false,
+            Self::Field(_) | Self::Variant(_) | Self::Attr(_) | Self::Ident(_) => false,
         }
     }
 
     pub fn semantic_eq(&self, db: &'db dyn HirAnalysisDb, other: &Self) -> bool {
         use crate::analysis::semantic::consts::const_identity_ty;
+        fn field_eq<'db>(
+            db: &'db dyn HirAnalysisDb,
+            a: &FieldHandle<'db>,
+            b: &FieldHandle<'db>,
+        ) -> bool {
+            a.index == b.index
+                && a.name == b.name
+                && const_identity_ty(db, a.ty) == const_identity_ty(db, b.ty)
+                && match (&a.owner, &b.owner) {
+                    (FieldOwner::Struct(ta), FieldOwner::Struct(tb))
+                    | (FieldOwner::Tuple(ta), FieldOwner::Tuple(tb)) => {
+                        const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
+                    }
+                    (FieldOwner::Variant(va), FieldOwner::Variant(vb)) => {
+                        va.index == vb.index
+                            && const_identity_ty(db, va.enum_ty)
+                                == const_identity_ty(db, vb.enum_ty)
+                    }
+                    _ => false,
+                }
+        }
         match (self, other) {
             (Self::Ident(a), Self::Ident(b)) => a.text == b.text,
             (Self::Variant(a), Self::Variant(b)) => {
                 a.index == b.index
                     && const_identity_ty(db, a.enum_ty) == const_identity_ty(db, b.enum_ty)
             }
-            (Self::Field(a), Self::Field(b)) => {
+            (Self::Field(a), Self::Field(b)) => field_eq(db, a, b),
+            (Self::Attr(a), Self::Attr(b)) => {
                 a.index == b.index
-                    && a.name == b.name
-                    && const_identity_ty(db, a.ty) == const_identity_ty(db, b.ty)
                     && match (&a.owner, &b.owner) {
-                        (FieldOwner::Struct(ta), FieldOwner::Struct(tb))
-                        | (FieldOwner::Tuple(ta), FieldOwner::Tuple(tb)) => {
+                        (AttrOwner::Type(ta), AttrOwner::Type(tb)) => {
                             const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
                         }
-                        (FieldOwner::Variant(va), FieldOwner::Variant(vb)) => {
+                        (AttrOwner::Field(fa), AttrOwner::Field(fb)) => field_eq(db, fa, fb),
+                        (AttrOwner::Variant(va), AttrOwner::Variant(vb)) => {
                             va.index == vb.index
                                 && const_identity_ty(db, va.enum_ty)
                                     == const_identity_ty(db, vb.enum_ty)
@@ -1643,6 +1681,7 @@ fn freeze_hole_value<'db>(
             MetaValue::Variant(_) => {
                 Err("cannot splice `Variant` handle directly into `quote`".into())
             }
+            MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`".into()),
         },
         SemConstValue::Type(ty) => {
             charge_type_tree(db, *ty, &mut state.remaining_types)?;
@@ -2072,6 +2111,7 @@ fn freeze_field_ref<'db>(
 /// `impl ... with (Provider)` request.
 pub struct ResolvedDeriveProvider<'db> {
     pub derive_trait: crate::hir_def::Trait<'db>,
+    request_support: Support<'db>,
     pub provider_impl: crate::hir_def::ImplTrait<'db>,
     pub provider_args: Vec<TyId<'db>>,
     pub trait_args: Vec<TyId<'db>>,
@@ -2087,6 +2127,46 @@ pub struct ResolvedDeriveProvider<'db> {
 pub struct EvaluatedHook {
     pub code: common::generation::FrozenCode,
     pub reflected_ingots: Vec<url::Url>,
+    pub impl_ingots: Vec<url::Url>,
+}
+
+/// Structured diagnostic returned when a `Derive` or `Generate` hook fails.
+#[derive(Clone, Debug)]
+pub struct HookEvalDiag<'db> {
+    pub pending: bool,
+    pub message: String,
+    pub primary_site: Option<crate::span::DynLazySpan<'db>>,
+    pub call_site: Option<crate::span::DynLazySpan<'db>>,
+}
+
+impl HookEvalDiag<'_> {
+    fn pending_dependency() -> Self {
+        Self {
+            pending: true,
+            message:
+                "generation request depends on an unsettled derive interface or pending module"
+                    .into(),
+            primary_site: None,
+            call_site: None,
+        }
+    }
+}
+
+impl From<&str> for HookEvalDiag<'_> {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<String> for HookEvalDiag<'_> {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            pending: false,
+            primary_site: None,
+            call_site: None,
+        }
+    }
 }
 
 /// Hook protocols guarantee reflection. Every additional grant must come
@@ -2171,7 +2251,7 @@ fn finish_evaluated_hook<'db>(
     expected_kind: CodeKind,
     header_params: &[TyId<'db>],
     protocol_label: &str,
-) -> Result<EvaluatedHook, String> {
+) -> Result<EvaluatedHook, HookEvalDiag<'db>> {
     let mut reflected_ingots: Vec<url::Url> = report
         .evidence
         .reflected_ingots
@@ -2180,6 +2260,14 @@ fn finish_evaluated_hook<'db>(
         .collect();
     reflected_ingots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     reflected_ingots.dedup();
+    let mut impl_ingots: Vec<url::Url> = report
+        .evidence
+        .impl_ingots
+        .into_iter()
+        .map(|ingot| ingot.base(db).clone())
+        .collect();
+    impl_ingots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    impl_ingots.dedup();
     match report.outcome {
         crate::analysis::semantic::ctfe::EvalOutcome::Ready(val) => match val.value(db) {
             SemConstValue::Meta {
@@ -2190,38 +2278,39 @@ fn finish_evaluated_hook<'db>(
                     return Err(format!(
                         "`{protocol_label}` returned `Code<{:?}>`, expected `Code<{expected_kind:?}>`",
                         code.kind()
-                    ));
+                    )
+                    .into());
                 }
-                let code = freeze_item_code(db, code, header_params)?;
+                let code = freeze_item_code(db, code, header_params).map_err(HookEvalDiag::from)?;
                 Ok(EvaluatedHook {
                     code,
                     reflected_ingots,
+                    impl_ingots,
                 })
             }
-            _ => Err(format!(
-                "`{protocol_label}` did not evaluate to a `core::meta::Code` value"
-            )),
+            _ => Err(
+                format!("`{protocol_label}` did not evaluate to a `core::meta::Code` value").into(),
+            ),
         },
         crate::analysis::semantic::ctfe::EvalOutcome::Blocked(_) => {
-            Err(format!("`{protocol_label}` evaluation is blocked"))
+            Err(format!("`{protocol_label}` evaluation is blocked").into())
         }
-        crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => Err(format!(
-            "`{protocol_label}` evaluation failed: {}",
-            format_eval_failure(&failure)
-        )),
+        crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => {
+            Err(format_eval_failure_diag(db, &failure, protocol_label))
+        }
     }
 }
 
 impl<'db> ResolvedDeriveProvider<'db> {
     /// Evaluates a derive hook (`"requires"`, `"interface"`, or `"derive"`) under
     /// `EvalProfile::Reflect` with cross-package subject visibility delegation,
-    /// returning the frozen [`common::generation::FrozenCode`] and reflected ingots.
+    /// returning the frozen [`common::generation::FrozenCode`] and evidence.
     pub fn eval_hook(
         &self,
         db: &'db dyn HirAnalysisDb,
         hook_name: &str,
         expected_kind: CodeKind,
-    ) -> Result<EvaluatedHook, String> {
+    ) -> Result<EvaluatedHook, HookEvalDiag<'db>> {
         // Only evaluate hooks overridden by the provider impl; the default
         // methods on `core::derive::Derive` all return `empty<K>()`.
         let Some(hook_fn) = self
@@ -2234,6 +2323,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
                     kind: expected_kind.to_frozen(),
                 },
                 reflected_ingots: Vec::new(),
+                impl_ingots: Vec::new(),
             });
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
@@ -2243,7 +2333,8 @@ impl<'db> ResolvedDeriveProvider<'db> {
             owner,
         )?;
         let label = format!("Derive::{hook_name}");
-        let (args, grants) = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
+        let (args, grants) = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)
+            .map_err(HookEvalDiag::from)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_derive_hook(
             db,
@@ -2252,6 +2343,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
             grants,
             self.subject_ty,
             self.request_scope,
+            &self.request_support,
         );
         finish_evaluated_hook(db, report, expected_kind, &self.header_params, &label)
     }
@@ -2261,6 +2353,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
 /// `[pub] mod name with (Provider)` request.
 pub struct ResolvedModuleProvider<'db> {
     pub generate_trait: crate::hir_def::Trait<'db>,
+    request_support: Support<'db>,
     pub provider_impl: crate::hir_def::ImplTrait<'db>,
     pub provider_args: Vec<TyId<'db>>,
     pub request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
@@ -2270,13 +2363,18 @@ pub struct ResolvedModuleProvider<'db> {
 impl<'db> ResolvedModuleProvider<'db> {
     /// Evaluates `Generate::generate()` under `EvalProfile::Reflect` and
     /// freezes the resulting `Code<Item>` alongside its reflection evidence.
-    pub fn eval_generate(&self, db: &'db dyn HirAnalysisDb) -> Result<EvaluatedHook, String> {
+    pub fn eval_generate(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<EvaluatedHook, HookEvalDiag<'db>> {
         let Some(hook_fn) = self.provider_impl.methods(db).find(|f| {
             f.name(db)
                 .to_opt()
                 .is_some_and(|n| n.data(db) == "generate")
         }) else {
-            return Err("`Generate` provider is missing `fn generate()`".into());
+            return Err("`Generate` provider is missing `fn generate()`"
+                .to_string()
+                .into());
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
         crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
@@ -2285,20 +2383,25 @@ impl<'db> ResolvedModuleProvider<'db> {
             owner,
         )?;
         let (args, grants) =
-            collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")?;
+            collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")
+                .map_err(HookEvalDiag::from)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_generate_hook(
             db,
             owner,
             subst,
             grants,
-            self.target_ingot,
+            self.request_scope,
+            &self.request_support,
         );
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
 }
 
-fn format_ctfe_error(err: &crate::analysis::semantic::ctfe::CtfeError<'_>) -> String {
+fn format_ctfe_error<'db>(
+    db: &'db dyn HirAnalysisDb,
+    err: &crate::analysis::semantic::ctfe::CtfeError<'db>,
+) -> String {
     use crate::analysis::semantic::ctfe::CtfeError;
     let mut current = err;
     while let CtfeError::CalleeError { source, .. } = current {
@@ -2312,8 +2415,11 @@ fn format_ctfe_error(err: &crate::analysis::semantic::ctfe::CtfeError<'_>) -> St
             format!("assertion failed: {msg}")
         }
         CtfeError::AssertionFailed { message: None, .. } => "assertion failed".to_string(),
-        CtfeError::Aborted { .. } => "evaluation aborted".to_string(),
+        CtfeError::Aborted { abort, .. } => abort.reason(db),
         CtfeError::InvalidOperation { message, .. } => message.clone(),
+        CtfeError::UserFail { message, .. } | CtfeError::PendingDependency { message, .. } => {
+            message.clone()
+        }
         CtfeError::InvalidBorrow { .. } => "invalid borrow during const evaluation".to_string(),
         CtfeError::InvalidProviderUse { .. } => {
             "invalid effect provider use during const evaluation".to_string()
@@ -2341,10 +2447,46 @@ fn format_ctfe_error(err: &crate::analysis::semantic::ctfe::CtfeError<'_>) -> St
     }
 }
 
-fn format_eval_failure(failure: &crate::analysis::semantic::ctfe::EvalFailure<'_>) -> String {
+fn format_eval_failure_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    failure: &crate::analysis::semantic::ctfe::EvalFailure<'db>,
+    protocol_label: &str,
+) -> HookEvalDiag<'db> {
+    use crate::analysis::semantic::ctfe::{CtfeError, EvalFailure};
     match failure {
-        crate::analysis::semantic::ctfe::EvalFailure::Ctfe(err) => format_ctfe_error(err),
-        crate::analysis::semantic::ctfe::EvalFailure::Invariant { message, .. } => message.clone(),
+        EvalFailure::Ctfe(err) => {
+            let mut current = err;
+            while let CtfeError::CalleeError { source, .. } = current {
+                current = source;
+            }
+            if let CtfeError::PendingDependency { message, .. } = current {
+                return HookEvalDiag {
+                    pending: true,
+                    ..HookEvalDiag::from(message.clone())
+                };
+            }
+            if let CtfeError::UserFail {
+                site,
+                message,
+                call_site,
+                ..
+            } = current
+            {
+                return HookEvalDiag {
+                    pending: false,
+                    message: message.clone(),
+                    primary_site: site.clone(),
+                    call_site: call_site.clone(),
+                };
+            }
+            HookEvalDiag::from(format!(
+                "`{protocol_label}` evaluation failed: {}",
+                format_ctfe_error(db, err)
+            ))
+        }
+        EvalFailure::Invariant { message, .. } => {
+            HookEvalDiag::from(format!("`{protocol_label}` evaluation failed: {message}"))
+        }
     }
 }
 
@@ -2401,8 +2543,24 @@ fn checked_provider_ty<'db>(
     scope: ScopeId<'db>,
     span: crate::span::types::LazyTySpan<'db>,
     assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
-) -> Result<TyId<'db>, String> {
-    use crate::analysis::ty::{const_ty::ConstBodyLowering, ty_error, ty_lower::lower_hir_ty};
+) -> Result<(TyId<'db>, Support<'db>), HookEvalDiag<'db>> {
+    use crate::analysis::ty::{
+        const_ty::ConstBodyLowering, ty_error, ty_lower::lower_const_body_type,
+    };
+    let (lowered, support) = lower_const_body_type(db, ty, scope, assumptions).clone();
+    if lowered.has_pending(db) {
+        let mut diag = HookEvalDiag::pending_dependency();
+        if let Some(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(_, Some(m))) =
+            lowered.invalid_cause(db)
+            && let Some(name) = m.name(db).to_opt()
+        {
+            diag.message = format!(
+                "provider depends on pending generated module `{}`",
+                name.data(db)
+            );
+        }
+        return Err(diag);
+    }
     let errors =
         ty_error::check_written_ty(db, scope, ty, span, assumptions, ConstBodyLowering::Eager);
     if ty_error::has_non_visibility_written_ty_error(&errors) {
@@ -2411,7 +2569,7 @@ fn checked_provider_ty<'db>(
     if !errors.is_empty() {
         return Err("generation provider type is not visible from this scope".into());
     }
-    Ok(lower_hir_ty(db, ty, scope, assumptions))
+    Ok((lowered, support))
 }
 
 /// Resolves the `core::derive::Derive<trait Tr>` provider for an authored
@@ -2419,12 +2577,13 @@ fn checked_provider_ty<'db>(
 pub fn resolve_derive_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: crate::hir_def::ImplTrait<'db>,
-) -> Result<ResolvedDeriveProvider<'db>, String> {
+) -> Result<ResolvedDeriveProvider<'db>, HookEvalDiag<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
-        trait_lower::lower_trait_ref,
+        trait_lower::lower_trait_ref_with_minter,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
         ty_def::{FamilyCon, TyBase, TyData, TyId},
+        ty_lower::{lower_const_body_type, with_const_body_support},
     };
 
     let Some(provider_hir_ty) = impl_trait.derive_provider(db) else {
@@ -2439,7 +2598,12 @@ pub fn resolve_derive_provider<'db>(
         *crate::analysis::ty::trait_resolution::constraint::collect_constraints(db, param_owner)
             .skip_binder();
 
-    let provider_ty = checked_provider_ty(
+    if crate::analysis::ty::trait_resolution::constraint::decl_bounds_pending(db, param_owner)
+        .is_some()
+    {
+        return Err(HookEvalDiag::pending_dependency());
+    }
+    let (provider_ty, mut request_support) = checked_provider_ty(
         db,
         provider_hir_ty,
         scope,
@@ -2449,15 +2613,39 @@ pub fn resolve_derive_provider<'db>(
     if provider_ty.has_invalid(db) {
         return Err("could not resolve derive provider type".into());
     }
-    let subject_ty = impl_trait.ty(db);
+    let subject = impl_trait
+        .type_ref(db)
+        .to_opt()
+        .ok_or("missing derived impl target type")?;
+    let (subject_ty, support) = lower_const_body_type(db, subject, scope, assumptions).clone();
+    let subject_ty =
+        crate::core::semantic::normalize_impl_self_ty(db, subject_ty, scope, assumptions);
+    request_support.append(support);
+    if subject_ty.has_pending(db) {
+        return Err(HookEvalDiag::pending_dependency());
+    }
     if subject_ty.has_invalid(db) {
         return Err("could not resolve derived `impl` target type".into());
     }
     let Some(hir_trait_ref) = impl_trait.hir_trait_ref(db).to_opt() else {
         return Err("derived `impl` is missing a trait reference".into());
     };
-    let trait_inst = lower_trait_ref(db, subject_ty, hir_trait_ref, scope, assumptions, None)
-        .map_err(|_| "could not resolve derived `impl` trait reference".to_string())?;
+    let (trait_inst, support) = with_const_body_support(db, scope, assumptions, |cx| {
+        lower_trait_ref_with_minter(db, subject_ty, hir_trait_ref, scope, assumptions, None, cx)
+    });
+    request_support.append(support);
+    let trait_inst = trait_inst.map_err(|err| {
+        if err.is_pending() {
+            HookEvalDiag::pending_dependency()
+        } else {
+            "could not resolve derived `impl` trait reference".into()
+        }
+    })?;
+    if crate::analysis::ty::visitor::collect_flags(db, trait_inst)
+        .contains(crate::analysis::ty::ty_def::TyFlags::HAS_PENDING)
+    {
+        return Err(HookEvalDiag::pending_dependency());
+    }
     let target_trait = trait_inst.def(db);
     let extra_args = &trait_inst.args(db)[1..];
     let family_head = TyId::new(
@@ -2491,6 +2679,7 @@ pub fn resolve_derive_provider<'db>(
             let trait_args = vec![provider_ty, family_ty];
             Ok(ResolvedDeriveProvider {
                 derive_trait,
+                request_support,
                 provider_impl,
                 provider_args,
                 trait_args,
@@ -2508,7 +2697,12 @@ pub fn resolve_derive_provider<'db>(
                 .to_opt()
                 .map(|n| n.data(db).as_str())
                 .unwrap_or("<trait>")
-        )),
+        )
+        .into()),
+        GoalSatisfiability::PendingDependency(reason) => Err(HookEvalDiag {
+            message: reason.message().into(),
+            ..HookEvalDiag::pending_dependency()
+        }),
         GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
             "`{}` does not implement `core::derive::Derive` for trait `{}`",
             provider_ty.pretty_print(db),
@@ -2517,7 +2711,8 @@ pub fn resolve_derive_provider<'db>(
                 .to_opt()
                 .map(|n| n.data(db).as_str())
                 .unwrap_or("<trait>")
-        )),
+        )
+        .into()),
     }
 }
 
@@ -2551,7 +2746,7 @@ pub fn find_core_generate_trait<'db>(
 pub fn resolve_module_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_: crate::hir_def::Mod<'db>,
-) -> Result<ResolvedModuleProvider<'db>, String> {
+) -> Result<ResolvedModuleProvider<'db>, HookEvalDiag<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_resolution::{
@@ -2564,7 +2759,7 @@ pub fn resolve_module_provider<'db>(
     };
     let parent_scope = mod_.scope().parent(db).unwrap_or_else(|| mod_.scope());
     let assumptions = PredicateListId::empty_list(db);
-    let provider_ty = checked_provider_ty(
+    let (provider_ty, request_support) = checked_provider_ty(
         db,
         provider_hir_ty,
         parent_scope,
@@ -2592,6 +2787,7 @@ pub fn resolve_module_provider<'db>(
             let provider_args = instantiate_provider_args(db, implementor, goal);
             Ok(ResolvedModuleProvider {
                 generate_trait,
+                request_support,
                 provider_impl,
                 provider_args,
                 request_scope: parent_scope,
@@ -2601,11 +2797,17 @@ pub fn resolve_module_provider<'db>(
         GoalSatisfiability::NeedsConfirmation { .. } => Err(format!(
             "ambiguous `Generate` provider `{}`",
             provider_ty.pretty_print(db),
-        )),
+        )
+        .into()),
+        GoalSatisfiability::PendingDependency(reason) => Err(HookEvalDiag {
+            message: reason.message().into(),
+            ..HookEvalDiag::pending_dependency()
+        }),
         GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
             "`{}` does not implement `core::meta::Generate`",
             provider_ty.pretty_print(db),
-        )),
+        )
+        .into()),
     }
 }
 

@@ -468,9 +468,9 @@ impl<'db> RequirementFailure<'db> {
 }
 
 /// Whether a use's const requirement holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub(super) enum Discharge<'db> {
-    Holds,
+    Holds(Vec<crate::hir_def::ImplTrait<'db>>),
     Fails(RequirementFailure<'db>),
 }
 
@@ -1766,10 +1766,8 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
     enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
     args: &[TyId<'db>],
-    scope: ScopeId<'db>,
-    premise_scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
+    out: &mut crate::analysis::probe::Support<'db>,
+) -> Option<(TyId<'db>, Vec<TyId<'db>>, PredicateListId<'db>)> {
     if args.len() > alias.param_set.explicit_param_count(db) {
         return None;
     }
@@ -1779,10 +1777,36 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let mut ty = alias.alias_to(db).instantiate_identity();
     let mut forms = alias.formed_types(db).to_vec();
     let mut bounds = collect_constraints(db, owner).instantiate_identity();
+    let mut support = alias
+        .alias
+        .type_ref(db)
+        .to_opt()
+        .map(|hir| {
+            crate::analysis::ty::ty_lower::lower_const_body_type(
+                db,
+                hir,
+                alias.alias.scope(),
+                bounds,
+            )
+            .1
+            .clone()
+        })
+        .unwrap_or_default();
+    support.append(
+        crate::analysis::ty::trait_resolution::constraint::written_declaration_support(
+            db, owner, bounds,
+        )
+        .clone(),
+    );
     // Like the RHS, erased default operands must see the enclosing
     // substitution before the alias arguments are inserted.
     use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
     for index in args.len()..alias.param_set.explicit_param_count(db) {
+        support.append(crate::analysis::ty::generic_defaults::default_support(
+            db,
+            owner,
+            crate::analysis::ty::ty_lower::SourceParamIndex(index),
+        ));
         if let Some(GenericDefault::Type { formed_types, .. }) =
             generic_default(db, owner, index).as_ref().ok()?
         {
@@ -1793,6 +1817,7 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let application = if let Some(enclosing) = enclosing {
         // These templates still contain the alias's own parameters. The
         // enclosing substitution must never see the caller's operands.
+        support = substitute_complete(db, support, enclosing).ok()?;
         ty = substitute_complete(db, ty, enclosing).ok()?;
         forms = substitute_complete(db, forms, enclosing).ok()?;
         bounds = substitute_complete(db, bounds, enclosing).ok()?;
@@ -1806,21 +1831,12 @@ pub(crate) fn instantiate_constructed_alias<'db>(
         .ok()?;
     let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
     let ty = substitute_complete(db, ty, &subst).ok()?;
-    let forms = substitute_complete(db, forms, &subst).ok()?;
+    let mut forms = substitute_complete(db, forms, &subst).ok()?;
     let bounds = substitute_complete(db, bounds, &subst).ok()?;
-    let args = subst.values();
-    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    (check_goals_wf(db, cx, bounds.list(db)).is_wf()
-        // A computed default can itself fault even if the RHS erases it
-        // and none of its nested forms have requirements.
-        && args.iter().all(|&arg| {
-            use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
-            let arg = normalize_ty(db, arg, scope, assumptions);
-            first_invalid_ty_cause(db, arg).is_none()
-                && demanded_ground_const_cause(db, arg).is_none()
-                && constructed_type_is_valid(db, arg, scope, premise_scope, assumptions)
-        }))
-    .then_some((ty, forms))
+    // Computed defaults must be checked even when the RHS erases them.
+    forms.extend_from_slice(subst.values());
+    out.append(substitute_complete(db, support, &subst).ok()?);
+    Some((ty, forms, bounds))
 }
 
 pub(crate) fn constructed_type_is_valid<'db>(
@@ -1829,10 +1845,20 @@ pub(crate) fn constructed_type_is_valid<'db>(
     scope: ScopeId<'db>,
     premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    evidence: &mut crate::analysis::ty::trait_resolution::WfEvidence<'db>,
 ) -> bool {
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    check_ty_wf(db, solve_cx, ty).is_wf()
-        && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
+    crate::analysis::ty::trait_resolution::check_ty_wf_inner(db, solve_cx, ty, Some(evidence))
+        .is_wf()
+        && check_type_requirements_inner(
+            db,
+            ty,
+            premise_scope,
+            &FxHashSet::default(),
+            &mut FxHashSet::default(),
+            &mut evidence.witnesses,
+        )
+        .is_none()
 }
 
 /// Returns the first unmet requirement in `ty`. Failures of the
@@ -1844,7 +1870,14 @@ fn check_type_requirements<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
-    check_type_requirements_inner(db, ty, scope, reported, &mut FxHashSet::default())
+    check_type_requirements_inner(
+        db,
+        ty,
+        scope,
+        reported,
+        &mut FxHashSet::default(),
+        &mut Vec::new(),
+    )
 }
 
 fn check_type_requirements_inner<'db>(
@@ -1853,13 +1886,16 @@ fn check_type_requirements_inner<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
     seen: &mut FxHashSet<TyId<'db>>,
+    witnesses: &mut Vec<crate::hir_def::ImplTrait<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
     if !seen.insert(ty) {
         return None;
     }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements_inner(db, arg, scope, reported, seen) {
+        if let Some(failure) =
+            check_type_requirements_inner(db, arg, scope, reported, seen, witnesses)
+        {
             return Some(failure);
         }
     }
@@ -1902,7 +1938,10 @@ fn check_type_requirements_inner<'db>(
         .filter(|&&predicate| checked_at_uses(db, predicate))
         .find_map(|&predicate| {
             match discharge_requirement(db, declaration, predicate, args.to_vec(), caller) {
-                Discharge::Holds => None,
+                Discharge::Holds(selected) => {
+                    witnesses.extend(selected);
+                    None
+                }
                 Discharge::Fails(failure) => Some(TypeRequirementFailure {
                     ty,
                     predicate,
@@ -1912,7 +1951,7 @@ fn check_type_requirements_inner<'db>(
         })
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=requirement_cycle_initial)]
+#[salsa::tracked(returns(clone), cycle_initial=requirement_cycle_initial)]
 fn discharge_requirement<'db>(
     db: &'db dyn HirAnalysisDb,
     declaration: WhereClauseOwner<'db>,
@@ -1966,7 +2005,7 @@ fn discharge_requirement<'db>(
             );
             let subst = GenericSubst::for_body_owner(db, owner, use_args);
             match condition_outcome_in(db, owner, subst, impl_env) {
-                ConditionOutcome::True => return Discharge::Holds,
+                ConditionOutcome::True(selected) => return Discharge::Holds(selected),
                 ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
                 // A body that fails its analysis fails whatever the arguments.
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
@@ -1986,7 +2025,7 @@ fn discharge_requirement<'db>(
                 && a == b
                 && matches!(a, SizePath::Param(_))
             {
-                return Discharge::Holds;
+                return Discharge::Holds(Vec::new());
             }
             if let Some(caller) = caller {
                 let Ok(premises) = caller_premises(db, caller) else {
@@ -2003,7 +2042,7 @@ fn discharge_requirement<'db>(
                         return not_instantiable;
                     };
                     if premise_key.as_ref() == Some(key) {
-                        return Discharge::Holds;
+                        return Discharge::Holds(Vec::new());
                     }
                     if size_goal.is_some()
                         && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
@@ -2015,7 +2054,7 @@ fn discharge_requirement<'db>(
                 if let Some((a, b)) = size_goal
                     && sizes_connected(&edges, a, b)
                 {
-                    return Discharge::Holds;
+                    return Discharge::Holds(Vec::new());
                 }
             }
         }
@@ -2027,7 +2066,7 @@ fn discharge_requirement<'db>(
     }
     let owner = BodyOwner::const_predicate(db, predicate);
     match condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args)) {
-        ConditionOutcome::True => Discharge::Holds,
+        ConditionOutcome::True(selected) => Discharge::Holds(selected),
         ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
         ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
             Discharge::Fails(RequirementFailure::NotEstablished)
@@ -3152,18 +3191,11 @@ fn recursive_call_preserves_swapped_alias_operand() {
     let alias = lower_type_alias(&db, module.all_type_aliases(&db)[0]);
     let swapped = CompleteSubst::for_owner(&db, func.into(), vec![u, t]).unwrap();
     // In the recursive call, the callee's T has already evaluated to U.
-    let actual = instantiate_constructed_alias(
-        &db,
-        alias,
-        Some(&swapped),
-        &[u],
-        func.scope(),
-        func.scope(),
-        PredicateListId::empty_list(&db),
-    );
+    let actual =
+        instantiate_constructed_alias(&db, alias, Some(&swapped), &[u], &mut Default::default());
     let default = TyId::tuple_with_elems(&db, &[t, u]);
     assert_eq!(
-        actual.map(|(ty, _)| ty),
+        actual.map(|(ty, ..)| ty),
         Some(TyId::tuple_with_elems(&db, &[u, u, default]))
     );
 }

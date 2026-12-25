@@ -36,6 +36,7 @@ pub(super) enum ResolvedPathInBody<'db> {
     Reso(PathRes<'db>),
     Binding(LocalBinding<'db>),
     NewBinding(IdentId<'db>),
+    PendingDependency(crate::hir_def::Mod<'db>),
     Diag(FuncBodyDiag<'db>),
     Invalid,
 }

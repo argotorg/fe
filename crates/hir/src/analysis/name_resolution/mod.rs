@@ -50,6 +50,14 @@ pub fn resolve_query<'db>(
     name_resolver.resolve_query(query)
 }
 
+pub(crate) fn walk_open<'db>(
+    db: &'db dyn HirAnalysisDb,
+    query: EarlyNameQueryId<'db>,
+    cx: &mut crate::core::meta_pending::CheckCx<'db>,
+) -> Result<NameResBucket<'db>, crate::hir_def::Mod<'db>> {
+    name_resolver::NameResolver::new(db, &DefaultImporter).walk(query, Some(cx))
+}
+
 /// Performs import resolution analysis. This pass only checks correctness of
 /// the imports and doesn't emit other name resolutions errors.
 pub struct ImportAnalysisPass {}
@@ -110,4 +118,18 @@ pub enum ExpectedPathKind {
     Record,
     /// NameDomain::VALUE | NameDomain::TYPE
     Pat,
+}
+
+pub(crate) use visibility_checker::is_use_visible;
+
+pub(crate) fn glob_resolutions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    target: crate::hir_def::scope_graph::ScopeId<'db>,
+    from: crate::hir_def::scope_graph::ScopeId<'db>,
+    name: crate::hir_def::IdentId<'db>,
+) -> Vec<NameRes<'db>> {
+    name_resolver::NameResolver::new(db, &DefaultImporter)
+        .collect_all_resolutions_for_glob(target, from)
+        .remove(&name)
+        .unwrap_or_default()
 }

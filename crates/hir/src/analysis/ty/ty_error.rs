@@ -1987,6 +1987,21 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
         .into(),
 
+        InvalidCause::ConstEvalUserFail {
+            call_site,
+            body,
+            expr,
+            site,
+            message,
+        } => TyLowerDiag::ConstEvalUserFail {
+            span: call_site
+                .map(|span| *span)
+                .unwrap_or_else(|| expr.span(body).into()),
+            site,
+            message,
+        }
+        .into(),
+
         InvalidCause::ConstEvalInvalidBorrow { body, expr } => {
             TyLowerDiag::ConstEvalInvalidBorrow(expr.span(body).into()).into()
         }
@@ -2049,6 +2064,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             TyLowerDiag::ConstEvalBodyCheck(diagnostic).into()
         }
 
+        InvalidCause::PendingDependency(..) => return None,
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),

@@ -144,6 +144,47 @@ impl<'db> SemanticInstanceKey<'db> {
         )
     }
 
+    pub(crate) fn signature_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        signature: PredicateListId<'db>,
+    ) -> EvidenceList<'db> {
+        instance_evidence(
+            db,
+            signature,
+            self.evidence(db),
+            TraitSolveCx::new(db, self.impl_env(db).normalization_scope(db)),
+        )
+    }
+
+    pub(crate) fn call_proof(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        dispatch: Option<crate::analysis::ty::evidence::DispatchProof<'db>>,
+    ) -> crate::analysis::ty::trait_resolution::ProofEvidence<'db> {
+        use crate::analysis::ty::trait_resolution::ProofEvidence;
+
+        let mut proof = ProofEvidence::default();
+        // Closed bounds are proved at instantiation, even when the
+        // callee never dispatches a method through the bound.
+        let goals = self.typed_body(db).signature();
+        let evidence = self.signature_evidence(db, goals);
+        evidence.record(db, goals, &mut proof);
+        if let Some(dispatch) = dispatch {
+            dispatch.record(db, &mut proof);
+        } else if let BodyOwner::Func(func, _) = self.owner(db)
+            && let Some(crate::hir_def::ItemKind::Impl(item)) = func.scope().parent_item(db)
+        {
+            let support = crate::analysis::ty::const_ty::inherent_receiver_proof(
+                db,
+                item,
+                self.subst(db).generic_args(db),
+            );
+            proof.witnesses.extend(support.witnesses);
+        }
+        proof
+    }
+
     pub fn typed_body(self, db: &'db dyn HirAnalysisDb) -> &'db TypedBody<'db> {
         instantiated_typed_body(db, self)
     }
@@ -177,6 +218,7 @@ pub enum SemanticEffectEnvInstantiationError<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SemanticBodyAdmissionError<'db> {
+    PendingDependency(String),
     BlockedByUpstreamDiagnostics(Box<[crate::analysis::ty::ty_check::SmirLoweringIssue]>),
     IncompleteLoweringPlan(Box<[crate::analysis::ty::ty_check::SmirLoweringIssue]>),
     CallSiteFinalization(crate::analysis::semantic::SemanticDiagnosticId<'db>),
@@ -362,12 +404,7 @@ pub fn instantiated_typed_body<'db>(
         let (scope, assumptions) = (env.normalization_scope(db), env.assumptions(db));
         body = body.with_known_params(db, |shape| normalize_ty(db, shape, scope, assumptions));
     }
-    let evidence = instance_evidence(
-        db,
-        body.signature(),
-        key.evidence(db),
-        TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
-    );
+    let evidence = key.signature_evidence(db, body.signature());
     body.bind_evidence(db, evidence);
     // A body's row provider parameters are the providers its call binds.
     let owner = match key.owner(db) {
@@ -673,7 +710,10 @@ fn provisional_call_site<'db>(
         });
     let (callee, effect_pairs, provider_pairs, drops_receiver) = match callee {
         Some(plan) => (
-            Some(SemanticCalleeRef { key: plan.key }),
+            Some(SemanticCalleeRef {
+                key: plan.key,
+                dispatch: plan.dispatch,
+            }),
             plan.effect_pairs,
             plan.provider_pairs,
             plan.drops_receiver,
@@ -1117,6 +1157,7 @@ fn replan_call_site<'db>(
         site.provider_pairs = callee.provider_pairs.into_boxed_slice();
         site.drops_receiver = callee.drops_receiver;
         site.callee = Some(SemanticCalleeRef {
+            dispatch: callee.dispatch,
             key: callee.key.with_param_spaces(db, param_spaces),
         });
     } else {
@@ -1796,6 +1837,11 @@ impl<'db> SemanticInstance<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> Result<(), SemanticBodyAdmissionError<'db>> {
         let typed_body = self.key(db).typed_body(db);
+        if let Some(message) = typed_body.pending_dependency() {
+            return Err(SemanticBodyAdmissionError::PendingDependency(
+                message.to_owned(),
+            ));
+        }
         let causes = typed_body.smir_lowering_issues(db).into_boxed_slice();
         if causes.iter().copied().any(SmirLoweringIssue::is_incomplete) {
             return Err(SemanticBodyAdmissionError::IncompleteLoweringPlan(causes));

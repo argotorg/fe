@@ -34,7 +34,7 @@ pub struct EarlyNameQueryId<'db> {
     name: IdentId<'db>,
     /// The scope where the name is resolved.
     #[returns(copy)]
-    scope: ScopeId<'db>,
+    pub(crate) scope: ScopeId<'db>,
     #[returns(copy)]
     directive: QueryDirective,
 }
@@ -454,7 +454,7 @@ impl<'db> NameDerivation<'db> {
     /// scope, a definition shadows a named import, which shadows a glob
     /// import, and those shadow the names of lexical parents, external ingots
     /// and builtin types, in that order.
-    pub(super) fn cmp_precedence(&self, other: &Self) -> cmp::Ordering {
+    pub(crate) fn cmp_precedence(&self, other: &Self) -> cmp::Ordering {
         let rank = |derivation: &Self| match derivation {
             NameDerivation::Prim => 0,
             NameDerivation::External => 1,
@@ -481,6 +481,14 @@ impl<'db, 'a> NameResolver<'db, 'a> {
     }
 
     pub(crate) fn resolve_query(&mut self, query: EarlyNameQueryId<'db>) -> NameResBucket<'db> {
+        self.walk(query, None).expect("closed lookup cannot wait")
+    }
+
+    pub(super) fn walk(
+        &mut self,
+        query: EarlyNameQueryId<'db>,
+        mut open: Option<&mut crate::core::meta_pending::CheckCx<'db>>,
+    ) -> Result<NameResBucket<'db>, crate::hir_def::Mod<'db>> {
         let mut bucket = NameResBucket::default();
 
         // The shadowing rule is
@@ -548,6 +556,14 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             }
         }
 
+        if let Some(cx) = open.as_deref_mut() {
+            use crate::analysis::probe::Choice;
+            match cx.layer(self.db, scope, query.name(self.db), &bucket)? {
+                Choice::Absent => {}
+                Choice::Selected(()) | Choice::Ambiguous(()) => open = None,
+            }
+        }
+
         // 4. Look for the name in the lexical scope if it exists.
         if let Some(parent) = parent {
             let directive = query
@@ -557,13 +573,13 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             let query_for_parent =
                 EarlyNameQueryId::new(self.db, query.name(self.db), parent, directive);
 
-            let mut resolved = self.resolve_query(query_for_parent);
+            let mut resolved = self.walk(query_for_parent, open)?;
             resolved.set_lexed_derivation();
             bucket.merge(self.db, &resolved);
         }
 
         if !query.directive(self.db).allow_external {
-            return bucket;
+            return Ok(bucket);
         }
 
         // 5. Look for the name in the external ingots.
@@ -595,7 +611,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             bucket.push(self.db, &NameRes::new_prim(prim));
         }
 
-        bucket
+        Ok(bucket)
     }
 
     /// Collect all visible resolutions in the given `target` scope.

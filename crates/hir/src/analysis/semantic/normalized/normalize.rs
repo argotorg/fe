@@ -388,8 +388,8 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         });
         let root = NRootId::new(self.roots.len());
         self.roots.push(NRoot {
-            kind: param.map_or_else(
-                || NRootKind::LocalSlot {
+            kind: param.map_or(
+                NRootKind::LocalSlot {
                     binding: local_data.source,
                 },
                 |param| NRootKind::ParamPlace { param },
@@ -936,7 +936,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                     NExpr::ScalarCast { value, to }
                 }
             }
-            SExpr::ArrayRepeat { ty, value } => {
+            SExpr::ArrayRepeat { ty, value, .. } => {
                 let ty = self.instance.normalized_ty(self.db, *ty);
                 let element_ty = ty
                     .decompose_ty_app(self.db)

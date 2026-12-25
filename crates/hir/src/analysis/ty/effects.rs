@@ -2,7 +2,7 @@ use crate::hir_def::ModeMarker;
 use common::indexmap::IndexMap;
 
 use crate::analysis::HirAnalysisDb;
-use crate::analysis::name_resolution::{PathRes, resolve_path_with_minter};
+use crate::analysis::name_resolution::{PathRes, PathResError, resolve_path_with_minter};
 use crate::analysis::ty::const_ty::{
     ConstCanonEnv, ConstCanonMode, LoweringContext, canonicalize_trait_inst_for_mode,
     canonicalize_ty_for_mode,
@@ -149,6 +149,22 @@ pub(crate) fn resolve_effect_key<'db>(
         }
         key => key,
     }
+}
+
+/// Capture obligations from the written key before normalization erases aliases.
+pub(crate) fn resolve_effect_path_with_support<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    cx: LoweringContext<'db>,
+) -> (
+    Result<PathRes<'db>, PathResError<'db>>,
+    crate::analysis::probe::Support<'db>,
+) {
+    super::ty_lower::with_lowering_support(db, scope, assumptions, cx, |cx| {
+        resolve_path_with_minter(db, path, scope, assumptions, false, cx)
+    })
 }
 
 pub(crate) fn resolve_effect_path<'db>(

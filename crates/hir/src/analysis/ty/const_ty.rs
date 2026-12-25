@@ -1,3 +1,4 @@
+use crate::analysis::probe::{Choice, Probe, Stop, Witnessed};
 use std::cell::OnceCell;
 
 use num_bigint::{BigInt, BigUint, Sign};
@@ -20,10 +21,10 @@ use super::{
     normalize::{normalize_ty, normalize_with_trait_evidence},
     subst::substitute_complete,
     trait_def::{
-        ResolvedImplInstance, TraitInstId, resolve_trait_impl_instance,
+        ResolvedImplInstance, TraitInstId, resolve_trait_impl_instance_query,
         selected_assoc_const_body_template,
     },
-    trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
+    trait_resolution::{TraitSolveCx, constraint::collect_constraints},
     ty_check::{BodyOwner, infer_body},
     ty_def::{InvalidCause, TyId, TyParam, TyVar, int_literal_fits_prim},
     ty_error::first_invalid_ty_cause,
@@ -43,9 +44,11 @@ use crate::analysis::{
         EvalOutcome, GenericSubst, ImplEnv, PrimitiveFault, SConst, SemConstId, SemConstScalar,
         SemConstValue, SemOrigin, SemanticDiagnosticSpan, SemanticInstanceKey, UnaryOp,
         VariantIndex, VerifiedConstValueId, const_computation_for_instance,
-        describe_const_computation, enum_const, eval_body_owner_const, execute_source_int_binary,
-        execute_source_int_unary, force_const_description, force_const_term_value, int_const,
-        int_ty_shape, normalize_int_to_shape, sem_const_from_ty,
+        describe_const_computation_with_selections, enum_const, eval_body_owner_const,
+        execute_source_int_binary, execute_source_int_unary,
+        force_const_description_with_selections, force_const_term_value,
+        force_const_term_value_with_steps, int_const, int_ty_shape, normalize_int_to_shape,
+        sem_const_from_ty,
     },
     ty::trait_resolution::PredicateListId,
     ty::ty_def::{ArgumentFailure, ArgumentFailureOrigin, Kind, TyBase, TyData, TyVarSort},
@@ -131,6 +134,7 @@ pub(crate) struct LoweringContext<'db> {
     /// segments still resolve with their own arguments and defaults.
     pub(crate) constructor_head: Option<PathId<'db>>,
     const_bodies: ConstBodyLowering,
+    pub(crate) normalize_projection_receivers: bool,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
     impl_assoc_type: Option<ImplTrait<'db>>,
@@ -138,9 +142,10 @@ pub(crate) struct LoweringContext<'db> {
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
+    pub(super) support: std::cell::RefCell<crate::analysis::probe::Support<'db>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
-    /// Set while lowering resolves a path that an anonymous constant's body
-    /// writes (`without_recording`).
+    /// Formal trait arguments suppress support as well as body records.
+    support_paused: std::cell::Cell<bool>,
     recording_paused: std::cell::Cell<bool>,
 }
 
@@ -156,14 +161,26 @@ impl<'db> LoweringContext<'db> {
         Self::for_const_bodies(ConstBodyLowering::Deferred)
     }
 
+    /// A Type operand defers const bodies for CTFE, but unlike an item
+    /// signature it can select impls to resolve a projection's next segment.
+    pub(crate) fn type_operand() -> Self {
+        Self {
+            normalize_projection_receivers: true,
+            ..Self::deferred()
+        }
+    }
+
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            normalize_projection_receivers: const_bodies == ConstBodyLowering::Eager,
             constructor_head: None,
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,
+            support: Default::default(),
             const_dependencies: None,
+            support_paused: std::cell::Cell::new(false),
             recording_paused: std::cell::Cell::new(false),
         }
     }
@@ -193,6 +210,15 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn recording_const_dependencies(mut self) -> Self {
         self.const_dependencies = Some(Default::default());
         self
+    }
+
+    pub(crate) fn take_support(&self) -> crate::analysis::probe::Support<'db> {
+        self.support.take()
+    }
+
+    pub(super) fn records_support(&self) -> bool {
+        !self.support_paused.get()
+            && (self.formed_types.is_some() || self.records_const_dependencies())
     }
 
     pub(crate) fn records_const_dependencies(&self) -> bool {
@@ -231,8 +257,85 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn record_const_resolution(
         &self,
         db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
         resolution: &PathRes<'db>,
     ) {
+        if self.records_support() {
+            use crate::analysis::probe::{Demand, Lowered, Witnessed};
+            let mut residual = Vec::new();
+            let application = match resolution {
+                PathRes::TyAlias(alias, ty, args) if !ty.has_invalid(db) => {
+                    Some((alias.alias.into(), args.as_deref().unwrap_or_default()))
+                }
+                PathRes::Ty(ty) if !ty.has_invalid(db) => {
+                    let (base, args) = ty.decompose_ty_app(db);
+                    match base.data(db) {
+                        TyData::TyBase(TyBase::Adt(adt)) => {
+                            Some((adt.as_generic_param_owner(db), args))
+                        }
+                        _ => None,
+                    }
+                }
+                PathRes::Trait(inst) => Some((inst.def(db).into(), inst.args(db).as_slice())),
+                _ => None,
+            };
+            if let Some((owner, args)) = application
+                && args.len() == collect_generic_params(db, owner).params(db).len()
+            {
+                let support = super::trait_resolution::constraint::owner_declaration_support(
+                    db,
+                    owner,
+                    collect_constraints(db, owner).instantiate_identity(),
+                    args,
+                );
+                self.support.borrow_mut().append(support);
+            }
+            let bounds = match resolution {
+                PathRes::TyAlias(alias, ty, args) if !ty.has_invalid(db) => {
+                    let args = args.as_deref().unwrap_or_default();
+                    if args.len() == alias.param_set.explicit_param_count(db)
+                        && let Some((_, forms, bounds)) =
+                            super::ty_check::instantiate_constructed_alias(
+                                db,
+                                alias,
+                                None,
+                                args,
+                                &mut self.support.borrow_mut(),
+                            )
+                    {
+                        residual.extend(forms.into_iter().map(Demand::Normalize));
+                        Some(bounds)
+                    } else {
+                        None
+                    }
+                }
+                PathRes::Ty(ty) if !ty.has_invalid(db) => {
+                    residual.extend(
+                        super::trait_resolution::application_constraints(db, *ty)
+                            .iter()
+                            .copied()
+                            .map(Demand::Prove),
+                    );
+                    None
+                }
+                PathRes::Trait(inst) => Some(
+                    collect_constraints(db, inst.def(db).into()).instantiate(db, inst.args(db)),
+                ),
+                _ => None,
+            };
+            if let Some(bounds) = bounds {
+                residual.extend(bounds.list(db).iter().copied().map(Demand::Prove));
+            }
+            if !residual.is_empty() {
+                let env = crate::analysis::semantic::ImplEnv::new(db, scope, assumptions, vec![]);
+                self.support.borrow_mut().append(
+                    Lowered::new(Witnessed::new((), Default::default()), residual)
+                        .seal(env)
+                        .1,
+                );
+            }
+        }
         self.record_const_dependencies(|out| {
             if let PathRes::TyAlias(_, _, Some(args)) = resolution {
                 out.extend(args.iter().copied());
@@ -278,10 +381,27 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
-    /// Runs `resolve` without recording its resolutions. A path written in
-    /// an anonymous constant's body belongs to that body, whose inference
-    /// records it, so a type lowering that reads the constant does not.
+    /// Suppress support even inside nested direct const paths.
     pub(crate) fn without_recording<R>(&self, resolve: impl FnOnce() -> R) -> R {
+        let paused = self.support_paused.replace(true);
+        let result = self.without_body_records(resolve);
+        self.support_paused.set(paused);
+        result
+    }
+
+    /// Only direct terms bypass body inference. Discard speculative support
+    /// if the path falls back to checking the anonymous body.
+    pub(super) fn try_const_path<R>(&self, resolve: impl FnOnce() -> Option<R>) -> Option<R> {
+        let mut outer = self.support.take();
+        let result = self.without_body_records(resolve);
+        if result.is_some() {
+            outer.append(self.support.take());
+        }
+        *self.support.borrow_mut() = outer;
+        result
+    }
+
+    fn without_body_records<R>(&self, resolve: impl FnOnce() -> R) -> R {
         let paused = self.recording_paused.replace(true);
         let result = resolve();
         self.recording_paused.set(paused);
@@ -1536,7 +1656,7 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
         ConstTyData::Abstract(expr, expected_ty)
             if !matches!(
                 expr.data(db),
-                ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
+                ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_) | ConstExpr::Invocation(_)
             ) =>
         {
             evaluate_type_level_int_const_expr(db, *expr, *expected_ty)
@@ -1544,12 +1664,13 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
         }
         // A deferred body or a selected constant reduces as far as its
         // specialized inputs permit, as a type argument's does when applied.
-        ConstTyData::UnEvaluated {
-            ty: Some(expected_ty),
-            ..
-        }
-        | ConstTyData::Abstract(_, expected_ty) => {
-            let normalized = const_ty.evaluate(db, Some(*expected_ty));
+        ConstTyData::UnEvaluated { ty: Some(_), .. }
+        | ConstTyData::Abstract(..)
+        | ConstTyData::Computation { .. } => {
+            let normalized = const_ty.evaluate(db, Some(const_ty.ty(db)));
+            if normalized.ty(db).has_pending(db) {
+                return normalized.ty(db);
+            }
             if normalized.ty(db).invalid_cause(db).is_none()
                 && !matches!(normalized.data(db), ConstTyData::UnEvaluated { .. })
             {
@@ -1588,6 +1709,12 @@ pub(crate) fn const_body_failure<'db>(
     diags: &[FuncBodyDiag<'db>],
     typed_body: &super::ty_check::TypedBody<'db>,
 ) -> Option<InvalidCause<'db>> {
+    if typed_body.pending_dependency().is_some() || typed_body.result_ty().has_pending(db) {
+        return Some(InvalidCause::PendingDependency(
+            crate::analysis::ty::trait_resolution::PendingReason::Input,
+            None,
+        ));
+    }
     if let Some((expected, given)) = diags.iter().find_map(|diag| match diag {
         FuncBodyDiag::Body(BodyDiag::TypeMismatch {
             expected, given, ..
@@ -1821,6 +1948,7 @@ fn eval_int_expr<'db>(
     expr: ExprId,
     expected: Option<TyId<'db>>,
     has_captures: &dyn Fn() -> bool,
+    selected: &mut ConstSelections<'db>,
 ) -> Result<BigInt, ConstIntError<'db>> {
     let Partial::Present(data) = expr.data(db, body) else {
         return Err(ConstIntError::NotIntExpr);
@@ -1833,7 +1961,7 @@ fn eval_int_expr<'db>(
             let Partial::Present(Stmt::Expr(inner)) = stmt.data(db, body) else {
                 return Err(ConstIntError::NotIntExpr);
             };
-            eval_int_expr(db, body, *inner, expected, has_captures)
+            eval_int_expr(db, body, *inner, expected, has_captures, selected)
         }
         Expr::Lit(LitKind::Int(value)) => int_literal_value(db, expr, *value, expected, false),
         Expr::Un(inner, op) => {
@@ -1845,7 +1973,7 @@ fn eval_int_expr<'db>(
                 (UnOp::Minus, Expr::Lit(LitKind::Int(value))) => {
                     int_literal_value(db, expr, *value, expected, true)?
                 }
-                _ => eval_int_expr(db, body, *inner, expected, has_captures)?,
+                _ => eval_int_expr(db, body, *inner, expected, has_captures, selected)?,
             };
             match op {
                 UnOp::Plus => Ok(value),
@@ -1868,8 +1996,8 @@ fn eval_int_expr<'db>(
                 return Err(ConstIntError::Overflow(expr));
             };
             let expected = expected.unwrap_or_else(|| TyId::u256(db));
-            let lhs = eval_int_expr(db, body, *lhs, Some(expected), has_captures)?;
-            let rhs = eval_int_expr(db, body, *rhs, Some(expected), has_captures)?;
+            let lhs = eval_int_expr(db, body, *lhs, Some(expected), has_captures, selected)?;
+            let rhs = eval_int_expr(db, body, *rhs, Some(expected), has_captures, selected)?;
             let op = BinaryOp::new(*op, body.scope().arithmetic_mode(db).into())
                 .ok_or(ConstIntError::NotIntExpr)?;
             let value = execute_source_int_binary(db, expected, op, lhs, rhs)
@@ -1898,16 +2026,23 @@ fn eval_int_expr<'db>(
                 PathRes::TraitConst(_, inst, name) => {
                     let solve_cx =
                         TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions);
-                    const_ty_from_trait_const(db, solve_cx, inst, name)
+                    select_trait_const(db, solve_cx, inst, name, Some(selected))
                         .ok_or(ConstIntError::NotIntExpr)?
                 }
-                PathRes::InherentConst(recv_ty, impl_, name) => {
-                    const_ty_from_inherent_const(db, impl_, recv_ty, name)
-                        .ok_or(ConstIntError::NotIntExpr)?
-                }
+                PathRes::InherentConst(recv_ty, impl_, name) => const_ty_from_inherent_const(
+                    db,
+                    TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions),
+                    impl_,
+                    recv_ty,
+                    name,
+                    selected,
+                )
+                .ok_or(ConstIntError::NotIntExpr)?,
                 _ => return Err(ConstIntError::NotIntExpr),
             };
-            let Some(value) = const_ty.evaluate(db, None).integer_value(db) else {
+            let (evaluated, nested) = evaluate_witnessed(db, const_ty).into_parts();
+            selected.extend(nested.witnesses);
+            let Some(value) = evaluated.integer_value(db) else {
                 return Err(ConstIntError::NotIntExpr);
             };
             wrap_int(db, expected.unwrap_or_else(|| TyId::u256(db)), value)
@@ -1963,6 +2098,7 @@ pub(super) fn try_eval_const_int_expr<'db>(
         expr,
         int_ty_shape(db, expected_ty).map(|_| expected_ty),
         &|| false,
+        &mut vec![],
     )
     .ok()
 }
@@ -1985,6 +2121,27 @@ pub(super) fn evaluate_const_ty_in_context<'db>(
     expected_ty: Option<TyId<'db>>,
     caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    *evaluate_with_selection(db, const_ty, expected_ty, caller).value()
+}
+
+// Equal integers need not have the same proof. Keep evidence with the
+// evaluation result and out of the interned value's identity.
+pub(crate) type ConstSelections<'db> = Vec<crate::hir_def::ImplTrait<'db>>;
+type ConstEvaluation<'db> = Witnessed<'db, (ConstTyId<'db>, ArgumentFailureOrigin)>;
+
+pub(super) fn evaluate_witnessed<'db>(
+    db: &'db dyn HirAnalysisDb,
+    term: ConstTyId<'db>,
+) -> Witnessed<'db, ConstTyId<'db>> {
+    evaluate_with_selection(db, term, None, None).map(|(value, _)| value)
+}
+
+pub(super) fn evaluate_with_selection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    caller: Option<CallerContext<'db>>,
+) -> ConstEvaluation<'db> {
     let caller_policy = match const_ty.data(db) {
         ConstTyData::UnEvaluated { policy, .. } => Some(*policy),
         _ => None,
@@ -2017,39 +2174,42 @@ pub(super) fn evaluate_const_ty_in_context<'db>(
         }
         _ => (const_ty, expected_ty),
     };
-    let (evaluated, origin) = evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, caller);
-    if evaluated == key_const_ty {
-        (const_ty, origin)
-    } else if let Some(policy) = caller_policy
-        && let ConstTyData::UnEvaluated {
-            body,
-            ty,
-            template_ty,
-            const_def,
-            capture,
-            policy: eval_policy,
-        } = evaluated.data(db)
-        && *eval_policy != policy
-    {
-        let restored = ConstTyId::new(
-            db,
-            ConstTyData::UnEvaluated {
-                body: *body,
-                ty: *ty,
-                template_ty: *template_ty,
-                const_def: *const_def,
-                capture: capture.clone(),
-                policy,
-            },
-        );
-        (restored, origin)
-    } else {
-        (evaluated, origin)
-    }
+    evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, caller).map(
+        |(evaluated, origin)| {
+            if evaluated == key_const_ty {
+                (const_ty, origin)
+            } else if let Some(policy) = caller_policy
+                && let ConstTyData::UnEvaluated {
+                    body,
+                    ty,
+                    template_ty,
+                    const_def,
+                    capture,
+                    policy: eval_policy,
+                } = evaluated.data(db)
+                && *eval_policy != policy
+            {
+                let restored = ConstTyId::new(
+                    db,
+                    ConstTyData::UnEvaluated {
+                        body: *body,
+                        ty: *ty,
+                        template_ty: *template_ty,
+                        const_def: *const_def,
+                        capture: capture.clone(),
+                        policy,
+                    },
+                );
+                (restored, origin)
+            } else {
+                (evaluated, origin)
+            }
+        },
+    )
 }
 
 #[salsa::tracked(
-    returns(copy),
+    returns(clone),
     cycle_initial = evaluate_const_ty_cycle_initial,
     cycle_fn = evaluate_const_ty_cycle_fn
 )]
@@ -2058,10 +2218,26 @@ fn evaluate_const_ty_tracked<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
     caller: Option<CallerContext<'db>>,
-) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+) -> ConstEvaluation<'db> {
     let mut origin = ArgumentFailureOrigin::Application;
-    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, caller, &mut origin);
-    (evaluated, origin)
+    let mut selected = Vec::new();
+    let evaluated = evaluate_const_ty_impl(
+        db,
+        const_ty,
+        expected_ty,
+        caller,
+        &mut origin,
+        &mut selected,
+    );
+    if matches!(evaluated.data(db), ConstTyData::Invalid(_)) {
+        selected.clear();
+    }
+    Witnessed::new(
+        (evaluated, origin),
+        super::trait_resolution::ProofEvidence {
+            witnesses: selected.into_iter().collect(),
+        },
+    )
 }
 
 fn evaluate_const_ty_impl<'db>(
@@ -2070,9 +2246,12 @@ fn evaluate_const_ty_impl<'db>(
     expected_ty: Option<TyId<'db>>,
     caller: Option<CallerContext<'db>>,
     origin: &mut ArgumentFailureOrigin,
+    selected: &mut ConstSelections<'db>,
 ) -> ConstTyId<'db> {
-    let evaluate = |value, expected, origin: &mut _| {
-        let (value, source) = evaluate_const_ty_in_context(db, value, expected, caller);
+    let evaluate = |value, expected, origin: &mut _, selected: &mut ConstSelections<'db>| {
+        let ((value, source), nested) =
+            evaluate_with_selection(db, value, expected, caller).into_parts();
+        selected.extend(nested.witnesses);
         *origin = source;
         value
     };
@@ -2088,16 +2267,18 @@ fn evaluate_const_ty_impl<'db>(
         {
             return const_ty;
         }
-        return match force_const_description(
+        return match force_const_description_with_selections(
             db,
             description,
             CtfeConfig::default(),
             SemOrigin::Body(source.owner(db)),
+            selected,
         ) {
             EvalOutcome::Ready(value) => evaluate(
                 const_ty_from_sem_const(db, value.value()),
                 expected_ty,
                 origin,
+                selected,
             ),
             EvalOutcome::Blocked(_) => const_ty,
             EvalOutcome::Failed(failure) => ConstTyId::invalid(
@@ -2114,12 +2295,20 @@ fn evaluate_const_ty_impl<'db>(
             ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
         )
     {
-        match force_const_term_value(db, const_ty, CtfeConfig::default(), SemOrigin::Synthetic) {
+        match force_const_term_value_with_steps(
+            db,
+            const_ty,
+            CtfeConfig::default(),
+            SemOrigin::Synthetic,
+            &mut 0,
+            selected,
+        ) {
             EvalOutcome::Ready(value) => {
                 return evaluate(
                     const_ty_from_sem_const(db, value.value()),
                     expected_ty,
                     origin,
+                    selected,
                 );
             }
             EvalOutcome::Blocked(_) => {}
@@ -2136,9 +2325,9 @@ fn evaluate_const_ty_impl<'db>(
 
     if let ConstTyData::Abstract(expr, ty) = const_ty.data(db)
         && let ConstExpr::InherentConst(use_) = expr.data(db)
-        && let Some(resolved) = const_ty_from_inherent_const_use(db, *use_)
+        && let Some(resolved) = select_inherent_const(db, *use_, selected)
     {
-        let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin);
+        let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin, selected);
         if evaluated.ty(db).has_invalid(db) || !selected_const_requires_original_use(db, evaluated)
         {
             return evaluated;
@@ -2148,8 +2337,8 @@ fn evaluate_const_ty_impl<'db>(
     if let ConstTyData::Abstract(expr, ty) = const_ty.data(db)
         && let ConstExpr::TraitConst(assoc) = expr.data(db)
     {
-        if let Some(resolved) = const_ty_from_assoc_const_use(db, *assoc) {
-            let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin);
+        if let Some(resolved) = select_assoc_const(db, *assoc, selected) {
+            let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin, selected);
             if evaluated.ty(db).has_invalid(db) {
                 return evaluated;
             }
@@ -2233,7 +2422,12 @@ fn evaluate_const_ty_impl<'db>(
             use_item = parent.scope().parent_item(db);
         }
         let use_scope = use_item.map_or(body.scope(), ScopeId::Item);
-        if let Ok(resolved_path) = resolve_path(db, path, body.scope(), assumptions, true) {
+        let resolution = resolve_path(db, path, body.scope(), assumptions, true);
+        if let Err(err) = &resolution
+            && let crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(reason, module) = err.kind {
+            return ConstTyId::invalid(db,InvalidCause::PendingDependency(reason, module));
+        }
+        if let Ok(resolved_path) = resolution {
             match resolved_path {
                 PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                     if let TyData::ConstTy(const_ty) = ty.data(db) {
@@ -2245,16 +2439,19 @@ fn evaluate_const_ty_impl<'db>(
                             && let TyData::ConstTy(arg_const) = arg.data(db)
                         {
                             let expected = expected_ty.or(Some(arg_const.ty(db)));
-                            return evaluate(*arg_const, expected, origin);
+                            return evaluate(*arg_const, expected, origin, selected);
                         }
-                        return evaluate(*const_ty, expected_ty, origin);
+                        return evaluate(*const_ty, expected_ty, origin, selected);
                     }
                 }
                 PathRes::Const(const_def, ty) => {
                     if let Some(body) = const_def.body(db).to_opt() {
                         let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
                         let expected = expected_ty.or(Some(ty));
-                        return const_ty.evaluate(db, expected);
+                        let ((value, _), nested) =
+                            evaluate_with_selection(db, const_ty, expected, None).into_parts();
+                        selected.extend(nested.witnesses);
+                        return value;
                     }
                 }
                 PathRes::TraitConst(recv_ty, inst, name) => {
@@ -2272,22 +2469,11 @@ fn evaluate_const_ty_impl<'db>(
                     let inst = capture.specialize(db, inst);
                     let assumptions = capture.specialize_assumptions(db, assumptions);
 
-                    let mk_abstract = |expected_ty: TyId<'db>| {
-                        let expr = ConstExprId::new(
-                            db,
-                            ConstExpr::TraitConst(AssocConstUse::new(
-                                use_scope,
-                                assumptions,
-                                inst,
-                                name,
-                            )),
-                        );
-                        ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
-                    };
-
-                    let solve_cx = TraitSolveCx::new(db, use_scope).with_assumptions(assumptions);
-                    if let Some(const_ty) = const_ty_from_trait_const(db, solve_cx, inst, name) {
-                        let evaluated = evaluate(const_ty, expected_ty, origin);
+                    let assoc = AssocConstUse::new(use_scope, assumptions, inst, name);
+                    let mk_abstract =
+                        |expected| abstract_const_ty_from_assoc_const_use(db, assoc, expected);
+                    if let Some(const_ty) = select_assoc_const(db, assoc, selected) {
+                        let evaluated = evaluate(const_ty, expected_ty, origin, selected);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
                         }
@@ -2316,8 +2502,15 @@ fn evaluate_const_ty_impl<'db>(
                         ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
                     };
 
-                    if let Some(const_ty) = const_ty_from_inherent_const(db, impl_, recv_ty, name) {
-                        let evaluated = evaluate(const_ty, expected_ty, origin);
+                    if let Some(const_ty) = const_ty_from_inherent_const(
+                        db,
+                        TraitSolveCx::new(db, use_scope).with_assumptions(assumptions),
+                        impl_,
+                        recv_ty,
+                        name,
+                        selected,
+                    ) {
+                        let evaluated = evaluate(const_ty, expected_ty, origin, selected);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
                         }
@@ -2341,7 +2534,7 @@ fn evaluate_const_ty_impl<'db>(
                             Box::new([]),
                         ),
                     );
-                    return evaluate(const_ty, expected_ty, origin);
+                    return evaluate(const_ty, expected_ty, origin, selected);
                 }
                 _ => {}
             }
@@ -2364,9 +2557,18 @@ fn evaluate_const_ty_impl<'db>(
         Expr::Block(..) | Expr::Un(..) | Expr::Bin(..) | Expr::Lit(LitKind::Int(..))
     ) {
         let expected_int_ty = expected_ty.filter(|ty| int_ty_shape(db, *ty).is_some());
-        match eval_int_expr(db, body, body.expr(db), expected_int_ty, &has_captures) {
+        let mut arithmetic = vec![];
+        match eval_int_expr(
+            db,
+            body,
+            body.expr(db),
+            expected_int_ty,
+            &has_captures,
+            &mut arithmetic,
+        ) {
             Ok(value) => {
                 if let Some(word) = bigint_to_u256_word(&value) {
+                    selected.extend(arithmetic);
                     let mut table = UnificationTable::new(db);
                     let ty = table.new_var(TyVarSort::Integral, &Kind::Star);
                     return match check_const_ty(db, ty, expected_ty, &mut table) {
@@ -2427,7 +2629,8 @@ fn evaluate_const_ty_impl<'db>(
         profile: super::const_check::requested_eval_profile_for_body(db, body),
         ..CtfeConfig::default()
     };
-    let evaluated = match describe_const_computation(db, request, config) {
+    let evaluated = match describe_const_computation_with_selections(db, request, config, selected)
+    {
         EvalOutcome::Ready(description) => match description.repr() {
             ConstRepr::Value(value) => const_ty_from_sem_const(db, value.value()),
             ConstRepr::Term(_) => ConstTyId::new(
@@ -2441,10 +2644,11 @@ fn evaluate_const_ty_impl<'db>(
         },
         EvalOutcome::Blocked(_) => validated.const_ty,
         EvalOutcome::Failed(failure) => {
-            if const_def.is_some() {
+            let cause = invalid_cause_from_eval_failure(db, owner, failure);
+            if const_def.is_some() && !matches!(cause, InvalidCause::PendingDependency(..)) {
                 return ConstTyId::invalid(db, InvalidCause::Other);
             }
-            return ConstTyId::invalid(db, invalid_cause_from_eval_failure(db, owner, failure));
+            return ConstTyId::invalid(db, cause);
         }
     };
 
@@ -2472,59 +2676,87 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
     let Some(body) = owner.body(db) else {
         return InvalidCause::Other;
     };
-    let expr = origin_expr_for_const_eval_diag(db, body, origin);
+    let expr = || origin_expr_for_const_eval_diag(db, body, origin);
     match root_err {
+        CtfeError::PendingDependency { .. } => InvalidCause::PendingDependency(
+            crate::analysis::ty::trait_resolution::PendingReason::Input,
+            None,
+        ),
         CtfeError::AssertionFailed { message, .. } => InvalidCause::ConstEvalAssertionFailed {
             body,
-            expr,
+            expr: expr(),
             message: message.clone(),
         },
         CtfeError::Aborted { abort, .. } => InvalidCause::ConstEvalAborted {
             body,
-            expr,
+            expr: expr(),
             abort: *abort,
         },
-        CtfeError::DivisionByZero { .. } => InvalidCause::ConstEvalDivisionByZero { body, expr },
-        CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr },
+        CtfeError::DivisionByZero { .. } => {
+            InvalidCause::ConstEvalDivisionByZero { body, expr: expr() }
+        }
+        CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr: expr() },
         CtfeError::InvalidOperation { message, .. } => InvalidCause::ConstEvalInvalidOperation {
             body,
-            expr,
+            expr: expr(),
             message: message.clone(),
         },
-        CtfeError::InvalidBorrow { .. } => InvalidCause::ConstEvalInvalidBorrow { body, expr },
-        CtfeError::InvalidProviderUse { .. } => {
-            InvalidCause::ConstEvalInvalidProviderUse { body, expr }
+        CtfeError::UserFail {
+            site,
+            call_site,
+            message,
+            ..
+        } => InvalidCause::ConstEvalUserFail {
+            call_site: call_site.clone().map(Box::new),
+            body,
+            expr: expr(),
+            site: site.clone(),
+            message: message.clone(),
+        },
+        CtfeError::InvalidBorrow { .. } => {
+            InvalidCause::ConstEvalInvalidBorrow { body, expr: expr() }
         }
-        CtfeError::VariantMismatch { .. } => InvalidCause::ConstEvalVariantMismatch { body, expr },
+        CtfeError::InvalidProviderUse { .. } => {
+            InvalidCause::ConstEvalInvalidProviderUse { body, expr: expr() }
+        }
+        CtfeError::VariantMismatch { .. } => {
+            InvalidCause::ConstEvalVariantMismatch { body, expr: expr() }
+        }
         CtfeError::UninitializedLocal { .. } => {
-            InvalidCause::ConstEvalUninitializedLocal { body, expr }
+            InvalidCause::ConstEvalUninitializedLocal { body, expr: expr() }
         }
         CtfeError::ArithmeticOverflow { .. } => {
-            InvalidCause::ConstEvalArithmeticOverflow { body, expr }
+            InvalidCause::ConstEvalArithmeticOverflow { body, expr: expr() }
         }
         CtfeError::NegativeExponent { .. } => {
-            InvalidCause::ConstEvalNegativeExponent { body, expr }
+            InvalidCause::ConstEvalNegativeExponent { body, expr: expr() }
         }
         CtfeError::StepLimitExceeded { .. } => {
-            InvalidCause::ConstEvalStepLimitExceeded { body, expr }
+            InvalidCause::ConstEvalStepLimitExceeded { body, expr: expr() }
         }
         CtfeError::RecursionLimitExceeded { .. } => {
-            InvalidCause::ConstEvalRecursionLimitExceeded { body, expr }
+            InvalidCause::ConstEvalRecursionLimitExceeded { body, expr: expr() }
         }
-        CtfeError::RecursiveConst { .. } => InvalidCause::ConstEvalRecursiveConst { body, expr },
-        CtfeError::NonConstCall { .. } => InvalidCause::ConstEvalNonConstCall { body, expr },
+        CtfeError::RecursiveConst { .. } => {
+            InvalidCause::ConstEvalRecursiveConst { body, expr: expr() }
+        }
+        CtfeError::NonConstCall { .. } => {
+            InvalidCause::ConstEvalNonConstCall { body, expr: expr() }
+        }
         CtfeError::CapabilityDenied { required, .. } => InvalidCause::ConstEvalCapabilityDenied {
             body,
-            expr,
+            expr: expr(),
             required: *required,
         },
         CtfeError::InvalidBody { .. } => InvalidCause::Other,
         CtfeError::BodyCheckFailed { diagnostic, .. } => InvalidCause::ConstEvalBodyCheck {
             body,
-            expr,
+            expr: expr(),
             diagnostic: *diagnostic,
         },
-        CtfeError::NotConstEvaluable { .. } => InvalidCause::ConstEvalUnsupported { body, expr },
+        CtfeError::NotConstEvaluable { .. } => {
+            InvalidCause::ConstEvalUnsupported { body, expr: expr() }
+        }
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
         }
@@ -2599,6 +2831,8 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::AssertionFailed { origin, .. }
         | CtfeError::Aborted { origin, .. }
         | CtfeError::InvalidOperation { origin, .. }
+        | CtfeError::PendingDependency { origin, .. }
+        | CtfeError::UserFail { origin, .. }
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }
         | CtfeError::NonConstCall { origin }
@@ -2756,8 +2990,11 @@ fn evaluate_const_ty_cycle_initial<'db>(
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
     _caller: Option<CallerContext<'db>>,
-) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    (const_ty, ArgumentFailureOrigin::Application)
+) -> ConstEvaluation<'db> {
+    Witnessed::new(
+        (const_ty, ArgumentFailureOrigin::Application),
+        Default::default(),
+    )
 }
 
 fn non_cycle_const_failure<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
@@ -2777,14 +3014,18 @@ fn non_cycle_const_failure<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<
 fn evaluate_const_ty_cycle_fn<'db>(
     db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &(ConstTyId<'db>, ArgumentFailureOrigin),
-    value: (ConstTyId<'db>, ArgumentFailureOrigin),
+    last: &ConstEvaluation<'db>,
+    value: ConstEvaluation<'db>,
     _const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
     _caller: Option<CallerContext<'db>>,
-) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
-        *last
+) -> ConstEvaluation<'db> {
+    if last.value().0.ty(db).has_pending(db)
+        || (!value.value().0.ty(db).has_pending(db)
+            && cycle.iteration() >= 8
+            && non_cycle_const_failure(db, last.value().0))
+    {
+        last.clone()
     } else {
         value
     }
@@ -2794,7 +3035,7 @@ pub(crate) fn const_ty_from_assoc_const_use<'db>(
     db: &'db dyn HirAnalysisDb,
     assoc: AssocConstUse<'db>,
 ) -> Option<ConstTyId<'db>> {
-    const_ty_from_trait_const(db, assoc.solve_cx(db), assoc.inst(), assoc.name())
+    select_trait_const(db, assoc.solve_cx(db), assoc.inst(), assoc.name(), None)
 }
 
 /// Whether `start_body`'s value definition can re-enter `start_body` when
@@ -2969,16 +3210,43 @@ pub(crate) fn const_ty_or_abstract_from_assoc_const_use<'db>(
     ))
 }
 
-pub(super) fn const_ty_from_trait_const<'db>(
+pub(crate) fn select_assoc_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    assoc: AssocConstUse<'db>,
+    selected: &mut ConstSelections<'db>,
+) -> Option<ConstTyId<'db>> {
+    select_trait_const(
+        db,
+        assoc.solve_cx(db),
+        assoc.inst(),
+        assoc.name(),
+        Some(selected),
+    )
+}
+
+fn select_trait_const<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
     name: IdentId<'db>,
+    selected: Option<&mut ConstSelections<'db>>,
 ) -> Option<ConstTyId<'db>> {
-    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, inst) else {
-        return None;
-    };
-    const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)
+    match resolve_trait_impl_instance_query(db, solve_cx, inst, selected.is_some()) {
+        Err(Stop::Wait(reason)) => Some(ConstTyId::invalid(
+            db,
+            InvalidCause::PendingDependency(reason, None),
+        )),
+        Ok(Choice::Selected(answer)) => {
+            let (resolved, proof) = answer.into_parts();
+            let value = const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)?;
+            if let Some(out) = selected {
+                out.extend(proof.witnesses);
+            }
+            Some(value)
+        }
+        Ok(Choice::Absent | Choice::Ambiguous(())) => None,
+        Err(Stop::Fault(())) => Some(ConstTyId::invalid(db, InvalidCause::Other)),
+    }
 }
 
 pub(crate) fn const_ty_from_resolved_trait_const<'db>(
@@ -2987,6 +3255,15 @@ pub(crate) fn const_ty_from_resolved_trait_const<'db>(
     resolved: ResolvedImplInstance<'db>,
     name: IdentId<'db>,
 ) -> Option<ConstTyId<'db>> {
+    if resolved.selected().is_pending_derive(db) {
+        return Some(ConstTyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if name.data(db) == "BITS"
         && let Some(bits) = super::sol_codec::sol_codec_bits(db, resolved)
     {
@@ -3047,6 +3324,21 @@ pub(crate) fn unify_inherent_impl_receiver<'db>(
     Some(inst.iter().map(|&ty| ty.fold_with(db, table)).collect())
 }
 
+fn inherent_const_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: crate::hir_def::Impl<'db>,
+    args: &[TyId<'db>],
+) -> (
+    PredicateListId<'db>,
+    Option<super::trait_resolution::PendingReason>,
+) {
+    use super::trait_resolution::constraint::{collect_decl_constraints, decl_bounds_pending};
+    (
+        collect_decl_constraints(db, impl_.into()).instantiate(db, args),
+        decl_bounds_pending(db, impl_.into()),
+    )
+}
+
 /// The declared type of an inherent const, instantiated for `receiver_ty`
 /// within the given unification table (so inference vars stay connected to
 /// the caller's inference context).
@@ -3056,11 +3348,18 @@ pub(crate) fn instantiate_inherent_const_decl_ty<'db>(
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
-) -> Option<TyId<'db>> {
+) -> Option<(
+    TyId<'db>,
+    Result<PredicateListId<'db>, super::trait_resolution::PendingReason>,
+)> {
     let impl_args = unify_inherent_impl_receiver(db, table, impl_, receiver_ty)?;
     let decl_ty = inherent_const_decl_ty(db, impl_, name)?;
     let decl_ty = super::binder::Binder::bind(impl_.into(), decl_ty).instantiate(db, &impl_args);
-    Some(table.instantiate_to_term(decl_ty))
+    let (bounds, pending) = inherent_const_bounds(db, impl_, &impl_args);
+    Some((
+        table.instantiate_to_term(decl_ty),
+        pending.map_or(Ok(bounds), Err),
+    ))
 }
 
 /// Looks up the HIR body for an associated const defined in an inherent
@@ -3103,13 +3402,99 @@ pub(crate) fn inherent_const_expected_ty<'db>(
         .map(|ty| super::binder::Binder::bind(impl_.into(), ty).instantiate(db, &impl_args))
 }
 
-pub(crate) fn const_ty_from_inherent_const<'db>(
+/// Both constants and methods select the impl through its written receiver.
+/// A method's own parameters follow the impl parameters in its substitution.
+pub(crate) fn inherent_receiver_proof<'db>(
     db: &'db dyn HirAnalysisDb,
+    item: crate::hir_def::Impl<'db>,
+    args: &[TyId<'db>],
+) -> super::trait_resolution::ProofEvidence<'db> {
+    let (raw, assumptions) = item.written_receiver(db);
+    let count = super::ty_lower::collect_generic_params(db, item.into())
+        .params(db)
+        .len();
+    let raw = super::binder::Binder::bind(item.into(), raw).instantiate(db, &args[..count]);
+    let mut proof =
+        super::normalize::normalize_reflection_input(db, raw, item.scope(), assumptions)
+            .into_parts()
+            .1;
+    proof.record_support(
+        db,
+        super::trait_resolution::constraint::owner_declaration_support(
+            db,
+            item.into(),
+            assumptions,
+            &args[..count],
+        ),
+    );
+    proof.record_support(db, item.receiver_support(db, assumptions, &args[..count]));
+    proof
+}
+
+type InherentCapture<'db> = Probe<Choice<Witnessed<'db, Vec<TyId<'db>>>>>;
+
+// Path lookup and execution share the solved capture whenever the receiver
+// and caller assumptions agree. Specialization asks a new question.
+#[salsa::tracked(cycle_initial=inherent_cycle)]
+pub(crate) fn probe_inherent_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: crate::hir_def::Impl<'db>,
+    receiver: TyId<'db>,
+    cx: TraitSolveCx<'db>,
+) -> InherentCapture<'db> {
+    let mut table = UnificationTable::new(db);
+    let receiver = super::canonical::Canonical::new(db, receiver).extract_identity(&mut table);
+    let receiver = table.instantiate_to_term(receiver);
+    let Some(args) = unify_inherent_impl_receiver(db, &mut table, impl_, receiver) else {
+        return Ok(Choice::Absent);
+    };
+    let (bounds, pending) = inherent_const_bounds(db, impl_, &args);
+    let result = super::trait_def::probe_impl_bounds::<true>(db, cx, &mut table, bounds)?;
+    Ok(match (result, pending) {
+        (Choice::Absent, _) => Choice::Absent,
+        (_, Some(reason)) => return Err(Stop::Wait(reason)),
+        (Choice::Selected(result), None) => {
+            let args = args.fold_with(db, &mut table);
+            let mut proof = inherent_receiver_proof(db, impl_, &args);
+            proof.witnesses.extend(result.into_parts().1.witnesses);
+            Choice::Selected(Witnessed::new(args, proof))
+        }
+        (Choice::Ambiguous(()), None) => Choice::Ambiguous(()),
+    })
+}
+
+fn inherent_cycle<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: crate::hir_def::Impl<'db>,
+    _: TyId<'db>,
+    _: TraitSolveCx<'db>,
+) -> InherentCapture<'db> {
+    Ok(Choice::Ambiguous(()))
+}
+
+fn const_ty_from_inherent_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
+    selected: &mut ConstSelections<'db>,
 ) -> Option<ConstTyId<'db>> {
-    let (body, impl_args) = inherent_const_body_and_impl_args(db, impl_, receiver_ty, name)?;
+    let body = impl_.const_(db, name)?.value_body(db)?;
+    let (impl_args, proof) = match probe_inherent_const(db, impl_, receiver_ty, solve_cx).clone() {
+        Ok(Choice::Selected(value)) => value.into_parts(),
+        Err(Stop::Wait(reason)) => {
+            return Some(ConstTyId::invalid(
+                db,
+                InvalidCause::PendingDependency(reason, None),
+            ));
+        }
+        Ok(Choice::Absent | Choice::Ambiguous(())) | Err(Stop::Fault(())) => {
+            return Some(ConstTyId::invalid(db, InvalidCause::Other));
+        }
+    };
+    selected.extend(proof.witnesses);
     let template_ty = inherent_const_decl_ty(db, impl_, name);
     let declared_ty = template_ty
         .map(|ty| super::binder::Binder::bind(impl_.into(), ty).instantiate(db, &impl_args));
@@ -3127,7 +3512,22 @@ pub(crate) fn const_ty_from_inherent_const_use<'db>(
     db: &'db dyn HirAnalysisDb,
     use_: super::assoc_const::InherentConstUse<'db>,
 ) -> Option<ConstTyId<'db>> {
-    const_ty_from_inherent_const(db, use_.impl_(), use_.receiver_ty(), use_.name())
+    select_inherent_const(db, use_, &mut vec![])
+}
+
+pub(crate) fn select_inherent_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    use_: InherentConstUse<'db>,
+    selected: &mut ConstSelections<'db>,
+) -> Option<ConstTyId<'db>> {
+    const_ty_from_inherent_const(
+        db,
+        TraitSolveCx::new(db, use_.origin_scope()).with_assumptions(use_.assumptions()),
+        use_.impl_(),
+        use_.receiver_ty(),
+        use_.name(),
+        selected,
+    )
 }
 
 /// Like [`const_ty_or_abstract_from_assoc_const_use`], but for inherent-impl
@@ -3168,6 +3568,11 @@ pub(crate) fn check_const_argument_type<'db>(
         return Err(ArgumentFailure::Forwarded(cause));
     }
 
+    if let Some(reason) = super::visitor::pending_reason(db, const_ty_ty) {
+        return Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(
+            reason, None,
+        )));
+    }
     if const_ty_ty.has_invalid(db) {
         return Err(ArgumentFailure::Forwarded(InvalidCause::Other));
     }
@@ -3176,18 +3581,35 @@ pub(crate) fn check_const_argument_type<'db>(
         return Ok(const_ty_ty);
     };
 
-    if table.unify(expected_ty, const_ty_ty).is_ok() {
-        Ok(expected_ty)
-    } else {
-        let invalid = InvalidCause::ConstTyMismatch {
-            expected: expected_ty,
-            given: const_ty_ty,
-        };
-        Err(ArgumentFailure::Local(invalid))
+    match table.unify(expected_ty, const_ty_ty) {
+        Ok(()) => Ok(expected_ty),
+        Err(super::unify::UnificationError::PendingDependency) => {
+            let reason = super::visitor::pending_reason(db, expected_ty)
+                .unwrap_or(super::trait_resolution::PendingReason::Input);
+            Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(
+                reason, None,
+            )))
+        }
+        Err(_) => {
+            let invalid = InvalidCause::ConstTyMismatch {
+                expected: expected_ty,
+                given: const_ty_ty,
+            };
+            Err(ArgumentFailure::Local(invalid))
+        }
     }
 }
 
 impl<'db> ConstTyId<'db> {
+    pub(super) fn needs_evaluation(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(
+            self.data(db),
+            ConstTyData::UnEvaluated { .. }
+                | ConstTyData::Abstract(..)
+                | ConstTyData::Computation { .. }
+        )
+    }
+
     /// Construct a type-level integer from a trusted literal payload.
     pub fn integer(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, value: BigInt) -> Self {
         const_ty_from_sem_const(db, int_const(db, ty, value))
@@ -3300,7 +3722,7 @@ impl<'db> ConstTyId<'db> {
         evaluate_const_ty(db, self, expected_ty).0
     }
 
-    pub(super) fn from_body(
+    pub(crate) fn from_body(
         db: &'db dyn HirAnalysisDb,
         body: Body<'db>,
         ty: Option<TyId<'db>>,

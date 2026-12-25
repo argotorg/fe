@@ -1,3 +1,4 @@
+pub(crate) mod probe;
 use crate::{HirDb, span::DynLazySpan};
 pub mod analysis_pass;
 pub mod core_requirements;

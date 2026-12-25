@@ -18,7 +18,9 @@ use super::{
     fold::{TyFoldable, TyFolder},
     shape::Shape,
     trait_def::TraitInstId,
-    trait_resolution::{PredicateListId, ProjectionStep, TraitSolveCx, normalize_projection_step},
+    trait_resolution::{
+        PredicateListId, ProjectionStep, ProofEvidence, TraitSolveCx, normalize_projection_step,
+    },
     ty_def::{InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId, TyParam},
     ty_error::first_invalid_ty_cause,
     visitor::{TyVisitor, collect_flags, walk_ty},
@@ -44,6 +46,23 @@ where
     ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
 }
 
+pub(crate) fn normalize_reflection_input<'db, T: TyFoldable<'db>>(
+    db: &'db dyn HirAnalysisDb,
+    ty: T,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> crate::analysis::probe::Witnessed<'db, T> {
+    let mut normalizer = TypeNormalizer::new(db, scope, assumptions, true);
+    normalizer.proof = Some(ProofEvidence::default());
+    let ty = ty.fold_with(db, &mut normalizer);
+    crate::analysis::probe::Witnessed::new(
+        ty,
+        normalizer
+            .proof
+            .expect("reflection collects impl witnesses"),
+    )
+}
+
 /// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
 pub(crate) fn normalize_ty_preserving_validity<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -52,7 +71,7 @@ pub(crate) fn normalize_ty_preserving_validity<'db>(
     assumptions: PredicateListId<'db>,
 ) -> TyId<'db> {
     let normalized = normalize_ty(db, ty, scope, assumptions);
-    if !ty.has_invalid(db) && normalized.has_invalid(db) {
+    if !ty.has_invalid(db) && normalized.has_invalid(db) && !normalized.has_pending(db) {
         ty
     } else {
         normalized
@@ -132,6 +151,7 @@ pub(crate) const PROJECTION_WORK_LIMIT: usize = 65536;
 /// Folds a value, normalizing each projection in it with
 /// [`normalize_projection`].
 struct TypeNormalizer<'db> {
+    proof: Option<ProofEvidence<'db>>,
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
@@ -198,6 +218,7 @@ impl<'db> TypeNormalizer<'db> {
             resolve_impls,
             mark_divergent: true,
             folded: FxHashMap::default(),
+            proof: None,
             state: None,
         }
     }
@@ -252,7 +273,16 @@ fn normalize_projection<'db>(
     db: &'db dyn HirAnalysisDb,
     query: ProjectionQuery<'db>,
 ) -> NormalizedProjection<'db> {
+    normalize_projection_inner(db, query, &mut None)
+}
+
+fn normalize_projection_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    query: ProjectionQuery<'db>,
+    proof: &mut Option<ProofEvidence<'db>>,
+) -> NormalizedProjection<'db> {
     let mut normalizer = TypeNormalizer {
+        proof: proof.take(),
         db,
         scope: query.scope(db),
         assumptions: query.assumptions(db),
@@ -269,7 +299,9 @@ fn normalize_projection<'db>(
             cache: FxHashMap::default(),
         }),
     };
-    normalizer.fold_projection_inner(db, query.ty(db))
+    let result = normalizer.fold_projection_inner(db, query.ty(db));
+    *proof = normalizer.proof;
+    result
 }
 
 /// Resolving a projection can lower an impl's associated type, which can ask
@@ -290,6 +322,12 @@ fn normalize_projection_cycle_fn<'db>(
     value: NormalizedProjection<'db>,
     query: ProjectionQuery<'db>,
 ) -> NormalizedProjection<'db> {
+    if matches!(last, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        return *last;
+    }
+    if matches!(value, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        return value;
+    }
     let unresolved = NormalizedProjection::Ty(query.ty(db));
     if cycle.iteration() >= 8 && *last == unresolved {
         unresolved
@@ -514,6 +552,18 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
 
 impl<'db> TypeNormalizer<'db> {
     fn fold_uncached(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+        if let Some(proof) = &mut self.proof
+            && let TyData::ConstTy(term) = ty.data(db)
+            && term.needs_evaluation(db)
+            // Trait constants need the projection guard and the current environment below.
+            && !matches!(term.data(db), ConstTyData::Abstract(expr, _) if matches!(expr.data(db), ConstExpr::TraitConst(_)))
+        {
+            let (value, evidence) = super::const_ty::evaluate_witnessed(db, *term).into_parts();
+            proof.witnesses.extend(evidence.witnesses);
+            if value != *term {
+                return TyId::const_ty(db, value);
+            }
+        }
         match ty.data(self.db) {
             TyData::TyParam(p @ TyParam { owner, .. }) if p.is_trait_self() => {
                 if let Some(impl_) = owner.resolve_to::<ImplTrait>(self.db) {
@@ -614,9 +664,13 @@ impl<'db> TypeNormalizer<'db> {
                 };
                 let folded_eval = TypeEvalId::new(db, data, kind, eval.profile(db));
                 if self.resolve_impls
-                    && let Some(reduced) =
-                        eval_type_eval(db, folded_eval, self.scope, self.assumptions)
+                    && let (Some(reduced), evidence) =
+                        type_eval_with_proof(db, folded_eval, self.scope, self.assumptions)
+                            .into_parts()
                 {
+                    if let Some(proof) = &mut self.proof {
+                        proof.witnesses.extend(evidence.witnesses);
+                    }
                     if let Some(state) = &mut self.state {
                         state.work += 1;
                         if state.work > PROJECTION_WORK_LIMIT || state.budget == 0 {
@@ -676,7 +730,11 @@ impl<'db> TypeNormalizer<'db> {
                 self.resolve_impls,
                 self.mark_divergent,
             );
-            normalize_projection(db, query)
+            if self.proof.is_some() {
+                normalize_projection_inner(db, query, &mut self.proof)
+            } else {
+                normalize_projection(db, query)
+            }
         };
         match outcome {
             NormalizedProjection::Ty(ty) | NormalizedProjection::SelfDefined(ty) => ty,
@@ -787,6 +845,7 @@ impl<'db> TypeNormalizer<'db> {
                             &folded_assoc,
                             self.scope,
                             self.resolve_impls,
+                            self.proof.as_mut(),
                         ) {
                             ProjectionStep::Limit => None,
                             ProjectionStep::Unresolved => Some(folded_ty),
@@ -896,8 +955,15 @@ impl<'db> TypeNormalizer<'db> {
                         let use_ = use_.with_env(self.scope, self.assumptions);
                         let unresolved =
                             abstract_const_ty_from_assoc_const_use(db, use_, *expected_ty);
-                        const_ty_or_abstract_from_assoc_const_use(db, use_, *expected_ty)
-                            .filter(|&resolved| resolved != unresolved)
+                        if let Some(proof) = &mut self.proof {
+                            let (value, evidence) =
+                                super::const_ty::evaluate_witnessed(db, unresolved).into_parts();
+                            proof.witnesses.extend(evidence.witnesses);
+                            Some(value)
+                        } else {
+                            const_ty_or_abstract_from_assoc_const_use(db, use_, *expected_ty)
+                        }
+                        .filter(|&resolved| resolved != unresolved)
                     } else {
                         None
                     };
@@ -1004,12 +1070,38 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
 /// Evaluates a stuck `TyData::TypeEval` node under `EvalProfile::PureType`
 /// once its control-flow inputs are concrete. Returns `None` if evaluation is
 /// still blocked on generic parameters or inference variables.
-#[salsa::tracked(returns(copy), cycle_initial = eval_type_eval_cycle_initial)]
 pub(crate) fn eval_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     eval: super::ty_def::TypeEvalId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    *type_eval_with_proof(db, eval, scope, assumptions).value()
+}
+
+#[salsa::tracked(returns(clone), cycle_initial = eval_type_eval_cycle_initial)]
+fn type_eval_with_proof<'db>(
+    db: &'db dyn HirAnalysisDb,
+    eval: super::ty_def::TypeEvalId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> crate::analysis::probe::Witnessed<'db, Option<TyId<'db>>> {
+    let mut selected = Vec::new();
+    let result = eval_type_eval_inner(db, eval, scope, assumptions, &mut selected);
+    crate::analysis::probe::Witnessed::new(
+        result,
+        ProofEvidence {
+            witnesses: selected.into_iter().collect(),
+        },
+    )
+}
+
+fn eval_type_eval_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    eval: super::ty_def::TypeEvalId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    selected: &mut super::const_ty::ConstSelections<'db>,
 ) -> Option<TyId<'db>> {
     use super::const_ty::{
         ConstCaptureEnv, UnevaluatedConstPolicy, invalid_cause_from_eval_failure,
@@ -1019,7 +1111,7 @@ pub(crate) fn eval_type_eval<'db>(
     use crate::analysis::semantic::{
         ConstComputationId, ConstDesc, ConstEntry, ConstRepr, CtfeConfig, EffectProviderSubst,
         EvalOutcome, GenericSubst, ImplEnv, SemConstValue, SemOrigin, SemanticInstanceKey,
-        VerifiedConstValueId, describe_const_computation, type_const,
+        VerifiedConstValueId, describe_const_computation_with_selections, type_const,
     };
     use crate::analysis::ty::evidence::EvidenceList;
     use crate::hir_def::{CallableDef, Partial};
@@ -1063,7 +1155,9 @@ pub(crate) fn eval_type_eval<'db>(
                         if TyId::const_ty(db, *const_ty).has_var(db) {
                             return None;
                         }
-                        let evaluated = const_ty.evaluate(db, None);
+                        let (evaluated, proof) =
+                            super::const_ty::evaluate_witnessed(db, *const_ty).into_parts();
+                        selected.extend(proof.witnesses);
                         match evaluated.data(db) {
                             ConstTyData::Value(verified) => {
                                 inputs.push(ConstDesc::value(db, *verified, func.scope()));
@@ -1097,7 +1191,9 @@ pub(crate) fn eval_type_eval<'db>(
                 profile,
                 ..CtfeConfig::default()
             };
-            match describe_const_computation(db, request, config) {
+            // A compact call runs as a root, bypassing the machine's call instruction.
+            selected.extend(key.call_proof(db, None).witnesses);
+            match describe_const_computation_with_selections(db, request, config, selected) {
                 EvalOutcome::Ready(desc) => match desc.repr() {
                     ConstRepr::Value(verified) => match verified.value().value(db) {
                         SemConstValue::Type(result_ty) => Some(*result_ty),
@@ -1134,13 +1230,14 @@ pub(crate) fn eval_type_eval<'db>(
                 capture.clone(),
                 UnevaluatedConstPolicy::Evaluate,
             );
-            let evaluated = super::const_ty::evaluate_const_ty_in_context(
+            let ((evaluated, _), proof) = super::const_ty::evaluate_with_selection(
                 db,
                 const_ty,
                 Some(expected),
                 Some((scope, assumptions)),
             )
-            .0;
+            .into_parts();
+            selected.extend(proof.witnesses);
             match evaluated.data(db) {
                 ConstTyData::Value(verified) => match verified.value().value(db) {
                     SemConstValue::Type(result_ty) => Some(*result_ty),
@@ -1159,8 +1256,11 @@ fn eval_type_eval_cycle_initial<'db>(
     _: super::ty_def::TypeEvalId<'db>,
     _: ScopeId<'db>,
     _: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
+) -> crate::analysis::probe::Witnessed<'db, Option<TyId<'db>>> {
+    crate::analysis::probe::Witnessed::new(
+        Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle)),
+        ProofEvidence::default(),
+    )
 }
 
 #[cfg(test)]
@@ -1177,6 +1277,51 @@ mod tests {
     };
     use crate::hir_def::{CallableDef, IdentId, ItemKind, ModeMarker};
     use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn reflected_projection_chain_has_one_witness_per_impl() {
+        use crate::analysis::ty::adt_def::AdtRef;
+        use std::fmt::Write;
+
+        const STEPS: usize = 30;
+        let mut source = String::from("trait Project { type Output }\n");
+        for i in 0..STEPS {
+            let rhs = if i + 1 == STEPS {
+                "u8".to_owned()
+            } else {
+                format!("<Node{} as Project>::Output", i + 1)
+            };
+            writeln!(source, "struct Node{i} {{}}").unwrap();
+            writeln!(source, "impl Project for Node{i} {{ type Output = {rhs} }}").unwrap();
+        }
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("chain.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let project = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Trait(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let nodes = module.all_structs(&db);
+        // Catch duplicate evidence on a short suffix before trying the full chain.
+        for depth in [3, STEPS] {
+            let node = TyId::adt(&db, AdtRef::Struct(nodes[STEPS - depth]).as_adt(&db));
+            let inst = TraitInstId::new_simple(&db, project, vec![node]);
+            let projection = TyId::assoc_ty(&db, inst.trait_ref(&db), IdentId::new(&db, "Output"));
+            let (ty, proof) = super::normalize_reflection_input(
+                &db,
+                projection,
+                module.scope(),
+                PredicateListId::new(&db, vec![]),
+            )
+            .into_parts();
+            assert_eq!(ty, TyId::u8(&db));
+            assert_eq!(proof.witnesses.len(), depth);
+        }
+    }
 
     #[test]
     fn shared_dag_inside_projection() {

@@ -50,6 +50,7 @@ pub struct SStmtId(u32);
 entity_impl!(SStmtId);
 
 pub type SValueId = SLocalId;
+
 pub type SemanticProjectionPath<'db> = ProjectionPath<TyId<'db>, VariantIndex, SLocalId>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
@@ -262,6 +263,12 @@ impl<'db> SemanticLocalRole<'db> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct SBlock<'db> {
+    /// Commit before the indicated statement, or before the terminator for a trailing binding.
+    pub(crate) support_points: Vec<(
+        Option<SStmtId>,
+        SemOrigin<'db>,
+        crate::analysis::probe::Support<'db>,
+    )>,
     pub stmts: Vec<SStmt<'db>>,
     pub terminator: STerminator<'db>,
     pub unroll_hint: Option<bool>,
@@ -269,6 +276,7 @@ pub struct SBlock<'db> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct SemanticCalleeRef<'db> {
+    pub(crate) dispatch: Option<crate::analysis::ty::evidence::DispatchProof<'db>>,
     pub key: SemanticInstanceKey<'db>,
 }
 
@@ -291,6 +299,7 @@ pub enum CallSiteId {
 #[salsa::interned]
 #[derive(Debug)]
 pub struct SemanticConstRef<'db> {
+    pub(crate) support: crate::analysis::probe::Support<'db>,
     #[returns(copy)]
     pub instance: SemanticInstanceKey<'db>,
     #[returns(copy)]
@@ -621,6 +630,8 @@ pub enum SExpr<'db> {
     },
     ArrayRepeat {
         ty: TyId<'db>,
+        /// The written length, before array type normalization selects impls.
+        length: crate::analysis::ty::const_ty::ConstTyId<'db>,
         value: SOperand,
     },
     AggregateMake {
@@ -684,6 +695,9 @@ pub enum SExpr<'db> {
 /// Compile-time type construction operation evaluated under `EvalProfile::PureType`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TypeConstructOp<'db> {
+    /// Resolve a type value's projections when the expression is evaluated,
+    /// so the evaluation retains the implementations used by normalization.
+    Normalize(TyId<'db>),
     /// Apply a constructor or alias template to type and/or const arguments.
     Apply {
         base: crate::analysis::ty::ty_check::TypeConstructor<'db>,

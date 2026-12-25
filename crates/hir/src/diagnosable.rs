@@ -2189,7 +2189,8 @@ impl<'db> ImplTrait<'db> {
         let is_satisfied = |goal, span: DynLazySpan<'db>, out: &mut Vec<_>| {
             match trait_resolution::is_goal_satisfiable(db, solve_cx, goal) {
                 GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid => {}
-                GoalSatisfiability::NeedsConfirmation { .. } => {}
+                GoalSatisfiability::PendingDependency(_)
+                | GoalSatisfiability::NeedsConfirmation { .. } => {}
                 GoalSatisfiability::UnSat(_) => {
                     out.push(
                         TraitConstraintDiag::TraitBoundNotSat {
@@ -2361,7 +2362,10 @@ impl<'db> VariantView<'db> {
                 constraints_for(db, self.owner.into()),
             );
             let shape = normalized_ty.runtime_shape(db, assumptions);
-            if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+            use crate::analysis::ty::adt_def::RuntimeShape;
+            if shape != RuntimeShape::Representable
+                && !(shape == RuntimeShape::CompileTimeOnly && enum_.is_core_diag_site(db))
+            {
                 out.push(
                     TyLowerDiag::CompileTimeOnlyType {
                         shape,
@@ -2854,7 +2858,7 @@ impl<'db> Diagnosable<'db> for Func<'db> {
             && let Some(self_ty) = impl_.admissible_inherent_impl_ty(db)
         {
             let view = self.top_mod(db).ingot_view(db);
-            for cand in probe_method(
+            if let Ok(methods) = probe_method(
                 db,
                 view,
                 MethodProbe {
@@ -2863,17 +2867,15 @@ impl<'db> Diagnosable<'db> for Func<'db> {
                 },
                 self.scope(),
                 func_def.name(db).expect("impl methods have names"),
-            ) {
-                if cand.def != func_def {
-                    out.push(
-                        ty::diagnostics::ImplDiag::ConflictMethodImpl {
-                            primary: func_def,
-                            conflict_with: cand.def,
-                        }
-                        .into(),
-                    );
-                    break;
-                }
+            ) && let Some(cand) = methods.iter().find(|cand| cand.def != func_def)
+            {
+                out.push(
+                    ty::diagnostics::ImplDiag::ConflictMethodImpl {
+                        primary: func_def,
+                        conflict_with: cand.def,
+                    }
+                    .into(),
+                );
             }
         }
 
