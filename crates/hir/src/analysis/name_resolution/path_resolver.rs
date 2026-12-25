@@ -1376,6 +1376,15 @@ pub(crate) fn resolve_trait_path_definition<'db>(
     scope: ScopeId<'db>,
 ) -> Option<Trait<'db>> {
     let definition = resolve_type_path_definition(db, path, scope)?;
+    trait_from_definition(db, path, scope, definition)
+}
+
+pub(super) fn trait_from_definition<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    definition: NameResKind<'db>,
+) -> Option<Trait<'db>> {
     let kind = shadowed_trait(db, path, scope, definition).map_or(definition, |outer| outer.kind);
     match kind {
         NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) => Some(trait_),
@@ -3509,14 +3518,19 @@ fn pending_associated_items<'db>(
     }
     for &item in &crate::analysis::ty::trait_def::ingot_trait_env(db, view).pending_trait_impls {
         if pending_impl_may_apply(db, receiver, scope, assumptions, item.ty(db), item.into()) {
-            let visible =
-                traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db))
-                    .into_iter()
-                    .find(|&def| {
-                        declares(def)
-                            && crate::analysis::ty::trait_lower::pending_impl_args(db, item, def)
-                                .is_some()
-                    });
+            let available =
+                match traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db))
+                {
+                    Ok(available) => available,
+                    Err(reason) => {
+                        pending.push((None, reason));
+                        return;
+                    }
+                };
+            let visible = available.into_iter().find(|&def| {
+                declares(def)
+                    && crate::analysis::ty::trait_lower::pending_impl_args(db, item, def).is_some()
+            });
             pending.push((visible, PendingReason::PendingTraitPath));
         }
     }
@@ -3540,7 +3554,7 @@ fn visible_trait_candidates<'db, T>(
     if candidates.len() < 2 && pending.is_empty() && !sole_may_change {
         return Ok(candidates);
     }
-    let available = traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db));
+    let available = traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db))?;
     let visible = |candidate: &T| {
         let inst = inst(candidate);
         enclosing.contains(&inst) || available.contains(&inst.def(db))

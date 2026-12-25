@@ -624,8 +624,15 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                                 self.assumptions.implied_trait_defs(db),
                             )
                         },
-                        |def| IndexSet::from_iter([def]),
+                        |def| Ok(IndexSet::from_iter([def])),
                     );
+                    let defs = match defs {
+                        Ok(defs) => defs,
+                        Err(reason) => {
+                            self.candidates.pending_visibility = Some(reason);
+                            continue;
+                        }
+                    };
                     for def in defs {
                         let Some(&required) = def.method_defs(db).get(&self.method_name) else {
                             continue;
@@ -825,7 +832,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let checked = self.prune_inapplicable_trait_checks(checked);
         // Visibility precedes signature matching. Even an incompatible
         // override can remove the sole provider's exemption from imports.
+        let mut available = IndexSet::default();
         if self.filter == TraitFilter::Any {
+            if let Some(reason) = self.candidates.pending_visibility {
+                return Err(MethodSelectionError::PendingDependency(reason));
+            }
             super::traits_in_scope::require_trait_imports(self.db, self.scope)
                 .map_err(MethodSelectionError::PendingDependency)?;
             let applicable = || checked.iter().filter(|(_, check)| check.is_applicable());
@@ -842,13 +853,22 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             } else {
                 None
             };
+            if pending.is_some() || checked.len() >= 2 {
+                available = self
+                    .available_traits()
+                    .map_err(MethodSelectionError::PendingDependency)?;
+            }
             if let Some(reason) = pending
-                && !applicable().any(self.trait_visible())
+                && !applicable().any(|(cand, _)| available.contains(&cand.trait_def(self.db)))
             {
                 return Err(MethodSelectionError::PendingDependency(reason));
             }
         }
-        let visible = match visible_candidates(checked, || self.trait_visible()) {
+        let visible = match visible_candidates(checked, || {
+            |(cand, _)| {
+                self.filter != TraitFilter::Any || available.contains(&cand.trait_def(self.db))
+            }
+        }) {
             Ok(visible) => visible,
             // Suggests trait imports.
             Err(invisible) => {
@@ -1248,17 +1268,8 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         }
     }
 
-    /// Which trait candidates count among several: those of a trait in
-    /// scope, or every one when only callable traits are asked for.
-    fn trait_visible(
-        &self,
-    ) -> impl Fn(&(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)) -> bool {
-        let available = self.available_traits();
-        let callable = matches!(self.filter, TraitFilter::CallableTraits(_));
-        move |(cand, _)| callable || available.contains(&cand.trait_def(self.db))
-    }
-
-    fn available_traits(&self) -> IndexSet<Trait<'db>> {
+    /// Traits visible for unqualified method selection.
+    fn available_traits(&self) -> Result<IndexSet<Trait<'db>>, PendingReason> {
         // A callable value's shapes are intrinsic to its type.
         let shapes = callable_insts(self.db, self.receiver.canonical().value());
         traits_available_for_selection(
@@ -1290,6 +1301,7 @@ pub enum MethodSelectionError<'db> {
 
 #[derive(Default)]
 struct AssembledCandidates<'db> {
+    pending_visibility: Option<PendingReason>,
     pending_trait_paths: Vec<PendingMethod<'db>>,
     inherent_methods: FxHashSet<ProbedMethod<'db>>,
     traits: IndexSet<AssembledTraitMethodCand<'db>>,

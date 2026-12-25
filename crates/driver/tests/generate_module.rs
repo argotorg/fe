@@ -8345,3 +8345,55 @@ impl Outer for DepYes {}";
     check_witness(extra, "", "<Source::Out as Next>::End");
     check_witness_dependency(extra, "", "Step<bool>::End", false);
 }
+
+#[test]
+fn reflection_pending_supertrait_reexport() {
+    pending_extent(
+        "mod old { pub trait Base { const N: usize } }
+mod new { pub trait Base { const N: usize } }
+impl old::Base for Target { const N: usize = 1 }
+impl new::Base for Target { const N: usize = 2 }
+mod bridge {
+    pub use ingot::old::*
+    pub use ingot::generated::Base
+}
+trait Via: bridge::Base {}
+impl Mark for [u8; Target::N] {}
+static_assert(Target::N == 2)",
+        "pub use ingot::new::Base",
+    );
+}
+
+#[test]
+fn reflection_product_parameter_support() {
+    for reached in [true, false] {
+        let extra = format!(
+            "type Identity<T: Mark> = T
+const fn helper(_ (ref x, n): (ref Identity<DepYes>, own usize)) -> usize {{ n }}
+const fn length() -> usize {{
+    let v = DepYes {{}}
+    if {reached} {{ helper((ref v, 1)) }} else {{ 1 }}
+}}
+impl Outer for [u8; length()] {{}}"
+        );
+        check_witness_dependency(&extra, "", "[u8; 1]", reached);
+    }
+}
+
+#[test]
+fn reflection_supertrait_ignores_unrelated_pending_name() {
+    settled_extent(
+        "mod old { pub trait Base { const N: usize } }
+mod new { pub trait Base { const N: usize } }
+impl old::Base for Target { const N: usize = 1 }
+impl new::Base for Target { const N: usize = 2 }
+mod bridge {
+    pub use ingot::old::*
+    pub use ingot::generated::Other
+}
+trait Via: bridge::Base {}
+impl Mark for [u8; Target::N] {}
+static_assert(Target::N == 1)",
+        "pub use ingot::new::Base as Other",
+    );
+}

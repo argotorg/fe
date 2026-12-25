@@ -4262,6 +4262,15 @@ impl<'db> TyChecker<'db> {
         let assumptions = self.env.assumptions();
         let (ty, support) =
             super::ty_lower::lower_const_body_type(self.db, hir_ty, scope, assumptions);
+        self.record_annotation_support(site, support.clone());
+        *ty
+    }
+
+    fn record_annotation_support(
+        &mut self,
+        site: crate::analysis::semantic::SemOrigin<'db>,
+        support: crate::analysis::probe::Support<'db>,
+    ) {
         if self.records_const_dependencies() {
             self.env.const_dependencies.extend(
                 support
@@ -4270,8 +4279,7 @@ impl<'db> TyChecker<'db> {
                     .map(|demand| demand.term.operand(self.db)),
             );
         }
-        self.record_support(site, support.clone());
-        *ty
+        self.record_support(site, support);
     }
 
     fn lower_ty_at(

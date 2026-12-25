@@ -71,8 +71,8 @@ use crate::analysis::ty::{
     normalize::normalize_with_trait_evidence,
     provider::provider_semantics_for_specialized_call,
     shape::{
-        Shape, SumKind, check_param_product, is_param_product, lower_opaque_param,
-        lower_param_product, may_name_shape, sum_kind,
+        Shape, SumKind, check_param_product, is_param_product, lower_opaque_param, may_name_shape,
+        sum_kind, witnessed_param_product,
     },
     trait_def::TraitInstId,
     trait_lower::{complete_impl_trait, lower_impl_trait},
@@ -1145,10 +1145,14 @@ impl<'db> TyChecker<'db> {
                     diags.into_iter().for_each(|diag| self.push_diag(diag));
                     return Shape::Owned(TyId::invalid(db, InvalidCause::Other));
                 }
-                self.annotation(ty, crate::analysis::semantic::SemOrigin::Expr(expr));
-                lower_param_product(db, ty, scope, assumptions, self.env.owner().mode())
-                    .expect("a product lowers to its shape")
-                    .map_tys(self.db, &mut |ty| self.normalize_ty(ty))
+                let (shape, support) =
+                    witnessed_param_product(db, ty, scope, assumptions, self.env.owner().mode())
+                        .expect("a product lowers to its shape");
+                self.record_annotation_support(
+                    crate::analysis::semantic::SemOrigin::Expr(expr),
+                    support,
+                );
+                shape.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             // An associated shape's value, taken whole.
             Some(ty)

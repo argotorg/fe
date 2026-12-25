@@ -778,6 +778,18 @@ fn signature_support<'db>(
             .params(db)
             .filter_map(|param| param.hir(db)?.ty.to_opt());
         for hir in params.chain(func.ret_type_ref(db)) {
+            if let Some((_, evidence)) = crate::analysis::ty::shape::witnessed_param_product(
+                db,
+                hir,
+                func.scope(),
+                assumptions,
+                key.owner(db).mode(),
+            ) {
+                if !evidence.is_empty() {
+                    support.append(Binder::bind(func.into(), evidence).instantiate(db, args));
+                }
+                continue;
+            }
             support.append(ty_lower::declaration_support(
                 db,
                 func.into(),
@@ -862,6 +874,9 @@ enum CtfeSlot<'db> {
 enum CtfeValue<'db> {
     Value(CtfeConstValue<'db>),
     Ref(CtfeRef),
+    // A product carrying accesses lives only in the machine. Its fields
+    // must retain their places until the body destructures it.
+    Product(Rc<[CtfeValue<'db>]>),
 }
 
 #[derive(Clone)]
@@ -1587,7 +1602,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         )));
                     }
                 }
-                CtfeValue::Ref(_) => {
+                CtfeValue::Ref(_) | CtfeValue::Product(_) => {
                     return Err(EvalStop::Failed(EvalFailure::Invariant {
                         origin,
                         message: "CTFE request input contains a machine reference".into(),
@@ -1775,7 +1790,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Self::reject_asset_escape(&value, origin)?;
                 Ok(value.materialize(self.db))
             }
-            Ok(CtfeValue::Ref(_)) => Err(CtfeError::InvalidBorrow { origin }.into()),
+            Ok(CtfeValue::Ref(_) | CtfeValue::Product(_)) => {
+                Err(CtfeError::InvalidBorrow { origin }.into())
+            }
             Err(stop) => Err(stop),
         };
         self.frames.pop();
@@ -1836,7 +1853,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         Ok(value)
                     }
                 }
-                CtfeValue::Ref(_) => Err(CtfeError::InvalidBorrow { origin }.into()),
+                CtfeValue::Ref(_) | CtfeValue::Product(_) => {
+                    Err(CtfeError::InvalidBorrow { origin }.into())
+                }
             });
         if let Some((saved_steps, saved_limit)) = saved_budget {
             self.steps = saved_steps;
@@ -2122,7 +2141,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             // A callee may return a reference into a caller's frame, but never
             // into the frame that is about to be removed.
-            if matches!(&value, CtfeValue::Ref(r#ref) if r#ref.frame >= frame_idx) {
+            if matches!(&value, CtfeValue::Product(_))
+                || matches!(&value, CtfeValue::Ref(r#ref) if r#ref.frame >= frame_idx)
+            {
                 Err(CtfeError::InvalidBorrow { origin }.into())
             } else {
                 Ok(value)
@@ -2688,7 +2709,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Ok(self.eval_cast(result_ty, value, origin)?)
             }
             SExpr::AggregateMake { fields, .. } => {
-                let fields = self.eval_value_args(frame_idx, &fields, origin)?;
+                let fields = self.eval_args(frame_idx, &fields, origin)?;
+                if result_ty.is_tuple(self.db)
+                    && fields.iter().any(|v| !matches!(v, CtfeValue::Value(_)))
+                {
+                    return Ok(CtfeValue::Product(fields.into()));
+                }
+                let fields = fields
+                    .into_iter()
+                    .map(|v| match v {
+                        CtfeValue::Value(value) => Ok(value),
+                        _ => Err(CtfeError::InvalidBorrow { origin }),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 for index in 0..fields.len() {
                     self.commit_field(result_ty, 0, index, origin)?;
                 }
@@ -2869,7 +2902,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Ok(CtfeValue::Value(self.load_ref_value(&place, origin)?))
             }
             SExpr::Field { base, field } => {
-                let value = self.load_value(frame_idx, base, origin)?;
+                let value = match self.read_operand(frame_idx, base, origin)? {
+                    CtfeValue::Product(parts) => {
+                        return parts
+                            .get(field.0 as usize)
+                            .cloned()
+                            .ok_or_else(|| CtfeError::InvalidBody { origin }.into());
+                    }
+                    CtfeValue::Ref(reference) => self.load_ref_value(&reference, origin)?,
+                    CtfeValue::Value(value) => value,
+                };
                 self.commit_field(value.ty(self.db), 0, field.0 as usize, origin)?;
                 Ok(self
                     .project_value(&value, CtfePathElem::Field(field), origin)
@@ -2966,6 +3008,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .map(|arg| match arg {
                 CtfeValue::Value(value) => Ok(value),
                 CtfeValue::Ref(r#ref) => self.load_ref_value(&r#ref, origin),
+                CtfeValue::Product(_) => Err(CtfeError::InvalidBorrow { origin }),
             })
             .collect()
     }
@@ -7335,10 +7378,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         op: SOperand,
         origin: SemOrigin<'db>,
     ) -> Result<VariantIndex, CtfeError<'db>> {
-        let value = match self.slot_value(frame, op.value, op.sem_origin(origin))? {
-            CtfeValue::Value(value) => value,
-            CtfeValue::Ref(reference) => self.load_ref_value(&reference, origin)?,
-        };
+        let value = self.load_value(frame, op, origin)?;
         self.load_enum_variant(&value, origin)
     }
 
@@ -7385,6 +7425,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         match self.slot_value(frame_idx, operand.value, origin)? {
             CtfeValue::Value(value) => Ok(value),
             CtfeValue::Ref(reference) => self.load_ref_value(&reference, origin),
+            CtfeValue::Product(_) => Err(CtfeError::InvalidBorrow { origin }),
         }
     }
 
@@ -7394,16 +7435,40 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         place: &SPlace<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeRef> {
-        let root = self.slot_value(frame_idx, place.local, origin)?;
+        let mut root = self.slot_value(frame_idx, place.local, origin)?;
+        let mut path = place.path.iter();
+        // A product pattern projects owned parts in this frame. A borrowed
+        // part instead continues at the original place after its dereference.
+        let mut prefix = Vec::new();
+        while let CtfeValue::Product(parts) = root {
+            let Some(Projection::Field(index)) = path.next() else {
+                return Err(CtfeError::InvalidBorrow { origin }.into());
+            };
+            root = parts
+                .get(*index)
+                .cloned()
+                .ok_or(CtfeError::InvalidBody { origin })?;
+            prefix.push(CtfePathElem::Field(FieldIndex(
+                (*index)
+                    .try_into()
+                    .map_err(|_| CtfeError::InvalidBody { origin })?,
+            )));
+        }
         let mut resolved = match root {
-            CtfeValue::Ref(reference) => reference,
+            CtfeValue::Ref(reference) => {
+                if !prefix.is_empty() && !matches!(path.next(), Some(Projection::Deref)) {
+                    return Err(CtfeError::InvalidBorrow { origin }.into());
+                }
+                reference
+            }
             CtfeValue::Value(_) => CtfeRef {
                 frame: frame_idx,
                 root: place.local,
-                path: Vec::new(),
+                path: prefix,
             },
+            CtfeValue::Product(_) => unreachable!(),
         };
-        for elem in place.path.iter() {
+        for elem in path {
             let projection = match elem {
                 Projection::Field(field) => {
                     CtfePathElem::Field(FieldIndex((*field).try_into().map_err(|_| {
@@ -7487,17 +7552,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         r#ref: &CtfeRef,
         origin: SemOrigin<'db>,
     ) -> Result<CtfeProjected<'_, 'db>, CtfeError<'db>> {
-        let Some(CtfeSlot::Init(CtfeValue::Value(root))) =
-            self.frames[r#ref.frame].locals.get(r#ref.root.index())
+        let Some(CtfeSlot::Init(root)) = self.frames[r#ref.frame].locals.get(r#ref.root.index())
         else {
             return Err(CtfeError::InvalidBorrow { origin });
         };
-        r#ref
-            .path
-            .iter()
-            .try_fold(CtfeProjected::Local(root), |value, elem| {
-                value.project(self.db, elem, origin)
-            })
+        let mut root = root;
+        let mut path = r#ref.path.iter();
+        while let CtfeValue::Product(parts) = root {
+            let Some(CtfePathElem::Field(index)) = path.next() else {
+                return Err(CtfeError::InvalidBorrow { origin });
+            };
+            root = parts
+                .get(index.0 as usize)
+                .ok_or(CtfeError::InvalidBody { origin })?;
+        }
+        let CtfeValue::Value(root) = root else {
+            return Err(CtfeError::InvalidBorrow { origin });
+        };
+        path.try_fold(CtfeProjected::Local(root), |value, elem| {
+            value.project(self.db, elem, origin)
+        })
     }
 
     fn store_place(
