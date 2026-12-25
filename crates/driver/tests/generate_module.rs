@@ -7605,6 +7605,25 @@ impl Outer for [u8; length()] {{}}"
 }
 
 #[test]
+fn reflection_dispatched_destination() {
+    check_witness(
+        "pub trait Project { const fn pick(_ pair: mut (usize, usize)) -> mut usize }
+impl<T: Mark> Project for Holder<T> {
+ const fn pick(_ pair: mut (usize, usize)) -> mut usize { mut pair.0 }
+}
+const fn length() -> usize {
+ var pair: (usize, usize) = (1, 1)
+ let slot = mut Holder<DepYes>::pick(mut pair)
+ slot = 2
+ pair.1
+}
+impl Outer for [u8; length()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
 fn reflection_conditional_destination() {
     check_witness(
         &format!(

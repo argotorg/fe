@@ -907,7 +907,7 @@ enum BorrowJoin {
 
 #[derive(Default)]
 struct ControlGuard<'db> {
-    inputs: Witnesses<'db>,
+    inputs: indexmap::IndexSet<crate::hir_def::ImplTrait<'db>>,
     destinations: FxHashMap<BorrowJoin, Vec<GuardedDestination<'db>>>,
 }
 
@@ -2271,6 +2271,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     Ok(value)
                 }
             });
+        // A dispatched projection can select any part of the root. Carry
+        // that choice across returns and yields until a store actually
+        // happens. A reborrow cannot narrow the unknown alternatives.
+        if let Ok(CtfeValue::Ref(reference)) = &mut result
+            && !self.frames[frame_idx].call_support.is_empty()
+        {
+            reference.alternatives.push(GuardedDestination {
+                frame: reference.frame,
+                root: reference.root,
+                components: Vec::new(),
+                exact: false,
+                inputs: self.frames[frame_idx].call_support.clone(),
+            });
+        }
         if let Err(EvalStop::Blocked(info)) = &mut result {
             let frame = &self.frames[frame_idx];
             info.frontier.push(BlockedFrame {
@@ -8997,6 +9011,24 @@ mod tests {
         },
         test_db::HirAnalysisTestDb,
     };
+
+    #[test]
+    fn loop_guard_retains_each_witness_once() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "loop_guard.fe".into(),
+            "trait Mark {} impl Mark for bool {} impl Mark for u8 {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let witnesses = module.all_impl_traits(&db);
+        assert_eq!(witnesses.len(), 2);
+        let mut guard = ControlGuard::default();
+        for _ in 0..32 {
+            guard.inputs.extend(witnesses.iter().copied());
+        }
+        assert_eq!(guard.inputs.len(), 2);
+        assert!(witnesses.iter().all(|input| guard.inputs.contains(input)));
+    }
 
     #[test]
     fn asset_eq_bytes_charges_mismatched_needle() {
