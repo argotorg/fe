@@ -454,7 +454,7 @@ impl<'db> NameDerivation<'db> {
     /// scope, a definition shadows a named import, which shadows a glob
     /// import, and those shadow the names of lexical parents, external ingots
     /// and builtin types, in that order.
-    pub(super) fn cmp_precedence(&self, other: &Self) -> cmp::Ordering {
+    pub(crate) fn cmp_precedence(&self, other: &Self) -> cmp::Ordering {
         let rank = |derivation: &Self| match derivation {
             NameDerivation::Prim => 0,
             NameDerivation::External => 1,

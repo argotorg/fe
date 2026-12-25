@@ -144,6 +144,19 @@ impl<'db> SemanticInstanceKey<'db> {
         )
     }
 
+    pub(crate) fn signature_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        signature: PredicateListId<'db>,
+    ) -> EvidenceList<'db> {
+        instance_evidence(
+            db,
+            signature,
+            self.evidence(db),
+            TraitSolveCx::new(db, self.impl_env(db).normalization_scope(db)),
+        )
+    }
+
     pub fn typed_body(self, db: &'db dyn HirAnalysisDb) -> &'db TypedBody<'db> {
         instantiated_typed_body(db, self)
     }
@@ -363,12 +376,7 @@ pub fn instantiated_typed_body<'db>(
         let (scope, assumptions) = (env.normalization_scope(db), env.assumptions(db));
         body = body.with_known_params(db, |shape| normalize_ty(db, shape, scope, assumptions));
     }
-    let evidence = instance_evidence(
-        db,
-        body.signature(),
-        key.evidence(db),
-        TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
-    );
+    let evidence = key.signature_evidence(db, body.signature());
     body.bind_evidence(db, evidence);
     // A body's row provider parameters are the providers its call binds.
     let owner = match key.owner(db) {

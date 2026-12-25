@@ -755,10 +755,88 @@ struct CtfeMachine<'db, 'body> {
     code_string_bytes: usize,
 }
 
+type Witnesses<'db> = Vec<crate::hir_def::ImplTrait<'db>>;
+
+/// A value depends on its own inputs and the inputs of its components.
+/// Projections inherit the former but never those of sibling components.
+#[derive(Clone, Default)]
+struct ValueSupport<'db> {
+    inputs: Witnesses<'db>,
+    fields: FxHashMap<usize, ValueSupport<'db>>,
+}
+
+impl<'db> ValueSupport<'db> {
+    fn extend(&mut self, inputs: impl IntoIterator<Item = crate::hir_def::ImplTrait<'db>>) {
+        for input in inputs {
+            if !self.inputs.contains(&input) {
+                self.inputs.push(input);
+            }
+        }
+    }
+
+    fn collect(&self, out: &mut Witnesses<'db>) {
+        out.extend(&self.inputs);
+        for field in self.fields.values() {
+            field.collect(out);
+        }
+    }
+
+    fn projected(&self, path: &[CtfePathElem]) -> Self {
+        let mut current = self;
+        let mut support = Self::default();
+        for step in path {
+            support.extend(current.inputs.iter().copied());
+            let Some(child) = current.fields.get(&step.component()) else {
+                return support;
+            };
+            current = child;
+        }
+        support.extend(current.inputs.iter().copied());
+        support.fields.clone_from(&current.fields);
+        support
+    }
+}
+
+impl CtfePathElem {
+    fn component(&self) -> usize {
+        match self {
+            Self::Field(field) | Self::VariantField { field, .. } => field.0 as usize,
+            Self::Index(index) => *index,
+        }
+    }
+}
+
+// A condition controls execution until its immediate postdominator. A
+// synthetic exit handles separate returns and early exits uniformly.
+fn control_joins(body: &SemanticBody<'_>) -> Vec<Option<usize>> {
+    use petgraph::{algo::dominators::simple_fast, graph::DiGraph};
+    let mut graph = DiGraph::<(), ()>::new();
+    let nodes: Vec<_> = body.blocks.iter().map(|_| graph.add_node(())).collect();
+    let exit = graph.add_node(());
+    for (block, &node) in body.blocks.iter().zip(&nodes) {
+        let successors = block.terminator.kind.successors();
+        if successors.is_empty() {
+            graph.add_edge(exit, node, ());
+        }
+        for next in successors {
+            graph.add_edge(nodes[next.index()], node, ());
+        }
+    }
+    let dom = simple_fast(&graph, exit);
+    nodes
+        .into_iter()
+        .map(|node| dom.immediate_dominator(node).map(|n| n.index()))
+        .collect()
+}
+
 struct CtfeFrame<'db, 'body> {
     body: &'body SemanticBody<'db>,
     locals: Vec<CtfeSlot<'db>>,
-    support: FxHashMap<SLocalId, Vec<crate::hir_def::ImplTrait<'db>>>,
+    support: FxHashMap<SLocalId, ValueSupport<'db>>,
+    joins: Option<Vec<Option<usize>>>,
+    control: FxHashMap<usize, ValueSupport<'db>>,
+    // Structured result of a copy, construction or projection.
+    result_support: ValueSupport<'db>,
     current: usize,
     statement: usize,
     /// Caller expression/statement origin that entered this frame.
@@ -779,6 +857,9 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
             body,
             locals,
             support: FxHashMap::default(),
+            joins: None,
+            control: FxHashMap::default(),
+            result_support: ValueSupport::default(),
             current: 0,
             statement: 0,
             call_origin: None,
@@ -2025,40 +2106,42 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let mut frame = CtfeFrame::new(body, locals).with_call_origin(origin);
         frame.support = support;
         self.frames.push(frame);
-        let mut result = self.run_frame(frame_idx).and_then(|value| {
-            // A projection's frame outlives the call: its caller's `end`
-            // runs the slide, and the yield may name the frame's locals.
-            if self.frames[frame_idx].suspended {
-                self.opened_session = Some(frame_idx);
-                return Ok(value);
-            }
-            if !self.frames[frame_idx].sessions.is_empty() {
-                return Err(EvalStop::Failed(EvalFailure::Invariant {
-                    origin,
-                    message: "CTFE frame returned with an open projection session".into(),
-                }));
-            }
-            // Returning an ordinary value reads the referent before its frame
-            // disappears. Returning a capability preserves the ref.
-            if let CtfeValue::Ref(r#ref) = &value
-                && instance
-                    .normalized_result_ty(self.db)
-                    .as_capability(self.db)
-                    .is_none()
-            {
-                return self
-                    .load_ref_value(r#ref, origin)
-                    .map(CtfeValue::Value)
-                    .map_err(Into::into);
-            }
-            // A callee may return a reference into a caller's frame, but never
-            // into the frame that is about to be removed.
-            if matches!(&value, CtfeValue::Ref(r#ref) if r#ref.frame >= frame_idx) {
-                Err(CtfeError::InvalidBorrow { origin }.into())
-            } else {
-                Ok(value)
-            }
-        });
+        let mut result = self
+            .run_frame(frame_idx, caller.map(|(idx, _)| idx))
+            .and_then(|value| {
+                // A projection's frame outlives the call: its caller's `end`
+                // runs the slide, and the yield may name the frame's locals.
+                if self.frames[frame_idx].suspended {
+                    self.opened_session = Some(frame_idx);
+                    return Ok(value);
+                }
+                if !self.frames[frame_idx].sessions.is_empty() {
+                    return Err(EvalStop::Failed(EvalFailure::Invariant {
+                        origin,
+                        message: "CTFE frame returned with an open projection session".into(),
+                    }));
+                }
+                // Returning an ordinary value reads the referent before its frame
+                // disappears. Returning a capability preserves the ref.
+                if let CtfeValue::Ref(r#ref) = &value
+                    && instance
+                        .normalized_result_ty(self.db)
+                        .as_capability(self.db)
+                        .is_none()
+                {
+                    return self
+                        .load_ref_value(r#ref, origin)
+                        .map(CtfeValue::Value)
+                        .map_err(Into::into);
+                }
+                // A callee may return a reference into a caller's frame, but never
+                // into the frame that is about to be removed.
+                if matches!(&value, CtfeValue::Ref(r#ref) if r#ref.frame >= frame_idx) {
+                    Err(CtfeError::InvalidBorrow { origin }.into())
+                } else {
+                    Ok(value)
+                }
+            });
         if let Err(EvalStop::Blocked(info)) = &mut result {
             let frame = &self.frames[frame_idx];
             info.frontier.push(BlockedFrame {
@@ -2077,7 +2160,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     /// drops every finished frame on top of the stack.
     fn finish_session(&mut self, frame_idx: usize) -> EvalResult<'db, ()> {
         self.frames[frame_idx].suspended = false;
-        self.run_frame(frame_idx)?;
+        self.run_frame(frame_idx, None)?;
         if self.frames[frame_idx].suspended || !self.frames[frame_idx].sessions.is_empty() {
             return Err(EvalStop::Failed(EvalFailure::Invariant {
                 origin: SemOrigin::Synthetic,
@@ -2226,10 +2309,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
-    fn run_frame(&mut self, frame_idx: usize) -> EvalResult<'db, CtfeValue<'db>> {
+    fn run_frame(
+        &mut self,
+        frame_idx: usize,
+        caller: Option<usize>,
+    ) -> EvalResult<'db, CtfeValue<'db>> {
         let body = self.frames[frame_idx].body;
         loop {
-            let block = &body.blocks[self.frames[frame_idx].current];
+            let current = self.frames[frame_idx].current;
+            let block = &body.blocks[current];
+            self.frames[frame_idx].control.remove(&current);
             self.frames[frame_idx].statement = 0;
             for stmt in &block.stmts {
                 self.bump(stmt.origin)?;
@@ -2238,6 +2327,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
+            let start = self.term_support.as_ref().map(|p| p.witnesses.len());
             match &block.terminator.kind {
                 STerminatorKind::Goto(bb) => self.frames[frame_idx].current = bb.index(),
                 STerminatorKind::Branch {
@@ -2303,7 +2393,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into());
                 }
                 STerminatorKind::Return(Some(value)) => {
-                    return Ok(self.read_operand(frame_idx, *value, term_origin)?);
+                    let result = self.read_operand(frame_idx, *value, term_origin)?;
+                    if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
+                        // A caller may project the result. Only flatten a whole
+                        // return value at the boundary of a constant evaluation.
+                        if let Some(caller) = caller {
+                            proof.witnesses.truncate(start);
+                            self.frames[caller].result_support = self.frames[frame_idx]
+                                .support
+                                .get(&value.value)
+                                .cloned()
+                                .unwrap_or_default();
+                        }
+                        for guard in self.frames[frame_idx].control.values() {
+                            guard.collect(&mut proof.witnesses);
+                        }
+                    }
+                    return Ok(result);
                 }
                 STerminatorKind::Return(None) => {
                     return Ok(CtfeValue::Value(CtfeConstValue::unit()));
@@ -2315,6 +2421,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     frame.suspended = true;
                     return Ok(value);
                 }
+            }
+            if let (Some(start), Some(proof)) = (start, &mut self.term_support)
+                && proof.witnesses.len() > start
+            {
+                let frame = &mut self.frames[frame_idx];
+                let join = frame.joins.get_or_insert_with(|| control_joins(body))[current]
+                    .unwrap_or(body.blocks.len());
+                frame
+                    .control
+                    .entry(join)
+                    .or_default()
+                    .extend(proof.witnesses.drain(start..));
             }
         }
     }
@@ -2329,7 +2447,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let start = self.term_support.as_ref().map(|p| p.witnesses.len());
                 let value = self.eval_expr(frame_idx, ty, expr, origin)?;
                 if let Some(start) = start {
-                    self.save_support(frame_idx, dst, start);
+                    let mut result = std::mem::take(&mut self.frames[frame_idx].result_support);
+                    self.finish_support(frame_idx, &mut result, start);
+                    let support = &mut self.frames[frame_idx].support;
+                    if result.inputs.is_empty() && result.fields.is_empty() {
+                        support.remove(&dst);
+                    } else {
+                        support.insert(dst, result);
+                    }
                 }
                 if let Some(session) = self.opened_session.take() {
                     self.frames[frame_idx].sessions.insert(stmt.id, session);
@@ -2339,16 +2464,28 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             SStmtKind::Store { dst, src } => {
                 let start = self.term_support.as_ref().map(|p| p.witnesses.len());
                 let place = self.resolve_place(frame_idx, &dst, origin)?;
-                if place.path.is_empty()
-                    && let (Some(start), Some(proof)) = (start, &mut self.term_support)
-                {
-                    proof.witnesses.truncate(start);
-                }
+                let source_start = self.term_support.as_ref().map(|p| p.witnesses.len());
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, src, origin)? else {
                     return Err(CtfeError::InvalidBorrow { origin }.into());
                 };
-                if let Some(start) = start {
-                    self.save_support(place.frame, place.root, start);
+                if let (Some(start), Some(source_start), Some(proof)) =
+                    (start, source_start, &mut self.term_support)
+                {
+                    proof.witnesses.truncate(source_start);
+                    let mut result = self.frames[frame_idx]
+                        .support
+                        .get(&src.value)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.finish_support(frame_idx, &mut result, start);
+                    let mut target = self.frames[place.frame]
+                        .support
+                        .entry(place.root)
+                        .or_default();
+                    for step in &place.path {
+                        target = target.fields.entry(step.component()).or_default();
+                    }
+                    *target = result;
                 }
                 self.store_place(place, value, origin)?;
             }
@@ -2396,6 +2533,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         return Err(CtfeError::NotConstEvaluable { origin }.into());
                     }
                     let place = self.resolve_place(frame_idx, &arg.place, origin)?;
+                    if let Some(proof) = &mut self.term_support
+                        && let Some(root) = self.frames[place.frame].support.get(&place.root)
+                    {
+                        root.projected(&place.path).collect(&mut proof.witnesses);
+                    }
                     let r#ref = CtfeRef {
                         frame: place.frame,
                         root: place.root,
@@ -2421,7 +2563,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     if let (Some(start), Some(proof)) = (start, &self.term_support)
                         && matches!(
                             ctfe_extern_intrinsic_kind(self.db, func),
-                            Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Implements))
+                            Some(CtfeExternIntrinsic::Reflect(_))
                         )
                     {
                         self.selected.extend(&proof.witnesses[start..]);
@@ -2434,6 +2576,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // A body consumes arguments through its parameter locals.
                 if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
                     proof.witnesses.truncate(start);
+                    // Closed bounds are proved at instantiation, even when the
+                    // callee never dispatches a method through the bound.
+                    let goals = callee.key.typed_body(self.db).signature();
+                    let evidence = callee.key.signature_evidence(self.db, goals);
+                    evidence.record(self.db, goals, proof);
                     if let Some(dispatch) = callee.dispatch {
                         dispatch.record(self.db, proof);
                     }
@@ -2498,7 +2645,35 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
         self.bump(origin)?;
-        match expr {
+        let start = self.term_support.as_ref().map(|p| p.witnesses.len());
+        let mut projection = None;
+        let mut fields = None;
+        if start.is_some() {
+            match &expr {
+                SExpr::UseValue(op) | SExpr::Forward(op) => projection = Some((op.value, vec![])),
+                SExpr::Field { base, field }
+                | SExpr::ExtractEnumField {
+                    value: base, field, ..
+                } => projection = Some((base.value, vec![CtfePathElem::Field(*field)])),
+                SExpr::AggregateMake { fields: args, .. }
+                | SExpr::EnumMake { fields: args, .. } => {
+                    fields = Some(
+                        args.iter()
+                            .enumerate()
+                            .filter_map(|(idx, op)| {
+                                self.frames[frame_idx]
+                                    .support
+                                    .get(&op.value)
+                                    .cloned()
+                                    .map(|v| (idx, v))
+                            })
+                            .collect(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let result = match expr {
             SExpr::Call { .. } | SExpr::Const(SConst::Ref(..)) => {
                 unreachable!("calls are dispatched separately")
             }
@@ -2730,6 +2905,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::ReadPlace { place } | SExpr::InspectPlace { place } => {
                 let place = self.resolve_place(frame_idx, &place, origin)?;
+                if let Some(root) = self.frames[place.frame].support.get(&place.root) {
+                    self.frames[frame_idx].result_support = root.projected(&place.path);
+                }
                 let r#ref = CtfeRef {
                     frame: place.frame,
                     root: place.root,
@@ -2745,8 +2923,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::Index { base, index } => {
                 let value = self.load_value(frame_idx, base, origin)?;
+                if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
+                    proof.witnesses.truncate(start);
+                }
                 let index_value = self.load_value(frame_idx, index, origin)?;
                 let index = self.index_from_value(index_value, origin)?;
+                if let Some(root) = self.frames[frame_idx].support.get(&base.value) {
+                    self.frames[frame_idx].result_support =
+                        root.projected(&[CtfePathElem::Index(index)]);
+                }
                 Ok(self
                     .project_value(&value, CtfePathElem::Index(index), origin)
                     .map(CtfeValue::Value)?)
@@ -2773,6 +2958,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     root: place.root,
                     path: place.path.into_boxed_slice(),
                 };
+                if let Some(root) = self.frames[r#ref.frame].support.get(&r#ref.root) {
+                    self.frames[frame_idx].result_support = root.projected(&r#ref.path);
+                }
                 // Forming a borrow checks its projections, as at runtime, even
                 // when the borrow is never read or written. The check copies
                 // nothing, so it costs no more than resolving the place did.
@@ -2806,7 +2994,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             SExpr::CodeRegionOffset { .. } | SExpr::CodeRegionLen { .. } => {
                 Err(CtfeError::NotConstEvaluable { origin }.into())
             }
+        };
+        if let (Some(start), Some(proof)) = (start, &mut self.term_support) {
+            let frame = &mut self.frames[frame_idx];
+            if let Some((local, path)) = projection {
+                proof.witnesses.truncate(start);
+                if let Some(root) = frame.support.get(&local) {
+                    frame.result_support = root.projected(&path);
+                }
+            } else if let Some(fields) = fields {
+                proof.witnesses.truncate(start);
+                frame.result_support.fields = fields;
+            }
         }
+        result
     }
 
     fn admit_extern_call(
@@ -6303,6 +6504,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<TyId<'db>, CtfeError<'db>> {
+        let start = self.term_support.as_ref().map(|p| p.witnesses.len());
+        let ty = self.normalize_type_operand(ty, scope, assumptions, origin)?;
+        if let (Some(start), Some(proof)) = (start, &self.term_support) {
+            self.selected.extend(&proof.witnesses[start..]);
+        }
+        Ok(ty)
+    }
+
+    fn normalize_type_operand(
+        &mut self,
+        ty: TyId<'db>,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<TyId<'db>, CtfeError<'db>> {
         let (ty, proof) = crate::analysis::ty::normalize::normalize_reflection_input(
             self.db,
             ty,
@@ -6310,7 +6526,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             assumptions,
         )
         .into_parts();
-        self.selected.extend(proof.witnesses);
+        if let Some(support) = &mut self.term_support {
+            support.witnesses.extend(proof.witnesses);
+        }
         CtfeError::check_pending(self.db, origin, ty)?;
         Ok(ty)
     }
@@ -6716,7 +6934,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             field.index,
             owner.generic_args(db),
         );
-        self.normalize_reflected_input(
+        self.normalize_type_operand(
             raw,
             adt.scope(db),
             crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
@@ -7166,16 +7384,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .collect()
     }
 
-    fn save_support(&mut self, frame: usize, local: SLocalId, start: usize) {
+    fn finish_support(&mut self, frame: usize, result: &mut ValueSupport<'db>, start: usize) {
         let proof = self.term_support.as_mut().expect("tracing constant");
-        let support = &mut self.frames[frame].support;
-        if start == proof.witnesses.len() {
-            support.remove(&local);
-        } else {
-            let mut inputs = proof.witnesses.split_off(start);
-            let mut seen = rustc_hash::FxHashSet::default();
-            inputs.retain(|item| seen.insert(*item));
-            support.insert(local, inputs);
+        result.extend(proof.witnesses.drain(start..));
+        for guard in self.frames[frame].control.values() {
+            result.extend(guard.inputs.iter().copied());
         }
     }
 
@@ -7188,7 +7401,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         if let Some(proof) = &mut self.term_support
             && let Some(inputs) = self.frames[frame_idx].support.get(&local)
         {
-            proof.witnesses.extend(inputs);
+            inputs.collect(&mut proof.witnesses);
         }
         match self.frames[frame_idx].locals.get(local.index()) {
             Some(CtfeSlot::Init(value)) => Ok(value.clone()),
@@ -7236,7 +7449,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         place: &SPlace<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<ResolvedPlace, CtfeError<'db>> {
-        let mut resolved = match self.read_slot(frame_idx, place.local, origin)? {
+        let start = self.term_support.as_ref().map(|p| p.witnesses.len());
+        let root = self.read_slot(frame_idx, place.local, origin)?;
+        if let (Some(start), Some(proof), CtfeValue::Value(_)) =
+            (start, &mut self.term_support, &root)
+        {
+            proof.witnesses.truncate(start);
+        }
+        let mut resolved = match root {
             CtfeValue::Ref(r#ref) => ResolvedPlace {
                 frame: r#ref.frame,
                 root: r#ref.root,
@@ -7778,7 +7998,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
         let ty = match op {
             TypeConstructOp::Normalize(ty) => {
-                let ty = self.normalize_reflected_input(
+                let ty = self.normalize_type_operand(
                     ty,
                     instance.key(self.db).owner(self.db).scope(),
                     instance.assumptions(self.db),
@@ -7880,8 +8100,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     use crate::analysis::ty::ty_error::{
                         demanded_ground_const_cause, first_invalid_ty_cause,
                     };
-                    let form =
-                        machine.normalize_reflected_input(form, scope, assumptions, origin)?;
+                    let form = machine.normalize_type_operand(form, scope, assumptions, origin)?;
                     if let Some(cause) = first_invalid_ty_cause(machine.db, form)
                         .or_else(|| demanded_ground_const_cause(machine.db, form))
                     {

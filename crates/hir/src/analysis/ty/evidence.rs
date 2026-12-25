@@ -80,40 +80,73 @@ impl<'db> DispatchProof<'db> {
         db: &'db dyn HirAnalysisDb,
         proof: &mut super::trait_resolution::ProofEvidence<'db>,
     ) {
-        if let ImplementorOrigin::Hir(item) = self.selected.origin(db) {
-            proof.admit(
-                db,
-                item,
-                self.goal
-                    .assoc_type_bindings(db)
-                    .keys()
-                    .map(|k| k.name)
-                    .collect(),
-            );
+        record_implementation(db, proof, self.selected, self.goal);
+        if let Some(selection) = self.evidence {
+            let mut work = Vec::new();
+            selection.push_conditions(db, &mut work);
+            record_prerequisites(db, proof, work);
         }
-        if let Some(selection) = self.evidence
-            && let Evidence::Impl { conds, .. } = selection.data(db)
-        {
-            let mut work = conds.clone();
-            while let Some(id) = work.pop() {
-                match id.data(db) {
-                    Evidence::Impl {
-                        selected, conds, ..
-                    } => {
-                        if let ImplementorOrigin::Hir(item) = selected.origin(db) {
-                            proof.admit(db, item, Vec::new());
-                        }
-                        work.extend(conds);
-                    }
-                    Evidence::AssocTyBound(owner) => work.push(*owner),
-                    Evidence::Assumption(_) => {}
+    }
+}
+
+fn record_implementation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    selected: ImplementorId<'db>,
+    goal: TraitInstId<'db>,
+) {
+    if let ImplementorOrigin::Hir(item) = selected.origin(db) {
+        proof.admit(
+            db,
+            item,
+            goal.assoc_type_bindings(db)
+                .keys()
+                .map(|k| k.name)
+                .collect(),
+        );
+    }
+}
+
+// Evidence identities deliberately omit associated equalities. Pair each
+// proof with the instantiated goal at its use, including nested conditions.
+fn record_prerequisites<'db>(
+    db: &'db dyn HirAnalysisDb,
+    proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    mut work: Vec<(EvidenceId<'db>, TraitInstId<'db>)>,
+) {
+    while let Some((id, goal)) = work.pop() {
+        match id.data(db) {
+            Evidence::Impl { selected, .. } => {
+                record_implementation(db, proof, *selected, goal);
+                id.push_conditions(db, &mut work);
+            }
+            Evidence::AssocTyBound(owner) => {
+                if let TyData::AssocTy(projection) = goal.self_ty(db).data(db) {
+                    work.push((*owner, projection.trait_.as_predicate(db)));
                 }
             }
+            Evidence::Assumption(_) => {}
         }
     }
 }
 
 impl<'db> EvidenceId<'db> {
+    fn push_conditions(self, db: &'db dyn HirAnalysisDb, work: &mut Vec<(Self, TraitInstId<'db>)>) {
+        if let Evidence::Impl {
+            instantiated,
+            conds,
+            ..
+        } = self.data(db)
+        {
+            work.extend(
+                conds
+                    .iter()
+                    .copied()
+                    .zip(instantiated.constraints(db).list(db).iter().copied()),
+            );
+        }
+    }
+
     /// The implementation this proof applies, answering `goal`; none for an
     /// assumption.
     pub fn answering(
@@ -213,6 +246,21 @@ pub struct EvidenceList<'db> {
 }
 
 impl<'db> EvidenceList<'db> {
+    pub(crate) fn record(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        goals: PredicateListId<'db>,
+        proof: &mut super::trait_resolution::ProofEvidence<'db>,
+    ) {
+        let work = self
+            .entries(db)
+            .iter()
+            .zip(goals.list(db))
+            .filter_map(|(id, &goal)| id.map(|id| (id, goal)))
+            .collect();
+        record_prerequisites(db, proof, work);
+    }
+
     /// A list that supplies no proofs.
     pub fn none(db: &'db dyn HirAnalysisDb) -> Self {
         Self::new(db, Vec::new())

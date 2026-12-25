@@ -1,6 +1,9 @@
 //! Pending imports and generated implementation locality (SPEC sections 4.3 and 4.4).
 use crate::analysis::{
-    name_resolution::{NameDerivation, NameResBucket, NameResolutionError, walk_open},
+    name_resolution::{
+        NameDerivation, NameResBucket, NameResolutionError, glob_resolutions, is_use_visible,
+        walk_open,
+    },
     probe::Choice,
 };
 use crate::{
@@ -22,6 +25,7 @@ type ImportQuery<'db> = (Use<'db>, NameDomain, Option<IdentId<'db>>);
 pub(crate) struct CheckCx<'db> {
     question: Option<(NameDomain, bool)>,
     use_memo: FxHashMap<ImportQuery<'db>, Option<Mod<'db>>>,
+    resolving: FxHashSet<Use<'db>>,
     use_visited: FxHashSet<ImportQuery<'db>>,
 }
 
@@ -69,7 +73,17 @@ fn use_bound_name<'db>(db: &'db dyn HirAnalysisDb, u: Use<'db>) -> Option<IdentI
 #[derive(Clone, Copy)]
 struct PendingImport<'db> {
     pending_mod: Mod<'db>,
-    bound_name: Option<IdentId<'db>>, // None => glob import (`*`)
+    source: Use<'db>,
+}
+
+impl<'db> PendingImport<'db> {
+    fn derivation(self, db: &'db dyn HirAnalysisDb) -> NameDerivation<'db> {
+        if self.source.is_glob(db) {
+            NameDerivation::GlobImported(self.source)
+        } else {
+            NameDerivation::NamedImported(self.source)
+        }
+    }
 }
 
 /// Returns the pending module that `use_item` crosses into, following
@@ -88,7 +102,9 @@ fn use_crosses_pending_mod<'db>(
     if !cx.use_visited.insert((use_item, domain, wanted)) {
         return None;
     }
+    cx.resolving.insert(use_item);
     let result = use_crosses_pending_mod_uncached(db, use_item, wanted, domain, cx);
+    cx.resolving.remove(&use_item);
     // A settled prefix can shadow a pending glob inspected on the way.
     // Its negative answer says nothing about those nested imports.
     if is_top || result.is_some() {
@@ -167,6 +183,7 @@ fn use_crosses_pending_mod_uncached<'db>(
             if let Some(m) = mod_scope_reexport_pending(
                 db,
                 mod_scope,
+                matches!(segs[idx + 1], Partial::Present(UsePathSegment::Glob)).then_some(scope),
                 next_name,
                 if idx + 1 == prefixes.len() {
                     domain
@@ -187,17 +204,33 @@ fn use_crosses_pending_mod_uncached<'db>(
 fn mod_scope_reexport_pending<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_scope: ScopeId<'db>,
+    glob_from: Option<ScopeId<'db>>,
     wanted: Option<IdentId<'db>>,
     domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
+    if let Some(from) = glob_from {
+        // A glob filters each layer for visibility before applying precedence.
+        let visible = wanted
+            .map(|name| glob_resolutions(db, mod_scope, from, name))
+            .unwrap_or_default();
+        return collect_pending_imports(db, mod_scope, wanted, domain, Some(from), cx)
+            .into_iter()
+            .find(|i| {
+                !visible.iter().any(|r| {
+                    r.domain.intersects(domain)
+                        && r.derivation.cmp_precedence(&i.derivation(db)).is_gt()
+                })
+            })
+            .map(|i| i.pending_mod);
+    }
     if let Some(name) = wanted {
         // Reuse ordinary layer precedence at every hop, without lexical fallback.
         let query =
             EarlyNameQueryId::new(db, name, mod_scope, QueryDirective::new().disallow_lex());
         return cx.lookup(db, query, domain, true).err();
     }
-    collect_pending_imports(db, mod_scope, None, domain, cx)
+    collect_pending_imports(db, mod_scope, None, domain, None, cx)
         .first()
         .map(|i| i.pending_mod)
 }
@@ -207,6 +240,7 @@ fn collect_pending_imports<'db>(
     mod_scope: ScopeId<'db>,
     wanted: Option<IdentId<'db>>,
     domain: NameDomain,
+    glob_from: Option<ScopeId<'db>>,
     cx: &mut CheckCx<'db>,
 ) -> Vec<PendingImport<'db>> {
     let mut out = Vec::new();
@@ -215,6 +249,12 @@ fn collect_pending_imports<'db>(
         let ItemKind::Use(u) = child else {
             continue;
         };
+        // A use cannot supply its own prefix, even in another domain.
+        if cx.resolving.contains(&u)
+            || glob_from.is_some_and(|from| u.is_unnamed(db) || !is_use_visible(db, from, u))
+        {
+            continue;
+        }
         let bound_name = use_bound_name(db, u);
         if wanted.is_some() && (u.is_unnamed(db) || (bound_name.is_some() && wanted != bound_name))
         {
@@ -223,7 +263,7 @@ fn collect_pending_imports<'db>(
         if let Some(pending_mod) = use_crosses_pending_mod(db, u, wanted, domain, cx) {
             out.push(PendingImport {
                 pending_mod,
-                bound_name,
+                source: u,
             });
         }
     }
@@ -244,22 +284,19 @@ pub(crate) fn trait_imports<'db>(
     scope: ScopeId<'db>,
 ) -> Result<(), Mod<'db>> {
     if may_generate_provider(db, scope)
-        && let Some(import) =
-            collect_pending_imports(db, scope, None, NameDomain::TYPE, &mut CheckCx::default())
-                .first()
+        && let Some(import) = collect_pending_imports(
+            db,
+            scope,
+            None,
+            NameDomain::TYPE,
+            None,
+            &mut CheckCx::default(),
+        )
+        .first()
     {
         return Err(import.pending_mod);
     }
     Ok(())
-}
-
-fn explicit(bucket: &NameResBucket<'_>, domain: NameDomain) -> bool {
-    bucket.pick(domain).as_ref().is_ok_and(|res| {
-        matches!(
-            res.derivation,
-            NameDerivation::Def | NameDerivation::NamedImported(_)
-        )
-    })
 }
 
 impl<'db> CheckCx<'db> {
@@ -294,15 +331,17 @@ impl<'db> CheckCx<'db> {
             scope,
             ScopeId::Block(..) | ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))
         ) {
-            let imports = collect_pending_imports(db, scope, Some(ident), domain, self);
-            if let Some(named) = imports.iter().find(|i| i.bound_name.is_some()) {
-                return Err(named.pending_mod);
-            }
-            if globs
-                && !explicit(bucket, domain)
-                && let Some(glob) = imports.first()
-            {
-                return Err(glob.pending_mod);
+            let settled = bucket.pick(domain).as_ref().ok();
+            for import in collect_pending_imports(db, scope, Some(ident), domain, None, self) {
+                if (globs || !import.source.is_glob(db))
+                    && !settled.is_some_and(|res| {
+                        res.derivation
+                            .cmp_precedence(&import.derivation(db))
+                            .is_gt()
+                    })
+                {
+                    return Err(import.pending_mod);
+                }
             }
         }
         Ok(match bucket.pick(domain) {

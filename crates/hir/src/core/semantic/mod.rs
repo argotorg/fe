@@ -4577,14 +4577,20 @@ impl<'db> Impl<'db> {
     /// Semantic implementor type of this inherent impl, normalized (see
     /// [`normalize_impl_self_ty`]).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        let (ty, assumptions) = self.written_receiver(db);
+        normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+    }
+
+    pub(crate) fn written_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (TyId<'db>, PredicateListId<'db>) {
         let assumptions = constraints_for(db, self.into());
-        self.type_ref(db).to_opt().map_or_else(
+        let ty = self.type_ref(db).to_opt().map_or_else(
             || TyId::invalid(db, InvalidCause::ParseError),
-            |hir_ty| {
-                let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-            },
-        )
+            |hir_ty| lower_hir_ty(db, hir_ty, self.scope(), assumptions),
+        );
+        (ty, assumptions)
     }
 
     /// The errors in the implementor type where it is written (see

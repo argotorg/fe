@@ -3308,7 +3308,14 @@ pub(crate) fn probe_inherent_const<'db>(
         (Choice::Absent, _) => Choice::Absent,
         (_, Some(reason)) => return Err(Stop::Wait(reason)),
         (Choice::Selected(result), None) => {
-            Choice::Selected(result.map(|()| args.fold_with(db, &mut table)))
+            let args = args.fold_with(db, &mut table);
+            let (raw, assumptions) = impl_.written_receiver(db);
+            let raw = super::binder::Binder::bind(impl_.into(), raw).instantiate(db, &args);
+            let (_, mut proof) =
+                super::normalize::normalize_reflection_input(db, raw, impl_.scope(), assumptions)
+                    .into_parts();
+            proof.witnesses.extend(result.into_parts().1.witnesses);
+            Choice::Selected(Witnessed::new(args, proof))
         }
         (Choice::Ambiguous(()), None) => Choice::Ambiguous(()),
     })

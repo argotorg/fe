@@ -7005,3 +7005,195 @@ impl Outer for [u8; length()] {{}}"
         false,
     );
 }
+
+#[test]
+fn reflection_private_import_cannot_hide_exported_glob() {
+    pending_extent(
+        "const N: usize = 1
+mod defs { pub const N: usize = 1 }
+mod sub {
+ use ingot::defs::N
+ pub use ingot::generated::*
+}
+const fn length() -> usize {
+ use ingot::sub::*
+ N
+}
+impl Mark for [u8; length()] {}
+static_assert(length() == 2)",
+        "pub const N: usize = 2",
+    );
+}
+
+#[test]
+fn reflection_definition_beats_pending_named_import() {
+    settled_extent(
+        "const N: usize = 1
+use generated::N
+impl Mark for [u8; N] {}
+static_assert(N == 1)",
+        "pub const N: usize = 2",
+    );
+}
+
+#[test]
+fn reflection_glob_excludes_itself_from_prefix() {
+    settled_extent(
+        "mod defs { pub const N: usize = 1 }
+mod sub {
+ pub use ingot::defs::N
+ pub use ingot::generated::*
+}
+const fn length() -> usize {
+ use sub::*
+ N
+}
+impl Mark for [u8; length()] {}",
+        "pub const N: usize = 2",
+    );
+}
+
+#[test]
+fn reflection_unnamed_trait_stays_local() {
+    settled_extent(
+        "pub trait First { const N: usize }
+impl First for Target { const N: usize = 1 }
+mod hidden { use ingot::generated::Other as _ }
+use ingot::hidden::*
+impl Mark for [u8; Target::N] {}",
+        "pub trait Other {}",
+    );
+}
+
+#[test]
+fn reflection_free_call_bound() {
+    check_witness(
+        "const fn size<T: Mark>() -> usize { 1 }
+impl Outer for [u8; size<DepYes>()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_inherent_call_bound() {
+    check_witness(
+        "impl Holder<bool> { pub const fn size<T: Mark>() -> usize { 1 } }
+impl Outer for [u8; Holder<bool>::size<DepYes>()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_trait_call_bound() {
+    check_witness(
+        "pub trait Measure { const fn size<T: Mark>() -> usize }
+impl Measure for bool { const fn size<T: Mark>() -> usize { 1 } }
+impl Outer for [u8; bool::size<DepYes>()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_dispatch_associated_condition() {
+    check_witness(
+        "pub trait Through { type Out }
+impl Through for bool { type Out = Holder<DepYes>::Out }
+pub trait Measure { const fn size() -> usize }
+impl<T: Through<Out = bool>> Measure for Holder<T> { const fn size() -> usize { 1 } }
+impl Outer for [u8; Holder<bool>::size()] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_inherent_receiver_projection() {
+    check_witness(
+        "impl Holder<Holder<DepYes>::Out> { pub const N: usize = 1 }
+impl Outer for [u8; Holder<bool>::N] {}",
+        "",
+        "[u8; 1]",
+    );
+}
+
+#[test]
+fn reflection_branch_subject() {
+    check_witness(
+        EXTENT_IMPL,
+        "let subj: Type = if Holder<DepYes>::N == 1 { bool } else { u256 }",
+        "subj",
+    );
+}
+
+#[test]
+fn reflection_unused_type_projection() {
+    check_witness_dependency("", "let unused: Type = Holder<DepYes>::Out", "bool", false);
+}
+
+fn check_extent_dependency(body: &str, expected: bool) {
+    check_witness_dependency(
+        &format!(
+            "{EXTENT_IMPL}
+const fn length() -> usize {{
+ {body}
+}}
+impl Outer for [u8; length()] {{}}"
+        ),
+        "",
+        "[u8; 1]",
+        expected,
+    );
+}
+
+#[test]
+fn reflection_unused_branch() {
+    check_extent_dependency(
+        "let unused: usize = if Holder<DepYes>::N == 1 { 1 } else { 2 }
+ 1",
+        false,
+    );
+}
+
+#[test]
+fn reflection_overwritten_field() {
+    check_extent_dependency(
+        "var vals: (usize, usize) = (Holder<DepYes>::N, 1)
+ vals.0 = 1
+ vals.0",
+        false,
+    );
+}
+
+#[test]
+fn reflection_sibling_field() {
+    check_extent_dependency(
+        "let vals: (usize, usize) = (Holder<DepYes>::N, 1)
+ vals.1",
+        false,
+    );
+}
+
+#[test]
+fn reflection_nested_returned_fields() {
+    for (field, expected) in [(0, true), (1, false)] {
+        check_witness_dependency(
+            &format!(
+                "{EXTENT_IMPL}
+const fn pair() -> (usize, usize) {{ (Holder<DepYes>::N, 1) }}
+const fn length() -> usize {{
+ var vals: ((usize, usize), usize) = (pair(), 1)
+ vals.1 = 1
+ let inner = vals.0
+ inner.{field}
+}}
+impl Outer for [u8; length()] {{}}"
+            ),
+            "",
+            "[u8; 1]",
+            expected,
+        );
+    }
+}

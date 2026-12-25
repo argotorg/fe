@@ -119,3 +119,17 @@ pub enum ExpectedPathKind {
     /// NameDomain::VALUE | NameDomain::TYPE
     Pat,
 }
+
+pub(crate) use visibility_checker::is_use_visible;
+
+pub(crate) fn glob_resolutions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    target: crate::hir_def::scope_graph::ScopeId<'db>,
+    from: crate::hir_def::scope_graph::ScopeId<'db>,
+    name: crate::hir_def::IdentId<'db>,
+) -> Vec<NameRes<'db>> {
+    name_resolver::NameResolver::new(db, &DefaultImporter)
+        .collect_all_resolutions_for_glob(target, from)
+        .remove(&name)
+        .unwrap_or_default()
+}
