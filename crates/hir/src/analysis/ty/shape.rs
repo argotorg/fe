@@ -323,7 +323,18 @@ impl<'db> Shape<'db> {
     /// Whether two shapes grant the same accesses, ignoring the types: an
     /// opaque part's are its mode's.
     pub fn same_modes(&self, db: &'db dyn HirAnalysisDb, other: &Self) -> bool {
+        self.compare_modes(db, other, false)
+    }
+
+    /// Before normalization, an associated shape can still become any
+    /// product of modes. Its known siblings are independent.
+    pub(super) fn modes_may_match(&self, db: &'db dyn HirAnalysisDb, other: &Self) -> bool {
+        self.compare_modes(db, other, true)
+    }
+
+    fn compare_modes(&self, db: &'db dyn HirAnalysisDb, other: &Self, open: bool) -> bool {
         match (self, other) {
+            (Self::Opaque(_), _) | (_, Self::Opaque(_)) if open => true,
             (Self::Owned(_), Self::Owned(_)) => true,
             (Self::Access(lhs, _), Self::Access(rhs, _)) => lhs == rhs,
             (Self::Tuple(lhs), Self::Tuple(rhs)) => {
@@ -331,7 +342,7 @@ impl<'db> Shape<'db> {
                     && lhs
                         .iter()
                         .zip(rhs)
-                        .all(|(lhs, rhs)| lhs.same_modes(db, rhs))
+                        .all(|(lhs, rhs)| lhs.compare_modes(db, rhs, open))
             }
             (
                 Self::Sum {
@@ -342,7 +353,7 @@ impl<'db> Shape<'db> {
                     payload: other_payload,
                     ..
                 },
-            ) => variant == other_variant && payload.same_modes(db, other_payload),
+            ) => variant == other_variant && payload.compare_modes(db, other_payload, open),
             (Self::Opaque(lhs), Self::Opaque(rhs)) => {
                 opaque_mode(db, *lhs) == opaque_mode(db, *rhs)
             }

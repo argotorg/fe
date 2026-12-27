@@ -25,7 +25,7 @@ use super::{
     },
     trait_lower::lower_impl_trait,
     trait_resolution::{
-        PredicateListId, Selection, TraitSolveCx, answering_assumption,
+        PendingReason, PredicateListId, Selection, TraitSolveCx, answering_assumption,
         constraint::collect_candidate_constraints, normalize_trait_inst_preserving_validity,
     },
     ty_check::{BodyOwner, func_declared_bounds, func_signature},
@@ -291,13 +291,27 @@ pub fn prove<'db>(
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
 ) -> Option<EvidenceId<'db>> {
+    prove_reporting(db, solve_cx, goal, &mut None)
+}
+
+/// A missing proof may be supplied by instantiation. A proof waiting on
+/// generation must instead block the body before it can be evaluated.
+pub(crate) fn prove_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    pending: &mut Option<PendingReason>,
+) -> Option<EvidenceId<'db>> {
     // Every body shares a closed goal's proof.
     let solve_cx = if is_closed_goal(db, goal) {
         solve_cx.with_assumptions(PredicateListId::empty_list(db))
     } else {
         solve_cx
     };
-    prove_in(db, solve_cx, goal)
+    prove_in(db, solve_cx, goal).unwrap_or_else(|reason| {
+        reason.record(pending);
+        None
+    })
 }
 
 /// A use's proofs, in its body's context `solve_cx`, of the bounds a body it
@@ -347,17 +361,31 @@ fn prove_in<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
-) -> Option<EvidenceId<'db>> {
+) -> Result<Option<EvidenceId<'db>>, PendingReason> {
     let settled = |flags: TyFlags| !flags.intersects(TyFlags::HAS_VAR | TyFlags::HAS_INVALID);
     if !settled(collect_flags(db, goal)) {
-        return None;
+        return Ok(None);
     }
-    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
-        return None;
+    let resolved = match resolve_trait_impl_instance(db, solve_cx, goal) {
+        Selection::Unique(resolved) => resolved,
+        Selection::PendingDependency(reason) => return Err(reason),
+        Selection::Ambiguous(_) | Selection::NotFound => return Ok(None),
     };
     if !settled(collect_flags(db, resolved)) {
-        return None;
+        return Ok(None);
     }
+    let mut pending = None;
+    let proof = resolved_evidence(db, solve_cx, goal, resolved, &mut pending);
+    pending.map_or(Ok(proof), Err)
+}
+
+fn resolved_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    resolved: ResolvedImplInstance<'db>,
+    pending: &mut Option<PendingReason>,
+) -> Option<EvidenceId<'db>> {
     let evidence = match resolved.selected().origin(db) {
         ImplementorOrigin::Assumption => {
             if let Some(index) = answering_assumption(db, solve_cx, goal) {
@@ -370,7 +398,12 @@ fn prove_in<'db>(
                 let TyData::AssocTy(assoc_ty) = normalized_goal.self_ty(db).data(db) else {
                     return None;
                 };
-                Evidence::AssocTyBound(prove(db, solve_cx, assoc_ty.trait_.as_predicate(db))?)
+                Evidence::AssocTyBound(prove_reporting(
+                    db,
+                    solve_cx,
+                    assoc_ty.trait_.as_predicate(db),
+                    pending,
+                )?)
             }
         }
         ImplementorOrigin::Hir(_) => {
@@ -388,7 +421,7 @@ fn prove_in<'db>(
                     .instantiated_constraints(db)
                     .list(db)
                     .iter()
-                    .map(|&cond| prove(db, solve_cx, cond.at_mode(db, mode)))
+                    .map(|&cond| prove_reporting(db, solve_cx, cond.at_mode(db, mode), pending))
                     .collect::<Option<_>>()?,
             }
         }
@@ -465,7 +498,7 @@ pub(crate) fn instantiated_selection<'db>(
         }
         None => match resolve_trait_impl_instance(db, solve_cx, inst) {
             Selection::Unique(resolved) => Some(resolved),
-            Selection::Ambiguous(_) | Selection::NotFound => None,
+            Selection::PendingDependency(_) | Selection::Ambiguous(_) | Selection::NotFound => None,
         },
     }
 }
@@ -699,6 +732,6 @@ fn prove_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _goal: TraitInstId<'db>,
-) -> Option<EvidenceId<'db>> {
-    None
+) -> Result<Option<EvidenceId<'db>>, PendingReason> {
+    Ok(None)
 }

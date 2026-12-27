@@ -1,10 +1,12 @@
-use crate::core::hir_def::{ItemKind, Trait, WhereClauseOwner, scope_graph::ScopeId};
+use crate::core::hir_def::{ItemKind, PathId, Trait, WhereClauseOwner, scope_graph::ScopeId};
 use common::indexmap::IndexSet;
 
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        items_in_scope::item_scope, path_resolver::resolve_trait_path_definition, resolve_imports,
+        items_in_scope::item_scope,
+        path_resolver::{PathResErrorKind, early_type_definition, resolve_trait_path_definition},
+        resolve_imports,
     },
 };
 
@@ -74,6 +76,46 @@ pub(crate) fn declared_super_traits<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_def: Trait<'db>,
 ) -> Vec<Trait<'db>> {
+    declared_super_paths(db, trait_def)
+        .filter_map(|path| resolve_trait_path_definition(db, path, trait_def.scope()))
+        .collect()
+}
+
+/// A trait can become visible by any import name, including an alias or
+/// an unnamed import, or through a supertrait of a visible declaration.
+pub(super) fn trait_visibility_is_pending<'db: 'a, 'a>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    available: impl FnOnce() -> &'a IndexSet<Trait<'db>>,
+) -> bool {
+    let view = scope.ingot_view(db);
+    if view.stage(db) != common::ingot::Stage::InterfaceInput
+        || crate::core::meta_pending::collect_pending_mods(db, view).is_empty()
+    {
+        return false;
+    }
+    let mut current = Some(item_scope(db, scope));
+    while let Some(layer) = current {
+        if crate::core::meta_pending::pending_trait_import(db, layer) {
+            return true;
+        }
+        current = layer.parent(db).map(|parent| item_scope(db, parent));
+    }
+    available().iter().any(|&def| {
+        def.scope().ingot_view(db).stage(db) == common::ingot::Stage::InterfaceInput
+            && declared_super_paths(db, def).any(|path| {
+                matches!(
+                    early_type_definition(db, path, def.scope(), true),
+                    Err(PathResErrorKind::PendingDependency(_))
+                )
+            })
+    })
+}
+
+fn declared_super_paths<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+) -> impl Iterator<Item = PathId<'db>> {
     let super_refs = trait_def
         .super_trait_refs(db)
         .map(|super_ref| super_ref.trait_ref(db));
@@ -84,11 +126,7 @@ pub(crate) fn declared_super_traits<'db>(
         .flat_map(|pred| pred.bounds(db).map(|bound| bound.trait_ref(db)));
     super_refs
         .chain(self_bounds)
-        .filter_map(|trait_ref| {
-            let path = trait_ref.path(db).to_opt()?;
-            resolve_trait_path_definition(db, path, trait_def.scope())
-        })
-        .collect()
+        .filter_map(|trait_ref| trait_ref.path(db).to_opt())
 }
 
 #[salsa::tracked]

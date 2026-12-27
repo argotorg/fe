@@ -19,17 +19,393 @@ use super::{
     shape::{Shape, names_shape_without_mode},
     trait_def::TraitInstId,
     trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitSolveCx,
-        constraint::collect_func_def_constraints, is_goal_satisfiable,
+        GoalSatisfiability, PredicateListId, TraitSolveCx, TraitSolverQuery,
+        constraint::{collect_func_def_constraints, pending_callable_bound},
+        is_goal_satisfiable,
     },
     ty_check::{ConstRef, check_anon_const_body},
-    ty_def::{BorrowKind, InvalidCause, Kind, TyData, TyId},
+    ty_def::{BorrowKind, InvalidCause, Kind, TyData, TyFlags, TyId},
     ty_lower::{CompleteSubst, ParamDomainId, ParamSchemaId, PartialSubst},
     unify::UnificationTable,
 };
 use crate::analysis::HirAnalysisDb;
-use crate::hir_def::{CallableDef, Expr, Partial, PathKind, scope_graph::ScopeId};
+use crate::hir_def::{CallableDef, Expr, Func, Partial, PathKind, Trait, scope_graph::ScopeId};
 use common::indexmap::IndexMap;
+
+/// A spread fixes its suffix as soon as its shape is known. An open shape
+/// still requires the written prefix. The method's own parameters
+/// correspond by position, whereas an enclosing trait parameter is replaced
+/// by the argument supplied on the pending path, when available.
+pub(super) fn pending_method_may_match<'db>(
+    db: &'db dyn HirAnalysisDb,
+    supplied: Func<'db>,
+    declared: Func<'db>,
+    trait_def: Trait<'db>,
+    args: &[TyId<'db>],
+    bindings: Option<TraitInstId<'db>>,
+    obligations: &mut Vec<TraitSolverQuery<'db>>,
+) -> bool {
+    let impl_m = CallableDef::Func(supplied);
+    let trait_m = CallableDef::Func(declared);
+    let arity = supplied.params(db).count();
+    let spread = trait_m.spread(db);
+    let prefix = spread.unwrap_or_else(|| declared.params(db).count());
+    let expected = trait_m.explicit_params(db);
+    let actual = impl_m.explicit_params(db);
+    if arity < prefix
+        || (spread.is_none() && arity != prefix)
+        || declared.is_unsafe(db) != supplied.is_unsafe(db)
+        || expected.len() != actual.len()
+        || (0..arity).any(|i| labels_differ(db, impl_m, trait_m, i))
+    {
+        return false;
+    }
+
+    let mut subst = trait_arg_param_subst(db, trait_m, trait_def, args);
+    map_method_params(db, &mut subst, trait_m, impl_m);
+    let subst = subst.residualize(db);
+    let listed = spread
+        .and_then(|i| trait_m.arg_ty(db, i))
+        .and_then(|ty| ty.instantiate_subst(db, &subst).ok())
+        .and_then(|ty| {
+            let shape = apply_candidate_bindings(db, ty, bindings);
+            shape.as_params_shape(db)
+        });
+    if listed
+        .as_ref()
+        .is_some_and(|parts| arity != prefix + parts.len())
+    {
+        return false;
+    }
+    let compare =
+        |a, b| pending_member_ty_may_match(db, a, b, ParamSchemaId::callable(db, impl_m), bindings);
+    let may_match = |a: TyId<'db>, b: TyId<'db>| {
+        let template = Binder::bind(trait_m.generic_owner(), a);
+        match template.instantiate_subst(db, &subst) {
+            Ok(a) => compare(a, b),
+            Err(_) => true,
+        }
+    };
+    for (&a, &b) in expected.iter().zip(actual) {
+        if a.has_invalid(db) || b.has_invalid(db) {
+            continue;
+        }
+        let compatible = match (a.const_ty_ty(db), b.const_ty_ty(db)) {
+            (Some(a), Some(b)) => may_match(a, b),
+            (None, None) => a.kind(db).does_match(&b.kind(db)),
+            _ => false,
+        };
+        if !compatible {
+            return false;
+        }
+    }
+    if !may_match(declared.return_ty(db), supplied.return_ty(db)) {
+        return false;
+    }
+    let at_mode = |trait_mode, impl_mode| {
+        let params_match = (0..prefix).all(|i| {
+            trait_m
+                .param_shape(db, i, trait_mode)
+                .zip(impl_m.param_shape(db, i, impl_mode))
+                .is_none_or(|(a, b)| {
+                    let a = a.instantiate_identity();
+                    let b = b.instantiate_identity();
+                    a.modes_may_match(db, &b) && may_match(a.erased_ty(db), b.erased_ty(db))
+                })
+        });
+        let suffix_matches = listed.as_ref().is_none_or(|parts| {
+            parts.iter().enumerate().all(|(offset, a)| {
+                impl_m
+                    .param_shape(db, prefix + offset, impl_mode)
+                    .is_none_or(|b| {
+                        let b = b.instantiate_identity();
+                        a.modes_may_match(db, &b) && compare(a.erased_ty(db), b.erased_ty(db))
+                    })
+            })
+        });
+        let returns_match = match (
+            declared.return_shape(db, trait_mode),
+            supplied.return_shape(db, impl_mode),
+        ) {
+            (Some(a), Some(b)) => a.modes_may_match(db, b),
+            (None, None) => true,
+            _ => [declared, supplied].iter().any(|f| {
+                let ty = f.return_ty(db);
+                ty.flags(db).intersects(
+                    TyFlags::HAS_INVALID | TyFlags::HAS_PENDING | TyFlags::HAS_PROJECTION,
+                ) || ty.contains_type_eval(db)
+            }),
+        };
+        params_match
+            && suffix_matches
+            && returns_match
+            && pending_effects_may_match(
+                db,
+                trait_def,
+                (declared, trait_mode),
+                (supplied, impl_mode),
+                &subst,
+                &may_match,
+            )
+    };
+
+    // A single body can implement either half of a paired method, so only
+    // obligations shared by all viable modes are necessary in that case.
+    // A paired implementation must conform in both modes.
+    let single = impl_m.modes(db) == [None];
+    let mut viable = false;
+    let mut required = Vec::new();
+    for &trait_mode in trait_m.modes(db) {
+        let impl_mode = if single { None } else { trait_mode };
+        if (!single && trait_mode.is_none()) || !at_mode(trait_mode, impl_mode) {
+            if single {
+                continue;
+            }
+            return false;
+        }
+        if args.len() == trait_def.params(db).len() {
+            let checks =
+                pending_method_bounds(db, (impl_m, impl_mode), (trait_m, trait_mode), &subst);
+            if single && viable {
+                required.retain(|goal| checks.contains(goal));
+            } else {
+                required.extend(checks);
+            }
+        }
+        viable = true;
+    }
+    obligations.extend(required);
+    viable
+}
+
+/// The impl method must justify its requirements under the trait method's
+/// assumptions. Keep its binders rigid. The enclosing call's substitutions
+/// and assumptions must not be used to establish method conformance.
+fn pending_method_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    supplied: (CallableDef<'db>, Option<BorrowKind>),
+    declared: (CallableDef<'db>, Option<BorrowKind>),
+    subst: &CompleteSubst<'db>,
+) -> Vec<TraitSolverQuery<'db>> {
+    if pending_callable_bound(db, declared.0).is_some() {
+        return Vec::new();
+    }
+    let (required, given) = method_predicates(db, supplied, declared, subst);
+    super::trait_lower::conformance_queries(db, required.list(db), given)
+}
+
+/// An unresolved associated row might be empty. Like resolve_assoc_item_path,
+/// rule out a row when the final name takes arguments or its parent is a
+/// module. Check imports before relying on the parent's identity.
+fn unresolved_effect_may_be_empty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    key: crate::hir_def::TypeId<'db>,
+) -> bool {
+    use crate::analysis::name_resolution::{NameResKind, path_resolver::early_type_definition};
+    use crate::hir_def::ItemKind;
+
+    let Some(path) = key.as_path(db) else {
+        return false;
+    };
+    if !path.generic_args(db).is_empty(db) {
+        return false;
+    }
+    let Some(parent) = path.parent(db) else {
+        return true;
+    };
+    !matches!(
+        early_type_definition(db, parent, func.scope(), true),
+        Ok(Some(NameResKind::Scope(ScopeId::Item(
+            ItemKind::Mod(_) | ItemKind::TopMod(_)
+        ))))
+    )
+}
+
+/// Row splices pair separately from individual keys. As in settled method
+/// comparison, an external row pairs by identity or disappears when empty.
+fn pending_effects_may_match<'db>(
+    db: &'db dyn HirAnalysisDb,
+    def: Trait<'db>,
+    (declared, trait_mode): (Func<'db>, Option<BorrowKind>),
+    (supplied, impl_mode): (Func<'db>, Option<BorrowKind>),
+    subst: &CompleteSubst<'db>,
+    may_match: &impl Fn(TyId<'db>, TyId<'db>) -> bool,
+) -> bool {
+    use crate::core::semantic::{EffectRequirement, EffectRequirementKey as Key};
+
+    if !declared.has_effects(db) && !supplied.has_effects(db) {
+        return true;
+    }
+    // A splice can look like a missing key or a type with the same name
+    // until the enclosing trait is known. It pairs with its own row.
+    let splice = |func: Func<'db>, e: &EffectRequirement<'db>| {
+        let idx = func.effect_origin(db, e.binding_idx as usize);
+        func.declared_effects(db)
+            .data(db)
+            .get(idx)?
+            .splice_name(db, def)
+    };
+    let expected: Vec<_> = declared
+        .effect_requirements(db, trait_mode)
+        .iter()
+        .filter(|e| {
+            !e.key.key_row().is_some_and(|row| {
+                row.inst.def(db) == def
+                    && row.name(db).is_some_and(|name| {
+                        supplied
+                            .declared_effects(db)
+                            .data(db)
+                            .iter()
+                            .any(|entry| entry.splice_name(db, def) == Some(name))
+                    })
+            })
+        })
+        .collect();
+    let actual: Vec<_> = supplied
+        .effect_requirements(db, impl_mode)
+        .iter()
+        .filter(|e| splice(supplied, e).is_none())
+        .collect();
+    let compatible = |a: &EffectRequirement<'db>, b: &EffectRequirement<'db>| {
+        a.is_mut == b.is_mut
+            && match (&a.key, &b.key) {
+                // An unknown key can fill one slot in this mode. It cannot
+                // change the pairing of independent known requirements.
+                (Key::Other, _) | (_, Key::Other) => true,
+                (Key::Type(lhs), Key::Type(rhs)) => may_match(*lhs, *rhs),
+                (Key::Trait(lhs), Key::Trait(rhs)) => {
+                    trait_effect_key_matches_with(db, *lhs, *rhs, may_match)
+                }
+                (Key::Row(lhs), Key::Row(rhs)) => row_key_matches_with(db, *lhs, *rhs, may_match),
+                _ => false,
+            }
+    };
+    let optional = |effect: &EffectRequirement<'db>, from_trait: bool| {
+        if matches!(effect.key, Key::Other) {
+            let func = if from_trait { declared } else { supplied };
+            return unresolved_effect_may_be_empty(db, func, effect.binding_ty);
+        }
+        let Key::Row(mut row) = effect.key else {
+            return false;
+        };
+        let Some(item) = supplied.containing_impl_trait(db) else {
+            return true;
+        };
+        let local = from_trait && row.inst.def(db) == def && splice(declared, effect).is_some();
+        if from_trait && !local {
+            let Ok(instantiated) = Binder::bind(declared.into(), row).instantiate_subst(db, subst)
+            else {
+                return true;
+            };
+            row = instantiated;
+        }
+        !super::effects::rows::pending_row_has_key(db, row, item, local)
+    };
+    match (expected.as_slice(), actual.as_slice()) {
+        ([], []) => true,
+        ([a], [b]) => compatible(a, b) || (optional(a, true) && optional(b, false)),
+        _ => {
+            // Each effect needs a distinct partner. In two copies of the
+            // graph an optional row can pair with its own copy instead.
+            // Restricting a perfect matching to either copy therefore
+            // covers all required effects, and any such matching doubles.
+            let mut graph = petgraph::graph::UnGraph::<(), ()>::new_undirected();
+            let mut slots = |entries: &[&EffectRequirement<'db>], from_trait| {
+                entries
+                    .iter()
+                    .map(|e| {
+                        let pair = [graph.add_node(()), graph.add_node(())];
+                        if optional(e, from_trait) {
+                            graph.add_edge(pair[0], pair[1], ());
+                        }
+                        pair
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let left = slots(&expected, true);
+            let right = slots(&actual, false);
+            for (a, lhs) in expected.iter().zip(left) {
+                for (b, rhs) in actual.iter().zip(&right) {
+                    if compatible(a, b) {
+                        graph.add_edge(lhs[0], rhs[0], ());
+                        graph.add_edge(lhs[1], rhs[1], ());
+                    }
+                }
+            }
+            petgraph::algo::maximum_matching(&graph).is_perfect()
+        }
+    }
+}
+
+/// Refute a pending signature only when its already-resolved type
+/// constructors disagree. Unresolved heads may change under substitution or
+/// normalization, so their whole application position stays open. Rigid
+/// matching heads expose their arguments for the same check, including tuple
+/// parts and array elements and lengths.
+pub(super) fn pending_member_ty_may_match<'db>(
+    db: &'db dyn HirAnalysisDb,
+    lhs: TyId<'db>,
+    rhs: TyId<'db>,
+    schema: ParamSchemaId<'db>,
+    bindings: Option<TraitInstId<'db>>,
+) -> bool {
+    use super::{ty_def::TyBase, ty_lower::ParamKey};
+
+    let lhs = apply_candidate_bindings(db, lhs, bindings);
+    let rhs = apply_candidate_bindings(db, rhs, bindings);
+    let rigid_head = |ty: TyId<'db>| {
+        // An impl must conform for every source parameter, not just the
+        // receiver's current instantiation. A method may use either its own
+        // copy of an inherited parameter or the parent's original formal.
+        if let Some(key @ ParamKey::Source { .. }) = schema.original_key(db, ty) {
+            return schema.declared_formal_at(db, schema.slot_for(db, key)?);
+        }
+        match ty.data(db) {
+            TyData::TyParam(_)
+            | TyData::TyVar(_)
+            | TyData::AssocTy(_)
+            | TyData::QualifiedTy(_)
+            | TyData::TypeEval(_)
+            | TyData::Invalid(_)
+            | TyData::TyBase(TyBase::Shape(_)) => None,
+            TyData::ConstTy(c) => matches!(c.data(db), ConstTyData::Value(_)).then_some(ty),
+            TyData::TyApp(..) | TyData::TyBase(_) | TyData::Never => Some(ty),
+        }
+    };
+
+    let mut pending = vec![(lhs, rhs)];
+    while let Some((lhs, rhs)) = pending.pop() {
+        if lhs == rhs {
+            continue;
+        }
+
+        let (lhs_head, lhs_args) = lhs.decompose_ty_app(db);
+        let (rhs_head, rhs_args) = rhs.decompose_ty_app(db);
+        let (Some(lhs_head), Some(rhs_head)) = (rigid_head(lhs_head), rigid_head(rhs_head)) else {
+            continue;
+        };
+        if lhs_head != rhs_head || lhs_args.len() != rhs_args.len() {
+            return false;
+        }
+        pending.extend(lhs_args.iter().copied().zip(rhs_args.iter().copied()));
+    }
+    true
+}
+
+fn apply_candidate_bindings<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    bindings: Option<TraitInstId<'db>>,
+) -> TyId<'db> {
+    if let Some(inst) = bindings
+        && ty.has_projection(db)
+    {
+        super::normalize::normalize_with_trait_evidence(db, ty, inst.def(db).scope(), inst)
+    } else {
+        ty
+    }
+}
 
 /// Compares the implementation method with the trait method to ensure they
 /// match.
@@ -364,9 +740,19 @@ fn compare_generic_param_kind<'db>(
     !err
 }
 
-/// Checks if the argument labels of the implemented method are the same as the
-/// argument labels of the trait method.
-/// Returns `false` if the comparison fails.
+/// A missing label is diagnosed where it is written.
+fn labels_differ<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_m: CallableDef<'db>,
+    trait_m: CallableDef<'db>,
+    idx: usize,
+) -> bool {
+    trait_m
+        .param_label_or_name(db, trait_m.declared_param(db, idx))
+        .zip(impl_m.param_label_or_name(db, idx))
+        .is_some_and(|(expected, actual)| expected != actual)
+}
+
 fn compare_arg_label<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_m: CallableDef<'db>,
@@ -375,14 +761,7 @@ fn compare_arg_label<'db>(
 ) -> bool {
     let mut err = false;
     for idx in 0..impl_m.arg_tys(db).len() {
-        let trait_param = trait_m.declared_param(db, idx);
-        let Some(expected_label) = trait_m.param_label_or_name(db, trait_param) else {
-            continue;
-        };
-        let Some(method_label) = impl_m.param_label_or_name(db, idx) else {
-            continue;
-        };
-        if expected_label != method_label {
+        if labels_differ(db, impl_m, trait_m, idx) {
             sink.push(
                 ImplDiag::MethodArgLabelMismatch {
                     trait_m,
@@ -594,15 +973,23 @@ fn trait_inst_param_subst<'db>(
     trait_m: CallableDef<'db>,
     trait_inst: TraitInstId<'db>,
 ) -> PartialSubst<'db> {
+    trait_arg_param_subst(db, trait_m, trait_inst.def(db), trait_inst.args(db))
+}
+
+fn trait_arg_param_subst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_m: CallableDef<'db>,
+    trait_def: Trait<'db>,
+    trait_inst_args: &[TyId<'db>],
+) -> PartialSubst<'db> {
     let schema = ParamSchemaId::callable(db, trait_m);
     let mut out = PartialSubst::new(db, ParamDomainId::full(db, schema));
+    let trait_def_params = trait_def.params(db);
 
     // Map inherited trait params (trait Self + trait generics) using the trait method's
     // lowered param prefix. These are the TyIds that actually occur inside the method's
     // signature and constraints.
-    let trait_inst_args = trait_inst.args(db);
     let trait_m_params = trait_m.params(db);
-    let trait_def_params = trait_inst.def(db).params(db);
     assert!(trait_m_params.len() >= trait_inst_args.len());
     assert!(trait_def_params.len() >= trait_inst_args.len());
     for (idx, &arg) in trait_inst_args.iter().enumerate() {
@@ -617,6 +1004,21 @@ fn trait_inst_param_subst<'db>(
     out
 }
 
+fn map_method_params<'db>(
+    db: &'db dyn HirAnalysisDb,
+    out: &mut PartialSubst<'db>,
+    trait_m: CallableDef<'db>,
+    impl_m: CallableDef<'db>,
+) {
+    for (&from, &to) in trait_m
+        .explicit_params(db)
+        .iter()
+        .zip(impl_m.explicit_params(db))
+    {
+        insert_param_mapping(db, out, from, to);
+    }
+}
+
 /// The trait method's params as the impl method's, the pairs of their
 /// effects at the methods' modes, and whether every effect of either method
 /// has its pair.
@@ -628,14 +1030,7 @@ pub(crate) fn trait_to_impl_param_subst<'db>(
 ) -> (PartialSubst<'db>, Vec<(usize, usize)>, bool) {
     let mut out = trait_inst_param_subst(db, trait_m, trait_inst);
 
-    // Map explicit method generics by identity.
-    for (&trait_param, &impl_param) in trait_m
-        .explicit_params(db)
-        .iter()
-        .zip(impl_m.explicit_params(db).iter())
-    {
-        insert_param_mapping(db, &mut out, trait_param, impl_param);
-    }
+    map_method_params(db, &mut out, trait_m, impl_m);
 
     let (effect_pairs, effects_paired) = map_effect_provider_params_by_identity(
         db,
@@ -914,6 +1309,18 @@ pub(crate) fn trait_effect_key_matches_with<'db>(
     true
 }
 
+// A row belongs to its self type. A trait key's Self is the provider.
+fn row_key_matches_with<'db>(
+    db: &'db dyn HirAnalysisDb,
+    lhs: RowKey<'db>,
+    rhs: RowKey<'db>,
+    mut cmp: impl FnMut(TyId<'db>, TyId<'db>) -> bool,
+) -> bool {
+    lhs.row == rhs.row
+        && cmp(lhs.inst.self_ty(db), rhs.inst.self_ty(db))
+        && trait_effect_key_matches_with(db, lhs.inst, rhs.inst, cmp)
+}
+
 fn effect_identity_matches<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_identity: CanonicalEffectIdentity<'db>,
@@ -940,22 +1347,9 @@ fn effect_identity_matches<'db>(
             }
             _ => false,
         },
-        // A row is its self type's, unlike a trait key, whose `Self` is the
-        // provider.
         EffectKeyKind::Row => match (trait_identity.key_row, impl_identity.key_row) {
-            (Some(trait_row), Some(impl_row)) => {
-                trait_row.row == impl_row.row
-                    && effect_identity_tys_match(
-                        db,
-                        trait_row.inst.self_ty(db),
-                        impl_row.inst.self_ty(db),
-                    )
-                    && trait_effect_key_matches_with(
-                        db,
-                        trait_row.inst,
-                        impl_row.inst,
-                        |lhs, rhs| effect_identity_tys_match(db, lhs, rhs),
-                    )
+            (Some(lhs), Some(rhs)) => {
+                row_key_matches_with(db, lhs, rhs, |a, b| effect_identity_tys_match(db, a, b))
             }
             _ => false,
         },
@@ -1275,9 +1669,29 @@ pub(crate) fn classify_constraint_entailment(
         GoalSatisfiability::NeedsConfirmation { solutions, .. } if !solutions.is_empty() => {
             ConstraintEntailment::Proven
         }
-        GoalSatisfiability::NeedsConfirmation { .. } => ConstraintEntailment::Incomplete,
+        GoalSatisfiability::PendingDependency(_) | GoalSatisfiability::NeedsConfirmation { .. } => {
+            ConstraintEntailment::Incomplete
+        }
         GoalSatisfiability::UnSat(_) => ConstraintEntailment::Disproven,
     }
+}
+
+fn method_predicates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    (impl_m, impl_mode): (CallableDef<'db>, Option<BorrowKind>),
+    (trait_m, trait_mode): (CallableDef<'db>, Option<BorrowKind>),
+    param_subst: &CompleteSubst<'db>,
+) -> (PredicateListId<'db>, PredicateListId<'db>) {
+    let required = collect_func_def_constraints(db, impl_m, false)
+        .instantiate_identity()
+        .at_mode(db, impl_mode);
+    let given = instantiate_trait_method_template(
+        db,
+        collect_func_def_constraints(db, trait_m, false),
+        param_subst,
+    )
+    .at_mode(db, trait_mode);
+    (required, given)
 }
 
 fn compare_constraints<'db>(
@@ -1288,15 +1702,8 @@ fn compare_constraints<'db>(
     param_subst: &CompleteSubst<'db>,
     sink: &mut Vec<TyDiagCollection<'db>>,
 ) -> bool {
-    let impl_m_constraints = collect_func_def_constraints(db, impl_m, false)
-        .instantiate_identity()
-        .at_mode(db, impl_mode);
-    let trait_m_constraints = instantiate_trait_method_template(
-        db,
-        collect_func_def_constraints(db, trait_m, false),
-        param_subst,
-    )
-    .at_mode(db, trait_mode);
+    let (impl_m_constraints, trait_m_constraints) =
+        method_predicates(db, (impl_m, impl_mode), (trait_m, trait_mode), param_subst);
     let compare_assumptions = impl_m_constraints
         .merge(db, trait_m_constraints)
         .extend_all_bounds(db);

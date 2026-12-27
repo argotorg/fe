@@ -2188,9 +2188,21 @@ pub struct EvaluatedHook {
 #[derive(Clone, Debug, derive_more::From)]
 pub enum HookEvalError<'db> {
     /// A normal resolution, evaluation, or lowering message.
+    #[from(String, &str)]
     Message(String),
+    /// Evaluation stopped because a dependency is still being generated.
+    PendingDependency(String),
     /// A provider-authored report with lazy source locations.
+    #[from]
     Reported(Arc<crate::analysis::diagnostics::UserReport<'db>>),
+}
+
+impl HookEvalError<'_> {
+    fn pending_dependency() -> Self {
+        Self::PendingDependency(
+            "generation request depends on an unsettled derive interface or pending module".into(),
+        )
+    }
 }
 
 /// Hook protocols guarantee reflection. Every additional grant must come
@@ -2426,6 +2438,9 @@ fn hook_failure<'db>(
                 continue;
             }
             CtfeError::UserFail { report, .. } => return HookEvalError::Reported(report),
+            CtfeError::PendingDependency { message, .. } => {
+                return HookEvalError::PendingDependency(message);
+            }
             CtfeError::NotConstEvaluable { .. } => "expression is not const-evaluable".to_string(),
             CtfeError::AssertionFailed {
                 message: Some(msg), ..
@@ -2518,8 +2533,21 @@ fn checked_provider_ty<'db>(
     scope: ScopeId<'db>,
     span: crate::span::types::LazyTySpan<'db>,
     assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
-) -> Result<TyId<'db>, String> {
+) -> Result<TyId<'db>, HookEvalError<'db>> {
     use crate::analysis::ty::{const_ty::ConstBodyLowering, ty_error, ty_lower::lower_hir_ty};
+    let lowered = lower_hir_ty(db, ty, scope, assumptions);
+    if lowered.has_pending(db) {
+        if let Some(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(_, Some(m))) =
+            lowered.invalid_cause(db)
+            && let Some(name) = m.name(db).to_opt()
+        {
+            return Err(HookEvalError::PendingDependency(format!(
+                "provider depends on pending generated module `{}`",
+                name.data(db)
+            )));
+        }
+        return Err(HookEvalError::pending_dependency());
+    }
     let errors =
         ty_error::check_written_ty(db, scope, ty, span, assumptions, ConstBodyLowering::Eager);
     if ty_error::has_non_visibility_written_ty_error(&errors) {
@@ -2528,7 +2556,7 @@ fn checked_provider_ty<'db>(
     if !errors.is_empty() {
         return Err("generation provider type is not visible from this scope".into());
     }
-    Ok(lower_hir_ty(db, ty, scope, assumptions))
+    Ok(lowered)
 }
 
 /// Resolves the `core::derive::Derive<trait Tr>` provider for an authored
@@ -2536,7 +2564,7 @@ fn checked_provider_ty<'db>(
 pub fn resolve_derive_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: crate::hir_def::ImplTrait<'db>,
-) -> Result<ResolvedDeriveProvider<'db>, String> {
+) -> Result<ResolvedDeriveProvider<'db>, HookEvalError<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_lower::lower_trait_ref,
@@ -2556,6 +2584,11 @@ pub fn resolve_derive_provider<'db>(
         *crate::analysis::ty::trait_resolution::constraint::collect_constraints(db, param_owner)
             .skip_binder();
 
+    if crate::analysis::ty::trait_resolution::constraint::decl_bounds_pending(db, param_owner)
+        .is_some()
+    {
+        return Err(HookEvalError::pending_dependency());
+    }
     let provider_ty = checked_provider_ty(
         db,
         provider_hir_ty,
@@ -2567,6 +2600,9 @@ pub fn resolve_derive_provider<'db>(
         return Err("could not resolve derive provider type".into());
     }
     let subject_ty = impl_trait.ty(db);
+    if subject_ty.has_pending(db) {
+        return Err(HookEvalError::pending_dependency());
+    }
     if subject_ty.has_invalid(db) {
         return Err("could not resolve derived `impl` target type".into());
     }
@@ -2574,7 +2610,18 @@ pub fn resolve_derive_provider<'db>(
         return Err("derived `impl` is missing a trait reference".into());
     };
     let trait_inst = lower_trait_ref(db, subject_ty, hir_trait_ref, scope, assumptions, None)
-        .map_err(|_| "could not resolve derived `impl` trait reference".to_string())?;
+        .map_err(|err| {
+            if err.is_pending() {
+                HookEvalError::pending_dependency()
+            } else {
+                "could not resolve derived `impl` trait reference".into()
+            }
+        })?;
+    if crate::analysis::ty::visitor::collect_flags(db, trait_inst)
+        .contains(crate::analysis::ty::ty_def::TyFlags::HAS_PENDING)
+    {
+        return Err(HookEvalError::pending_dependency());
+    }
     let target_trait = trait_inst.def(db);
     let extra_args = &trait_inst.args(db)[1..];
     let family_head = TyId::new(
@@ -2625,7 +2672,11 @@ pub fn resolve_derive_provider<'db>(
                 .to_opt()
                 .map(|n| n.data(db).as_str())
                 .unwrap_or("<trait>")
-        )),
+        )
+        .into()),
+        GoalSatisfiability::PendingDependency(reason) => {
+            Err(HookEvalError::PendingDependency(reason.message().into()))
+        }
         GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
             "`{}` does not implement `core::derive::Derive` for trait `{}`",
             provider_ty.pretty_print(db),
@@ -2634,7 +2685,8 @@ pub fn resolve_derive_provider<'db>(
                 .to_opt()
                 .map(|n| n.data(db).as_str())
                 .unwrap_or("<trait>")
-        )),
+        )
+        .into()),
     }
 }
 
@@ -2668,7 +2720,7 @@ pub fn find_core_generate_trait<'db>(
 pub fn resolve_module_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     mod_: crate::hir_def::Mod<'db>,
-) -> Result<ResolvedModuleProvider<'db>, String> {
+) -> Result<ResolvedModuleProvider<'db>, HookEvalError<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_resolution::{
@@ -2718,11 +2770,16 @@ pub fn resolve_module_provider<'db>(
         GoalSatisfiability::NeedsConfirmation { .. } => Err(format!(
             "ambiguous `Generate` provider `{}`",
             provider_ty.pretty_print(db),
-        )),
+        )
+        .into()),
+        GoalSatisfiability::PendingDependency(reason) => {
+            Err(HookEvalError::PendingDependency(reason.message().into()))
+        }
         GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
             "`{}` does not implement `core::meta::Generate`",
             provider_ty.pretty_print(db),
-        )),
+        )
+        .into()),
     }
 }
 

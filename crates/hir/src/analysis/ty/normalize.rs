@@ -52,7 +52,7 @@ pub(crate) fn normalize_ty_preserving_validity<'db>(
     assumptions: PredicateListId<'db>,
 ) -> TyId<'db> {
     let normalized = normalize_ty(db, ty, scope, assumptions);
-    if !ty.has_invalid(db) && normalized.has_invalid(db) {
+    if !ty.has_invalid(db) && normalized.has_invalid(db) && !normalized.has_pending(db) {
         ty
     } else {
         normalized
@@ -290,6 +290,12 @@ fn normalize_projection_cycle_fn<'db>(
     value: NormalizedProjection<'db>,
     query: ProjectionQuery<'db>,
 ) -> NormalizedProjection<'db> {
+    if matches!(last, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        return *last;
+    }
+    if matches!(value, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        return value;
+    }
     let unresolved = NormalizedProjection::Ty(query.ty(db));
     if cycle.iteration() >= 8 && *last == unresolved {
         unresolved

@@ -3379,29 +3379,15 @@ pub struct SplicedEffects<'db> {
 #[salsa::tracked]
 fn spliced_func_effects<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> SplicedEffects<'db> {
     let declared = func.declared_effects(db);
-    let impl_trait = match func.scope().parent(db) {
-        Some(ScopeId::Item(ItemKind::ImplTrait(impl_trait))) => Some(impl_trait),
-        _ => None,
-    };
-    let trait_rows = impl_trait
+    let impl_trait = func.containing_impl_trait(db);
+    let trait_def = impl_trait
         .and_then(|impl_trait| impl_trait.candidate_trait_inst_result(db).ok())
-        .map(|inst| inst.def(db).rows(db).as_slice())
-        .unwrap_or_default();
+        .map(|inst| inst.def(db));
     let mut list = Vec::new();
     let mut origins = Vec::new();
     let mut splices = Vec::new();
     for (idx, effect) in declared.data(db).iter().enumerate() {
-        let row = effect
-            .name
-            .is_none()
-            .then(|| effect.key_ty.to_opt()?.as_path(db))
-            .flatten()
-            .and_then(|path| own_row_name(db, path))
-            .filter(|name| {
-                trait_rows
-                    .iter()
-                    .any(|row| row.name.to_opt() == Some(*name))
-            });
+        let row = trait_def.and_then(|def| effect.splice_name(db, def));
         let spliced = match (row, impl_trait) {
             (Some(name), Some(impl_trait)) => impl_trait
                 .rows(db)
@@ -3424,14 +3410,29 @@ fn spliced_func_effects<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> Spl
     }
 }
 
-/// The row `path` names as `E` or `Self::E`.
-fn own_row_name<'db>(db: &'db dyn HirAnalysisDb, path: PathId<'db>) -> Option<IdentId<'db>> {
-    match path.parent(db) {
-        None => path.as_ident(db),
-        Some(parent) if parent.is_self_ty(db) && path.generic_args(db).is_empty(db) => {
-            path.ident(db).to_opt()
+impl<'db> EffectParam<'db> {
+    /// A splice names one of this trait's rows as `E` or `Self::E`.
+    /// A labelled effect binds an individual key.
+    pub(crate) fn splice_name(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        def: Trait<'db>,
+    ) -> Option<IdentId<'db>> {
+        if self.name.is_some() {
+            return None;
         }
-        Some(_) => None,
+        let path = self.key_ty.to_opt()?.as_path(db)?;
+        let name = match path.parent(db) {
+            None => path.as_ident(db)?,
+            Some(parent) if parent.is_self_ty(db) && path.generic_args(db).is_empty(db) => {
+                path.ident(db).to_opt()?
+            }
+            Some(_) => return None,
+        };
+        def.rows(db)
+            .iter()
+            .any(|row| row.name.to_opt() == Some(name))
+            .then_some(name)
     }
 }
 
@@ -4899,7 +4900,7 @@ impl<'db> ImplTrait<'db> {
         if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
             return Err(TraitRefLowerError::Ignored);
         }
-        if ty.has_invalid(db) {
+        if ty.has_invalid(db) && !(defer_const_bodies && ty.has_pending(db)) {
             return Err(TraitRefLowerError::Ignored);
         }
 
@@ -4935,6 +4936,16 @@ impl<'db> ImplTrait<'db> {
             trait_inst
         };
 
+        if defer_const_bodies
+            && (ty.has_pending(db)
+                || crate::analysis::ty::trait_resolution::constraint::candidate_bounds_pending(
+                    db,
+                    self.into(),
+                )
+                .is_some())
+        {
+            return Ok(trait_inst);
+        }
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
@@ -4994,8 +5005,11 @@ impl<'db> ImplTrait<'db> {
             return false;
         }
 
-        Self::marker_impls(db, marker)
-            .all(|impl_| Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot))
+        Self::marker_impls(db, marker).all(|impl_| {
+            (impl_.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+                && impl_.ty(db).has_pending(db))
+                || Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot)
+        })
     }
 
     /// Impls of `marker` in its own ingot. The raw trait index narrows the
@@ -5160,6 +5174,19 @@ impl<'db> ImplTrait<'db> {
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
         let trait_def = trait_inst.def(db);
+        if self.is_pending_derive(db) {
+            let pending = TyId::invalid(
+                db,
+                InvalidCause::PendingDependency(
+                    crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                    None,
+                ),
+            );
+            return trait_def
+                .assoc_types(db)
+                .filter_map(|assoc| assoc.name(db).map(|name| (name, pending)))
+                .collect();
+        }
         let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
             Some(expected) => TyId::invalid(
                 db,

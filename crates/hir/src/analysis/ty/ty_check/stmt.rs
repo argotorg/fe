@@ -193,7 +193,11 @@ impl<'db> TyChecker<'db> {
                 prop
             };
             let pat_ty = self.scrutinee_pat_ty(*expr, prop.ty, &[*pat]);
-            self.check_pat(*pat, pat_ty);
+            if else_.is_some() {
+                self.check_refutable_pat(*pat, pat_ty);
+            } else {
+                self.check_pat(*pat, pat_ty);
+            }
             if let Some((site, idx)) = param {
                 self.check_param_bindings(*pat, site, idx);
             }
@@ -645,12 +649,14 @@ impl<'db> TyChecker<'db> {
                 IndexMap::new(),
                 ModeMarker::None,
             );
-            matches!(
-                is_goal_satisfiable(self.db, solve_cx, inst),
-                GoalSatisfiability::Satisfied(_)
-            )
-            .then(|| inst.project_assoc_ty(self.db, base))
-            .flatten()
+            match is_goal_satisfiable(self.db, solve_cx, inst) {
+                GoalSatisfiability::Satisfied(_) => inst.project_assoc_ty(self.db, base),
+                GoalSatisfiability::PendingDependency(reason) => {
+                    self.env.defer_for(reason);
+                    None
+                }
+                _ => None,
+            }
         })?;
         Some(self.normalize_ty(projection))
     }
@@ -682,10 +688,14 @@ impl<'db> TyChecker<'db> {
                     IndexMap::from_iter([(base, receiver_ty)]),
                     ModeMarker::None,
                 );
-                !matches!(
-                    is_goal_satisfiable(self.db, solve_cx, goal),
-                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
-                )
+                match is_goal_satisfiable(self.db, solve_cx, goal) {
+                    GoalSatisfiability::PendingDependency(reason) => {
+                        self.env.defer_for(reason);
+                        false
+                    }
+                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => false,
+                    _ => true,
+                }
             });
             if drives {
                 return Some((receiver, receiver_ty));
@@ -845,6 +855,10 @@ impl<'db> TyChecker<'db> {
         );
         if base_ty.is_some() {
             match self.trait_effect_goal_satisfiability(goal) {
+                GoalSatisfiability::PendingDependency(reason) => {
+                    self.env.defer_for(reason);
+                    return None;
+                }
                 GoalSatisfiability::Satisfied(solution) => {
                     self.commit_trait_goal_solution(goal, solution);
                 }

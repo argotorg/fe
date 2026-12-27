@@ -56,6 +56,13 @@ pub(crate) enum ArgumentFailure<'db> {
 }
 
 impl<'db> ArgumentFailure<'db> {
+    fn invalid_expectation(db: &'db dyn HirAnalysisDb, expected: TyId<'db>) -> Self {
+        match super::visitor::pending_reason(db, expected) {
+            Some(reason) => Self::Forwarded(InvalidCause::PendingDependency(reason, None)),
+            None => Self::Unavailable(InvalidCause::Other),
+        }
+    }
+
     pub(crate) fn origin(&self) -> ArgumentFailureOrigin {
         match self {
             Self::Local(_) => ArgumentFailureOrigin::Application,
@@ -419,6 +426,9 @@ impl<'db> TyId<'db> {
             TyData::TyBase(_) | TyData::Never => TyFlags::empty(),
             TyData::TyVar(_) => TyFlags::HAS_VAR,
             TyData::TyParam(_) => TyFlags::HAS_PARAM,
+            TyData::Invalid(InvalidCause::PendingDependency(..)) => {
+                TyFlags::HAS_INVALID | TyFlags::HAS_PENDING
+            }
             TyData::Invalid(_) => TyFlags::HAS_INVALID,
             TyData::TyApp(..)
             | TyData::AssocTy(_)
@@ -426,6 +436,10 @@ impl<'db> TyId<'db> {
             | TyData::ConstTy(_)
             | TyData::TypeEval(_) => ty_flags(db, self),
         }
+    }
+
+    pub fn has_pending(self, db: &dyn HirAnalysisDb) -> bool {
+        self.flags(db).contains(TyFlags::HAS_PENDING)
     }
 
     pub fn has_invalid(self, db: &dyn HirAnalysisDb) -> bool {
@@ -1296,6 +1310,9 @@ impl<'db> TyId<'db> {
             });
         };
         observe(rhs, applicable_ty.const_ty);
+        if rhs.has_pending(db) {
+            return Self::new(db, TyData::TyApp(lhs, rhs));
+        }
 
         let rhs = rhs
             .check_argument_const(
@@ -1365,7 +1382,7 @@ impl<'db> TyId<'db> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    return Err(ArgumentFailure::Unavailable(InvalidCause::Other));
+                    return Err(ArgumentFailure::invalid_expectation(db, expected_const_ty));
                 }
                 if matches!(
                     const_ty.data(db),
@@ -1396,7 +1413,7 @@ impl<'db> TyId<'db> {
             (Some(_), TyData::Invalid(cause)) => Err(ArgumentFailure::Forwarded(cause.clone())),
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
+                    Err(ArgumentFailure::invalid_expectation(db, expected_const_ty))
                 } else {
                     Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,
@@ -1533,7 +1550,7 @@ impl<'db> TyId<'db> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
+                    Err(ArgumentFailure::invalid_expectation(db, expected_const_ty))
                 } else {
                     let (evaluated_const_ty, origin) =
                         super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
@@ -1551,7 +1568,7 @@ impl<'db> TyId<'db> {
 
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
+                    Err(ArgumentFailure::invalid_expectation(db, expected_const_ty))
                 } else {
                     Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,
@@ -2075,6 +2092,10 @@ impl<'db> ConstAbort<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum InvalidCause<'db> {
+    PendingDependency(
+        super::trait_resolution::PendingReason,
+        Option<crate::hir_def::Mod<'db>>,
+    ),
     /// Type is not fully applied where it is required.
     NotFullyApplied,
 
@@ -2439,6 +2460,7 @@ impl<'db> InvalidCause<'db> {
 impl InvalidCause<'_> {
     pub fn pretty_print(&self, db: &dyn HirAnalysisDb) -> String {
         match self {
+            InvalidCause::PendingDependency(reason, _) => reason.message().into(),
             InvalidCause::KindMismatch { expected, given } => format!(
                 "KindMismatch {{ expected: {:?}, given: {} }}",
                 expected.as_ref().map(|k| k.pretty_print(db)),
@@ -3925,6 +3947,7 @@ pub(crate) fn decompose_ty_app<'db>(
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct TyFlags: u8 {
+        const HAS_PENDING = 0b0010_0000;
         const HAS_INVALID = 0b0000_0001;
         const HAS_VAR = 0b0000_0010;
         const HAS_PARAM = 0b0000_0100;

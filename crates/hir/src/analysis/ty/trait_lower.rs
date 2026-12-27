@@ -22,10 +22,9 @@ use super::{
     provider::AddressSpace,
     shape::{Shape, lower_shape_value},
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
-    trait_resolution::PredicateListId,
+    trait_resolution::{PredicateListId, TraitSolverQuery},
     ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyBase, TyId},
-    ty_error::first_invalid_ty_cause,
-    ty_lower::{lower_generic_arg_list, lower_hir_ty_with_minter},
+    ty_lower::{ParamSchemaId, lower_generic_arg_list, lower_hir_ty_with_minter},
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -44,20 +43,10 @@ pub(crate) enum ImplSelfKey<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, SalsaValue)]
 pub(crate) struct TraitImplTable<'db> {
+    pub(crate) pending_trait_impls: Vec<ImplTrait<'db>>,
     pub(crate) by_trait: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) unindexed_self: Vec<ImplTrait<'db>>,
-}
-
-fn raw_impl_trait_def<'db>(
-    db: &'db dyn HirAnalysisDb,
-    impl_trait: ImplTrait<'db>,
-) -> Option<Trait<'db>> {
-    let path = impl_trait.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
-    match resolve_type_path_definition(db, path, impl_trait.scope())? {
-        NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) => Some(trait_),
-        NameResKind::Scope(_) | NameResKind::Prim(_) => None,
-    }
 }
 
 fn raw_impl_self_key<'db>(
@@ -123,12 +112,27 @@ pub(crate) fn collect_trait_impls<'db>(
 ) -> TraitImplTable<'db> {
     let mut impl_table = TraitImplTable::default();
     for &impl_ in view.all_impl_traits_at(db).iter() {
-        if let Some(trait_def) = raw_impl_trait_def(db, impl_) {
-            impl_table
-                .by_trait
-                .entry(trait_def)
-                .or_default()
-                .push(impl_);
+        if let Some(path) = impl_
+            .hir_trait_ref(db)
+            .to_opt()
+            .and_then(|r| r.path(db).to_opt())
+        {
+            use crate::analysis::name_resolution::path_resolver::{
+                PathResErrorKind, early_type_definition,
+            };
+            match early_type_definition(db, path, impl_.scope(), true) {
+                Ok(Some(NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_def))))) => {
+                    impl_table
+                        .by_trait
+                        .entry(trait_def)
+                        .or_default()
+                        .push(impl_);
+                }
+                Err(PathResErrorKind::PendingDependency(_)) => {
+                    impl_table.pending_trait_impls.push(impl_)
+                }
+                _ => {}
+            }
         }
         if let Some(self_key) = raw_impl_self_key(db, impl_) {
             impl_table.by_self.entry(self_key).or_default().push(impl_);
@@ -218,6 +222,15 @@ pub(crate) fn lower_checked_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_pending_derive(db) {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
@@ -281,9 +294,10 @@ fn lower_impl_assoc_ty_cycle_initial<'db>(
 /// Self::A)`, would grow each round, so it is the cycle, which then
 /// converges.
 fn without_cycle<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-    match first_invalid_ty_cause(db, ty) {
-        Some(InvalidCause::TypeLoweringCycle) => TyId::invalid(db, InvalidCause::TypeLoweringCycle),
-        _ => ty,
+    if ty.has_invalid(db) && super::visitor::has_lowering_cycle(db, ty) {
+        TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+    } else {
+        ty
     }
 }
 
@@ -297,6 +311,15 @@ pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_pending_derive(db) {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
@@ -659,6 +682,308 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     ))
 }
 
+/// A trait path can be unresolved even though its written arguments and
+/// members already rule out a particular trait. This probe supplies no
+/// implementation evidence. Only a settled path can do that.
+pub(crate) fn pending_trait_candidate<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+) -> Option<PendingTraitHeader<'db>> {
+    use super::trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable};
+
+    let header = pending_trait_header(db, item, def)?;
+    let obligations = header.obligations(db, item, def)?;
+    // Outside trait solving we can check the same prerequisites directly.
+    // Inside the solver they join its bounded worklist instead.
+    let cx = TraitSolveCx::new(db, item.scope());
+    for query in obligations {
+        if matches!(
+            is_goal_satisfiable(db, cx.with_assumptions(query.assumptions), query.goal),
+            GoalSatisfiability::UnSat(_)
+        ) {
+            return None;
+        }
+    }
+    Some(header)
+}
+
+/// Conformance is checked for the whole declaration, before specializing
+/// the impl at the receiver of a particular lookup.
+fn trait_obligations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+    args: &[TyId<'db>],
+    given: PredicateListId<'db>,
+    bindings: Option<TraitInstId<'db>>,
+) -> Vec<TraitSolverQuery<'db>> {
+    use super::trait_resolution::constraint::{
+        candidate_bounds_pending, collect_candidate_constraints,
+    };
+
+    if args.len() != def.params(db).len() || candidate_bounds_pending(db, item.into()).is_some() {
+        return Vec::new();
+    }
+    let declared = collect_candidate_constraints(db, def.into()).instantiate(db, args);
+    let mut required = declared.list(db).to_vec();
+    for parent in def.super_traits(db) {
+        required.push(parent.instantiate(db, args));
+    }
+    if let Some(inst) = bindings {
+        for assoc in def.assoc_types(db) {
+            let Some(ty) = assoc
+                .name(db)
+                .and_then(|n| inst.bound_assoc_ty(db, AssocBinding::of(n)))
+            else {
+                continue;
+            };
+            for bound in assoc.bounds_on_subject_with_owner(db, ty, inst.self_ty(db)) {
+                required.push(Binder::bind(def.into(), bound).instantiate(db, args));
+            }
+        }
+    }
+    conformance_queries(db, &required, given)
+}
+
+/// Only settled predicates can rule out an implementation. An unresolved
+/// assumption might still supply the proof, so retain the whole alternative.
+pub(super) fn conformance_queries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    required: &[TraitInstId<'db>],
+    given: PredicateListId<'db>,
+) -> Vec<TraitSolverQuery<'db>> {
+    use super::{
+        ty_def::TyFlags,
+        visitor::{collect_flags, mentions_effect_provider},
+    };
+
+    if required.is_empty() {
+        return Vec::new();
+    }
+    let unsettled = |p: TraitInstId<'db>| {
+        collect_flags(db, p).intersects(
+            TyFlags::HAS_INVALID
+                | TyFlags::HAS_VAR
+                | TyFlags::HAS_PENDING
+                | TyFlags::HAS_PROJECTION,
+        ) || mentions_effect_provider(db, p)
+            || p.args(db)
+                .iter()
+                .chain(p.assoc_type_bindings(db).values())
+                .any(|ty| ty.contains_type_eval(db))
+    };
+    let assumptions = given.extend_all_bounds(db);
+    if assumptions.list(db).iter().copied().any(unsettled) {
+        return Vec::new();
+    }
+    required
+        .iter()
+        .copied()
+        .filter(|goal| !given.list(db).contains(goal) && !unsettled(*goal))
+        .map(|goal| TraitSolverQuery {
+            goal,
+            assumptions,
+            require_impl: false,
+        })
+        .collect()
+}
+
+fn pending_signatures_match<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+    args: &[TyId<'db>],
+    assumptions: PredicateListId<'db>,
+    bindings: Option<TraitInstId<'db>>,
+    obligations: &mut Vec<TraitSolverQuery<'db>>,
+) -> bool {
+    // Compare the same declared types and kinds as the ordinary impl check.
+    // Leave the bodies and any still-unresolved projections alone.
+    for (binding, view) in item.types(db).iter().zip(item.assoc_types(db)) {
+        let Some(name) = view.name(db) else { continue };
+        if let Some(decl) = def.assoc_ty(db, name)
+            && (decl.is_shape() != binding.is_shape
+                || (!binding.is_shape
+                    && view.candidate_ty(db).is_some_and(|ty| {
+                        assoc_ty_mismatch_expected_kind(db, def, name, ty).is_some()
+                    })))
+        {
+            return false;
+        }
+    }
+    for constant in item.assoc_consts(db) {
+        let Some(expected) = constant
+            .name(db)
+            .and_then(|name| def.const_(db, name))
+            .and_then(|decl| decl.ty_binder(db))
+        else {
+            continue;
+        };
+        let Some(hir_ty) = constant.hir_ty(db) else {
+            continue;
+        };
+        let supplied =
+            super::ty_lower::lower_hir_ty_deferred(db, hir_ty, item.scope(), assumptions);
+        let expected = if args.len() == def.params(db).len() {
+            expected.instantiate(db, args)
+        } else {
+            expected.instantiate_identity()
+        };
+        let schema = ParamSchemaId::full(db, item.into());
+        if !super::method_cmp::pending_member_ty_may_match(db, expected, supplied, schema, bindings)
+        {
+            return false;
+        }
+    }
+    // Either override in a pair can rule out this declaration.
+    item.methods(db).all(|method| {
+        method.name(db).to_opt().is_none_or(|name| {
+            def.method(db, name).is_some_and(|declared| {
+                super::method_cmp::pending_method_may_match(
+                    db,
+                    method,
+                    declared,
+                    def,
+                    args,
+                    bindings,
+                    obligations,
+                )
+            })
+        })
+    })
+}
+
+fn pending_trait_members<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+) -> Option<PathId<'db>> {
+    let path = item.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
+    let params = def.param_set(db);
+    let count = super::trait_resolution::explicit_trait_path_arg_count(db, path);
+    if !(params.required_explicit_param_count(db)..=params.explicit_param_count(db))
+        .contains(&count)
+    {
+        return None;
+    }
+
+    // Missing members can be supplied by defaults.
+    fn compatible<'db>(
+        declared: impl Iterator<Item = (Option<IdentId<'db>>, bool)>,
+        supplied: impl Iterator<Item = Option<IdentId<'db>>>,
+    ) -> bool {
+        let mut remaining: rustc_hash::FxHashSet<_> = supplied.flatten().collect();
+        for (name, has_default) in declared {
+            if let Some(name) = name
+                && !remaining.remove(&name)
+                && !has_default
+            {
+                return false;
+            }
+        }
+        remaining.is_empty()
+    }
+    if !compatible(
+        def.methods(db)
+            .map(|m| (m.name(db).to_opt(), m.body(db).is_some())),
+        item.methods(db).map(|m| m.name(db).to_opt()),
+    ) || !compatible(
+        def.assoc_types(db)
+            .map(|a| (a.name(db), a.default_hir(db).is_some())),
+        item.assoc_types(db).map(|a| a.name(db)),
+    ) || !compatible(
+        def.assoc_consts(db)
+            .map(|c| (c.name(db), c.has_default(db))),
+        item.assoc_consts(db).map(|c| c.name(db)),
+    ) || !compatible(
+        // Omitting a row supplies the empty row.
+        def.rows(db).iter().map(|row| (row.name.to_opt(), true)),
+        item.rows(db).iter().map(|row| row.name.to_opt()),
+    ) {
+        return None;
+    }
+    Some(path)
+}
+
+/// The known prefix of an unresolved impl's trait arguments and the
+/// prerequisites on those same parameters. Neither is a proved predicate.
+#[derive(Clone)]
+pub(crate) struct PendingTraitHeader<'db> {
+    pub args: Vec<TyId<'db>>,
+    pub constraints: PredicateListId<'db>,
+}
+
+impl<'db> super::visitor::TyVisitable<'db> for PendingTraitHeader<'db> {
+    fn visit_with<V: super::visitor::TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
+        self.args.visit_with(visitor);
+        self.constraints.visit_with(visitor);
+    }
+}
+
+impl<'db> TyFoldable<'db> for PendingTraitHeader<'db> {
+    fn super_fold_with<F: TyFolder<'db>>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self {
+        Self {
+            args: self.args.fold_with(db, folder),
+            constraints: self.constraints.fold_with(db, folder),
+        }
+    }
+}
+
+pub(crate) fn pending_trait_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+) -> Option<PendingTraitHeader<'db>> {
+    let path = pending_trait_members(db, item, def)?;
+    let cx = LoweringContext::deferred();
+    let assumptions =
+        super::trait_resolution::constraint::collect_candidate_constraints(db, item.into())
+            .instantiate_identity();
+    let parts = lower_trait_ref_parts(db, path, item.scope(), assumptions, def, &cx);
+    let receiver = item.ty(db);
+    let args = match complete_trait_args(db, def, receiver, &parts.explicit, &cx) {
+        Ok(args) => args,
+        Err(TraitArgError::InvalidArg { arg, .. }) if arg.has_pending(db) => {
+            // A default may be pending. The supplied prefix can still
+            // disprove a match.
+            let mut args = vec![receiver];
+            args.extend(parts.explicit);
+            args
+        }
+        Err(_) => return None,
+    };
+    Some(PendingTraitHeader {
+        args,
+        constraints: assumptions,
+    })
+}
+
+impl<'db> PendingTraitHeader<'db> {
+    // Only the header is instantiated at the lookup. Both impl and method
+    // parameters are universal when checking conformance.
+    pub(crate) fn obligations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        item: ImplTrait<'db>,
+        def: Trait<'db>,
+    ) -> Option<Vec<TraitSolverQuery<'db>>> {
+        let args = &self.args;
+        let given = self.constraints;
+        // The candidate's own equations can contradict a member signature.
+        // They apply only to this alternative and cannot prove a lookup.
+        let bindings = (args.len() == def.params(db).len() && def.assoc_types(db).next().is_some())
+            .then(|| {
+                let inst = TraitInstId::new_simple(db, def, args.clone());
+                let types = item.candidate_assoc_type_bindings_for_trait_inst(db, inst);
+                inst.with_assoc_types(db, &types)
+            });
+        let mut obligations = trait_obligations(db, item, def, args, given, bindings);
+        pending_signatures_match(db, item, def, args, given, bindings, &mut obligations)
+            .then_some(obligations)
+    }
+}
+
 /// The arguments written on a trait path, lowered, without completing them.
 pub(crate) struct TraitRefParts<'db> {
     /// The arguments written after the subject.
@@ -685,9 +1010,14 @@ pub(crate) fn lower_trait_ref_parts<'db>(
     lowering_cx: &LoweringContext<'db>,
 ) -> TraitRefParts<'db> {
     let generic_args = path.generic_args(db);
-    // Lower provided explicit args (excluding Self) as a type's generic args
-    // are: a path among them is the constant it names, if it names one.
-    let lowered = lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx);
+    let lowered = lower_generic_arg_list(
+        db,
+        generic_args,
+        Some(t.into()),
+        scope,
+        assumptions,
+        lowering_cx,
+    );
     let mut parts = TraitRefParts {
         explicit: Vec::new(),
         bindings: IndexMap::new(),
@@ -780,11 +1110,16 @@ fn complete_trait_args_reporting<'db>(
         // A default that faults for the trait's own parameters faults at
         // its declaration, which reports it; otherwise only applying it
         // to this reference's arguments reveals the fault.
-        cause if cause.const_eval_fault().is_some() => TraitArgError::InvalidArg {
-            arg: TyId::invalid(db, cause),
-            applied_default: error.from_default
-                && complete(trait_.self_param(db), &trait_params[1..=explicit.len()]).is_ok(),
-        },
+        cause
+            if matches!(cause, InvalidCause::PendingDependency(..))
+                || cause.const_eval_fault().is_some() =>
+        {
+            TraitArgError::InvalidArg {
+                arg: TyId::invalid(db, cause),
+                applied_default: error.from_default
+                    && complete(trait_.self_param(db), &trait_params[1..=explicit.len()]).is_ok(),
+            }
+        }
         InvalidCause::KindMismatch {
             expected: Some(expected),
             given,
@@ -943,6 +1278,12 @@ pub(crate) enum TraitRefLowerError<'db> {
     UnsafeLocalBoundBlanketImpl,
     /// Error is expected to be reported elsewhere.
     Ignored,
+}
+
+impl TraitRefLowerError<'_> {
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self, Self::PathResError(err) if matches!(err.kind, crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(_)))
+    }
 }
 
 #[cfg(test)]

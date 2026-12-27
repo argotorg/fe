@@ -17,8 +17,8 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes, PathResError,
-        ResolvedVariant, resolve_ident_to_bucket,
+        EarlyNameQueryId, ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes,
+        PathResError, QueryDirective, ResolvedVariant,
     },
     semantic::{
         EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, eval_const_ref,
@@ -27,7 +27,7 @@ use crate::analysis::{
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
         assoc_const::{AssocConstUse, InherentConstUse},
-        const_ty::{instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure},
+        const_ty::invalid_cause_from_eval_failure,
         diagnostics::{BodyDiag, RevealedBy, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable,
         pattern_ir::{
@@ -67,6 +67,17 @@ fn is_generated_func<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
 }
 
 impl<'db> TyChecker<'db> {
+    pub(super) fn check_refutable_pat(
+        &mut self,
+        pat: PatId,
+        expected: TyId<'db>,
+    ) -> PatCheckResult<'db> {
+        let previous = std::mem::replace(&mut self.refutable_pattern, true);
+        let result = self.check_pat(pat, expected);
+        self.refutable_pattern = previous;
+        result
+    }
+
     pub(super) fn check_pat(&mut self, pat: PatId, expected: TyId<'db>) -> PatCheckResult<'db> {
         let Partial::Present(pat_data) = pat.data(self.db, self.body()) else {
             return self.finish_pat_check(
@@ -105,8 +116,8 @@ impl<'db> TyChecker<'db> {
             Pat::Record(..) => self.check_record_pat(pat, pat_data, expected),
 
             Pat::Or(lhs_pat, rhs_pat) => {
-                let lhs = self.check_pat(*lhs_pat, expected);
-                let rhs = self.check_pat(*rhs_pat, expected);
+                let lhs = self.check_refutable_pat(*lhs_pat, expected);
+                let rhs = self.check_refutable_pat(*rhs_pat, expected);
                 let analysis =
                     if self.pattern_binds_any(*lhs_pat) || self.pattern_binds_any(*rhs_pat) {
                         self.push_diag(BodyDiag::BindingsInOrPat(pat.span(self.body()).into()));
@@ -291,6 +302,11 @@ impl<'db> TyChecker<'db> {
                 // failure can depend on the generic arguments of this use,
                 // as `G<0>::C` does with `const C: u256 = 1 / N`.
                 let cause = invalid_cause_from_eval_failure(self.db, owner, failure);
+                if matches!(cause, InvalidCause::PendingDependency(..)) {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    return PatternAnalysisStatus::Invalid;
+                }
                 match TyId::invalid(self.db, cause).emit_diag(self.db, primary.clone()) {
                     Some(fault) => {
                         self.push_diag(TyDiagCollection::from(TyLowerDiag::RevealedConstFault {
@@ -505,7 +521,29 @@ impl<'db> TyChecker<'db> {
             let named = if generated {
                 None
             } else {
-                let bucket = resolve_ident_to_bucket(self.db, *path, self.env.scope());
+                let query =
+                    EarlyNameQueryId::new(self.db, name, self.env.scope(), QueryDirective::new());
+                let bucket = match crate::core::meta_pending::lookup_pattern(
+                    self.db,
+                    query,
+                    self.refutable_pattern,
+                ) {
+                    Ok(bucket) => bucket,
+                    Err(module) => {
+                        let reason =
+                            crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule;
+                        self.defer_path(*path, module);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(
+                                self.db,
+                                InvalidCause::PendingDependency(reason, Some(module)),
+                            ),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
+                };
                 [NameDomain::VALUE, NameDomain::TYPE]
                     .into_iter()
                     .find_map(|domain| match bucket.pick(domain) {
@@ -640,6 +678,23 @@ impl<'db> TyChecker<'db> {
                 if let Some(const_view) = trait_.const_(self.db, name)
                     && let Some(ty_binder) = const_view.ty_binder(self.db)
                 {
+                    let cx = crate::analysis::ty::trait_resolution::TraitSolveCx::new(
+                        self.db,
+                        self.env.scope(),
+                    )
+                    .with_assumptions(self.env.assumptions());
+                    if let crate::analysis::ty::trait_resolution::Selection::PendingDependency(
+                        reason,
+                    ) = cx.select_impl(self.db, inst)
+                    {
+                        self.env.defer_for(reason);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(self.db, InvalidCause::PendingDependency(reason, None)),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
                     let instantiated = ty_binder.instantiate(self.db, inst.args(self.db));
                     let ty = self.table.instantiate_to_term(instantiated);
                     let cref = ConstRef::TraitConst {
@@ -662,13 +717,9 @@ impl<'db> TyChecker<'db> {
             }
 
             Ok(PathRes::InherentConst(recv_ty, impl_, name)) => {
-                if let Some(ty) = instantiate_inherent_const_decl_ty(
-                    self.db,
-                    &mut self.table,
-                    impl_,
-                    recv_ty,
-                    name,
-                ) {
+                if let Some(ty) =
+                    self.check_inherent_const(impl_, recv_ty, name, span.clone().into())
+                {
                     let cref = ConstRef::InherentConst(InherentConstUse::new(
                         self.env.scope(),
                         self.env.assumptions(),

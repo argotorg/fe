@@ -1636,12 +1636,12 @@ static_assert(tup::Empty::build().sum() == 0)
 
 #[test]
 fn pending_dependency_glob_no_false_positive_and_reexport_super_alias_caught() {
-    // 1. Glob `use a::*` alongside an independent `mod b with (GenB)` whose hook
-    //    mentions `u256`, `Code`, `Item`, locals, and params must NOT false-positive.
+    // 1. A pending glob cannot displace a local in the helper used by GenB.
+    // Qualify its type because the glob could displace a bare primitive.
     let benign_glob = r#"
 use core::meta::{Code, Generate, Item}
 use core::reflect::Reflect
-use a::*
+pub type Word = u256
 
 pub struct GenA {}
 impl Generate for GenA {
@@ -1653,7 +1653,7 @@ impl Generate for GenA {
 pub struct GenB {}
 impl Generate for GenB {
     fn generate() -> Code<Item> uses (Reflect) {
-        let local_val: u256 = 42
+        let local_val = consumer::answer()
         quote { pub const FROM_B: u256 = ${local_val} }
     }
 }
@@ -1661,7 +1661,14 @@ impl Generate for GenB {
 pub mod a with (GenA)
 pub mod b with (GenB)
 
-static_assert(FROM_A == 1)
+mod consumer {
+    use super::a::*
+    pub const fn answer() -> super::Word {
+        let local_val: super::Word = 42
+        local_val
+    }
+    static_assert(FROM_A == 1)
+}
 static_assert(b::FROM_B == 42)
 "#;
 
@@ -2323,12 +2330,12 @@ pub mod b with (GenB)
         "expected 19-0000 when `use a::*` is followed by `use a::Foo`, got:\n{fmt2}"
     );
 
-    // 3. Const generic param `N` in `fn helper<const N: usize>() -> usize { N }`
+    // 3. Const generic param `N` in `fn helper<const N: Word>() -> Word { N }`
     // must NOT false-positive 19-0000 under `use a::*`.
     let const_generic_glob_src = r#"
 use core::meta::{Code, Generate, Item}
 use core::reflect::Reflect
-use a::*
+pub type Word = usize
 
 pub struct GenA {}
 impl Generate for GenA {
@@ -2338,12 +2345,15 @@ impl Generate for GenA {
 }
 pub mod a with (GenA)
 
-fn helper<const N: usize>() -> usize { N }
+mod helpers {
+    use super::a::*
+    pub const fn helper<const N: super::Word>() -> super::Word { N }
+}
 
 pub struct GenB {}
 impl Generate for GenB {
     fn generate() -> Code<Item> uses (Reflect) {
-        let _n: usize = helper<4>()
+        let _n: usize = helpers::helper<4>()
         quote { pub const B: u256 = 2 }
     }
 }
@@ -2928,6 +2938,58 @@ fn quote_regression_statement_order() {
 }
 
 #[test]
+fn generated_impl_const_can_wait_for_a_type_argument() {
+    let errors = check_generated(
+        r#"
+        quote {
+            pub struct Wrapper<T> { pub inner: T }
+            impl<T: Check> Check for Wrapper<T> { const VALUE: u256 = T::VALUE }
+        }
+    "#,
+        r#"
+pub trait Check { const VALUE: u256 }
+pub struct Input {}
+impl Check for Input { const VALUE: u256 = 7 }
+static_assert(generated::Wrapper<Input>::VALUE == 7)
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn reflected_generated_const_fail_keeps_type_site() {
+    let errors = check_generated(
+        "quote { pub struct S {}\n impl Check for S { const BAD: u256 = fail(DiagSite::Type(Target), [98, 97, 100]) } }",
+        "pub struct Target {}\npub trait Check { const BAD: u256 }",
+    );
+    assert!(
+        errors.contains("bad") && errors.contains("pub struct Target"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn generated_type_shadows_captured_const_only_in_its_scope() {
+    // The generator captures const x = 99. Only Wrap introduces a new type x.
+    let errors = check_generated(
+        r#"
+        quote {
+            pub struct Wrap<x> { pub inner: Boxed<x> }
+            pub type Captured = Slot<x>
+        }
+    "#,
+        r#"
+pub struct Boxed<T> { pub value: T }
+pub struct Slot<const N: u256> {}
+pub fn check(_ w: own generated::Wrap<bool>, _ s: own generated::Captured) -> (Boxed<bool>, Slot<99>) {
+    (w.inner, s)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
 fn quote_regression_parameter_shadows_capture() {
     let errors = check_generated(
         r#"
@@ -3186,9 +3248,10 @@ fn quote_regression_qualified_explicit_binding_precedes_pending_glob() {
         quote { pub const RESULT: u256 = ${answer} }
     "#,
         r#"
+pub type Word = u256
 pub mod helpers {
     use super::generated::*
-    pub const VALUE: u256 = 42
+    pub const VALUE: super::Word = 42
 }
 static_assert(generated::RESULT == 42)
 "#,
@@ -3200,11 +3263,12 @@ static_assert(generated::RESULT == 42)
 fn quote_regression_later_local_does_not_hide_pending_reference() {
     let errors = check_generated(
         r#"
+        use generated::*
         let answer = VALUE
-        let VALUE: u256 = 5
+        let VALUE = 5
         quote { pub const RESULT: u256 = ${answer} }
     "#,
-        "use generated::*",
+        "",
     );
     assert!(
         errors.contains("unsettled import") && errors.contains("VALUE"),
@@ -3539,8 +3603,8 @@ fn quote_regression_inner_attributes() {
     assert!(errors.is_empty(), "{errors}");
 }
 
-fn pending_lexical_errors(body: &str, extra: &str) -> String {
-    let source = format!(
+fn pending_lexical_source(body: &str, extra: &str, output: &str) -> String {
+    format!(
         r#"
 use core::meta::{{Generate, Code, Item}}
 use core::reflect::Reflect
@@ -3548,13 +3612,17 @@ pub struct Factory {{}}
 impl Generate for Factory {{
     fn generate() -> Code<Item> uses (Reflect) {{
         {body}
-        quote {{ pub const VALUE: u256 = 7 }}
+        quote {{ {output} }}
     }}
 }}
 pub mod generated with (Factory)
 {extra}
 "#
-    );
+    )
+}
+
+fn pending_lexical_errors(body: &str, extra: &str) -> String {
+    let source = pending_lexical_source(body, extra, "pub const VALUE: u256 = 7");
     let mut db = DriverDataBase::default();
     let file = db.workspace().touch(
         &mut db,
@@ -3566,10 +3634,7 @@ pub mod generated with (Factory)
 
 #[test]
 fn quote_regression_pending_lexical_order() {
-    let errors = pending_lexical_errors(
-        "let answer = VALUE\nlet VALUE: u256 = 5",
-        "use generated::*",
-    );
+    let errors = pending_lexical_errors("use generated::*\nlet answer = VALUE\nlet VALUE = 5", "");
     assert!(
         errors.contains("unsettled import") && errors.contains("VALUE"),
         "{errors}"
@@ -3592,6 +3657,45 @@ fn quote_regression_pending_shadowed_function() {
         "const fn helper() -> u256 { generated::VALUE }",
     );
     assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn only_competing_imports_delay_an_ambiguity() {
+    // Local modules settle the prefixes of both imports even while the
+    // generated glob is pending. Only the competing names differ in rank.
+    for (item, waits) in [("VALUE", false), ("*", true)] {
+        let helper = format!(
+            r#"
+const fn selected() -> bool {{
+    mod a {{ pub const VALUE: bool = true }}
+    mod b {{ pub const VALUE: bool = false }}
+    use a::{item}
+    use b::{item}
+    use generated::*
+    VALUE
+}}
+"#
+        );
+        let source = pending_lexical_source(
+            "core::assert(selected())",
+            &helper,
+            "pub const VALUE: bool = true",
+        );
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///ambiguous.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let errors = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
+        assert!(errors.contains("`VALUE` is ambiguous"), "{errors}");
+        let generation = file_gen_diags(&db, file);
+        assert_eq!(
+            generation
+                .iter()
+                .any(|d| d.error_code.to_string() == "19-0000"),
+            waits,
+            "use a::{item}\n{}",
+            db.format_complete_diagnostics(&generation),
+        );
+    }
 }
 
 #[test]
@@ -3772,4 +3876,1668 @@ fn quote_regression_non_path_type_expression() {
     assert!(errors.is_empty(), "{errors}");
     let errors = check_generated(body, "static_assert(!generated::SAME)");
     assert!(errors.contains("static assertion failed"), "{errors}");
+}
+
+#[test]
+fn generation_waits_for_const_parameter_type() {
+    let body = "let _ = core::reflect::size_of(Buf<1>)";
+    let extra = "struct Buf<const N: generated::IntTy> { x: u256 }";
+    let settled = pending_lexical_errors(body, &extra.replace("generated::IntTy", "usize"));
+    assert!(settled.is_empty(), "{settled}");
+    let errors = pending_lexical_errors(body, extra);
+    assert!(errors.contains("19-0000"), "{errors}");
+}
+
+#[test]
+fn pending_helper_bounds() {
+    for (call, declaration) in [
+        (
+            "helper<u256>()",
+            "const fn helper<T: generated::Gate>() -> bool { true }",
+        ),
+        (
+            "Helper<u256>::check()",
+            "struct Helper<T> {}\nimpl<T: generated::Gate> Helper<T> { const fn check() -> bool { true } }",
+        ),
+    ] {
+        let body = format!("let _ = {call}");
+        let extra = format!("pub trait Gate {{}}\nimpl Gate for u256 {{}}\n{declaration}");
+        let settled = pending_lexical_errors(&body, &extra.replace("generated::Gate", "Gate"));
+        assert!(settled.is_empty(), "{call}: {settled}");
+        let pending = pending_lexical_errors(&body, &extra);
+        assert!(pending.contains("19-0000"), "{call}: {pending}");
+    }
+}
+
+#[test]
+fn generation_waits_for_inherent_const_bounds() {
+    for body in [
+        "let _ = Helper<u256>::N",
+        "let _ = match 1 { Helper<u256>::N => true, _ => false }",
+    ] {
+        let extra = "pub trait Gate {}\nimpl Gate for u256 {}\nstruct Helper<T> {}\nimpl<T: generated::Gate> Helper<T> { pub const N: usize = 1 }";
+        let settled = pending_lexical_errors(body, &extra.replace("generated::Gate", "Gate"));
+        assert!(settled.is_empty(), "{body}: {settled}");
+        let errors = pending_lexical_errors(body, extra);
+        assert!(errors.contains("19-0000"), "{body}: {errors}");
+    }
+}
+
+fn check_pending_revisions(revisions: impl IntoIterator<Item = (String, bool)>) {
+    let check = |db: &mut DriverDataBase, text: String| {
+        let url = Url::parse("file:///pending_bound.fe").unwrap();
+        let file = db.workspace().update(db, url, text);
+        let generation = file_gen_diags(db, file);
+        if generation.is_empty() {
+            let hir = db.run_on_top_mod(db.top_mod(file));
+            assert!(!hir.has_errors(db), "{}", hir.format_diags(db));
+        }
+        db.format_complete_diagnostics(&generation)
+    };
+    let mut db = DriverDataBase::default();
+    for (text, waits) in revisions {
+        let actual = check(&mut db, text.clone());
+        assert_eq!(actual, check(&mut DriverDataBase::default(), text));
+        if waits {
+            assert!(actual.contains("19-0000"), "{actual}");
+        } else {
+            assert!(actual.is_empty(), "{actual}");
+        }
+    }
+}
+
+fn assert_generation_waits(source: String) -> String {
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///pending.fe").unwrap(),
+        Some(source),
+    );
+    let mut generation = file_gen_diags(&db, file);
+    assert!(
+        matches!(generation.as_slice(), [diag] if diag.error_code.to_string() == "19-0000"),
+        "expected a single pending dependency:\n{}",
+        db.format_complete_diagnostics(&generation)
+    );
+    generation.pop().unwrap().message
+}
+
+#[test]
+fn only_visible_competitors_can_delay_a_visible_inherent_method() {
+    let items = r#"
+pub struct Target {}
+impl Target { pub const fn read(self) -> usize { 1 } }
+pub mod sibling {
+    impl ingot::generated::Ready {
+        VIS const fn read(self) -> usize { 2 }
+    }
+}
+"#;
+    let body = "core::assert(Target {}.read() == 1)";
+    let source =
+        |vis| pending_lexical_source(body, &items.replace("VIS", vis), "pub struct Ready {}");
+    check_reflection_request(&source(""), None);
+    assert_generation_waits(source("pub"));
+}
+
+#[test]
+fn pending_defaults_compete_only_when_the_trait_can_be_visible() {
+    let known = r#"
+pub struct Target {}
+pub trait Read {
+    const fn read(self) -> bool
+    const VALUE: usize
+}
+impl Read for Target {
+    const fn read(self) -> bool { true }
+    const VALUE: usize = 1
+}
+impl generated::Other for Target { fn unrelated(self) {} }
+"#;
+    let other = r#"
+pub trait Other {
+    fn unrelated(self)
+    const fn read(self) -> bool { false }
+    const VALUE: usize = 2
+}
+"#;
+    for body in [
+        "core::assert(Target {}.read())",
+        "core::assert(Target::VALUE == 1)",
+    ] {
+        let source =
+            |items: &str| pending_lexical_source(body, &format!("{known}\n{items}"), other);
+        check_reflection_request(&source(""), None);
+        check_reflection_request(
+            &source(
+                "pub mod bridge { use ingot::generated::Other as Alias\n pub struct Marker {} }\nuse bridge::*",
+            ),
+            None,
+        );
+        for import in [
+            "use generated::Other as _",
+            "pub mod bridge { pub use ingot::generated::Other as Alias }\nuse bridge::*",
+            "pub trait Child: generated::Other {}",
+        ] {
+            assert_generation_waits(source(import));
+        }
+        // The pending path may name a trait already in scope.
+        assert_generation_waits(pending_lexical_source(
+            body,
+            &format!("{known}\n{other}"),
+            "pub use ingot::Other",
+        ));
+        // The implementations can both be known before an import makes
+        // the second trait visible.
+        let settled = known.replace("generated::Other", "ready::Other");
+        let items = format!("pub mod ready {{ {other} }}\n{settled}");
+        check_reflection_request(&pending_lexical_source(body, &items, other), None);
+        assert_generation_waits(pending_lexical_source(
+            body,
+            &format!("{items}\nuse generated::Alias"),
+            "pub use ingot::ready::Other as Alias",
+        ));
+    }
+}
+
+#[test]
+fn pending_fresh_trait_can_replace_an_out_of_scope_provider() {
+    let providers = r#"
+pub struct Target {}
+pub mod hidden {
+    pub trait Prior {
+        const fn read(self) -> bool { true }
+        const VALUE: usize = 1
+    }
+    impl Prior for ingot::Target {}
+}
+"#;
+    let output = r#"
+pub trait Fresh {
+    const fn read(self) -> bool { false }
+    const VALUE: usize = 2
+}
+impl Fresh for ingot::Target {}
+"#;
+    let pending = format!("{providers}\nuse generated::Fresh");
+    let settled = format!("{providers}\npub mod fixed {{ {output} }}\nuse fixed::Fresh");
+    for (before, after) in [
+        (
+            "core::assert(Target {}.read())",
+            "core::assert(!(Target {}.read()))",
+        ),
+        (
+            "core::assert(Target::VALUE == 1)",
+            "core::assert(Target::VALUE == 2)",
+        ),
+    ] {
+        let unrelated = "pub struct Unrelated {}";
+        check_reflection_request(&pending_lexical_source(before, providers, unrelated), None);
+        assert_generation_waits(pending_lexical_source(before, &pending, output));
+        check_reflection_request(&pending_lexical_source(after, &settled, unrelated), None);
+        // With Prior imported, Fresh would tie rather than replace it.
+        assert_generation_waits(pending_lexical_source(
+            before,
+            &format!("{pending}\nuse hidden::Prior"),
+            output,
+        ));
+    }
+}
+#[test]
+fn an_open_import_can_add_a_trait_even_if_existing_competitors_are_private() {
+    let items = r#"
+pub struct Target {}
+pub trait Read {
+    const fn read(self) -> bool { true }
+    const VALUE: usize = 1
+}
+impl Read for Target {}
+pub mod ready {
+    trait Other {
+        const fn read(self) -> bool { false }
+        const VALUE: usize = 2
+    }
+    impl Other for ingot::Target {}
+}
+"#;
+    let harmless = "pub struct Alias {}";
+    let fresh = r#"
+pub trait Alias {
+    const fn read(self) -> bool { false }
+    const VALUE: usize = 2
+}
+impl Alias for ingot::Target {}
+"#;
+    for body in [
+        "core::assert(Target {}.read())",
+        "core::assert(Target::VALUE == 1)",
+    ] {
+        let pending = format!("{items}\nuse generated::Alias");
+        // Both outputs have the same inputs. Only the second adds a provider.
+        for output in [harmless, fresh] {
+            assert_generation_waits(pending_lexical_source(body, &pending, output));
+        }
+        for import in [
+            "pub mod sibling { use ingot::generated::Alias }",
+            "pub mod fixed { pub struct Alias {} }\nuse fixed::Alias",
+        ] {
+            check_reflection_request(
+                &pending_lexical_source(body, &format!("{items}\n{import}"), harmless),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn associated_type_lookup_waits_for_a_possible_second_provider() {
+    let known = r#"
+pub struct Target {}
+pub trait Known { type Item }
+impl Known for Target { type Item = bool }
+"#;
+    let fresh = r#"
+pub trait Other { type Item }
+impl Other for ingot::Target { type Item = u8 }
+"#;
+    let body = "let x: Target::Item = true\ncore::assert(x)";
+    let open = format!("{known}\nuse generated::Other");
+    for output in [fresh, "pub struct Other {}"] {
+        assert_generation_waits(pending_lexical_source(body, &open, output));
+    }
+    for (items, read) in [
+        (
+            format!("{known}\npub mod sibling {{ use ingot::generated::Other }}"),
+            body.to_owned(),
+        ),
+        (
+            open,
+            body.replace("Target::Item", "<Target as Known>::Item"),
+        ),
+    ] {
+        check_reflection_request(&pending_lexical_source(&read, &items, fresh), None);
+    }
+    let pending = format!(
+        "{known}\npub trait Other {{ type Item }}\nimpl generated::Other for Target {{ type Item = u8 }}"
+    );
+    let output = "pub use ingot::Other";
+    assert_generation_waits(pending_lexical_source(body, &pending, output));
+    let disjoint = format!(
+        "pub struct Different {{}}\n{}",
+        pending.replace(
+            "generated::Other for Target",
+            "generated::Other for Different"
+        )
+    );
+    check_reflection_request(&pending_lexical_source(body, &disjoint, output), None);
+}
+#[test]
+fn an_unresolved_override_preserves_contextual_arguments() {
+    let items = r#"
+pub struct Target {}
+impl generated::Other for Target {
+    const fn choose(self, _ t: Type) -> usize { 2 }
+}
+"#;
+    let output = "pub trait Other { const fn choose(self, _ t: Type) -> usize }";
+    let settled = format!(
+        "pub mod available {{ {output} }}\n{}",
+        items.replace("generated::Other", "available::Other")
+    );
+    for arg in [
+        "(u8, bool)",
+        "[u8; 2]",
+        "{ (u8, bool) }",
+        // The inner binding shadows the boolean in the calling scope.
+        "{ let ty: Type = u8\n (ty, bool) }",
+    ] {
+        let body = format!(
+            "let ty = false\nlet n: usize = Target {{}}.choose({arg})\ncore::assert(n == 2)"
+        );
+        check_reflection_request(&pending_lexical_source(&body, &settled, output), None);
+        assert_generation_waits(pending_lexical_source(&body, items, output));
+    }
+}
+#[test]
+fn an_incompatible_override_does_not_delay_a_known_method() {
+    for (arg, accepted, other) in [
+        ("true", "bool", "u8"),
+        ("flag()", "bool", "Type"),
+        ("(true, false)", "(bool, bool)", "bool"),
+        ("(true, false)", "(bool, bool)", "(u8, u8)"),
+        ("(flag(), flag())", "(bool, bool)", "(u8, u8)"),
+        ("(true, false)", "(bool, bool)", "Type"),
+        ("{ (true, false) }", "(bool, bool)", "bool"),
+        ("{ let x = true\n (x, false) }", "(bool, bool)", "bool"),
+        ("[true; 2]", "[bool; 2]", "bool"),
+        ("[true; 2]", "[bool; 2]", "[u8; 2]"),
+        ("[true; 2]", "[bool; 2]", "[bool; 3]"),
+        ("[true; 1 + 1]", "[bool; 2]", "[bool; 3]"),
+        ("[true; 2]", "[bool; 2]", "Type"),
+        ("[true, false]", "[bool; 2]", "[bool; 3]"),
+    ] {
+        let items = format!(
+            r#"
+const fn flag() -> bool {{ true }}
+pub struct Target {{}}
+pub trait Known {{ const fn choose(self, _ t: {accepted}) -> usize }}
+impl Known for Target {{ const fn choose(self, _ t: {accepted}) -> usize {{ 1 }} }}
+pub trait Other {{ const fn choose(self, _ t: {other}) -> usize }}
+impl generated::Other for Target {{ const fn choose(self, _ t: {other}) -> usize {{ 2 }} }}
+"#
+        );
+        let body = format!("let n: usize = Target {{}}.choose({arg})\ncore::assert(n == 1)");
+        let output = "pub use ingot::Other";
+        let settled = items.replace("generated::Other", "Other");
+        for declarations in [&settled, &items] {
+            check_reflection_request(&pending_lexical_source(&body, declarations, output), None);
+        }
+    }
+}
+#[test]
+fn a_pending_spread_can_change_method_selection() {
+    let items = r#"
+pub struct Target {}
+pub trait Number { const fn choose(self) -> usize }
+pub trait Other<shape A> { const fn choose(self, ..A) -> usize }
+impl Number for Target {
+    const fn choose(self) -> usize { 1 }
+}
+impl Other<generated::Args> for Target {
+    const fn choose(self, _ flag: bool) -> usize { 2 }
+}
+"#;
+    let source = |args: &str, expected: usize, declarations: &str| {
+        pending_lexical_source(
+            &format!(
+                "let result: usize = Target {{}}.choose({args})\ncore::assert(result == {expected})"
+            ),
+            declarations,
+            "pub type Args = (bool,)",
+        )
+    };
+
+    let closed = items.replace("generated::Args", "(bool,)");
+    check_reflection_request(&source("true", 2, &closed), None);
+    check_reflection_request(&source("", 1, &closed), None);
+    assert_generation_waits(source("true", 2, items));
+    // Even a call with no arguments can match a spread of unknown length.
+    assert_generation_waits(source("", 1, items));
+
+    let wrong_result = items
+        .replace("..A) -> usize", "..A) -> bool")
+        .replace("flag: bool) -> usize { 2 }", "flag: bool) -> bool { flag }");
+    check_reflection_request(&source("", 1, &wrong_result), None);
+    let required = items
+        .replace("..A", "_ first: bool, ..A")
+        .replace("_ flag: bool", "_ first: bool, _ flag: bool");
+    check_reflection_request(&source("", 1, &required), None);
+}
+
+#[test]
+fn a_pending_callable_impl_can_precede_the_mutable_fallback() {
+    let pick = "pub struct Pick {}";
+    let mutable = r#"impl core::functional::FnMut<(bool,)> for Pick {
+    uses E = ()
+    type Out = usize
+    fn call_mut(mut self, _ flag: bool) -> usize { 2 }
+}"#;
+    let preferred = r#"impl core::functional::Fn<(bool,)> for Pick {
+    uses E = ()
+    type Out = usize
+    fn call(self, _ flag: bool) -> usize { 1 }
+}"#;
+    let source = |items: &str, expected: usize, output: &str| {
+        pending_lexical_source(
+            &format!(
+                "var f = Pick {{}}\nlet result: usize = f(true)\ncore::assert(result == {expected})"
+            ),
+            items,
+            output,
+        )
+    };
+    let output = "pub use core::functional::Fn as Preferred";
+    let fallback = format!("{pick}\n{mutable}");
+    let both = format!("{pick}\n{mutable}\n{preferred}");
+    check_reflection_request(&source(&fallback, 2, output), None);
+    check_reflection_request(&source(&both, 1, output), None);
+    let pending = both.replace("core::functional::Fn<", "generated::Preferred<");
+    assert_generation_waits(source(&pending, 2, output));
+    assert_generation_waits(source(
+        &pending.replace("Preferred<(bool,)>", "Preferred<(generated::Arg,)>"),
+        2,
+        &format!("{output}\npub type Arg = bool"),
+    ));
+    check_reflection_request(
+        &source(
+            &both.replace("core::functional::FnMut<", "generated::Mutable<"),
+            1,
+            "pub use core::functional::FnMut as Mutable",
+        ),
+        None,
+    );
+
+    // Neither an ordinary type argument nor an impl missing Out can
+    // implement the core callable trait, even when the method is called call.
+    let other = format!(
+        "{fallback}\nimpl generated::Other<bool> for Pick {{
+        type Out = usize
+        fn call(self, _ flag: bool) -> usize {{ 3 }}
+    }}"
+    );
+    check_reflection_request(
+        &source(
+            &other,
+            2,
+            "pub trait Other<T> { type Out\nfn call(self, _ flag: bool) -> Self::Out }",
+        ),
+        None,
+    );
+    let missing = format!(
+        "{fallback}\nimpl generated::Other<(bool,)> for Pick {{
+        fn call(self, _ flag: bool) -> usize {{ 3 }}
+    }}"
+    );
+    check_reflection_request(
+        &source(
+            &missing,
+            2,
+            "pub trait Other<shape A> { fn call(self, _ flag: bool) -> usize }",
+        ),
+        None,
+    );
+}
+
+#[test]
+fn only_compatible_pending_impls_can_supply_a_known_bound() {
+    let source = |required: &str, provided: &str| {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub trait Ready {{ {required} }}
+impl Ready for Target {{ {provided} }}
+const fn selected<T: Ready>() -> bool {{ true }}
+impl generated::Marker for Target {{}}
+"#
+        );
+        pending_lexical_source(
+            "core::assert(selected<Target>())",
+            &items,
+            "pub trait Marker {}",
+        )
+    };
+    for (requirement, definition) in [
+        ("fn ready(self) -> bool", "fn ready(self) -> bool { true }"),
+        ("type Flag", "type Flag = bool"),
+        ("const FLAG: bool", "const FLAG: bool = true"),
+    ] {
+        check_reflection_request(&source(requirement, definition), None);
+    }
+    // A default allows an empty implementation.
+    assert_generation_waits(source("fn ready(self) -> bool { true }", ""));
+}
+
+#[test]
+fn pending_associated_members_must_agree_on_types_and_kinds() {
+    // The name alone need not identify a compatible member. Compare
+    // declared constant types and distinguish ordinary types from shapes
+    // and unapplied constructors.
+    let members = |declaration: &str, binding: &str| {
+        let items = format!(
+            r#"
+pub struct Wrap<T> {{}}
+pub struct Target {{}}
+pub trait Ready<X> {{ const FLAG: X
+type Step }}
+impl Ready<bool> for Target {{ const FLAG: bool = true
+type Step = u8 }}
+const fn selected<T: Ready<bool>>() -> bool {{ true }}
+impl generated::Marker<bool> for Target {{ {binding} }}
+"#
+        );
+        let output = format!("pub trait Marker<X> {{ {declaration} }}");
+        pending_lexical_source("core::assert(selected<Target>())", &items, &output)
+    };
+    for (declaration, binding) in [
+        (
+            "const FLAG: u8\ntype Step",
+            "const FLAG: u8 = 1\ntype Step = u8",
+        ),
+        (
+            "const FLAG: bool\nshape Step",
+            "const FLAG: bool = true\nshape Step = (own u8, own bool)",
+        ),
+        (
+            "const FLAG: bool\ntype Step: * -> *",
+            "const FLAG: bool = true\ntype Step = Wrap",
+        ),
+    ] {
+        check_reflection_request(&members(declaration, binding), None);
+    }
+    assert_generation_waits(members(
+        "const FLAG: bool\ntype Step",
+        "const FLAG: bool = false\ntype Step = u16",
+    ));
+}
+
+#[test]
+fn pending_methods_compare_modes_and_effects_before_delaying_a_bound() {
+    let source = |expected: &str, provided: &str| {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub struct Env {{}}
+pub struct Other {{}}
+pub trait Ready {{ fn ready{expected} }}
+impl Ready for Target {{ fn ready{expected} {{ true }} }}
+const fn selected<T: Ready>() -> bool {{ true }}
+impl generated::Marker for Target {{ fn ready{provided} {{ true }} }}
+"#
+        );
+        let output = format!("pub struct Extra {{}}\npub trait Marker {{ fn ready{provided} }}");
+        pending_lexical_source("core::assert(selected<Target>())", &items, &output)
+    };
+    for (expected, supplied) in [
+        ("(self) -> bool", "(own self) -> bool"),
+        ("(self, _ n: own u8) -> bool", "(self, _ n: u8) -> bool"),
+        ("(self, _ n: mut u8) -> bool", "(self, _ n: ref u8) -> bool"),
+        ("(self) -> bool", "(self) -> bool uses (ingot::Env)"),
+        (
+            "(self) -> bool uses (ingot::Env)",
+            "(self) -> bool uses (ingot::Other)",
+        ),
+        (
+            "(self) -> bool uses (a: ingot::Env)",
+            "(self) -> bool uses (a: mut ingot::Env)",
+        ),
+    ] {
+        check_reflection_request(&source(expected, supplied), None);
+    }
+    // Effect labels and order are local to the declaration.
+    assert_generation_waits(source(
+        "(self) -> bool uses (a: ingot::Env, b: ingot::Other)",
+        "(self) -> bool uses (two: ingot::Other, one: ingot::Env)",
+    ));
+
+    // A generated key can alias Env. It cannot remove another effect,
+    // change its own mode, or fill two slots in the opposite signature.
+    let pending = "(self) -> bool uses (b: ingot::generated::Extra)";
+    let env = "(self) -> bool uses (a: ingot::Env)";
+    let both = "(self) -> bool uses (a: ingot::Env, c: ingot::Other)";
+    let mixed = "(self) -> bool uses (a: ingot::Env, b: ingot::generated::Extra)";
+    let none = "(self) -> bool";
+    check_pending_revisions([
+        (source(none, mixed), false),
+        (source(env, pending), true),
+        (source(env, mixed), false),
+        (source(none, pending), false),
+        (source(pending, none), false),
+        (source(both, pending), false),
+        (source(pending, both), false),
+        (
+            source("(self) -> bool uses (a: mut ingot::Env)", pending),
+            false,
+        ),
+        (source(mixed, both), true),
+        (source(none, mixed), false),
+    ]);
+}
+
+#[test]
+fn pending_effects_distinguish_row_splices_from_individual_keys() {
+    let source = |extra: &str, ready: (&str, &str, &str), marker: (&str, &str, &str)| {
+        let (ready_row, impl_row, required) = ready;
+        let (marker_row, candidate_row, supplied) = marker;
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub struct Env {{}}
+pub struct Other {{}}
+{extra}
+pub trait Ready {{
+    {ready_row}
+    fn ready(self) -> bool {required}
+}}
+impl Ready for Target {{
+    {impl_row}
+    fn ready(self) -> bool {required} {{ true }}
+}}
+const fn selected<T: Ready>() -> bool {{ true }}
+impl generated::Marker for Target {{
+    {candidate_row}
+    fn ready(self) -> bool {supplied} {{ true }}
+}}
+"#
+        );
+        let output = format!(
+            "pub type Env = ingot::Env\npub trait Marker {{ {marker_row}\n    fn ready(self) -> bool {supplied} }}"
+        );
+        pending_lexical_source("core::assert(selected<Target>())", &items, &output)
+    };
+
+    fn row(effects: &str) -> (&str, &str, &str) {
+        ("uses E", "uses E = ()", effects)
+    }
+    let env = "uses (ingot::Env)";
+    let other = "uses (ingot::Other)";
+    let full = "uses E = (ingot::Env)";
+    let uses = "uses E";
+
+    // An unused row has no bearing on individual effects.
+    check_reflection_request(&source("", row(""), row(env)), None);
+    check_reflection_request(&source("", row(env), row(other)), None);
+    assert_generation_waits(source("", row(env), row(env)));
+    check_reflection_request(&source("", ("", "", ""), row("")), None);
+    check_reflection_request(&source("", row(""), ("uses F", "uses F = ()", "")), None);
+
+    // Only an empty row can disappear from the required method.
+    check_reflection_request(&source("", row(uses), row(env)), None);
+    check_reflection_request(&source("", row(uses), (uses, full, "")), None);
+    assert_generation_waits(source("", row(uses), (uses, full, uses)));
+    assert_generation_waits(source("", row(uses), row("")));
+    assert_generation_waits(source("", row(""), row(uses)));
+    assert_generation_waits(source("", row(uses), row(uses)));
+
+    let external = |required, supplied, outer, inner| {
+        let extra = format!(
+            r#"
+pub trait Nested {{ uses Inner }}
+impl Nested for Target {{ uses Inner = {inner} }}
+pub trait Has {{ uses E }}
+impl Has for Target {{ uses E = {outer} }}
+"#
+        );
+        source(&extra, ("", "", required), ("", "", supplied))
+    };
+    let key = "uses (<ingot::Target as ingot::Has>::E)";
+    let direct = "(ingot::Env)";
+    let nested = "(<Target as Nested>::Inner)";
+    check_reflection_request(&external(key, "", direct, "()"), None);
+    check_reflection_request(&external("", key, direct, "()"), None);
+    assert_generation_waits(external(key, key, direct, "()"));
+    assert_generation_waits(external(key, "", "()", "()"));
+    check_reflection_request(&external(key, "", nested, direct), None);
+    assert_generation_waits(external(key, "", nested, "()"));
+
+    // A module can alias the row's only member, but not the row itself.
+    let generated = "uses (ingot::generated::Env)";
+    for (required, supplied) in [(key, generated), (generated, key)] {
+        check_reflection_request(&external(required, supplied, direct, "()"), None);
+    }
+
+    // A row supplied under an already proved bound is still required.
+    let guarded = |contents| {
+        let extra = format!(
+            r#"
+pub trait Tag {{}}
+impl Tag for u8 {{}}
+pub trait Has {{ uses E }}
+impl<T: Tag> Has for T {{ uses E = {contents} }}
+"#
+        );
+        source(
+            &extra,
+            ("", "", "uses (<u8 as ingot::Has>::E)"),
+            ("", "", ""),
+        )
+    };
+    check_reflection_request(&guarded(direct), None);
+    assert_generation_waits(guarded("()"));
+
+    // Checking this row asks for Ready itself. The registered implementation
+    // can supply that proof without consulting the unfinished path again.
+    let feedback = |contents| {
+        let extra = format!(
+            r#"
+pub trait Has {{ uses E }}
+impl<T: Ready> Has for T {{ uses E = {contents} }}
+"#
+        );
+        source(&extra, ("", "", key), ("", "", ""))
+    };
+    check_reflection_request(&feedback(direct), None);
+    assert_generation_waits(feedback("()"));
+}
+
+#[test]
+fn pending_effect_rows_visit_each_instantiation() {
+    let source = |left, right, full| {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub struct Env {{}}
+pub struct Full {{}}
+pub struct Empty {{}}
+pub trait Leaf {{ uses E }}
+impl Leaf for Full {{ uses E = {full} }}
+impl Leaf for Empty {{ uses E = () }}
+pub trait Forward {{ uses E }}
+impl<T: Leaf> Forward for T {{ uses E = (<T as Leaf>::E) }}
+pub trait Has {{ uses E }}
+impl Has for Target {{
+    uses E = (<{left} as Forward>::E, <{right} as Forward>::E)
+}}
+pub trait Ready {{ fn ready(self) -> bool uses (<Target as Has>::E) }}
+impl Ready for Target {{ fn ready(self) -> bool uses (<Target as Has>::E) {{ true }} }}
+const fn selected<T: Ready>() -> bool {{ true }}
+impl generated::Marker for Target {{ fn ready(self) -> bool {{ true }} }}
+"#
+        );
+        pending_lexical_source(
+            "core::assert(selected<Target>())",
+            &items,
+            "pub trait Marker { fn ready(self) -> bool }",
+        )
+    };
+    check_pending_revisions([
+        (source("Full", "Empty", "(ingot::Env)"), false),
+        (source("Empty", "Full", "(ingot::Env)"), false),
+        (source("Full", "Empty", "()"), true),
+        (source("Full", "Empty", "(ingot::Env)"), false),
+    ]);
+
+    // One argument exceeds the projection work limit as an expanded tree.
+    // Full still proves the row nonempty independently of the other branch.
+    let mut large = String::from("pub struct Pair<A, B> { a: A, b: B }\npub type D0 = u8");
+    for i in 0..15 {
+        large.push_str(&format!("\npub type D{} = Pair<D{i}, D{i}>", i + 1));
+    }
+    for (left, right) in [("D15", "Full"), ("Full", "D15")] {
+        let program = source(left, right, "(ingot::Env)")
+            .replace("pub struct Empty {}", &large)
+            .replace("impl Leaf for Empty", "impl Leaf for D15");
+        check_reflection_request(&program, None);
+    }
+}
+
+#[test]
+fn pending_effects_require_distinct_partners() {
+    let source = |effects: &str| {
+        let items = format!(
+            r#"
+pub trait Keyed {{ type Key }}
+impl Keyed for u8 {{ type Key = u8 }}
+pub struct Box<X> {{ pub x: X }}
+pub struct Target<T> {{ pub t: T }}
+pub struct Env {{}}
+pub struct Other {{}}
+pub struct Third {{}}
+pub struct Fourth {{}}
+pub trait Ready<T: Keyed> {{ fn ready(self) -> bool uses (a: ingot::Box<ingot::Env>, b: ingot::Box<ingot::Other>, c: ingot::Box<T::Key>) }}
+impl<T: Keyed> Ready<T> for Target<T> {{
+    fn ready(self) -> bool uses (a: ingot::Box<ingot::Env>, b: ingot::Box<ingot::Other>, c: ingot::Box<T::Key>) {{ true }}
+}}
+const fn selected<V: Ready<u8>>() -> bool {{ true }}
+impl<T: Keyed> generated::Marker<T> for Target<T> {{
+    fn ready(self) -> bool uses ({effects}) {{ true }}
+}}
+"#
+        );
+        let output = format!(
+            "pub trait Marker<T: ingot::Keyed> {{ fn ready(self) -> bool uses ({effects}) }}"
+        );
+        pending_lexical_source("core::assert(selected<Target<u8>>())", &items, &output)
+    };
+    // Only x has an open projection. Both concrete requirements need it,
+    // even though each supplied slot is individually compatible with a requirement.
+    check_reflection_request(
+        &source("x: ingot::Box<T::Key>, y: ingot::Box<ingot::Third>, z: ingot::Box<ingot::Fourth>"),
+        None,
+    );
+    // Reserving x for the first requirement would miss this valid pairing.
+    assert_generation_waits(source(
+        "x: ingot::Box<T::Key>, y: ingot::Box<ingot::Env>, z: ingot::Box<ingot::Other>",
+    ));
+}
+
+#[test]
+fn pending_methods_match_universal_parameters_by_position() {
+    let methods = |required: &str, supplied: &str| {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub trait Ready {{ fn {required} -> bool }}
+impl Ready for Target {{ fn {required} -> bool {{ true }} }}
+const fn selected<T: Ready>() -> bool {{ true }}
+impl generated::Marker for Target {{ fn {supplied} -> bool {{ true }} }}
+"#
+        );
+        let output = format!("pub trait Marker {{ fn {supplied} -> bool }}");
+        pending_lexical_source("core::assert(selected<Target>())", &items, &output)
+    };
+    for (required, supplied) in [
+        ("ready(self)", "ready(self, _ n: u8)"),
+        ("ready(self)", "ready<A>(self)"),
+        ("ready(self, _ n: u8)", "ready(self, n: u8)"),
+        ("ready(self, _ n: bool)", "ready(self, _ n: u8)"),
+        ("ready<A>(self)", "ready<const N: usize>(self)"),
+        ("ready<A>(self)", "ready<F: * -> *>(self)"),
+        ("ready<A>(self, _ n: A)", "ready<B>(self, _ n: u8)"),
+        ("ready<A>(self, _ n: bool)", "ready<B>(self, _ n: (B, B))"),
+        ("ready<A>(self, _ n: [A; 2])", "ready<B>(self, _ n: [B; 3])"),
+        (
+            "ready<A, B>(self, _ n: (A, B))",
+            "ready<X, Y>(self, _ n: (Y, X))",
+        ),
+        (
+            "ready<A>(self, _ n: (A, u16))",
+            "ready<B>(self, _ n: (B, bool))",
+        ),
+    ] {
+        check_reflection_request(&methods(required, supplied), None);
+    }
+    assert_generation_waits(methods(
+        "ready<A>(self, _ n: (A, A))",
+        "ready<B>(self, _ n: (B, B))",
+    ));
+
+    // Unlike the method's own parameters, the trait parameter is fixed by
+    // the written argument on the unresolved path.
+    let applied = |ty| {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub trait Ready<X> {{ fn ready(self, _ n: X) -> bool }}
+impl Ready<u8> for Target {{ fn ready(self, _ n: u8) -> bool {{ true }} }}
+const fn selected<T: Ready<u8>>() -> bool {{ true }}
+impl generated::Marker<u8> for Target {{ fn ready(self, _ n: {ty}) -> bool {{ true }} }}
+"#
+        );
+        let output = format!("pub trait Marker<X> {{ fn ready(self, _ n: {ty}) -> bool }}");
+        pending_lexical_source("core::assert(selected<Target>())", &items, &output)
+    };
+    check_reflection_request(&applied("bool"), None);
+    assert_generation_waits(applied("u8"));
+}
+
+#[test]
+fn pending_spread_uses_known_shape_arguments() {
+    let source = |parameters: &str| {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub trait Ready<shape A> {{ fn ready(self, ..A) -> bool }}
+impl Ready<(bool,)> for Target {{ fn ready(self, _ value: bool) -> bool {{ value }} }}
+const fn selected<T: Ready<(bool,)>>() -> bool {{ true }}
+impl generated::Marker<(bool,)> for Target {{
+    fn ready(self{parameters}) -> bool {{ true }}
+}}
+"#
+        );
+        pending_lexical_source(
+            "core::assert(selected<Target>())",
+            &items,
+            &format!("pub trait Marker<shape A> {{ fn ready(self{parameters}) -> bool }}"),
+        )
+    };
+
+    check_reflection_request(&source(""), None);
+    check_reflection_request(&source(", _ first: bool, _ second: bool"), None);
+    check_reflection_request(&source(", _ value: u8"), None);
+    assert_generation_waits(source(", _ value: bool"));
+}
+
+#[test]
+fn pending_member_types_use_the_candidate_associated_types() {
+    let source = |header, declared, settled, member, body, step| {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub trait Ready {{
+    type Step
+    {declared}
+}}
+impl Ready for Target {{
+    type Step = bool
+    {settled}
+}}
+const fn selected<T: Ready>() -> bool {{ true }}
+{header} {{
+    type Step = {step}
+    {member} {body}
+}}
+"#
+        );
+        let output = format!("pub trait Marker {{ type Step\n    {member} }}");
+        pending_lexical_source("core::assert(selected<Target>())", &items, &output)
+    };
+    for (declared, settled, member, body) in [
+        (
+            "fn ready(self, _ n: Self::Step) -> bool",
+            "fn ready(self, _ n: bool) -> bool { true }",
+            "fn ready(self, _ n: u8) -> bool",
+            "{ true }",
+        ),
+        (
+            "const FLAG: Self::Step",
+            "const FLAG: bool = true",
+            "const FLAG: u8",
+            "= 1",
+        ),
+    ] {
+        for header in [
+            "impl generated::Marker for Target",
+            "impl<T> generated::Marker for T",
+        ] {
+            let with_step = |step| source(header, declared, settled, member, body, step);
+            check_reflection_request(&with_step("bool"), None);
+            assert_generation_waits(with_step("u8"));
+        }
+    }
+}
+
+#[test]
+fn pending_associated_type_bounds_need_matching_support() {
+    let applied = |arg| {
+        let items = format!(
+            r#"
+pub struct Good {{}}
+pub struct Target {{}}
+pub trait Gate<A> {{}}
+impl Gate<u8> for Good {{}}
+impl Gate<{arg}> for bool {{}}
+pub trait Ready<T> {{ type Step: Gate<T> }}
+impl Ready<u8> for Target {{ type Step = Good }}
+const fn selected<T: Ready<u8>>() -> bool {{ true }}
+impl generated::Marker<u8> for Target {{ type Step = bool }}
+"#
+        );
+        pending_lexical_source(
+            "core::assert(selected<Target>())",
+            &items,
+            "pub trait Marker<T> { type Step }",
+        )
+    };
+    check_reflection_request(&applied("u16"), None);
+    assert_generation_waits(applied("u8"));
+
+    let subject = |parent, parameter, step, extra| {
+        let items = format!(
+            r#"
+pub struct Target<T> {{ pub t: T }}
+pub struct Box<X> {{ pub x: X }}
+pub trait Gate {{}}
+impl Gate for u8 {{}}
+{extra}
+pub trait Ready<T>{parent} {{ type Step: Gate }}
+impl Ready<u8> for Target<u8> {{ type Step = u8 }}
+const fn selected<V: Ready<u8>>() -> bool {{ true }}
+impl<{parameter}> generated::Marker<T> for Target<T> {{ type Step = {step} }}
+"#
+        );
+        pending_lexical_source(
+            "core::assert(selected<Target<u8>>())",
+            &items,
+            "pub trait Marker<T> { type Step }",
+        )
+    };
+    // A bound satisfied at the call is insufficient for a generic impl.
+    check_reflection_request(&subject("", "T", "T", ""), None);
+    assert_generation_waits(subject("", "T: Gate", "T", ""));
+    check_reflection_request(
+        &subject(": Gate", "T", "u8", "impl Gate for Target<u8> {}"),
+        None,
+    );
+    assert_generation_waits(subject(
+        ": Gate",
+        "T",
+        "u8",
+        "impl<T> Gate for Target<T> {}",
+    ));
+
+    // The registered impl can itself support the associated type's bound,
+    // but only if the rule asks for that same instance.
+    let via = |rule| subject("", "T", "Box<Target<T>>", rule);
+    check_reflection_request(&via("impl<T> Gate for Box<T> where T: Ready<u8> {}"), None);
+    assert_generation_waits(via(
+        "impl<T> Gate for Box<Target<T>> where Target<T>: Ready<T> {}",
+    ));
+}
+
+#[test]
+fn pending_method_bounds_use_the_trait_methods_assumptions() {
+    let source = |body: &str, required: &str, supplied: &str, extra: &str| {
+        let items = format!(
+            r#"
+pub trait Gate {{ type Out }}
+pub trait Need {{}}
+{extra}
+pub struct Target {{}}
+pub trait Ready {{
+    const VALUE: usize
+    const fn read(self) -> bool
+    fn ready<A{required}>(self) -> bool
+}}
+impl Ready for Target {{
+    const VALUE: usize = 1
+    const fn read(self) -> bool {{ true }}
+    fn ready<A{required}>(self) -> bool {{ true }}
+}}
+const fn selected<T: Ready>() -> bool {{ true }}
+impl generated::Marker for Target {{
+    const VALUE: usize = 2
+    const fn read(self) -> bool {{ false }}
+    fn ready<B{supplied}>(self) -> bool {{ true }}
+}}
+"#
+        );
+        let output = format!(
+            r#"pub trait Marker {{
+    const VALUE: usize
+    const fn read(self) -> bool
+    fn ready<B{supplied}>(self) -> bool
+}}"#
+        );
+        pending_lexical_source(body, &items, &output)
+    };
+
+    let gate_u8 = ": ingot::Gate<Out = u8>";
+    let gate_bool = ": ingot::Gate<Out = bool>";
+    let gate = ": ingot::Gate";
+    let need = ": ingot::Need";
+    let selected = "core::assert(selected<Target>())";
+    // A conflicting requirement disqualifies the whole implementation,
+    // including members that never call the constrained method.
+    for body in [
+        selected,
+        "core::assert(Target {}.read())",
+        "core::assert(Target::VALUE == 1)",
+        "core::assert(<Target as Ready>::VALUE == 1)",
+    ] {
+        check_reflection_request(&source(body, gate_u8, gate_bool, ""), None);
+        assert_generation_waits(source(body, gate_u8, gate_u8, ""));
+    }
+    check_reflection_request(&source(selected, "", need, ""), None);
+    check_reflection_request(
+        &source(selected, gate, ": ingot::Gate + ingot::Need", ""),
+        None,
+    );
+    check_reflection_request(&source(selected, gate, gate_u8, ""), None);
+
+    // A weaker requirement or an independently proved one remains possible.
+    assert_generation_waits(source(selected, gate_u8, gate, ""));
+    assert_generation_waits(source(selected, "", need, "impl<T> Need for T {}"));
+}
+
+#[test]
+fn pending_impl_parameters_keep_their_declaration_identity() {
+    let source = |expected: &str, supplied: &str| {
+        let items = format!(
+            r#"
+pub struct Target<T> {{ pub t: T }}
+pub trait Ready<T> {{ fn ready{expected} -> bool }}
+impl<T> Ready<T> for Target<T> {{ fn ready{expected} -> bool {{ true }} }}
+const fn selected<V: Ready<u8>>() -> bool {{ true }}
+impl<T> generated::Marker<T> for Target<T> {{ fn ready{supplied} -> bool {{ true }} }}
+"#
+        );
+        let output = format!("pub trait Marker<T> {{ fn ready{supplied} -> bool }}");
+        pending_lexical_source("core::assert(selected<Target<u8>>())", &items, &output)
+    };
+    // An impl must work for every T, even when this call fixes T to u8.
+    for (declared, supplied) in [
+        ("(self, _ n: (u8, bool))", "(self, _ n: (T, T))"),
+        ("(self, _ n: T)", "(self, _ n: u8)"),
+        ("<V>(self, _ n: (T, V))", "<X>(self, _ n: (X, T))"),
+    ] {
+        check_reflection_request(&source(declared, supplied), None);
+    }
+    assert_generation_waits(source("<V>(self, _ n: (T, V))", "<X>(self, _ n: (T, X))"));
+    assert_generation_waits(source("(self, _ n: Self)", "(self, _ n: ingot::Target<T>)"));
+}
+
+#[test]
+fn pending_impl_bounds_use_the_arguments_that_matched_the_goal() {
+    for (header, required) in [
+        (
+            "generated::Other<u16> for Wrap<T, bool> where T: Gate",
+            "u8",
+        ),
+        (
+            "generated::Other<T> for Wrap<u8, bool> where T: Gate",
+            "u16",
+        ),
+        ("Ready<u16> for Wrap<T, generated::X> where T: Gate", "u8"),
+        (
+            "Ready<u16> for Wrap<T, bool> where T: Gate + generated::Needed",
+            "u8",
+        ),
+        (
+            "Ready<u16> for Wrap<T, bool> where T: generated::Needed + Gate",
+            "u8",
+        ),
+    ] {
+        let source = |gate| {
+            let items = format!(
+                r#"
+pub struct Wrap<T, U> {{}}
+pub trait Gate {{ fn required(self) -> bool }}
+impl Gate for {gate} {{ fn required(self) -> bool {{ true }} }}
+pub trait Ready<A> {{}}
+impl Ready<u16> for Wrap<u8, bool> {{}}
+impl<T> {header} {{}}
+const fn selected<T: Ready<u16>>() -> bool {{ true }}
+"#
+            );
+            pending_lexical_source(
+                "core::assert(selected<Wrap<u8, bool>>())",
+                &items,
+                "pub trait Other<A> {}\npub type X = u32\npub trait Needed {}",
+            )
+        };
+        let other = if required == "u8" { "u16" } else { "u8" };
+        check_reflection_request(&source(other), None);
+        assert_generation_waits(source(required));
+    }
+}
+
+#[test]
+fn a_nested_pending_impl_can_be_ruled_out_by_its_leaf_bound() {
+    let source = |input: &str, providers: &str| {
+        let items = format!(
+            r#"
+pub struct Wrap<T> {{}}
+pub struct Cell<T> {{}}
+pub trait Ready {{}}
+pub trait Gate {{}}
+pub trait Leaf {{}}
+impl Ready for Wrap<{input}> {{}}
+impl<T: Gate> generated::Other for Wrap<T> {{}}
+{providers}
+const fn selected<T: Ready>() -> bool {{ true }}
+"#
+        );
+        pending_lexical_source(
+            &format!("core::assert(selected<Wrap<{input}>>())"),
+            &items,
+            "pub trait Other {}\npub trait Second {}",
+        )
+    };
+    let nested = |input, leaf| {
+        source(
+            input,
+            &format!("impl<U: Leaf> generated::Second for Cell<U> {{}}\nimpl Leaf for {leaf} {{}}"),
+        )
+    };
+    // Even a re-export of Gate could not prove its own prerequisite.
+    let cycle = "impl<U> generated::Second for Cell<U> where Cell<U>: Gate {}";
+    // Change an unrelated implementation, supply the missing prerequisite,
+    // then remove it again on the same database.
+    check_pending_revisions([
+        (nested("Cell<Cell<u8>>", "bool"), false),
+        (nested("Cell<u8>", "bool"), false),
+        (nested("Cell<u8>", "u16"), false),
+        (nested("Cell<u8>", "u8"), true),
+        (nested("Cell<u8>", "bool"), false),
+        (source("Cell<u8>", cycle), false),
+        (
+            source("Cell<u8>", &format!("{cycle}\nimpl Gate for Cell<u8> {{}}")),
+            true,
+        ),
+        (source("Cell<u8>", cycle), false),
+    ]);
+}
+
+#[test]
+fn an_impossible_sibling_rules_out_the_whole_provider() {
+    for bounds in ["Missing + Leaf", "Leaf + Missing"] {
+        let providers = format!(
+            r#"
+pub struct Cell<T> {{}}
+pub trait Gate {{}}
+pub trait Missing {{ fn required(self) }}
+pub trait Leaf {{}}
+impl<T: {bounds}> Gate for Cell<T> {{}}
+impl generated::Second for u8 {{}}
+"#
+        );
+        // Second could supply Leaf, but does not supply Missing's method.
+        let direct = format!(
+            "{providers}\nimpl Gate for Cell<u8> {{}}\nconst fn selected<T: Gate>() -> bool {{ true }}"
+        );
+        check_reflection_request(
+            &pending_lexical_source(
+                "core::assert(selected<Cell<u8>>())",
+                &direct,
+                "pub trait Second {}",
+            ),
+            None,
+        );
+        let nested = format!(
+            r#"
+{providers}
+pub struct Wrap<T> {{}}
+pub trait Ready {{}}
+impl Ready for Wrap<Cell<u8>> {{}}
+impl<T: Gate> generated::Other for Wrap<T> {{}}
+const fn selected<T: Ready>() -> bool {{ true }}
+"#
+        );
+        let source = |items: &str| {
+            pending_lexical_source(
+                "core::assert(selected<Wrap<Cell<u8>>>())",
+                items,
+                "pub trait Other {}\npub trait Second {}",
+            )
+        };
+        check_reflection_request(&source(&nested), None);
+        assert_generation_waits(source(&format!(
+            "{nested}\nimpl Missing for u8 {{ fn required(self) {{}} }}"
+        )));
+    }
+}
+
+#[test]
+fn an_operator_can_depend_on_a_reexported_trait() {
+    for (trait_name, expression, signature) in [
+        ("Not", "!Target {}", "not(own self)"),
+        (
+            "Add",
+            "(Target {}) + (Target {})",
+            "add(own self, _ rhs: own Target)",
+        ),
+    ] {
+        let body = format!("let answer: bool = {expression}\ncore::assert(answer)");
+        let items = format!(
+            r#"
+pub struct Target {{}}
+impl generated::Selected for Target {{
+    type Output = bool
+    fn {signature} -> bool {{ true }}
+}}
+"#
+        );
+        let path = format!("core::ops::{trait_name}");
+        let output = format!("pub use {path} as Selected");
+        let settled = items.replace("generated::Selected", &path);
+        check_reflection_request(&pending_lexical_source(&body, &settled, &output), None);
+        assert_generation_waits(pending_lexical_source(&body, &items, &output));
+    }
+    // Only the known overload accepts the right operand.
+    let items = r#"
+pub struct Target {}
+impl core::ops::Add<bool> for Target {
+    type Output = bool
+    fn add(own self, _ x: own bool) -> bool { x }
+}
+impl generated::Selected<u8> for Target {
+    type Output = bool
+    fn add(own self, _ x: own u8) -> bool { false }
+}
+"#;
+    check_reflection_request(
+        &pending_lexical_source(
+            "core::assert((Target {}) + true)",
+            items,
+            "pub use core::ops::Add as Selected",
+        ),
+        None,
+    );
+}
+
+#[test]
+fn a_pending_trait_can_displace_a_constant_from_a_different_trait() {
+    let output = "pub use ingot::Chosen as Origin";
+    for (default, definition) in [("", "const VALUE: usize = 2"), (" = 2", "")] {
+        let items = format!(
+            r#"
+pub struct Target {{}}
+pub trait Chosen<A> {{ const VALUE: usize{default} }}
+impl generated::Origin<u8> for Target {{ {definition} }}
+pub mod left {{
+    pub trait Old {{ const VALUE: usize }}
+    impl Old for super::Target {{ const VALUE: usize = 1 }}
+}}
+"#
+        );
+        let source = |read: &str, items: &str| pending_lexical_source(read, items, output);
+        let settled = items.replace("generated::Origin", "Chosen");
+        check_reflection_request(&source("core::assert(Target::VALUE == 2)", &settled), None);
+        check_reflection_request(
+            &source("core::assert(<Target as left::Old>::VALUE == 1)", &items),
+            None,
+        );
+        assert_generation_waits(source("core::assert(Target::VALUE == 1)", &items));
+    }
+}
+
+#[test]
+fn const_argument_checks_the_known_parts_of_a_pending_enum() {
+    for alias in [false, true] {
+        for second in ["bool", "u8"] {
+            let applied = format!("Choice<generated::Part, {second}>");
+            let mut items = String::from(
+                "enum Choice<A, B> { One }\ntype Expected = Choice<u256, bool>\nconst fn accept<const N: Expected>() -> bool { true }",
+            );
+            let receiver = if alias {
+                items.push_str(&format!("\ntype Given = {applied}"));
+                "Given"
+            } else {
+                &applied
+            };
+            let source = pending_lexical_source(
+                &format!("core::assert(accept<{receiver}::One>())"),
+                &items,
+                "pub type Part = u256",
+            );
+            if second == "bool" {
+                assert_generation_waits(source);
+                continue;
+            }
+            let mut db = DriverDataBase::default();
+            let file = db.workspace().touch(
+                &mut db,
+                Url::parse("file:///pending_const_argument.fe").unwrap(),
+                Some(source),
+            );
+            let generation = file_gen_diags(&db, file);
+            assert!(
+                !generation
+                    .iter()
+                    .any(|diag| diag.error_code.to_string() == "19-0000"),
+                "{}",
+                db.format_complete_diagnostics(&generation),
+            );
+            let view = hir::core::hir_def::IngotView::new(
+                &db,
+                file.containing_ingot(&db).unwrap(),
+                common::ingot::Stage::InterfaceInput,
+            );
+            let diagnostics = db.run_on_top_mod(view.root_mod_at(&db)).finalize(&db);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diag| diag.error_code.to_string() == "3-0011"),
+                "{}",
+                db.format_complete_diagnostics(&diagnostics),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pending_constant_can_change_a_refutable_pattern() {
+    let source = |import: &str, pattern: &str| {
+        let helper = format!("const fn selected() -> bool {{\n{import}\n{pattern}\n}}");
+        pending_lexical_source(
+            "core::assert(selected())",
+            &helper,
+            "pub const VALUE: bool = true",
+        )
+    };
+    let constant = "let VALUE = false else { return true }\nfalse";
+    let closed = "pub mod available { pub const VALUE: bool = true }";
+    let settled = format!("{closed}\n{}", source("use available::*", constant));
+    check_reflection_request(&settled, None);
+
+    for pattern in [
+        constant,
+        "match false { VALUE => false, _ => true }",
+        "if let VALUE = false { false } else { true }",
+    ] {
+        for import in ["use generated::*", "use generated::VALUE"] {
+            let message = assert_generation_waits(source(import, pattern));
+            assert!(
+                message.contains("`VALUE`") && message.contains("`generated`"),
+                "{message}"
+            );
+        }
+    }
+    check_reflection_request(&source("use generated::*", "let local = true\nlocal"), None);
+
+    // The local module also settles the prefix of the named import. Its
+    // constant takes precedence over the opposite value from the glob.
+    let named = r#"
+    mod available { pub const VALUE: bool = false }
+    use available::VALUE
+    use generated::*
+"#;
+    let selected = source(named, "let VALUE = true else { return true }\nfalse");
+    check_reflection_request(&selected, None);
+}
+
+#[test]
+fn a_completed_glob_cannot_hide_a_refutable_plain_let() {
+    let helper = "const fn selected() -> bool {\nuse generated::*\nlet VALUE = false\ntrue\n}";
+    let item = "pub const VALUE: bool = true";
+    for source in [
+        pending_lexical_source("core::assert(selected())", helper, item),
+        format!("pub mod generated {{ {item} }}\n{helper}\nstatic_assert(selected())"),
+    ] {
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///plain_let.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(source));
+        let errors = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+        assert!(
+            matches!(errors.as_slice(), [d] if d.message.contains("refutable pattern in `let`")),
+            "{}",
+            db.format_complete_diagnostics(&errors)
+        );
+    }
+}
+
+#[test]
+fn ordinary_bound_waits_only_for_the_matching_derive() {
+    let declarations = r#"
+use core::derive::Derive
+use core::meta::Where
+pub trait Other {}
+pub trait Mark {}
+pub trait Outer {}
+pub struct Wrap<T> { pub x: T }
+pub struct Holder<T> { pub inner: T }
+pub struct NoOther {}
+pub struct Ready {}
+const fn selected<T: Outer>() -> bool { true }
+
+pub struct DeriveWithRequires {}
+impl Derive<trait Mark> for DeriveWithRequires {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        let t = core::meta::ident_of([84])
+        quote { where ${t}: Other }
+    }
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        core::meta::empty<Item>()
+    }
+}
+
+impl<T> Mark for Wrap<T> with (DeriveWithRequires)
+impl<T> Outer for Holder<T> where T: Mark {}
+"#;
+    let with_ready = format!("{declarations}\nimpl Mark for Ready {{}}");
+    let source = |subject: &str, items: &str| {
+        pending_lexical_source(
+            &format!("core::assert(selected<{subject}>())"),
+            items,
+            "pub const VALUE: u256 = 7",
+        )
+    };
+
+    check_reflection_request(&source("Holder<Ready>", &with_ready), None);
+    assert_generation_waits(source("Holder<Wrap<NoOther>>", &with_ready));
+
+    let missing = source("Holder<Ready>", declarations);
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///ordinary_missing_bound.fe").unwrap(),
+        Some(missing),
+    );
+    let generation = file_gen_diags(&db, file);
+    let diagnostics = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let formatted = db.format_complete_diagnostics(&diagnostics);
+    assert!(
+        !generation
+            .iter()
+            .chain(diagnostics.iter())
+            .any(|diag| diag.error_code.to_string() == "19-0000"),
+        "missing direct bound was classified as pending:\n{formatted}\n{}",
+        db.format_complete_diagnostics(&generation)
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag.error_code.to_string() == "6-0003")
+            && formatted.contains("`Ready: Mark`"),
+        "expected the direct `Ready: Mark` bound failure:\n{formatted}"
+    );
+}
+
+#[test]
+fn incompatible_receiver_does_not_wait_for_an_unrelated_bound() {
+    for (competing, selected) in [("T, bool", "u256, u256"), ("T, T", "u256, bool")] {
+        let source = pending_lexical_source(
+            &format!("core::assert(Helper<{selected}>::check())"),
+            &format!(
+                r#"
+struct Helper<T, U> {{}}
+impl<T: generated::Gate> Helper<{competing}> {{
+    const fn check() -> bool {{ false }}
+}}
+impl Helper<{selected}> {{
+    const fn check() -> bool {{ true }}
+}}
+static_assert(generated::VALUE == 7)
+"#,
+            ),
+            "pub trait Gate {}\npub const VALUE: u256 = 7",
+        );
+        check_reflection_request(&source, None);
+    }
+}
+
+#[test]
+fn pending_inherent_const_precedes_trait_fallback() {
+    let items = r#"
+pub struct Target {}
+trait Fallback { const VALUE: u256 }
+impl Fallback for Target { const VALUE: u256 = 1 }
+impl generated::Alias { const VALUE: u256 = 2 }
+"#;
+    let settled = format!(
+        "pub mod generated {{ pub type Alias = super::Target }}\n{items}\nstatic_assert(Target::VALUE == 2)"
+    );
+    check_reflection_request(&settled, None);
+    let read_fallback = |items| {
+        pending_lexical_source(
+            "core::assert(Target::VALUE == 1)",
+            items,
+            "pub type Alias = Target",
+        )
+    };
+    assert_generation_waits(read_fallback(items));
+    let unrelated = items.replace("Alias { const VALUE", "Alias { const OTHER");
+    check_reflection_request(&read_fallback(&unrelated), None);
+
+    let known = format!("{items}\nimpl Target {{ const VALUE: u256 = 3 }}\npub struct Other {{}}");
+    check_reflection_request(
+        &pending_lexical_source(
+            "core::assert(Target::VALUE == 3)",
+            &known,
+            "pub type Alias = Other",
+        ),
+        None,
+    );
+}
+
+#[test]
+fn pending_inherent_const_checks_the_known_receiver_arguments() {
+    let source = |second| {
+        let items = format!(
+            r#"
+pub struct Target<A, B> {{ pub x: A, pub y: B }}
+trait Fallback {{ const VALUE: u256 }}
+impl Fallback for Target<u8, bool> {{ const VALUE: u256 = 1 }}
+impl Target<generated::Alias, {second}> {{ const VALUE: u256 = 2 }}
+"#
+        );
+        pending_lexical_source(
+            "core::assert(Target<u8, bool>::VALUE == 1)",
+            &items,
+            "pub type Alias = u8",
+        )
+    };
+    check_reflection_request(&source("u8"), None);
+    assert_generation_waits(source("bool"));
+}
+
+#[test]
+fn an_import_can_change_the_meaning_of_a_primitive_name() {
+    let consumer = r#"
+mod consumer {
+    use super::generated::*
+    pub const YES: u256 = true
+}
+"#;
+    let settled = format!(
+        "pub mod generated {{ pub type u256 = bool }}\n{consumer}\nstatic_assert(consumer::YES)"
+    );
+    check_reflection_request(&settled, None);
+    let source = pending_lexical_source("let _ = consumer::YES", consumer, "pub type u256 = bool");
+    assert_generation_waits(source);
+}
+
+#[test]
+fn generation_waits_for_glob_value_despite_local_type() {
+    assert_generation_waits(pending_lexical_source(
+        "use generated::*\nlet _ = VALUE",
+        "struct VALUE { x: u256 }",
+        "pub const VALUE: u256 = 7",
+    ));
+}
+
+#[test]
+fn local_definition_precedes_a_pending_named_import() {
+    let errors = pending_lexical_errors(
+        "core::assert(VALUE == 1)",
+        "const VALUE: u256 = 1\nuse generated::VALUE",
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn pending_inner_import_precedes_an_outer_local() {
+    for import in ["VALUE", "*"] {
+        let body = format!("let VALUE: u256 = 1\nlet _ = {{ use generated::{import}\nVALUE }}");
+        let errors = pending_lexical_errors(&body, "");
+        assert!(errors.contains("19-0000"), "{import}: {errors}");
+    }
+}
+
+#[test]
+fn unrelated_missing_bound_is_not_pending() {
+    let source = pending_lexical_source(
+        "let _ = helper<u256>()",
+        "const fn helper<T: MissingGate>() -> bool { true }",
+        "pub const VALUE: u256 = 7",
+    );
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///pending_missing_bound.fe").unwrap(),
+        Some(source.clone()),
+    );
+    let generation = file_gen_diags(&db, file);
+    let diagnostics = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let formatted = db.format_complete_diagnostics(&diagnostics);
+    assert!(
+        !generation
+            .iter()
+            .chain(diagnostics.iter())
+            .any(|diag| diag.error_code.to_string() == "19-0000"),
+        "missing bound classified as pending:\n{formatted}\n{}",
+        db.format_complete_diagnostics(&generation)
+    );
+    let span = diagnostics
+        .iter()
+        .find(|diag| diag.error_code.to_string() == "2-0002")
+        .and_then(CompleteDiagnostic::primary_span)
+        .unwrap_or_else(|| panic!("missing bound was not diagnosed:\n{formatted}"));
+    let start = source.find("MissingGate").expect("bound in source");
+    assert_eq!(span.file, file);
+    assert_eq!(
+        std::ops::Range::<usize>::from(span.range),
+        start..start + "MissingGate".len(),
+        "{formatted}"
+    );
 }

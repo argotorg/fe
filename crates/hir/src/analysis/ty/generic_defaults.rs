@@ -343,6 +343,7 @@ pub(crate) fn type_default_diags<'db>(
 /// Applications own fresh source identities; identity normalization does not.
 #[derive(Clone, Copy)]
 pub(crate) enum DefaultApplication<'a, 'db> {
+    CallProbe(&'a LoweringContext<'db>),
     StructuralMetadata(&'a LoweringContext<'db>),
     ConstructedAlias(&'a CompleteSubst<'db>),
     CheckedMetadata(&'a LoweringContext<'db>),
@@ -353,11 +354,22 @@ pub(crate) enum DefaultApplication<'a, 'db> {
 impl<'a, 'db> DefaultApplication<'a, 'db> {
     fn lowering_cx(self) -> Option<&'a LoweringContext<'db>> {
         match self {
-            Self::StructuralMetadata(lowering_cx)
+            Self::CallProbe(lowering_cx)
+            | Self::StructuralMetadata(lowering_cx)
             | Self::CheckedMetadata(lowering_cx)
             | Self::Evaluate(lowering_cx) => Some(lowering_cx),
             Self::Identity | Self::ConstructedAlias(_) => None,
         }
+    }
+
+    fn retains_pending_slot(self, owner: GenericParamOwner<'db>) -> bool {
+        matches!(self, Self::CallProbe(_))
+            || matches!(
+                owner,
+                GenericParamOwner::Trait(_)
+                    | GenericParamOwner::Struct(_)
+                    | GenericParamOwner::Enum(_)
+            )
     }
 
     fn evaluates(self) -> bool {
@@ -396,7 +408,9 @@ impl<'db> GenericArgError<'db> {
     /// is diagnosed once, at its declaration, so an application that requests
     /// it holds an invalid type with no diagnostic of its own.
     pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
-        if self.diagnostic_owner.is_some() {
+        if self.diagnostic_owner.is_some()
+            && !matches!(self.cause, InvalidCause::PendingDependency(..))
+        {
             InvalidCause::Other
         } else {
             self.cause
@@ -562,15 +576,30 @@ impl<'db> GenericParamTypeSet<'db> {
                 // Deferred metadata and omitted defaults stay unevaluated.
                 let evaluate = application.evaluates()
                     || (!from_default && !arg.preserves_const_arg_metadata(db));
-                let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
-                    |failure| GenericArgError {
-                        index: source_param_idx,
-                        from_default,
-                        origin: failure.origin(),
-                        cause: failure.into_cause(),
-                        diagnostic_owner: None,
-                    },
-                )?;
+                let checked = check_argument(db, arg, formal.kind(db), expected, evaluate);
+                let checked = checked.map_err(|failure| GenericArgError {
+                    index: source_param_idx,
+                    from_default,
+                    origin: failure.origin(),
+                    cause: failure.into_cause(),
+                    diagnostic_owner: None,
+                });
+                // Call probes, ADT and trait applications retain every argument, including
+                // trailing defaults. Preserving a pending slot keeps the head
+                // usable for matching against the other, rigid arguments.
+                let arg = match checked {
+                    Err(GenericArgError {
+                        cause: cause @ InvalidCause::PendingDependency(..),
+                        ..
+                    }) if application.retains_pending_slot(owner) => {
+                        if arg.has_pending(db) {
+                            arg
+                        } else {
+                            TyId::invalid(db, cause)
+                        }
+                    }
+                    other => other?,
+                };
                 args.push(arg);
             }
             Ok(())
@@ -650,6 +679,15 @@ fn default_arg<'db>(
         generic_default(db, owner, index.0)
             .as_ref()
             .map(Option::as_ref)
+    };
+    let default = match default {
+        Err(error)
+            if application.retains_pending_slot(owner)
+                && matches!(error.cause(db), InvalidCause::PendingDependency(..)) =>
+        {
+            return Ok(Some(TyId::invalid(db, error.cause(db).clone())));
+        }
+        other => other,
     };
     let default = default.map_err(|error| {
         let cause = error.cause(db).clone();

@@ -236,6 +236,79 @@ pub fn expand_rows<'db>(
     out
 }
 
+/// Can a component of this row already be shown to require a slot?
+/// Follow the candidate's own definition or a provider whose guards can
+/// already be proved without using any unfinished trait paths.
+pub(crate) fn pending_row_has_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: RowKey<'db>,
+    candidate: ImplTrait<'db>,
+    local: bool,
+) -> bool {
+    use crate::analysis::ty::{
+        const_ty::LoweringContext,
+        effects::{ResolvedEffectKey, lower_effect_key_schema},
+        normalize::{PROJECTION_WORK_LIMIT, tree_size_within},
+        trait_resolution::{constraint::collect_candidate_constraints, registered_row_source},
+    };
+    let cx = TraitSolveCx::new(db, candidate.scope()).with_assumptions(
+        collect_candidate_constraints(db, candidate.into()).instantiate_identity(),
+    );
+    let lowering = LoweringContext::deferred();
+    let mut todo = vec![(key, local)];
+    let mut visited = rustc_hash::FxHashSet::default();
+    let mut remaining = PROJECTION_WORK_LIMIT;
+    while let Some((row, local)) = todo.pop() {
+        // The same declaration can forward different rows for two arguments.
+        // Count each instance once. Growing recursion uses the same work
+        // budget as other projections and cannot establish a mismatch.
+        if !visited.insert((row, local)) {
+            continue;
+        }
+        for &arg in row.inst.args(db) {
+            let Some(size) = tree_size_within(db, arg, remaining) else {
+                return false;
+            };
+            remaining -= size;
+        }
+        let Some(name) = row.name(db) else { continue };
+        let (item, args) = if local {
+            (candidate, None)
+        } else {
+            let Some((item, args)) = registered_row_source(db, cx, row.inst) else {
+                continue;
+            };
+            (item, Some(args))
+        };
+        let Some(keys) = item
+            .rows(db)
+            .iter()
+            .find(|r| r.name.to_opt() == Some(name))
+            .and_then(|r| r.effects)
+        else {
+            continue;
+        };
+        let given = collect_candidate_constraints(db, item.into()).instantiate_identity();
+        for ty in keys
+            .data(db)
+            .iter()
+            .filter_map(|entry| entry.key_ty.to_opt())
+        {
+            match lower_effect_key_schema(db, ty, item.scope(), given, &lowering) {
+                ResolvedEffectKey::Type(_) | ResolvedEffectKey::Trait(_) => return true,
+                ResolvedEffectKey::Row(nested) => {
+                    let nested = args.map_or(nested, |args| {
+                        Binder::bind(item.into(), nested).instantiate(db, args)
+                    });
+                    todo.push((nested, false));
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Whether `key`'s row is known to have no effects. A row that names itself,
 /// which its implementation reports, is not.
 pub(crate) fn row_is_empty<'db>(
