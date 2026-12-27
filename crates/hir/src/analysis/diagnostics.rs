@@ -349,6 +349,70 @@ fn primary_diag(
     )
 }
 
+/// A `core::meta::fail` report can pass through several constant evaluations
+/// before reaching the diagnostic voucher. Resolve its locations only there.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct UserReport<'db> {
+    pub message: String,
+    pub site: Option<DynLazySpan<'db>>,
+    pub call_site: Option<DynLazySpan<'db>>,
+}
+
+impl UserReport<'_> {
+    fn complete(
+        &self,
+        db: &dyn SpannedHirAnalysisDb,
+        code: GlobalErrorCode,
+        fallback: impl FnOnce(Option<&Span>) -> Option<Span>,
+    ) -> CompleteDiagnostic {
+        let call = self.call_site.as_ref().and_then(|s| s.resolve(db));
+        let primary = self
+            .site
+            .as_ref()
+            .and_then(|s| s.resolve(db))
+            .or_else(|| fallback(call.as_ref()));
+        let mut diag = primary_diag(Severity::Error, &self.message, &self.message, primary, code);
+        Self::label(&mut diag, call, "reported here");
+        diag
+    }
+
+    fn label(diag: &mut CompleteDiagnostic, span: Option<Span>, message: &str) {
+        if let Some(span) = span
+            && !diag
+                .sub_diagnostics
+                .iter()
+                .any(|d| d.span.as_ref() == Some(&span))
+        {
+            diag.sub_diagnostics.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                message.into(),
+                Some(span),
+            ));
+        }
+    }
+
+    pub(crate) fn for_request(
+        &self,
+        db: &dyn SpannedHirAnalysisDb,
+        key: &common::generation::RequestKey,
+    ) -> CompleteDiagnostic {
+        use common::generation::RequestKind;
+
+        let request = db
+            .workspace()
+            .get(db, &key.file)
+            .map(|file| Span::new(file, key.range, SpanKind::Original));
+        let code = GlobalErrorCode::new(DiagnosticPass::TyCheck, 90);
+        let mut diag = self.complete(db, code, |_| request.clone());
+        let note = match key.kind {
+            RequestKind::Module => "while expanding this generated module request",
+            RequestKind::Derive => "while expanding this derive request",
+        };
+        Self::label(&mut diag, request, note);
+        diag
+    }
+}
+
 /// The label that says where to annotate the string literal a call waits on.
 fn literal_label(
     db: &dyn SpannedHirAnalysisDb,
@@ -3067,6 +3131,10 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 span.resolve(db),
                 error_code,
             ),
+
+            Self::ConstEvalUserFail { span, report } => {
+                report.complete(db, error_code, |call| call.cloned().or_else(|| span.resolve(db)))
+            }
 
             Self::ConstEvalInvalidBorrow(span) => primary_diag(
                 Severity::Error,

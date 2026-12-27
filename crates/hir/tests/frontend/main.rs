@@ -20,5 +20,6 @@ mod pattern_lowering;
 mod pattern_matching;
 mod pretty_print;
 mod shape_param_places;
+mod source_origins;
 mod ty_check;
 mod type_sizes;

@@ -1,4 +1,4 @@
-use parser::ast::{self, prelude::AstNode};
+use parser::ast::{self, AttrListOwner, prelude::AstNode};
 
 use super::{
     LazySpanAtom,
@@ -186,6 +186,84 @@ impl<'db> LazyStructSpan<'db> {
         Self(SpanTransitionChain::new(s))
     }
 
+    /// Re-anchors `#[abi]`, `#[event]`, and `#[error]` desugared structs at
+    /// their source syntax node while preserving default spans elsewhere.
+    pub fn source(mut self) -> Self {
+        fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
+            source_struct_origin(origin)
+        }
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::None,
+        });
+        self
+    }
+
+    /// Resolves attributes against the original syntax for plain and desugared structs
+    /// (`#[abi]`, `#[event]`, `#[error]`, and `msg` variants).
+    pub fn source_attributes(mut self) -> LazyAttrListSpan<'db> {
+        fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
+            source_struct_origin(origin)
+                .map(|node| {
+                    ast::Struct::cast(node)
+                        .and_then(|n| n.attr_list())
+                        .map(|n| n.syntax().clone().into())
+                })
+                .map_desugared(|root, desugared| {
+                    let attr_list = match desugared {
+                        DesugaredOrigin::Msg(msg) => msg
+                            .variant_idx
+                            .and_then(|idx| msg.msg.to_node(&root).variants()?.into_iter().nth(idx))
+                            .and_then(|v| v.attr_list()),
+                        other => return ResolvedOriginKind::Desugared(root, other),
+                    };
+                    attr_list.map_or(ResolvedOriginKind::None, |n| {
+                        ResolvedOriginKind::Node(n.syntax().clone())
+                    })
+                })
+        }
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::None,
+        });
+        LazyAttrListSpan(self.0)
+    }
+
+    /// Resolves field `idx` against the original syntax for plain and desugared structs
+    /// (`#[abi]`, `#[event]`, `#[error]`, and `msg` variants).
+    pub fn source_field(mut self, idx: usize) -> LazyFieldDefSpan<'db> {
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::Idx(idx) = arg else {
+                unreachable!("source_field expects index argument");
+            };
+            source_struct_origin(origin)
+                .map(|node| {
+                    ast::Struct::cast(node)
+                        .and_then(|n| n.fields()?.into_iter().nth(idx))
+                        .map(|n| n.syntax().clone().into())
+                })
+                .map_desugared(|root, desugared| {
+                    let field = match desugared {
+                        DesugaredOrigin::Msg(msg) => msg
+                            .variant_idx
+                            .and_then(|v_idx| {
+                                msg.msg.to_node(&root).variants()?.into_iter().nth(v_idx)
+                            })
+                            .and_then(|v| v.params()?.into_iter().nth(idx)),
+                        other => return ResolvedOriginKind::Desugared(root, other),
+                    };
+                    field.map_or(ResolvedOriginKind::None, |n| {
+                        ResolvedOriginKind::Node(n.syntax().clone())
+                    })
+                })
+        }
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::Idx(idx),
+        });
+        LazyFieldDefSpan(self.0)
+    }
+
     /// Returns the span of the struct name.
     /// For msg-desugared structs, this points to the variant name in the original msg block.
     pub fn name(mut self) -> LazySpanAtom<'db> {
@@ -210,6 +288,18 @@ impl<'db> LazyStructSpan<'db> {
         });
         LazySpanAtom(self.0)
     }
+}
+
+fn source_struct_origin(origin: ResolvedOrigin) -> ResolvedOrigin {
+    origin.map_desugared(|root, desugared| {
+        let ptr = match desugared {
+            DesugaredOrigin::AbiStruct(s) => s.abi_struct,
+            DesugaredOrigin::Event(s) => s.event_struct,
+            DesugaredOrigin::Error(s) => s.error_struct,
+            other => return ResolvedOriginKind::Desugared(root, other),
+        };
+        ResolvedOriginKind::Node(ptr.to_node(&root).syntax().clone())
+    })
 }
 
 define_lazy_span_node!(

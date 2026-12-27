@@ -433,7 +433,7 @@ pub enum DerivePlanLevel {
 }
 
 /// Frozen, URL-keyed expansion plan for a single `impl ... with (Provider)` request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct FrozenDerivePlan {
     pub level: DerivePlanLevel,
     pub requires: Option<FrozenCode>,
@@ -446,7 +446,7 @@ pub struct FrozenDerivePlan {
 }
 
 /// Frozen, URL-keyed expansion plan for a single `[pub] mod name with (Provider)` request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct FrozenModulePlan {
     pub items: FrozenCode,
     /// Ordered, deduplicated quote sites that contributed to this expansion.

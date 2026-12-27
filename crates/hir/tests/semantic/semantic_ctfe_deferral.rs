@@ -1603,6 +1603,33 @@ fn user_extern_names_do_not_gain_core_intrinsic_semantics() {
 }
 
 #[test]
+fn local_core_module_does_not_make_a_reflection_intrinsic() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "local_core.fe".into(),
+        r#"
+mod core {
+    pub mod reflect {
+        use ingot::core
+        extern { pub const fn __reflect_type_attr_count(_ t: Type) -> usize }
+    }
+}
+struct Thing {}
+const fn invoke() -> usize { core::reflect::__reflect_type_attr_count(Thing) }
+"#,
+    );
+    let (module, _) = db.top_mod(file);
+    db.assert_no_diags(module);
+    let owner = BodyOwner::Func(function(&db, module, "invoke"), None);
+    let outcome =
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+    assert!(
+        matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::NotConstEvaluable { .. })),
+        "an ordinary extern has no compile-time implementation: {outcome:?}"
+    );
+}
+
+#[test]
 fn symbolic_integer_terms_keep_arithmetic_mode() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(

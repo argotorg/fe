@@ -1,9 +1,10 @@
 use core::meta::{
-    BindMode, Code, Expr, Ident, Init, Item, ParamBinding, Pat, PatScope, RecvArms, Stmts, Ty,
+    BindMode, Code, DiagSite, Expr, Ident, Init, Item, ParamBinding, Pat, PatScope, RecvArms, Stmts, Ty,
     bind_local, bind_param, construct, empty, ident, ident_of, with_type_pat, with_variant_pat,
 }
 use core::reflect::{
-    Field, Reflect, Variant, field, field_count, field_name, variant, variant_field,
+    Attr, Field, Reflect, Variant, field, field_count, field_name, type_attr, variant,
+    variant_field,
 }
 
 mod vault {
@@ -13,6 +14,7 @@ mod vault {
     }
 }
 
+#[tag]
 struct Point {
     pub x: u256,
 }
@@ -31,6 +33,7 @@ const LEAK_CODE: Code<Item> = empty<Item>()
 const LEAK_IDENT: Ident = ident_of([97])
 const LEAK_FIELD: Field uses (Reflect) = field(Point, 0)
 const LEAK_VARIANT: Variant uses (Reflect) = variant(Flag, 0)
+const LEAK_ATTR: Attr uses (Reflect) = type_attr(Point, 0)
 
 // 2. Compile-time-only carriers rejected in runtime struct fields.
 struct BadHolder {
@@ -38,6 +41,7 @@ struct BadHolder {
     pub i: Ident,
     pub f: Field,
     pub v: Variant,
+    pub a: Attr,
     pub b: ParamBinding,
     pub s: PatScope,
 }
@@ -214,4 +218,10 @@ fn bad_single_splice_sorts(p: Code<Pat>, e: Code<Expr>) -> (Code<Expr>, core::me
     let a: Code<Expr> = quote { 1 + ${p} }
     let b: core::meta::Code<core::meta::Ty> = quote type { ${e} }
     (a, b)
+}
+
+// 18. Even a diagnostic site without a reflected payload is compile-time only.
+const LEAK_SITE: DiagSite = DiagSite::Call
+struct LeakedSite {
+    pub site: DiagSite,
 }

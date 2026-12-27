@@ -519,6 +519,9 @@ pub enum Attr<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct NormalAttr<'db> {
+    /// Position in the original AST list, including docs and consumed attributes.
+    /// Synthetic attributes have no source position.
+    pub source_idx: Option<usize>,
     pub path: Partial<PathId<'db>>,
     /// The value after `=` in `#[attr = value]`.
     pub value: Option<AttrArgValue<'db>>,

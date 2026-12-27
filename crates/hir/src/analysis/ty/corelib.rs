@@ -103,12 +103,15 @@ pub fn resolve_lib_trait_path<'db>(
 /// Returns `true` if `func` is the library function at the fully-qualified
 /// `core::...` or `std::...` path.
 ///
-/// This resolves from the owning ingot root instead of an arbitrary caller or
-/// nested module scope, so backend consumers can classify already-resolved
-/// library callees without reintroducing lookup drift.
+/// Check the defining ingot before resolving the path. A local module named
+/// `core` can otherwise make an ordinary extern resolve to itself.
 pub fn lib_func_matches<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>, path: &str) -> bool {
     let func = func.trait_method_def(db).unwrap_or(func);
-    resolve_lib_func_path(db, func.scope(), path) == Some(func)
+    let Some((root, _)) = path.split_once("::") else {
+        return false;
+    };
+    is_lib_root(func.top_mod(db).ingot(db).kind(db), root)
+        && resolve_lib_func_path(db, func.scope(), path) == Some(func)
 }
 
 #[derive(Clone, Copy)]
@@ -312,6 +315,13 @@ pub(crate) enum NumericExternIntrinsic {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum AttrTarget {
+    Type,
+    Field,
+    Variant,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum ReflectIntrinsic {
     TypeEq,
     SizeOf,
@@ -332,12 +342,19 @@ pub(crate) enum ReflectIntrinsic {
     IsRecordVariant,
     VariantFieldCount,
     VariantField,
+    AttrCount(AttrTarget),
+    Attr(AttrTarget),
+    AttrName,
+    AttrValueKind,
+    AttrArgCount,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum MetaExternIntrinsic {
     Ident,
     IdentOf,
+    IdentEq,
+    Fail,
     StringLiteral,
     Empty,
     Append,
@@ -505,10 +522,46 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         ))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_field") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantField))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrCount(
+            AttrTarget::Type,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Attr(
+            AttrTarget::Type,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrCount(
+            AttrTarget::Field,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Attr(
+            AttrTarget::Field,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrCount(
+            AttrTarget::Variant,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Attr(
+            AttrTarget::Variant,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValueKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrArgCount))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident_eq") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentEq))
+    } else if lib_func_matches(db, func, "core::meta::__meta_fail") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Fail))
     } else if lib_func_matches(db, func, "core::meta::__meta_string_literal") {
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::StringLiteral,
@@ -947,15 +1000,20 @@ fn resolve_lib_trait<'db>(
     }
 }
 
+fn is_lib_root(kind: IngotKind, root: &str) -> bool {
+    matches!(
+        (kind, root),
+        (IngotKind::Core, "core") | (IngotKind::Std, "std")
+    )
+}
+
 pub(crate) fn lib_root_path<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     root: &str,
 ) -> PathId<'db> {
     let ingot_kind = scope.top_mod(db).ingot(db).kind(db);
-    if (ingot_kind == IngotKind::Core && root == "core")
-        || (ingot_kind == IngotKind::Std && root == "std")
-    {
+    if is_lib_root(ingot_kind, root) {
         PathId::from_ident(db, IdentId::make_ingot(db))
     } else {
         PathId::from_str(db, root)

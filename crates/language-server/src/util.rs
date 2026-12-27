@@ -172,7 +172,11 @@ pub fn diag_to_lsp(
             (
                 primary_location.clone(),
                 Some(NumberOrString::String(diag.error_code.to_string())),
-                diag.message.to_string() + "\n" + &sub.message,
+                if diag.message == sub.message {
+                    sub.message
+                } else {
+                    format!("{}\n{}", diag.message, sub.message)
+                },
                 None,
             )
         } else {
@@ -281,6 +285,28 @@ impl DummyFilePathConversion for async_lsp::lsp_types::Url {
 mod tests {
     use super::to_offset_from_position;
     use async_lsp::lsp_types::Position;
+
+    #[test]
+    fn provider_failure_displays_its_message_once() {
+        use common::InputDb;
+        use driver::DriverDataBase;
+
+        let mut db = DriverDataBase::default();
+        let url = url::Url::parse("file:///provider.fe").unwrap();
+        let source = r#"
+use core::meta::{fail, DiagSite}
+use core::reflect::Reflect
+const BAD: u256 uses (Reflect) = fail(DiagSite::Call, [98, 97, 100])
+"#;
+        let file = db.workspace().update(&mut db, url, source.to_owned());
+        let diagnostics = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("expected one failure: {diagnostics:?}");
+        };
+        let lsp = super::diag_to_lsp(&db, diagnostic.clone());
+        let messages: Vec<_> = lsp.values().flatten().map(|d| d.message.as_str()).collect();
+        assert_eq!(messages, ["bad"]);
+    }
 
     #[test]
     fn to_offset_from_position_respects_utf16_columns() {

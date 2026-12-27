@@ -52,6 +52,7 @@ pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg
 
     // Create the desugared origin pointing to the original msg AST
     let msg_desugared = MsgDesugared {
+        expansion: ctxt.generated_origin,
         msg: parser::ast::AstPtr::new(&ast),
         variant_idx: None,
         focus: Default::default(),
@@ -81,15 +82,13 @@ fn lower_msg_variant<'db>(
     variant_idx: usize,
     variant: ast::MsgVariant,
 ) {
-    let mut builder = HirBuilder::new(
-        ctxt,
-        MsgDesugared {
-            msg: parser::ast::AstPtr::new(msg_ast),
-            variant_idx: Some(variant_idx),
-            focus: MsgDesugaredFocus::VariantName,
-        },
-        variant.syntax(),
-    );
+    let desugared = MsgDesugared {
+        expansion: ctxt.generated_origin,
+        msg: parser::ast::AstPtr::new(msg_ast),
+        variant_idx: Some(variant_idx),
+        focus: MsgDesugaredFocus::VariantName,
+    };
+    let mut builder = HirBuilder::new(ctxt, desugared, variant.syntax());
 
     // Create the struct for this variant
     let struct_ = lower_msg_variant_struct(&mut builder, &variant);
@@ -721,7 +720,8 @@ fn filter_msg_variant_attrs<'db>(
 
     let filtered: Vec<Attr<'db>> = attr_list
         .into_iter()
-        .filter(|attr| {
+        .enumerate()
+        .filter(|(_, attr)| {
             if let ast::AttrKind::Normal(normal_attr) = attr.kind()
                 && let Some(path) = normal_attr.path()
             {
@@ -730,7 +730,7 @@ fn filter_msg_variant_attrs<'db>(
             }
             true
         })
-        .map(|attr| Attr::lower_ast(ctxt, attr))
+        .map(|(source_idx, attr)| Attr::lower_ast(ctxt, attr, source_idx))
         .collect();
 
     AttrListId::new(db, filtered)

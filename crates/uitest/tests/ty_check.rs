@@ -774,6 +774,18 @@ fn check() { let _ = ONE }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn user_meta_diag_site_rejects_compile_time_payload() {
+    let source = "enum DiagSite { Type(Type), }";
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/meta.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[3-0099]: `Type` is a compile-time-only type"]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn resolved_type_inherent_return_kind() {
     let source = r#"
 struct Factory<T> {}

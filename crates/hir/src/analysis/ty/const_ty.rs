@@ -2491,6 +2491,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
             expr,
             message: message.clone(),
         },
+        CtfeError::UserFail { report, .. } => InvalidCause::ConstEvalUserFail {
+            body,
+            expr,
+            report: report.clone(),
+        },
         CtfeError::InvalidBorrow { .. } => InvalidCause::ConstEvalInvalidBorrow { body, expr },
         CtfeError::InvalidProviderUse { .. } => {
             InvalidCause::ConstEvalInvalidProviderUse { body, expr }
@@ -2599,6 +2604,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::AssertionFailed { origin, .. }
         | CtfeError::Aborted { origin, .. }
         | CtfeError::InvalidOperation { origin, .. }
+        | CtfeError::UserFail { origin, .. }
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }
         | CtfeError::NonConstCall { origin }

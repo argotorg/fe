@@ -27,7 +27,7 @@ use crate::analysis::{
 use crate::hir_def::{ItemKind, Mod, Struct, TopLevelMod};
 use crate::lower::parse_file_impl;
 use crate::semantic::get_variant_selector_info;
-use crate::span::{DesugaredOrigin, HirOrigin, MsgDesugaredFocus};
+use crate::span::{DesugaredOrigin, HirOrigin, MsgDesugared, MsgDesugaredFocus};
 use crate::{MsgDiagnostic, MsgDiagnosticKind};
 
 pub struct MsgAnalysisPass;
@@ -348,9 +348,14 @@ fn msg_variant_field<'db>(
     struct_: Struct<'db>,
     field_idx: usize,
 ) -> Option<ast::RecordFieldDef> {
-    let (msg_ptr, variant_idx) = msg_origin_for_variant_struct(db, struct_)?;
+    let (origin, variant_idx) = msg_origin_for_variant_struct(db, struct_)?;
+    // A generated field has no individual syntax node in the caller's file.
+    // The diagnostic uses the expansion request instead.
+    if origin.expansion.is_some() {
+        return None;
+    }
     let root = SyntaxNode::new_root(parse_file_impl(db, top_mod.file(db)).root.clone());
-    let msg_node = msg_ptr.to_node(&root);
+    let msg_node = origin.msg.to_node(&root);
     let variant = msg_node.variants()?.into_iter().nth(variant_idx)?;
     variant.params()?.into_iter().nth(field_idx)
 }
@@ -373,12 +378,15 @@ fn msg_variant_focus_range<'db>(
     struct_: Struct<'db>,
     focus: MsgDesugaredFocus,
 ) -> parser::TextRange {
-    let Some((msg_ptr, variant_idx)) = msg_origin_for_variant_struct(db, struct_) else {
+    let Some((origin, variant_idx)) = msg_origin_for_variant_struct(db, struct_) else {
         return parser::TextRange::new(0.into(), 0.into());
     };
+    if let Some(request) = origin.expansion {
+        return request.text_range();
+    }
 
     let root = SyntaxNode::new_root(parse_file_impl(db, top_mod.file(db)).root.clone());
-    let msg_node = msg_ptr.to_node(&root);
+    let msg_node = origin.msg.to_node(&root);
 
     if !matches!(focus, MsgDesugaredFocus::Selector) {
         return msg_node.syntax().text_range();
@@ -410,9 +418,9 @@ fn msg_variant_focus_range<'db>(
 fn msg_origin_for_variant_struct<'db>(
     db: &'db dyn HirAnalysisDb,
     struct_: Struct<'db>,
-) -> Option<(parser::ast::AstPtr<ast::Msg>, usize)> {
-    let HirOrigin::Desugared(DesugaredOrigin::Msg(msg)) = struct_.origin(db).clone() else {
+) -> Option<(&'db MsgDesugared, usize)> {
+    let HirOrigin::Desugared(DesugaredOrigin::Msg(msg)) = struct_.origin(db) else {
         return None;
     };
-    Some((msg.msg.clone(), msg.variant_idx?))
+    Some((msg, msg.variant_idx?))
 }
