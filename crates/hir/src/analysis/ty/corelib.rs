@@ -352,6 +352,7 @@ pub(crate) enum ReflectIntrinsic {
     AppHead,
     AppArgCount,
     AppArg,
+    AllFieldsVisible,
 }
 
 #[derive(Clone, Copy)]
@@ -365,12 +366,14 @@ pub(crate) enum MetaExternIntrinsic {
     Append,
     Init,
     Construct,
+    ConstructApplied,
     ConstructVariant,
     OpenRecvBinding,
     OpenLocalBinding,
     ScopedBindingExpr,
     CloseScopedBinding,
     OpenTypePat,
+    OpenAppliedTypePat,
     OpenVariantPat,
     PatScopeField,
     ClosePatScope,
@@ -569,6 +572,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArgCount))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArg))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_all_fields_visible") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AllFieldsVisible,
+        ))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
@@ -589,6 +596,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Init))
     } else if lib_func_matches(db, func, "core::meta::__meta_construct") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Construct))
+    } else if lib_func_matches(db, func, "core::meta::__meta_construct_applied") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ConstructApplied,
+        ))
     } else if lib_func_matches(db, func, "core::meta::__meta_construct_variant") {
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::ConstructVariant,
@@ -611,6 +622,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         ))
     } else if lib_func_matches(db, func, "core::meta::__meta_open_type_pat") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::OpenTypePat))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_applied_type_pat") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenAppliedTypePat,
+        ))
     } else if lib_func_matches(db, func, "core::meta::__meta_open_variant_pat") {
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::OpenVariantPat,
@@ -1035,8 +1050,8 @@ pub(crate) fn lib_root_path<'db>(
     }
 }
 
-/// A constructor can cross into opaque Type only at the direct input of a
-/// reflection operation. Keep the constructor itself in the constant payload.
+/// A reflected type or an applied owner can accept a constructor as opaque
+/// Type. Keep the constructor itself in the constant payload.
 pub(crate) fn reflected_type_input<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
@@ -1059,16 +1074,21 @@ pub(crate) fn reflected_type_input<'db>(
         return false;
     };
     let name = name.data(db).as_str();
-    match name {
-        "type_eq" => (),
+    let module = match name {
+        "type_eq" => "reflect",
         "kind_of" | "size_of" | "describe" | "field_type" | "field_count" | "field"
         | "variant_count" | "variant" | "type_attr_count" | "type_attr" | "arity" | "parameter"
-        | "app_head" | "app_arg_count" | "app_arg" | "decompose_app"
-            if index == 0 => {}
+        | "app_head" | "app_arg_count" | "app_arg" | "decompose_app" | "all_fields_visible"
+            if index == 0 =>
+        {
+            "reflect"
+        }
+        "construct_applied" | "with_applied_type_pat" if index == 0 => "meta",
         _ => return false,
-    }
+    };
     if let Some(owner) = owner {
-        return resolve_lib_trait_path(db, func.scope(), "core::reflect::Reflect") == Some(owner);
+        return module == "reflect"
+            && resolve_lib_trait_path(db, func.scope(), "core::reflect::Reflect") == Some(owner);
     }
-    lib_func_matches(db, func, &format!("core::reflect::{name}"))
+    lib_func_matches(db, func, &format!("core::{module}::{name}"))
 }

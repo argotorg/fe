@@ -702,6 +702,9 @@ impl<'db> FileLowerCtxt<'db> {
     fn lower_frozen_arg_values(&mut self, args: &[FrozenGenericArg]) -> Vec<GenericArg<'db>> {
         args.iter()
             .map(|arg| match arg {
+                FrozenGenericArg::QuotedType(code) => GenericArg::Type(TypeGenericArg {
+                    ty: Partial::Present(self.lower_frozen_ty_code(code).ty()),
+                }),
                 FrozenGenericArg::Type(ty) => GenericArg::Type(TypeGenericArg {
                     ty: Partial::Present(self.lower_frozen_ty(ty)),
                 }),
@@ -1290,12 +1293,12 @@ impl<'db> BodyCtxt<'_, 'db> {
                 let path = PathId::from_str(db, &format!("%scope:{identity}:{}", label.spelling));
                 self.push_expr(Expr::Path(Partial::Present(path)), origin)
             }
-            FrozenCode::PatScopeField { depth, field } => {
+            FrozenCode::PatScopeField { depth, index } => {
                 let Some(identity) = self.f_ctxt.resolve_scoped_binding_identity(*depth, None)
                 else {
                     return self.push_invalid_expr(origin);
                 };
-                let path = PathId::from_str(db, &format!("%field:{identity}:{}", field.index));
+                let path = PathId::from_str(db, &format!("%field:{identity}:{index}"));
                 self.push_expr(Expr::Path(Partial::Present(path)), origin)
             }
             FrozenCode::ConstructType { ty, inits } => self.lower_construct_type(ty, inits),

@@ -232,6 +232,11 @@ pub fn construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
     __meta_construct(ty, inits)
 }
 
+/// Construct a value of an applied generic type.
+pub fn construct_applied(_ ty: Type, _ arg: Code<Ty>, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
+    __meta_construct_applied(ty, arg, inits)
+}
+
 /// Construct an enum variant (unit, tuple, or record) from `inits`.
 /// Requires `Reflect` and access to every field of the variant.
 pub fn construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
@@ -302,6 +307,18 @@ pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
     __meta_close_pat_scope<K>(pat, body(pat, scope))
 }
 
+/// Destructure an applied generic type and close its pattern scope around the result.
+pub fn with_applied_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+    _ ty: Type,
+    _ arg: Code<Ty>,
+    _ mode: BindMode,
+    _ body: F,
+) -> Code<K> uses (Reflect, F::E) {
+    let pat = __meta_open_applied_type_pat(ty, arg, mode)
+    let scope = PatScope { pat }
+    __meta_close_pat_scope<K>(pat, body(pat, scope))
+}
+
 /// Hygienically destructure an enum variant using `mode` (`BindMode::Ref` or
 /// `BindMode::Own`) and close the pattern scope around the returned code.
 /// Requires `Reflect` and access to every field of the variant.
@@ -331,12 +348,14 @@ extern {
     const fn __meta_append<K: Seed>(_ a: Code<K>, _ b: Code<K>) -> Code<K>
     const fn __meta_init(_ expr: Code<Expr>) -> Code<Init>
     const fn __meta_construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr>
+    const fn __meta_construct_applied(_ ty: Type, _ arg: Code<Ty>, _ inits: Code<Init>) -> Code<Expr>
     const fn __meta_construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr>
     const fn __meta_open_recv_binding(_ label: Ident) -> Code<Pat>
     const fn __meta_open_local_binding(_ label: Ident) -> Code<Pat>
     const fn __meta_scoped_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
     const fn __meta_close_scoped_binding<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
     const fn __meta_open_type_pat(_ ty: Type, _ mode: BindMode) -> Code<Pat>
+    const fn __meta_open_applied_type_pat(_ ty: Type, _ arg: Code<Ty>, _ mode: BindMode) -> Code<Pat>
     const fn __meta_open_variant_pat(_ v: Variant, _ mode: BindMode) -> Code<Pat>
     const fn __meta_pat_scope_field(_ pat: Code<Pat>, _ f: Field) -> Code<Expr>
     const fn __meta_close_pat_scope<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
