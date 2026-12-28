@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use either::Either;
 use ena::unify::{InPlace, UnifyKey, UnifyValue};
 use num_bigint::BigInt;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     const_expr::{ConstExpr, ConstExprId},
@@ -14,7 +14,7 @@ use super::{
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
     ty_def::{
         ApplicableTyProp, ClosureTy, Kind, MAX_INLINE_STRING_BYTES, StringFallback, TyBase, TyData,
-        TyId, TyVar, TyVarSort, inference_keys,
+        TyFlags, TyId, TyVar, TyVarSort, inference_keys,
     },
 };
 use crate::analysis::{
@@ -37,8 +37,51 @@ pub(crate) type PersistentUnificationTable<'db> =
 pub type Snapshot<U> = ena::unify::Snapshot<U>;
 pub type UnificationResult = Result<(), UnificationError>;
 
+/// Walk the two application trees in argument order. Resolve each pair
+/// when reached, so earlier bindings are available. A new binding changes
+/// the resolved pair. The coverage check also needs each occurrence of
+/// an uninstantiated parameter, even if its containing pair repeats.
+pub(super) struct TypePairs<'db> {
+    todo: smallvec1::SmallVec<[(TyId<'db>, TyId<'db>); 8]>,
+    seen: FxHashSet<(TyId<'db>, TyId<'db>)>,
+}
+
+impl<'db> TypePairs<'db> {
+    pub(super) fn new(lhs: TyId<'db>, rhs: TyId<'db>) -> Self {
+        Self {
+            todo: smallvec1::smallvec![(lhs, rhs)],
+            seen: FxHashSet::default(),
+        }
+    }
+
+    pub(super) fn next(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        revisit: TyFlags,
+        mut resolve: impl FnMut(TyId<'db>) -> TyId<'db>,
+    ) -> Option<(TyId<'db>, TyId<'db>)> {
+        while let Some((lhs, rhs)) = self.todo.pop() {
+            let (lhs, rhs) = (resolve(lhs), resolve(rhs));
+            if lhs != rhs
+                && let (TyData::TyApp(lf, lx), TyData::TyApp(rf, rx)) = (lhs.data(db), rhs.data(db))
+            {
+                if (!revisit.is_empty() && (lhs.flags(db) | rhs.flags(db)).intersects(revisit))
+                    || self.seen.insert((lhs, rhs))
+                {
+                    self.todo.push((*lx, *rx));
+                    self.todo.push((*lf, *rf));
+                }
+            } else {
+                return Some((lhs, rhs));
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnificationError {
+    PendingDependency,
     OccursCheckFailed,
     TypeMismatch,
 }
@@ -118,6 +161,34 @@ where
         }
     }
 
+    /// Compare types in a speculative table. A pending component
+    /// cannot decide the match, but its siblings can still rule it out.
+    /// Retain bindings across components until the caller rolls back.
+    pub(crate) fn probe_partial_match(
+        &mut self,
+        lhs: TyId<'db>,
+        rhs: TyId<'db>,
+    ) -> UnificationResult {
+        let db = self.db;
+        let mut pairs = TypePairs::new(lhs, rhs);
+        let mut result = Ok(());
+        while let Some((lhs, rhs)) = pairs.next(db, TyFlags::empty(), |ty| ty.fold_with(db, self)) {
+            if lhs.has_pending(db) || rhs.has_pending(db) {
+                if !super::trait_resolution::header_ty_may_unify(db, lhs, rhs) {
+                    return Err(UnificationError::TypeMismatch);
+                }
+                result = Err(UnificationError::PendingDependency);
+            } else if lhs != rhs
+                && let Err(error) = self.unify(lhs, rhs)
+            {
+                if error != UnificationError::PendingDependency {
+                    return Err(error);
+                }
+                result = Err(error);
+            }
+        }
+        result
+    }
     /// Returns `Ok()` if the two types were unified, otherwise returns an
     /// error. This method doesn't roll back the unification table. Please
     /// refer to `unify`[Self::unify] if you need to roll back the table
@@ -126,6 +197,9 @@ where
         let ty1 = ty1.fold_with(self.db, self);
         let ty2 = ty2.fold_with(self.db, self);
 
+        if ty1.has_pending(self.db) || ty2.has_pending(self.db) {
+            return Err(UnificationError::PendingDependency);
+        }
         if !ty1.kind(self.db).does_match(ty2.kind(self.db)) {
             return Err(UnificationError::TypeMismatch);
         }
@@ -229,6 +303,9 @@ where
                 .data(self.db)
                 {
                     TyData::ConstTy(const_ty) => *const_ty,
+                    TyData::Invalid(
+                        crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
+                    ) => return Err(UnificationError::PendingDependency),
                     _ => *const_ty1,
                 };
                 let const_ty2 = match normalize_const_tys_for_comparison(
@@ -238,6 +315,9 @@ where
                 .data(self.db)
                 {
                     TyData::ConstTy(const_ty) => *const_ty,
+                    TyData::Invalid(
+                        crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
+                    ) => return Err(UnificationError::PendingDependency),
                     _ => *const_ty2,
                 };
                 self.unify_ty(const_ty1.ty(self.db), const_ty2.ty(self.db))?;
@@ -569,7 +649,7 @@ where
             db,
             &mut FreshVarFolder {
                 table: self,
-                params: FxHashMap::default(),
+                freshened: FxHashMap::default(),
             },
         )
     }
@@ -991,6 +1071,7 @@ where
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         let mut resolver = TyVarResolver {
             table: self,
+            applications: FxHashMap::default(),
             var_stack: vec![],
         };
 
@@ -1003,6 +1084,8 @@ where
     U: UnificationStore<'db>,
 {
     table: &'a mut UnificationTableBase<'db, U>,
+    // One read of the table. A binding or rollback starts a new fold.
+    applications: FxHashMap<TyId<'db>, TyId<'db>>,
     var_stack: Vec<InferenceKey<'db>>,
 }
 
@@ -1016,6 +1099,14 @@ where
         }
 
         let (shallow_resolved, key) = match ty.data(db) {
+            TyData::TyApp(..) => {
+                if let Some(&resolved) = self.applications.get(&ty) {
+                    return resolved;
+                }
+                let resolved = ty.super_fold_with(db, self);
+                self.applications.insert(ty, resolved);
+                return resolved;
+            }
             TyData::TyVar(var) if !self.var_stack.contains(&var.key) => {
                 if var.key.0 as usize >= self.table.len() {
                     panic!(
@@ -1074,8 +1165,9 @@ where
     U: UnificationStore<'db>,
 {
     table: &'a mut UnificationTableBase<'db, U>,
-    // Keyed by full parameter identity: different owners can reuse an index.
-    params: FxHashMap<TyId<'db>, TyId<'db>>,
+    // Share folded subtrees as well as variables. Different owners may
+    // reuse a parameter index, so the whole type is the key.
+    freshened: FxHashMap<TyId<'db>, TyId<'db>>,
 }
 
 impl<'db, U> TyFolder<'db> for FreshVarFolder<'_, 'db, U>
@@ -1087,20 +1179,21 @@ where
             return ty;
         }
 
+        if let Some(&fresh) = self.freshened.get(&ty) {
+            return fresh;
+        }
         let is_param = match ty.data(db) {
             TyData::TyParam(_) => true,
             TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
             _ => false,
         };
-        if !is_param {
-            return ty.super_fold_with(db, self);
-        }
-        if let Some(&var) = self.params.get(&ty) {
-            return var;
-        }
-        let var = self.table.new_var_from_param(ty);
-        self.params.insert(ty, var);
-        var
+        let fresh = if !is_param {
+            ty.super_fold_with(db, self)
+        } else {
+            self.table.new_var_from_param(ty)
+        };
+        self.freshened.insert(ty, fresh);
+        fresh
     }
 
     // An identity capture names the parameters its body reads, so it binds

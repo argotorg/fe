@@ -2189,7 +2189,8 @@ impl<'db> ImplTrait<'db> {
         let is_satisfied = |goal, span: DynLazySpan<'db>, out: &mut Vec<_>| {
             match trait_resolution::is_goal_satisfiable(db, solve_cx, goal) {
                 GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid => {}
-                GoalSatisfiability::NeedsConfirmation { .. } => {}
+                GoalSatisfiability::PendingDependency(_)
+                | GoalSatisfiability::NeedsConfirmation { .. } => {}
                 GoalSatisfiability::UnSat(_) => {
                     out.push(
                         TraitConstraintDiag::TraitBoundNotSat {

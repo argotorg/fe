@@ -102,7 +102,7 @@ fn impl_self_ty_may_match<'db>(
     }
 }
 
-/// Returns implementors for `trait_def` whose self type can apply to `ty`.
+/// Returns possible method providers, including pending receiver matches.
 ///
 /// Method lookup knows both halves of this key for explicitly selected traits
 /// (notably operator traits). Intersecting them before completing candidates is
@@ -110,10 +110,10 @@ fn impl_self_ty_may_match<'db>(
 /// otherwise unindexed impl, whose signatures may themselves require method
 /// lookup while being lowered.
 #[salsa::tracked]
-pub(crate) fn impls_for_trait_and_ty<'db>(
+pub(crate) fn method_impls_for_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
-    trait_def: Trait<'db>,
+    trait_def: Option<Trait<'db>>,
     ty: Canonical<TyId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
@@ -123,9 +123,9 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
         view,
         &mut table,
         ty,
-        ImplHeader::Trait(trait_def),
+        ImplHeader::Method(trait_def),
         || {},
-        |_, _| true,
+        |_, _, _, _| true,
     )
     .into_iter()
     .map(|implementor| complete_impl_trait(db, implementor))
@@ -260,6 +260,7 @@ fn ingot_trait_env_cycle_initial<'db>(
 ) -> TraitEnv<'db> {
     // Return an empty trait environment when we detect a cycle
     TraitEnv {
+        pending_trait_impls: Vec::new(),
         impls: FxHashMap::default(),
         impls_by_self: FxHashMap::default(),
         unindexed_self_impls: Vec::new(),
@@ -464,6 +465,7 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
     match resolve_trait_impl_instance_query(db, solve_cx, inst) {
         ImplSelection::Unique(resolved) => Selection::Unique(resolved),
         ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
+        ImplSelection::PendingDependency(reason) => Selection::PendingDependency(reason),
         ImplSelection::NotFound => Selection::NotFound,
     }
 }
@@ -471,6 +473,7 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
 /// An implementation selection, without candidates for an ambiguous one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum ImplSelection<'db> {
+    PendingDependency(super::trait_resolution::PendingReason),
     Unique(ResolvedImplInstance<'db>),
     Ambiguous,
     NotFound,
@@ -487,6 +490,14 @@ fn resolve_trait_impl_instance_query<'db>(
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
     match solve_cx.select_impl(db, inst) {
+        // A unique proof can still bind a caller's inference variables.
+        // Instance construction has no caller table to commit those bindings.
+        Selection::Unique(_)
+            if super::visitor::collect_flags(db, inst)
+                .contains(super::ty_def::TyFlags::HAS_VAR) =>
+        {
+            ImplSelection::Ambiguous
+        }
         Selection::Unique(selected) => complete_selected_impl(db, selected)
             .and_then(|selected| instantiate_selected_impl(db, selected, inst))
             .map_or(ImplSelection::NotFound, ImplSelection::Unique),
@@ -495,6 +506,7 @@ fn resolve_trait_impl_instance_query<'db>(
         // the caller must not consume and attempt to fold inference variables
         // owned by the caller through a fresh local table.
         Selection::Ambiguous(_) => ImplSelection::Ambiguous,
+        Selection::PendingDependency(reason) => ImplSelection::PendingDependency(reason),
         Selection::NotFound => ImplSelection::NotFound,
     }
 }
@@ -641,22 +653,15 @@ impl<'db> ResolvedMethodInstance<'db> {
     }
 }
 
-/// Returns all implementors for the given `ty` whose constraints are fully proven.
+/// Returns proven implementations and reports possible alternatives separately.
 pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
     ty: Canonical<TyId<'db>>,
     assumptions: PredicateListId<'db>,
-) -> Vec<ImplementorId<'db>> {
-    impls_for_ty_with_satisfied_constraints_reporting(db, view, ty, assumptions, || {})
-}
-
-pub(crate) fn impls_for_ty_with_satisfied_constraints_reporting<'db>(
-    db: &'db dyn HirAnalysisDb,
-    view: crate::hir_def::IngotView<'db>,
-    ty: Canonical<TyId<'db>>,
-    assumptions: PredicateListId<'db>,
+    declares_member: impl Fn(Trait<'db>) -> bool,
     report_blocked: impl FnOnce(),
+    mut report_pending: impl FnMut(ImplementorId<'db>, Option<TraitInstId<'db>>),
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
@@ -669,13 +674,30 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints_reporting<'db>(
         ty,
         ImplHeader::SelfTy,
         report_blocked,
-        |table, inst| {
-            inst.constraints(db).list(db).iter().all(|&constraint| {
-                matches!(
-                    is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)),
-                    GoalSatisfiability::Satisfied(_)
-                )
-            })
+        |table, source, inst, pending_header| {
+            if !declares_member(inst.trait_def(db)) {
+                return false;
+            }
+            let mut pending = pending_header
+                || inst.pending_dependency(db).is_some()
+                || super::visitor::pending_reason(db, inst.trait_(db)).is_some();
+            let mut requires_confirmation = false;
+            for &constraint in inst.constraints(db).list(db) {
+                match is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)) {
+                    GoalSatisfiability::Satisfied(_) => {}
+                    GoalSatisfiability::PendingDependency(_) => pending = true,
+                    GoalSatisfiability::NeedsConfirmation { .. } => requires_confirmation = true,
+                    _ => return false,
+                }
+            }
+            if pending {
+                let application = inst.trait_(db).with_self_ty(db, ty).fold_with(db, table);
+                report_pending(
+                    source,
+                    application.has_fixed_inputs(db).then_some(application),
+                );
+            }
+            !pending && !requires_confirmation
         },
     )
 }
@@ -685,8 +707,8 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints_reporting<'db>(
 enum ImplHeader<'db> {
     /// Any trait.
     SelfTy,
-    /// This trait, with any arguments.
-    Trait(Trait<'db>),
+    /// Method lookup may also restrict the trait.
+    Method(Option<Trait<'db>>),
 }
 
 /// The implementors in `view` whose header matches `ty` and `header`, and
@@ -699,7 +721,12 @@ fn impls_matching<'db>(
     ty: TyId<'db>,
     header: ImplHeader<'db>,
     report_blocked: impl FnOnce(),
-    mut applies: impl FnMut(&mut UnificationTable<'db>, ImplementorId<'db>) -> bool,
+    mut applies: impl FnMut(
+        &mut UnificationTable<'db>,
+        ImplementorId<'db>,
+        ImplementorId<'db>,
+        bool,
+    ) -> bool,
 ) -> Vec<ImplementorId<'db>> {
     if ty.has_invalid(db) {
         report_blocked();
@@ -710,7 +737,7 @@ fn impls_matching<'db>(
     }
     let trait_def = match header {
         ImplHeader::SelfTy => None,
-        ImplHeader::Trait(trait_def) => Some(trait_def),
+        ImplHeader::Method(trait_def) => trait_def,
     };
     let env = ingot_trait_env(db, view);
     let mut raw_impls = match trait_def {
@@ -732,7 +759,13 @@ fn impls_matching<'db>(
             }
             let snapshot = table.snapshot();
             let inst = table.instantiate_with_fresh_vars(*impl_);
-            let matches = header_unifies(db, table, inst, ty) && applies(table, inst);
+            let matches = match header_unifies(db, table, inst, ty) {
+                Ok(()) => applies(table, *impl_, inst, false),
+                Err(super::unify::UnificationError::PendingDependency) => {
+                    applies(table, *impl_, inst, true)
+                }
+                Err(_) => false,
+            };
             table.rollback_to(snapshot);
             matches
         })
@@ -745,10 +778,14 @@ fn header_unifies<'db>(
     table: &mut UnificationTable<'db>,
     inst: ImplementorId<'db>,
     ty: TyId<'db>,
-) -> bool {
+) -> Result<(), super::unify::UnificationError> {
     let impl_ty = table.instantiate_to_term(inst.self_ty(db));
     let ty = table.instantiate_to_term(ty);
-    table.unify(impl_ty, ty).is_ok()
+    if impl_ty.has_pending(db) || ty.has_pending(db) {
+        table.probe_partial_match(impl_ty, ty)
+    } else {
+        table.unify(impl_ty, ty)
+    }
 }
 
 /// Returns all implementors for the given `ty`.
@@ -767,7 +804,7 @@ pub(crate) fn impls_for_ty<'db>(
         ty,
         ImplHeader::SelfTy,
         || {},
-        |_, _| true,
+        |_, _, _, pending| !pending,
     )
     .into_iter()
     .map(|implementor| complete_impl_trait(db, implementor))
@@ -795,7 +832,7 @@ pub fn assoc_const_body_template_for_trait_inst<'db>(
     let resolved = match resolve_trait_impl_instance(db, solve_cx, inst) {
         Selection::Unique(resolved) => resolved,
         Selection::Ambiguous(_ambiguous) => return None,
-        Selection::NotFound => return None,
+        Selection::PendingDependency(_) | Selection::NotFound => return None,
     };
     selected_assoc_const_body_template(db, solve_cx, resolved, const_name)
 }
@@ -806,6 +843,9 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
     resolved: ResolvedImplInstance<'db>,
     const_name: IdentId<'db>,
 ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>)> {
+    if resolved.selected().is_pending_derive(db) {
+        return None;
+    }
     let explicit = match resolved.selected().origin(db) {
         ImplementorOrigin::Hir(impl_trait) => impl_trait
             .assoc_consts(db)
@@ -869,6 +909,7 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
 /// implementors which can be used in the ingot.
 #[derive(Debug, PartialEq, Eq, Clone, SalsaValue)]
 pub(crate) struct TraitEnv<'db> {
+    pub(crate) pending_trait_impls: Vec<ImplTrait<'db>>,
     /// Syntax-only impl candidates grouped by trait definition.
     pub(crate) impls: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
 
@@ -887,6 +928,7 @@ impl<'db> TraitEnv<'db> {
         let mut impls: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>> = FxHashMap::default();
         let mut impls_by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>> =
             FxHashMap::default();
+        let mut pending_trait_impls = Vec::new();
         let mut unindexed_self_impls = Vec::new();
 
         for impl_map in view
@@ -909,12 +951,14 @@ impl<'db> TraitEnv<'db> {
                     .or_default()
                     .extend(implementors.iter().copied());
             }
+            pending_trait_impls.extend(impl_map.pending_trait_impls.iter().copied());
             unindexed_self_impls.extend(impl_map.unindexed_self.iter().copied());
         }
 
         Self {
             impls,
             impls_by_self,
+            pending_trait_impls,
             unindexed_self_impls,
             view,
         }
@@ -980,6 +1024,23 @@ impl<'db> ImplementorId<'db> {
             IndexMap::new(),
             ImplementorOrigin::Assumption,
         )
+    }
+
+    pub(crate) fn is_pending_derive(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(self.origin(db), ImplementorOrigin::Hir(item) if item.is_pending_derive(db))
+    }
+
+    pub(crate) fn pending_dependency(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<super::trait_resolution::PendingReason> {
+        if self.is_pending_derive(db) {
+            Some(super::trait_resolution::PendingReason::Derive)
+        } else if let ImplementorOrigin::Hir(item) = self.origin(db) {
+            super::trait_resolution::constraint::candidate_bounds_pending(db, item.into())
+        } else {
+            None
+        }
     }
 
     pub(crate) fn hir_impl_trait(self, db: &'db dyn HirAnalysisDb) -> ImplTrait<'db> {
@@ -1347,6 +1408,23 @@ impl<'db> TraitInstId<'db> {
 
     pub fn new_simple(db: &'db dyn HirAnalysisDb, def: Trait<'db>, args: Vec<TyId<'db>>) -> Self {
         Self::new(db, def, args, IndexMap::new(), ModeMarker::None)
+    }
+
+    /// A fixed trait application can have at most one implementation in
+    /// any coherent completion. Include Self, the other arguments and
+    /// associated equalities, before any inference from a candidate.
+    /// The never type is closed but unifies with other types, even as
+    /// the argument of a constructor.
+    pub(crate) fn has_fixed_inputs(self, db: &'db dyn HirAnalysisDb) -> bool {
+        use super::ty_def::TyFlags;
+        self.mode(db) != ModeMarker::MaybeMut
+            && !super::visitor::collect_flags(db, self).intersects(
+                TyFlags::HAS_VAR
+                    | TyFlags::HAS_NEVER
+                    | TyFlags::HAS_INVALID
+                    | TyFlags::HAS_PROJECTION
+                    | TyFlags::HAS_PARAM,
+            )
     }
 
     /// The predicate with `mode` in place of its own.
