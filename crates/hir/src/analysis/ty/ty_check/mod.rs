@@ -1786,6 +1786,12 @@ fn const_body_ctfe_diags_with_context<'db>(
             return diags;
         }
     };
+    // An explicit report already identifies both the selected declaration
+    // and the call. Neither generic wrapper should move its primary label.
+    let (context, revealed_at) = match cause {
+        InvalidCause::ConstEvalUserFail { .. } => (None, None),
+        _ => (context, revealed_at),
+    };
     if let Some(context) = context {
         let reason = match &cause {
             InvalidCause::ConstEvalAssertionFailed { message, .. } => message.as_ref().map_or_else(

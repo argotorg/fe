@@ -80,6 +80,7 @@ pub(super) fn lower_abi_struct<'db>(
     let db = ctxt.db();
     let file = ctxt.top_mod().file(db);
     let desugared = AbiStructDesugared {
+        expansion: ctxt.generated_origin,
         abi_struct: parser::ast::AstPtr::new(&ast),
     };
     let mut builder = HirBuilder::new(ctxt, desugared, ast.syntax());

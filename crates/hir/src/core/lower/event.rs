@@ -49,6 +49,7 @@ pub(super) fn lower_event_struct<'db>(
     let file = ctxt.top_mod().file(db);
 
     let event_desugared = EventDesugared {
+        expansion: ctxt.generated_origin,
         event_struct: parser::ast::AstPtr::new(&ast),
     };
     let mut builder = HirBuilder::new(ctxt, event_desugared.clone(), ast.syntax());

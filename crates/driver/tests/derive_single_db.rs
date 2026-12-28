@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use common::{InputDb, diagnostics::CompleteDiagnostic, file::File, stdlib::is_embedded_builtin};
 use fe_driver::DriverDataBase;
 use hir::{
-    analysis::{analysis_pass::GenerationDiag, diagnostics::DiagnosticVoucher},
+    analysis::diagnostics::DiagnosticVoucher,
     core::generation::{ingot_generation_diagnostics, ingot_generation_gate},
 };
 use url::Url;
@@ -17,7 +17,7 @@ fn file_gen_diags(db: &DriverDataBase, file: File) -> Vec<CompleteDiagnostic> {
     };
     ingot_generation_diagnostics(db, ingot)
         .iter()
-        .map(|d| GenerationDiag(d.clone()).to_complete(db))
+        .map(|d| d.to_complete(db))
         .collect()
 }
 
@@ -38,7 +38,7 @@ fn ingot_gen_diags(db: &DriverDataBase, root_url: &Url) -> Vec<CompleteDiagnosti
             out.extend(
                 ingot_generation_diagnostics(db, ingot)
                     .iter()
-                    .map(|d| GenerationDiag(d.clone()).to_complete(db)),
+                    .map(|d| d.to_complete(db)),
             );
         }
     }

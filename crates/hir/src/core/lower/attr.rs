@@ -450,10 +450,11 @@ pub(super) fn lower_attrs_without_named<'db>(
     let retained: Vec<Attr<'db>> = attrs
         .into_iter()
         .flatten()
-        .filter_map(|attr| match attr.kind() {
+        .enumerate()
+        .filter_map(|(source_idx, attr)| match attr.kind() {
             ast::AttrKind::Normal(normal_attr) if normal_attr.is_named(name) => None,
             ast::AttrKind::Normal(_) | ast::AttrKind::DocComment(_) => {
-                Some(Attr::lower_ast(ctxt, attr))
+                Some(Attr::lower_ast(ctxt, attr, source_idx))
             }
         })
         .collect();
@@ -465,7 +466,8 @@ impl<'db> AttrListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::AttrList) -> Self {
         let attrs = ast
             .into_iter()
-            .map(|attr| Attr::lower_ast(ctxt, attr))
+            .enumerate()
+            .map(|(source_idx, attr)| Attr::lower_ast(ctxt, attr, source_idx))
             .collect::<Vec<_>>();
         Self::new(ctxt.db(), attrs)
     }
@@ -475,13 +477,13 @@ impl<'db> AttrListId<'db> {
         first: Option<ast::AttrList>,
         second: Option<ast::AttrList>,
     ) -> Self {
-        let mut attrs = Vec::new();
-        if let Some(first) = first {
-            attrs.extend(first.into_iter().map(|attr| Attr::lower_ast(ctxt, attr)));
-        }
-        if let Some(second) = second {
-            attrs.extend(second.into_iter().map(|attr| Attr::lower_ast(ctxt, attr)));
-        }
+        // Outer and inner module attributes have separate source lists.
+        let attrs: Vec<_> = [first, second]
+            .into_iter()
+            .flatten()
+            .flat_map(|list| list.into_iter().enumerate())
+            .map(|(source_idx, attr)| Attr::lower_ast(ctxt, attr, source_idx))
+            .collect();
         Self::new(ctxt.db(), attrs)
     }
 
@@ -492,16 +494,24 @@ impl<'db> AttrListId<'db> {
 }
 
 impl<'db> Attr<'db> {
-    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Attr) -> Self {
+    pub(super) fn lower_ast(
+        ctxt: &mut FileLowerCtxt<'db>,
+        ast: ast::Attr,
+        source_idx: usize,
+    ) -> Self {
         match ast.kind() {
-            ast::AttrKind::Normal(attr) => NormalAttr::lower_ast(ctxt, attr).into(),
+            ast::AttrKind::Normal(attr) => NormalAttr::lower_ast(ctxt, attr, source_idx).into(),
             ast::AttrKind::DocComment(attr) => DocCommentAttr::lower_ast(ctxt, attr).into(),
         }
     }
 }
 
 impl<'db> NormalAttr<'db> {
-    pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::NormalAttr) -> Self {
+    pub(super) fn lower_ast(
+        ctxt: &mut FileLowerCtxt<'db>,
+        ast: ast::NormalAttr,
+        source_idx: usize,
+    ) -> Self {
         if ast.is_unsafe() && !ast.is_named("export") {
             report_attr_misuse(
                 ctxt,
@@ -529,6 +539,7 @@ impl<'db> NormalAttr<'db> {
             .unwrap_or_default();
 
         Self {
+            source_idx: Some(source_idx),
             path,
             value,
             has_value,
@@ -574,10 +585,31 @@ impl<'db> AttrArgValue<'db> {
                 Some(Self::Ident(IdentId::lower_token(ctxt, token)))
             }
             Some(ast::AttrArgValueKind::Lit(lit)) => LitKind::lower_ast(ctxt, lit).map(Self::Lit),
-            Some(ast::AttrArgValueKind::Expr(expr)) => Some(Self::Expr(StringId::new(
-                ctxt.db(),
-                expr.syntax().text().to_string(),
-            ))),
+            Some(ast::AttrArgValueKind::Expr(expr)) => {
+                let known = match expr.kind() {
+                    ast::ExprKind::Lit(lit) => lit
+                        .lit()
+                        .and_then(|lit| LitKind::lower_ast(ctxt, lit))
+                        .map(Self::Lit),
+                    ast::ExprKind::Path(path) => path.path().and_then(|path| {
+                        let mut segments = path.segments();
+                        let segment = segments.next()?;
+                        if segments.next().is_some() || segment.generic_args().is_some() {
+                            return None;
+                        }
+                        match segment.kind() {
+                            Some(ast::PathSegmentKind::Ident(ident)) => {
+                                Some(Self::Ident(IdentId::lower_token(ctxt, ident)))
+                            }
+                            _ => None,
+                        }
+                    }),
+                    _ => None,
+                };
+                Some(known.unwrap_or_else(|| {
+                    Self::Expr(StringId::new(ctxt.db(), expr.syntax().text().to_string()))
+                }))
+            }
             None => None,
         }
     }

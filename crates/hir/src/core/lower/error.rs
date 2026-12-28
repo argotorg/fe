@@ -62,6 +62,7 @@ pub(super) fn lower_error_struct<'db>(
     let file = ctxt.top_mod().file(db);
 
     let error_desugared = ErrorDesugared {
+        expansion: ctxt.generated_origin,
         error_struct: parser::ast::AstPtr::new(&ast),
     };
     let mut builder = HirBuilder::new(ctxt, error_desugared.clone(), ast.syntax());

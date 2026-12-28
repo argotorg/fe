@@ -147,6 +147,7 @@ where
         AttrListId::new(
             db,
             vec![Attr::Normal(NormalAttr {
+                source_idx: None,
                 path: Partial::Present(PathId::from_ident(db, self.ident("inline"))),
                 value: None,
                 has_value: false,

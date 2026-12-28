@@ -262,6 +262,79 @@ pub struct FieldHandle<'db> {
     pub ty: TyId<'db>,
 }
 
+/// Declaration owning a reflected normal attribute.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum AttrOwner<'db> {
+    Type(TyId<'db>),
+    Field(FieldHandle<'db>),
+    Variant(VariantHandle<'db>),
+}
+
+/// A declaration selected by reflection. Handles keep the instantiated type
+/// for equality. Attribute queries and diagnostic labels use the declaration.
+#[derive(Clone, Copy)]
+pub(crate) enum ReflectedDeclaration<'db> {
+    Struct(crate::hir_def::Struct<'db>),
+    Enum(crate::hir_def::Enum<'db>),
+    Contract(crate::hir_def::Contract<'db>),
+    Field(crate::core::semantic::FieldView<'db>),
+    Variant(crate::core::semantic::VariantView<'db>),
+}
+
+impl<'db> ReflectedDeclaration<'db> {
+    pub(crate) fn for_type(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Self> {
+        use crate::analysis::ty::adt_def::AdtRef;
+        let ty = ty.as_view(db).unwrap_or(ty);
+        match ty.adt_ref(db) {
+            Some(AdtRef::Struct(s)) => Some(Self::Struct(s)),
+            Some(AdtRef::Enum(e)) => Some(Self::Enum(e)),
+            None => match ty.base_ty(db).data(db) {
+                TyData::TyBase(TyBase::Contract(c)) => Some(Self::Contract(*c)),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn attrs(self, db: &'db dyn crate::HirDb) -> crate::hir_def::AttrListId<'db> {
+        match self {
+            Self::Struct(s) => s.attributes(db),
+            Self::Enum(e) => e.attributes(db),
+            Self::Contract(c) => c.attributes(db),
+            Self::Field(f) => f.attrs(db),
+            Self::Variant(v) => v.attrs(db),
+        }
+    }
+
+    pub(crate) fn span(self) -> crate::span::DynLazySpan<'db> {
+        match self {
+            Self::Struct(s) => s.span().source().name().into(),
+            Self::Enum(e) => e.span().name().into(),
+            Self::Contract(c) => c.span().name().into(),
+            Self::Field(f) => f.source_span().into(),
+            Self::Variant(v) => v.span().name().into(),
+        }
+    }
+
+    pub(crate) fn attr_span(self, source_idx: usize) -> crate::span::DynLazySpan<'db> {
+        let list = match self {
+            Self::Struct(s) => s.span().source_attributes(),
+            Self::Enum(e) => e.span().attributes(),
+            Self::Contract(c) => c.span().attributes(),
+            Self::Field(f) => f.source_span().attributes(),
+            Self::Variant(v) => v.span().attributes(),
+        };
+        list.attr(source_idx).into()
+    }
+}
+
+/// Compile-time handle for a reflected normal attribute.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct AttrHandle<'db> {
+    pub owner: AttrOwner<'db>,
+    /// 0-based index among normal attributes on `owner`.
+    pub index: usize,
+}
+
 /// Checked Fe identifier spelling (`core::meta::Ident`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct IdentHandle {
@@ -808,6 +881,7 @@ pub fn sem_const_open_scopes<'db>(db: &'db dyn HirAnalysisDb, val: SemConstId<'d
 pub enum MetaValue<'db> {
     Field(FieldHandle<'db>),
     Variant(VariantHandle<'db>),
+    Attr(AttrHandle<'db>),
     Ident(IdentHandle),
     Code(ItemCode<'db>),
 }
@@ -816,35 +890,55 @@ impl<'db> MetaValue<'db> {
     pub fn has_unclosed_scopes(&self) -> bool {
         match self {
             Self::Code(code) => code.has_unclosed_scopes(),
-            Self::Field(_) | Self::Variant(_) | Self::Ident(_) => false,
+            Self::Field(_) | Self::Variant(_) | Self::Attr(_) | Self::Ident(_) => false,
         }
     }
 
     pub fn semantic_eq(&self, db: &'db dyn HirAnalysisDb, other: &Self) -> bool {
         use crate::analysis::semantic::consts::const_identity_ty;
+
+        fn variant_eq<'db>(
+            db: &'db dyn HirAnalysisDb,
+            a: &VariantHandle<'db>,
+            b: &VariantHandle<'db>,
+        ) -> bool {
+            a.index == b.index
+                && const_identity_ty(db, a.enum_ty) == const_identity_ty(db, b.enum_ty)
+        }
+
+        fn field_eq<'db>(
+            db: &'db dyn HirAnalysisDb,
+            a: &FieldHandle<'db>,
+            b: &FieldHandle<'db>,
+        ) -> bool {
+            a.index == b.index
+                && a.name == b.name
+                && const_identity_ty(db, a.ty) == const_identity_ty(db, b.ty)
+                && match (&a.owner, &b.owner) {
+                    (FieldOwner::Struct(ta), FieldOwner::Struct(tb))
+                    | (FieldOwner::Tuple(ta), FieldOwner::Tuple(tb)) => {
+                        const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
+                    }
+                    (FieldOwner::Variant(va), FieldOwner::Variant(vb)) => variant_eq(db, va, vb),
+                    _ => false,
+                }
+        }
+
         match (self, other) {
             (Self::Ident(a), Self::Ident(b)) => a.text == b.text,
-            (Self::Variant(a), Self::Variant(b)) => {
+            (Self::Variant(a), Self::Variant(b)) => variant_eq(db, a, b),
+            (Self::Attr(a), Self::Attr(b)) => {
                 a.index == b.index
-                    && const_identity_ty(db, a.enum_ty) == const_identity_ty(db, b.enum_ty)
-            }
-            (Self::Field(a), Self::Field(b)) => {
-                a.index == b.index
-                    && a.name == b.name
-                    && const_identity_ty(db, a.ty) == const_identity_ty(db, b.ty)
                     && match (&a.owner, &b.owner) {
-                        (FieldOwner::Struct(ta), FieldOwner::Struct(tb))
-                        | (FieldOwner::Tuple(ta), FieldOwner::Tuple(tb)) => {
+                        (AttrOwner::Type(ta), AttrOwner::Type(tb)) => {
                             const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
                         }
-                        (FieldOwner::Variant(va), FieldOwner::Variant(vb)) => {
-                            va.index == vb.index
-                                && const_identity_ty(db, va.enum_ty)
-                                    == const_identity_ty(db, vb.enum_ty)
-                        }
+                        (AttrOwner::Field(fa), AttrOwner::Field(fb)) => field_eq(db, fa, fb),
+                        (AttrOwner::Variant(va), AttrOwner::Variant(vb)) => variant_eq(db, va, vb),
                         _ => false,
                     }
             }
+            (Self::Field(a), Self::Field(b)) => field_eq(db, a, b),
             (Self::Code(a), Self::Code(b)) => a == b,
             _ => false,
         }
@@ -1643,6 +1737,7 @@ fn freeze_hole_value<'db>(
             MetaValue::Variant(_) => {
                 Err("cannot splice `Variant` handle directly into `quote`".into())
             }
+            MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`".into()),
         },
         SemConstValue::Type(ty) => {
             charge_type_tree(db, *ty, &mut state.remaining_types)?;
@@ -2083,10 +2178,19 @@ pub struct ResolvedDeriveProvider<'db> {
 
 /// Result of evaluating a `Derive` or `Generate` hook, pairing the frozen
 /// `Code<K>` output with the deduplicated ingot URLs reflected during evaluation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct EvaluatedHook {
     pub code: common::generation::FrozenCode,
     pub reflected_ingots: Vec<url::Url>,
+}
+
+/// Failure from provider evaluation, preserving explicit `core::meta::fail` reports.
+#[derive(Clone, Debug, derive_more::From)]
+pub enum HookEvalError<'db> {
+    /// A normal resolution, evaluation, or lowering message.
+    Message(String),
+    /// A provider-authored report with lazy source locations.
+    Reported(Arc<crate::analysis::diagnostics::UserReport<'db>>),
 }
 
 /// Hook protocols guarantee reflection. Every additional grant must come
@@ -2171,7 +2275,7 @@ fn finish_evaluated_hook<'db>(
     expected_kind: CodeKind,
     header_params: &[TyId<'db>],
     protocol_label: &str,
-) -> Result<EvaluatedHook, String> {
+) -> Result<EvaluatedHook, HookEvalError<'db>> {
     let mut reflected_ingots: Vec<url::Url> = report
         .evidence
         .reflected_ingots
@@ -2190,7 +2294,8 @@ fn finish_evaluated_hook<'db>(
                     return Err(format!(
                         "`{protocol_label}` returned `Code<{:?}>`, expected `Code<{expected_kind:?}>`",
                         code.kind()
-                    ));
+                    )
+                    .into());
                 }
                 let code = freeze_item_code(db, code, header_params)?;
                 Ok(EvaluatedHook {
@@ -2198,17 +2303,16 @@ fn finish_evaluated_hook<'db>(
                     reflected_ingots,
                 })
             }
-            _ => Err(format!(
-                "`{protocol_label}` did not evaluate to a `core::meta::Code` value"
-            )),
+            _ => Err(
+                format!("`{protocol_label}` did not evaluate to a `core::meta::Code` value").into(),
+            ),
         },
         crate::analysis::semantic::ctfe::EvalOutcome::Blocked(_) => {
-            Err(format!("`{protocol_label}` evaluation is blocked"))
+            Err(format!("`{protocol_label}` evaluation is blocked").into())
         }
-        crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => Err(format!(
-            "`{protocol_label}` evaluation failed: {}",
-            format_eval_failure(&failure)
-        )),
+        crate::analysis::semantic::ctfe::EvalOutcome::Failed(failure) => {
+            Err(hook_failure(failure, protocol_label))
+        }
     }
 }
 
@@ -2221,7 +2325,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
         db: &'db dyn HirAnalysisDb,
         hook_name: &str,
         expected_kind: CodeKind,
-    ) -> Result<EvaluatedHook, String> {
+    ) -> Result<EvaluatedHook, HookEvalError<'db>> {
         // Only evaluate hooks overridden by the provider impl; the default
         // methods on `core::derive::Derive` all return `empty<K>()`.
         let Some(hook_fn) = self
@@ -2270,13 +2374,18 @@ pub struct ResolvedModuleProvider<'db> {
 impl<'db> ResolvedModuleProvider<'db> {
     /// Evaluates `Generate::generate()` under `EvalProfile::Reflect` and
     /// freezes the resulting `Code<Item>` alongside its reflection evidence.
-    pub fn eval_generate(&self, db: &'db dyn HirAnalysisDb) -> Result<EvaluatedHook, String> {
+    pub fn eval_generate(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<EvaluatedHook, HookEvalError<'db>> {
         let Some(hook_fn) = self.provider_impl.methods(db).find(|f| {
             f.name(db)
                 .to_opt()
                 .is_some_and(|n| n.data(db) == "generate")
         }) else {
-            return Err("`Generate` provider is missing `fn generate()`".into());
+            return Err(HookEvalError::Message(
+                "`Generate` provider is missing `fn generate()`".into(),
+            ));
         };
         let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
         crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
@@ -2298,54 +2407,62 @@ impl<'db> ResolvedModuleProvider<'db> {
     }
 }
 
-fn format_ctfe_error(err: &crate::analysis::semantic::ctfe::CtfeError<'_>) -> String {
-    use crate::analysis::semantic::ctfe::CtfeError;
-    let mut current = err;
-    while let CtfeError::CalleeError { source, .. } = current {
-        current = source;
-    }
-    match current {
-        CtfeError::NotConstEvaluable { .. } => "expression is not const-evaluable".to_string(),
-        CtfeError::AssertionFailed {
-            message: Some(msg), ..
-        } => {
-            format!("assertion failed: {msg}")
-        }
-        CtfeError::AssertionFailed { message: None, .. } => "assertion failed".to_string(),
-        CtfeError::Aborted { .. } => "evaluation aborted".to_string(),
-        CtfeError::InvalidOperation { message, .. } => message.clone(),
-        CtfeError::InvalidBorrow { .. } => "invalid borrow during const evaluation".to_string(),
-        CtfeError::InvalidProviderUse { .. } => {
-            "invalid effect provider use during const evaluation".to_string()
-        }
-        CtfeError::NonConstCall { .. } => "cannot call non-const function".to_string(),
-        CtfeError::CapabilityDenied { required, .. } => {
-            format!("capability denied (requires `{required:?}`)")
-        }
-        CtfeError::InvalidBody { .. } => "invalid body for const evaluation".to_string(),
-        CtfeError::BodyCheckFailed { .. } => {
-            "body failed semantic checks before const evaluation".to_string()
-        }
-        CtfeError::DivisionByZero { .. } => "division by zero".to_string(),
-        CtfeError::ArithmeticOverflow { .. } => "arithmetic overflow".to_string(),
-        CtfeError::NegativeExponent { .. } => "negative exponent".to_string(),
-        CtfeError::OutOfBounds { .. } => "index out of bounds".to_string(),
-        CtfeError::VariantMismatch { .. } => "enum variant mismatch".to_string(),
-        CtfeError::UninitializedLocal { .. } => "read of uninitialized local".to_string(),
-        CtfeError::StepLimitExceeded { .. } => "const evaluation step limit exceeded".to_string(),
-        CtfeError::RecursionLimitExceeded { .. } => {
-            "const evaluation recursion limit exceeded".to_string()
-        }
-        CtfeError::RecursiveConst { .. } => "cyclic const evaluation".to_string(),
-        CtfeError::CalleeError { .. } => unreachable!(),
-    }
-}
-
-fn format_eval_failure(failure: &crate::analysis::semantic::ctfe::EvalFailure<'_>) -> String {
-    match failure {
-        crate::analysis::semantic::ctfe::EvalFailure::Ctfe(err) => format_ctfe_error(err),
-        crate::analysis::semantic::ctfe::EvalFailure::Invariant { message, .. } => message.clone(),
-    }
+fn hook_failure<'db>(
+    failure: crate::analysis::semantic::ctfe::EvalFailure<'db>,
+    protocol_label: &str,
+) -> HookEvalError<'db> {
+    use crate::analysis::semantic::ctfe::{CtfeError, EvalFailure};
+    let ordinary = |message: String| {
+        HookEvalError::Message(format!("`{protocol_label}` evaluation failed: {message}"))
+    };
+    let mut err = match failure {
+        EvalFailure::Invariant { message, .. } => return ordinary(message),
+        EvalFailure::Ctfe(err) => err,
+    };
+    let message = loop {
+        break match err {
+            CtfeError::CalleeError { source, .. } => {
+                err = *source;
+                continue;
+            }
+            CtfeError::UserFail { report, .. } => return HookEvalError::Reported(report),
+            CtfeError::NotConstEvaluable { .. } => "expression is not const-evaluable".to_string(),
+            CtfeError::AssertionFailed {
+                message: Some(msg), ..
+            } => {
+                format!("assertion failed: {msg}")
+            }
+            CtfeError::AssertionFailed { message: None, .. } => "assertion failed".to_string(),
+            CtfeError::Aborted { .. } => "evaluation aborted".to_string(),
+            CtfeError::InvalidOperation { message, .. } => message,
+            CtfeError::InvalidBorrow { .. } => "invalid borrow during const evaluation".to_string(),
+            CtfeError::InvalidProviderUse { .. } => {
+                "invalid effect provider use during const evaluation".to_string()
+            }
+            CtfeError::NonConstCall { .. } => "cannot call non-const function".to_string(),
+            CtfeError::CapabilityDenied { required, .. } => {
+                format!("capability denied (requires `{required:?}`)")
+            }
+            CtfeError::InvalidBody { .. } => "invalid body for const evaluation".to_string(),
+            CtfeError::BodyCheckFailed { .. } => {
+                "body failed semantic checks before const evaluation".to_string()
+            }
+            CtfeError::DivisionByZero { .. } => "division by zero".to_string(),
+            CtfeError::ArithmeticOverflow { .. } => "arithmetic overflow".to_string(),
+            CtfeError::NegativeExponent { .. } => "negative exponent".to_string(),
+            CtfeError::OutOfBounds { .. } => "index out of bounds".to_string(),
+            CtfeError::VariantMismatch { .. } => "enum variant mismatch".to_string(),
+            CtfeError::UninitializedLocal { .. } => "read of uninitialized local".to_string(),
+            CtfeError::StepLimitExceeded { .. } => {
+                "const evaluation step limit exceeded".to_string()
+            }
+            CtfeError::RecursionLimitExceeded { .. } => {
+                "const evaluation recursion limit exceeded".to_string()
+            }
+            CtfeError::RecursiveConst { .. } => "cyclic const evaluation".to_string(),
+        };
+    };
+    ordinary(message)
 }
 
 /// Resolves `core::derive::Derive` directly from the builtin `core` ingot.

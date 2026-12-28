@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use common::{InputDb, diagnostics::CompleteDiagnostic, file::File, stdlib::is_embedded_builtin};
 use fe_driver::DriverDataBase;
 use hir::{
-    analysis::{analysis_pass::GenerationDiag, diagnostics::DiagnosticVoucher},
+    analysis::diagnostics::DiagnosticVoucher,
     core::generation::{
         RequestEvalOutcome, eval_module_request, file_generation_requests,
         ingot_generation_diagnostics,
@@ -17,7 +17,7 @@ fn file_gen_diags(db: &DriverDataBase, file: File) -> Vec<CompleteDiagnostic> {
     };
     ingot_generation_diagnostics(db, ingot)
         .iter()
-        .map(|d| GenerationDiag(d.clone()).to_complete(db))
+        .map(|d| d.to_complete(db))
         .collect()
 }
 
@@ -38,7 +38,7 @@ fn ingot_gen_diags(db: &DriverDataBase, root_url: &Url) -> Vec<CompleteDiagnosti
             out.extend(
                 ingot_generation_diagnostics(db, ingot)
                     .iter()
-                    .map(|d| GenerationDiag(d.clone()).to_complete(db)),
+                    .map(|d| d.to_complete(db)),
             );
         }
     }
@@ -749,6 +749,768 @@ static_assert(h::take_dup(Dup { x: 10 }) == 15)
         !hir_diags.has_errors(&db),
         "unexpected HIR diags:\n{}",
         hir_diags.format_diags(&db)
+    );
+}
+
+fn check_reflection_request(source: &str, expected_error: Option<&str>) {
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///reflection.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_owned()));
+    let generation = file_gen_diags(&db, file);
+    let hir = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let diagnostics = db.format_complete_diagnostics(&generation);
+    if let Some(message) = expected_error {
+        assert_eq!(generation.len(), 1, "{source}\n{diagnostics}");
+        assert!(
+            generation[0].message.contains(message),
+            "{source}\n{diagnostics}"
+        );
+    } else {
+        assert!(generation.is_empty(), "{source}\n{diagnostics}");
+    }
+    // The module pass may also report the same generation error.
+    assert!(
+        hir.is_empty() || hir == generation,
+        "{source}\n{}",
+        db.format_complete_diagnostics(&hir)
+    );
+}
+
+#[test]
+fn suspended_projection_preserves_reflection_caller_visibility() {
+    let source = r#"
+use core::meta::*
+use core::reflect::*
+
+pub mod model {
+    pub enum Event {
+        Record { hidden: bool, pub shown: u256 },
+    }
+
+    pub const fn forward(_ value: mut u8) -> mut u8 { mut value }
+}
+
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let record = variant(model::Event, 0)
+        var value: u8 = 0
+        let counter = mut model::forward(mut value)
+        let count = variant_field_count(record)
+        let index = field_index(variant_field(record, 0))
+        counter += 1
+        core::assert(value == 1)
+        core::assert(count == 1)
+        core::assert(index == 1)
+        empty<Item>()
+    }
+}
+pub mod generated with (Probe)
+"#;
+    check_reflection_request(source, None);
+}
+
+#[test]
+fn generated_type_and_member_attribute_names_follow_declaration_order() {
+    let source = r#"
+use core::meta::*
+use core::reflect::*
+
+#[abi]
+/// Documentation is not a reflected normal attribute.
+#[type_alpha]
+/// This doc comment is excluded between retained attributes too.
+#[type_beta]
+pub struct Annotated { pub id: u256 }
+
+pub mod model {
+    pub struct Subject {
+        #[hidden_field]
+        hidden: u256,
+        /// The visible field keeps its written index after its predecessor is filtered out.
+        #[field_alpha]
+        pub shown: u256,
+    }
+
+    pub enum Event {
+        /// Doc comments do not enter the variant attribute index.
+        #[variant_alpha]
+        Record {
+            #[hidden_payload]
+            hidden: bool,
+            /// The field attribute uses the original record-field index.
+            #[payload_alpha]
+            pub shown: u256,
+        },
+        Open { pub value: u256 },
+        Pair(u256, bool),
+        End,
+    }
+
+    pub struct Tuple(pub u256)
+}
+
+pub struct AttrGen {}
+impl Generate for AttrGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        core::assert(type_attr_count(Annotated) == 2)
+        let type_first = attr_name(type_attr(Annotated, 0))
+        let type_second = attr_name(type_attr(Annotated, 1))
+
+        let subject_field = field(model::Subject, 0)
+        core::assert(field_attr_count(subject_field) == 1)
+        let field_name = attr_name(field_attr(subject_field, 0))
+
+        let event_variant = variant(model::Event, 0)
+        core::assert(variant_attr_count(event_variant) == 1)
+        let variant_name = attr_name(variant_attr(event_variant, 0))
+        core::assert(variant_field_count(event_variant) == 1)
+        let payload_field = variant_field(event_variant, 0)
+        core::assert(field_attr_count(payload_field) == 1)
+        let payload_name = attr_name(field_attr(payload_field, 0))
+
+        core::assert(field_index(subject_field) == 1)
+        core::assert(field_index(payload_field) == 1)
+        core::assert(type_eq(field_ty(payload_field), u256))
+        core::assert(describe(model::Event).variants[0].field_count == 1)
+        let public_record = variant(model::Event, 1)
+        let _ = construct_variant(public_record, init(quote { 7 }))
+        let _ = with_variant_pat<Expr>(
+            public_record, BindMode::Ref, |_p: Code<Pat>, _s: PatScope| { quote { 0 } },
+        )
+        let pair = variant(model::Event, 2)
+        core::assert(variant_field_count(pair) == 2)
+        core::assert(field_attr_count(variant_field(pair, 1)) == 0)
+        core::assert(variant_field_count(variant(model::Event, 3)) == 0)
+        let tuple_field = field(model::Tuple, 0)
+        let tuple_attr_count = field_attr_count(tuple_field)
+        core::assert(tuple_attr_count == 0)
+        quote {
+            pub const ${type_first}: bool = true
+            pub const ${type_second}: bool = false
+            pub const ${field_name}: bool = true
+            pub const ${variant_name}: bool = true
+            pub const ${payload_name}: bool = true
+        }
+    }
+}
+
+pub mod generated with (AttrGen)
+static_assert(generated::type_alpha && !generated::type_beta)
+static_assert(generated::field_alpha)
+static_assert(generated::variant_alpha)
+static_assert(generated::payload_alpha)
+"#;
+    check_reflection_request(source, None);
+}
+
+#[test]
+fn generated_record_variant_visibility_and_attribute_bounds() {
+    let hidden = "cannot construct or destructure an enum variant with inaccessible fields";
+    let bounds = "index out of bounds";
+    for (operation, error) in [
+        ("construct_variant(v, init(quote { 7 }))", hidden),
+        (
+            "with_variant_pat<Expr>(v, BindMode::Ref, |_p: Code<Pat>, _s: PatScope| { quote { 0 } })",
+            hidden,
+        ),
+        ("type_attr(model::Event, 1)", bounds),
+        ("variant_attr(v, 1)", bounds),
+        ("field_attr(variant_field(v, 0), 1)", bounds),
+        ("variant_field(v, 1)", bounds),
+    ] {
+        let source = format!(
+            r#"
+use core::meta::*
+use core::reflect::*
+
+pub mod model {{
+    #[event_marker]
+    pub enum Event {{
+        #[record_marker]
+        Record {{
+            hidden: bool,
+            #[payload]
+            pub visible: u256,
+        }},
+    }}
+}}
+
+pub struct Probe {{}}
+impl Generate for Probe {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let v = variant(model::Event, 0)
+        let _ = {operation}
+        empty<Item>()
+    }}
+}}
+pub mod generated with (Probe)
+"#
+        );
+        check_reflection_request(&source, Some(error));
+    }
+}
+
+#[test]
+fn generated_variant_marker_reflection_matches_compose_request() {
+    let source = r#"
+use core::meta::*
+use core::reflect::*
+
+pub enum Request {
+    #[unrelated]
+    #[compose]
+    Bare,
+    #[compose = true]
+    Valued,
+    #[compose(1)]
+    WithArgs,
+    #[unrelated]
+    Unrelated,
+}
+
+#[kind_none]
+#[kind_ident = fast]
+#[kind_int = 7]
+#[kind_bool = true]
+#[kind_str = "x"]
+#[kind_expr = 1 + 2]
+#[kind_path = marker::value]
+pub struct ValueKinds {}
+
+pub struct FieldMarkers {
+    #[field_alpha]
+    pub id: u256,
+}
+
+fn has_compose(_ v: Variant) -> bool uses (Reflect) {
+    let compose_id = ident_of([99, 111, 109, 112, 111, 115, 101])
+    let count = variant_attr_count(v)
+    var i: usize = 0
+    while i < count {
+        let a = variant_attr(v, i)
+        if ident_eq(attr_name(a), compose_id) {
+            return attr_arg_count(a) == 0 && attr_value_kind(a) == AttrValueKind::None
+        }
+        i += 1
+    }
+    false
+}
+
+pub struct MarkerProbe {}
+impl Generate for MarkerProbe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let bare = has_compose(variant(Request, 0))
+        let valued = has_compose(variant(Request, 1))
+        let with_args = has_compose(variant(Request, 2))
+        let unrelated = has_compose(variant(Request, 3))
+
+        let compose_id = ident_of([99, 111, 109, 112, 111, 115, 101])
+        let unrelated_id = ident_of([117, 110, 114, 101, 108, 97, 116, 101, 100])
+        let bare_attr = variant_attr(variant(Request, 0), 1)
+        let value_attr = variant_attr(variant(Request, 1), 0)
+        let args_attr = variant_attr(variant(Request, 2), 0)
+        let compose_name = attr_name(bare_attr)
+        core::assert(attr_arg_count(bare_attr) == 0)
+        core::assert(attr_value_kind(bare_attr) == AttrValueKind::None)
+        core::assert(attr_arg_count(value_attr) == 0)
+        core::assert(attr_value_kind(value_attr) == AttrValueKind::Bool)
+        core::assert(attr_arg_count(args_attr) == 1)
+        core::assert(attr_value_kind(args_attr) == AttrValueKind::None)
+        core::assert(type_attr_count(ValueKinds) == 7)
+        core::assert(attr_value_kind(type_attr(ValueKinds, 0)) == AttrValueKind::None)
+        core::assert(attr_value_kind(type_attr(ValueKinds, 1)) == AttrValueKind::Ident)
+        core::assert(attr_value_kind(type_attr(ValueKinds, 2)) == AttrValueKind::Int)
+        core::assert(attr_value_kind(type_attr(ValueKinds, 3)) == AttrValueKind::Bool)
+        core::assert(attr_value_kind(type_attr(ValueKinds, 4)) == AttrValueKind::Str)
+        core::assert(attr_value_kind(type_attr(ValueKinds, 5)) == AttrValueKind::Opaque)
+        core::assert(attr_value_kind(type_attr(ValueKinds, 6)) == AttrValueKind::Opaque)
+        core::assert(ident_eq(compose_name, compose_id))
+        core::assert(compose_name == compose_id)
+        core::assert(!ident_eq(compose_name, unrelated_id))
+        core::assert(!(compose_name == unrelated_id))
+
+        let f = field(FieldMarkers, 0)
+        core::assert(field_attr_count(f) == 1)
+        core::assert(ident_eq(
+            attr_name(field_attr(f, 0)),
+            ident_of([102, 105, 101, 108, 100, 95, 97, 108, 112, 104, 97]),
+        ))
+        quote {
+            pub const BARE: bool = ${bare}
+            pub const VALUED: bool = ${valued}
+            pub const WITH_ARGS: bool = ${with_args}
+            pub const UNRELATED: bool = ${unrelated}
+        }
+    }
+}
+pub mod generated with (MarkerProbe)
+
+static_assert(generated::BARE)
+static_assert(!generated::VALUED)
+static_assert(!generated::WITH_ARGS)
+static_assert(!generated::UNRELATED)
+"#;
+    check_reflection_request(source, None);
+}
+
+fn check_report(
+    db: &DriverDataBase,
+    diagnostics: &[CompleteDiagnostic],
+    expected: &[(File, &str, &str)],
+) {
+    let [diag] = diagnostics else {
+        panic!(
+            "expected one diagnostic:\n{}",
+            db.format_complete_diagnostics(diagnostics)
+        );
+    };
+    assert_eq!(
+        diag.message,
+        "bad",
+        "{}",
+        db.format_complete_diagnostics(diagnostics)
+    );
+    assert_eq!(diag.sub_diagnostics.len(), expected.len(), "{diag:?}");
+    for (i, (label, &(file, message, text))) in
+        diag.sub_diagnostics.iter().zip(expected).enumerate()
+    {
+        let span = label.span.as_ref().expect("located label");
+        assert_eq!(span.file, file);
+        assert_eq!(label.is_primary(), i == 0);
+        assert_eq!(label.message, message);
+        let source = file.text(db);
+        let start = source.find(text).expect("expected source fragment");
+        assert_eq!(
+            std::ops::Range::<usize>::from(span.range),
+            start..start + text.len(),
+            "{diag:?}\n{source}"
+        );
+    }
+}
+
+#[test]
+fn generated_marker_failure_tracks_edits_and_recovery() {
+    fn check(db: &mut DriverDataBase, source: &str, valid: bool) {
+        let url = Url::parse("file:///marker.fe").unwrap();
+        let file = db.workspace().update(db, url, source.to_owned());
+        let diagnostics = file_gen_diags(db, file);
+        let ingot = file.containing_ingot(db).unwrap();
+        assert_eq!(
+            hir::core::generation::ingot_generation_gate(db, ingot),
+            valid
+        );
+        if valid {
+            assert!(diagnostics.is_empty());
+            let hir = db.run_on_top_mod(db.top_mod(file));
+            assert!(!hir.has_errors(db), "{}", hir.format_diags(db));
+        } else {
+            check_report(
+                db,
+                &diagnostics,
+                &[
+                    (file, "bad", "Child"),
+                    (
+                        file,
+                        "reported here",
+                        "fail(DiagSite::Variant(v), [98, 97, 100])",
+                    ),
+                    (
+                        file,
+                        "while expanding this generated module request",
+                        "pub mod generated with (Probe)",
+                    ),
+                ],
+            );
+        }
+    }
+
+    let source = r#"
+use core::meta::*
+use core::reflect::*
+pub enum Request {
+    #[compose(1)]
+    Child,
+    // pad
+}
+fn check_marker(_ v: Variant) uses (Reflect) {
+    let a = variant_attr(v, 0)
+    if ident_eq(attr_name(a), ident_of([99, 111, 109, 112, 111, 115, 101])) {
+        if attr_arg_count(a) != 0 || attr_value_kind(a) != AttrValueKind::None {
+            fail(DiagSite::Variant(v), [98, 97, 100])
+        }
+    }
+}
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        check_marker(variant(Request, 0))
+        quote { pub const OK: bool = true }
+    }
+}
+pub mod generated with (Probe)
+static_assert(generated::OK)
+"#;
+    let mut warm = DriverDataBase::default();
+    check(&mut warm, source, false);
+    // Move only the variant. The call and request keep their byte ranges.
+    let moved = source.replace("    Child,\n    // pad", "    // pad\n    Child,");
+    assert_ne!(source.find("Child"), moved.find("Child"));
+    assert_eq!(source.len(), moved.len());
+    for (source, valid) in [
+        (moved.clone(), false),
+        (moved.replace("compose(1)", "compose"), true),
+        (moved.replace("compose(1)", "compose = true"), false),
+    ] {
+        check(&mut warm, &source, valid);
+        check(&mut DriverDataBase::default(), &source, valid);
+    }
+}
+
+#[test]
+fn derive_failure_selects_original_declarations() {
+    for (declaration, target, site, primary) in [
+        (
+            "#[abi]\n/// Doc\n#[forbidden]\npub struct Bad { pub x: u256 }",
+            "Bad",
+            "Attr(type_attr(subject, 0))",
+            "#[forbidden]",
+        ),
+        (
+            "#[abi]\npub struct Bad { pub x: u256 }",
+            "Bad",
+            "Type(subject)",
+            "Bad",
+        ),
+        (
+            "#[event]\npub struct Bad {\n    #[indexed]\n    #[forbidden]\n    pub x: u256,\n}",
+            "Bad",
+            "Attr(field_attr(field(subject, 0), 0))",
+            "#[forbidden]",
+        ),
+        (
+            "msg M {\n    #[selector = 1]\n    #[forbidden]\n    Read { x: u256 } -> u256,\n}",
+            "M::Read",
+            "Attr(type_attr(subject, 0))",
+            "#[forbidden]",
+        ),
+        (
+            "msg M {\n    #[selector = 1]\n    Read {\n        #[forbidden]\n        x: u256,\n    } -> u256,\n}",
+            "M::Read",
+            "Attr(field_attr(field(subject, 0), 0))",
+            "#[forbidden]",
+        ),
+        (
+            "msg M {\n    #[selector = 1]\n    Read { x: u256 } -> u256,\n}",
+            "M::Read",
+            "Field(field(subject, 0))",
+            "x: u256",
+        ),
+        (
+            "pub enum Bad {\n    #[forbidden]\n    V,\n}",
+            "Bad",
+            "Attr(variant_attr(variant(subject, 0), 0))",
+            "#[forbidden]",
+        ),
+        (
+            "pub enum Bad { V(u256), }",
+            "Bad",
+            "Field(variant_field(variant(subject, 0), 0))",
+            "u256",
+        ),
+    ] {
+        let call = format!("fail(DiagSite::{site}, [98, 97, 100])");
+        let request = format!("impl Check for {target} with (Reject)");
+        let source = format!(
+            r#"
+use core::derive::Derive
+use core::meta::*
+use core::reflect::*
+{declaration}
+pub trait Check {{}}
+pub struct Reject {{}}
+impl Derive<trait Check> for Reject {{
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {{
+        {call}
+    }}
+}}
+{request}
+"#
+        );
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///derive_failure.fe").unwrap();
+        let file = db.workspace().update(&mut db, url, source);
+        check_report(
+            &db,
+            &db.run_on_top_mod(db.top_mod(file)).finalize(&db),
+            &[
+                (file, "bad", primary),
+                (file, "reported here", &call),
+                (file, "while expanding this derive request", &request),
+            ],
+        );
+    }
+}
+
+#[test]
+fn generated_attribute_failure_labels_the_generation_request() {
+    let message = r#"
+        let variants: Code<MsgVariants> = quote msg_variants {
+            #[selector = 1]
+            #[marker]
+            First {}
+        }
+        quote {
+            pub msg Requests {
+                ${..variants},
+                #[selector = 2]
+                #[other]
+                Second {}
+            }
+        }"#;
+    let record =
+        |attr| format!("quote {{ #[{attr}]\n#[marker]\npub struct First {{ pub amount: u256 }} }}");
+    for (body, target) in [
+        (message.to_owned(), "Requests::First"),
+        (record("abi"), "First"),
+        (record("event"), "First"),
+        (record("error"), "First"),
+    ] {
+        let request = "pub mod generated with (Api)";
+        let call =
+            format!("fail(DiagSite::Attr(type_attr(generated::{target}, 0)), [98, 97, 100])");
+        let source = format!(
+            r#"
+use core::meta::*
+use core::reflect::*
+pub struct Api {{}}
+impl Generate for Api {{
+    fn generate() -> Code<Item> uses (Reflect) {{ {body} }}
+}}
+{request}
+const BAD: u256 uses (Reflect) = {call}
+"#
+        );
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///generated_attribute.fe").unwrap();
+        let file = db.workspace().update(&mut db, url, source);
+        let diagnostics = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+        check_report(
+            &db,
+            &diagnostics,
+            &[(file, "bad", request), (file, "reported here", &call)],
+        );
+    }
+}
+
+#[test]
+fn constant_failure_labels_the_field_and_authored_call() {
+    let source = r#"
+use core::meta::{fail, DiagSite}
+use core::reflect::{Reflect, field}
+pub struct Bad { pub value: u256 }
+const BAD: u256 uses (Reflect) = fail(DiagSite::Field(field(Bad, 0)), [98, 97, 100])
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///constant_failure.fe").unwrap();
+    let file = db.workspace().update(&mut db, url, source.to_owned());
+    let diagnostics = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    check_report(
+        &db,
+        &diagnostics,
+        &[
+            (file, "bad", "pub value: u256"),
+            (
+                file,
+                "reported here",
+                "fail(DiagSite::Field(field(Bad, 0)), [98, 97, 100])",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn reflected_array_length_keeps_the_original_failure() {
+    for query in ["field_type(Container, 0)", "size_of(Container)"] {
+        let source = r#"
+use core::meta::{Code, Generate, Item, fail, DiagSite}
+use core::reflect::{Reflect, field, field_type, size_of}
+pub struct Bad { pub value: u256 }
+const BAD: usize uses (Reflect) = fail(DiagSite::Field(field(Bad, 0)), [98, 97, 100])
+pub struct Container { pub data: [u8; BAD] }
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = QUERY
+        core::meta::empty<Item>()
+    }
+}
+pub mod generated with (Probe)
+"#
+        .replace("QUERY", query);
+        let mut db = DriverDataBase::default();
+        let url = Url::parse("file:///array_failure.fe").unwrap();
+        let file = db.workspace().update(&mut db, url, source);
+        check_report(
+            &db,
+            &file_gen_diags(&db, file),
+            &[
+                (file, "bad", "pub value: u256"),
+                (
+                    file,
+                    "reported here",
+                    "fail(DiagSite::Field(field(Bad, 0)), [98, 97, 100])",
+                ),
+                (
+                    file,
+                    "while expanding this generated module request",
+                    "pub mod generated with (Probe)",
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn generated_failure_falls_back_to_the_call_for_a_structural_tuple() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let request = "pub mod generated with (Reject)";
+    std::fs::write(
+        root.join("src/lib.fe"),
+        format!("use ingot::provider::Reject\n{request}\n"),
+    )
+    .unwrap();
+    let url = Url::from_directory_path(root).unwrap();
+    for site in ["Call", "Field(field((u256, bool), 0))"] {
+        let call = format!("fail(DiagSite::{site}, [98, 97, 100])");
+        let source = format!(
+            r#"
+use core::meta::*
+use core::reflect::*
+pub struct Reject {{}}
+impl Generate for Reject {{
+    fn generate() -> Code<Item> uses (Reflect) {{ {call} }}
+}}
+"#
+        );
+        std::fs::write(root.join("src/provider.fe"), source).unwrap();
+        let mut db = DriverDataBase::default();
+        assert!(!fe_driver::init_ingot(&mut db, &url));
+        let file = |name: &str| db.workspace().get(&db, &url.join(name).unwrap()).unwrap();
+        let lib = file("src/lib.fe");
+        let provider = file("src/provider.fe");
+        // The request owns the diagnostic even when the primary label is in another module.
+        let diagnostics = db.run_on_top_mod(db.top_mod(lib)).finalize(&db);
+        check_report(
+            &db,
+            &diagnostics,
+            &[
+                (provider, "bad", &call),
+                (
+                    lib,
+                    "while expanding this generated module request",
+                    request,
+                ),
+            ],
+        );
+        assert!(!db.run_on_top_mod(db.top_mod(provider)).has_errors(&db));
+    }
+}
+
+#[test]
+fn generation_keeps_one_report_per_failed_request_in_source_order() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::*
+use core::reflect::Reflect
+pub trait Check {}
+pub struct Subject {}
+pub struct Reject {}
+impl Derive<trait Check> for Reject {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        fail(DiagSite::Type(subject), [98, 97, 100])
+    }
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, [120])
+    }
+}
+impl Generate for Reject {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Type(u256), [98, 97, 100])
+    }
+}
+pub struct Good {}
+impl Generate for Good {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const OK: bool = true }
+    }
+}
+impl Check for Subject with (Reject)
+pub mod valid with (Good)
+pub mod generated with (Reject)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///mixed_requests.fe").unwrap();
+    let file = db.workspace().update(&mut db, url, source.to_owned());
+    let ingot = file.containing_ingot(&db).unwrap();
+    let slots = file_generation_requests(&db, file);
+    assert_eq!(slots.len(), 3);
+    assert!(eval_module_request(&db, ingot, slots[1]).is_ok());
+    assert!(eval_module_request(&db, ingot, slots[2]).is_err());
+    let diagnostics = file_gen_diags(&db, file);
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    // A failing requires hook takes precedence over a failing interface hook.
+    check_report(
+        &db,
+        &diagnostics[..1],
+        &[
+            (file, "bad", "Subject"),
+            (
+                file,
+                "reported here",
+                "fail(DiagSite::Type(subject), [98, 97, 100])",
+            ),
+            (
+                file,
+                "while expanding this derive request",
+                "impl Check for Subject with (Reject)",
+            ),
+        ],
+    );
+    // A primitive has no declaration. The request supplies the primary label.
+    check_report(
+        &db,
+        &diagnostics[1..],
+        &[
+            (file, "bad", "pub mod generated with (Reject)"),
+            (
+                file,
+                "reported here",
+                "fail(DiagSite::Type(u256), [98, 97, 100])",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn generated_failure_rejects_invalid_message_bytes() {
+    check_reflection_request(
+        r#"
+use core::meta::*
+pub struct Reject {}
+impl Generate for Reject {
+    fn generate() -> Code<Item> uses (Reflect) { fail(DiagSite::Call, [255]) }
+}
+pub mod generated with (Reject)
+"#,
+        Some("`fail` message bytes are not valid UTF-8"),
     );
 }
 

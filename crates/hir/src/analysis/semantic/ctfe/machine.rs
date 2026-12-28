@@ -39,9 +39,9 @@ use crate::{
             },
             const_ty::{ConstTyData, ConstTyId, ty_is_fully_ground},
             corelib::{
-                AbortIntrinsic, AssetIntrinsic, CtfeExternIntrinsic, MetaExternIntrinsic,
-                NumericExternIntrinsic, OverflowArithmetic, ReflectIntrinsic, concrete_usize,
-                ctfe_extern_intrinsic_kind,
+                AbortIntrinsic, AssetIntrinsic, AttrTarget, CtfeExternIntrinsic,
+                MetaExternIntrinsic, NumericExternIntrinsic, OverflowArithmetic, ReflectIntrinsic,
+                concrete_usize, ctfe_extern_intrinsic_kind,
             },
             evidence::EvidenceList,
             normalize::normalize_ty,
@@ -55,7 +55,7 @@ use crate::{
             ty_error::first_invalid_ty_cause,
         },
     },
-    core::semantic::storage_slot_span,
+    core::{meta::ReflectedDeclaration, semantic::storage_slot_span},
     hir_def::{ArithBinOp, CompBinOp},
     projection::{IndexSource, Projection},
 };
@@ -67,6 +67,18 @@ use super::{
     request::VerifiedConstValueId,
     service::force_const_term_value_with_steps,
 };
+
+#[salsa::tracked(returns(ref))]
+fn normal_attr_indices<'db>(
+    db: &'db dyn HirAnalysisDb,
+    list: crate::hir_def::AttrListId<'db>,
+) -> Vec<usize> {
+    list.data(db)
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, attr)| matches!(attr, crate::hir_def::Attr::Normal(_)).then_some(idx))
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct CtfeConfig {
@@ -88,6 +100,13 @@ impl Default for CtfeConfig {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReflectedFieldSource<'db> {
+    Declared(crate::core::semantic::FieldView<'db>),
+    StructuralTuple,
+    VariantTuple(crate::core::semantic::VariantView<'db>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum CtfeError<'db> {
     NotConstEvaluable {
@@ -105,6 +124,11 @@ pub enum CtfeError<'db> {
     InvalidOperation {
         origin: SemOrigin<'db>,
         message: String,
+    },
+    /// Located compile-time provider diagnostic emitted via `core::meta::fail`.
+    UserFail {
+        origin: SemOrigin<'db>,
+        report: std::sync::Arc<crate::analysis::diagnostics::UserReport<'db>>,
     },
     InvalidBorrow {
         origin: SemOrigin<'db>,
@@ -173,6 +197,7 @@ impl<'db> CtfeError<'db> {
         cause: InvalidCause<'db>,
     ) -> Self {
         match cause {
+            InvalidCause::ConstEvalUserFail { report, .. } => Self::UserFail { origin, report },
             InvalidCause::ConstEvalAssertionFailed { message, .. } => Self::AssertionFailed {
                 origin,
                 message: message.clone(),
@@ -671,6 +696,8 @@ struct CtfeFrame<'db, 'body> {
     locals: Vec<CtfeSlot<'db>>,
     current: usize,
     statement: usize,
+    /// Origin in the caller's body. An isolated expression has no caller.
+    call_origin: Option<SemOrigin<'db>>,
     /// A projection frame that yielded and waits for its caller to end the
     /// session; `current` is the slide's first block.
     suspended: bool,
@@ -688,6 +715,7 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
             locals,
             current: 0,
             statement: 0,
+            call_origin: None,
             suspended: false,
             finished: false,
             sessions: FxHashMap::default(),
@@ -1483,15 +1511,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     ) => {
                         return Err(CtfeError::RecursiveConst { origin }.into());
                     }
-                    Some(crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
-                        message,
-                        ..
-                    }) => {
-                        return Err(CtfeError::AssertionFailed {
-                            origin,
-                            message: message.clone(),
-                        }
-                        .into());
+                    Some(
+                        cause @ (InvalidCause::ConstEvalAssertionFailed { .. }
+                        | InvalidCause::ConstEvalUserFail { .. }),
+                    ) => {
+                        return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
                     }
                     _ => {
                         return Err(CtfeError::InvalidBody { origin }.into());
@@ -1889,7 +1913,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             locals[local.index()] = CtfeSlot::Init(value);
         }
         let frame_idx = self.frames.len();
-        self.frames.push(CtfeFrame::new(body, locals));
+        self.frames.push(CtfeFrame {
+            call_origin: Some(origin),
+            ..CtfeFrame::new(body, locals)
+        });
         let mut result = self.run_frame(frame_idx).and_then(|value| {
             // A projection's frame outlives the call: its caller's `end`
             // runs the slide, and the yield may name the frame's locals.
@@ -1973,16 +2000,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             },
                         ) => return Err(CtfeError::RecursiveConst { origin }.into()),
                         Some(
-                            crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
-                                message,
-                                ..
-                            },
+                            cause @ (InvalidCause::ConstEvalAssertionFailed { .. }
+                            | InvalidCause::ConstEvalUserFail { .. }),
                         ) => {
-                            return Err(CtfeError::AssertionFailed {
-                                origin,
-                                message: message.clone(),
-                            }
-                            .into());
+                            return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
                         }
                         _ => return Err(CtfeError::InvalidBody { origin }.into()),
                     }
@@ -3700,6 +3721,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     | InvalidCause::AliasCycle(_)
                     | InvalidCause::TypeLoweringCycle,
                 ) => CtfeError::RecursiveConst { origin },
+                RuntimeSizeError::InvalidType(cause @ InvalidCause::ConstEvalUserFail { .. }) => {
+                    CtfeError::from_invalid_type(self.db, origin, cause)
+                }
                 RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
                     origin,
                     message: cause.pretty_print(self.db),
@@ -3948,11 +3972,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let variant = self.expect_variant_handle(var_arg, origin)?;
-                let enum_ = self.require_enum_ty(variant.enum_ty, origin)?;
-                let Some(name) = enum_
-                    .variants(self.db)
-                    .nth(variant.index)
-                    .and_then(|v| v.name(self.db))
+                let Some(name) = self
+                    .variant_view(&variant, origin)?
+                    .name(self.db)
                     .map(|n| n.data(self.db).to_string())
                 else {
                     return Err(CtfeError::OutOfBounds { origin }.into());
@@ -3971,10 +3993,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let variant = self.expect_variant_handle(var_arg, origin)?;
-                let enum_ = self.require_enum_ty(variant.enum_ty, origin)?;
-                let Some(view) = enum_.variants(self.db).nth(variant.index) else {
-                    return Err(CtfeError::OutOfBounds { origin }.into());
-                };
+                let view = self.variant_view(&variant, origin)?;
                 let matched = matches!(
                     (kind, view.kind(self.db)),
                     (
@@ -3995,11 +4014,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let variant = self.expect_variant_handle(var_arg, origin)?;
-                let fields = self.variant_field_handles(&variant, origin)?;
+                let view = self.variant_view(&variant, origin)?;
+                let caller_scope = self.reflection_caller_scope(instance);
+                let (_, visible) = self.variant_field_indices(variant.enum_ty, view, caller_scope);
                 Ok(CtfeConstValue::int(
                     self.db,
                     result_ty,
-                    BigInt::from(fields.len()),
+                    BigInt::from(visible.count()),
                 ))
             }
             ReflectIntrinsic::VariantField => {
@@ -4008,13 +4029,93 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let variant = self.expect_variant_handle(var_arg, origin)?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
-                let fields = self.variant_field_handles(&variant, origin)?;
-                let Some(handle) = fields.into_iter().nth(index) else {
+                let view = self.variant_view(&variant, origin)?;
+                let caller_scope = self.reflection_caller_scope(instance);
+                let (_, mut visible) =
+                    self.variant_field_indices(variant.enum_ty, view, caller_scope);
+                let Some(written_index) = visible.nth(index) else {
                     return Err(CtfeError::OutOfBounds { origin }.into());
                 };
+                let handle = self.variant_field_handle_at(&variant, view, written_index, origin)?;
                 Ok(CtfeConstValue::meta(
                     result_ty,
                     crate::core::meta::MetaValue::Field(handle),
+                ))
+            }
+            ReflectIntrinsic::AttrCount(target) => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let owner = self.reflect_attr_owner(target, arg, instance, origin)?;
+                let attrs = self.normal_attrs_for_owner(&owner, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(attrs.len()),
+                ))
+            }
+            ReflectIntrinsic::Attr(target) => {
+                let [arg, index_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let owner = self.reflect_attr_owner(target, arg, instance, origin)?;
+                let index = self.expect_usize_const(index_arg, origin)?;
+                let attrs = self.normal_attrs_for_owner(&owner, origin)?;
+                if index >= attrs.len() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    crate::core::meta::MetaValue::Attr(crate::core::meta::AttrHandle {
+                        owner,
+                        index,
+                    }),
+                ))
+            }
+            ReflectIntrinsic::AttrName => {
+                let [attr_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let attr = self.normal_attr_operand(attr_arg, origin)?;
+                let Some(ident) = attr
+                    .path
+                    .to_opt()
+                    .and_then(|path| path.ident(self.db).to_opt())
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "attribute has no valid identifier name".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    crate::core::meta::MetaValue::Ident(crate::core::meta::IdentHandle {
+                        text: ident.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::AttrValueKind => {
+                let [attr_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let attr = self.normal_attr_operand(attr_arg, origin)?;
+                let tag = Self::classify_attr_value(attr.has_value, attr.value.as_ref());
+                Ok(CtfeConstValue::enum_(
+                    result_ty,
+                    VariantIndex(tag),
+                    Vec::new(),
+                ))
+            }
+            ReflectIntrinsic::AttrArgCount => {
+                let [attr_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let attr = self.normal_attr_operand(attr_arg, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(attr.args.len()),
                 ))
             }
         }
@@ -4512,6 +4613,37 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }),
                 ))
             }
+            MetaExternIntrinsic::IdentEq => {
+                let [lhs_arg, rhs_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let lhs = self.expect_ident_handle(lhs_arg, origin)?;
+                let rhs = self.expect_ident_handle(rhs_arg, origin)?;
+                Ok(CtfeConstValue::bool(lhs.text == rhs.text))
+            }
+            MetaExternIntrinsic::Fail => {
+                let [site_arg, message_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let bytes = self.expect_byte_array_const(message_arg, origin)?;
+                let message = std::str::from_utf8(&bytes)
+                    .map_err(|_| CtfeError::InvalidOperation {
+                        origin,
+                        message: "`fail` message bytes are not valid UTF-8".into(),
+                    })?
+                    .to_string();
+                let call_site = self.resolve_user_call_site(origin);
+                let site = self.resolve_diag_site(site_arg, call_site.clone(), origin)?;
+                Err(CtfeError::UserFail {
+                    origin,
+                    report: std::sync::Arc::new(crate::analysis::diagnostics::UserReport {
+                        message,
+                        site,
+                        call_site,
+                    }),
+                }
+                .into())
+            }
             MetaExternIntrinsic::StringLiteral => {
                 let [bytes, start, end] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
@@ -4693,7 +4825,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 };
-                let expected_len = self.variant_field_handles(&variant, origin)?.len();
+                let caller_scope = self.reflection_caller_scope(instance);
+                let expected_len =
+                    self.require_all_variant_fields_visible(&variant, caller_scope, origin)?;
                 if inits.len() != expected_len {
                     return Err(CtfeError::InvalidOperation {
                         origin,
@@ -4882,6 +5016,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let variant = self.expect_variant_handle(var_arg, origin)?;
+                let caller_scope = self.reflection_caller_scope(instance);
+                self.require_all_variant_fields_visible(&variant, caller_scope, origin)?;
                 let bind_mode = self.expect_bind_mode(mode_arg, origin)?;
                 let id = self.next_scope_id;
                 self.next_scope_id = self.next_scope_id.saturating_add(1);
@@ -5014,6 +5150,295 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn reflect_attr_owner(
+        &mut self,
+        target: AttrTarget,
+        arg: &CtfeConstValue<'db>,
+        instance: SemanticInstance<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, crate::core::meta::AttrOwner<'db>> {
+        use crate::core::meta::AttrOwner;
+
+        Ok(match target {
+            AttrTarget::Type => {
+                let ty = self.expect_type_const(arg, origin)?;
+                AttrOwner::Type(self.require_reflection_type(
+                    ReflectionRequirement::Shape,
+                    instance,
+                    ty,
+                    origin,
+                )?)
+            }
+            AttrTarget::Field => AttrOwner::Field(self.expect_field_handle(arg, origin)?),
+            AttrTarget::Variant => AttrOwner::Variant(self.expect_variant_handle(arg, origin)?),
+        })
+    }
+
+    fn expect_attr_handle(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::AttrHandle<'db>, CtfeError<'db>> {
+        match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::Attr(handle),
+                ..
+            } => Ok(handle.clone()),
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    fn attr_declaration(
+        &self,
+        owner: &crate::core::meta::AttrOwner<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<Option<ReflectedDeclaration<'db>>, CtfeError<'db>> {
+        use crate::core::meta::AttrOwner;
+        Ok(match owner {
+            AttrOwner::Type(ty) => ReflectedDeclaration::for_type(self.db, *ty),
+            AttrOwner::Field(field) => match self.reflected_field_source(field, origin)? {
+                Some(ReflectedFieldSource::Declared(view)) => {
+                    Some(ReflectedDeclaration::Field(view))
+                }
+                _ => None,
+            },
+            AttrOwner::Variant(variant) => Some(ReflectedDeclaration::Variant(
+                self.variant_view(variant, origin)?,
+            )),
+        })
+    }
+
+    fn normal_attrs_for_owner(
+        &self,
+        owner: &crate::core::meta::AttrOwner<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<&'db [usize], CtfeError<'db>> {
+        Ok(self
+            .attr_declaration(owner, origin)?
+            .map_or(&[][..], |decl| {
+                normal_attr_indices(self.db, decl.attrs(self.db)).as_slice()
+            }))
+    }
+
+    fn resolve_normal_attr(
+        &self,
+        handle: &crate::core::meta::AttrHandle<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<
+        (
+            &'db crate::hir_def::NormalAttr<'db>,
+            ReflectedDeclaration<'db>,
+        ),
+        CtfeError<'db>,
+    > {
+        let decl = self
+            .attr_declaration(&handle.owner, origin)?
+            .ok_or(CtfeError::OutOfBounds { origin })?;
+        let list = decl.attrs(self.db);
+        let &index = normal_attr_indices(self.db, list)
+            .get(handle.index)
+            .ok_or(CtfeError::OutOfBounds { origin })?;
+        let crate::hir_def::Attr::Normal(attr) = &list.data(self.db)[index] else {
+            unreachable!("normal attribute index")
+        };
+        Ok((attr, decl))
+    }
+
+    fn reflected_field_source(
+        &self,
+        field: &crate::core::meta::FieldHandle<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<Option<ReflectedFieldSource<'db>>, CtfeError<'db>> {
+        use crate::analysis::ty::adt_def::AdtRef;
+        use crate::core::meta::FieldOwner;
+        use crate::hir_def::{FieldParent, VariantKind};
+
+        match &field.owner {
+            FieldOwner::Struct(ty) => {
+                let ty = ty.as_view(self.db).unwrap_or(*ty);
+                let parent = match ty.adt_ref(self.db) {
+                    Some(AdtRef::Struct(struct_)) => FieldParent::Struct(struct_),
+                    _ => return Ok(None),
+                };
+                Ok(parent
+                    .fields(self.db)
+                    .nth(field.index)
+                    .map(ReflectedFieldSource::Declared))
+            }
+            FieldOwner::Tuple(_) => Ok(Some(ReflectedFieldSource::StructuralTuple)),
+            FieldOwner::Variant(variant) => {
+                let view = self.variant_view(variant, origin)?;
+                Ok(match view.kind(self.db) {
+                    VariantKind::Unit => None,
+                    VariantKind::Tuple(fields) if field.index < fields.data(self.db).len() => {
+                        Some(ReflectedFieldSource::VariantTuple(view))
+                    }
+                    VariantKind::Tuple(_) => None,
+                    VariantKind::Record(_) => view
+                        .fields(self.db)
+                        .nth(field.index)
+                        .map(ReflectedFieldSource::Declared),
+                })
+            }
+        }
+    }
+
+    fn resolve_user_call_site(
+        &self,
+        origin: SemOrigin<'db>,
+    ) -> Option<crate::span::DynLazySpan<'db>> {
+        let is_core_meta = |scope: crate::hir_def::scope_graph::ScopeId<'db>| {
+            let top_mod = scope.top_mod(self.db);
+            top_mod.ingot(self.db).kind(self.db) == common::ingot::IngotKind::Core
+                && top_mod.name(self.db).data(self.db).as_str() == "meta"
+        };
+        let span_in_body =
+            |body: crate::hir_def::Body<'db>, site_origin: SemOrigin<'db>| match site_origin {
+                SemOrigin::Expr(expr) => expr.span(body).into(),
+                SemOrigin::Stmt(stmt) => stmt.span(body).into(),
+                SemOrigin::Pat(pat) => pat.span(body).into(),
+                _ => body.span().into(),
+            };
+        // Each expression ID belongs to exactly one body. Step past the core
+        // wrapper with its caller's origin, skipping inactive projection frames.
+        let mut call_origin = origin;
+        for frame in self.active_frames().rev() {
+            let owner = frame.body.template_owner;
+            if !is_core_meta(owner.scope()) {
+                return owner
+                    .body(self.db)
+                    .map(|body| span_in_body(body, call_origin));
+            }
+            call_origin = frame.call_origin?;
+        }
+        if let SemOrigin::Body(owner) = origin
+            && let Some(body) = owner.body(self.db)
+        {
+            return Some(body.span().into());
+        }
+        None
+    }
+
+    fn resolve_diag_site(
+        &self,
+        site_arg: &CtfeConstValue<'db>,
+        call_site: Option<crate::span::DynLazySpan<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> Result<Option<crate::span::DynLazySpan<'db>>, CtfeError<'db>> {
+        use crate::analysis::ty::adt_def::AdtRef;
+
+        let materialized = site_arg.materialize(self.db);
+        let SemConstValue::Enum {
+            ty,
+            variant,
+            fields,
+        } = materialized.value(self.db)
+        else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "expected `core::meta::DiagSite` value".into(),
+            });
+        };
+        let invalid = || CtfeError::InvalidOperation {
+            origin,
+            message: "invalid `core::meta::DiagSite` variant or payload".into(),
+        };
+        let Some(AdtRef::Enum(site_enum)) = ty.adt_ref(self.db) else {
+            return Err(invalid());
+        };
+        if !site_enum.is_core_diag_site(self.db) {
+            return Err(invalid());
+        }
+        let name = site_enum
+            .variants(self.db)
+            .nth(usize::from(variant.0))
+            .and_then(|view| view.name(self.db))
+            .ok_or_else(invalid)?
+            .data(self.db)
+            .as_str();
+        let payload = match fields.as_ref() {
+            [] if name == "Call" => return Ok(call_site),
+            [payload] => payload.value(self.db),
+            _ => return Err(invalid()),
+        };
+        use crate::core::meta::MetaValue;
+        let declaration = match (name, payload) {
+            ("Type", SemConstValue::Type(ty)) => ReflectedDeclaration::for_type(self.db, *ty),
+            (
+                "Field",
+                SemConstValue::Meta {
+                    value: MetaValue::Field(field),
+                    ..
+                },
+            ) => {
+                match self.reflected_field_source(field, origin)? {
+                    Some(ReflectedFieldSource::Declared(view)) => {
+                        Some(ReflectedDeclaration::Field(view))
+                    }
+                    // Structural tuple fields have no declaration. Enum tuple
+                    // payloads have a written type at the declaration index.
+                    Some(ReflectedFieldSource::StructuralTuple) => return Ok(call_site),
+                    Some(ReflectedFieldSource::VariantTuple(view)) => {
+                        return Ok(Some(view.span().tuple_type().elem_ty(field.index).into()));
+                    }
+                    None => return Err(invalid()),
+                }
+            }
+            (
+                "Variant",
+                SemConstValue::Meta {
+                    value: MetaValue::Variant(variant),
+                    ..
+                },
+            ) => Some(ReflectedDeclaration::Variant(
+                self.variant_view(variant, origin)?,
+            )),
+            (
+                "Attr",
+                SemConstValue::Meta {
+                    value: MetaValue::Attr(handle),
+                    ..
+                },
+            ) => {
+                let (attr, owner) = self.resolve_normal_attr(handle, origin)?;
+                let index = attr.source_idx.ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "attribute has no source location".into(),
+                })?;
+                return Ok(Some(owner.attr_span(index)));
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(declaration.map(ReflectedDeclaration::span))
+    }
+
+    fn normal_attr_operand(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<&'db crate::hir_def::NormalAttr<'db>, CtfeError<'db>> {
+        let handle = self.expect_attr_handle(value, origin)?;
+        self.resolve_normal_attr(&handle, origin)
+            .map(|(attr, _)| attr)
+    }
+
+    fn classify_attr_value(
+        has_value: bool,
+        value: Option<&crate::hir_def::AttrArgValue<'db>>,
+    ) -> u16 {
+        use crate::hir_def::{AttrArgValue, LitKind};
+
+        // The tags follow the `AttrValueKind` declaration order in reflect.fe.
+        match value {
+            None if !has_value => 0,
+            Some(AttrArgValue::Ident(_)) => 1,
+            Some(AttrArgValue::Lit(LitKind::Int(_))) => 2,
+            Some(AttrArgValue::Lit(LitKind::Bool(_))) => 3,
+            Some(AttrArgValue::Lit(LitKind::String(_))) => 4,
+            Some(AttrArgValue::Expr(_)) | Some(AttrArgValue::Lit(LitKind::Byte(_))) | None => 5,
+        }
+    }
+
     fn expect_variant_handle(
         &self,
         value: &CtfeConstValue<'db>,
@@ -5086,6 +5511,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn variant_view(
+        &self,
+        variant: &crate::core::meta::VariantHandle<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::semantic::VariantView<'db>, CtfeError<'db>> {
+        self.require_enum_ty(variant.enum_ty, origin)?
+            .variants(self.db)
+            .nth(variant.index)
+            .ok_or(CtfeError::OutOfBounds { origin })
+    }
+
     fn require_enum_ty(
         &self,
         ty: TyId<'db>,
@@ -5156,6 +5592,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 message: "expected a struct or tuple type".into(),
             })
         }
+    }
+
+    fn require_all_variant_fields_visible(
+        &self,
+        variant: &crate::core::meta::VariantHandle<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<usize, CtfeError<'db>> {
+        let view = self.variant_view(variant, origin)?;
+        let (arity, visible) = self.variant_field_indices(variant.enum_ty, view, caller_scope);
+        if visible.count() != arity {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "cannot construct or destructure an enum variant with inaccessible fields"
+                    .into(),
+            });
+        }
+        Ok(arity)
     }
 
     fn is_core_meta_scope(&self, scope: crate::hir_def::scope_graph::ScopeId<'db>) -> bool {
@@ -5299,18 +5753,41 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
-    fn variant_field_handles(
+    /// Return the full arity and the declaration indices the caller can inspect.
+    /// Counting and checking access do not require normalizing any field types.
+    fn variant_field_indices(
+        &self,
+        ty: TyId<'db>,
+        view: crate::core::semantic::VariantView<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    ) -> (usize, impl Iterator<Item = usize> + '_) {
+        use crate::hir_def::{EnumVariant, FieldParent, VariantKind, scope_graph::ScopeId};
+
+        let (arity, record) = match view.kind(self.db) {
+            VariantKind::Unit => (0, None),
+            VariantKind::Tuple(fields) => (fields.data(self.db).len(), None),
+            VariantKind::Record(fields) => {
+                let parent = FieldParent::Variant(EnumVariant::new(view.owner, view.idx));
+                (fields.data(self.db).len(), Some(parent))
+            }
+        };
+        let visible = (0..arity).filter(move |&index| {
+            record.is_none_or(|parent| {
+                self.is_field_visible_for_ty(ty, ScopeId::Field(parent, index as u16), caller_scope)
+            })
+        });
+        (arity, visible)
+    }
+
+    fn variant_field_handle_at(
         &self,
         variant: &crate::core::meta::VariantHandle<'db>,
+        view: crate::core::semantic::VariantView<'db>,
+        written_index: usize,
         origin: SemOrigin<'db>,
-    ) -> Result<Vec<crate::core::meta::FieldHandle<'db>>, CtfeError<'db>> {
+    ) -> Result<crate::core::meta::FieldHandle<'db>, CtfeError<'db>> {
         use crate::core::meta::{FieldHandle, FieldOwner};
-        use crate::hir_def::FieldParent;
 
-        let enum_ = self.require_enum_ty(variant.enum_ty, origin)?;
-        let Some(view) = enum_.variants(self.db).nth(variant.index) else {
-            return Err(CtfeError::OutOfBounds { origin });
-        };
         let unwrapped = variant.enum_ty.as_view(self.db).unwrap_or(variant.enum_ty);
         let Some(adt) = unwrapped.adt_def(self.db) else {
             return Err(CtfeError::InvalidOperation {
@@ -5318,36 +5795,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 message: "expected an enum type".into(),
             });
         };
-        let Some(field_list) = adt.fields(self.db).get(variant.index) else {
+        let Some(field_list) = adt.fields(self.db).get(view.idx) else {
+            return Err(CtfeError::OutOfBounds { origin });
+        };
+        let Some(field_ty) = field_list.iter_types(self.db).nth(written_index) else {
             return Err(CtfeError::OutOfBounds { origin });
         };
         let args = unwrapped.generic_args(self.db);
-        let field_views: Vec<_> = match view.kind(self.db) {
-            crate::hir_def::VariantKind::Record(_) => {
-                FieldParent::Variant(crate::hir_def::EnumVariant::new(enum_, view.idx))
-                    .fields(self.db)
-                    .collect()
-            }
-            crate::hir_def::VariantKind::Unit | crate::hir_def::VariantKind::Tuple(_) => Vec::new(),
-        };
         let scope = adt.scope(self.db);
         let empty = crate::analysis::ty::trait_resolution::PredicateListId::empty_list(self.db);
-        let mut out = Vec::with_capacity(field_list.num_types());
-        for (idx, field_ty) in field_list.iter_types(self.db).enumerate() {
-            let instantiated =
-                normalize_ty(self.db, field_ty.instantiate(self.db, args), scope, empty);
-            let name = field_views
-                .get(idx)
-                .and_then(|fv| fv.name(self.db))
-                .map(|ident| ident.data(self.db).to_string());
-            out.push(FieldHandle {
-                owner: FieldOwner::Variant(variant.clone()),
-                index: idx,
-                name,
-                ty: instantiated,
-            });
-        }
-        Ok(out)
+        let instantiated = normalize_ty(self.db, field_ty.instantiate(self.db, args), scope, empty);
+        let name = view
+            .fields(self.db)
+            .nth(written_index)
+            .and_then(|field| field.name(self.db))
+            .map(|ident| ident.data(self.db).to_string());
+        Ok(FieldHandle {
+            owner: FieldOwner::Variant(variant.clone()),
+            index: written_index,
+            name,
+            ty: instantiated,
+        })
     }
 
     fn expect_usize_const(
@@ -5377,7 +5845,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     "reflect" | "meta"
                 )
         };
-        for frame in self.frames.iter().rev() {
+        for frame in self.active_frames().rev() {
             let scope = frame.body.template_owner.scope();
             if !is_core_reflect_or_meta(scope) {
                 return scope;
@@ -5636,7 +6104,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let mut variant_elems = Vec::with_capacity(max_variants);
         let mut variant_count = 0usize;
         if let Some(AdtRef::Enum(enum_)) = ty.adt_ref(self.db) {
-            let adt_def = ty.adt_def(self.db);
             let variants: Vec<_> = enum_.variants(self.db).collect();
             if variants.len() > max_variants {
                 return Err(CtfeError::InvalidOperation {
@@ -5650,15 +6117,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let v_name = variant
                     .name(self.db)
                     .map_or_else(String::new, |ident| ident.data(self.db).to_string());
-                let v_field_count = adt_def
-                    .and_then(|adt| adt.fields(self.db).get(v_idx))
-                    .map_or(0, |fields| fields.iter_types(self.db).count());
+                let (_, visible) = self.variant_field_indices(ty, variant, caller_scope);
                 variant_elems.push(CtfeConstValue::struct_(
                     variant_desc_ty,
                     vec![
                         self.fixed_string_const(*name_ty, &v_name, origin)?,
                         CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_idx)),
-                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_field_count)),
+                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(visible.count())),
                     ],
                 ));
             }

@@ -99,16 +99,19 @@ impl ModuleAnalysisPass for ParsingPass {
     }
 }
 
-/// Diagnostic voucher wrapping a [`common::generation::FrozenGenerationDiag`].
-#[derive(Clone, Debug)]
-pub struct GenerationDiag(pub common::generation::FrozenGenerationDiag);
+pub use crate::core::generation::GenerationDiag;
 
-impl DiagnosticVoucher for GenerationDiag {
+impl DiagnosticVoucher for GenerationDiag<'_> {
     fn to_complete(
         &self,
         db: &dyn crate::analysis::diagnostics::SpannedHirAnalysisDb,
     ) -> common::diagnostics::CompleteDiagnostic {
-        let diag = &self.0;
+        let diag = match self {
+            Self::Request(diag) => diag,
+            Self::Reported { key, report } => {
+                return report.for_request(db, key);
+            }
+        };
         let span = db.workspace().get(db, &diag.file).map(|file| {
             common::diagnostics::Span::new(
                 file,
@@ -173,8 +176,8 @@ impl ModuleAnalysisPass for GenerationAnalysisPass {
         let mut out: Vec<Box<dyn DiagnosticVoucher + 'db>> =
             crate::core::generation::ingot_generation_diagnostics(db, ingot)
                 .iter()
-                .filter(|diag| diag.file == file_url)
-                .map(|diag| Box::new(GenerationDiag(diag.clone())) as _)
+                .filter(|issue| issue.requesting_file() == &file_url)
+                .map(|diag| Box::new(diag.clone()) as _)
                 .collect();
 
         // Nested request errors inside `derive_items` are only lowered at
@@ -183,15 +186,14 @@ impl ModuleAnalysisPass for GenerationAnalysisPass {
             && crate::core::generation::ingot_generation_gate(db, ingot)
         {
             for (range, err) in &top_mod.scope_graph(db).generation_errors {
-                out.push(
-                    Box::new(GenerationDiag(common::generation::FrozenGenerationDiag {
-                        message: err.clone(),
-                        file: file_url.clone(),
-                        range: *range,
-                        is_pending_dependency: false,
-                        secondary_labels: Vec::new(),
-                    })) as _,
-                );
+                let diag = common::generation::FrozenGenerationDiag {
+                    message: err.clone(),
+                    file: file_url.clone(),
+                    range: *range,
+                    is_pending_dependency: false,
+                    secondary_labels: Vec::new(),
+                };
+                out.push(Box::new(GenerationDiag::from(diag)));
             }
         }
         out

@@ -14,12 +14,13 @@ use common::{
     ingot::{Ingot, Stage},
 };
 use salsa::SalsaValue;
+use std::sync::Arc;
 use url::Url;
 
 use crate::{
     analysis::HirAnalysisDb,
     core::{
-        meta::{CodeKind, resolve_derive_provider, resolve_module_provider},
+        meta::{CodeKind, HookEvalError, resolve_derive_provider, resolve_module_provider},
         meta_pending::{
             PendingDiag, check_derive_request_pending, check_hook_body_pending,
             check_module_request_pending, validate_generated_module_locality,
@@ -29,19 +30,41 @@ use crate::{
     lower::map_file_to_mod_at_stage_impl,
 };
 
+/// A failure belongs to the requesting file even if a provider points to a
+/// declaration or a call in another module.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub enum GenerationDiag<'db> {
+    Request(Arc<FrozenGenerationDiag>),
+    Reported {
+        key: RequestKey,
+        report: Arc<crate::analysis::diagnostics::UserReport<'db>>,
+    },
+}
+
+impl From<FrozenGenerationDiag> for GenerationDiag<'_> {
+    fn from(diag: FrozenGenerationDiag) -> Self {
+        Self::Request(Arc::new(diag))
+    }
+}
+
+impl GenerationDiag<'_> {
+    pub(crate) fn requesting_file(&self) -> &Url {
+        match self {
+            Self::Request(diag) => &diag.file,
+            Self::Reported { key, .. } => &key.file,
+        }
+    }
+}
+
+/// Each request fails once. The ingot query collects errors across requests.
+pub type RequestEvalOutcome<'db, T> = Result<T, GenerationDiag<'db>>;
+
 /// Offset-free per-file identity of an authored generation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, SalsaValue)]
 pub struct RequestSlot {
     pub file: File,
     pub kind: RequestKind,
     pub ordinal: u32,
-}
-
-/// Result of evaluating a single generation request query.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum RequestEvalOutcome<T> {
-    Ok(T),
-    Err(Vec<FrozenGenerationDiag>),
 }
 
 /// Lists all authored generation requests in `file` in deterministic DFS order.
@@ -203,6 +226,16 @@ fn plain_diag(key: &RequestKey, message: String) -> FrozenGenerationDiag {
     }
 }
 
+fn hook_issue<'db>(key: &RequestKey, error: HookEvalError<'db>) -> GenerationDiag<'db> {
+    match error {
+        HookEvalError::Message(message) => plain_diag(key, message).into(),
+        HookEvalError::Reported(report) => GenerationDiag::Reported {
+            key: key.clone(),
+            report,
+        },
+    }
+}
+
 fn pending_diag(key: &RequestKey, pending: PendingDiag) -> FrozenGenerationDiag {
     FrozenGenerationDiag {
         message: pending.message,
@@ -272,48 +305,43 @@ pub fn eval_module_request<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<FrozenModulePlan> {
+) -> RequestEvalOutcome<'db, FrozenModulePlan> {
     if let Some(diag) = module_request_pending(db, ingot, slot) {
-        return RequestEvalOutcome::Err(vec![diag.clone()]);
+        return Err(diag.clone().into());
     }
     let Some((key, mod_)) = resolve_module_slot(db, slot, Stage::InterfaceInput) else {
-        return RequestEvalOutcome::Err(vec![stale_slot_diag(db, slot)]);
+        return Err(stale_slot_diag(db, slot).into());
     };
-    match resolve_module_provider(db, mod_) {
-        Ok(provider) => {
-            let pending_body = provider
-                .provider_impl
-                .methods(db)
-                .find(|f| {
-                    f.name(db)
-                        .to_opt()
-                        .is_some_and(|n| n.data(db) == "generate")
-                })
-                .and_then(|hook_fn| {
-                    check_hook_body_pending(
-                        db,
-                        hook_fn,
-                        IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
-                    )
-                });
-            if let Some(pending) = pending_body {
-                return RequestEvalOutcome::Err(vec![pending_diag(&key, pending)]);
-            }
-            match provider.eval_generate(db) {
-                Ok(eval) => {
-                    let mut contributors = Vec::new();
-                    eval.code.collect_contributors(&mut contributors);
-                    RequestEvalOutcome::Ok(FrozenModulePlan {
-                        items: eval.code,
-                        contributors,
-                        reflected_ingots: eval.reflected_ingots,
-                    })
-                }
-                Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
-            }
-        }
-        Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
+    let provider =
+        resolve_module_provider(db, mod_).map_err(|message| plain_diag(&key, message))?;
+    let pending_body = provider
+        .provider_impl
+        .methods(db)
+        .find(|f| {
+            f.name(db)
+                .to_opt()
+                .is_some_and(|n| n.data(db) == "generate")
+        })
+        .and_then(|hook_fn| {
+            check_hook_body_pending(
+                db,
+                hook_fn,
+                IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
+            )
+        });
+    if let Some(pending) = pending_body {
+        return Err(pending_diag(&key, pending).into());
     }
+    let eval = provider
+        .eval_generate(db)
+        .map_err(|error| hook_issue(&key, error))?;
+    let mut contributors = Vec::new();
+    eval.code.collect_contributors(&mut contributors);
+    Ok(FrozenModulePlan {
+        items: eval.code,
+        contributors,
+        reflected_ingots: eval.reflected_ingots,
+    })
 }
 
 /// Evaluates `Derive::{requires, interface}` for a single derive request at `Stage::InterfaceInput`.
@@ -322,55 +350,48 @@ pub fn eval_derive_interface<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<FrozenDerivePlan> {
+) -> RequestEvalOutcome<'db, FrozenDerivePlan> {
     if let Some(diag) = derive_request_pending(db, ingot, slot) {
-        return RequestEvalOutcome::Err(vec![diag.clone()]);
+        return Err(diag.clone().into());
     }
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, Stage::InterfaceInput) else {
-        return RequestEvalOutcome::Err(vec![stale_slot_diag(db, slot)]);
+        return Err(stale_slot_diag(db, slot).into());
     };
-    match resolve_derive_provider(db, impl_trait) {
-        Ok(provider) => {
-            for hook_name in ["requires", "interface"] {
-                if let Some(hook_fn) = provider
-                    .provider_impl
-                    .methods(db)
-                    .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == hook_name))
-                    && let Some(pending) = check_hook_body_pending(
-                        db,
-                        hook_fn,
-                        IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
-                    )
-                {
-                    return RequestEvalOutcome::Err(vec![pending_diag(&key, pending)]);
-                }
-            }
-            let req_res = provider.eval_hook(db, "requires", CodeKind::Where);
-            let iface_res = provider.eval_hook(db, "interface", CodeKind::Item);
-            match (req_res, iface_res) {
-                (Ok(req_eval), Ok(iface_eval)) => {
-                    let requires = (!req_eval.code.is_empty()).then_some(req_eval.code);
-                    let interface_items = (!iface_eval.code.is_empty()).then_some(iface_eval.code);
-                    let contributors = merge_contributors(&requires, &interface_items, &None);
-                    let reflected_ingots = merge_reflected_ingots(&[
-                        &req_eval.reflected_ingots,
-                        &iface_eval.reflected_ingots,
-                    ]);
-                    RequestEvalOutcome::Ok(FrozenDerivePlan {
-                        level: DerivePlanLevel::InterfaceOnly,
-                        requires,
-                        interface_items,
-                        derive_items: None,
-                        contributors,
-                        reflected_ingots,
-                    })
-                }
-                (Err(msg), _) | (_, Err(msg)) => {
-                    RequestEvalOutcome::Err(vec![plain_diag(&key, msg)])
-                }
-            }
+    let provider =
+        resolve_derive_provider(db, impl_trait).map_err(|message| plain_diag(&key, message))?;
+    for hook_name in ["requires", "interface"] {
+        if let Some(hook_fn) = provider
+            .provider_impl
+            .methods(db)
+            .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == hook_name))
+            && let Some(pending) = check_hook_body_pending(
+                db,
+                hook_fn,
+                IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
+            )
+        {
+            return Err(pending_diag(&key, pending).into());
         }
-        Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
+    }
+    let req_res = provider.eval_hook(db, "requires", CodeKind::Where);
+    let iface_res = provider.eval_hook(db, "interface", CodeKind::Item);
+    match (req_res, iface_res) {
+        (Ok(req_eval), Ok(iface_eval)) => {
+            let requires = (!req_eval.code.is_empty()).then_some(req_eval.code);
+            let interface_items = (!iface_eval.code.is_empty()).then_some(iface_eval.code);
+            let contributors = merge_contributors(&requires, &interface_items, &None);
+            let reflected_ingots =
+                merge_reflected_ingots(&[&req_eval.reflected_ingots, &iface_eval.reflected_ingots]);
+            Ok(FrozenDerivePlan {
+                level: DerivePlanLevel::InterfaceOnly,
+                requires,
+                interface_items,
+                derive_items: None,
+                contributors,
+                reflected_ingots,
+            })
+        }
+        (Err(error), _) | (_, Err(error)) => Err(hook_issue(&key, error)),
     }
 }
 
@@ -380,35 +401,42 @@ pub fn eval_derive_body<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     slot: RequestSlot,
-) -> RequestEvalOutcome<crate::core::meta::EvaluatedHook> {
+) -> RequestEvalOutcome<'db, crate::core::meta::EvaluatedHook> {
     if let Some(diag) = derive_request_pending(db, ingot, slot) {
-        return RequestEvalOutcome::Err(vec![diag.clone()]);
+        return Err(diag.clone().into());
     }
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, Stage::InterfaceInput) else {
-        return RequestEvalOutcome::Err(vec![stale_slot_diag(db, slot)]);
+        return Err(stale_slot_diag(db, slot).into());
     };
-    match resolve_derive_provider(db, impl_trait) {
-        Ok(provider) => {
-            let pending_body = provider
-                .provider_impl
-                .methods(db)
-                .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == "derive"))
-                .and_then(|hook_fn| {
-                    check_hook_body_pending(
-                        db,
-                        hook_fn,
-                        IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
-                    )
-                });
-            if let Some(pending) = pending_body {
-                return RequestEvalOutcome::Err(vec![pending_diag(&key, pending)]);
-            }
-            match provider.eval_hook(db, "derive", CodeKind::Item) {
-                Ok(derive_eval) => RequestEvalOutcome::Ok(derive_eval),
-                Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
-            }
-        }
-        Err(msg) => RequestEvalOutcome::Err(vec![plain_diag(&key, msg)]),
+    let provider =
+        resolve_derive_provider(db, impl_trait).map_err(|message| plain_diag(&key, message))?;
+    let pending_body = provider
+        .provider_impl
+        .methods(db)
+        .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == "derive"))
+        .and_then(|hook_fn| {
+            check_hook_body_pending(
+                db,
+                hook_fn,
+                IngotView::new(db, provider.target_ingot, Stage::InterfaceInput),
+            )
+        });
+    if let Some(pending) = pending_body {
+        return Err(pending_diag(&key, pending).into());
+    }
+    provider
+        .eval_hook(db, "derive", CodeKind::Item)
+        .map_err(|error| hook_issue(&key, error))
+}
+
+fn interface_issue<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    slot: RequestSlot,
+) -> Option<&'db GenerationDiag<'db>> {
+    match slot.kind {
+        RequestKind::Module => eval_module_request(db, ingot, slot).as_ref().err(),
+        RequestKind::Derive => eval_derive_interface(db, ingot, slot).as_ref().err(),
     }
 }
 
@@ -419,23 +447,8 @@ pub fn ingot_interface_ok<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) ->
     for &top_mod in view.all_modules_at(db) {
         let file = top_mod.file(db);
         for &slot in file_generation_requests(db, file) {
-            match slot.kind {
-                RequestKind::Module => {
-                    if !matches!(
-                        eval_module_request(db, ingot, slot),
-                        RequestEvalOutcome::Ok(_)
-                    ) {
-                        return false;
-                    }
-                }
-                RequestKind::Derive => {
-                    if !matches!(
-                        eval_derive_interface(db, ingot, slot),
-                        RequestEvalOutcome::Ok(_)
-                    ) {
-                        return false;
-                    }
-                }
+            if interface_issue(db, ingot, slot).is_some() {
+                return false;
             }
         }
     }
@@ -508,9 +521,7 @@ pub fn ingot_generation_gate<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>)
     for &top_mod in view.all_modules_at(db) {
         let file = top_mod.file(db);
         for &slot in file_generation_requests(db, file) {
-            if slot.kind == RequestKind::Derive
-                && !matches!(eval_derive_body(db, ingot, slot), RequestEvalOutcome::Ok(_))
-            {
+            if slot.kind == RequestKind::Derive && eval_derive_body(db, ingot, slot).is_err() {
                 return false;
             }
         }
@@ -524,7 +535,7 @@ pub fn ingot_generation_gate<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>)
 pub fn ingot_generation_diagnostics<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
-) -> Vec<FrozenGenerationDiag> {
+) -> Vec<GenerationDiag<'db>> {
     let view = IngotView::new(db, ingot, Stage::InterfaceInput);
     if !has_generation_requests(db, view) {
         return Vec::new();
@@ -533,17 +544,8 @@ pub fn ingot_generation_diagnostics<'db>(
     for &top_mod in view.all_modules_at(db) {
         let file = top_mod.file(db);
         for &slot in file_generation_requests(db, file) {
-            match slot.kind {
-                RequestKind::Module => {
-                    if let RequestEvalOutcome::Err(errs) = eval_module_request(db, ingot, slot) {
-                        iface_diags.extend(errs.iter().cloned());
-                    }
-                }
-                RequestKind::Derive => {
-                    if let RequestEvalOutcome::Err(errs) = eval_derive_interface(db, ingot, slot) {
-                        iface_diags.extend(errs.iter().cloned());
-                    }
-                }
+            if let Some(issue) = interface_issue(db, ingot, slot) {
+                iface_diags.push(issue.clone());
             }
         }
     }
@@ -553,7 +555,11 @@ pub fn ingot_generation_diagnostics<'db>(
 
     let closed_diags = ingot_closed_interface_check(db, ingot);
     if !closed_diags.is_empty() {
-        return closed_diags.clone();
+        return closed_diags
+            .iter()
+            .cloned()
+            .map(GenerationDiag::from)
+            .collect();
     }
 
     let mut body_diags = Vec::new();
@@ -561,9 +567,9 @@ pub fn ingot_generation_diagnostics<'db>(
         let file = top_mod.file(db);
         for &slot in file_generation_requests(db, file) {
             if slot.kind == RequestKind::Derive
-                && let RequestEvalOutcome::Err(errs) = eval_derive_body(db, ingot, slot)
+                && let Err(issue) = eval_derive_body(db, ingot, slot)
             {
-                body_diags.extend(errs.iter().cloned());
+                body_diags.push(issue.clone());
             } else if slot.kind == RequestKind::Derive
                 && let Some((key, implementation)) = resolve_derive_slot(db, slot, Stage::Prepared)
             {
@@ -572,10 +578,10 @@ pub fn ingot_generation_diagnostics<'db>(
                         && !matches_derived_interface(db, func, expected)
                     {
                         let name = func.name(db).to_opt().expect("named derived function");
-                        body_diags.push(plain_diag(
+                        body_diags.push(GenerationDiag::from(plain_diag(
                             &key,
                             format!("incompatible derived signature for {}", name.data(db)),
-                        ));
+                        )));
                     }
                 }
             }
@@ -600,10 +606,10 @@ pub(crate) fn derive_contributors<'db>(
         return None;
     }
     let slot = slot_for_derive_key(db, top_mod.file(db), &key)?;
-    let RequestEvalOutcome::Ok(iface_plan) = eval_derive_interface(db, ingot, slot) else {
+    let Ok(iface_plan) = eval_derive_interface(db, ingot, slot) else {
         return None;
     };
-    let RequestEvalOutcome::Ok(derive_items) = eval_derive_body(db, ingot, slot) else {
+    let Ok(derive_items) = eval_derive_body(db, ingot, slot) else {
         return None;
     };
     let mut contributors = iface_plan.contributors.clone();
@@ -627,7 +633,7 @@ pub(crate) fn module_contributors<'db>(
         return None;
     }
     let slot = slot_for_module_key(db, top_mod.file(db), key)?;
-    let RequestEvalOutcome::Ok(plan) = eval_module_request(db, ingot, slot) else {
+    let Ok(plan) = eval_module_request(db, ingot, slot) else {
         return None;
     };
     Some(plan.contributors.clone())

@@ -6267,6 +6267,10 @@ pub struct VariantView<'db> {
 }
 
 impl<'db> VariantView<'db> {
+    pub(crate) fn attrs(self, db: &'db dyn HirDb) -> AttrListId<'db> {
+        self.owner.variants_list(db).data(db)[self.idx].attributes
+    }
+
     pub fn kind(self, db: &'db dyn HirDb) -> VariantKind<'db> {
         self.owner.variants_list(db).data(db)[self.idx].kind
     }
@@ -6351,6 +6355,10 @@ pub struct FieldView<'db> {
 }
 
 impl<'db> FieldView<'db> {
+    pub(crate) fn attrs(self, db: &'db dyn HirDb) -> AttrListId<'db> {
+        self.parent.fields_list(db).data(db)[self.idx].attributes
+    }
+
     pub fn name(self, db: &'db dyn HirDb) -> Option<IdentId<'db>> {
         let list = self.parent.fields_list(db);
         list.data(db)[self.idx].name.to_opt()
@@ -6405,6 +6413,16 @@ impl<'db> FieldView<'db> {
             FieldParent::Struct(s) => s.span().fields().field(self.idx).ty().into(),
             FieldParent::Contract(c) => c.span().fields().field(self.idx).ty().into(),
             FieldParent::Variant(v) => v.span().fields().field(self.idx).ty().into(),
+        }
+    }
+
+    /// The written field declaration, re-anchored to source syntax for
+    /// desugared structs.
+    pub(crate) fn source_span(self) -> crate::span::item::LazyFieldDefSpan<'db> {
+        match self.parent {
+            FieldParent::Struct(struct_) => struct_.span().source_field(self.idx),
+            FieldParent::Contract(contract) => contract.span().fields().field(self.idx),
+            FieldParent::Variant(variant) => variant.span().fields().field(self.idx),
         }
     }
 

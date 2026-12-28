@@ -1045,8 +1045,8 @@ impl<'db> TyId<'db> {
     }
 
     /// Returns `true` if this type is a canonical compile-time-only reflection
-    /// or code-generation carrier (`core::reflect::{Field, Variant}`,
-    /// `core::meta::{Ident, Code, ParamBinding, PatScope}`).
+    /// or code-generation carrier (`core::reflect::{Field, Variant, Attr}`,
+    /// `core::meta::{Ident, Code, ParamBinding, PatScope, DiagSite}`).
     pub fn is_core_meta_carrier(self, db: &'db dyn HirAnalysisDb) -> bool {
         let ty = self.as_capability(db).map_or(self, |(_, inner)| inner);
         let base = ty.base_ty(db);
@@ -1066,9 +1066,12 @@ impl<'db> TyId<'db> {
         let top_mod = adt_ref.scope().top_mod(db).name(db).data(db).as_str();
         matches!(
             (top_mod, name.data(db).as_str()),
-            ("reflect", "Field" | "Variant")
+            ("reflect", "Field" | "Variant" | "Attr")
                 | ("asset", "Asset")
-                | ("meta", "Ident" | "Code" | "ParamBinding" | "PatScope")
+                | (
+                    "meta",
+                    "Ident" | "Code" | "ParamBinding" | "PatScope" | "DiagSite"
+                )
         )
     }
 
@@ -2203,6 +2206,12 @@ pub enum InvalidCause<'db> {
         message: String,
     },
 
+    ConstEvalUserFail {
+        body: Body<'db>,
+        expr: ExprId,
+        report: std::sync::Arc<crate::analysis::diagnostics::UserReport<'db>>,
+    },
+
     ConstEvalInvalidBorrow {
         body: Body<'db>,
         expr: ExprId,
@@ -2361,6 +2370,9 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 format!("invalid operation in const context: {message}"),
             )),
+            InvalidCause::ConstEvalUserFail { body, expr, report } => {
+                Some((*body, *expr, report.message.clone()))
+            }
             InvalidCause::ConstEvalInvalidBorrow { body, expr } => {
                 Some((*body, *expr, "invalid borrow in const context".to_string()))
             }
@@ -2486,6 +2498,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalDivisionByZero { .. } => "ConstEvalDivisionByZero".into(),
             InvalidCause::ConstEvalOutOfBounds { .. } => "ConstEvalOutOfBounds".into(),
             InvalidCause::ConstEvalInvalidOperation { .. } => "ConstEvalInvalidOperation".into(),
+            InvalidCause::ConstEvalUserFail { .. } => "ConstEvalUserFail".into(),
             InvalidCause::ConstEvalInvalidBorrow { .. } => "ConstEvalInvalidBorrow".into(),
             InvalidCause::ConstEvalInvalidProviderUse { .. } => {
                 "ConstEvalInvalidProviderUse".into()

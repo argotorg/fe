@@ -1,6 +1,7 @@
 use super::functional::Fn
 use super::marker::Copy
-pub use super::reflect::{CompileTime, Field, Reflect, Variant}
+use super::ops::Eq
+pub use super::reflect::{Attr, CompileTime, Field, Reflect, Variant}
 
 struct Private {}
 impl Copy for Private {}
@@ -12,6 +13,12 @@ pub struct Ident {
 }
 
 impl Copy for Ident {}
+
+impl Eq for Ident {
+    fn eq(self, _ other: Self) -> bool {
+        __meta_ident_eq(self, other)
+    }
+}
 
 /// Fe syntax held as a compile-time value, built by `quote { .. }` or
 /// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
@@ -176,6 +183,28 @@ pub fn ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident {
     __meta_ident_of(bytes)
 }
 
+/// Returns `true` when two checked identifiers have the same spelling.
+pub fn ident_eq(_ a: Ident, _ b: Ident) -> bool {
+    __meta_ident_eq(a, b)
+}
+
+/// Source-location anchor for compile-time provider diagnostics.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub enum DiagSite {
+    Call,
+    Type(Type),
+    Field(Field),
+    Variant(Variant),
+    Attr(Attr),
+}
+
+impl Copy for DiagSite {}
+
+/// Abort compile-time evaluation with a located diagnostic at `at`.
+pub fn fail<const N: usize>(_ at: DiagSite, _ message: [u8; N]) -> ! {
+    __meta_fail(at, message)
+}
+
 /// Build a string literal expression from a half-open byte interval containing valid UTF-8.
 pub fn string_literal<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Code<Expr> {
     __meta_string_literal(bytes, start, end)
@@ -204,7 +233,7 @@ pub fn construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
 }
 
 /// Construct an enum variant (unit, tuple, or record) from `inits`.
-/// Requires `Reflect` because it inspects the variant's structure and visibility.
+/// Requires `Reflect` and access to every field of the variant.
 pub fn construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr> uses (Reflect) {
     __meta_construct_variant(v, inits)
 }
@@ -275,7 +304,7 @@ pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
 
 /// Hygienically destructure an enum variant using `mode` (`BindMode::Ref` or
 /// `BindMode::Own`) and close the pattern scope around the returned code.
-/// Requires `Reflect` because it inspects the variant's structure and visibility.
+/// Requires `Reflect` and access to every field of the variant.
 pub fn with_variant_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
     _ v: Variant,
     _ mode: BindMode,
@@ -295,6 +324,8 @@ pub trait Generate {
 extern {
     const fn __meta_ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident
     const fn __meta_ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident
+    const fn __meta_ident_eq(_ a: Ident, _ b: Ident) -> bool
+    const fn __meta_fail<const N: usize>(_ at: DiagSite, _ message: [u8; N]) -> !
     const fn __meta_string_literal<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Code<Expr>
     const fn __meta_empty<K: Seed>() -> Code<K>
     const fn __meta_append<K: Seed>(_ a: Code<K>, _ b: Code<K>) -> Code<K>

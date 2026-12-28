@@ -161,18 +161,20 @@ impl ResolvedOrigin {
         T: AstNode<Language = FeLang>,
     {
         let root = top_mod_ast(db, top_mod).syntax().clone();
+        let expanded = |ptr: &parser::ast::SyntaxNodePtr| match ptr.try_to_node(&root) {
+            Some(node) => ResolvedOriginKind::Expanded(node),
+            None => ResolvedOriginKind::None,
+        };
         let kind = match origin {
             HirOrigin::Raw(ptr) => match ptr.syntax_node_ptr().try_to_node(&root) {
                 Some(node) => ResolvedOriginKind::Node(node),
                 None => ResolvedOriginKind::None,
             },
-            HirOrigin::Expanded(ptr) => match ptr.try_to_node(&root) {
-                Some(node) => ResolvedOriginKind::Expanded(node),
-                None => ResolvedOriginKind::None,
+            HirOrigin::Expanded(ptr) => expanded(ptr),
+            HirOrigin::Desugared(desugared) => match desugared.expansion_site() {
+                Some(ptr) => expanded(&ptr),
+                None => ResolvedOriginKind::Desugared(root, desugared.clone()),
             },
-            HirOrigin::Desugared(desugared) => {
-                ResolvedOriginKind::Desugared(root, desugared.clone())
-            }
             HirOrigin::Synthetic | HirOrigin::None => ResolvedOriginKind::None,
         };
 
@@ -512,6 +514,7 @@ impl DesugaredOrigin {
                 msg,
                 variant_idx,
                 focus,
+                ..
             }) => {
                 use super::MsgDesugaredFocus;
 
@@ -574,13 +577,13 @@ impl DesugaredOrigin {
                     }
                 }
             }
-            Self::Event(super::EventDesugared { event_struct }) => {
+            Self::Event(super::EventDesugared { event_struct, .. }) => {
                 event_struct.to_node(&root).syntax().text_range()
             }
-            Self::Error(super::ErrorDesugared { error_struct }) => {
+            Self::Error(super::ErrorDesugared { error_struct, .. }) => {
                 error_struct.to_node(&root).syntax().text_range()
             }
-            Self::AbiStruct(super::AbiStructDesugared { abi_struct }) => {
+            Self::AbiStruct(super::AbiStructDesugared { abi_struct, .. }) => {
                 abi_struct.to_node(&root).syntax().text_range()
             }
         };
