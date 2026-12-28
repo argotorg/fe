@@ -2283,7 +2283,7 @@ fn freeze_field_ref<'db>(
 pub struct ResolvedDeriveProvider<'db> {
     pub derive_trait: crate::hir_def::Trait<'db>,
     pub provider_impl: crate::hir_def::ImplTrait<'db>,
-    pub provider_args: Vec<TyId<'db>>,
+    pub provider_instance: crate::analysis::ty::trait_def::ResolvedImplInstance<'db>,
     pub trait_args: Vec<TyId<'db>>,
     pub header_params: Vec<TyId<'db>>,
     pub subject_ty: TyId<'db>,
@@ -2305,6 +2305,12 @@ pub enum HookEvalError<'db> {
     /// A normal resolution, evaluation, or lowering message.
     #[from(String, &str)]
     Message(String),
+    /// A generation diagnostic anchored at a specific clause and optional bound labels.
+    Located {
+        message: String,
+        primary_range: Option<parser::TextRange>,
+        secondary_labels: Vec<common::generation::FrozenDiagLabel>,
+    },
     /// Evaluation stopped because a dependency is still being generated.
     PendingDependency(String),
     /// A provider-authored report with lazy source locations.
@@ -2474,7 +2480,8 @@ impl<'db> ResolvedDeriveProvider<'db> {
             owner,
         )?;
         let label = format!("Derive::{hook_name}");
-        let (args, grants) = collect_hook_generic_args(db, hook_fn, &self.provider_args, &label)?;
+        let (args, grants) =
+            collect_hook_generic_args(db, hook_fn, self.provider_instance.impl_args(db), &label)?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_derive_hook(
             db,
@@ -2493,7 +2500,7 @@ impl<'db> ResolvedDeriveProvider<'db> {
 pub struct ResolvedModuleProvider<'db> {
     pub generate_trait: crate::hir_def::Trait<'db>,
     pub provider_impl: crate::hir_def::ImplTrait<'db>,
-    pub provider_args: Vec<TyId<'db>>,
+    pub provider_instance: crate::analysis::ty::trait_def::ResolvedImplInstance<'db>,
     pub request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
     pub target_ingot: common::ingot::Ingot<'db>,
 }
@@ -2520,8 +2527,12 @@ impl<'db> ResolvedModuleProvider<'db> {
             self.target_ingot,
             owner,
         )?;
-        let (args, grants) =
-            collect_hook_generic_args(db, hook_fn, &self.provider_args, "Generate::generate")?;
+        let (args, grants) = collect_hook_generic_args(
+            db,
+            hook_fn,
+            self.provider_instance.impl_args(db),
+            "Generate::generate",
+        )?;
         let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
         let report = crate::analysis::semantic::ctfe::eval_generate_hook(
             db,
@@ -2619,27 +2630,216 @@ pub fn find_core_derive_trait<'db>(
     None
 }
 
-fn instantiate_provider_args<'db>(
+fn impl_trait_ast_node<'db>(
     db: &'db dyn HirAnalysisDb,
-    implementor: crate::analysis::ty::trait_def::ImplementorId<'db>,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> Option<ast::ImplTrait> {
+    let crate::span::HirOrigin::Raw(ptr) = impl_trait.origin(db) else {
+        return None;
+    };
+    let root = parser::SyntaxNode::new_root(
+        crate::lower::parse_file_impl(db, impl_trait.top_mod(db).file(db))
+            .root
+            .clone(),
+    );
+    ast::ImplTrait::cast(ptr.syntax_node_ptr().to_node(&root))
+}
+
+fn mod_ast_node<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: crate::hir_def::Mod<'db>,
+) -> Option<ast::Mod> {
+    let crate::span::HirOrigin::Raw(ptr) = mod_.origin(db) else {
+        return None;
+    };
+    let root = parser::SyntaxNode::new_root(
+        crate::lower::parse_file_impl(db, mod_.top_mod(db).file(db))
+            .root
+            .clone(),
+    );
+    ast::Mod::cast(ptr.syntax_node_ptr().to_node(&root))
+}
+
+fn derive_provider_clause_range<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> Option<parser::TextRange> {
+    impl_trait_ast_node(db, impl_trait)?
+        .derive_provider()
+        .map(|wp| wp.syntax().text_range())
+}
+
+fn module_provider_clause_range<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: crate::hir_def::Mod<'db>,
+) -> Option<parser::TextRange> {
+    mod_ast_node(db, mod_)?
+        .generate_provider()
+        .map(|wp| wp.syntax().text_range())
+}
+
+fn assumption_bound_labels<'db>(
+    db: &'db dyn HirAnalysisDb,
+    bound_owner: Option<crate::hir_def::GenericParamOwner<'db>>,
     goal: crate::analysis::ty::trait_def::TraitInstId<'db>,
-) -> Vec<TyId<'db>> {
-    use crate::analysis::ty::{fold::TyFolder, unify::UnificationTable};
-    let mut table = UnificationTable::new(db);
-    let instantiated = table.instantiate_with_fresh_vars(implementor);
-    for (&cand_arg, &goal_arg) in instantiated
-        .trait_(db)
-        .args(db)
+    assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+) -> Vec<common::generation::FrozenDiagLabel> {
+    use crate::analysis::ty::trait_resolution::constraint::{
+        PredicateSource, decl_constraint_pairs,
+    };
+    use crate::hir_def::{GenericParamOwner, WhereClauseOwner};
+    use parser::ast::{GenericParamsOwner as _, WhereClauseOwner as _};
+
+    let Some(owner) = bound_owner else {
+        return Vec::new();
+    };
+    let GenericParamOwner::ImplTrait(impl_trait) = owner else {
+        return Vec::new();
+    };
+    let pairs = decl_constraint_pairs(db, owner);
+    let source = pairs
         .iter()
-        .zip(goal.args(db).iter())
-    {
-        let _ = table.unify(cand_arg, goal_arg);
-    }
-    instantiated
-        .params(db)
-        .iter()
-        .map(|&p| table.fold_ty(db, p))
+        .find(|(inst, _)| *inst == goal)
+        .or_else(|| {
+            let scope = impl_trait.scope();
+            let norm_goal = goal.normalize(db, scope, assumptions);
+            pairs
+                .iter()
+                .find(|(inst, _)| inst.normalize(db, scope, assumptions) == norm_goal)
+        })
+        .map(|(_, source)| *source);
+    let Some(source) = source else {
+        return Vec::new();
+    };
+    let Some(file) = impl_trait.top_mod(db).file(db).url(db) else {
+        return Vec::new();
+    };
+    let Some(node) = impl_trait_ast_node(db, impl_trait) else {
+        return Vec::new();
+    };
+    let range = match source {
+        PredicateSource::GenericParamBound {
+            ast_idx, bound_idx, ..
+        } => node
+            .generic_params()
+            .and_then(|params| params.into_iter().nth(ast_idx))
+            .and_then(|param| match param.kind() {
+                ast::GenericParamKind::Type(ty_param) => ty_param
+                    .bounds()
+                    .and_then(|bounds| bounds.into_iter().nth(bound_idx))
+                    .and_then(|bound| bound.trait_bound())
+                    .map(|tr| tr.syntax().text_range()),
+                _ => None,
+            }),
+        PredicateSource::WherePredicateBound {
+            owner: WhereClauseOwner::ImplTrait(_),
+            pred_idx,
+            bound_idx,
+        } => node
+            .where_clause()
+            .and_then(|wc| wc.into_iter().nth(pred_idx))
+            .and_then(|pred| match pred.kind() {
+                ast::WherePredicateKind::Type(ty_pred) => ty_pred
+                    .bounds()
+                    .and_then(|bounds| bounds.into_iter().nth(bound_idx))
+                    .and_then(|bound| bound.trait_bound())
+                    .map(|tr| tr.syntax().text_range()),
+                _ => None,
+            }),
+        _ => None,
+    };
+    range
+        .into_iter()
+        .map(|range| common::generation::FrozenDiagLabel {
+            message: "this bound leaves the provider choice to the caller".into(),
+            file: file.clone(),
+            range,
+        })
         .collect()
+}
+
+fn resolve_executable_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: crate::analysis::ty::trait_resolution::TraitSolveCx<'db>,
+    goal: crate::analysis::ty::trait_def::TraitInstId<'db>,
+    provider_ty: TyId<'db>,
+    protocol_desc: &str,
+    primary_range: impl FnOnce() -> Option<parser::TextRange>,
+    bound_owner: Option<crate::hir_def::GenericParamOwner<'db>>,
+) -> Result<
+    (
+        crate::hir_def::ImplTrait<'db>,
+        crate::analysis::ty::trait_def::ResolvedImplInstance<'db>,
+    ),
+    HookEvalError<'db>,
+> {
+    use crate::analysis::ty::trait_def::{
+        DetailedImplSelection, ImplementorOrigin, resolve_trait_impl_instance_detailed,
+    };
+
+    match resolve_trait_impl_instance_detailed(db, solve_cx, goal) {
+        DetailedImplSelection::Unique(instance) => match instance.selected().origin(db) {
+            ImplementorOrigin::Hir(provider_impl) => Ok((provider_impl, instance)),
+            ImplementorOrigin::Assumption => Err(HookEvalError::Located {
+                message: format!(
+                    "generation needs an implementation of `{protocol_desc}` it can run here; the bound on `{}` leaves that choice to the caller",
+                    provider_ty.pretty_print(db)
+                ),
+                primary_range: primary_range(),
+                secondary_labels: assumption_bound_labels(
+                    db,
+                    bound_owner,
+                    goal,
+                    solve_cx.assumptions(),
+                ),
+            }),
+            ImplementorOrigin::VirtualContract(_)
+            | ImplementorOrigin::Callable
+            | ImplementorOrigin::Structural => Err(HookEvalError::Located {
+                message: format!(
+                    "generation needs a concrete `{protocol_desc}` implementation it can run here, but `{}` resolved to a non-executable provider origin",
+                    provider_ty.pretty_print(db)
+                ),
+                primary_range: primary_range(),
+                secondary_labels: Vec::new(),
+            }),
+        },
+        DetailedImplSelection::PendingDependency(reason) => {
+            Err(HookEvalError::PendingDependency(reason.message().into()))
+        }
+        DetailedImplSelection::Ambiguous => Err(HookEvalError::Located {
+            message: format!(
+                "ambiguous `{protocol_desc}` provider `{}`",
+                provider_ty.pretty_print(db)
+            ),
+            primary_range: primary_range(),
+            secondary_labels: Vec::new(),
+        }),
+        DetailedImplSelection::Incomplete(completion) => Err(HookEvalError::Located {
+            message: format!(
+                "could not finish resolving `{protocol_desc}` provider `{}` (solver stopped: {completion:?})",
+                provider_ty.pretty_print(db)
+            ),
+            primary_range: primary_range(),
+            secondary_labels: Vec::new(),
+        }),
+        DetailedImplSelection::MappingFailed(_) => Err(HookEvalError::Located {
+            message: format!(
+                "could not map generic arguments for `{protocol_desc}` provider `{}`",
+                provider_ty.pretty_print(db)
+            ),
+            primary_range: primary_range(),
+            secondary_labels: Vec::new(),
+        }),
+        DetailedImplSelection::NotFound => Err(HookEvalError::Located {
+            message: format!(
+                "`{}` does not implement `{protocol_desc}`",
+                provider_ty.pretty_print(db)
+            ),
+            primary_range: primary_range(),
+            secondary_labels: Vec::new(),
+        }),
+    }
 }
 
 fn checked_provider_ty<'db>(
@@ -2683,7 +2883,7 @@ pub fn resolve_derive_provider<'db>(
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_lower::lower_trait_ref,
-        trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
+        trait_resolution::TraitSolveCx,
         ty_def::{FamilyCon, TyBase, TyData, TyId},
     };
 
@@ -2762,47 +2962,34 @@ pub fn resolve_derive_provider<'db>(
         crate::hir_def::ModeMarker::None,
     );
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    match is_goal_satisfiable(db, solve_cx, goal) {
-        GoalSatisfiability::Satisfied(solution) => {
-            let implementor = solution.value.implementor;
-            let provider_impl = implementor.hir_impl_trait(db);
-            let provider_args = instantiate_provider_args(db, implementor, goal);
-            let trait_args = vec![provider_ty, family_ty];
-            Ok(ResolvedDeriveProvider {
-                derive_trait,
-                provider_impl,
-                provider_args,
-                trait_args,
-                header_params,
-                subject_ty,
-                request_scope: scope,
-                target_ingot: impl_trait.top_mod(db).ingot(db),
-            })
-        }
-        GoalSatisfiability::NeedsConfirmation { .. } => Err(format!(
-            "ambiguous `Derive` provider `{}` for trait `{}`",
-            provider_ty.pretty_print(db),
-            target_trait
-                .name(db)
-                .to_opt()
-                .map(|n| n.data(db).as_str())
-                .unwrap_or("<trait>")
-        )
-        .into()),
-        GoalSatisfiability::PendingDependency(reason) => {
-            Err(HookEvalError::PendingDependency(reason.message().into()))
-        }
-        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
-            "`{}` does not implement `core::derive::Derive` for trait `{}`",
-            provider_ty.pretty_print(db),
-            target_trait
-                .name(db)
-                .to_opt()
-                .map(|n| n.data(db).as_str())
-                .unwrap_or("<trait>")
-        )
-        .into()),
-    }
+    let protocol_desc = format!(
+        "Derive<trait {}>",
+        target_trait
+            .name(db)
+            .to_opt()
+            .map(|n| n.data(db).as_str())
+            .unwrap_or("<trait>")
+    );
+    let (provider_impl, provider_instance) = resolve_executable_provider(
+        db,
+        solve_cx,
+        goal,
+        provider_ty,
+        &protocol_desc,
+        || derive_provider_clause_range(db, impl_trait),
+        Some(param_owner),
+    )?;
+    let trait_args = vec![provider_ty, family_ty];
+    Ok(ResolvedDeriveProvider {
+        derive_trait,
+        provider_impl,
+        provider_instance,
+        trait_args,
+        header_params,
+        subject_ty,
+        request_scope: scope,
+        target_ingot: impl_trait.top_mod(db).ingot(db),
+    })
 }
 
 /// Resolves `core::meta::Generate` directly from the builtin `core` ingot.
@@ -2838,9 +3025,7 @@ pub fn resolve_module_provider<'db>(
 ) -> Result<ResolvedModuleProvider<'db>, HookEvalError<'db>> {
     use crate::analysis::ty::{
         trait_def::TraitInstId,
-        trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
-        },
+        trait_resolution::{PredicateListId, TraitSolveCx},
     };
 
     let Some(provider_hir_ty) = mod_.generate_provider_ty(db) else {
@@ -2869,33 +3054,22 @@ pub fn resolve_module_provider<'db>(
         crate::hir_def::ModeMarker::None,
     );
     let solve_cx = TraitSolveCx::new(db, parent_scope).with_assumptions(assumptions);
-    match is_goal_satisfiable(db, solve_cx, goal) {
-        GoalSatisfiability::Satisfied(solution) => {
-            let implementor = solution.value.implementor;
-            let provider_impl = implementor.hir_impl_trait(db);
-            let provider_args = instantiate_provider_args(db, implementor, goal);
-            Ok(ResolvedModuleProvider {
-                generate_trait,
-                provider_impl,
-                provider_args,
-                request_scope: parent_scope,
-                target_ingot: mod_.top_mod(db).ingot(db),
-            })
-        }
-        GoalSatisfiability::NeedsConfirmation { .. } => Err(format!(
-            "ambiguous `Generate` provider `{}`",
-            provider_ty.pretty_print(db),
-        )
-        .into()),
-        GoalSatisfiability::PendingDependency(reason) => {
-            Err(HookEvalError::PendingDependency(reason.message().into()))
-        }
-        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => Err(format!(
-            "`{}` does not implement `core::meta::Generate`",
-            provider_ty.pretty_print(db),
-        )
-        .into()),
-    }
+    let (provider_impl, provider_instance) = resolve_executable_provider(
+        db,
+        solve_cx,
+        goal,
+        provider_ty,
+        "Generate",
+        || module_provider_clause_range(db, mod_),
+        None,
+    )?;
+    Ok(ResolvedModuleProvider {
+        generate_trait,
+        provider_impl,
+        provider_instance,
+        request_scope: parent_scope,
+        target_ingot: mod_.top_mod(db).ingot(db),
+    })
 }
 
 #[cfg(test)]

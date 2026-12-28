@@ -462,53 +462,85 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
 ) -> Selection<ResolvedImplInstance<'db>> {
-    match resolve_trait_impl_instance_query(db, solve_cx, inst) {
-        ImplSelection::Unique(resolved) => Selection::Unique(resolved),
-        ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
-        ImplSelection::PendingDependency(reason) => Selection::PendingDependency(reason),
-        ImplSelection::NotFound => Selection::NotFound,
+    match resolve_trait_impl_instance_detailed_query(db, solve_cx, inst) {
+        DetailedImplSelection::Unique(resolved) => Selection::Unique(resolved),
+        DetailedImplSelection::Ambiguous | DetailedImplSelection::Incomplete(_) => {
+            Selection::Ambiguous(IndexSet::new())
+        }
+        DetailedImplSelection::PendingDependency(reason) => Selection::PendingDependency(reason),
+        DetailedImplSelection::MappingFailed(_) | DetailedImplSelection::NotFound => {
+            Selection::NotFound
+        }
     }
 }
 
-/// An implementation selection, without candidates for an ambiguous one.
+pub(crate) fn resolve_trait_impl_instance_detailed<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+) -> DetailedImplSelection<'db> {
+    resolve_trait_impl_instance_detailed_query(db, solve_cx, inst)
+}
+
+/// An implementation selection preserving incomplete solver stops and mapping
+/// failures separately from ambiguity or absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-enum ImplSelection<'db> {
+pub(crate) enum DetailedImplSelection<'db> {
     PendingDependency(super::trait_resolution::PendingReason),
     Unique(ResolvedImplInstance<'db>),
     Ambiguous,
+    Incomplete(super::trait_resolution::TraitSolveCompletion),
+    MappingFailed(ImplementorId<'db>),
     NotFound,
 }
 
 /// Call sites and method checks select the same implementations repeatedly.
 #[salsa::tracked(returns(copy), cycle_initial = resolve_trait_impl_instance_cycle_initial)]
-fn resolve_trait_impl_instance_query<'db>(
+fn resolve_trait_impl_instance_detailed_query<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
-) -> ImplSelection<'db> {
+) -> DetailedImplSelection<'db> {
+    use super::trait_resolution::DetailedSelection;
     let assumptions = solve_cx.assumptions();
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
-    match solve_cx.select_impl(db, inst) {
+    match solve_cx.select_impl_detailed(db, inst) {
         // A unique proof can still bind a caller's inference variables.
         // Instance construction has no caller table to commit those bindings.
-        Selection::Unique(_)
+        DetailedSelection::Unique(_)
             if super::visitor::collect_flags(db, inst)
                 .contains(super::ty_def::TyFlags::HAS_VAR) =>
         {
-            ImplSelection::Ambiguous
+            DetailedImplSelection::Ambiguous
         }
-        Selection::Unique(selected) => complete_selected_impl(db, selected)
-            .and_then(|selected| instantiate_selected_impl(db, selected, inst))
-            .map_or(ImplSelection::NotFound, ImplSelection::Unique),
+        DetailedSelection::Unique(selected) => resolve_selected_impl_instance(db, selected, inst),
         // There is deliberately no resolved instance for a non-unique
         // selection. Re-unifying each candidate would both fabricate evidence
         // the caller must not consume and attempt to fold inference variables
         // owned by the caller through a fresh local table.
-        Selection::Ambiguous(_) => ImplSelection::Ambiguous,
-        Selection::PendingDependency(reason) => ImplSelection::PendingDependency(reason),
-        Selection::NotFound => ImplSelection::NotFound,
+        DetailedSelection::Ambiguous(_) => DetailedImplSelection::Ambiguous,
+        DetailedSelection::Incomplete { completion, .. } => {
+            DetailedImplSelection::Incomplete(completion)
+        }
+        DetailedSelection::PendingDependency(reason) => {
+            DetailedImplSelection::PendingDependency(reason)
+        }
+        DetailedSelection::NotFound => DetailedImplSelection::NotFound,
     }
+}
+
+fn resolve_selected_impl_instance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    selected: ImplementorId<'db>,
+    inst: TraitInstId<'db>,
+) -> DetailedImplSelection<'db> {
+    complete_selected_impl(db, selected)
+        .and_then(|selected| instantiate_selected_impl(db, selected, inst))
+        .map_or(
+            DetailedImplSelection::MappingFailed(selected),
+            DetailedImplSelection::Unique,
+        )
 }
 
 /// A selection that needs itself does not hold. Normalizing a goal under the
@@ -520,8 +552,8 @@ fn resolve_trait_impl_instance_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _inst: TraitInstId<'db>,
-) -> ImplSelection<'db> {
-    ImplSelection::NotFound
+) -> DetailedImplSelection<'db> {
+    DetailedImplSelection::NotFound
 }
 
 /// A selected method retains the proof origin and the nominal trait reference.
@@ -1652,8 +1684,14 @@ mod tests {
     use camino::Utf8PathBuf;
     use common::indexmap::IndexMap;
 
-    use super::{TraitInstId, impls_for_trait_def, resolve_trait_impl_instance};
+    use super::{
+        DetailedImplSelection, TraitInstId, impls_for_trait_def, resolve_selected_impl_instance,
+        resolve_trait_impl_instance,
+    };
+    use crate::analysis::ty::adt_def::AdtRef;
+    use crate::analysis::ty::trait_lower::lower_impl_trait_header;
     use crate::analysis::ty::trait_resolution::{Selection, TraitSolveCx};
+    use crate::analysis::ty::ty_def::TyId;
     use crate::hir_def::{IdentId, ItemKind};
     use crate::test_db::HirAnalysisTestDb;
 
@@ -1754,5 +1792,39 @@ fn probe(value: own Wrapper<u16>) {}
         assert!(template.has_param(&db));
         assert_eq!(instantiated.pretty_print(&db).to_string(), "u16");
         assert_eq!(resolved.impl_args(&db), &[instantiated]);
+    }
+
+    #[test]
+    fn resolve_selected_impl_instance_preserves_mapping_failure() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("mapping_failed_selection.fe"),
+            "trait Mark {}\nstruct A {}\nstruct B {}\nimpl Mark for A {}\n",
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let mark = top_mod
+            .all_traits(&db)
+            .iter()
+            .copied()
+            .find(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Mark"))
+            .unwrap();
+        let b = top_mod
+            .all_structs(&db)
+            .iter()
+            .copied()
+            .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "B"))
+            .unwrap();
+        let impl_a = top_mod.all_impl_traits(&db)[0];
+        let selected = lower_impl_trait_header(&db, impl_a).expect("impl header");
+        let mismatched_goal = TraitInstId::new_simple(
+            &db,
+            mark,
+            vec![TyId::adt(&db, AdtRef::Struct(b).as_adt(&db))],
+        );
+        assert!(matches!(
+            resolve_selected_impl_instance(&db, selected, mismatched_goal),
+            DetailedImplSelection::MappingFailed(failed) if failed == selected
+        ));
     }
 }
