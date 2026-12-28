@@ -15,7 +15,8 @@ use crate::analysis::name_resolution;
 use crate::analysis::ty;
 use crate::analysis::ty::const_ty::ConstBodyLowering;
 use crate::analysis::ty::diagnostics::{
-    ExportIssue, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection, TyLowerDiag, VariadicIssue,
+    ExportIssue, KindParamIssue, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection,
+    TyLowerDiag, VariadicIssue,
 };
 use crate::analysis::ty::effects::EffectKeyKind;
 use crate::analysis::ty::generic_defaults::{default_dependencies, type_default_diags};
@@ -48,9 +49,8 @@ use crate::analysis::ty::trait_def::{ImplementorId, TraitInstId, impls_for_trait
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
     VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
-    constraints_for, has_access_in_every_impl, header_constraints_for, lower_hir_kind_local,
-    param_env, returned_shapes, shape_contract_diag, signature_mentions_maybe_mut,
-    trait_returns_shape, trait_self_predicate,
+    constraints_for, has_access_in_every_impl, header_constraints_for, param_env, returned_shapes,
+    shape_contract_diag, signature_mentions_maybe_mut, trait_returns_shape, trait_self_predicate,
 };
 
 /// Unified "pull" diagnostics surface for HIR items and views.
@@ -395,7 +395,9 @@ impl<'db> Func<'db> {
         let wasm = db.compilation_settings().target(db) == Target::Wasm;
         [
             (!self.vis(db).is_pub()).then(|| (self.span().name().into(), ExportIssue::NotPub)),
-            (GenericParamOwner::Func(self).params(db).next().is_some())
+            GenericParamOwner::Func(self)
+                .params_list(db)
+                .has_declared_params(db)
                 .then(|| (self.span().generic_params().into(), ExportIssue::Generic)),
             (!wasm && !self.declared_effects(db).data(db).is_empty())
                 .then(|| (self.span().effects().into(), ExportIssue::Effects)),
@@ -447,7 +449,9 @@ impl<'db> Func<'db> {
                     VariadicIssue::NotNative,
                 )
             }),
-            (GenericParamOwner::Func(self).params(db).next().is_some())
+            GenericParamOwner::Func(self)
+                .params_list(db)
+                .has_declared_params(db)
                 .then(|| (self.span().generic_params().into(), VariadicIssue::Generic)),
             (!self.declared_effects(db).data(db).is_empty())
                 .then(|| (self.span().effects().into(), VariadicIssue::Effects)),
@@ -911,9 +915,16 @@ impl<'db> Trait<'db> {
             };
             let subject = TyId::assoc_ty(db, formal, name);
             let actual_kind = subject.kind(db);
-            for (idx, expected) in assoc.kind_bounds(db) {
+            for (idx, kb) in assoc.raw_kind_bounds(db) {
+                let span = assoc.span().bounds().bound(idx).kind_bound();
+                if matches!(kb, crate::hir_def::KindBound::Shape)
+                    || ty::ty_lower::kind_bound_has_param(kb)
+                {
+                    diags.push(TyLowerDiag::KindBoundNotAllowed(span.into()).into());
+                    continue;
+                }
+                let expected = ty::ty_lower::lower_kind_in_scope(db, scope, kb);
                 if !actual_kind.does_match(&expected) {
-                    let span = assoc.span().bounds().bound(idx).kind_bound();
                     diags.push(
                         TyLowerDiag::InconsistentKindBound {
                             span: span.into(),
@@ -2478,6 +2489,33 @@ impl<'db> Diagnosable<'db> for AdtRef<'db> {
     }
 }
 
+impl crate::hir_def::KindBound {
+    /// Parameter bounds and where clauses check names in the same scope as lowering.
+    pub(crate) fn bound_diag<'db>(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        ty: TyId<'db>,
+        span: DynLazySpan<'db>,
+    ) -> Option<TyDiagCollection<'db>> {
+        let (bound, missing) = ty::ty_lower::resolve_kind_bound(db, scope, self);
+        if let Some(name) = missing {
+            return Some(
+                TyLowerDiag::KindParam {
+                    span,
+                    name,
+                    issue: KindParamIssue::Unbound,
+                }
+                .into(),
+            );
+        }
+        if ty.kind(db).does_match(&bound) {
+            return None;
+        }
+        Some(TyLowerDiag::InconsistentKindBound { span, ty, bound }.into())
+    }
+}
+
 impl<'db> GenericParamOwner<'db> {
     pub fn diags_params_defined_in_parent(
         self,
@@ -2650,22 +2688,10 @@ impl<'db> GenericParamOwner<'db> {
             let Some(ty) = param_set.param_by_original_idx(db, view.idx) else {
                 continue;
             };
-            let actual = ty.kind(db);
-
             for (i, bound) in tp.bounds.iter().enumerate() {
                 if let TypeBound::Kind(Partial::Present(kb)) = bound {
-                    let expected = lower_hir_kind_local(kb);
-                    if !actual.does_match(&expected) {
-                        let span = view.span().into_type_param().bounds().bound(i).kind_bound();
-                        out.push(
-                            TyLowerDiag::InconsistentKindBound {
-                                span: span.into(),
-                                ty,
-                                bound: expected,
-                            }
-                            .into(),
-                        );
-                    }
+                    let span = view.span().into_type_param().bounds().bound(i).kind_bound();
+                    out.extend(kb.bound_diag(db, self.scope(), ty, span.into()));
                 }
             }
         }
@@ -2790,6 +2816,80 @@ impl<'db> GenericParamView<'db> {
     }
 }
 
+impl<'db> GenericParamOwner<'db> {
+    fn diags_kind_params(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        use rustc_hash::FxHashSet;
+
+        let mut out = Vec::new();
+        let params_list = self.params_list(db);
+        let kind_params = params_list.kind_params(db);
+        if kind_params.is_empty() {
+            return out;
+        }
+        let allowed_owner = matches!(
+            self,
+            GenericParamOwner::Trait(_) | GenericParamOwner::ImplTrait(_)
+        );
+        let ordinary_names: FxHashSet<_> = params_list
+            .data(db)
+            .iter()
+            .filter_map(|p| p.name().to_opt())
+            .collect();
+        let mut seen_names = FxHashSet::default();
+        let param_set = crate::analysis::ty::ty_lower::collect_generic_params(db, self);
+        let offset = param_set.offset_to_explicit_params_position(db);
+        let mut header_uses = FxHashSet::default();
+        for param in &param_set.params(db)[offset..] {
+            param.kind(db).collect_kind_params(&mut header_uses);
+        }
+
+        for (ord, kp) in kind_params.iter().enumerate() {
+            let span: DynLazySpan<'db> = self.params_span().param(kp.ast_idx(ord)).into();
+            if !allowed_owner || kp.ordinary_before != 0 {
+                out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                continue;
+            }
+            let Some(name) = kp.name.to_opt() else {
+                continue;
+            };
+            let kind_param = crate::analysis::ty::ty_def::KindParam {
+                scope: self.scope(),
+                idx: ord,
+                name,
+            };
+            let issue = match name.data(db).as_str() {
+                "Constraint" | "shape" | "const" | "kind" | "Self" => KindParamIssue::Reserved,
+                _ if !seen_names.insert(name) => KindParamIssue::Duplicate,
+                _ if ordinary_names.contains(&name) => KindParamIssue::ConflictsWithParam,
+                _ if !header_uses.contains(&kind_param) => KindParamIssue::Unused,
+                _ => continue,
+            };
+            out.push(TyLowerDiag::KindParam { span, name, issue }.into());
+        }
+        if let GenericParamOwner::Trait(t) = self {
+            let mut self_uses = FxHashSet::default();
+            t.self_param(db)
+                .kind(db)
+                .collect_kind_params(&mut self_uses);
+            for (ord, kp) in kind_params.iter().enumerate() {
+                if let Some(name) = kp.name.to_opt() {
+                    let kind_param = crate::analysis::ty::ty_def::KindParam {
+                        scope: self.scope(),
+                        idx: ord,
+                        name,
+                    };
+                    if self_uses.contains(&kind_param) {
+                        let span: DynLazySpan<'db> =
+                            self.params_span().param(kp.ast_idx(ord)).into();
+                        out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
@@ -2798,6 +2898,7 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
         out.extend(self.diags_check_duplicate_names(db));
         out.extend(self.diags_const_param_types(db));
         out.extend(self.diags_params_defined_in_parent(db));
+        out.extend(self.diags_kind_params(db));
         out.extend(self.diags_kind_bounds(db));
         out.extend(self.diags_trait_bounds(db));
         out.extend(self.diags_non_trailing_defaults(db));

@@ -400,7 +400,10 @@ pub(crate) struct GenericArgError<'db> {
     pub from_default: bool,
     pub origin: ArgumentFailureOrigin,
     pub cause: InvalidCause<'db>,
-    pub diagnostic_owner: Option<DefaultDiagnosticOwner<'db>>,
+    /// A fully populated application whose kind depends on a pending argument.
+    /// Trait matching still needs its rigid arguments to rule out unrelated impls.
+    pub pending_args: Option<Box<[TyId<'db>]>>,
+    pub diagnostic_owner: Option<Box<DefaultDiagnosticOwner<'db>>>,
 }
 
 impl<'db> GenericArgError<'db> {
@@ -433,6 +436,80 @@ pub(crate) fn check_argument<'db>(
     if !kind.does_match(arg.kind(db)) {
         return Err(ArgumentFailure::Local(InvalidCause::KindMismatch {
             expected: Some(kind.clone()),
+            given: arg,
+        }));
+    }
+    if let Some(cause) = first_invalid_ty_cause(db, arg) {
+        return Err(ArgumentFailure::Forwarded(cause));
+    }
+    Ok(arg)
+}
+
+// Written applications match opaque caller kinds. A call also owns the
+// inference variables in its implicit arguments and can refine them.
+enum ArgumentKinds<'a, 'db> {
+    Written(super::ty_def::KindMatcher<'db>),
+    Call(&'a mut super::ty_def::KindUnifier<'db>),
+}
+
+impl<'db> ArgumentKinds<'_, 'db> {
+    fn fresh_var(&mut self) -> Kind<'db> {
+        match self {
+            Self::Written(m) => m.fresh_var(),
+            Self::Call(u) => u.fresh_var(),
+        }
+    }
+
+    fn unify(
+        &mut self,
+        formal: &Kind<'db>,
+        actual: &Kind<'db>,
+    ) -> Result<(), super::ty_def::KindUnifyError<'db>> {
+        match self {
+            Self::Written(m) => m.unify(formal, actual),
+            Self::Call(u) => u.unify(formal, actual),
+        }
+    }
+
+    fn resolve(&self, kind: &Kind<'db>) -> Kind<'db> {
+        match self {
+            Self::Written(m) => m.resolve(kind),
+            Self::Call(u) => u.resolve(kind),
+        }
+    }
+
+    fn unsolved(&self, var: &Kind<'db>) -> bool {
+        match self {
+            Self::Written(m) => m.solution(var).is_none(),
+            Self::Call(u) => u.resolve(var) == *var,
+        }
+    }
+}
+
+fn check_argument_with_kind_unifier<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arg: TyId<'db>,
+    declared_kind: &Kind<'db>,
+    kind_map: &super::ty_def::KindSubst<'db>,
+    kind_unifier: &mut ArgumentKinds<'_, 'db>,
+    expected: Option<TyId<'db>>,
+    evaluate: bool,
+) -> Result<TyId<'db>, ArgumentFailure<'db>> {
+    if let Some(cause) = arg.invalid_cause(db) {
+        return Err(ArgumentFailure::Forwarded(cause));
+    }
+    let arg = arg.check_argument_const(db, expected, evaluate)?;
+    // Only a formal declared directly as `shape` enables tuple-to-shape
+    // conversion; inferring `K = shape` through another argument must not.
+    let arg = tuple_as_shape(db, declared_kind, arg);
+    let expected_kind = declared_kind.subst_kind_params(kind_map);
+    if let Err(error) = kind_unifier.unify(&expected_kind, arg.kind(db)) {
+        if let Some(cause) = error.domain_cause(db) {
+            return Err(ArgumentFailure::Forwarded(cause));
+        }
+        let resolved_expected = kind_unifier.resolve(&expected_kind);
+        return Err(ArgumentFailure::Local(InvalidCause::KindMismatch {
+            expected: Some(resolved_expected),
             given: arg,
         }));
     }
@@ -485,6 +562,46 @@ impl<'db> GenericParamTypeSet<'db> {
         provided: &[TyId<'db>],
         application: DefaultApplication<'_, 'db>,
     ) -> Result<Vec<TyId<'db>>, GenericArgError<'db>> {
+        self.complete_with_kinds(
+            db,
+            implicit,
+            provided,
+            application,
+            ArgumentKinds::Written(Default::default()),
+        )
+    }
+
+    pub(crate) fn complete_call_args(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        implicit: &[TyId<'db>],
+        provided: &[TyId<'db>],
+        application: DefaultApplication<'_, 'db>,
+        table: &mut super::unify::UnificationTable<'db>,
+    ) -> Result<Vec<TyId<'db>>, GenericArgError<'db>> {
+        let kinds = table.kind_unifier();
+        let snapshot = kinds.snapshot();
+        let result = self.complete_with_kinds(
+            db,
+            implicit,
+            provided,
+            application,
+            ArgumentKinds::Call(kinds),
+        );
+        if result.is_err() {
+            kinds.rollback_to(snapshot);
+        }
+        result
+    }
+
+    fn complete_with_kinds(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        implicit: &[TyId<'db>],
+        provided: &[TyId<'db>],
+        application: DefaultApplication<'_, 'db>,
+        mut kind_unifier: ArgumentKinds<'_, 'db>,
+    ) -> Result<Vec<TyId<'db>>, GenericArgError<'db>> {
         let offset = self.offset_to_explicit_params_position(db);
         let params = self.params(db);
         let owner = GenericParamOwner::from_item_opt(self.scope(db).item())
@@ -499,6 +616,7 @@ impl<'db> GenericParamTypeSet<'db> {
                 from_default: false,
                 origin: ArgumentFailureOrigin::Application,
                 cause: InvalidCause::TypeLoweringCycle,
+                pending_args: None,
                 diagnostic_owner: None,
             });
         }
@@ -511,8 +629,35 @@ impl<'db> GenericParamTypeSet<'db> {
                     expected: self.explicit_param_count(db),
                     given: provided.len(),
                 },
+                pending_args: None,
                 diagnostic_owner: None,
             });
+        }
+
+        let kind_map: super::ty_def::KindSubst<'db> = std::iter::once(owner)
+            .chain(owner.parent(db))
+            .flat_map(|decl| super::ty_lower::owner_kind_params(db, decl))
+            .map(|kp| (kp, kind_unifier.fresh_var()))
+            .collect();
+        if !kind_map.is_empty() {
+            for (&formal, &arg) in params.iter().zip(implicit.iter()) {
+                let expected_kind = formal.kind(db).subst_kind_params(&kind_map);
+                if let Err(error) = kind_unifier.unify(&expected_kind, arg.kind(db)) {
+                    return Err(GenericArgError {
+                        index: 0,
+                        from_default: false,
+                        origin: ArgumentFailureOrigin::Application,
+                        cause: error.domain_cause(db).unwrap_or_else(|| {
+                            InvalidCause::KindMismatch {
+                                expected: Some(kind_unifier.resolve(&expected_kind)),
+                                given: arg,
+                            }
+                        }),
+                        pending_args: None,
+                        diagnostic_owner: None,
+                    });
+                }
+            }
         }
         let mut args = implicit.to_vec();
         let completion: Result<(), GenericArgError<'db>> = (|| {
@@ -548,6 +693,7 @@ impl<'db> GenericParamTypeSet<'db> {
                                     from_default: true,
                                     origin: ArgumentFailureOrigin::Application,
                                     cause: InvalidCause::Other,
+                                    pending_args: None,
                                     diagnostic_owner: None,
                                 })?,
                         )
@@ -576,12 +722,21 @@ impl<'db> GenericParamTypeSet<'db> {
                 // Deferred metadata and omitted defaults stay unevaluated.
                 let evaluate = application.evaluates()
                     || (!from_default && !arg.preserves_const_arg_metadata(db));
-                let checked = check_argument(db, arg, formal.kind(db), expected, evaluate);
-                let checked = checked.map_err(|failure| GenericArgError {
+                let checked = check_argument_with_kind_unifier(
+                    db,
+                    arg,
+                    formal.kind(db),
+                    &kind_map,
+                    &mut kind_unifier,
+                    expected,
+                    evaluate,
+                )
+                .map_err(|failure| GenericArgError {
                     index: source_param_idx,
                     from_default,
                     origin: failure.origin(),
                     cause: failure.into_cause(),
+                    pending_args: None,
                     diagnostic_owner: None,
                 });
                 // Call probes, ADT and trait applications retain every argument, including
@@ -601,6 +756,37 @@ impl<'db> GenericParamTypeSet<'db> {
                     other => other?,
                 };
                 args.push(arg);
+            }
+            if !kind_map.is_empty() && args.len() == params.len() {
+                for (_, kv) in &kind_map {
+                    if kind_unifier.unsolved(kv) {
+                        if let Some(reason) = super::visitor::pending_reason(db, args.as_slice()) {
+                            return Err(GenericArgError {
+                                index: args.len().saturating_sub(offset + 1),
+                                from_default: false,
+                                origin: ArgumentFailureOrigin::Application,
+                                cause: InvalidCause::PendingDependency(reason, None),
+                                pending_args: Some(args[offset..].into()),
+                                diagnostic_owner: None,
+                            });
+                        }
+                        let given = args
+                            .last()
+                            .copied()
+                            .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other));
+                        return Err(GenericArgError {
+                            index: args.len().saturating_sub(offset + 1),
+                            from_default: false,
+                            origin: ArgumentFailureOrigin::Application,
+                            cause: InvalidCause::KindMismatch {
+                                expected: Some(kind_unifier.resolve(kv)),
+                                given,
+                            },
+                            pending_args: None,
+                            diagnostic_owner: None,
+                        });
+                    }
+                }
             }
             Ok(())
         })();
@@ -700,9 +886,12 @@ fn default_arg<'db>(
             from_default: true,
             origin: ArgumentFailureOrigin::Input,
             cause,
-            diagnostic_owner: owned.then_some(DefaultDiagnosticOwner {
-                owner,
-                param: index,
+            pending_args: None,
+            diagnostic_owner: owned.then(|| {
+                Box::new(DefaultDiagnosticOwner {
+                    owner,
+                    param: index,
+                })
             }),
         }
     })?;
@@ -1167,6 +1356,11 @@ pub(crate) fn complete_closed_family_defaults<'db>(
     if args.len() >= total_explicit {
         return;
     }
+    let mut unifier = ArgumentKinds::Written(Default::default());
+    let kind_map: super::ty_def::KindSubst<'db> = super::ty_lower::owner_kind_params(db, owner)
+        .into_iter()
+        .map(|param| (param, unifier.fresh_var()))
+        .collect();
     let initial_len = args.len();
     let params = set.params(db);
     let mut completed_prefix = Vec::with_capacity(total_explicit);
@@ -1188,7 +1382,15 @@ pub(crate) fn complete_closed_family_defaults<'db>(
             return;
         };
         let evaluate = !arg.preserves_const_arg_metadata(db);
-        let Ok(checked) = check_argument(db, arg, formal.kind(db), expected, evaluate) else {
+        let Ok(checked) = check_argument_with_kind_unifier(
+            db,
+            arg,
+            formal.kind(db),
+            &kind_map,
+            &mut unifier,
+            expected,
+            evaluate,
+        ) else {
             return;
         };
         completed_prefix.push(checked);
@@ -1218,7 +1420,15 @@ pub(crate) fn complete_closed_family_defaults<'db>(
         let Ok(Some(arg)) = default_arg(db, owner, index, &subst, application) else {
             break;
         };
-        let Ok(checked) = check_argument(db, arg, formal.kind(db), expected, false) else {
+        let Ok(checked) = check_argument_with_kind_unifier(
+            db,
+            arg,
+            formal.kind(db),
+            &kind_map,
+            &mut unifier,
+            expected,
+            false,
+        ) else {
             break;
         };
         completed_prefix.push(checked);
@@ -1997,8 +2207,8 @@ fn ok_fixed<P: * -> * = Fixed<4>>() {}
             .complete_args(&db, &[], &[], DefaultApplication::CheckedMetadata(&context))
             .unwrap_err();
         assert_eq!(
-            error.diagnostic_owner,
-            Some(DefaultDiagnosticOwner {
+            error.diagnostic_owner.as_deref(),
+            Some(&DefaultDiagnosticOwner {
                 owner: func.into(),
                 param: SourceParamIndex(0),
             })
@@ -2107,6 +2317,25 @@ trait Tr<const N: usize = { Fixed::len() }> where Fixed: Len<Self> {}
         let mut args = Vec::new();
         complete_closed_family_defaults(&db, tr, &LoweringContext::new(), &mut args);
         assert!(args.is_empty(), "N must stay open until Self is known");
+    }
+
+    #[test]
+    fn kind_polymorphic_family_completes_closed_default() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "kind_default.fe".into(),
+            "trait F<kind K, A: (K), B = u8> {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let mut args = vec![TyId::bool(&db)];
+        complete_closed_family_defaults(
+            &db,
+            module.all_traits(&db)[0],
+            &LoweringContext::new(),
+            &mut args,
+        );
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1].pretty_print(&db), "u8");
     }
 
     #[test]

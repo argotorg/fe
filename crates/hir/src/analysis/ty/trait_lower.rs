@@ -903,6 +903,10 @@ fn complete_trait_args_reporting<'db>(
         trait_
             .param_set(db)
             .complete_args(db, &[self_ty], provided, application())
+            .or_else(|mut error| match error.pending_args.take() {
+                Some(args) => Ok(args.into_vec()),
+                None => Err(error),
+            })
     };
     let non_self_completed = complete(self_ty, explicit).map_err(|error| match error.cause {
         // A surplus argument is one too many whatever it is.

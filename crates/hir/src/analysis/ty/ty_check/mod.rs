@@ -2824,18 +2824,6 @@ impl<'db> TyChecker<'db> {
         !collect_flags(self.db, goal).intersects(TyFlags::HAS_VAR | TyFlags::HAS_INVALID)
     }
 
-    fn dedup_equivalent_trait_insts(&self, insts: Vec<TraitInstId<'db>>) -> Vec<TraitInstId<'db>> {
-        let db = self.db;
-        let mut seen = FxHashSet::default();
-        let mut unique = Vec::new();
-        for inst in insts {
-            if seen.insert(Canonical::new(db, inst)) {
-                unique.push(inst);
-            }
-        }
-        unique
-    }
-
     fn dedup_equivalent_pending_method_candidates(
         &self,
         candidates: Vec<env::PendingMethodCandidate<'db>>,
@@ -2844,7 +2832,7 @@ impl<'db> TyChecker<'db> {
         let mut seen = FxHashSet::default();
         let mut unique = Vec::new();
         for candidate in candidates {
-            if seen.insert(Canonical::new(db, candidate.inst)) {
+            if seen.insert((Canonical::new(db, candidate.inst), candidate.refinements)) {
                 unique.push(candidate);
             }
         }
@@ -2876,73 +2864,16 @@ impl<'db> TyChecker<'db> {
         match bound {
             PredicateSource::GenericParamBound {
                 owner,
-                param_idx,
+                ast_idx,
                 bound_idx,
-            } => match owner {
-                GenericParamOwner::Func(func) => func
-                    .span()
-                    .generic_params()
-                    .param(param_idx)
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-                GenericParamOwner::Struct(struct_) => struct_
-                    .span()
-                    .generic_params()
-                    .param(param_idx)
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-                GenericParamOwner::Enum(enum_) => enum_
-                    .span()
-                    .generic_params()
-                    .param(param_idx)
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-                GenericParamOwner::TypeAlias(type_alias) => type_alias
-                    .span()
-                    .generic_params()
-                    .param(param_idx)
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-                GenericParamOwner::Impl(impl_) => impl_
-                    .span()
-                    .generic_params()
-                    .param(param_idx)
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-                GenericParamOwner::Trait(trait_) => trait_
-                    .span()
-                    .generic_params()
-                    .param(param_idx)
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-                GenericParamOwner::ImplTrait(impl_trait) => impl_trait
-                    .span()
-                    .generic_params()
-                    .param(param_idx)
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-            },
+            } => owner
+                .params_span()
+                .param(ast_idx)
+                .into_type_param()
+                .bounds()
+                .bound(bound_idx)
+                .trait_bound()
+                .into(),
             PredicateSource::WherePredicateBound {
                 owner,
                 pred_idx,
@@ -3076,13 +3007,19 @@ impl<'db> TyChecker<'db> {
                 // whether any different instance exists. `NotFound` is only
                 // returned after saturation; resource/depth stops remain
                 // incomplete and cannot justify committing inference.
-                let first_projected = ambiguous
-                    .first()
-                    .map(|solution| Canonical::new(db, solution.value.inst));
+                let first_projected = ambiguous.first().map(|solution| {
+                    (
+                        Canonical::new(db, solution.value.inst),
+                        solution.refinements,
+                    )
+                });
                 let fallback_proved_complete = completion.hit_root_answer_limit()
                     && first_projected.is_some_and(|first_projected| {
                         ambiguous.iter().all(|solution| {
-                            Canonical::new(db, solution.value.inst) == first_projected
+                            (
+                                Canonical::new(db, solution.value.inst),
+                                solution.refinements,
+                            ) == first_projected
                         }) && goal_query_has_no_distinct_solution(
                             db,
                             solve_cx,
@@ -3093,20 +3030,30 @@ impl<'db> TyChecker<'db> {
                 let answers_complete_for_inference =
                     completion.is_saturated() || fallback_proved_complete;
 
-                let mut candidates: Vec<_> = ambiguous
-                    .iter()
-                    .map(|solution| query.extract_solution(&mut self.table, *solution).inst)
+                // Compare answers in the canonical universe. Applying an answer
+                // binds caller kinds, so only materialize a unique inference.
+                let mut seen = FxHashSet::default();
+                let candidates: Vec<_> = ambiguous
+                    .into_iter()
+                    .filter(|answer| {
+                        seen.insert((Canonical::new(db, answer.value.inst), answer.refinements))
+                    })
                     .collect();
-                candidates.retain(|candidate| !self.has_dead_inference_keys(candidate));
-                let candidates = self.dedup_equivalent_trait_insts(candidates);
 
-                if let [solution] = candidates.as_slice()
+                if let [answer] = candidates.as_slice()
                     && answers_complete_for_inference
                     && !goal.self_ty(db).has_var(db)
                 {
-                    if self.table.unify(goal, *solution).is_ok()
-                        && self.normalize_trait_goal(goal) != goal
+                    let snapshot = self.table.snapshot();
+                    let solution = query.extract_solution(&mut self.table, *answer).inst;
+                    if self.has_dead_inference_keys(&solution)
+                        || self.table.unify(goal, solution).is_err()
                     {
+                        self.table.rollback_to(snapshot);
+                        return TraitObligationOutcome::Discharged;
+                    }
+                    self.table.commit(snapshot);
+                    if self.normalize_trait_goal(goal) != goal {
                         TraitObligationOutcome::Progressed
                     } else {
                         TraitObligationOutcome::Discharged
@@ -3123,7 +3070,10 @@ impl<'db> TyChecker<'db> {
                         };
                         self.push_diag(BodyDiag::AmbiguousTraitInst {
                             primary: obligation.span.clone(),
-                            cands: candidates.into_iter().collect(),
+                            cands: candidates
+                                .into_iter()
+                                .map(|answer| answer.value.inst)
+                                .collect(),
                             required_by,
                         });
                         return TraitObligationOutcome::Discharged;
@@ -3509,6 +3459,12 @@ impl<'db> TyChecker<'db> {
         let db = self.db;
         let body = self.env.body();
         let call_span = pending.expr.span(body);
+        if candidate
+            .refinements
+            .is_some_and(|eqs| !eqs.apply(&mut self.table))
+        {
+            return;
+        }
         let inst = candidate.inst;
 
         let func_ty = self.instantiate_trait_method_to_term(candidate.method, recv_ty, inst);
@@ -3812,6 +3768,12 @@ impl<'db> TyChecker<'db> {
         let mut keeps_literal_defaults = false;
         let mut fixed_ret_ty = None;
         let viability = (|| {
+            if candidate
+                .refinements
+                .is_some_and(|eqs| !eqs.apply(&mut self.table))
+            {
+                return Viability::Incompatible;
+            }
             let inst = candidate.inst;
             let inst_self = self.table.instantiate_to_term(inst.self_ty(db));
             if self.table.unify(inst_self, recv_ty).is_err() {
@@ -5335,7 +5297,9 @@ impl<'db> TyChecker<'db> {
             return ty;
         }
 
-        while let Some(prop) = ty.applicable_ty(self.db) {
+        while !ty.is_star_kind(self.db)
+            && let Some(prop) = ty.applicable_ty(self.db)
+        {
             let (_, args) = ty.decompose_ty_app(self.db);
             let param_index = args.len();
             let param_ty = callable.params(self.db).get(param_index).copied();

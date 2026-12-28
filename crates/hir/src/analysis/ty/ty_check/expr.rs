@@ -221,7 +221,7 @@ enum AssignLhsStatus {
 #[derive(Debug, Clone, Default)]
 pub(super) struct EffectCommitPlan<'db> {
     key_match: Option<KeyMatchCommit<'db>>,
-    trait_solutions: SmallVec<[(TraitInstId<'db>, Solution<TraitGoalSolution<'db>>); 2]>,
+    trait_solutions: SmallVec<[(TraitInstId<'db>, Solution<'db, TraitGoalSolution<'db>>); 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -2604,9 +2604,11 @@ impl<'db> TyChecker<'db> {
             .candidates
             .into_iter()
             .map(|candidate| {
-                let inst = canonical.extract_solution(&mut self.table, candidate.cand.inst);
+                let (inst, refinements) =
+                    canonical.defer_solution(&mut self.table, candidate.cand.inst);
                 let inst = self.specialize_same_trait_method_inst(method_name, inst);
                 PendingMethodCandidate {
+                    refinements,
                     inst,
                     method: candidate.cand.method,
                     needs_confirmation: candidate.needs_confirmation,
@@ -2650,7 +2652,7 @@ impl<'db> TyChecker<'db> {
         let mut unsat = Vec::new();
         for (cand, needs_confirmation) in unproven {
             if needs_confirmation {
-                let inst = canonical.extract_solution(&mut self.table, cand.inst);
+                let inst = canonical.preview_solution(&mut self.table, cand.inst);
                 if matches!(
                     is_goal_satisfiable(db, solve_cx, inst),
                     GoalSatisfiability::UnSat(_)
@@ -2868,18 +2870,9 @@ impl<'db> TyChecker<'db> {
         def: Trait<'db>,
         receiver_ty: TyId<'db>,
     ) -> TraitInstId<'db> {
-        let args: Vec<_> = def
-            .params(self.db)
-            .iter()
-            .enumerate()
-            .map(|(i, &param)| {
-                if i == 0 {
-                    param
-                } else {
-                    self.table.new_var_from_param(param)
-                }
-            })
-            .collect();
+        let args = self
+            .table
+            .instantiate_with_fresh_vars(def.params(self.db).to_vec());
         let inst = TraitInstId::new_simple(self.db, def, args);
         self.trait_inst_with_self(inst, receiver_ty)
     }
@@ -4230,7 +4223,7 @@ impl<'db> TyChecker<'db> {
     pub(super) fn commit_trait_goal_solution(
         &mut self,
         trait_goal: TraitInstId<'db>,
-        solution: Solution<TraitGoalSolution<'db>>,
+        solution: Solution<'db, TraitGoalSolution<'db>>,
     ) -> TraitGoalSolution<'db> {
         let canonical_goal = Canonicalized::new(self.db, trait_goal);
         let solved = canonical_goal.extract_solution(&mut self.table, solution);
@@ -4801,6 +4794,7 @@ impl<'db> TyChecker<'db> {
                         let inst =
                             self.trait_inst_for_receiver(literal_trait.def, receiver_prop.ty);
                         Some(PendingMethodCandidate {
+                            refinements: None,
                             inst,
                             method,
                             needs_confirmation: true,
@@ -4992,9 +4986,13 @@ impl<'db> TyChecker<'db> {
                         let snapshot = self.snapshot_state();
                         let fits = (|| {
                             let db = self.db;
-                            let func_ty = self
+                            // An impl parameter and a method parameter can
+                            // share a kind. Open both in the same probe.
+                            let def = CallableDef::Func(method);
+                            let fresh = self
                                 .table
-                                .instantiate_to_term(TyId::func(db, CallableDef::Func(method)));
+                                .instantiate_with_fresh_vars(def.params(db).to_vec());
+                            let func_ty = TyId::foldl(db, TyId::func(db, def), &fresh);
                             let Ok(mut callable) =
                                 Callable::new(db, func_ty, method_span.clone(), None)
                             else {
@@ -5332,14 +5330,12 @@ impl<'db> TyChecker<'db> {
         for ((arg, arg_span), binding) in
             crate::analysis::ty::ty_error::path_generic_args(self.db, path, path_span).zip(bindings)
         {
-            let (param_kind, expected_const_ty, next_kind) = match cur_kind {
+            let (param_kind, expected_const_ty, next_kind) = match &cur_kind {
                 crate::analysis::ty::ty_def::Kind::Abs(pair) => {
-                    let (lhs, rhs) = *pair;
-                    (Some(lhs), None, rhs)
+                    (Some(pair.0.clone()), None, pair.1.clone())
                 }
                 crate::analysis::ty::ty_def::Kind::ConstAbs(pair) => {
-                    let (const_ty, rhs) = *pair;
-                    (None, const_ty, rhs)
+                    (None, Some(pair.0.ty()), pair.1.clone())
                 }
                 _ => return None,
             };
@@ -7038,7 +7034,7 @@ impl<'db> TyChecker<'db> {
                     let cands = viable
                         .into_iter()
                         .map(|(_, c_lhs_ty, candidate)| {
-                            c_lhs_ty.extract_solution(&mut self.table, candidate.cand.inst)
+                            c_lhs_ty.preview_solution(&mut self.table, candidate.cand.inst)
                         })
                         .collect();
                     self.push_diag(BodyDiag::AmbiguousTraitInst {

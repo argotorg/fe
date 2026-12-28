@@ -3012,6 +3012,7 @@ pub(super) struct CallSite<'db> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingMethodCandidate<'db> {
+    pub refinements: Option<crate::analysis::ty::canonical::KindRefinements<'db>>,
     pub inst: TraitInstId<'db>,
     pub method: Func<'db>,
     pub needs_confirmation: bool,

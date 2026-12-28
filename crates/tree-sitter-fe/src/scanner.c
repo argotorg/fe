@@ -18,6 +18,12 @@ enum TokenType {
   QUOTE_SIGNATURE_END,
   RECORD_BRACE,
   RECORD_BRACE_MISPLACED,
+  KIND_GENERIC_START,
+  KIND_NAME,
+  KIND_ARROW_NAME,
+  KIND_OPEN,
+  KIND_CLOSE,
+  KIND_STAR,
 };
 
 typedef struct {
@@ -478,6 +484,76 @@ static bool skip_quote_trivia(TSLexer *lexer, bool allow_newlines) {
     advance(lexer);
     if (!advance_quote_block_comment(lexer)) return false;
   }
+}
+
+static void advance_kind_space(TSLexer *lexer) {
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') advance(lexer);
+}
+
+static bool starts_kind_atom(TSLexer *lexer) {
+  advance_kind_space(lexer);
+  return lexer->lookahead == '*' || lexer->lookahead == '(' ||
+         is_ident_char(lexer->lookahead);
+}
+
+static bool scan_kind_arrow(TSLexer *lexer) {
+  if (lexer->lookahead != '-') return false;
+  advance(lexer);
+  if (lexer->lookahead != '>') return false;
+  advance(lexer);
+  return starts_kind_atom(lexer);
+}
+
+// GenericArgScope distinguishes a kind from a parenthesized type or pointer.
+// Keep the original token for the ordinary kind grammar.
+static bool scan_kind_generic_start(TSLexer *lexer) {
+  lexer->mark_end(lexer);
+  unsigned depth = 0;
+  while (lexer->lookahead == '(') {
+    advance(lexer);
+    advance_kind_space(lexer);
+    depth++;
+  }
+  if (lexer->lookahead == '*') {
+    advance(lexer);
+    advance_kind_space(lexer);
+    return lexer->lookahead == ')' || lexer->lookahead == '>' ||
+           lexer->lookahead == ',' || scan_kind_arrow(lexer);
+  }
+  if (!scan_word(lexer, lexer->lookahead == 's' ? "shape" : "Constraint")) return false;
+  advance_kind_space(lexer);
+  while (depth && lexer->lookahead == ')') {
+    advance(lexer);
+    advance_kind_space(lexer);
+    depth--;
+  }
+  return scan_kind_arrow(lexer);
+}
+
+// The compiler requires an Ident token, including contextual names like Fn,
+// but never a wildcard or a reserved word.
+static bool scan_kind_name(TSLexer *lexer) {
+  if (!is_ident_char(lexer->lookahead) ||
+      (lexer->lookahead >= '0' && lexer->lookahead <= '9')) return false;
+  static const char *const reserved[] = {
+    "_", "as", "true", "false", "break", "uses", "continue", "contract", "msg",
+    "fn", "mod", "const", "static_assert", "if", "else", "match", "for", "in",
+    "where", "while", "loop", "pub", "return", "yield", "self", "Self", "struct",
+    "enum", "trait", "impl", "type", "let", "var", "mut", "ref", "own", "use",
+    "extern", "unsafe", "ingot", "super"
+  };
+  char name[sizeof("static_assert")];
+  size_t len = 0;
+  while (is_ident_char(lexer->lookahead)) {
+    if (len < sizeof(name)) name[len++] = (char)lexer->lookahead;
+    advance(lexer);
+  }
+  if (len == sizeof(name)) return true;
+  name[len] = '\0';
+  for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++) {
+    if (strcmp(name, reserved[i]) == 0) return false;
+  }
+  return true;
 }
 
 static bool scan_quote_keyword(TSLexer *lexer) {
@@ -1062,6 +1138,46 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
       lexer->result_symbol = BLOCK_COMMENT_END;
       return true;
     }
+  }
+
+  if (valid_symbols[KIND_GENERIC_START] || valid_symbols[KIND_ARROW_NAME] ||
+      valid_symbols[KIND_NAME] || valid_symbols[KIND_OPEN] ||
+      valid_symbols[KIND_CLOSE] || valid_symbols[KIND_STAR]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') skip(lexer);
+    if (valid_symbols[KIND_GENERIC_START]) {
+      lexer->result_symbol = KIND_GENERIC_START;
+      return scan_kind_generic_start(lexer);
+    }
+    // Inspect the gap from the preceding token. Once a comment has been
+    // consumed as an extra, the next token cannot tell it was there.
+    enum TokenType symbol;
+    switch (lexer->lookahead) {
+      case '(': symbol = KIND_OPEN; advance(lexer); break;
+      case ')': symbol = KIND_CLOSE; advance(lexer); break;
+      case '*': symbol = KIND_STAR; advance(lexer); break;
+      default:
+        if (!scan_kind_name(lexer)) return false;
+        symbol = KIND_NAME;
+    }
+    lexer->mark_end(lexer);
+    if (symbol == KIND_OPEN) {
+      lexer->result_symbol = KIND_OPEN;
+      return valid_symbols[KIND_OPEN] && starts_kind_atom(lexer);
+    }
+    advance_kind_space(lexer);
+    if (lexer->lookahead == '-') {
+      if (!scan_kind_arrow(lexer)) return false;
+      if (symbol == KIND_NAME) symbol = KIND_ARROW_NAME;
+    } else if ((lexer->lookahead == '/' || lexer->lookahead == '\n' ||
+                lexer->lookahead == '\r') && skip_quote_trivia(lexer, true) &&
+               (lexer->lookahead == ')' || lexer->lookahead == '-')) {
+      // A line break or comment may follow a complete kind, but cannot
+      // separate the tokens of an arrow or a parenthesized kind.
+      return false;
+    }
+    lexer->result_symbol = symbol;
+    return valid_symbols[symbol];
   }
 
   return false;

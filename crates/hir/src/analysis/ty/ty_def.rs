@@ -12,7 +12,7 @@ use crate::{
 use bitflags::bitflags;
 use common::{
     compilation::Target,
-    indexmap::IndexSet,
+    indexmap::{IndexMap, IndexSet},
     ingot::{Ingot, IngotKind},
 };
 use num_bigint::{BigInt, BigUint};
@@ -21,6 +21,7 @@ use ruint::aliases::U256;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 use super::{
     adt_def::{AdtDef, Pin, instantiate_adt_field_shape},
@@ -419,9 +420,9 @@ impl<'db> TyId<'db> {
     }
 
     pub fn flags(self, db: &dyn HirAnalysisDb) -> TyFlags {
-        // Leaf types have fixed flags; only composite types need the cached walk.
+        // An ADT head can depend on the domain of a const parameter.
         match self.data(db) {
-            TyData::TyBase(TyBase::Closure(_)) => ty_flags(db, self),
+            TyData::TyBase(TyBase::Closure(_) | TyBase::Adt(_)) => ty_flags(db, self),
             TyData::TyBase(TyBase::TraitFamily(_)) => TyFlags::HAS_FAMILY,
             TyData::TyBase(_) => TyFlags::empty(),
             TyData::Never => TyFlags::HAS_NEVER,
@@ -1327,7 +1328,19 @@ impl<'db> TyId<'db> {
             });
 
         let applicable_kind = applicable_ty.kind;
-        if !applicable_kind.does_match(rhs.kind(db)) {
+        if let Some(cause) = applicable_kind
+            .domain_error()
+            .or_else(|| rhs.kind(db).domain_error())
+            .and_then(|err| err.domain_cause(db))
+        {
+            return Self::invalid(db, cause);
+        }
+        let kind_matches = if applicable_kind.has_kind_param() {
+            applied_kind(db, lhs, rhs.kind(db)).is_ok()
+        } else {
+            applicable_kind.does_match(rhs.kind(db))
+        };
+        if !kind_matches {
             return invalid(InvalidCause::KindMismatch {
                 expected: Some(applicable_kind),
                 given: rhs,
@@ -1606,18 +1619,19 @@ impl<'db> TyId<'db> {
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
         match self.kind(db) {
-            Kind::Star | Kind::Shape | Kind::Const | Kind::Constraint => None,
+            Kind::Star
+            | Kind::Shape
+            | Kind::Const
+            | Kind::Constraint
+            | Kind::Param(_)
+            | Kind::Var(_) => None,
             Kind::Abs(inner) => Some(ApplicableTyProp {
                 kind: inner.0.clone(),
                 const_ty: None,
             }),
             Kind::ConstAbs(inner) => Some(ApplicableTyProp {
                 kind: Kind::Const,
-                const_ty: Some(
-                    inner
-                        .0
-                        .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other)),
-                ),
+                const_ty: Some(inner.0.ty()),
             }),
             Kind::Any => Some(ApplicableTyProp {
                 kind: Kind::Any,
@@ -2111,6 +2125,7 @@ pub enum InvalidCause<'db> {
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall,
     KindArgOutsideType,
+    NamedKindInType,
 
     /// An associated type binding as a generic argument of anything but a
     /// trait.
@@ -2504,6 +2519,7 @@ impl InvalidCause<'_> {
             | InvalidCause::ModeNotType
             | InvalidCause::ModeArgNotShape
             | InvalidCause::InferArgOutsideCall
+            | InvalidCause::NamedKindInType
             | InvalidCause::KindArgOutsideType
             | InvalidCause::AssocBindingNotOnTrait
             | InvalidCause::TooManyGenericArgs { .. }
@@ -2562,7 +2578,47 @@ fn string_capacity_from_const_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> Option
     const_ty.integer_value(db)?.to_usize()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+/// A rigid universal kind binder (`kind K`) identified by its declaring scope
+/// and ordinal within that scope's kind-parameter list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, salsa::SalsaValue)]
+pub struct KindParam<'db> {
+    pub scope: ScopeId<'db>,
+    pub idx: usize,
+    pub name: IdentId<'db>,
+}
+
+pub(crate) type KindSubst<'db> = IndexMap<KindParam<'db>, Kind<'db>>;
+
+/// An inference kind variable created when instantiating a kind-polymorphic
+/// declaration (`kind K`) at a use site or during overlap/impl matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, salsa::SalsaValue)]
+pub struct KindVar(pub u32);
+
+/// Keep the lowered type even on failure so the original cause can be forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ConstDomain<'db> {
+    Known(TyId<'db>),
+    Pending(TyId<'db>, super::trait_resolution::PendingReason),
+    Invalid(TyId<'db>),
+}
+
+impl<'db> ConstDomain<'db> {
+    pub(crate) fn ty(self) -> TyId<'db> {
+        match self {
+            Self::Known(ty) | Self::Pending(ty, _) | Self::Invalid(ty) => ty,
+        }
+    }
+
+    fn known(self) -> Option<TyId<'db>> {
+        if let Self::Known(ty) = self {
+            Some(ty)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, salsa::SalsaValue)]
 pub enum Kind<'db> {
     /// Represents star kind, i.e., `*` kind.
     Star,
@@ -2573,13 +2629,12 @@ pub enum Kind<'db> {
     /// Represents higher kinded types taking a type argument.
     /// e.g.,
     /// `* -> *`, `(* -> *) -> *` or `* -> (* -> *) -> *`
-    Abs(Box<(Kind<'db>, Kind<'db>)>),
+    Abs(Arc<(Kind<'db>, Kind<'db>)>),
 
     /// Represents a constructor taking a compile-time constant argument of the
-    /// given normalized type (`None` when the const parameter's own type is
-    /// invalid).
+    /// given normalized type, retaining pending and invalid domains.
     /// e.g., `const usize -> *` or `* -> const usize -> *`.
-    ConstAbs(Box<(Option<TyId<'db>>, Kind<'db>)>),
+    ConstAbs(Arc<(ConstDomain<'db>, Kind<'db>)>),
 
     /// `Any` kind is set to the type iff the type is `Invalid`.
     Any,
@@ -2593,112 +2648,372 @@ pub enum Kind<'db> {
     /// (e.g. `4` or `const N: usize`). Never matches `*`, `shape`, or any
     /// arrow kind, so type-only positions reject const values automatically.
     Const,
+
+    /// A rigid universal kind binder (`kind K`) in scope.
+    Param(Box<KindParam<'db>>),
+
+    /// An inference kind variable during application or unification.
+    Var(KindVar),
+}
+
+// Detach children before releasing the last owner of a deep arrow.
+impl Drop for Kind<'_> {
+    fn drop(&mut self) {
+        fn detach<'db>(node: &mut Kind<'db>, stack: &mut Vec<Kind<'db>>) {
+            let mut take_arrow = |child: &mut Kind<'db>| {
+                if child.arrow_id().is_some() {
+                    stack.push(std::mem::replace(child, Kind::Star));
+                }
+            };
+            match node {
+                Kind::Abs(p) => {
+                    if let Some((a, b)) = Arc::get_mut(p) {
+                        take_arrow(a);
+                        take_arrow(b);
+                    }
+                }
+                Kind::ConstAbs(p) => {
+                    if let Some((_, b)) = Arc::get_mut(p) {
+                        take_arrow(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        detach(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            detach(&mut node, &mut stack);
+        }
+    }
 }
 
 fn find_const_where_type_expected<'db>(
     expected: &Kind<'db>,
     actual: &Kind<'db>,
 ) -> Option<Option<TyId<'db>>> {
-    match (expected, actual) {
-        (Kind::Abs(_), Kind::ConstAbs(act)) => Some(act.0),
-        (Kind::Abs(exp), Kind::Abs(act)) if exp.0.does_match(&act.0) => {
-            find_const_where_type_expected(&exp.1, &act.1)
+    let (mut expected, mut actual) = (expected, actual);
+    while let Kind::Abs(exp) = expected {
+        match actual {
+            Kind::ConstAbs(act) => return Some(act.0.known()),
+            Kind::Abs(act) if exp.0.does_match(&act.0) => {
+                expected = &exp.1;
+                actual = &act.1;
+            }
+            _ => return None,
         }
-        _ => None,
+    }
+    None
+}
+
+impl PartialEq for Kind<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.compare(other, false)
     }
 }
 
+impl std::hash::Hash for Kind<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Interning must hash equal kinds alike regardless of how they share arrows.
+        use std::hash::Hasher;
+        let digest = self.fold_nodes(
+            &mut FxHashMap::default(),
+            |k| k,
+            |node, children: &[u64]| {
+                let mut h = rustc_hash::FxHasher::default();
+                std::mem::discriminant(node).hash(&mut h);
+                match node {
+                    Kind::ConstAbs(p) => p.0.hash(&mut h),
+                    Kind::Param(p) => p.hash(&mut h),
+                    Kind::Var(v) => v.hash(&mut h),
+                    _ => {}
+                }
+                children.hash(&mut h);
+                h.finish()
+            },
+        );
+        state.write_u64(digest);
+    }
+}
+
+// Keys live only for one traversal. The inputs and bindings keep all arrows alive.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum KindNode {
+    Arrow(*const ()),
+    Var(KindVar),
+}
+
 impl<'db> Kind<'db> {
-    pub(crate) fn abs(lhs: Kind<'db>, rhs: Kind<'db>) -> Self {
-        Kind::Abs(Box::new((lhs, rhs)))
+    pub(super) fn arrow_id(&self) -> Option<KindNode> {
+        match self {
+            Self::Abs(p) => Some(KindNode::Arrow(Arc::as_ptr(p).cast())),
+            Self::ConstAbs(p) => Some(KindNode::Arrow(Arc::as_ptr(p).cast())),
+            _ => None,
+        }
     }
 
-    pub(crate) fn const_abs(const_ty: Option<TyId<'db>>, rhs: Kind<'db>) -> Self {
-        Kind::ConstAbs(Box::new((const_ty, rhs)))
+    fn any_node<'a>(
+        &'a self,
+        head: impl Fn(&'a Self) -> &'a Self,
+        mut test: impl FnMut(&Self) -> bool,
+    ) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = SmallVec::<_, 2>::from_buf([self]);
+        while let Some(k) = stack.pop() {
+            let k = head(k);
+            if let Some(id) = k.arrow_id()
+                && !seen.insert(id)
+            {
+                continue;
+            }
+            if test(k) {
+                return true;
+            }
+            match k {
+                Self::Abs(p) => stack.extend([&p.0, &p.1]),
+                Self::ConstAbs(p) => stack.push(&p.1),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn map_nodes<'a>(
+        &'a self,
+        head: impl Fn(&'a Self) -> &'a Self + Copy,
+        leaf: &mut impl FnMut(&Self) -> Self,
+    ) -> Self {
+        self.map_nodes_memo(&mut FxHashMap::default(), head, leaf)
+    }
+
+    pub(super) fn map_nodes_memo<'a>(
+        &'a self,
+        memo: &mut FxHashMap<KindNode, Self>,
+        head: impl Fn(&'a Self) -> &'a Self,
+        leaf: &mut impl FnMut(&Self) -> Self,
+    ) -> Self {
+        self.fold_nodes(memo, head, |node, children: &[Self]| match node {
+            Self::Abs(_) => Self::abs(children[0].clone(), children[1].clone()),
+            Self::ConstAbs(p) => Self::const_abs(p.0, children[0].clone()),
+            _ => leaf(node),
+        })
+    }
+
+    // Postorder evaluation with one result per shared node. The value stack
+    // holds completed children in source order until their parent is ready.
+    fn fold_nodes<'a, T: Clone>(
+        &'a self,
+        memo: &mut FxHashMap<KindNode, T>,
+        head: impl Fn(&'a Self) -> &'a Self,
+        mut reduce: impl FnMut(&Self, &[T]) -> T,
+    ) -> T {
+        let root = head(self);
+        if root.arrow_id().is_none() {
+            return reduce(root, &[]);
+        }
+        let mut stack = vec![(root, 0)];
+        let mut values = Vec::new();
+        while let Some((node, arity)) = stack.pop() {
+            let id = match node {
+                Self::Var(v) => Some(KindNode::Var(*v)),
+                _ => node.arrow_id(),
+            };
+            if arity == 0 {
+                if let Some(value) = id.and_then(|id| memo.get(&id)) {
+                    values.push(value.clone());
+                    continue;
+                }
+                match node {
+                    Self::Abs(p) => {
+                        stack.extend([(node, 2), (head(&p.1), 0), (head(&p.0), 0)]);
+                        continue;
+                    }
+                    Self::ConstAbs(p) => {
+                        stack.extend([(node, 1), (head(&p.1), 0)]);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let start = values.len() - arity;
+            let result = reduce(node, &values[start..]);
+            values.truncate(start);
+            if let Some(id) = id {
+                memo.insert(id, result.clone());
+            }
+            values.push(result);
+        }
+        values.pop().expect("root result")
+    }
+
+    pub(crate) fn abs(lhs: Kind<'db>, rhs: Kind<'db>) -> Self {
+        Kind::Abs(Arc::new((lhs, rhs)))
+    }
+
+    pub(crate) fn const_arrow(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, rhs: Self) -> Self {
+        let domain = if let Some(reason) = super::visitor::pending_reason(db, ty) {
+            ConstDomain::Pending(ty, reason)
+        } else if ty.has_invalid(db) {
+            ConstDomain::Invalid(ty)
+        } else {
+            ConstDomain::Known(ty)
+        };
+        Self::const_abs(domain, rhs)
+    }
+
+    pub(crate) fn domain_error(&self) -> Option<KindUnifyError<'db>> {
+        let mut error = None;
+        self.any_node(
+            |k| k,
+            |k| {
+                if let Kind::ConstAbs(p) = k {
+                    match p.0 {
+                        ConstDomain::Pending(_, reason) => {
+                            error = Some(KindUnifyError::Pending(reason))
+                        }
+                        ConstDomain::Invalid(ty) => error = Some(KindUnifyError::Invalid(ty)),
+                        ConstDomain::Known(_) => {}
+                    }
+                }
+                error.is_some()
+            },
+        );
+        error
+    }
+
+    fn const_abs(const_ty: ConstDomain<'db>, rhs: Kind<'db>) -> Self {
+        Kind::ConstAbs(Arc::new((const_ty, rhs)))
     }
 
     pub fn does_match(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Star, Self::Star)
-            | (Self::Shape, Self::Shape)
-            | (Self::Const, Self::Const)
-            | (Self::Constraint, Self::Constraint) => true,
-            (Self::Abs(a), Self::Abs(b)) => a.0.does_match(&b.0) && a.1.does_match(&b.1),
-            (Self::ConstAbs(a), Self::ConstAbs(b)) => {
-                (a.0.is_none() || b.0.is_none() || a.0 == b.0) && a.1.does_match(&b.1)
+        self.domain_error().is_none() && other.domain_error().is_none() && self.compare(other, true)
+    }
+
+    fn compare(&self, other: &Self, wildcards: bool) -> bool {
+        self.match_structure(other, |a, b| match (a, b) {
+            (Self::Var(x), Self::Var(y)) => x == y,
+            (Self::Any, _) | (_, Self::Any) => {
+                wildcards || matches!((a, b), (Self::Any, Self::Any))
             }
-            (Self::Any, _) => true,
-            (_, Self::Any) => true,
             _ => false,
+        })
+    }
+
+    fn match_structure(&self, other: &Self, mut special: impl FnMut(&Self, &Self) -> bool) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = SmallVec::<_, 2>::from_buf([(self, other)]);
+        while let Some((a, b)) = stack.pop() {
+            if let (Some(x), Some(y)) = (a.arrow_id(), b.arrow_id())
+                && !seen.insert((x, y))
+            {
+                continue;
+            }
+            match (a, b) {
+                (Self::Star, Self::Star)
+                | (Self::Shape, Self::Shape)
+                | (Self::Const, Self::Const)
+                | (Self::Constraint, Self::Constraint) => {}
+                (Self::Param(x), Self::Param(y)) if x == y => {}
+                (Self::Abs(x), Self::Abs(y)) => stack.extend([(&x.1, &y.1), (&x.0, &y.0)]),
+                (Self::ConstAbs(x), Self::ConstAbs(y)) if x.0 == y.0 => stack.push((&x.1, &y.1)),
+                _ if special(a, b) => {}
+                _ => return false,
+            }
         }
+        true
     }
 
     /// Whether a type of this kind is a goal or a function to one.
     pub(crate) fn yields_constraint(&self) -> bool {
-        match self {
-            Self::Constraint => true,
-            Self::Abs(inner) => inner.1.yields_constraint(),
-            Self::ConstAbs(inner) => inner.1.yields_constraint(),
-            Self::Star | Self::Any | Self::Shape | Self::Const => false,
+        let mut node = self;
+        loop {
+            node = match node {
+                Self::Abs(p) => &p.1,
+                Self::ConstAbs(p) => &p.1,
+                _ => return matches!(node, Self::Constraint),
+            };
         }
     }
 
-    fn contains_const_abs(&self) -> bool {
-        match self {
-            Self::Star | Self::Constraint | Self::Any | Self::Shape | Self::Const => false,
-            Self::Abs(inner) => inner.0.contains_const_abs() || inner.1.contains_const_abs(),
-            Self::ConstAbs(_) => true,
-        }
+    pub(crate) fn has_kind_param(&self) -> bool {
+        self.any_node(|k| k, |k| matches!(k, Self::Param(_)))
     }
 
-    fn pretty_print_const_arrow(&self, db: &dyn HirAnalysisDb, wrap_arrow: bool) -> String {
-        match self {
-            Self::Star => "*".to_string(),
-            Self::Constraint => "Constraint".to_string(),
-            Self::Shape => "shape".to_string(),
-            Self::Const => "const".to_string(),
-            Self::Any => "_".to_string(),
-            Self::Abs(inner) => {
-                let lhs = inner.0.pretty_print_const_arrow(db, true);
-                let rhs = inner.1.pretty_print_const_arrow(db, false);
-                if wrap_arrow {
-                    format!("({lhs} -> {rhs})")
-                } else {
-                    format!("{lhs} -> {rhs}")
+    pub(crate) fn collect_kind_params(&self, used: &mut FxHashSet<KindParam<'db>>) {
+        self.any_node(
+            |k| k,
+            |k| {
+                if let Self::Param(p) = k {
+                    used.insert(**p);
                 }
-            }
-            Self::ConstAbs(inner) => {
-                let ty = match inner.0 {
-                    Some(ty) => ty.pretty_print(db).to_string(),
-                    None => "_".to_string(),
-                };
-                let rhs = inner.1.pretty_print_const_arrow(db, false);
-                if wrap_arrow {
-                    format!("(const {ty} -> {rhs})")
-                } else {
-                    format!("const {ty} -> {rhs}")
-                }
-            }
+                false
+            },
+        );
+    }
+
+    pub(crate) fn contains_kind_var(&self) -> bool {
+        self.any_node(|k| k, |k| matches!(k, Self::Var(_)))
+    }
+
+    pub(crate) fn subst_kind_params(&self, map: &KindSubst<'db>) -> Kind<'db> {
+        if map.is_empty() {
+            return self.clone();
         }
+        self.map_nodes(|k| k, &mut |k| match k {
+            Self::Param(p) => map.get(p.as_ref()).cloned().unwrap_or_else(|| k.clone()),
+            _ => k.clone(),
+        })
     }
 
     pub fn pretty_print(&self, db: &dyn HirAnalysisDb) -> String {
-        if self.contains_const_abs() {
-            return self.pretty_print_const_arrow(db, false);
+        // Diagnostics print a tree even when inference built a compact DAG.
+        // Preserve the fully parenthesized notation for type-only arrows.
+        enum Part<'a, 'db> {
+            Node(&'a Kind<'db>, bool),
+            Text(&'static str),
         }
-        match self {
-            Self::Star => "*".to_string(),
-            Self::Constraint => "Constraint".to_string(),
-            Self::Abs(inner) => format!(
-                "({} -> {})",
-                inner.0.pretty_print(db),
-                inner.1.pretty_print(db)
-            ),
-            Self::ConstAbs(_) => unreachable!("handled above"),
-            Self::Any => "Any".to_string(),
-            Self::Shape => "shape".to_string(),
-            Self::Const => "const".to_string(),
+        use Part::{Node, Text};
+        let has_const = self.any_node(|k| k, |k| matches!(k, Self::ConstAbs(_)));
+        let mut stack = vec![Node(self, false)];
+        let mut output = String::new();
+        let mut nodes = 0;
+        while let Some(part) = stack.pop() {
+            let (node, domain) = match part {
+                Text(text) => {
+                    output.push_str(text);
+                    continue;
+                }
+                Node(node, domain) => (node, domain),
+            };
+            nodes += 1;
+            if nodes >= 4096 {
+                return "...".into();
+            }
+            if (!has_const || domain) && node.arrow_id().is_some() {
+                output.push('(');
+                stack.push(Text(")"));
+            }
+            match node {
+                Self::Abs(p) => stack.extend([Node(&p.1, false), Text(" -> "), Node(&p.0, true)]),
+                Self::ConstAbs(p) => {
+                    output.push_str("const ");
+                    if let Some(ty) = p.0.known() {
+                        output.push_str(ty.pretty_print(db).as_str());
+                    } else {
+                        output.push('_');
+                    }
+                    stack.extend([Node(&p.1, false), Text(" -> ")]);
+                }
+                Self::Star => output.push('*'),
+                Self::Constraint => output.push_str("Constraint"),
+                Self::Shape => output.push_str("shape"),
+                Self::Const => output.push_str("const"),
+                Self::Any => output.push_str(if has_const { "_" } else { "Any" }),
+                Self::Param(p) => output.push_str(p.name.data(db)),
+                Self::Var(v) => output.push_str(&format!("?K{}", v.0)),
+            }
         }
+        output
     }
 
     /// Plain-language explanation when `actual` takes a const argument where
@@ -2722,6 +3037,269 @@ impl<'db> Kind<'db> {
             None => format!("{prefix}takes a const where a type is expected"),
         };
         Some(detail)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KindUnifyError<'db> {
+    Pending(super::trait_resolution::PendingReason),
+    Invalid(TyId<'db>),
+    Mismatch,
+    Cycle,
+}
+
+impl<'db> KindUnifyError<'db> {
+    pub(crate) fn domain_cause(self, db: &'db dyn HirAnalysisDb) -> Option<InvalidCause<'db>> {
+        match self {
+            Self::Pending(reason) => Some(InvalidCause::PendingDependency(reason, None)),
+            Self::Invalid(ty) => Some(
+                super::ty_error::first_invalid_ty_cause(db, ty)
+                    .unwrap_or(InvalidCause::InvalidConstParamTy),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Only the declaration being instantiated binds fresh kind variables.
+/// Parameters on a higher-kinded local such as F: K -> * remain rigid.
+fn applied_kind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    head: TyId<'db>,
+    actual: &Kind<'db>,
+) -> Result<Kind<'db>, KindUnifyError<'db>> {
+    let owner = match head.base_ty(db).data(db) {
+        TyData::TyBase(TyBase::TraitFamily(family)) => {
+            Some(GenericParamOwner::Trait(family.trait_(db)))
+        }
+        TyData::TyBase(TyBase::Func(func)) => func.generic_owner().parent(db),
+        _ => None,
+    };
+    let mut unifier = KindMatcher::default();
+    let vars: KindSubst<'db> = owner
+        .into_iter()
+        .flat_map(|owner| super::ty_lower::owner_kind_params(db, owner))
+        .map(|kp| (kp, unifier.fresh_var()))
+        .collect();
+    // Reconstruct one substitution for the whole spine. A previous slot
+    // may have fixed K to the same declaration's rigid K.
+    let (base, args) = head.decompose_ty_app(db);
+    let mut arrow = base.kind(db);
+    for given in args.iter().map(|arg| arg.kind(db)).chain([actual]) {
+        match arrow {
+            Kind::Abs(pair) => {
+                unifier.unify(&pair.0.subst_kind_params(&vars), given)?;
+                arrow = &pair.1;
+            }
+            Kind::ConstAbs(pair) => arrow = &pair.1,
+            _ => return Err(KindUnifyError::Mismatch),
+        }
+    }
+    let solved: KindSubst<'db> = vars
+        .into_iter()
+        .filter_map(|(kp, var)| unifier.solution(&var).map(|kind| (kp, kind)))
+        .collect();
+    Ok(arrow.subst_kind_params(&solved))
+}
+
+/// One-way kind unification for declaration instantiation. Only the formal
+/// side contains local slots. A solution is an opaque caller kind, even if
+/// it contains inference variables with the same numeric indices.
+#[derive(Default)]
+pub(crate) struct KindMatcher<'db> {
+    slots: Vec<Option<Kind<'db>>>,
+}
+
+impl<'db> KindMatcher<'db> {
+    pub(crate) fn fresh_var(&mut self) -> Kind<'db> {
+        let id = self.slots.len() as u32;
+        self.slots.push(None);
+        Kind::Var(KindVar(id))
+    }
+
+    pub(crate) fn solution(&self, var: &Kind<'db>) -> Option<Kind<'db>> {
+        let Kind::Var(v) = var else { return None };
+        self.slots.get(v.0 as usize)?.clone()
+    }
+
+    pub(crate) fn resolve(&self, formal: &Kind<'db>) -> Kind<'db> {
+        formal.map_nodes(|k| k, &mut |k| {
+            self.solution(k).unwrap_or_else(|| k.clone())
+        })
+    }
+
+    pub(crate) fn unify(
+        &mut self,
+        formal: &Kind<'db>,
+        actual: &Kind<'db>,
+    ) -> Result<(), KindUnifyError<'db>> {
+        if let Some(error) = formal.domain_error().or_else(|| actual.domain_error()) {
+            return Err(error);
+        }
+        let mut assigned = Vec::new();
+        let matched = formal.match_structure(actual, |formal, actual| match (formal, actual) {
+            (_, Kind::Any) | (Kind::Any, _) => true,
+            (Kind::Var(_), Kind::Const) => false,
+            (Kind::Var(v), _) => {
+                let index = v.0 as usize;
+                let Some(slot) = self.slots.get_mut(index) else {
+                    return false;
+                };
+                if let Some(previous) = slot {
+                    previous.does_match(actual)
+                } else {
+                    *slot = Some(actual.clone());
+                    assigned.push(index);
+                    true
+                }
+            }
+            _ => false,
+        });
+        if matched {
+            return Ok(());
+        }
+        for index in assigned {
+            self.slots[index] = None;
+        }
+        Err(KindUnifyError::Mismatch)
+    }
+}
+
+/// Structural kind unifier with occurs check and snapshot/rollback support.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KindUnifier<'db> {
+    bindings: Vec<Option<Kind<'db>>>,
+    trail: Vec<u32>,
+}
+
+impl<'db> KindUnifier<'db> {
+    pub(crate) fn snapshot(&self) -> (usize, usize) {
+        (self.bindings.len(), self.trail.len())
+    }
+
+    pub(crate) fn rollback_to(&mut self, (bindings_len, trail_len): (usize, usize)) {
+        while self.trail.len() > trail_len {
+            let idx = self.trail.pop().expect("trail pop") as usize;
+            if idx < self.bindings.len() {
+                self.bindings[idx] = None;
+            }
+        }
+        self.bindings.truncate(bindings_len);
+    }
+
+    pub(crate) fn fresh_var(&mut self) -> Kind<'db> {
+        let idx = self.bindings.len() as u32;
+        self.bindings.push(None);
+        Kind::Var(KindVar(idx))
+    }
+
+    pub(super) fn resolve_head<'a>(&'a self, mut kind: &'a Kind<'db>) -> &'a Kind<'db> {
+        while let Kind::Var(v) = kind
+            && let Some(Some(bound)) = self.bindings.get(v.0 as usize)
+        {
+            kind = bound;
+        }
+        kind
+    }
+
+    pub(crate) fn resolve(&self, kind: &Kind<'db>) -> Kind<'db> {
+        kind.map_nodes(|k| self.resolve_head(k), &mut Kind::clone)
+    }
+
+    // All roots and bindings stay alive for the lifetime of the pointer keys.
+    // Resolve and rename together so shared suffixes are built only once.
+    pub(super) fn map_resolved_roots(
+        &self,
+        roots: &[Kind<'db>],
+        mut leaf: impl FnMut(&Kind<'db>) -> Kind<'db>,
+    ) -> Vec<Kind<'db>> {
+        let mut memo = FxHashMap::default();
+        roots
+            .iter()
+            .map(|root| root.map_nodes_memo(&mut memo, |k| self.resolve_head(k), &mut leaf))
+            .collect()
+    }
+
+    fn occurs(&self, var: KindVar, kind: &Kind<'db>) -> bool {
+        kind.any_node(
+            |k| self.resolve_head(k),
+            |k| matches!(k, Kind::Var(v) if *v == var),
+        )
+    }
+
+    fn bind(&mut self, var: KindVar, value: Kind<'db>) -> Result<(), KindUnifyError<'db>> {
+        let value = self.resolve_head(&value).clone();
+        if value == Kind::Var(var) {
+            return Ok(());
+        }
+        // Recovery markers (`Any`) and internal `Const` values are never solutions.
+        if matches!(value, Kind::Any) {
+            return Ok(());
+        }
+        if matches!(value, Kind::Const) {
+            return Err(KindUnifyError::Mismatch);
+        }
+        if self.occurs(var, &value) {
+            return Err(KindUnifyError::Cycle);
+        }
+        let slot = self
+            .bindings
+            .get_mut(var.0 as usize)
+            .ok_or(KindUnifyError::Mismatch)?;
+        *slot = Some(value);
+        self.trail.push(var.0);
+        Ok(())
+    }
+
+    fn owns(&self, kind: &Kind<'db>) -> bool {
+        !kind.any_node(
+            |k| k,
+            |k| matches!(k, Kind::Var(v) if v.0 as usize >= self.bindings.len()),
+        )
+    }
+
+    pub(crate) fn unify(
+        &mut self,
+        lhs: &Kind<'db>,
+        rhs: &Kind<'db>,
+    ) -> Result<(), KindUnifyError<'db>> {
+        if let Some(error) = lhs.domain_error().or_else(|| rhs.domain_error()) {
+            return Err(error);
+        }
+        if !self.owns(lhs) || !self.owns(rhs) {
+            return Err(KindUnifyError::Mismatch);
+        }
+        let snapshot = self.snapshot();
+        let mut stack = SmallVec::<_, 1>::from_buf([(lhs.clone(), rhs.clone())]);
+        let mut seen = FxHashSet::default();
+        while let Some((lhs, rhs)) = stack.pop() {
+            let lhs = self.resolve_head(&lhs).clone();
+            let rhs = self.resolve_head(&rhs).clone();
+            if let (Some(a), Some(b)) = (lhs.arrow_id(), rhs.arrow_id())
+                && !seen.insert((a, b))
+            {
+                continue;
+            }
+            let result = match (&lhs, &rhs) {
+                (Kind::Any, _) | (_, Kind::Any) => continue,
+                (Kind::Var(v), other) | (other, Kind::Var(v)) => self.bind(*v, other.clone()),
+                (Kind::Abs(a), Kind::Abs(b)) => {
+                    stack.extend([(a.1.clone(), b.1.clone()), (a.0.clone(), b.0.clone())]);
+                    continue;
+                }
+                (Kind::ConstAbs(a), Kind::ConstAbs(b)) if a.0 == b.0 => {
+                    stack.push((a.1.clone(), b.1.clone()));
+                    continue;
+                }
+                (a, b) if a == b => continue,
+                _ => Err(KindUnifyError::Mismatch),
+            };
+            if let Err(error) = result {
+                self.rollback_to(snapshot);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3197,8 +3775,7 @@ impl<'db> FamilyCon<'db> {
             kind = match params.get(idx) {
                 Some(param) => {
                     if let Some(const_ty) = param.const_ty_ty(db) {
-                        let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
-                        Kind::const_abs(const_ty, kind)
+                        Kind::const_arrow(db, const_ty, kind)
                     } else {
                         Kind::abs(param.kind(db).clone(), kind)
                     }
@@ -3628,10 +4205,18 @@ impl<'db> HasKind<'db> for TyData<'db> {
                 .unwrap_or(Kind::Star),
             TyData::QualifiedTy(_) => Kind::Star,
             TyData::TyBase(base) => base.kind(db),
-            TyData::TyApp(abs, _) => match abs.kind(db) {
+            TyData::TyApp(abs, arg) => match abs.kind(db) {
                 // `TyId::app` method handles the kind mismatch, so we don't need to verify it again
                 // here.
-                Kind::Abs(inner) => inner.1.clone(),
+                Kind::Abs(inner) => {
+                    if inner.0.has_kind_param() && inner.1.has_kind_param() {
+                        return match applied_kind(db, *abs, arg.kind(db)) {
+                            Ok(kind) => kind,
+                            Err(_) => Kind::Any, // Invalid structural application during recovery.
+                        };
+                    }
+                    inner.1.clone()
+                }
                 Kind::ConstAbs(inner) => inner.1.clone(),
                 _ => Kind::Any,
             },
@@ -3676,13 +4261,16 @@ impl<'db> HasKind<'db> for PrimTy {
         match self {
             Self::Array => {
                 let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
-                Kind::abs(Kind::Star, Kind::const_abs(Some(usize_ty), Kind::Star))
+                Kind::abs(
+                    Kind::Star,
+                    Kind::const_abs(ConstDomain::Known(usize_ty), Kind::Star),
+                )
             }
             Self::Tuple(n) => (0..*n).fold(Kind::Star, |acc, _| Kind::abs(Kind::Star, acc)),
             Self::Ptr(_) => Kind::abs(Kind::Star, Kind::Star),
             Self::String => {
                 let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
-                Kind::const_abs(Some(usize_ty), Kind::Star)
+                Kind::const_abs(ConstDomain::Known(usize_ty), Kind::Star)
             }
             Self::View | Self::BorrowMut | Self::BorrowRef => Kind::abs(Kind::Star, Kind::Star),
             _ => Kind::Star,
@@ -3694,8 +4282,7 @@ pub(crate) fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'
     let mut kind = Kind::Star;
     for param in params.iter().rev() {
         kind = if let Some(const_ty) = param.const_ty_ty(db) {
-            let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
-            Kind::const_abs(const_ty, kind)
+            Kind::const_arrow(db, const_ty, kind)
         } else {
             Kind::abs(param.kind(db).clone(), kind)
         };
@@ -4011,13 +4598,16 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
 
     let mut collector = Collector {
         db,
-        flags: if matches!(
-            ty.data(db),
-            TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
-        ) {
-            TyFlags::HAS_PROJECTION
-        } else {
-            TyFlags::empty()
+        flags: match ty.data(db) {
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => {
+                TyFlags::HAS_PROJECTION
+            }
+            TyData::TyBase(TyBase::Adt(_))
+                if matches!(ty.kind(db).domain_error(), Some(KindUnifyError::Pending(_))) =>
+            {
+                TyFlags::HAS_PENDING
+            }
+            _ => TyFlags::empty(),
         },
     };
 
@@ -4027,6 +4617,183 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_kind_impl_overlap() {
+        use crate::analysis::ty::{
+            trait_def::does_impl_trait_conflict, trait_lower::lower_impl_trait_header,
+        };
+
+        // Alternate which impl supplies the arrow. The last slot revisits K0
+        // after the preceding slots have made its expanded size exponential.
+        let slots = 0..=32;
+        let args = slots
+            .clone()
+            .map(|i| format!("A{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let header = |kinds: Vec<String>, types: Vec<String>| {
+            kinds
+                .into_iter()
+                .chain(types)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let params = header(
+            slots.clone().map(|i| format!("kind K{i}")).collect(),
+            slots.clone().map(|i| format!("A{i}: (K{i})")).collect(),
+        );
+        let mut source = format!("struct S {{}}\ntrait T<{params}> {{}}\n");
+        for side in 0..2 {
+            let kinds = (side..=33)
+                .step_by(2)
+                .map(|i| format!("kind K{i}"))
+                .collect();
+            let types = slots
+                .clone()
+                .map(|i| {
+                    if i == 32 {
+                        let k = if side == 0 { 0 } else { 33 };
+                        format!("A{i}: (K{k})")
+                    } else if i % 2 == side {
+                        format!("A{i}: (K{i})")
+                    } else {
+                        let k = i + 1;
+                        format!("A{i}: K{k} -> K{k}")
+                    }
+                })
+                .collect();
+            let params = header(kinds, types);
+            source.push_str(&format!("impl<{params}> T<{args}> for S {{}}\n"));
+        }
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("overlap.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let impls = module.all_impl_traits(&db);
+        assert_eq!(impls.len(), 2);
+        let lower = |i: usize| lower_impl_trait_header(&db, impls[i]).unwrap();
+        assert!(does_impl_trait_conflict(&db, lower(0), lower(1)));
+    }
+
+    #[test]
+    fn alternating_overlap_kind_pairs() {
+        let db = HirAnalysisTestDb::default();
+        let mut table = UnificationTable::new(&db);
+        let mut a = table.fresh_kind_var();
+        let mut b = table.fresh_kind_var();
+        for i in 0..32 {
+            let next = [table.fresh_kind_var(), table.fresh_kind_var()];
+            for k in &next {
+                let x = table.new_var(TyVarSort::General, k);
+                let y = table.new_var(TyVarSort::General, &Kind::abs(a.clone(), b.clone()));
+                if i % 2 == 0 {
+                    table.unify(x, y).unwrap();
+                } else {
+                    table.unify(y, x).unwrap();
+                }
+            }
+            [a, b] = next;
+            let mut arrows = 0;
+            table.resolved_kind(&a).any_node(
+                |k| k,
+                |k| {
+                    arrows += usize::from(k.arrow_id().is_some());
+                    false
+                },
+            );
+            assert!(arrows <= 2 * (i + 1), "{arrows} arrows at level {i}");
+        }
+    }
+
+    #[test]
+    fn rejected_kind_match_rolls_back() {
+        let mut matcher = KindMatcher::default();
+        let k = matcher.fresh_var();
+        let arrow = Kind::abs(Kind::Star, Kind::Star);
+        assert!(
+            matcher
+                .unify(&Kind::abs(k.clone(), Kind::Constraint), &arrow)
+                .is_err()
+        );
+        matcher.unify(&k, &arrow).unwrap();
+    }
+
+    #[test]
+    fn deep_structural_kind_chain() {
+        let mut u = KindUnifier::default();
+        let vars: Vec<_> = (0..16384).map(|_| u.fresh_var()).collect();
+        for pair in vars.windows(2) {
+            u.unify(&pair[0], &Kind::abs(pair[1].clone(), Kind::Star))
+                .unwrap();
+        }
+        u.unify(vars.last().unwrap(), &Kind::Star).unwrap();
+        let roots = u.map_resolved_roots(&vars, Kind::clone);
+        // Each child must be the next root, so the entire chain retains
+        // exactly one arrow per equation regardless of the number of roots.
+        for pair in roots.windows(2) {
+            let Kind::Abs(p) = &pair[0] else { panic!() };
+            assert!(p.0.arrow_id() == pair[1].arrow_id());
+        }
+        let root = u.resolve(&vars[0]);
+        let copy = u.resolve(&vars[0]);
+        assert!(root == copy);
+        assert_eq!(root.pretty_print(&HirAnalysisTestDb::default()), "...");
+        u.unify(&root, &copy).unwrap();
+        KindMatcher::default().unify(&root, &copy).unwrap();
+        use std::hash::BuildHasher;
+        let hasher = std::collections::hash_map::RandomState::new();
+        assert_eq!(hasher.hash_one(&root), hasher.hash_one(&copy));
+    }
+
+    #[test]
+    fn long_kind_chain_rolls_back() {
+        let mut u = KindUnifier::default();
+        let vars: Vec<_> = (0..4096).map(|_| u.fresh_var()).collect();
+        let snapshot = u.snapshot();
+        for pair in vars.windows(2) {
+            u.unify(&pair[0], &pair[1]).unwrap();
+        }
+        u.unify(vars.last().unwrap(), &Kind::Star).unwrap();
+        assert_eq!(u.resolve(&vars[0]), Kind::Star);
+        u.rollback_to(snapshot);
+        assert_eq!(u.resolve(&vars[0]), vars[0]);
+    }
+
+    #[test]
+    fn shared_kind_equations() {
+        let mut u = KindUnifier::default();
+        let vars: Vec<_> = (0..=48).map(|_| u.fresh_var()).collect();
+        for (i, pair) in vars.windows(2).enumerate() {
+            u.unify(&pair[0], &Kind::abs(pair[1].clone(), pair[1].clone()))
+                .unwrap();
+            if i == 1 {
+                let Kind::Abs(ref p) = u.resolve(&vars[0]) else {
+                    panic!()
+                };
+                assert!(p.0.arrow_id().unwrap() == p.1.arrow_id().unwrap());
+            }
+        }
+        let mut matcher = KindMatcher::default();
+        let mut formal = matcher.fresh_var();
+        for _ in 0..32 {
+            formal = Kind::abs(formal.clone(), formal);
+        }
+        let actual = u.resolve(&vars[16]);
+        matcher.unify(&formal, &actual).unwrap();
+        let resolved = matcher.resolve(&formal);
+        assert_eq!(resolved, actual);
+        let Kind::Abs(ref p) = resolved else { panic!() };
+        assert!(p.0.arrow_id().unwrap() == p.1.arrow_id().unwrap());
+        let root = u.resolve(&vars[0]);
+        let copy = u.resolve(&root);
+        u.unify(&root, &copy).unwrap();
+        assert!(root == copy);
+        assert_eq!(root.pretty_print(&HirAnalysisTestDb::default()), "...");
+        use std::hash::BuildHasher;
+        let hasher = std::collections::hash_map::RandomState::new();
+        assert_eq!(hasher.hash_one(&root), hasher.hash_one(&copy));
+        assert_eq!(u.unify(&vars[48], &vars[0]), Err(KindUnifyError::Cycle));
+    }
+
     use super::*;
     use crate::test_db::HirAnalysisTestDb;
 
@@ -4084,17 +4851,60 @@ mod tests {
     }
 
     #[test]
+    fn pending_const_domains_defer_in_both_unifiers() {
+        use crate::analysis::ty::{
+            trait_resolution::PendingReason,
+            unify::{UnificationError, UnificationTable},
+        };
+        let db = HirAnalysisTestDb::default();
+        let reason = PendingReason::GeneratedModule;
+        let pending = TyId::invalid(&db, InvalidCause::PendingDependency(reason, None));
+        let known = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let invalid = TyId::invalid(&db, InvalidCause::InvalidConstParamTy);
+        for result in [Kind::Star, Kind::abs(Kind::Star, Kind::Constraint)] {
+            let expected = Kind::const_arrow(&db, known, result.clone());
+            let waiting = Kind::const_arrow(&db, pending, result.clone());
+            let bad = Kind::const_arrow(&db, invalid, result);
+            let mut table = UnificationTable::new(&db);
+            for (lhs, rhs) in [(&waiting, &expected), (&expected, &waiting)] {
+                assert_eq!(
+                    KindMatcher::default().unify(lhs, rhs),
+                    Err(KindUnifyError::Pending(reason))
+                );
+                let x = table.new_var(TyVarSort::General, lhs);
+                let y = table.new_var(TyVarSort::General, rhs);
+                assert_eq!(table.unify(x, y), Err(UnificationError::PendingDependency));
+            }
+            assert_eq!(
+                table.unify_kind(&bad, &expected),
+                Err(UnificationError::TypeMismatch)
+            );
+            assert_eq!(
+                KindMatcher::default().unify(&bad, &expected),
+                Err(KindUnifyError::Invalid(invalid))
+            );
+        }
+    }
+
+    #[test]
     fn const_abs_matching_and_printing() {
         let db = HirAnalysisTestDb::default();
         let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
         let bool_ty = TyId::bool(&db);
 
         let ty_arrow = Kind::abs(Kind::Star, Kind::Star);
-        let const_usize = Kind::const_abs(Some(usize_ty), Kind::Star);
-        let const_bool = Kind::const_abs(Some(bool_ty), Kind::Star);
-        let const_unknown = Kind::const_abs(None, Kind::Star);
-        let fixed_kind = Kind::const_abs(Some(usize_ty), Kind::abs(Kind::Star, Kind::Star));
-        let array_kind = Kind::abs(Kind::Star, Kind::const_abs(Some(usize_ty), Kind::Star));
+        let const_usize = Kind::const_abs(ConstDomain::Known(usize_ty), Kind::Star);
+        let const_bool = Kind::const_abs(ConstDomain::Known(bool_ty), Kind::Star);
+        let const_unknown =
+            Kind::const_arrow(&db, TyId::invalid(&db, InvalidCause::Other), Kind::Star);
+        let fixed_kind = Kind::const_abs(
+            ConstDomain::Known(usize_ty),
+            Kind::abs(Kind::Star, Kind::Star),
+        );
+        let array_kind = Kind::abs(
+            Kind::Star,
+            Kind::const_abs(ConstDomain::Known(usize_ty), Kind::Star),
+        );
         let higher_const = Kind::abs(const_usize.clone(), Kind::Star);
 
         assert!(!ty_arrow.does_match(&const_usize));
@@ -4102,8 +4912,8 @@ mod tests {
         assert!(!ty_arrow.does_match(&const_unknown));
         assert!(const_usize.does_match(&const_usize));
         assert!(!const_usize.does_match(&const_bool));
-        assert!(const_usize.does_match(&const_unknown));
-        assert!(const_unknown.does_match(&const_bool));
+        assert!(!const_usize.does_match(&const_unknown));
+        assert!(!const_unknown.does_match(&const_bool));
         assert!(Kind::Any.does_match(&const_usize));
         assert!(const_usize.does_match(&Kind::Any));
 

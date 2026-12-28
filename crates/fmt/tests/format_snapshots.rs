@@ -413,3 +413,41 @@ fn record_initializer_brace_stays_on_the_paths_line_in_nested_contexts() {
         }
     }
 }
+
+#[test]
+fn named_kind_bounds_preserve_grouping() {
+    let src = "trait Apply<kind K, X: (K), F: (K -> *) -> *> {}";
+    let out = format_str(src, &Config::default()).unwrap();
+    assert!(out.contains("X: (K)"), "{out}");
+    assert!(out.contains("F: (K -> *) -> *"), "{out}");
+    assert_eq!(out, format_str(&out, &Config::default()).unwrap());
+}
+
+#[test]
+fn kind_binders_keep_comments_before_the_name() {
+    let config = Config::default();
+    for (src, name) in [
+        (
+            "trait D<kind // shared domain\nK, P: K -> Constraint> {}",
+            "K",
+        ),
+        (
+            "fn make() { quote { trait D<kind // shared domain\n${name}> {} } }",
+            "${name}",
+        ),
+    ] {
+        let out = format_str(src, &config).unwrap();
+        assert_eq!(out.matches("// shared domain").count(), 1, "{out}");
+        assert!(
+            out.split_once("// shared domain")
+                .unwrap()
+                .1
+                .trim_start()
+                .starts_with(name),
+            "{out}"
+        );
+        let (_, errors) = parse_source_file(&out, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{out}\n{errors:?}");
+        assert_eq!(out, format_str(&out, &config).unwrap());
+    }
+}

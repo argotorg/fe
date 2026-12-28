@@ -914,6 +914,14 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             let refused = params.is_none().then(|| {
                 refused_family_params(db, trait_, path, scope, self.assumptions, self.lowering_cx)
             });
+            let mut matcher = super::ty_def::KindMatcher::default();
+            let kind_map: super::ty_def::KindSubst<'db> = super::ty_lower::owner_kind_params(
+                db,
+                crate::hir_def::GenericParamOwner::Trait(trait_),
+            )
+            .into_iter()
+            .map(|kp| (kp, matcher.fresh_var()))
+            .collect();
             let mut slot_idx = 0usize;
             for (arg, arg_span) in path_generic_args(db, path, path_span) {
                 match arg {
@@ -937,7 +945,14 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                         {
                             self.visit_untyped_const_arg(arg, arg_span, scope);
                         } else {
-                            self.check_family_slot_arg(arg, arg_span, scope, param);
+                            self.check_family_slot_arg(
+                                arg,
+                                arg_span,
+                                scope,
+                                param,
+                                &kind_map,
+                                &mut matcher,
+                            );
                         }
                     }
                     GenericArg::AssocType(binding) => {
@@ -1023,6 +1038,8 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         arg_span: LazyGenericArgSpan<'db>,
         scope: ScopeId<'db>,
         param: Option<(TyId<'db>, Option<TyId<'db>>)>,
+        kind_map: &super::ty_def::KindSubst<'db>,
+        matcher: &mut super::ty_def::KindMatcher<'db>,
     ) {
         let db = self.db;
         let arg_ty = match arg {
@@ -1101,9 +1118,13 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             return;
         }
 
-        let expected = formal.kind(db).clone();
-        let shaped = tuple_as_shape(db, &expected, arg_ty);
-        if !expected.does_match(shaped.kind(db)) {
+        let pattern = formal.kind(db).subst_kind_params(kind_map);
+        let expected = matcher.resolve(&pattern);
+        let shaped = tuple_as_shape(db, formal.kind(db), arg_ty);
+        if matches!(
+            matcher.unify(&pattern, shaped.kind(db)),
+            Err(super::ty_def::KindUnifyError::Mismatch)
+        ) {
             self.diags.push(
                 TyLowerDiag::InvalidTypeArgKind {
                     span: arg_span.into(),
@@ -1869,6 +1890,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::ModeArgNotShape => TyLowerDiag::ModeArgNotShape(span).into(),
 
         InvalidCause::InferArgOutsideCall => TyLowerDiag::InferArgOutsideCall(span).into(),
+        InvalidCause::NamedKindInType => TyLowerDiag::NamedKindInType(span).into(),
         InvalidCause::KindArgOutsideType => TyLowerDiag::KindArgOutsideType(span).into(),
 
         InvalidCause::AssocBindingNotOnTrait => TyLowerDiag::AssocBindingNotOnTrait(span).into(),

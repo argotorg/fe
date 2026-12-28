@@ -190,6 +190,7 @@ impl<'db> FileLowerCtxt<'db> {
                     ast::GenericParamKind::Const(c) => {
                         (CaptureDomain::Value, c.name(), c.name_hole())
                     }
+                    ast::GenericParamKind::Kind(_) => return None,
                     ast::GenericParamKind::Shape(s) => {
                         (CaptureDomain::Type, s.name(), s.name_hole())
                     }

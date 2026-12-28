@@ -1652,10 +1652,10 @@ pub fn walk_generic_param_list<'db, V>(
     V: Visitor<'db> + ?Sized,
 {
     let parent_item = ctxt.scope().item();
-    for (i, param) in params.data(ctxt.db).iter().enumerate() {
+    for (i, (ast_idx, param)) in params.iter_with_ast_indices(ctxt.db).enumerate() {
         ctxt.with_new_scoped_ctxt(
             ScopeId::GenericParam(parent_item, i as u16),
-            |span| span.param(i),
+            |span| span.param(ast_idx),
             |ctxt| {
                 visitor.visit_generic_param(ctxt, param);
             },

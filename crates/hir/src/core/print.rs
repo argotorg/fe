@@ -268,17 +268,27 @@ impl<'db> AttrArgValue<'db> {
 impl<'db> GenericParamListId<'db> {
     /// Pretty-prints generic parameter list like `<T, U: Trait>`.
     pub fn pretty_print_params(self, db: &'db dyn HirDb) -> String {
-        let params = self.data(db);
+        use itertools::Itertools;
+
+        let ordinary = self
+            .iter_with_ast_indices(db)
+            .map(|(i, param)| (i, param.pretty_print(db)));
+        let kinds = self
+            .kind_params(db)
+            .iter()
+            .enumerate()
+            .map(|(ord, binder)| {
+                let name = unwrap_partial(binder.name, "KindGenericParam::name");
+                (binder.ast_idx(ord), format!("kind {}", name.data(db)))
+            });
+        let params = ordinary
+            .merge_by(kinds, |a, b| a.0 < b.0)
+            .map(|(_, text)| text)
+            .join(", ");
         if params.is_empty() {
             return String::new();
         }
-
-        let params_str = params
-            .iter()
-            .map(|p| p.pretty_print(db))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("<{params_str}>")
+        format!("<{params}>")
     }
 }
 
@@ -342,7 +352,9 @@ impl<'db> TypeBound<'db> {
                 let kind = unwrap_partial_ref(kind, "TypeBound::Kind");
                 match kind {
                     // A bare Constraint in a bound names a trait.
-                    KindBound::Constraint => "(Constraint)".to_string(),
+                    KindBound::Constraint | KindBound::Param(_) | KindBound::Shape => {
+                        format!("({})", kind.pretty_print())
+                    }
                     _ => kind.pretty_print(),
                 }
             }
@@ -357,6 +369,7 @@ impl KindBound {
             KindBound::Mono => "*".to_string(),
             KindBound::Constraint => "Constraint".to_string(),
             KindBound::Shape => "shape".to_string(),
+            KindBound::Param(name) => name.to_string(),
             KindBound::Abs(lhs, rhs) => {
                 let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs");
                 let rhs = unwrap_partial_ref(rhs, "KindBound::Abs rhs").pretty_print();

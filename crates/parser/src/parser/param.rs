@@ -317,6 +317,10 @@ impl super::Parse for GenericParamListScope {
                     Some(SyntaxKind::Ident) if super::expr_atom::at_quoted_shape(parser) => {
                         parser.parse(ShapeGenericParamScope::default())
                     }
+                    // `kind` is a keyword only before a kind binder's name.
+                    Some(SyntaxKind::Ident) if at_kind_param(parser) => {
+                        parser.parse(KindGenericParamScope::default())
+                    }
                     Some(SyntaxKind::Ident) => parser.parse(TypeGenericParamScope::default()),
                     Some(SyntaxKind::Gt) => Ok(()),
                     // Recovery may land on a list separator or unexpected token;
@@ -363,7 +367,30 @@ impl super::Parse for ShapeGenericParamScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parser.set_newline_as_trivia(false);
+        // Match the two-token lookahead in the generic parameter list.
+        parser.set_newline_as_trivia(true);
+        parser.bump_expected(SyntaxKind::Ident);
+        if !parser.parse_name_hole()? {
+            parser.bump_expected(SyntaxKind::Ident);
+        }
+        Ok(())
+    }
+}
+
+fn at_kind_param<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.is_ident("kind")
+        && matches!(parser.peek_n_non_trivia(2).as_slice(), [SyntaxKind::Ident, next]
+            if *next == SyntaxKind::Ident
+                || (*next == SyntaxKind::Dollar && parser.quote_scope_depth() > 0))
+}
+
+define_scope! { KindGenericParamScope, KindGenericParam }
+impl super::Parse for KindGenericParamScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        // Match the two-token lookahead in the generic parameter list.
+        parser.set_newline_as_trivia(true);
         parser.bump_expected(SyntaxKind::Ident);
         if !parser.parse_name_hole()? {
             parser.bump_expected(SyntaxKind::Ident);
@@ -420,11 +447,22 @@ impl super::Parse for TypeBoundScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        if matches!(
-            parser.current_kind(),
-            Some(SyntaxKind::LParen | SyntaxKind::Star)
-        ) || starts_constraint_arrow(parser)
-        {
+        // An identifier (`Constraint`, `shape`, or a kind variable `K`) starts
+        // a kind bound only as the argument of an arrow on the same line;
+        // alone, `X: K` names a trait bound while `X: (K)` is a kind bound.
+        let is_ident_arrow = matches!(parser.current_kind(), Some(SyntaxKind::Ident)) && {
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let arrow = parser.peek_n_non_trivia(2).get(1) == Some(&SyntaxKind::Arrow);
+            parser.set_newline_as_trivia(newline_as_trivia);
+            arrow
+        };
+        let is_type_kind = is_ident_arrow
+            || matches!(
+                parser.current_kind(),
+                Some(SyntaxKind::LParen | SyntaxKind::Star)
+            );
+
+        if is_type_kind {
             parse_kind_bound(parser)
         } else {
             if self.disallow_trait_bound {
@@ -440,10 +478,11 @@ impl super::Parse for TypeBoundScope {
     }
 }
 
-// Alone, Constraint can name a trait or type. Look for an arrow on the
-// same line, allowing parentheses around its argument.
-fn starts_constraint_arrow<S: TokenStream>(parser: &mut Parser<S>) -> bool {
-    if !parser.is_ident("Constraint") && parser.current_kind() != Some(SyntaxKind::LParen) {
+// Alone, Constraint and shape can name ordinary types. Only a same-line
+// arrow makes one of these names the domain of a closed kind argument.
+fn starts_builtin_kind_arrow<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    let builtin = |p: &mut Parser<S>| p.is_ident("Constraint") || p.is_ident("shape");
+    if !builtin(parser) && parser.current_kind() != Some(SyntaxKind::LParen) {
         return false;
     }
     let previous = parser.set_newline_as_trivia(false);
@@ -452,7 +491,7 @@ fn starts_constraint_arrow<S: TokenStream>(parser: &mut Parser<S>) -> bool {
         while p.bump_if(SyntaxKind::LParen) {
             depth += 1;
         }
-        if !p.is_ident("Constraint") {
+        if !builtin(p) {
             return false;
         }
         p.bump();
@@ -469,12 +508,10 @@ fn parse_kind_bound<S: TokenStream>(parser: &mut Parser<S>) -> Result<(), Recove
     let checkpoint = parser.checkpoint();
     let is_newline_trivia = parser.set_newline_as_trivia(false);
 
-    if !parser.is_ident("Constraint") {
-        parser.expect(
-            &[SyntaxKind::Star, SyntaxKind::LParen],
-            Some(ExpectedKind::KindBound),
-        )?;
-    }
+    parser.expect(
+        &[SyntaxKind::Star, SyntaxKind::LParen, SyntaxKind::Ident],
+        Some(ExpectedKind::KindBound),
+    )?;
 
     if parser.bump_if(SyntaxKind::LParen) {
         parse_kind_bound(parser)?;
@@ -645,7 +682,7 @@ impl super::Parse for GenericArgScope {
                     )
                 )
         };
-        if starts_kind || starts_constraint_arrow(parser) {
+        if starts_kind || starts_builtin_kind_arrow(parser) {
             parser.set_scope_kind(SyntaxKind::KindGenericArg);
             parse_kind_bound(parser)?;
             return Ok(());

@@ -1227,6 +1227,7 @@ impl<'db> Trait<'db> {
                             return;
                         };
                         types.push(AssocTyDecl {
+                            shape_declaration: false,
                             attributes: alias.attributes,
                             name: alias.name,
                             bounds: Vec::new(),
@@ -1330,6 +1331,7 @@ impl<'db> AssocTyDecl<'db> {
         let default = TypeId::lower_ast_partial(ctxt, ast.ty()).to_opt();
 
         AssocTyDecl {
+            shape_declaration: false,
             attributes,
             name,
             bounds,
@@ -1341,6 +1343,7 @@ impl<'db> AssocTyDecl<'db> {
     /// `shape` kind.
     pub(super) fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
         AssocTyDecl {
+            shape_declaration: true,
             attributes: AttrListId::lower_ast_opt(ctxt, ast.attr_list()),
             name: lower_declared_name(ctxt, ast.name(), ast.name_hole()),
             bounds: vec![TypeBound::Kind(Partial::Present(KindBound::Shape))],

@@ -1071,3 +1071,168 @@ fn tree_sitter_parses_computed_pattern_paths() {
         assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 }
+
+#[test]
+fn contextual_identifiers_in_kind_expressions() {
+    let source = "trait D<kind Fn, P: (Fn)> {}\ntrait E<kind FnMut, P: * -> FnMut> {}\ntrait F<kind Fn, P: (Fn) -> Constraint> {}\n";
+    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = parse_errors(&mut new_parser(), source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn tree_sitter_parses_kind_generic_params_and_ordinary_kind_params() {
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "fn_kind_domain",
+            "trait D<kind Fn, P: Fn -> Constraint> {}\n",
+        ),
+        (
+            "fn_mut_kind_domain",
+            "trait D<kind FnMut, P: FnMut -> Constraint> {}\n",
+        ),
+        (
+            "kind_param_and_arrow_bound",
+            "trait D<kind K, P: K -> Constraint> {\n    fn probe<X: (K)>()\n}\n",
+        ),
+        (
+            "impl_kind_param",
+            "impl<kind K, P: K -> Constraint> D<P> for Forward {}\n",
+        ),
+        (
+            "ordinary_param_named_kind",
+            "struct Boxed<kind, T> {\n    x: kind,\n    y: T,\n}\n",
+        ),
+        (
+            "ordinary_param_named_kind_with_default",
+            "fn f<kind = u8>(_ x: kind) -> kind {\n    x\n}\n",
+        ),
+        (
+            "ordinary_closure_parameter_named_kind",
+            "fn f() -> u8 {\n    let id = |kind: u8| kind\n    id(1)\n}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let errors = parse_errors(&mut parser, source);
+        assert!(
+            errors.is_empty(),
+            "unexpected tree-sitter parse errors for {name}:\n{}",
+            errors.join("\n"),
+        );
+    }
+}
+
+#[test]
+fn a_named_kind_requires_its_arrow_on_the_same_line() {
+    let mut parser = new_parser();
+    for (source, accepted) in [
+        ("trait T<kind K, F: K->*> {}", true),
+        ("trait T<kind K, F:\n K \t-> *> {}", true),
+        ("trait T<F: Display> {}", true),
+        ("trait T<kind K, F: K\n -> *> {}", false),
+        ("trait T<kind Fn, F: Fn\n -> *> {}", false),
+        ("trait T<kind FnMut, F: FnMut\n -> *> {}", false),
+        ("trait T<F: Constraint\n -> *> {}", false),
+        ("trait T<kind K, F: K // comment\n -> *> {}", false),
+        ("trait T<kind K, F: K /* comment */ -> *> {}", false),
+        ("trait T<kind K, F: K\n /* comment */ -> *> {}", false),
+        ("trait T<kind K, F: K\r-> *> {}", false),
+        ("trait T<kind K, F: K ->\n*> {}", false),
+        ("trait T<kind K, F: K ->\r*> {}", false),
+        ("trait T<kind K, F: K -> // comment\n*> {}", false),
+        ("trait T<kind K, F: K -> /* comment */ *> {}", false),
+        ("trait T<kind K, F: K -> K ->\n*> {}", false),
+        ("trait T<kind K, F: K ->\t(K -> *)> {}", true),
+        ("trait T<kind K, F: (K) -> (* -> K)> {}", true),
+        ("trait T<kind K, F: *\n-> K> {}", false),
+        ("trait T<kind K, F: * ->\nK> {}", false),
+        ("trait T<kind K, F: K -> * ->\nK> {}", false),
+        ("trait T<kind K, F: K -> (\nK)> {}", false),
+        ("trait T<kind K, F: (K\n) -> *> {}", false),
+        ("trait T<kind K, F: (/* gap */ K)> {}", false),
+        ("trait T<kind K, F: (K /* gap */)> {}", false),
+        ("trait T<kind K, F: (K) /* gap */ -> *> {}", false),
+        ("trait T<kind K, F: * /* gap */ -> K> {}", false),
+        ("trait T<kind K, F: K -> (K) // done\n> {}", true),
+        ("trait T<kind K, F: (K) ->\n*> {}", false),
+        ("fn f(_ x: Type<Constraint ->\n*>) {}", false),
+        ("fn f(_ x: Type<(* -> K\n)>) {}", false),
+        ("fn f(_ x: Type<(* -> K /* gap */)>) {}", false),
+        ("fn f(_ x: Type<(\n* -> K)>) {}", false),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn named_kind_arrow_bounds_and_generic_arguments_are_distinct() {
+    let mut parser = new_parser();
+    for (source, accepted) in [
+        // Named arrows are valid type bounds when the arrow stays on the line.
+        ("trait T<kind K, F: K -> *> {}", true),
+        // The generic argument parser accepts structural kinds and the
+        // built-in kind arrows, but treats another name as a type.
+        ("fn f(_ x: Type<* -> *>) {}", true),
+        ("fn f(_ x: Type<Constraint -> *>) {}", true),
+        ("fn f(_ x: Type<shape -> *>) {}", true),
+        ("fn f(_ x: Type<(shape) -> *>) {}", true),
+        ("fn f(_ x: Type<* -> shape>) {}", true),
+        ("fn f(_ x: Type<shape\n-> *>) {}", false),
+        ("fn f(_ x: Type<shaped -> *>) {}", false),
+        ("fn f(_ x: A<shape>) {}", true),
+        ("fn f(_ x: Type<(Constraint) -> *>) {}", true),
+        ("fn f(_ x: Type<((Constraint)) -> *>) {}", true),
+        ("fn f(_ x: Type<(Constraint)>) {}", true),
+        ("fn f(_ x: Type<(*u8)>) {}", true),
+        ("fn f(_ x: Type<((u8))>) {}", true),
+        ("fn f(_ x: Type<(Constraint -> *)>) {}", true),
+        ("fn f(_ x: Type<K -> *>) {}", false),
+        ("fn f(_ x: Type<(K -> *)>) {}", false),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn kind_names_follow_the_compiler_identifier_rule() {
+    let mut parser = new_parser();
+    for (name, accepted) in [
+        ("_", false),
+        ("fn", false),
+        ("Self", false),
+        ("static_assert", false),
+        ("_K", true),
+        ("FnMut", true),
+        ("static_assertion", true),
+    ] {
+        for source in [
+            format!("trait T<kind {name}> {{}}"),
+            format!("trait T<P: {name} -> *> {{}}"),
+            format!("trait T<P: * -> {name}> {{}}"),
+        ] {
+            let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+            assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+            let errors = parse_errors(&mut parser, &source);
+            assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn kind_binder_requires_contextual_keyword() {
+    let source = "trait Example<bogus K, P: K -> Constraint> { fn probe() }";
+    assert!(
+        !parse_source_file(source, RecoveryMode::Recover)
+            .1
+            .is_empty()
+    );
+    assert!(!parse_errors(&mut new_parser(), source).is_empty());
+}

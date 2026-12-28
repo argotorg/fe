@@ -95,7 +95,7 @@ pub(super) fn lower_abi_struct<'db>(
 
     let struct_ = builder.struct_item(name, attributes, vis, generic_params, where_clause, fields);
 
-    if !generic_params.data(db).is_empty() {
+    if generic_params.has_declared_params(db) {
         ctxt.report(AbiStructDiagnostic {
             kind: AbiStructDiagnosticKind::GenericStruct,
             file,

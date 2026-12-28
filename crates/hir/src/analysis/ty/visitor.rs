@@ -666,6 +666,12 @@ pub(crate) fn pending_reason<'db>(
                 && self.reason != Some(PendingReason::Derive)
                 && self.seen.insert(ty)
             {
+                if let TyData::TyBase(TyBase::Adt(_)) = ty.data(self.db)
+                    && let Some(super::ty_def::KindUnifyError::Pending(reason)) =
+                        ty.kind(self.db).domain_error()
+                {
+                    reason.record(&mut self.reason);
+                }
                 walk_ty(self, ty);
             }
         }

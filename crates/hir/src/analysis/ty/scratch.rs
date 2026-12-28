@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
 use super::{
-    canonical::{Canonicalized, Solution},
+    canonical::Canonicalized,
     const_ty::{ConstTyData, ConstTyId},
     fold::{TyFoldable, TyFolder},
     trait_def::{ImplementorId, TraitInstId},
@@ -174,12 +174,11 @@ where
         };
         let value = value.fold_with(self.db, &mut remapper);
         uses_only_query_canonical_vars(self.db, &self.canonical_to_original, &value).then(|| {
-            let solution = Solution { value };
             let mut extractor = super::canonical::SolutionExtractor::new(
                 &mut self.table,
                 self.canonical_to_original.clone(),
             );
-            solution.value.fold_with(self.db, &mut extractor)
+            value.fold_with(self.db, &mut extractor)
         })
     }
 

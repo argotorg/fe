@@ -325,7 +325,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
             let required = param_set.required_explicit_param_count(db);
             provided.extend_from_slice(&inferred[given_count.min(required)..required]);
             param_set
-                .complete_args(
+                .complete_call_args(
                     db,
                     &callable.generic_args[..offset],
                     &provided,
@@ -335,6 +335,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                             DefaultApplication::CheckedMetadata(&lowering_cx)
                         }
                     },
+                    &mut tc.table,
                 )
                 .map_err(CallGenericArgUnifyError::InvalidArgument)
         }

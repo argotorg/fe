@@ -4288,6 +4288,25 @@ fn generation_waits_for_inherent_const_bounds() {
     }
 }
 
+#[test]
+fn pending_method_probe_freshens_impl_kind_parameters() {
+    let body = "S {}.pick<u8>(Wrap<u8> { x: 1 })";
+    let items = r#"
+pub struct S {}
+pub struct Wrap<A> { pub x: A }
+pub trait T<kind K, F: K -> *> {
+    fn pick<X: (K)>(self, _ x: F<X>)
+}
+impl<kind L, G: L -> *> generated::Alias<G> for S {
+    fn pick<X: (L)>(self, _ x: G<X>) {}
+}
+"#;
+    let alias = "pub use ingot::T as Alias";
+    let settled = items.replace("generated::Alias<G>", "T<G>");
+    check_reflection_request(&generated_source(body, &settled, alias), None);
+    assert_generation_waits(generated_source(body, items, alias));
+}
+
 fn assert_generation_waits(source: String) -> String {
     let mut db = DriverDataBase::default();
     let file = db.workspace().touch(
@@ -4906,6 +4925,33 @@ impl generated::Selected<u8> for Target {
         ),
         None,
     );
+}
+
+#[test]
+fn established_bound_survives_pending_method_binders() {
+    let source = |binder: &str, include_ready: bool| {
+        let ready_impl = if include_ready {
+            "impl Ready<Wrap> for Target { fn ready<X: * -> *>(self) -> bool { true } }"
+        } else {
+            ""
+        };
+        let items = format!(
+            r#"
+pub struct Wrap<T> {{}}
+pub struct Target {{}}
+pub trait Ready<kind K, F: (K)> {{ fn ready<X: (K)>(self) -> bool }}
+{ready_impl}
+const fn selected<T: Ready<Wrap>>() -> bool {{ true }}
+impl generated::Marker<Wrap> for Target {{ fn ready<{binder}>(self) -> bool {{ true }} }}
+"#
+        );
+        let output = format!("pub trait Marker<F: * -> *> {{ fn ready<{binder}>(self) -> bool }}");
+        generated_source("core::assert(selected<Target>())", &items, &output)
+    };
+
+    check_reflection_request(&source("Y", true), None);
+    check_reflection_request(&source("Y: * -> *", true), None);
+    assert_generation_waits(source("Y: * -> *", false));
 }
 
 #[test]

@@ -37,7 +37,9 @@
 (type_bound (path (path_segment (identifier) @type.interface)))
 (trait_family_type (trait_ref (path (path_segment (identifier) @type.interface))))
 (trait_family_type (trait_ref (fn_shape name: (identifier) @type.interface)))
-(kind_bound "Constraint" @type.builtin)
+((kind_bound (identifier) @type.builtin)
+ (#eq? @type.builtin "Constraint"))
+(kind_generic_param keyword: "kind" @keyword)
 
 ; === Struct/Enum/Contract/Msg names ===
 
