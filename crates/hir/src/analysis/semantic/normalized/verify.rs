@@ -372,6 +372,23 @@ fn verify_expr<'db>(
             }
             let value_ty = capability_target_ty(db, value_ty);
             let result_ty = capability_target_ty(db, result_ty);
+            // A materialized view can separate the constant from its use.
+            // Validate the conversion recorded for this exact source expression.
+            if result_ty == TyId::type_ty(db)
+                && value_ty != result_ty
+                && let Some(crate::analysis::semantic::SemOrigin::Expr(id)) =
+                    body.value(result).map(|v| v.origin)
+                && let Some(crate::analysis::ty::ty_check::ValuePathRef::ReflectedType(original)) =
+                    body.owner.key(db).typed_body(db).value_path_ref(id)
+            {
+                let original = body.owner.normalized_ty(db, original);
+                let expected = crate::analysis::semantic::type_const(db, original);
+                return match value {
+                    SConst::Value(c) if c.value() == expected => Ok(()),
+                    SConst::Description(c) if *c == expected => Ok(()),
+                    _ => Err(NormalizedBodyVerifyError::ExpressionType),
+                };
+            }
             type_is_boundary_compatible(db, body, value_ty, result_ty)
                 .then_some(())
                 .ok_or(NormalizedBodyVerifyError::ExpressionType)
@@ -420,8 +437,10 @@ fn verify_expr<'db>(
             else {
                 return Err(NormalizedBodyVerifyError::ExpressionType);
             };
-            for (arg, expected) in args.iter().zip(param_tys) {
+            for (index, (arg, expected)) in args.iter().zip(param_tys).enumerate() {
                 let actual = operand_ty(body, *arg)?;
+                let expected =
+                    super::ir::call_input_ty(db, callee.key(db), index, actual, expected);
                 if !expected.has_invalid(db) && !call_arg_type_is_compatible(db, actual, expected) {
                     return Err(NormalizedBodyVerifyError::ExpressionType);
                 }

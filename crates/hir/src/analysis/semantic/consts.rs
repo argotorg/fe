@@ -17,7 +17,7 @@ use crate::analysis::{
         },
         fold::{TyFoldable, TyFolder},
         subst::substitute_complete,
-        ty_def::{InvalidCause, PrimTy, TyBase, TyData, TyId, TyVarSort, prim_int_bits},
+        ty_def::{InvalidCause, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort, prim_int_bits},
         ty_error::first_invalid_ty_cause,
     },
 };
@@ -34,7 +34,7 @@ impl<'db> SemConstId<'db> {
     pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
         match self.value(db) {
             SemConstValue::Unit => "()".to_string(),
-            SemConstValue::Type(ty) => ty.pretty_print(db).to_string(),
+            SemConstValue::Type(ty) => ty.represented.pretty_print(db).to_string(),
             SemConstValue::Scalar { value, .. } => match value {
                 SemConstScalar::Bool(value) => value.to_string(),
                 SemConstScalar::Int { value } => value.to_string(),
@@ -100,11 +100,55 @@ impl<'db> SemConstId<'db> {
     }
 }
 
+/// The reflected type and the kind visible to the consumer are distinct.
+/// Reflection operations returning opaque `Type` retain the full payload
+/// for subsequent inspection and quotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct SemTypeValue<'db> {
+    pub represented: TyId<'db>,
+    opaque: bool,
+}
+
+impl<'db> SemTypeValue<'db> {
+    pub(crate) fn precise(represented: TyId<'db>) -> Self {
+        Self {
+            represented,
+            opaque: false,
+        }
+    }
+
+    pub(crate) fn reflected(db: &'db dyn HirAnalysisDb, represented: TyId<'db>) -> Self {
+        Self {
+            represented,
+            opaque: !represented.is_star_kind(db),
+        }
+    }
+
+    fn visible_kind(self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        if self.opaque {
+            Kind::Star
+        } else {
+            self.represented.kind(db).clone()
+        }
+    }
+
+    pub(crate) fn value_ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        TyId::type_of_kind(db, self.visible_kind(db))
+    }
+
+    pub(crate) fn map(self, f: impl FnOnce(TyId<'db>) -> TyId<'db>) -> Self {
+        Self {
+            represented: f(self.represented),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum SemConstValue<'db> {
     Unit,
     /// A compile-time-only type value (`Type`).
-    Type(TyId<'db>),
+    Type(SemTypeValue<'db>),
     /// A compile-time-only reflection handle, identifier, or code fragment.
     Meta {
         ty: TyId<'db>,
@@ -144,7 +188,7 @@ pub enum SemConstScalar {
 pub fn sem_const_ty<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> TyId<'db> {
     match value.value(db) {
         SemConstValue::Unit => TyId::unit(db),
-        SemConstValue::Type(ty) => TyId::type_of_kind(db, ty.kind(db).clone()),
+        SemConstValue::Type(ty) => ty.value_ty(db),
         SemConstValue::Description(term) => term.ty(db),
         SemConstValue::Scalar { ty, .. }
         | SemConstValue::Meta { ty, .. }
@@ -166,7 +210,7 @@ pub(crate) fn retype_sem_const_description<'db>(
         SemConstValue::Type(inner)
             if ty
                 .is_type_val(db)
-                .is_some_and(|expected_kind| inner.kind(db).does_match(&expected_kind)) =>
+                .is_some_and(|expected| inner.visible_kind(db).does_match(&expected)) =>
         {
             SemConstValue::Type(inner)
         }
@@ -292,7 +336,9 @@ fn verify_sem_const_shape_impl<'db>(
 ) -> Result<(), &'static str> {
     match value.value(db) {
         SemConstValue::Unit => Ok(()),
-        SemConstValue::Type(inner) => {
+        SemConstValue::Type(SemTypeValue {
+            represented: inner, ..
+        }) => {
             if inner.has_invalid(db) {
                 Err("compile-time type value contains an invalid type")
             } else if let Some(message) = inner
@@ -477,7 +523,7 @@ pub fn sem_const_eq<'db>(
     match (lhs.value(db), rhs.value(db)) {
         (SemConstValue::Unit, SemConstValue::Unit) => true,
         (SemConstValue::Type(lhs_ty), SemConstValue::Type(rhs_ty)) => {
-            const_identity_ty(db, *lhs_ty) == const_identity_ty(db, *rhs_ty)
+            const_identity_ty(db, lhs_ty.represented) == const_identity_ty(db, rhs_ty.represented)
         }
         (
             SemConstValue::Meta {
@@ -861,7 +907,7 @@ pub fn unit_const<'db>(db: &'db dyn HirAnalysisDb) -> SemConstId<'db> {
 }
 
 pub fn type_const<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> SemConstId<'db> {
-    SemConstId::new(db, SemConstValue::Type(ty))
+    SemConstId::new(db, SemConstValue::Type(SemTypeValue::precise(ty)))
 }
 
 pub fn bool_const<'db>(db: &'db dyn HirAnalysisDb, value: bool) -> SemConstId<'db> {

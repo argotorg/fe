@@ -28,6 +28,9 @@ pub enum PathKind<'db> {
     /// `FrozenDeclRef` (bypasses consumer-scope name lookup).
     BoundItem {
         item: BoundTarget<'db>,
+        /// The supplied arguments are the captured constructor's exact
+        /// prefix. No new application was written at the splice site.
+        exact_constructor: bool,
         generic_args: GenericArgListId<'db>,
         display: IdentId<'db>,
     },
@@ -62,6 +65,7 @@ impl<'db> PathId<'db> {
             db,
             PathKind::BoundItem {
                 item: BoundTarget::Primitive(prim),
+                exact_constructor: false,
                 generic_args,
                 display: prim.name(db),
             },
@@ -79,6 +83,7 @@ impl<'db> PathId<'db> {
             db,
             PathKind::BoundItem {
                 item: BoundTarget::Authored(item),
+                exact_constructor: false,
                 generic_args,
                 display,
             },
@@ -292,8 +297,14 @@ impl<'db> PathId<'db> {
                 ident,
                 generic_args: GenericArgListId::none(db),
             },
-            PathKind::BoundItem { item, display, .. } => PathKind::BoundItem {
+            PathKind::BoundItem {
                 item,
+                display,
+                exact_constructor,
+                ..
+            } => PathKind::BoundItem {
+                item,
+                exact_constructor,
                 generic_args: GenericArgListId::none(db),
                 display,
             },

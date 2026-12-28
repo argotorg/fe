@@ -1286,7 +1286,7 @@ pub struct TypeAlias<'db> {
     #[returns(copy)]
     pub(in crate::core) generic_params: GenericParamListId<'db>,
     #[returns(copy)]
-    pub(crate) type_ref: Partial<TypeId<'db>>,
+    pub(in crate::core) target: Partial<super::TypeSource<'db>>,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 
@@ -1302,7 +1302,9 @@ impl<'db> TypeAlias<'db> {
         ScopeId::from_item(self.into())
     }
 
-    // raw type_ref access kept; shim exposes public ___tmp method.
+    pub(crate) fn type_ref(self, db: &'db dyn HirDb) -> Partial<TypeId<'db>> {
+        self.target(db).to_opt().map(super::TypeSource::ty).into()
+    }
 }
 
 #[salsa::tracked]

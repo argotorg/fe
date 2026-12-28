@@ -7,7 +7,7 @@ use crate::{
         semantic::{
             BinaryOp, CallSiteId, FailReason, FieldIndex, Mutability, SConst, SStmtId, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef,
-            SemanticCodeRegionTarget, SemanticInstance, UnaryOp, VariantIndex,
+            SemanticCodeRegionTarget, SemanticInstance, SemanticInstanceKey, UnaryOp, VariantIndex,
         },
         ty::{
             provider::AddressSpace,
@@ -904,6 +904,38 @@ impl NTerminatorKind<'_> {
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
         }
     }
+}
+
+/// A reflection parameter observes a constructor at its own kind. Keep
+/// the parameter's passing mode while selecting the exact payload type.
+pub(super) fn call_input_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    callee: SemanticInstanceKey<'db>,
+    index: usize,
+    actual: TyId<'db>,
+    expected: TyId<'db>,
+) -> TyId<'db> {
+    if actual == expected {
+        return expected;
+    }
+    let view = expected.as_view(db);
+    let payload = view.unwrap_or(expected);
+    if payload != TyId::type_ty(db) {
+        return expected;
+    }
+    let supplied = actual.as_view(db).unwrap_or(actual);
+    if supplied != payload
+        && supplied.is_type_val(db).is_some()
+        && let BodyOwner::Func(func, _) = callee.owner(db)
+        && crate::analysis::ty::corelib::reflected_type_input(db, func, index)
+    {
+        return if view.is_some() {
+            TyId::view_of(db, supplied)
+        } else {
+            supplied
+        };
+    }
+    expected
 }
 
 /// Primitive scalars and raw pointers cross ordinary argument boundaries by

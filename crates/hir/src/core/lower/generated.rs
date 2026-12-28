@@ -6,9 +6,9 @@
 //! re-parsing source strings.
 
 use common::generation::{
-    FrozenCode, FrozenCodeKind, FrozenConst, FrozenDeclRef, FrozenFieldOwner, FrozenFieldRef,
-    FrozenGenericArg, FrozenHoleValue, FrozenPatBindMode, FrozenPatSubject, FrozenScalar, FrozenTy,
-    FrozenVariantRef, ScopedBindingKind,
+    FrozenCode, FrozenCodeKind, FrozenConst, FrozenConstructor, FrozenDeclRef, FrozenFieldOwner,
+    FrozenFieldRef, FrozenGenericArg, FrozenHoleValue, FrozenPatBindMode, FrozenPatSubject,
+    FrozenScalar, FrozenTy, FrozenVariantRef, ScopedBindingKind,
 };
 use num_bigint::BigUint;
 use parser::{
@@ -24,7 +24,7 @@ use crate::{
         Expr, ExprId, Field, FieldIndex, Func, GenericArg, GenericArgListId, IdentId, IntegerId,
         LitKind, MatchArm, Partial, Pat, PatId, PathId, PathKind, QuotedPathOrigin, RecordPatField,
         Stmt, StmtId, StringId, TrackedItemVariant, TraitRefId, TupleTypeId, TypeGenericArg,
-        TypeId, TypeKind, expr::BlockKind,
+        TypeId, TypeKind, TypeSource, expr::BlockKind,
     },
     span::HirOrigin,
 };
@@ -269,35 +269,40 @@ impl<'db> FileLowerCtxt<'db> {
         &mut self,
         ty: &FrozenTy,
         generic_args: GenericArgListId<'db>,
+        require_path_head: bool,
     ) -> Option<PathId<'db>> {
         let db = self.db();
+        // An explicit `<>` requests ordinary argument completion, including defaults.
+        let has_written_args = generic_args.is_given(db);
+        // Only open nominal and primitive heads freeze as Constructor.
+        // Parameters and projections retain their own kind in the header,
+        // so the ordinary path resolver checks their written arguments.
+        if require_path_head || has_written_args {
+            match ty {
+                FrozenTy::Constructor { .. } | FrozenTy::HeaderParam { .. } => {}
+                FrozenTy::AssocTy { .. } if has_written_args => {}
+                FrozenTy::Primitive { args, .. } if !has_written_args && args.is_empty() => {}
+                _ => return None,
+            }
+        }
+
+        let prefix_args = match ty {
+            FrozenTy::HeaderParam { args, .. }
+            | FrozenTy::AssocTy { args, .. }
+            | FrozenTy::Constructor { args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        let generic_args = if !prefix_args.is_empty() {
+            let mut applied = self.lower_frozen_arg_values(prefix_args);
+            applied.extend_from_slice(generic_args.data(db));
+            GenericArgListId::new(db, applied, true)
+        } else {
+            generic_args
+        };
+
         match ty {
-            FrozenTy::HeaderParam(idx) => {
-                let base = self.header_param_path(*idx);
-                if generic_args.is_empty(db) {
-                    Some(base)
-                } else {
-                    match base.kind(db) {
-                        PathKind::BoundItem { item, display, .. } => Some(PathId::new(
-                            db,
-                            PathKind::BoundItem {
-                                item,
-                                generic_args,
-                                display,
-                            },
-                            None,
-                        )),
-                        PathKind::Ident { ident, .. } => Some(PathId::new(
-                            db,
-                            PathKind::Ident {
-                                ident,
-                                generic_args,
-                            },
-                            None,
-                        )),
-                        _ => Some(base),
-                    }
-                }
+            FrozenTy::HeaderParam { index, .. } => {
+                Some(self.header_param_path_with_args(*index, generic_args))
             }
             FrozenTy::Const(FrozenConst::HeaderParam(idx)) => Some(self.header_param_path(*idx)),
             FrozenTy::AssocTy {
@@ -305,12 +310,22 @@ impl<'db> FileLowerCtxt<'db> {
                 trait_decl,
                 trait_args,
                 name,
+                ..
             } => {
-                let (scope, display) = self.resolve_frozen_decl_ref(trait_decl)?;
                 let lowered_self = self.lower_frozen_ty(self_ty);
-                let lowered_args = self.lower_frozen_generic_args(Some(trait_args.as_slice()));
-                let trait_path = PathId::bound_item(db, scope, lowered_args, display);
-                let trait_ref = TraitRefId::new(db, Partial::Present(trait_path));
+                let trait_path = if let Some((scope, display)) =
+                    self.resolve_frozen_decl_ref(trait_decl)
+                {
+                    let lowered_args = self.lower_frozen_generic_args(if trait_args.is_empty() {
+                        None
+                    } else {
+                        Some(trait_args.as_slice())
+                    });
+                    Partial::Present(PathId::bound_item(db, scope, lowered_args, display))
+                } else {
+                    Partial::Absent
+                };
+                let trait_ref = TraitRefId::new(db, trait_path);
                 let qualified = PathId::new(
                     db,
                     PathKind::QualifiedType {
@@ -328,22 +343,38 @@ impl<'db> FileLowerCtxt<'db> {
                     Some(qualified),
                 ))
             }
+            FrozenTy::Constructor { head, .. } => {
+                let (item, display) = match head {
+                    FrozenConstructor::Primitive(primitive) => {
+                        let prim = crate::hir_def::prim_ty::PrimTy::from(*primitive);
+                        (crate::hir_def::BoundTarget::Primitive(prim), prim.name(db))
+                    }
+                    FrozenConstructor::Declared(decl) => {
+                        let (scope, display) = self.resolve_frozen_decl_ref(decl)?;
+                        (crate::hir_def::BoundTarget::Authored(scope), display)
+                    }
+                };
+                // A fresh application uses declaration defaults. A captured
+                // prefix alone is exact.
+                Some(PathId::new(
+                    db,
+                    PathKind::BoundItem {
+                        item,
+                        exact_constructor: !has_written_args,
+                        generic_args,
+                        display,
+                    },
+                    None,
+                ))
+            }
             FrozenTy::Declared { decl, args, .. } => {
                 let (scope, display) = self.resolve_frozen_decl_ref(decl)?;
-                let effective_args = if generic_args.is_empty(db) {
-                    self.lower_frozen_generic_args(args.as_deref())
-                } else {
-                    generic_args
-                };
-                Some(PathId::bound_item(db, scope, effective_args, display))
+                let args = self.lower_frozen_generic_args(args.as_deref());
+                Some(PathId::bound_item(db, scope, args, display))
             }
             FrozenTy::Primitive { primitive, args } => {
-                let effective_args = if generic_args.is_empty(db) && !args.is_empty() {
-                    self.lower_frozen_generic_args(Some(args.as_slice()))
-                } else {
-                    generic_args
-                };
-                Some(PathId::bound_primitive(db, *primitive, effective_args))
+                let args = self.lower_frozen_generic_args(Some(args));
+                Some(PathId::bound_primitive(db, *primitive, args))
             }
             FrozenTy::Tuple(_) | FrozenTy::Array { .. } | FrozenTy::Ptr(_) | FrozenTy::Never => {
                 let type_ = self.lower_frozen_ty(ty);
@@ -662,14 +693,14 @@ impl<'db> FileLowerCtxt<'db> {
         args: Option<&[FrozenGenericArg]>,
     ) -> GenericArgListId<'db> {
         let db = self.db();
-        let Some(args) = args else {
+        let Some(args) = args.filter(|args| !args.is_empty()) else {
             return GenericArgListId::none(db);
         };
-        if args.is_empty() {
-            return GenericArgListId::none(db);
-        }
-        let lowered: Vec<_> = args
-            .iter()
+        GenericArgListId::new(db, self.lower_frozen_arg_values(args), true)
+    }
+
+    fn lower_frozen_arg_values(&mut self, args: &[FrozenGenericArg]) -> Vec<GenericArg<'db>> {
+        args.iter()
             .map(|arg| match arg {
                 FrozenGenericArg::Type(ty) => GenericArg::Type(TypeGenericArg {
                     ty: Partial::Present(self.lower_frozen_ty(ty)),
@@ -681,8 +712,7 @@ impl<'db> FileLowerCtxt<'db> {
                     })
                 }
             })
-            .collect();
-        GenericArgListId::new(db, lowered, true)
+            .collect()
     }
 
     pub(super) fn lower_frozen_const_body(&mut self, c: &FrozenConst) -> Body<'db> {
@@ -703,22 +733,28 @@ impl<'db> FileLowerCtxt<'db> {
     }
 
     pub(super) fn header_param_path(&self, idx: usize) -> PathId<'db> {
+        self.header_param_path_with_args(idx, GenericArgListId::none(self.db()))
+    }
+
+    fn header_param_path_with_args(&self, idx: usize, args: GenericArgListId<'db>) -> PathId<'db> {
         let db = self.db();
         let header_range = self
             .active_derive_header_range
             .unwrap_or_else(|| TextRange::empty(0.into()));
         let scope = AuthoredScope::generic_param(db, self.top_mod(), header_range, idx as u16);
-        PathId::bound_item(
-            db,
-            scope,
-            GenericArgListId::none(db),
-            IdentId::new(db, format!("T{idx}")),
-        )
+        PathId::bound_item(db, scope, args, IdentId::new(db, format!("T{idx}")))
     }
 
     pub(super) fn lower_frozen_ty(&mut self, ty: &FrozenTy) -> TypeId<'db> {
         let db = self.db();
         match ty {
+            FrozenTy::Constructor { .. }
+            | FrozenTy::HeaderParam { .. }
+            | FrozenTy::AssocTy { .. } => {
+                let path =
+                    self.lower_frozen_ty_as_path_segment(ty, GenericArgListId::none(db), false);
+                TypeId::new(db, TypeKind::Path(path.into()))
+            }
             FrozenTy::Never => TypeId::new(db, TypeKind::Never),
             FrozenTy::Tuple(elems) => {
                 let lowered: Vec<_> = elems
@@ -738,10 +774,6 @@ impl<'db> FileLowerCtxt<'db> {
             FrozenTy::Ptr(inner) => {
                 let inner_ty = self.lower_frozen_ty(inner);
                 TypeId::new(db, TypeKind::Ptr(Partial::Present(inner_ty)))
-            }
-            FrozenTy::HeaderParam(idx) => {
-                let path = self.header_param_path(*idx);
-                TypeId::new(db, TypeKind::Path(Partial::Present(path)))
             }
             FrozenTy::Const(fc) => {
                 let body = self.lower_frozen_const_body(fc);
@@ -768,41 +800,10 @@ impl<'db> FileLowerCtxt<'db> {
                 let path = PathId::bound_primitive(db, *primitive, generic_args);
                 TypeId::new(db, TypeKind::Path(Partial::Present(path)))
             }
-            FrozenTy::AssocTy {
-                self_ty,
-                trait_decl,
-                trait_args,
-                name,
-            } => {
-                let lowered_self = self.lower_frozen_ty(self_ty);
-                let trait_path = if let Some((scope, display)) =
-                    self.resolve_frozen_decl_ref(trait_decl)
-                {
-                    let lowered_args = self.lower_frozen_generic_args(if trait_args.is_empty() {
-                        None
-                    } else {
-                        Some(trait_args.as_slice())
-                    });
-                    Partial::Present(PathId::bound_item(db, scope, lowered_args, display))
-                } else {
-                    Partial::Absent
-                };
-                let trait_ref = TraitRefId::new(db, trait_path);
-                let qualified = PathId::new(
-                    db,
-                    PathKind::QualifiedType {
-                        type_: lowered_self,
-                        trait_: trait_ref,
-                    },
-                    None,
-                )
-                .push_str(db, name);
-                TypeId::new(db, TypeKind::Path(Partial::Present(qualified)))
-            }
         }
     }
 
-    pub(super) fn lower_frozen_ty_code(&mut self, code: &FrozenCode) -> TypeId<'db> {
+    pub(super) fn lower_frozen_ty_code(&mut self, code: &FrozenCode) -> TypeSource<'db> {
         let db = self.db();
         match code {
             FrozenCode::Template {
@@ -822,14 +823,14 @@ impl<'db> FileLowerCtxt<'db> {
                     holes,
                     captures,
                 ) else {
-                    return TypeId::new(db, TypeKind::Path(Partial::Absent));
+                    return TypeSource::Written(TypeId::new(db, TypeKind::Path(Partial::Absent)));
                 };
                 self.quote_frames.push(frame);
                 let ty = match crate::core::meta::scalar_quote_type(&quote_expr) {
-                    Some(ty) => TypeId::lower_ast(self, ty),
+                    Some(ty) => TypeId::lower_ast_source(self, ty),
                     None => {
                         self.report_generation_error("Code<Ty> requires exactly one type");
-                        TypeId::new(db, TypeKind::Path(Partial::Absent))
+                        TypeSource::Written(TypeId::new(db, TypeKind::Path(Partial::Absent)))
                     }
                 };
                 self.quote_frames.pop();
@@ -841,7 +842,7 @@ impl<'db> FileLowerCtxt<'db> {
                 self.leave_scoped_binding();
                 ty
             }
-            _ => TypeId::new(db, TypeKind::Path(Partial::Absent)),
+            _ => TypeSource::Written(TypeId::new(db, TypeKind::Path(Partial::Absent))),
         }
     }
 
@@ -1195,11 +1196,22 @@ impl<'db> BodyCtxt<'_, 'db> {
                     }
                     self.push_invalid_expr(origin)
                 }
-                FrozenTy::HeaderParam(idx) => {
-                    let path = self.f_ctxt.header_param_path(*idx);
-                    self.push_expr(Expr::Path(Partial::Present(path)), origin)
+                FrozenTy::HeaderParam { .. } | FrozenTy::AssocTy { .. } => {
+                    if let Some(path) = self.f_ctxt.lower_frozen_ty_as_path_segment(
+                        ty,
+                        GenericArgListId::none(db),
+                        false,
+                    ) {
+                        self.push_expr(Expr::Path(Partial::Present(path)), origin)
+                    } else {
+                        self.push_invalid_expr(origin)
+                    }
                 }
-                FrozenTy::Primitive { primitive, args } => {
+                FrozenTy::Primitive { primitive, args }
+                | FrozenTy::Constructor {
+                    head: FrozenConstructor::Primitive(primitive),
+                    args,
+                } => {
                     let generic_args = self.f_ctxt.lower_frozen_generic_args(if args.is_empty() {
                         None
                     } else {
@@ -1207,39 +1219,6 @@ impl<'db> BodyCtxt<'_, 'db> {
                     });
                     let path = PathId::bound_primitive(db, *primitive, generic_args);
                     self.push_expr(Expr::Path(Partial::Present(path)), origin)
-                }
-                FrozenTy::AssocTy {
-                    self_ty,
-                    trait_decl,
-                    trait_args,
-                    name,
-                } => {
-                    let lowered_self = self.f_ctxt.lower_frozen_ty(self_ty);
-                    let trait_path = if let Some((scope, display)) =
-                        self.f_ctxt.resolve_frozen_decl_ref(trait_decl)
-                    {
-                        let lowered_args =
-                            self.f_ctxt
-                                .lower_frozen_generic_args(if trait_args.is_empty() {
-                                    None
-                                } else {
-                                    Some(trait_args.as_slice())
-                                });
-                        Partial::Present(PathId::bound_item(db, scope, lowered_args, display))
-                    } else {
-                        Partial::Absent
-                    };
-                    let trait_ref = TraitRefId::new(db, trait_path);
-                    let qualified = PathId::new(
-                        db,
-                        PathKind::QualifiedType {
-                            type_: lowered_self,
-                            trait_: trait_ref,
-                        },
-                        None,
-                    )
-                    .push_str(db, name);
-                    self.push_expr(Expr::Path(Partial::Present(qualified)), origin)
                 }
                 _ => {
                     let type_ = self.f_ctxt.lower_frozen_ty(ty);
@@ -1408,7 +1387,12 @@ impl<'db> BodyCtxt<'_, 'db> {
                     self.push_expr(Expr::RecordInit(Partial::Present(path), fields), origin)
                 }
             }
-            _ => self.push_invalid_expr(origin),
+            _ => {
+                self.f_ctxt.report_generation_error(
+                    "construction requires a fully applied struct or tuple type",
+                );
+                self.push_invalid_expr(origin)
+            }
         }
     }
 

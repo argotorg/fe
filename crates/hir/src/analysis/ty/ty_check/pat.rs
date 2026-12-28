@@ -10,7 +10,7 @@ use either::Either;
 use num_bigint::BigUint;
 
 use super::{
-    BodyOwner, BodyPathSite, ConstRef, RecordLike, TyChecker,
+    BodyOwner, BodyPathSite, ConstRef, PathUse, RecordLike, TyChecker,
     env::{LocalBinding, PatBindingMode},
     path::RecordInitChecker,
 };
@@ -608,7 +608,7 @@ impl<'db> TyChecker<'db> {
         let lowering_cx = self.operand_lowering_context();
         let res = self.resolve_path(
             *path,
-            true,
+            PathUse::Value,
             span.clone().path(),
             span.clone().into(),
             BodyPathSite::Pat(self.body(), pat),
@@ -966,7 +966,7 @@ impl<'db> TyChecker<'db> {
         let lowering_cx = self.operand_lowering_context();
         match self.resolve_path(
             path,
-            true,
+            PathUse::Value,
             span.clone().path(),
             span.clone().into(),
             BodyPathSite::Pat(self.body(), pat),
@@ -1128,7 +1128,7 @@ impl<'db> TyChecker<'db> {
         let (actual, record_like) = match self
             .resolve_path(
                 *path,
-                true,
+                PathUse::Value,
                 span.clone().path(),
                 span.clone().into(),
                 BodyPathSite::Pat(self.body(), pat),

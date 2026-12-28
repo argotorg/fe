@@ -461,7 +461,7 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
     let evaluated = const_ty.evaluate(db, Some(expected));
     match evaluated.data(db) {
         ConstTyData::Value(value) => match value.value().value(db) {
-            crate::analysis::semantic::SemConstValue::Type(ty) => *ty,
+            crate::analysis::semantic::SemConstValue::Type(ty) => ty.represented,
             _ => TyId::invalid(
                 db,
                 InvalidCause::ConstTyMismatch {

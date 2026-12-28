@@ -124,12 +124,22 @@ pub(crate) enum ConstBodyLowering {
     Deferred,
 }
 
+/// How the caller will use the final segment of a constructor path.
+#[derive(Debug)]
+pub(crate) enum ConstructorUse<'db> {
+    /// Local type values supply arguments to a declaration or an alias.
+    DynamicApplication,
+    /// A splice supplies arguments to the named declaration after quotation.
+    QuotedApplication,
+    /// Prefer ordinary defaults when the result has the expected kind.
+    TypeValue(Kind<'db>),
+}
+
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
-    /// Only the stripped final segment skips default application. Parent
-    /// segments still resolve with their own arguments and defaults.
-    pub(crate) constructor_head: Option<PathId<'db>>,
+    /// Parent segments still resolve with their own arguments and defaults.
+    pub(crate) constructor_head: Option<(PathId<'db>, ConstructorUse<'db>)>,
     const_bodies: ConstBodyLowering,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
@@ -145,6 +155,11 @@ pub(crate) struct LoweringContext<'db> {
 }
 
 impl<'db> LoweringContext<'db> {
+    pub(crate) fn constructor_use(&self, path: PathId<'db>) -> Option<&ConstructorUse<'db>> {
+        let (head, usage) = self.constructor_head.as_ref()?;
+        (*head == path).then_some(usage)
+    }
+
     pub(crate) fn new() -> Self {
         Self::for_const_bodies(ConstBodyLowering::Eager)
     }
@@ -509,17 +524,36 @@ pub fn demand_concrete_array_length<'db>(
     }
 }
 
+pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    ty_is_ground(db, ty, false)
+}
+
+/// A constructor's nominal formals can stand for themselves in a reflected
+/// type. Constants still need fully resolved values and captures.
+pub(crate) fn reflection_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    ty_is_ground(db, ty, true)
+}
+
 // Deferred const captures can share entire constructed type subgraphs.
 #[salsa::tracked(returns(copy))]
-pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+fn ty_is_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, allow_nominal: bool) -> bool {
+    use crate::hir_def::{ItemKind, scope_graph::ScopeId};
     match ty.data(db) {
+        TyData::TyParam(param) => {
+            allow_nominal
+                && matches!(
+                    param.owner,
+                    ScopeId::Item(ItemKind::Struct(_) | ItemKind::Enum(_))
+                )
+        }
         TyData::TyVar(_)
-        | TyData::TyParam(_)
         | TyData::AssocTy(_)
         | TyData::TypeEval(_)
         | TyData::QualifiedTy(_)
         | TyData::Invalid(_) => false,
-        TyData::TyApp(abs, arg) => ty_is_fully_ground(db, *abs) && ty_is_fully_ground(db, *arg),
+        TyData::TyApp(abs, arg) => {
+            ty_is_ground(db, *abs, allow_nominal) && ty_is_ground(db, *arg, allow_nominal)
+        }
         TyData::ConstTy(const_ty) => const_ty_is_fully_ground(db, *const_ty),
         TyData::TyBase(_) | TyData::Never => true,
     }
@@ -542,7 +576,7 @@ fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId
 fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
     match value.value(db) {
         SemConstValue::Unit => true,
-        SemConstValue::Type(ty) => ty_is_fully_ground(db, *ty),
+        SemConstValue::Type(ty) => ty_is_fully_ground(db, ty.represented),
         SemConstValue::Meta { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Scalar { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Description(term) => const_ty_is_fully_ground(db, *term),
@@ -1295,7 +1329,7 @@ fn canonicalize_sem_const_for_mode<'db>(
     };
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
-        SemConstValue::Type(ty) => SemConstValue::Type(canonicalize(*ty)),
+        SemConstValue::Type(ty) => SemConstValue::Type(ty.map(canonicalize)),
         SemConstValue::Meta { ty, value } => SemConstValue::Meta {
             ty: canonicalize(*ty),
             value: value.clone(),
@@ -4188,6 +4222,58 @@ mod tests {
                 vec![first, int_const(&db, ty, BigInt::from(9))].into_boxed_slice(),
             ))
         );
+    }
+
+    #[test]
+    fn opaque_formal_does_not_hide_an_identity_capture() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("opaque_capture.fe"),
+            "struct Wrap<T> { value: T }\nfn one<const N: usize = 1>() {}",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let func = find_func(&db, module, "one");
+        let GenericDefault::Const { value: body, .. } = generic_default(&db, func.into(), 0)
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("expected const expression default")
+        };
+        let owner = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Struct(s) => Some(s),
+                _ => None,
+            })
+            .unwrap();
+        let formal =
+            crate::analysis::ty::ty_lower::collect_generic_params(&db, owner.into()).params(&db)[0];
+        assert!(!ty_is_fully_ground(&db, formal));
+        assert!(reflection_ground(&db, formal));
+        let array = TyId::array(&db, formal);
+        let expected = array.applicable_ty(&db).unwrap().const_ty.unwrap();
+        let length = TyId::const_ty(
+            &db,
+            ConstTyId::new(
+                &db,
+                ConstTyData::UnEvaluated {
+                    body: *body,
+                    ty: Some(expected),
+                    template_ty: Some(expected),
+                    const_def: None,
+                    capture: ConstCaptureEnv::Identity(ConstCaptureDomain::full(
+                        owner.into(),
+                        ParamBasis::Full,
+                    )),
+                    policy: UnevaluatedConstPolicy::Evaluate,
+                },
+            ),
+        );
+        let raw = TyId::app_structural(&db, array, length);
+        assert!(!reflection_ground(&db, raw));
     }
 
     #[test]

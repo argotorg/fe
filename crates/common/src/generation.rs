@@ -155,6 +155,9 @@ pub enum FrozenPrimitive {
     Uint(UintTy),
     Bool,
     String,
+    Tuple(usize),
+    Array,
+    Ptr,
 }
 
 /// Frozen scalar literal spliced into a `quote` hole.
@@ -183,10 +186,22 @@ pub enum FrozenGenericArg {
     Const(FrozenConst),
 }
 
+/// The head of a type application that still takes arguments.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenConstructor {
+    Declared(FrozenDeclRef),
+    Primitive(FrozenPrimitive),
+}
+
 /// Frozen semantic type retaining declaration provenance so it can be lowered
 /// directly to HIR without string rendering or re-parsing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenTy {
+    /// Preserve supplied arguments before the ones written at the splice.
+    Constructor {
+        head: FrozenConstructor,
+        args: Vec<FrozenGenericArg>,
+    },
     Declared {
         kind: FrozenDeclKind,
         decl: FrozenDeclRef,
@@ -203,14 +218,20 @@ pub enum FrozenTy {
     },
     Ptr(Box<FrozenTy>),
     Never,
-    /// A type parameter of the requesting impl header, by parameter index.
-    HeaderParam(usize),
+    /// A type parameter of the requesting impl header, by parameter index,
+    /// followed by arguments already supplied to it.
+    HeaderParam {
+        index: usize,
+        args: Vec<FrozenGenericArg>,
+    },
     /// An associated type projection `<SelfTy as Trait<Args..>>::Name`.
     AssocTy {
         self_ty: Box<FrozenTy>,
         trait_decl: FrozenDeclRef,
         trait_args: Vec<FrozenGenericArg>,
         name: String,
+        /// Arguments already supplied to the associated type itself.
+        args: Vec<FrozenGenericArg>,
     },
     /// A captured const-generic argument (e.g., from `impl<const N: usize> Derive<...>`).
     Const(FrozenConst),

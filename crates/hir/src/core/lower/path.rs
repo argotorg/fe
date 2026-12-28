@@ -2,10 +2,7 @@ use crate::core::hir_def::{
     GenericArgListId, IdentId, Partial, PathId, PathKind, TraitRefId, TypeId,
 };
 use common::generation::FrozenHoleValue;
-use parser::{
-    SyntaxKind,
-    ast::{self, GenericArgsOwner, prelude::AstNode},
-};
+use parser::ast::{self, GenericArgsOwner, prelude::AstNode};
 
 use super::FileLowerCtxt;
 
@@ -70,29 +67,36 @@ impl<'db> PathId<'db> {
                 }
                 Some(seg_kind) => {
                     let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
-                    if path.is_none()
+                    let ident = if path.is_none()
                         && effective_origin.is_some()
                         && let ast::PathSegmentKind::Ident(ident_tok) = &seg_kind
                         && let Some(captured_ty) = ctxt.lookup_quote_capture(
                             ident_tok.text(),
                             super::generated::CaptureDomain::Type,
-                        )
-                        && let Some(bound) =
-                            ctxt.lower_frozen_ty_as_path_segment(&captured_ty, generic_args)
-                    {
-                        path = Some(bound);
-                        continue;
-                    }
-                    let ident = match seg_kind {
-                        ast::PathSegmentKind::Ingot(_) => Some(IdentId::make_ingot(db)),
-                        ast::PathSegmentKind::Super(_) => Some(IdentId::make_super(db)),
-                        ast::PathSegmentKind::SelfTy(_) => Some(IdentId::make_self_ty(db)),
-                        ast::PathSegmentKind::Self_(_) => Some(IdentId::make_self(db)),
-                        ast::PathSegmentKind::Ident(ident) => {
-                            Some(IdentId::lower_token(ctxt, ident))
+                        ) {
+                        if let Some(bound) =
+                            ctxt.lower_frozen_ty_as_path_segment(&captured_ty, generic_args, false)
+                        {
+                            path = Some(bound);
+                            continue;
                         }
-                        ast::PathSegmentKind::QualifiedType(_) | ast::PathSegmentKind::Type(_) => {
-                            unreachable!()
+                        ctxt.report_generation_error(
+                            "type application requires an unapplied constructor",
+                        );
+                        None
+                    } else {
+                        match seg_kind {
+                            ast::PathSegmentKind::Ingot(_) => Some(IdentId::make_ingot(db)),
+                            ast::PathSegmentKind::Super(_) => Some(IdentId::make_super(db)),
+                            ast::PathSegmentKind::SelfTy(_) => Some(IdentId::make_self_ty(db)),
+                            ast::PathSegmentKind::Self_(_) => Some(IdentId::make_self(db)),
+                            ast::PathSegmentKind::Ident(ident) => {
+                                Some(IdentId::lower_token(ctxt, ident))
+                            }
+                            ast::PathSegmentKind::QualifiedType(_)
+                            | ast::PathSegmentKind::Type(_) => {
+                                unreachable!()
+                            }
                         }
                     }
                     .into();
@@ -106,15 +110,25 @@ impl<'db> PathId<'db> {
                 }
                 None => {
                     let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
-                    let hole_ident = seg
-                        .syntax()
-                        .children()
-                        .find(|n| n.kind() == SyntaxKind::QuoteHole)
-                        .and_then(|n| ctxt.lookup_quote_hole(n.text_range()))
-                        .and_then(|val| match val {
-                            FrozenHoleValue::Ident(id) => Some(IdentId::new(db, id.spelling)),
-                            _ => None,
-                        });
+                    let hole = seg
+                        .name_hole()
+                        .and_then(|hole| ctxt.lookup_quote_hole(hole.syntax().text_range()));
+                    let hole_ident = match hole {
+                        Some(FrozenHoleValue::Ident(id)) => Some(IdentId::new(db, id.spelling)),
+                        Some(FrozenHoleValue::Type(ty)) if path.is_none() => {
+                            if let Some(bound) =
+                                ctxt.lower_frozen_ty_as_path_segment(&ty, generic_args, true)
+                            {
+                                path = Some(bound);
+                                continue;
+                            }
+                            ctxt.report_generation_error(
+                                "type application splice requires a constructor",
+                            );
+                            None
+                        }
+                        _ => None,
+                    };
                     let kind = PathKind::Ident {
                         ident: hole_ident.into(),
                         generic_args,

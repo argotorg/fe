@@ -3822,9 +3822,10 @@ impl<'db> TypeAlias<'db> {
 
     /// Type lowering errors for the alias target type.
     pub fn ty_errors(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        let Some(hir_ty) = self.type_ref(db).to_opt() else {
+        let Some(target) = self.target(db).to_opt() else {
             return Vec::new();
         };
+        let hir_ty = target.ty();
         let assumptions = constraints_for(db, self.into());
         let diags = check_written_ty(
             db,
@@ -3838,6 +3839,11 @@ impl<'db> TypeAlias<'db> {
             return diags;
         }
         let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
+        // A whole-target type splice must be complete. A written alias can
+        // name a constructor, including a captured parameter.
+        if matches!(target, TypeSource::Spliced(_)) && !ty.has_invalid(db) && !ty.is_star_kind(db) {
+            return vec![TyLowerDiag::ExpectedStarKind(self.span().ty().into()).into()];
+        }
         demanded_ground_const_cause(db, ty)
             .and_then(|cause| diag_from_invalid_cause(self.span().ty().into(), &cause))
             .into_iter()

@@ -345,7 +345,8 @@ impl Reflect for CompileTime {
     }
 }
 
-/// Returns `true` when two finished types are structurally equal.
+/// Compares types structurally. A formal parameter is identified by its
+/// declaration and position.
 pub fn type_eq(_ a: Type, _ b: Type) -> bool uses (r: Reflect) {
     r.type_eq(a, b)
 }
@@ -365,18 +366,23 @@ pub fn describe(_ t: Type) -> TypeDesc uses (r: Reflect) {
     r.describe(t)
 }
 
-/// Returns the compile-time `Type` of the `index`-th visible field of a
-/// finished struct or tuple type.
+/// Returns the type of the `index`-th visible field of a struct or tuple.
+/// For a struct with one ordinary type parameter left, inspection fills
+/// that slot with its declaration's formal. In `Pair<A, B>`, inspecting
+/// `Pair<u8>` therefore gives `u8` and `B`. If the first argument is already
+/// that same `B`, both fields compare equal. To distinguish supplied slots
+/// from remaining ones, use `app_arg_count` and `arity` on the constructor.
 pub fn field_type(_ t: Type, _ index: usize) -> Type uses (r: Reflect) {
     r.field_type(t, index)
 }
 
-/// Returns the number of visible fields of a finished struct or tuple type.
+/// Counts visible fields under the same rules as `field_type`.
 pub fn field_count(_ t: Type) -> usize uses (r: Reflect) {
     r.field_count(t)
 }
 
-/// Returns a handle to the `index`-th visible field of a finished struct or tuple.
+/// Returns a handle to the `index`-th visible field under the same rules
+/// as `field_type`.
 pub fn field(_ t: Type, _ index: usize) -> Field uses (r: Reflect) {
     r.field(t, index)
 }
@@ -500,4 +506,49 @@ pub fn attr_value_kind(_ a: Attr) -> AttrValueKind uses (r: Reflect) {
 /// argument lists both report zero.
 pub fn attr_arg_count(_ a: Attr) -> usize uses (r: Reflect) {
     r.attr_arg_count(a)
+}
+
+/// Returns the number of remaining generic parameters (type or const) of `t`
+/// (`0` for a `*` type, `1` for a unary constructor `* -> *` or `const N -> *`,
+/// and so on). Refuses opaque formal type parameters.
+pub fn arity(_ t: Type) -> usize uses (Reflect) {
+    __reflect_arity(t)
+}
+
+/// Returns the `index`-th formal type parameter of an unapplied nominal
+/// constructor. The returned `Type` supports identity comparison via
+/// `type_eq` only. Inspecting its structure, layout or proofs is refused.
+pub fn parameter(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    __reflect_parameter(t, index)
+}
+
+/// Returns the outermost constructor head of type application `t` (or `t` itself
+/// when unapplied). Refuses opaque formal type parameters.
+pub fn app_head(_ t: Type) -> Type uses (Reflect) {
+    __reflect_app_head(t)
+}
+
+/// Returns the number of arguments applied to `app_head(t)` in `t`. Refuses
+/// opaque formal type parameters.
+pub fn app_arg_count(_ t: Type) -> usize uses (Reflect) {
+    __reflect_app_arg_count(t)
+}
+
+/// Returns the `index`-th argument applied to `app_head(t)` in `t`. Refuses
+/// opaque formal type parameters.
+pub fn app_arg(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    __reflect_app_arg(t, index)
+}
+
+/// Decomposes a type application `t` into `(app_head(t), app_arg_count(t))`.
+pub fn decompose_app(_ t: Type) -> (Type, usize) uses (Reflect) {
+    (__reflect_app_head(t), __reflect_app_arg_count(t))
+}
+
+extern {
+    const fn __reflect_arity(_ t: Type) -> usize
+    const fn __reflect_parameter(_ t: Type, _ index: usize) -> Type
+    const fn __reflect_app_head(_ t: Type) -> Type
+    const fn __reflect_app_arg_count(_ t: Type) -> usize
+    const fn __reflect_app_arg(_ t: Type, _ index: usize) -> Type
 }
