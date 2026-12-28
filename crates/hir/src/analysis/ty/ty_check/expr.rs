@@ -17,7 +17,7 @@ use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
     BodyOwner, BodyPathSite, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
-    EffectArg, EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
+    EffectArg, EffectArgTarget, PathUse, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
     ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
@@ -37,7 +37,7 @@ use crate::analysis::ty::{
     AddressSpace,
     assoc_const::{AssocConstUse, InherentConstUse},
     canonical::{Canonicalized, Solution},
-    const_ty::{LoweringContext, instantiate_inherent_const_decl_ty},
+    const_ty::{ConstructorUse, LoweringContext, instantiate_inherent_const_decl_ty},
     corelib::{
         resolve_core_range_types, resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path,
     },
@@ -84,7 +84,7 @@ use crate::analysis::ty::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
     },
     ty_def::{
-        BorrowKind, ClosureDef, ClosureTy, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
+        BorrowKind, ClosureDef, ClosureTy, Kind, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
         TyFlags, TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
     ty_error::{
@@ -2131,6 +2131,14 @@ impl<'db> TyChecker<'db> {
             .filter(|kind| candidates.contains(kind))
             .unwrap_or(default_kind);
 
+        let ident_ty = |tc: &Self| {
+            crate::analysis::ty::corelib::resolve_lib_type_path(
+                tc.db,
+                tc.env.scope(),
+                "core::meta::Ident",
+            )
+            .unwrap_or_else(|| TyId::invalid(tc.db, InvalidCause::Other))
+        };
         let body = self.body();
         for &(hole_expr, hole_expect) in holes {
             let hole_expect = match hole_expect {
@@ -2161,13 +2169,7 @@ impl<'db> TyChecker<'db> {
                     self.check_expr(hole_expr, expected_arm_ty);
                 }
                 QuoteHoleExpect::Ident => {
-                    let expected_ident_ty = crate::analysis::ty::corelib::resolve_lib_type_path(
-                        self.db,
-                        self.env.scope(),
-                        "core::meta::Ident",
-                    )
-                    .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
-                    self.check_expr(hole_expr, expected_ident_ty);
+                    self.check_expr(hole_expr, ident_ty(self));
                 }
                 QuoteHoleExpect::BlockTopLevel => {
                     unreachable!("BlockTopLevel is resolved before matching")
@@ -2175,15 +2177,36 @@ impl<'db> TyChecker<'db> {
                 QuoteHoleExpect::Expr
                 | QuoteHoleExpect::StmtOrExpr
                 | QuoteHoleExpect::Type
+                | QuoteHoleExpect::TypeHead
                 | QuoteHoleExpect::Pat
                 | QuoteHoleExpect::FieldAccess => {
                     let hole_expected = self.fresh_ty();
+                    let prev_type_hole = if matches!(
+                        hole_expect,
+                        QuoteHoleExpect::Type | QuoteHoleExpect::TypeHead
+                    ) {
+                        self.direct_type_quote_hole
+                            .replace((hole_expr, hole_expect))
+                    } else {
+                        self.direct_type_quote_hole.take()
+                    };
                     let hole_prop = self.check_expr(hole_expr, hole_expected);
+                    self.direct_type_quote_hole = prev_type_hole;
                     let hole_ty = self.table.instantiate_to_term(hole_prop.ty);
+                    // An unconstrained name splice still infers Ident. A head
+                    // with its own constructor kind keeps that type instead.
+                    if hole_expect == QuoteHoleExpect::TypeHead
+                        && let TyData::TyVar(var) = hole_ty.data(self.db)
+                        && matches!(var.sort, TyVarSort::General)
+                    {
+                        self.unify_ty((hole_expr, hole_prop), hole_ty, ident_ty(self));
+                        continue;
+                    }
                     if !hole_ty.has_invalid(self.db)
                         && !is_valid_single_splice_ty(self.db, hole_ty, hole_expect)
                     {
                         let expected_ty = match hole_expect {
+                            QuoteHoleExpect::TypeHead => Some(TyId::type_ty(self.db)),
                             QuoteHoleExpect::Type => {
                                 code_ty_for_kind(self.db, self.env.scope(), CodeKind::Ty)
                             }
@@ -5299,11 +5322,11 @@ impl<'db> TyChecker<'db> {
 
         let head_path = path.strip_generic_args(self.db);
         let mut lowering_cx = self.operand_lowering_context();
-        lowering_cx.constructor_head = Some(head_path);
+        lowering_cx.constructor_head = Some((head_path, ConstructorUse::DynamicApplication));
         let head_res = self
             .resolve_path(
                 head_path,
-                false,
+                PathUse::ConstructorHead,
                 path_span.clone(),
                 path_expr_span.clone().into(),
                 BodyPathSite::Expr(self.body(), expr),
@@ -5448,6 +5471,13 @@ impl<'db> TyChecker<'db> {
         Some(ExprProp::new(result_ty, true))
     }
 
+    fn expected_type_value_kind(&mut self, expected: TyId<'db>) -> Option<Kind<'db>> {
+        expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db)
+            .or_else(|| (self.reflected_type_input == Some(expected)).then_some(Kind::Star))
+    }
+
     fn check_path(
         &mut self,
         expr: ExprId,
@@ -5476,7 +5506,7 @@ impl<'db> TyChecker<'db> {
         let idx = path.segment_index(self.db);
         let generic_args = path.generic_args(self.db);
         let generic_args_span = path_span.clone().segment(idx).generic_args();
-        let lowering_cx = self.operand_lowering_context();
+        let mut lowering_cx = self.operand_lowering_context();
         if !is_call_callee
             && let Some(prop) = self.try_check_dynamic_type_app(
                 expr,
@@ -5491,6 +5521,37 @@ impl<'db> TyChecker<'db> {
             callable.unify_generic_args(tc, expr, generic_args, generic_args_span.clone())
         };
 
+        let direct_type_hole_expect = self
+            .direct_type_quote_hole
+            .and_then(|(hole_expr, expect)| (hole_expr == expr).then_some(expect));
+        let in_reflect_context =
+            direct_type_hole_expect.is_some() || self.reflected_type_input == Some(expected);
+        let expected_type_kind = if is_call_callee {
+            None
+        } else {
+            self.expected_type_value_kind(expected)
+                .or_else(|| direct_type_hole_expect.map(|_| Kind::Star))
+        };
+        if let Some(kind) = &expected_type_kind
+            && !generic_args.is_given(self.db)
+            && !path.is_self_ty(self.db)
+            && matches!(
+                path.kind(self.db),
+                PathKind::Ident { .. }
+                    | PathKind::BoundItem {
+                        exact_constructor: false,
+                        ..
+                    }
+            )
+        {
+            let usage =
+                if direct_type_hole_expect == Some(crate::core::meta::QuoteHoleExpect::TypeHead) {
+                    ConstructorUse::QuotedApplication
+                } else {
+                    ConstructorUse::TypeValue(kind.clone())
+                };
+            lowering_cx.constructor_head = Some((path, usage));
+        }
         let res = if path.is_bare_ident(self.db) {
             let ident_span: DynLazySpan<'db> = path_expr_span.clone().into();
             let expected_kind = if is_call_callee {
@@ -5508,9 +5569,16 @@ impl<'db> TyChecker<'db> {
                 &lowering_cx,
             )
         } else {
+            let usage = if in_reflect_context
+                || matches!(expected_type_kind, Some(Kind::Abs(_) | Kind::ConstAbs(_)))
+            {
+                PathUse::TypeValue
+            } else {
+                PathUse::Value
+            };
             match self.resolve_path(
                 path,
-                true,
+                usage,
                 path_span.clone(),
                 path_expr_span.clone().into(),
                 BodyPathSite::Expr(self.body(), expr),
@@ -5660,44 +5728,34 @@ impl<'db> TyChecker<'db> {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeConst(ty));
                         ExprProp::new(self.table.instantiate_to_term(const_ty_ty), true)
-                    } else if !is_call_callee
-                        && let Some(expected_kind) = expected
-                            .fold_with(self.db, &mut self.table)
-                            .is_type_val(self.db)
-                    {
-                        // Only an ADT declaration can recover its unapplied head.
-                        // An alias expansion may already bind some or all arguments.
-                        let candidate = if matches!(reso, PathRes::Ty(_))
-                            && !path.is_self_ty(self.db)
-                            && matches!(
-                                ty.base_ty(self.db).data(self.db),
-                                TyData::TyBase(TyBase::Adt(_))
-                            )
-                            && path.generic_args(self.db).data(self.db).is_empty()
-                            && !ty.kind(self.db).does_match(&expected_kind)
-                        {
-                            ty.base_ty(self.db)
-                        } else {
-                            ty
-                        };
-                        let shape = candidate.runtime_shape(self.db, self.env.assumptions());
+                    } else if let Some(expected_kind) = expected_type_kind {
+                        let shape = ty.runtime_shape(self.db, self.env.assumptions());
                         if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
                             self.push_diag(TyDiagCollection::from(
                                 crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType { shape,
                                     span: path_expr_span.clone().into(),
-                                    ty: candidate,
+                                    ty,
                                     position: "a `Type` value",
                                 },
                             ));
                             return ExprProp::invalid(self.db);
                         }
-                        let actual_ty = if candidate.has_invalid(self.db) {
+                        let actual_ty = if ty.has_invalid(self.db) {
                             TyId::type_of_kind(self.db, expected_kind)
+                        } else if direct_type_hole_expect.is_some() && expected_kind == Kind::Star {
+                            TyId::type_ty(self.db)
                         } else {
-                            TyId::type_of_kind(self.db, candidate.kind(self.db).clone())
+                            TyId::type_of_kind(self.db, ty.kind(self.db).clone())
                         };
-                        self.env
-                            .register_value_path_ref(expr, ValuePathRef::TypeValue(candidate));
+                        let value = if in_reflect_context
+                            && actual_ty == TyId::type_ty(self.db)
+                            && !ty.is_star_kind(self.db)
+                        {
+                            ValuePathRef::ReflectedType(ty)
+                        } else {
+                            ValuePathRef::TypeValue(ty)
+                        };
+                        self.env.register_value_path_ref(expr, value);
                         ExprProp::new(actual_ty, true)
                     } else if matches!(reso, PathRes::Ty(_))
                         && let Some(ctor_ty) = ty.tuple_struct_ctor_ty(self.db)
@@ -6070,7 +6128,7 @@ impl<'db> TyChecker<'db> {
         let lowering_cx = self.operand_lowering_context();
         let reso = match self.resolve_path(
             *path,
-            true,
+            PathUse::Value,
             path_span.clone(),
             span.clone().into(),
             BodyPathSite::Expr(self.body(), expr),
@@ -6348,11 +6406,7 @@ impl<'db> TyChecker<'db> {
             _ => expected,
         };
 
-        if expected
-            .fold_with(self.db, &mut self.table)
-            .is_type_val(self.db)
-            .is_some()
-        {
+        if self.expected_type_value_kind(expected).is_some() {
             let type_ty = TyId::type_ty(self.db);
             for elem in elems {
                 self.check_expr(*elem, type_ty);
@@ -6408,11 +6462,7 @@ impl<'db> TyChecker<'db> {
             unreachable!()
         };
 
-        if expected
-            .fold_with(self.db, &mut self.table)
-            .is_type_val(self.db)
-            .is_some()
-        {
+        if self.expected_type_value_kind(expected).is_some() {
             let type_ty = TyId::type_ty(self.db);
             self.check_expr(*elem, type_ty);
             let usize_ty = TyId::usize(self.db);
@@ -7876,6 +7926,9 @@ fn is_valid_single_splice_ty<'db>(
         QuoteHoleExpect::FieldAccess => {
             crate::core::meta::is_core_field_ty(db, inner)
                 || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::TypeHead => {
+            inner.is_type_val(db).is_some() || crate::core::meta::is_core_ident_ty(db, inner)
         }
         QuoteHoleExpect::Ident => crate::core::meta::is_core_ident_ty(db, inner),
         QuoteHoleExpect::Item => code_kind_from_ty(db, inner) == Some(CodeKind::Item),

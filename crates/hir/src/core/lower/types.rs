@@ -4,11 +4,18 @@ use parser::ast::{self, GenericArgsOwner};
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
     AssocTypeGenericArg, Body, GenericArg, GenericArgListId, IdentId, Partial, PathId, TraitRefId,
-    TupleTypeId, TypeGenericArg, TypeId, TypeKind, TypeMode,
+    TupleTypeId, TypeGenericArg, TypeId, TypeKind, TypeMode, TypeSource,
 };
 
 impl<'db> TypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Type) -> Self {
+        Self::lower_ast_source(ctxt, ast).ty()
+    }
+
+    pub(super) fn lower_ast_source(
+        ctxt: &mut FileLowerCtxt<'db>,
+        ast: ast::Type,
+    ) -> TypeSource<'db> {
         let kind = match ast.kind() {
             ast::TypeKind::Ptr(ty) => {
                 let inner = Self::lower_ast_partial(ctxt, ty.inner());
@@ -43,7 +50,7 @@ impl<'db> TypeId<'db> {
                             super::generated::CaptureDomain::Type,
                         )
                     {
-                        return ctxt.lower_frozen_ty(&captured_ty);
+                        return TypeSource::Written(ctxt.lower_frozen_ty(&captured_ty));
                     }
                 }
                 let path = PathId::lower_ast_partial(ctxt, ty.path());
@@ -88,12 +95,15 @@ impl<'db> TypeId<'db> {
                 if let Some(val) = ctxt.lookup_quote_hole(hole.syntax().text_range()) {
                     match val {
                         FrozenHoleValue::Type(frozen_ty) => {
-                            return ctxt.lower_frozen_ty(&frozen_ty);
+                            return TypeSource::Spliced(ctxt.lower_frozen_ty(&frozen_ty));
                         }
                         FrozenHoleValue::Code(code) => return ctxt.lower_frozen_ty_code(&code),
                         FrozenHoleValue::Ident(ident) => {
                             let path = PathId::from_str(ctxt.db(), &ident.spelling);
-                            return TypeId::new(ctxt.db(), TypeKind::Path(Partial::Present(path)));
+                            return TypeSource::Written(TypeId::new(
+                                ctxt.db(),
+                                TypeKind::Path(Partial::Present(path)),
+                            ));
                         }
                         _ => {}
                     }
@@ -102,7 +112,7 @@ impl<'db> TypeId<'db> {
             }
         };
 
-        TypeId::new(ctxt.db(), kind)
+        TypeSource::Written(TypeId::new(ctxt.db(), kind))
     }
 
     pub(super) fn lower_ast_partial(

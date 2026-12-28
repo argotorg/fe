@@ -1106,7 +1106,7 @@ pub(crate) fn eval_type_eval<'db>(
             match describe_const_computation(db, request, config) {
                 EvalOutcome::Ready(desc) => match desc.repr() {
                     ConstRepr::Value(verified) => match verified.value().value(db) {
-                        SemConstValue::Type(result_ty) => Some(*result_ty),
+                        SemConstValue::Type(result_ty) => Some(result_ty.represented),
                         _ => None,
                     },
                     _ => None,
@@ -1149,7 +1149,7 @@ pub(crate) fn eval_type_eval<'db>(
             .0;
             match evaluated.data(db) {
                 ConstTyData::Value(verified) => match verified.value().value(db) {
-                    SemConstValue::Type(result_ty) => Some(*result_ty),
+                    SemConstValue::Type(result_ty) => Some(result_ty.represented),
                     _ => None,
                 },
                 ConstTyData::Invalid(invalid_ty) => Some(*invalid_ty),

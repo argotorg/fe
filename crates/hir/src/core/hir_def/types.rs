@@ -1,6 +1,22 @@
 use super::{Body, GenericArg, IdentId, Partial, PathId};
 use crate::HirDb;
 
+/// The root of a lowered type. A captured name is written syntax. A hole
+/// supplying a type value is a splice. A code fragment keeps its root's form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum TypeSource<'db> {
+    Written(TypeId<'db>),
+    Spliced(TypeId<'db>),
+}
+
+impl<'db> TypeSource<'db> {
+    pub(crate) fn ty(self) -> TypeId<'db> {
+        match self {
+            Self::Written(ty) | Self::Spliced(ty) => ty,
+        }
+    }
+}
+
 #[salsa::interned]
 #[derive(Debug)]
 pub struct TypeId<'db> {

@@ -4039,6 +4039,9 @@ impl<'db> TyBase<'db> {
 impl<'db> TyBase<'db> {
     pub(crate) fn from_hir_prim_ty(db: &'db dyn HirAnalysisDb, hir_prim: HirPrimTy) -> Self {
         match hir_prim {
+            HirPrimTy::Tuple(n) => Self::Prim(PrimTy::Tuple(n)),
+            HirPrimTy::Array => Self::Prim(PrimTy::Array),
+            HirPrimTy::Ptr => Self::Prim(PrimTy::Ptr(AddressSpace::Memory)),
             HirPrimTy::Bool => Self::Prim(PrimTy::Bool),
 
             HirPrimTy::Int(int_ty) => match int_ty {

@@ -1227,15 +1227,45 @@ fn derive_failure_selects_original_declarations() {
             "u256",
         ),
     ] {
-        let call = format!("fail(DiagSite::{site}, [98, 97, 100])");
-        let request = format!("impl Check for {target} with (Reject)");
-        let source = format!(
-            r#"
+        check_derive_failure_case(declaration, target, site, primary, "");
+    }
+}
+
+#[test]
+fn constructor_derive_failure_selects_original_declarations() {
+    for (declaration, site, primary) in [
+        ("pub struct Bad<A> { pub value: A }", "Type(subject)", "Bad"),
+        (
+            "pub struct Bad<A> { pub value: A }",
+            "Field(field(subject, 0))",
+            "pub value: A",
+        ),
+        (
+            "pub enum Bad<A> { V((u8, A)), }",
+            "Field(variant_field(variant(subject, 0), 0))",
+            "(u8, A)",
+        ),
+    ] {
+        check_derive_failure_case(declaration, "Bad", site, primary, " where Self: * -> *");
+    }
+}
+
+fn check_derive_failure_case(
+    declaration: &str,
+    target: &str,
+    site: &str,
+    primary: &str,
+    trait_bound_suffix: &str,
+) {
+    let call = format!("fail(DiagSite::{site}, [98, 97, 100])");
+    let request = format!("impl Check for {target} with (Reject)");
+    let source = format!(
+        r#"
 use core::derive::Derive
 use core::meta::*
 use core::reflect::*
 {declaration}
-pub trait Check {{}}
+pub trait Check{trait_bound_suffix} {{}}
 pub struct Reject {{}}
 impl Derive<trait Check> for Reject {{
     fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {{
@@ -1244,20 +1274,19 @@ impl Derive<trait Check> for Reject {{
 }}
 {request}
 "#
-        );
-        let mut db = DriverDataBase::default();
-        let url = Url::parse("file:///derive_failure.fe").unwrap();
-        let file = db.workspace().update(&mut db, url, source);
-        check_report(
-            &db,
-            &db.run_on_top_mod(db.top_mod(file)).finalize(&db),
-            &[
-                (file, "bad", primary),
-                (file, "reported here", &call),
-                (file, "while expanding this derive request", &request),
-            ],
-        );
-    }
+    );
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///derive_failure.fe").unwrap();
+    let file = db.workspace().update(&mut db, url, source);
+    check_report(
+        &db,
+        &db.run_on_top_mod(db.top_mod(file)).finalize(&db),
+        &[
+            (file, "bad", primary),
+            (file, "reported here", &call),
+            (file, "while expanding this derive request", &request),
+        ],
+    );
 }
 
 #[test]
@@ -2053,6 +2082,51 @@ pub fn call_raw() -> u256 {
         mir_diags.is_empty(),
         "standalone extern declaration (called inside trusted root unsafe) should be allowed:\n{}",
         db.format_complete_diagnostics(&mir_diags)
+    );
+}
+
+#[test]
+fn derive_dispatches_on_constructor_and_applied_type() {
+    let src = r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::Reflect
+
+pub struct Pair<A> { pub left: A, pub right: A }
+pub trait Width where Self: * -> * { const WIDTH: usize }
+pub trait Tag { const TAG: usize }
+pub struct Provider {}
+
+impl Derive<trait Width> for Provider {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote { const WIDTH: usize = 2 }
+    }
+}
+impl Derive<trait Tag> for Provider {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote { const TAG: usize = 7 }
+    }
+}
+
+impl Width for Pair with (Provider)
+impl Tag for Pair<u8> with (Provider)
+static_assert(Pair::WIDTH == 2)
+static_assert(<Pair<u8> as Tag>::TAG == 7)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///derive_kinds.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(src.to_string()));
+    let generated = file_gen_diags(&db, file);
+    assert!(
+        generated.is_empty(),
+        "{}",
+        db.format_complete_diagnostics(&generated)
+    );
+    let diagnostics = db.run_on_top_mod(db.top_mod(file));
+    assert!(
+        !diagnostics.has_errors(&db),
+        "{}",
+        diagnostics.format_diags(&db)
     );
 }
 

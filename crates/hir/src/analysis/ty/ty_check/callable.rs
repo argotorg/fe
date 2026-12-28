@@ -919,13 +919,25 @@ impl<'db> Callable<'db> {
                     tc.env.expect_closure(hir_arg.expr, expectation);
                 }
             }
-            args.push(CallArg::from_hir_arg(
+            // Infer the operand at its own kind. Only the call sees opaque
+            // Type, so a block and its tail still have the same precise type.
+            let reflected = matches!(param_ty.is_type_val(db), Some(Kind::Star))
+                && matches!(self.callable_def, CallableDef::Func(func)
+                    if crate::analysis::ty::corelib::reflected_type_input(db, func, arg_idx));
+            let result = reflected.then(|| tc.fresh_ty());
+            let previous = std::mem::replace(&mut tc.reflected_type_input, result);
+            let mut arg = CallArg::from_hir_arg(
                 tc,
                 hir_arg,
                 span.clone().arg(i),
                 already_typed,
-                expected_hint,
-            ));
+                result.or(expected_hint),
+            );
+            tc.reflected_type_input = previous;
+            if reflected && tc.normalize_ty(arg.expr_prop.ty).is_type_val(db).is_some() {
+                arg.expr_prop.ty = param_ty;
+            }
+            args.push(arg);
         }
 
         // No parameter names an extra argument, and the finalizer checks

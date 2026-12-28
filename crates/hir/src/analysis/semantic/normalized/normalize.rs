@@ -1158,7 +1158,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             }
                             Ok(self.operand(result, origin, ReadMode::Read))
                         } else {
-                            let param_ty = self.call_param_ty(*callee, index);
+                            let param_ty = self.call_param_ty(*callee, index, arg.value);
                             // An extra argument of a variadic call is a C
                             // scalar, which the call copies.
                             let extra = param_ty.is_none()
@@ -2442,13 +2442,14 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         if self.normalized_local_ty(local).as_view(self.db).is_some() {
             return None;
         }
-        self.call_param_ty(callee, index)?.as_view(self.db)
+        self.call_param_ty(callee, index, local)?.as_view(self.db)
     }
 
     fn call_param_ty(
         &self,
         callee: crate::analysis::semantic::SemanticCalleeRef<'db>,
         index: usize,
+        local: SLocalId,
     ) -> Option<TyId<'db>> {
         let instance = SemanticInstance::new(self.db, callee.key);
         let binding = *instance
@@ -2456,9 +2457,12 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             .typed_body(self.db)
             .input_bindings()
             .get(index)?;
-        Some(copied_scalar_ty(
+        Some(super::ir::call_input_ty(
             self.db,
-            instance.normalized_binding_ty(self.db, binding),
+            callee.key,
+            index,
+            self.normalized_local_ty(local),
+            copied_scalar_ty(self.db, instance.normalized_binding_ty(self.db, binding)),
         ))
     }
 

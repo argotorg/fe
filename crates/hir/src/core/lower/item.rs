@@ -1051,7 +1051,7 @@ impl<'db> TypeAlias<'db> {
             ctxt.push_quote_capture_shadows(shadows);
         }
         let generic_params = GenericParamListId::lower_ast_opt(ctxt, ast.generic_params());
-        let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
+        let target = ast.ty().map(|ty| TypeId::lower_ast_source(ctxt, ty)).into();
         let origin = ctxt.origin_for(&ast);
 
         let alias = Self::new(
@@ -1061,7 +1061,7 @@ impl<'db> TypeAlias<'db> {
             attributes,
             vis,
             generic_params,
-            ty,
+            target,
             ctxt.top_mod(),
             origin,
         );

@@ -65,7 +65,7 @@ error[3-0099]: `Cell<T>` is a compile-time-only type
 52 │ fn generic<T: Has<Item = Type>>() -> Type { Cell<T> }
    │                                             ^^^^^^^ a compile-time-only type cannot be a `Type` value
 
-error[3-0099]: `Pair<Tag, _>` is a compile-time-only type
+error[3-0099]: `Pair<Tag>` is a compile-time-only type
    ┌─ review_2192_errors.fe:79:40
    │
 79 │ fn reflect_partial() -> Type<* -> *> { Pair<Tag> }

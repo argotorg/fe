@@ -347,6 +347,11 @@ pub(crate) enum ReflectIntrinsic {
     AttrName,
     AttrValueKind,
     AttrArgCount,
+    Arity,
+    Parameter,
+    AppHead,
+    AppArgCount,
+    AppArg,
 }
 
 #[derive(Clone, Copy)]
@@ -554,6 +559,16 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         ))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_count") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrArgCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_arity") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Arity))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_parameter") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Parameter))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_head") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppHead))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArgCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArg))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
@@ -1018,4 +1033,42 @@ pub(crate) fn lib_root_path<'db>(
     } else {
         PathId::from_str(db, root)
     }
+}
+
+/// A constructor can cross into opaque Type only at the direct input of a
+/// reflection operation. Keep the constructor itself in the constant payload.
+pub(crate) fn reflected_type_input<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    index: usize,
+) -> bool {
+    if func.scope().ingot(db).kind(db) != common::ingot::IngotKind::Core {
+        return false;
+    }
+    // The free functions and their Reflect methods use the same operand
+    // positions once the method receiver has been removed.
+    let func = func.trait_method_def(db).unwrap_or(func);
+    let owner = func.containing_trait(db);
+    let Some(index) = index.checked_sub(usize::from(owner.is_some())) else {
+        return false;
+    };
+    if index > 1 {
+        return false;
+    }
+    let Some(name) = func.name(db).to_opt() else {
+        return false;
+    };
+    let name = name.data(db).as_str();
+    match name {
+        "type_eq" => (),
+        "kind_of" | "size_of" | "describe" | "field_type" | "field_count" | "field"
+        | "variant_count" | "variant" | "type_attr_count" | "type_attr" | "arity" | "parameter"
+        | "app_head" | "app_arg_count" | "app_arg" | "decompose_app"
+            if index == 0 => {}
+        _ => return false,
+    }
+    if let Some(owner) = owner {
+        return resolve_lib_trait_path(db, func.scope(), "core::reflect::Reflect") == Some(owner);
+    }
+    lib_func_matches(db, func, &format!("core::reflect::{name}"))
 }

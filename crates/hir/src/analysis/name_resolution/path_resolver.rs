@@ -38,7 +38,7 @@ use crate::analysis::{
         adt_def::AdtRef,
         binder::Binder,
         canonical::Canonicalized,
-        const_ty::{ConstBodyLowering, LoweringContext},
+        const_ty::{ConstBodyLowering, ConstructorUse, LoweringContext},
         diagnostics::{RevealedBy, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable as _,
         generic_defaults::{DefaultApplication, visit_trait_default_types},
@@ -4080,17 +4080,33 @@ fn resolve_name_res_reporting<'db>(
             ScopeId::Item(item) => match item {
                 ItemKind::Struct(_) | ItemKind::Enum(_) => {
                     let adt_ref = AdtRef::try_from_item(item).unwrap();
-                    if lowering_cx.constructor_head == Some(path) {
+                    // Only a declaration can supply a bare head. A projection
+                    // may resolve to this ADT with arguments already supplied.
+                    let usage = lowering_cx.constructor_use(path);
+                    if matches!(
+                        usage,
+                        Some(
+                            ConstructorUse::DynamicApplication | ConstructorUse::QuotedApplication
+                        )
+                    ) {
                         return Ok(PathRes::Ty(TyId::adt(db, adt_ref.as_adt(db))));
                     }
-                    PathRes::Ty(ty_from_adtref(
-                        db,
-                        path,
-                        adt_ref,
-                        &args(),
-                        lowering_cx,
-                        &report,
-                    )?)
+                    if let PathKind::BoundItem {
+                        exact_constructor: true,
+                        ..
+                    } = path.kind(db)
+                    {
+                        let head = TyId::adt(db, adt_ref.as_adt(db));
+                        return Ok(PathRes::Ty(apply(head, &args())));
+                    }
+                    let ty = ty_from_adtref(db, path, adt_ref, &args(), lowering_cx, &report)?;
+                    if let Some(ConstructorUse::TypeValue(expected)) = usage
+                        && !ty.has_invalid(db)
+                        && !ty.kind(db).does_match(expected)
+                    {
+                        return Ok(PathRes::Ty(TyId::adt(db, adt_ref.as_adt(db))));
+                    }
+                    PathRes::Ty(ty)
                 }
                 ItemKind::Contract(contract) => {
                     // Contracts have no generic parameters
@@ -4126,7 +4142,10 @@ fn resolve_name_res_reporting<'db>(
                         ConstBodyLowering::Eager => lower_type_alias(db, type_alias),
                         ConstBodyLowering::Deferred => lower_type_alias_deferred(db, type_alias),
                     };
-                    if lowering_cx.constructor_head == Some(path) {
+                    if matches!(
+                        lowering_cx.constructor_use(path),
+                        Some(ConstructorUse::DynamicApplication)
+                    ) {
                         return Ok(PathRes::TyAlias(
                             alias.clone(),
                             alias.alias_to(db).instantiate_identity(),

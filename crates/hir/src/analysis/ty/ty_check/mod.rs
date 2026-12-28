@@ -1988,6 +1988,15 @@ enum BodyPathSite<'db> {
     Pat(Body<'db>, PatId),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathUse {
+    Value,
+    /// A type value whose written arguments determine its remaining kind.
+    TypeValue,
+    /// The stripped head of a type application evaluated at compile time.
+    ConstructorHead,
+}
+
 struct PathFormedTypes<'db> {
     scope: ScopeId<'db>,
     types: Vec<TyId<'db>>,
@@ -2048,6 +2057,14 @@ pub struct TyChecker<'db> {
     /// What the arithmetic operators written in the body do on overflow, by
     /// its arithmetic mode. They wrap in unchecked code.
     overflow: Overflow,
+    /// Set to the exact expression and expected sort of a type-position
+    /// quotation hole while checking that direct hole expression, allowing
+    /// direct type paths to act as `Type` values without leaking into nested
+    /// subexpressions.
+    direct_type_quote_hole: Option<(ExprId, crate::core::meta::QuoteHoleExpect)>,
+    /// The fresh result expected of a reflection operand. A block tail or
+    /// branch shares it, but unrelated expressions have their own expectations.
+    reflected_type_input: Option<TyId<'db>>,
 }
 
 pub(crate) struct TyCheckerSnapshot<'db> {
@@ -3949,6 +3966,8 @@ impl<'db> TyChecker<'db> {
             string_literal_spans: Vec::new(),
             deferred_literal_calls: Vec::new(),
             overflow: env.owner().scope().arithmetic_mode(db).into(),
+            direct_type_quote_hole: None,
+            reflected_type_input: None,
             env,
         }
     }
@@ -5062,12 +5081,13 @@ impl<'db> TyChecker<'db> {
     fn resolve_path(
         &mut self,
         path: PathId<'db>,
-        resolve_tail_as_value: bool,
+        usage: PathUse,
         span: LazyPathSpan<'db>,
         site: DynLazySpan<'db>,
         site_node: BodyPathSite<'db>,
         lowering_cx: &LoweringContext<'db>,
     ) -> Result<PathRes<'db>, PathResError<'db>> {
+        let resolve_tail_as_value = usage != PathUse::ConstructorHead;
         let db = self.db;
         let scope = self.env.scope();
         let assumptions = self.env.assumptions();
@@ -5212,6 +5232,9 @@ impl<'db> TyChecker<'db> {
             return Ok(res);
         }
         Ok(match res {
+            // Keep any supplied prefix. Filling open slots here would turn
+            // e.g. Pair<u8> into Pair<u8, _> before checking the expected kind.
+            PathRes::Ty(_) | PathRes::TyAlias(..) if usage == PathUse::TypeValue => res,
             // The receiver of a trait constant is the trait's `Self`, so it is
             // applied only as far as that `Self` is. A container-kinded trait
             // takes `Pair`, where an ordinary trait takes `Pair<_>`.
@@ -5847,6 +5870,9 @@ pub enum ValuePathRef<'db> {
     TypeConst(TyId<'db>),
     /// A static compile-time `Type` value (e.g., `u256`, `Leaf<u256>`, `T`).
     TypeValue(TyId<'db>),
+    /// Explicit conversion of a constructor at a reflection or quotation input.
+    /// The payload retains the declaration and its original kind.
+    ReflectedType(TyId<'db>),
     FunctionItem,
 }
 
@@ -5976,7 +6002,9 @@ impl<'db> TyVisitable<'db> for ValuePathRef<'db> {
     {
         match self {
             Self::UnitVariant(variant) => variant.ty.visit_with(visitor),
-            Self::TypeConst(ty) | Self::TypeValue(ty) => ty.visit_with(visitor),
+            Self::TypeConst(ty) | Self::TypeValue(ty) | Self::ReflectedType(ty) => {
+                ty.visit_with(visitor)
+            }
             Self::FunctionItem => {}
         }
     }
@@ -6061,6 +6089,7 @@ impl<'db> TyFoldable<'db> for ValuePathRef<'db> {
             // which formal const parameter the expression referenced.
             Self::TypeConst(ty) => Self::TypeConst(ty),
             Self::TypeValue(ty) => Self::TypeValue(ty.fold_with(db, folder)),
+            Self::ReflectedType(ty) => Self::ReflectedType(ty.fold_with(db, folder)),
             Self::FunctionItem => Self::FunctionItem,
         }
     }

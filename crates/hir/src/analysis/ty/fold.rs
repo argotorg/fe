@@ -277,7 +277,7 @@ where
     }
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
-        SemConstValue::Type(ty) => SemConstValue::Type(folder.fold_ty(db, *ty)),
+        SemConstValue::Type(ty) => SemConstValue::Type(ty.map(|inner| folder.fold_ty(db, inner))),
         SemConstValue::Meta { ty, value } => SemConstValue::Meta {
             ty: folder.fold_ty(db, *ty),
             value: value.clone(),

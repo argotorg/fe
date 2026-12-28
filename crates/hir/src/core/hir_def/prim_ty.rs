@@ -10,6 +10,10 @@ pub enum PrimTy {
     Uint(UintTy),
     String,
     Type,
+    // Structural heads are bound directly by quotation, never by name.
+    Tuple(usize),
+    Array,
+    Ptr,
 }
 
 impl PrimTy {
@@ -46,6 +50,9 @@ impl PrimTy {
             PrimTy::Uint(UintTy::Usize) => "usize",
             PrimTy::String => "String",
             PrimTy::Type => "Type",
+            PrimTy::Tuple(_) => "tuple",
+            PrimTy::Array => "array",
+            PrimTy::Ptr => "ptr",
         }
     }
 
@@ -82,6 +89,9 @@ impl From<FrozenPrimitive> for PrimTy {
             FrozenPrimitive::Uint(uint) => Self::Uint(uint),
             FrozenPrimitive::Bool => Self::Bool,
             FrozenPrimitive::String => Self::String,
+            FrozenPrimitive::Tuple(n) => Self::Tuple(n),
+            FrozenPrimitive::Array => Self::Array,
+            FrozenPrimitive::Ptr => Self::Ptr,
         }
     }
 }

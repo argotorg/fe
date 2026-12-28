@@ -999,6 +999,8 @@ pub enum QuoteHoleExpect {
     Item,
     /// Non-spread type hole (`QuoteHoleType`): expects `Code<Ty>`, `Type`, or `Ident`.
     Type,
+    /// First segment of a type application, accepting a constructor or name.
+    TypeHead,
     /// Non-spread pattern hole (`QuoteHolePat`): expects `Code<Pat>` or `Ident`.
     Pat,
     /// Non-spread match-arm hole (`QuoteHoleArm`): expects `Code<Arm>`.
@@ -1060,6 +1062,20 @@ fn single_hole_expect(node: &parser::SyntaxNode) -> QuoteHoleExpect {
         SyntaxKind::QuoteHole => {
             if is_top_level_quote_block_hole(node) {
                 return QuoteHoleExpect::BlockTopLevel;
+            }
+            // The parser uses a name hole for `${head}<...>`. Only the
+            // leading segment of a type path can supply a semantic head.
+            use parser::ast::GenericArgsOwner;
+            if let Some(segment) = node.parent().and_then(ast::PathSegment::cast)
+                && segment.generic_args().is_some()
+                && let Some(path) = segment.syntax().parent().and_then(ast::Path::cast)
+                && path.segments().next().as_ref() == Some(&segment)
+                && path
+                    .syntax()
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::PathType)
+            {
+                return QuoteHoleExpect::TypeHead;
             }
             match parent_kind {
                 Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
@@ -1739,7 +1755,9 @@ fn freeze_hole_value<'db>(
             }
             MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`".into()),
         },
-        SemConstValue::Type(ty) => {
+        SemConstValue::Type(crate::analysis::semantic::SemTypeValue {
+            represented: ty, ..
+        }) => {
             charge_type_tree(db, *ty, &mut state.remaining_types)?;
             Ok(FrozenHoleValue::Type(build_frozen_ty(
                 db,
@@ -1763,6 +1781,13 @@ fn freeze_primitive<'db>(
     use crate::hir_def::prim_ty::PrimTy;
     use common::generation::FrozenPrimitive;
     let base = ty.base_ty(db);
+    use crate::analysis::ty::{AddressSpace, ty_def::PrimTy as SemanticPrim};
+    match base.as_prim(db) {
+        Some(SemanticPrim::Tuple(n)) => return Ok(FrozenPrimitive::Tuple(n)),
+        Some(SemanticPrim::Array) => return Ok(FrozenPrimitive::Array),
+        Some(SemanticPrim::Ptr(AddressSpace::Memory)) => return Ok(FrozenPrimitive::Ptr),
+        _ => {}
+    }
     let primitive = PrimTy::all_types()
         .iter()
         .copied()
@@ -1979,14 +2004,18 @@ fn charge_type_tree<'db>(
             return Err("frozen type expansion limit exceeded".into());
         }
         *remaining -= 1;
-        let args = match node.data(db) {
+        // A projection retains both the trait inputs (including Self) and
+        // any arguments applied to the associated type itself.
+        let trait_args = match node.base_ty(db).data(db) {
             TyData::AssocTy(assoc) => assoc.trait_.args(db).as_slice(),
-            _ => node.generic_args(db),
+            _ => &[],
         };
-        if args.len() > remaining.saturating_sub(stack.len()) {
-            return Err("frozen type expansion limit exceeded".into());
+        for args in [node.generic_args(db), trait_args] {
+            if args.len() > remaining.saturating_sub(stack.len()) {
+                return Err("frozen type expansion limit exceeded".into());
+            }
+            stack.extend(args.iter().map(|&arg| (arg, depth + 1)));
         }
-        stack.extend(args.iter().map(|&arg| (arg, depth + 1)));
     }
     Ok(())
 }
@@ -1997,12 +2026,22 @@ fn build_frozen_ty<'db>(
     ty: TyId<'db>,
     header_params: &[TyId<'db>],
 ) -> Result<common::generation::FrozenTy, String> {
-    use common::generation::{FrozenDeclKind, FrozenTy};
+    use common::generation::{FrozenConstructor, FrozenDeclKind, FrozenTy};
     if ty.as_view(db).is_some() {
         return Err("cannot freeze a view as an owned type in generated code".into());
     }
-    if let Some(idx) = header_params.iter().position(|&hp| hp == ty) {
-        return Ok(FrozenTy::HeaderParam(idx));
+    let base = ty.base_ty(db);
+    let freeze_args = || {
+        ty.generic_args(db)
+            .iter()
+            .map(|&arg| freeze_generic_arg(db, arg, header_params))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    if let Some(index) = header_params.iter().position(|&hp| hp == base) {
+        return Ok(FrozenTy::HeaderParam {
+            index,
+            args: freeze_args()?,
+        });
     }
     if ty.is_never(db) {
         return Ok(FrozenTy::Never);
@@ -2017,7 +2056,7 @@ fn build_frozen_ty<'db>(
             header_params,
         )?)));
     }
-    if ty.is_tuple(db) {
+    if ty.is_tuple(db) && ty.is_star_kind(db) {
         let mut elems = Vec::new();
         for elem in ty.field_types(db) {
             elems.push(build_frozen_ty(db, elem, header_params)?);
@@ -2044,19 +2083,20 @@ fn build_frozen_ty<'db>(
             crate::analysis::ty::adt_def::AdtRef::Enum(_) => FrozenDeclKind::Enum,
         };
         let decl = freeze_decl_ref(db, adt_ref.scope())?;
-        let raw_args = ty.generic_args(db);
-        let args = if raw_args.is_empty() {
-            None
-        } else {
-            let mut frozen_args = Vec::with_capacity(raw_args.len());
-            for &a in raw_args {
-                frozen_args.push(freeze_generic_arg(db, a, header_params)?);
-            }
-            Some(frozen_args)
-        };
-        return Ok(FrozenTy::Declared { kind, decl, args });
+        let args = freeze_args()?;
+        if !ty.is_star_kind(db) {
+            return Ok(FrozenTy::Constructor {
+                head: FrozenConstructor::Declared(decl),
+                args,
+            });
+        }
+        return Ok(FrozenTy::Declared {
+            kind,
+            decl,
+            args: (!args.is_empty()).then_some(args),
+        });
     }
-    match ty.data(db) {
+    match base.data(db) {
         TyData::AssocTy(assoc) => {
             let self_ty = build_frozen_ty(db, assoc.trait_.self_ty(db), header_params)?;
             let trait_decl = freeze_decl_ref(db, assoc.trait_.def(db).scope())?;
@@ -2069,26 +2109,41 @@ fn build_frozen_ty<'db>(
                 trait_decl,
                 trait_args,
                 name: assoc.name.data(db).to_string(),
+                args: freeze_args()?,
             })
         }
         _ => {
-            let base = ty.base_ty(db);
             if !matches!(base.data(db), TyData::TyBase(TyBase::Prim(_))) {
                 return Err(format!(
                     "cannot freeze type `{}` in generated code",
                     ty.pretty_print(db)
                 ));
             }
-            let raw_args = ty.generic_args(db);
-            let mut frozen_args = Vec::with_capacity(raw_args.len());
-            for &a in raw_args {
-                frozen_args.push(freeze_generic_arg(db, a, header_params)?);
+            let args = freeze_args()?;
+            let primitive = freeze_primitive(db, base)?;
+            if ty.is_star_kind(db) {
+                Ok(FrozenTy::Primitive { primitive, args })
+            } else {
+                Ok(FrozenTy::Constructor {
+                    head: FrozenConstructor::Primitive(primitive),
+                    args,
+                })
             }
-            Ok(FrozenTy::Primitive {
-                primitive: freeze_primitive(db, base)?,
-                args: frozen_args,
-            })
         }
+    }
+}
+
+/// Generated code needs a fully applied owner. An empty argument list on a
+/// constructor would otherwise be interpreted as a request for defaults.
+pub(crate) fn applied_owner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Result<TyId<'db>, String> {
+    let ty = ty.as_view(db).unwrap_or(ty);
+    if ty.is_star_kind(db) {
+        Ok(ty)
+    } else {
+        Err("construction, patterns and field splices require a fully applied type".into())
     }
 }
 
@@ -2098,7 +2153,7 @@ fn freeze_variant_ref<'db>(
     header_params: &[TyId<'db>],
 ) -> Result<common::generation::FrozenVariantRef, String> {
     use common::generation::FrozenVariantRef;
-    let enum_ty = variant.enum_ty.as_view(db).unwrap_or(variant.enum_ty);
+    let enum_ty = applied_owner(db, variant.enum_ty)?;
     let Some(adt_ref) = enum_ty.adt_ref(db) else {
         return Err("variant owner is not an enum type".into());
     };
@@ -2128,7 +2183,7 @@ fn freeze_field_ref<'db>(
     use common::generation::{FrozenFieldOwner, FrozenFieldRef};
     let owner = match &field.owner {
         FieldOwner::Struct(ty) => {
-            let ty = ty.as_view(db).unwrap_or(*ty);
+            let ty = applied_owner(db, *ty)?;
             let Some(adt_ref) = ty.adt_ref(db) else {
                 return Err("struct field owner is not an ADT".into());
             };
@@ -2149,7 +2204,7 @@ fn freeze_field_ref<'db>(
             FrozenFieldOwner::Variant(freeze_variant_ref(db, variant, header_params)?)
         }
         FieldOwner::Tuple(ty) => {
-            let ty = ty.as_view(db).unwrap_or(*ty);
+            let ty = applied_owner(db, *ty)?;
             let mut elems = Vec::new();
             for elem in ty.field_types(db) {
                 elems.push(build_frozen_ty(db, elem, header_params)?);

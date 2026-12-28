@@ -2032,7 +2032,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     )
                 }
             }
-            Some(ValuePathRef::TypeValue(ty)) => {
+            Some(ValuePathRef::ReflectedType(ty) | ValuePathRef::TypeValue(ty)) => {
                 let ty = self.instance.normalized_ty(self.db, ty);
                 self.emit_expr_with_origin(
                     SemOrigin::Expr(expr),

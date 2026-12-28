@@ -23,21 +23,21 @@ use crate::{
             BinaryOp, BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome,
             FailReason, FieldIndex, Overflow, PrimitiveFault, RuntimeSizeError, SConst, SExpr,
             SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind, STerminatorKind, SemConstId,
-            SemConstScalar, SemConstValue, SemOrigin, SemanticAccessCheckResult, SemanticBody,
-            SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
+            SemConstScalar, SemConstValue, SemOrigin, SemTypeValue, SemanticAccessCheckResult,
+            SemanticBody, SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
             access::{body_check, check_const_drops},
             array_const, bool_const, bytes_const,
             consts::instantiate_const_template,
             enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
             int_const, int_in_range, int_ty_shape, normalize_int_to_shape, runtime_size_bytes,
-            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, type_const,
-            unit_const, wrapping_pow,
+            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, unit_const,
+            wrapping_pow,
         },
         ty::{
             const_check::{
                 CalleeAdmission, EvalProfile, InstanceEffects, requested_eval_profile_for_owner,
             },
-            const_ty::{ConstTyData, ConstTyId, ty_is_fully_ground},
+            const_ty::{ConstTyData, ConstTyId, reflection_ground, ty_is_fully_ground},
             corelib::{
                 AbortIntrinsic, AssetIntrinsic, AttrTarget, CtfeExternIntrinsic,
                 MetaExternIntrinsic, NumericExternIntrinsic, OverflowArithmetic, ReflectIntrinsic,
@@ -677,8 +677,29 @@ reflected_kinds!(
 );
 
 enum ReflectionRequirement {
-    Ground,
+    Identity,
     Shape,
+    SizeOf,
+    Describe,
+}
+
+/// Open a nominal constructor with exactly one remaining ordinary type formal.
+/// The current type must have kind `* -> *`; applying its original final formal
+/// produces the star-kind owner used for field inspection and dependency walks.
+fn open_unary_constructor<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+    use crate::analysis::ty::ty_def::Kind;
+    if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(db).data(db)
+        && let Kind::Abs(pair) = ty.kind(db)
+        && pair.0 == Kind::Star
+        && pair.1 == Kind::Star
+        && let Some([formal]) = adt.params(db).get(ty.generic_args(db).len()..)
+        && matches!(formal.data(db), TyData::TyParam(_))
+        && matches!(formal.kind(db), Kind::Star)
+    {
+        TyId::app(db, ty, *formal)
+    } else {
+        ty
+    }
 }
 
 struct CtfeMachine<'db, 'body> {
@@ -766,7 +787,7 @@ struct CtfeConstValue<'db> {
 enum CtfeConstKind<'db> {
     Interned(VerifiedConstValueId<'db>),
     Unit,
-    Type(TyId<'db>),
+    Type(SemTypeValue<'db>),
     Bool(bool),
     Int {
         ty: TyId<'db>,
@@ -1019,7 +1040,7 @@ impl<'db> CtfeConstValue<'db> {
         match &self.kind {
             CtfeConstKind::Interned(value) => value.value(),
             CtfeConstKind::Unit => unit_const(db),
-            CtfeConstKind::Type(ty) => type_const(db, *ty),
+            CtfeConstKind::Type(ty) => SemConstId::new(db, SemConstValue::Type(*ty)),
             CtfeConstKind::Bool(value) => bool_const(db, *value),
             CtfeConstKind::Int { ty, value } => int_const(db, *ty, value.to_bigint()),
             CtfeConstKind::Bytes { ty, bytes } => bytes_const(db, *ty, bytes.to_vec()),
@@ -1079,7 +1100,7 @@ impl<'db> CtfeConstValue<'db> {
         match &self.kind {
             CtfeConstKind::Interned(value) => sem_const_ty(db, value.value()),
             CtfeConstKind::Unit => TyId::unit(db),
-            CtfeConstKind::Type(ty) => TyId::type_of_kind(db, ty.kind(db).clone()),
+            CtfeConstKind::Type(ty) => ty.value_ty(db),
             CtfeConstKind::Meta { ty, .. } | CtfeConstKind::Asset { ty, .. } => *ty,
             CtfeConstKind::Bool(_) => TyId::bool(db),
             CtfeConstKind::Int { ty, .. }
@@ -1521,7 +1542,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         value: SemConstId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
-        if let SemConstValue::Type(ty) = value.value(self.db) {
+        if let SemConstValue::Type(SemTypeValue {
+            represented: ty, ..
+        }) = value.value(self.db)
+        {
             CtfeError::check_pending(self.db, origin, *ty)?;
             if ty.has_invalid(self.db) {
                 match ty.invalid_cause(self.db) {
@@ -1552,16 +1576,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )));
             }
-            if let Some(message) = ty
-                .runtime_shape(self.db, self.active_assumptions())
-                .type_value_error()
-            {
-                return Err(CtfeError::InvalidOperation {
-                    origin,
-                    message: message.into(),
-                }
-                .into());
-            }
+            self.check_type_value_shape(*ty, origin)?;
         }
         if sem_const_dependency(self.db, value).is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));
@@ -3181,9 +3196,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> Result<TyId<'db>, CtfeError<'db>> {
         match &value.kind {
-            CtfeConstKind::Type(ty) => Ok(*ty),
+            CtfeConstKind::Type(ty) => Ok(ty.represented),
             CtfeConstKind::Interned(verified) => match verified.value().value(self.db) {
-                SemConstValue::Type(ty) => Ok(*ty),
+                SemConstValue::Type(ty) => Ok(ty.represented),
                 _ => Err(CtfeError::NotConstEvaluable { origin }),
             },
             _ => Err(CtfeError::NotConstEvaluable { origin }),
@@ -3573,14 +3588,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 self.work.push(ExpandAdt(ty, epoch));
                 self.projection_epoch = epoch;
                 let start = self.work.len();
-                walk_ty(self, ty);
+                // Pair<A, B> supplies A and B. Its intermediate application
+                // Pair<A> should only open as a constructor when supplied itself.
+                let (head, args) = ty.decompose_ty_app(self.db);
+                if matches!(head.data(self.db), TyData::TyBase(TyBase::Adt(_))) {
+                    for &arg in args {
+                        self.visit_ty(arg);
+                    }
+                } else {
+                    walk_ty(self, ty);
+                }
                 self.work[start..].reverse();
             }
             fn expand_adt(&mut self, ty: TyId<'db>, projection_epoch: usize) {
                 let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) else {
                     return;
                 };
-                let args = ty.generic_args(self.db);
+                let args = open_unary_constructor(self.db, ty).generic_args(self.db);
                 if args.len() != adt.params(self.db).len() {
                     return;
                 }
@@ -3694,33 +3718,57 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         // (e.g. `impl<T> Tr for Wrap<T> with (P)`), the subject's own outer
         // struct/enum/tuple head is finished even when its type arguments
         // contain impl-header `TyParam`s.
-        let is_generic_derive_subject = matches!(requirement, ReflectionRequirement::Shape)
-            && self
-                .derive_subject_delegation
-                .is_some_and(|(subject_ty, _)| {
-                    let unwrapped_ty = ty.as_view(self.db).unwrap_or(ty);
-                    let unwrapped_subject = subject_ty.as_view(self.db).unwrap_or(subject_ty);
-                    !unwrapped_ty.has_var(self.db)
-                        && !unwrapped_ty.contains_type_eval(self.db)
-                        && !unwrapped_ty.has_projection(self.db)
-                        && !matches!(
-                            unwrapped_ty.base_ty(self.db).data(self.db),
-                            TyData::TyParam(_)
-                        )
-                        && crate::analysis::semantic::consts::const_identity_ty(
-                            self.db,
-                            unwrapped_ty,
-                        ) == crate::analysis::semantic::consts::const_identity_ty(
+        let is_generic_derive_subject = matches!(
+            requirement,
+            ReflectionRequirement::Shape | ReflectionRequirement::Describe
+        ) && self.derive_subject_delegation.is_some_and(
+            |(subject_ty, _)| {
+                let unwrapped_ty = ty.as_view(self.db).unwrap_or(ty);
+                let unwrapped_subject = subject_ty.as_view(self.db).unwrap_or(subject_ty);
+                !unwrapped_ty.has_var(self.db)
+                    && !unwrapped_ty.contains_type_eval(self.db)
+                    && !unwrapped_ty.has_projection(self.db)
+                    && !matches!(
+                        unwrapped_ty.base_ty(self.db).data(self.db),
+                        TyData::TyParam(_)
+                    )
+                    && crate::analysis::semantic::consts::const_identity_ty(self.db, unwrapped_ty)
+                        == crate::analysis::semantic::consts::const_identity_ty(
                             self.db,
                             unwrapped_subject,
                         )
-                });
+            },
+        );
+        // Nominal formals have identity. A structure can contain one without
+        // exposing that parameter's own shape or giving it a known size.
+        let layout = matches!(
+            requirement,
+            ReflectionRequirement::SizeOf | ReflectionRequirement::Describe
+        );
+        let opaque = ty.has_param(self.db) && reflection_ground(self.db, ty);
+        if opaque
+            && (layout
+                || (matches!(requirement, ReflectionRequirement::Shape)
+                    && matches!(ty.base_ty(self.db).data(self.db), TyData::TyParam(_))))
+        {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "cannot inspect opaque type parameter".into(),
+            }
+            .into());
+        }
+        if layout && !ty.is_star_kind(self.db) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "cannot compute size of non-star type constructor".into(),
+            }
+            .into());
+        }
         if !is_generic_derive_subject
             && (ty.has_var(self.db)
-                || ty.has_param(self.db)
                 || ty.contains_type_eval(self.db)
                 || ty.has_projection(self.db)
-                || !ty_is_fully_ground(self.db, ty))
+                || (!opaque && (ty.has_param(self.db) || !ty_is_fully_ground(self.db, ty))))
         {
             return Err(EvalStop::Blocked(BlockedInfo::new(
                 ConstDemandKind::Reflection,
@@ -3730,6 +3778,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         self.record_reflected_ty(ty, origin)?;
         Ok(ty)
+    }
+
+    fn reflection_owner(&self, ty: TyId<'db>) -> TyId<'db> {
+        open_unary_constructor(self.db, ty.as_view(self.db).unwrap_or(ty))
+    }
+
+    fn require_field_owner(
+        &self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<TyId<'db>, CtfeError<'db>> {
+        let owner = self.reflection_owner(ty);
+        if owner.kind(self.db) == &crate::analysis::ty::ty_def::Kind::Star {
+            Ok(owner)
+        } else {
+            Err(CtfeError::InvalidOperation {
+                origin,
+                message: "expected a type or unary type constructor".into(),
+            })
+        }
     }
 
     fn reflect_type_size_bytes(
@@ -3776,6 +3844,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             })
     }
 
+    fn reflect_shape_arg(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        arg: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, TyId<'db>> {
+        let ty = self.expect_type_const(arg, origin)?;
+        self.require_reflection_type(ReflectionRequirement::Shape, instance, ty, origin)
+    }
+
     fn eval_reflect_intrinsic(
         &mut self,
         kind: ReflectIntrinsic,
@@ -3799,13 +3877,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let lhs_ty = self.expect_type_const(lhs, origin)?;
                 let rhs_ty = self.expect_type_const(rhs, origin)?;
                 let lhs_ty = self.require_reflection_type(
-                    ReflectionRequirement::Ground,
+                    ReflectionRequirement::Identity,
                     instance,
                     lhs_ty,
                     origin,
                 )?;
                 let rhs_ty = self.require_reflection_type(
-                    ReflectionRequirement::Ground,
+                    ReflectionRequirement::Identity,
                     instance,
                     rhs_ty,
                     origin,
@@ -3821,7 +3899,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let ty = self.expect_type_const(arg, origin)?;
                 let ty = self.require_reflection_type(
-                    ReflectionRequirement::Ground,
+                    ReflectionRequirement::SizeOf,
                     instance,
                     ty,
                     origin,
@@ -3833,13 +3911,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
-                    ty,
-                    origin,
-                )?;
+                let ty = self.reflect_shape_arg(instance, arg, origin)?;
                 self.validate_type_kind(result_ty, origin)?;
                 let tag = self.classify_type_kind(ty);
                 Ok(CtfeConstValue::enum_(
@@ -3854,7 +3926,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let ty = self.expect_type_const(arg, origin)?;
                 let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
+                    ReflectionRequirement::Describe,
                     instance,
                     ty,
                     origin,
@@ -3865,13 +3937,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg, idx_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
-                    ty,
-                    origin,
-                )?;
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 self.eval_reflect_field_type(instance, ty, index, origin)
             }
@@ -3879,13 +3945,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
-                    ty,
-                    origin,
-                )?;
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 let fields = self.visible_field_handles_for_ty(ty, caller_scope, origin)?;
                 Ok(CtfeConstValue::int(
@@ -3898,13 +3958,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg, idx_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
-                    ty,
-                    origin,
-                )?;
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 let fields = self.visible_field_handles_for_ty(ty, caller_scope, origin)?;
@@ -3952,20 +4006,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let field = self.expect_field_handle(field_arg, origin)?;
                 Ok(CtfeConstValue {
-                    kind: CtfeConstKind::Type(field.ty),
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, field.ty)),
                 })
             }
             ReflectIntrinsic::VariantCount => {
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
-                    ty,
-                    origin,
-                )?;
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
                 let enum_ = self.require_enum_ty(ty, origin)?;
                 let count = enum_.variants(self.db).count();
                 Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(count)))
@@ -3974,13 +4022,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg, idx_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
-                    ty,
-                    origin,
-                )?;
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 let enum_ = self.require_enum_ty(ty, origin)?;
                 if index >= enum_.variants(self.db).count() {
@@ -4155,6 +4197,112 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     result_ty,
                     BigInt::from(attr.args.len()),
                 ))
+            }
+            ReflectIntrinsic::Arity => {
+                let [ty_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let mut arity = 0usize;
+                let mut cur = ty.kind(self.db);
+                loop {
+                    match cur {
+                        crate::analysis::ty::ty_def::Kind::Abs(inner) => {
+                            arity += 1;
+                            cur = &inner.1;
+                        }
+                        crate::analysis::ty::ty_def::Kind::ConstAbs(inner) => {
+                            arity += 1;
+                            cur = &inner.1;
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(arity)))
+            }
+            ReflectIntrinsic::Parameter => {
+                let [ty_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let (base, applied_args) = ty.decompose_ty_app(self.db);
+                if !applied_args.is_empty() {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`parameter` requires an unapplied nominal type constructor"
+                            .into(),
+                    }
+                    .into());
+                }
+                let TyData::TyBase(TyBase::Adt(adt)) = base.data(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`parameter` requires a nominal type constructor".into(),
+                    }
+                    .into());
+                };
+                let params = adt.params(self.db);
+                let Some(&param_ty) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                if matches!(param_ty.data(self.db), TyData::ConstTy(_)) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`parameter` cannot return a const generic parameter as `Type`"
+                            .into(),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue {
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, param_ty)),
+                })
+            }
+            ReflectIntrinsic::AppHead => {
+                let [ty_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let (head, _) = ty.decompose_ty_app(self.db);
+                Ok(CtfeConstValue {
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, head)),
+                })
+            }
+            ReflectIntrinsic::AppArgCount => {
+                let [ty_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let (_, applied_args) = ty.decompose_ty_app(self.db);
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(applied_args.len()),
+                ))
+            }
+            ReflectIntrinsic::AppArg => {
+                let [ty_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let (_, applied_args) = ty.decompose_ty_app(self.db);
+                let Some(&arg_ty) = applied_args.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                if matches!(arg_ty.data(self.db), TyData::ConstTy(_)) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`app_arg` cannot return a const generic argument as `Type`"
+                            .into(),
+                    }
+                    .into());
+                }
+                // A phantom argument need not share the enclosing type's runtime shape.
+                self.check_type_value_shape(arg_ty, origin)?;
+                Ok(CtfeConstValue {
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, arg_ty)),
+                })
             }
         }
     }
@@ -5401,7 +5549,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         };
         use crate::core::meta::MetaValue;
         let declaration = match (name, payload) {
-            ("Type", SemConstValue::Type(ty)) => ReflectedDeclaration::for_type(self.db, *ty),
+            ("Type", SemConstValue::Type(ty)) => {
+                ReflectedDeclaration::for_type(self.db, ty.represented)
+            }
             (
                 "Field",
                 SemConstValue::Meta {
@@ -5565,7 +5715,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ty: TyId<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<crate::hir_def::Enum<'db>, CtfeError<'db>> {
-        let ty = ty.as_view(self.db).unwrap_or(ty);
+        let ty = self.require_field_owner(ty, origin)?;
         match ty.adt_ref(self.db) {
             Some(crate::analysis::ty::adt_def::AdtRef::Enum(enum_)) => Ok(enum_),
             _ => Err(CtfeError::InvalidOperation {
@@ -5606,7 +5756,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use crate::analysis::ty::adt_def::AdtRef;
         use crate::hir_def::{FieldParent, scope_graph::ScopeId};
 
-        let ty = ty.as_view(self.db).unwrap_or(ty);
+        let ty = crate::core::meta::applied_owner(self.db, ty)
+            .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
         if let Some(AdtRef::Struct(struct_)) = ty.adt_ref(self.db) {
             let mut count = 0;
             for (idx, _) in FieldParent::Struct(struct_).fields(self.db).enumerate() {
@@ -5638,6 +5789,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<usize, CtfeError<'db>> {
+        crate::core::meta::applied_owner(self.db, variant.enum_ty)
+            .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
         let view = self.variant_view(variant, origin)?;
         let (arity, visible) = self.variant_field_indices(variant.enum_ty, view, caller_scope);
         if visible.count() != arity {
@@ -5747,7 +5900,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use crate::core::meta::{FieldHandle, FieldOwner};
         use crate::hir_def::{FieldParent, scope_graph::ScopeId};
 
-        let unwrapped = ty.as_view(self.db).unwrap_or(ty);
+        let unwrapped = self.require_field_owner(ty, origin)?;
         if let Some(AdtRef::Struct(struct_)) = unwrapped.adt_ref(self.db) {
             let field_tys = unwrapped.field_types(self.db);
             let mut visible = Vec::new();
@@ -5826,7 +5979,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     ) -> Result<crate::core::meta::FieldHandle<'db>, CtfeError<'db>> {
         use crate::core::meta::{FieldHandle, FieldOwner};
 
-        let unwrapped = variant.enum_ty.as_view(self.db).unwrap_or(variant.enum_ty);
+        let unwrapped = self.require_field_owner(variant.enum_ty, origin)?;
         let Some(adt) = unwrapped.adt_def(self.db) else {
             return Err(CtfeError::InvalidOperation {
                 origin,
@@ -5982,14 +6135,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         let caller_scope = self.reflection_caller_scope(instance);
-        let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
-        let Some((_, field_ty, _)) = visible_fields.get(index) else {
-            return Err(CtfeError::OutOfBounds { origin }.into());
-        };
+        let fields = self.visible_field_handles_for_ty(ty, caller_scope, origin)?;
+        let field = fields.get(index).ok_or(CtfeError::OutOfBounds { origin })?;
         let field_ty = self.require_reflection_type(
-            ReflectionRequirement::Ground,
+            ReflectionRequirement::Identity,
             instance,
-            *field_ty,
+            field.ty,
             origin,
         )?;
         if let Some(cause) =
@@ -5998,7 +6149,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
         }
         Ok(CtfeConstValue {
-            kind: CtfeConstKind::Type(field_ty),
+            kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, field_ty)),
         })
     }
 
@@ -6212,7 +6363,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn classify_type_kind(&self, ty: TyId<'db>) -> u16 {
-        let ty = ty.as_view(self.db).unwrap_or(ty);
+        let ty = self.reflection_owner(ty);
+        if ty.kind(self.db) != &crate::analysis::ty::ty_def::Kind::Star {
+            return ReflectedKind::Other as u16;
+        }
         if ty == TyId::unit(self.db) {
             ReflectedKind::Unit as u16
         } else if ty.is_bool(self.db) {
@@ -7013,7 +7167,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
                     let arg_ty = match arg.kind {
-                        CtfeConstKind::Type(ty) => ty,
+                        CtfeConstKind::Type(ty) => ty.represented,
                         _ => {
                             Self::reject_asset_escape(&arg, origin)?;
                             let sem_const = arg.materialize(self.db);
@@ -7153,12 +7307,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             TypeConstructOp::Tuple => {
                 let mut elem_tys = Vec::with_capacity(args.len());
                 for arg in args {
-                    let CtfeConstKind::Type(ty) = arg.kind else {
+                    let CtfeConstKind::Type(SemTypeValue {
+                        represented: ty, ..
+                    }) = arg.kind
+                    else {
                         return Err(CtfeError::InvalidOperation {
                             origin,
                             message: "tuple type construction expects `Type` operands".into(),
                         });
                     };
+                    CtfeError::check_pending(self.db, origin, ty)?;
+                    if !ty.is_star_kind(self.db)
+                        || ty.is_const_ty(self.db)
+                        || ty.has_invalid(self.db)
+                    {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "tuple type construction requires elements of kind `*`".into(),
+                        });
+                    }
                     elem_tys.push(ty);
                 }
                 TyId::tuple_with_elems(self.db, &elem_tys)
@@ -7170,7 +7337,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "array type construction expects element type and length".into(),
                     });
                 }
-                let CtfeConstKind::Type(elem_ty) = args[0].kind else {
+                let CtfeConstKind::Type(SemTypeValue {
+                    represented: elem_ty,
+                    ..
+                }) = args[0].kind
+                else {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "array type construction expects a `Type` element".into(),
@@ -7206,6 +7377,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 array_ty
             }
         };
+        self.check_type_value_shape(ty, origin)?;
+        Ok(CtfeValue::Value(CtfeConstValue {
+            kind: CtfeConstKind::Type(SemTypeValue::precise(ty)),
+        }))
+    }
+
+    fn check_type_value_shape(
+        &self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
         if let Some(message) = ty
             .runtime_shape(self.db, self.active_assumptions())
             .type_value_error()
@@ -7215,9 +7397,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 message: message.into(),
             });
         }
-        Ok(CtfeValue::Value(CtfeConstValue {
-            kind: CtfeConstKind::Type(ty),
-        }))
+        Ok(())
     }
 
     fn make_aggregate_value(
@@ -8288,6 +8468,27 @@ const K: Type = discard(0)
     }
 
     #[test]
+    fn reflect_expands_only_supplied_nominal_applications() {
+        let fields = (0..64)
+            .map(|i| format!("f{i}: bool"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = |ty: &str| {
+            format!(
+                "use core::reflect::{{Reflect, TypeKind, kind_of}}
+                 struct Wide<A, B> {{ {fields} }}
+                 struct Hold<F: * -> *> {{}}
+                 const K: TypeKind uses (Reflect) = kind_of({ty})"
+            )
+        };
+        // One field walk fits. A second one for the prefix Wide<u8> would not.
+        assert_reflection_budget(&source("Wide<u8, bool>"), 128, true);
+        // A partial constructor passed as an argument still needs its own walk.
+        assert_reflection_budget(&source("Hold<Wide<u8>>"), 32, false);
+        assert_reflection_budget(&source("Hold<Wide<u8>>"), 128, true);
+    }
+
+    #[test]
     fn reflect_charges_ctfe_step_budget_on_exponential_adt_expansion() {
         assert_reflection_budget(
             r#"use core::reflect::{Reflect, TypeKind, kind_of}
@@ -8714,10 +8915,10 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
         );
         let param_args = [
             CtfeConstValue {
-                kind: CtfeConstKind::Type(param_ty),
+                kind: CtfeConstKind::Type(SemTypeValue::precise(param_ty)),
             },
             CtfeConstValue {
-                kind: CtfeConstKind::Type(u256_ty),
+                kind: CtfeConstKind::Type(SemTypeValue::precise(u256_ty)),
             },
         ];
         assert!(matches!(
@@ -8735,7 +8936,7 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
         reflect_machine.derive_subject_delegation = Some((subject, func.scope()));
         let subject_args =
             [subject, TyId::tuple_with_elems(&db, &[u256_ty, u256_ty])].map(|ty| CtfeConstValue {
-                kind: CtfeConstKind::Type(ty),
+                kind: CtfeConstKind::Type(SemTypeValue::precise(ty)),
             });
         assert!(matches!(
             reflect_machine.eval_reflect_intrinsic(
@@ -8750,10 +8951,10 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
         reflect_machine.derive_subject_delegation = None;
         let var_args = [
             CtfeConstValue {
-                kind: CtfeConstKind::Type(var_ty),
+                kind: CtfeConstKind::Type(SemTypeValue::precise(var_ty)),
             },
             CtfeConstValue {
-                kind: CtfeConstKind::Type(u256_ty),
+                kind: CtfeConstKind::Type(SemTypeValue::precise(u256_ty)),
             },
         ];
         assert!(matches!(
@@ -8770,10 +8971,10 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
         let mut pure_machine = CtfeMachine::new(&db, CtfeConfig::default());
         let concrete_args = [
             CtfeConstValue {
-                kind: CtfeConstKind::Type(u256_ty),
+                kind: CtfeConstKind::Type(SemTypeValue::precise(u256_ty)),
             },
             CtfeConstValue {
-                kind: CtfeConstKind::Type(u256_ty),
+                kind: CtfeConstKind::Type(SemTypeValue::precise(u256_ty)),
             },
         ];
         assert!(matches!(
