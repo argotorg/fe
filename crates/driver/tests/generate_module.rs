@@ -3072,6 +3072,27 @@ pub fn check(_ w: own generated::Wrap<bool>, _ s: own generated::Captured) -> (B
 }
 
 #[test]
+fn quoted_const_argument_distinguishes_capture_from_destination() {
+    let errors = check_generated(
+        r#"
+        let captured = quote type { Slot<x> }
+        let name = ident_of([120])
+        let local = quote type { Slot<${name}> }
+        quote {
+            pub fn keep<const x: u256>(_ value: own Slot<x>) -> ${local} { value }
+            pub type Captured = ${captured}
+        }
+    "#,
+        r#"
+pub struct Slot<const N: u256> {}
+pub fn check_method(_ value: own Slot<7>) -> Slot<7> { generated::keep<7>(value) }
+pub fn check_alias(_ value: own generated::Captured) -> Slot<99> { value }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
 fn quote_regression_parameter_shadows_capture() {
     let errors = check_generated(
         r#"

@@ -1,0 +1,36 @@
+use core::meta::*
+use core::reflect::{self, Reflect}
+pub struct Box<T = u8> { pub x: T }
+pub struct Gen {}
+impl Generate for Gen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let head = reflect::app_head(Box<u16>)
+        let field = reflect::field(head, 0)
+        let t = ident_of("T")
+        let u = ident_of("U")
+        let input_ty = quote type { ${t} }
+        let output_ty = quote type { ${u} }
+        with_applied_type_pat<Item>(head, input_ty, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            let value = scope.field(field)
+            bind_param<Item>(ident_of("f"), |func: ParamBinding| {
+                let body = construct_applied(head, output_ty, init(quote { ${func.value()}(${value}) }))
+                quote {
+                    pub fn map<T, U, F: Fn(own T) -> U>(_ input: own Box<T>, _ f: own F) -> Box<U> uses F::E {
+                        let ${func.pattern()} = f
+                        match input { ${pat} => ${body} }
+                    }
+                }
+            })
+        })
+    }
+}
+pub mod generated with (Gen)
+fn is_set(_ n: own u16) -> bool { n != 0 }
+pub fn check(_ b: own Box<u16>) -> Box<bool> { generated::map(b, is_set) }
+
+#[test]
+fn map_changes_the_element_type() {
+    let empty = check(Box<u16> { x: 0 })
+    let set = check(Box<u16> { x: 7 })
+    assert(!empty.x && set.x)
+}

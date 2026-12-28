@@ -702,6 +702,16 @@ fn open_unary_constructor<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyI
     }
 }
 
+/// The nominal head is checked here. Its quoted argument is interpreted in
+/// the generated method, where the method's parameters are in scope.
+struct CheckedMetaOwner<'db> {
+    ty: TyId<'db>,
+    fields: usize,
+    arg: Option<SemConstId<'db>>,
+    arg_cost: usize,
+    arg_scopes: &'db [u64],
+}
+
 struct CtfeMachine<'db, 'body> {
     db: &'db dyn HirAnalysisDb,
     config: CtfeConfig,
@@ -4198,6 +4208,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     BigInt::from(attr.args.len()),
                 ))
             }
+            ReflectIntrinsic::AllFieldsVisible => {
+                use crate::analysis::ty::adt_def::AdtRef;
+
+                let [ty_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let caller_scope = self.reflection_caller_scope(instance);
+                let opened = self.require_field_owner(ty, origin)?;
+                let all_visible = if let Some(AdtRef::Struct(struct_)) = opened.adt_ref(self.db) {
+                    self.accessible_struct_arity(ty, struct_, caller_scope)
+                        .is_some()
+                } else {
+                    opened.is_tuple(self.db)
+                };
+                Ok(CtfeConstValue::bool(all_visible))
+            }
             ReflectIntrinsic::Arity => {
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
@@ -4935,7 +4962,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     )),
                 ))
             }
-            MetaExternIntrinsic::Construct => {
+            MetaExternIntrinsic::Construct | MetaExternIntrinsic::ConstructApplied => {
                 if !self.config.profile.allows_reflection() {
                     return Err(CtfeError::CapabilityDenied {
                         origin,
@@ -4943,18 +4970,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
-                let [ty_arg, inits_arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                let (ty_arg, arg, inits_arg) = match args {
+                    [head, last] => (head, None, last),
+                    [head, arg, last] => (head, Some(arg), last),
+                    _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
+                let CheckedMetaOwner {
                     ty,
-                    origin,
-                )?;
-                let caller_scope = self.reflection_caller_scope(instance);
-                let expected_len = self.require_all_fields_visible(ty, caller_scope, origin)?;
+                    fields: expected_len,
+                    arg,
+                    arg_cost,
+                    arg_scopes,
+                } = self.checked_meta_owner(instance, ty_arg, arg, origin)?;
                 let inits_code = self.expect_code_value(inits_arg, origin)?;
                 let Some(inits) = inits_code.collect_init_elems() else {
                     return Err(CtfeError::InvalidOperation {
@@ -4973,16 +5000,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
-                let node_count = inits_code.node_count().saturating_add(1);
+                let node_count = inits_code
+                    .node_count()
+                    .saturating_add(1)
+                    .saturating_add(arg_cost);
                 if node_count > MAX_CODE_NODES {
                     return Err(CtfeError::StepLimitExceeded { origin }.into());
                 }
-                let open_scopes = inits_code.open_scopes().to_vec().into_boxed_slice();
+                let open_scopes = merge_open_scopes(&[inits_code.open_scopes(), arg_scopes]);
                 Ok(CtfeConstValue::meta(
                     result_ty,
                     MetaValue::Code(ItemCode::with_metadata(
                         CodeKind::Expr,
                         CodeData::Construct {
+                            arg,
                             ty,
                             inits: inits.into_boxed_slice(),
                         },
@@ -5151,7 +5182,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     )),
                 ))
             }
-            MetaExternIntrinsic::OpenTypePat => {
+            MetaExternIntrinsic::OpenTypePat | MetaExternIntrinsic::OpenAppliedTypePat => {
                 if !self.config.profile.allows_reflection() {
                     return Err(CtfeError::CapabilityDenied {
                         origin,
@@ -5159,19 +5190,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
-                let [ty_arg, mode_arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                let (ty_arg, arg, mode_arg) = match args {
+                    [head, last] => (head, None, last),
+                    [head, arg, last] => (head, Some(arg), last),
+                    _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
                 let bind_mode = self.expect_bind_mode(mode_arg, origin)?;
-                let ty = self.require_reflection_type(
-                    ReflectionRequirement::Shape,
-                    instance,
+                let CheckedMetaOwner {
                     ty,
-                    origin,
-                )?;
-                let caller_scope = self.reflection_caller_scope(instance);
-                let _ = self.require_all_fields_visible(ty, caller_scope, origin)?;
+                    fields: _,
+                    arg,
+                    arg_cost,
+                    arg_scopes,
+                } = self.checked_meta_owner(instance, ty_arg, arg, origin)?;
                 let id = self.next_scope_id;
                 self.next_scope_id = self.next_scope_id.saturating_add(1);
                 Ok(CtfeConstValue::meta(
@@ -5183,10 +5214,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             kind: ScopedBindingKind::TypePat,
                             bind_mode,
                             target_ty: ty,
+                            arg,
                             variant_index: None,
                         },
-                        1,
-                        Box::new([id]),
+                        arg_cost.saturating_add(1),
+                        merge_open_scopes(&[&[id], arg_scopes]),
                     )),
                 ))
             }
@@ -5214,6 +5246,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         CodeData::PatScope {
                             id,
                             kind: ScopedBindingKind::VariantPat,
+                            arg: None,
                             bind_mode,
                             target_ty: variant.enum_ty,
                             variant_index: Some(variant.index),
@@ -5747,40 +5780,82 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         false
     }
 
-    fn require_all_fields_visible(
-        &self,
-        ty: TyId<'db>,
-        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    fn checked_meta_owner(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        head: &CtfeConstValue<'db>,
+        arg: Option<&CtfeConstValue<'db>>,
         origin: SemOrigin<'db>,
-    ) -> Result<usize, CtfeError<'db>> {
+    ) -> EvalResult<'db, CheckedMetaOwner<'db>> {
         use crate::analysis::ty::adt_def::AdtRef;
-        use crate::hir_def::{FieldParent, scope_graph::ScopeId};
 
-        let ty = crate::core::meta::applied_owner(self.db, ty)
-            .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
-        if let Some(AdtRef::Struct(struct_)) = ty.adt_ref(self.db) {
-            let mut count = 0;
-            for (idx, _) in FieldParent::Struct(struct_).fields(self.db).enumerate() {
-                let field_scope = ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
-                if !self.is_field_visible_for_ty(ty, field_scope, caller_scope) {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message:
-                            "cannot construct or destructure a struct with inaccessible fields"
-                                .into(),
-                    });
+        let ty = self.reflect_shape_arg(instance, head, origin)?;
+        let arg = arg.map(|a| a.materialize(self.db));
+        let (owner, arg_cost, arg_scopes) = if let Some(arg) = arg {
+            let opened = open_unary_constructor(self.db, ty);
+            if opened == ty {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "expected a unary struct constructor".into(),
                 }
-                count += 1;
+                .into());
             }
-            Ok(count)
-        } else if ty.is_tuple(self.db) {
-            Ok(ty.field_types(self.db).len())
+            let code = crate::core::meta::owner_arg_code(self.db, arg)
+                .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+            if code.node_count() >= crate::core::meta::MAX_CODE_NODES {
+                return Err(CtfeError::StepLimitExceeded { origin }.into());
+            }
+            (opened, code.node_count(), code.open_scopes())
         } else {
-            Err(CtfeError::InvalidOperation {
+            let owner = crate::core::meta::applied_owner(self.db, ty)
+                .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+            (owner, 0, &[][..])
+        };
+        // Check visibility on the original subject before substituting field types.
+        let fields = if let Some(AdtRef::Struct(struct_)) = owner.adt_ref(self.db) {
+            self.accessible_struct_arity(ty, struct_, self.reflection_caller_scope(instance))
+                .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "cannot construct or destructure a struct with inaccessible fields"
+                        .into(),
+                })?
+        } else if owner.is_tuple(self.db) {
+            owner.field_types(self.db).len()
+        } else {
+            return Err(CtfeError::InvalidOperation {
                 origin,
                 message: "expected a struct or tuple type".into(),
-            })
+            }
+            .into());
+        };
+        Ok(CheckedMetaOwner {
+            ty,
+            fields,
+            arg,
+            arg_cost,
+            arg_scopes,
+        })
+    }
+
+    /// Construction and reflection must agree on every declared field.
+    /// A hidden field stops the check without exposing a partial count.
+    fn accessible_struct_arity(
+        &self,
+        ty: TyId<'db>,
+        struct_: crate::hir_def::Struct<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    ) -> Option<usize> {
+        use crate::hir_def::{FieldParent, scope_graph::ScopeId};
+
+        let parent = FieldParent::Struct(struct_);
+        let mut count = 0;
+        for (idx, _) in parent.fields(self.db).enumerate() {
+            if !self.is_field_visible_for_ty(ty, ScopeId::Field(parent, idx as u16), caller_scope) {
+                return None;
+            }
+            count += 1;
         }
+        Some(count)
     }
 
     fn require_all_variant_fields_visible(

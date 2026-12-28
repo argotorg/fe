@@ -355,6 +355,7 @@ pub enum CodeData<'db> {
     },
     StringLiteral(String),
     Construct {
+        arg: Option<SemConstId<'db>>,
         ty: TyId<'db>,
         inits: Box<[ItemCode<'db>]>,
     },
@@ -373,6 +374,7 @@ pub enum CodeData<'db> {
         kind: ScopedBindingKind,
         bind_mode: PatBindMode,
         target_ty: TyId<'db>,
+        arg: Option<SemConstId<'db>>,
         variant_index: Option<usize>,
     },
     PatScopeField {
@@ -499,10 +501,18 @@ impl<'db> PartialEq for ItemCode<'db> {
                     stack.push((i1, i2));
                 }
                 (
-                    CodeData::Construct { ty: t1, inits: in1 },
-                    CodeData::Construct { ty: t2, inits: in2 },
+                    CodeData::Construct {
+                        arg: a1,
+                        ty: t1,
+                        inits: in1,
+                    },
+                    CodeData::Construct {
+                        arg: a2,
+                        ty: t2,
+                        inits: in2,
+                    },
                 ) => {
-                    if t1 != t2 || in1.len() != in2.len() {
+                    if a1 != a2 || t1 != t2 || in1.len() != in2.len() {
                         return false;
                     }
                     for (x, y) in in1.iter().zip(in2.iter()).rev() {
@@ -573,6 +583,7 @@ impl<'db> PartialEq for ItemCode<'db> {
                         kind: k1,
                         bind_mode: m1,
                         target_ty: t1,
+                        arg: a1,
                         variant_index: v1,
                     },
                     CodeData::PatScope {
@@ -580,10 +591,11 @@ impl<'db> PartialEq for ItemCode<'db> {
                         kind: k2,
                         bind_mode: m2,
                         target_ty: t2,
+                        arg: a2,
                         variant_index: v2,
                     },
                 ) => {
-                    if i1 != i2 || k1 != k2 || m1 != m2 || t1 != t2 || v1 != v2 {
+                    if i1 != i2 || k1 != k2 || m1 != m2 || a1 != a2 || t1 != t2 || v1 != v2 {
                         return false;
                     }
                 }
@@ -636,8 +648,9 @@ impl<'db> Hash for ItemCode<'db> {
                     kind.hash(state);
                     stack.push(inner);
                 }
-                CodeData::Construct { ty, inits } => {
+                CodeData::Construct { ty, arg, inits } => {
                     ty.hash(state);
+                    arg.hash(state);
                     inits.len().hash(state);
                     for init in inits.iter().rev() {
                         stack.push(init);
@@ -678,12 +691,14 @@ impl<'db> Hash for ItemCode<'db> {
                     kind,
                     bind_mode,
                     target_ty,
+                    arg,
                     variant_index,
                 } => {
                     id.hash(state);
                     kind.hash(state);
                     bind_mode.hash(state);
                     target_ty.hash(state);
+                    arg.hash(state);
                     variant_index.hash(state);
                 }
                 CodeData::PatScopeField { scope_id, field } => {
@@ -1340,6 +1355,11 @@ pub(crate) fn check_code_tree<'db>(
             return Err("quotation expansion limit exceeded".into());
         }
         remaining -= 1;
+        if let CodeData::Construct { arg: Some(arg), .. }
+        | CodeData::PatScope { arg: Some(arg), .. } = node.data()
+        {
+            stack.push((owner_arg_code(db, *arg)?, depth + 1));
+        }
         match node.data() {
             CodeData::Append(left, right) => {
                 stack.push((right, depth));
@@ -1435,6 +1455,45 @@ impl FreezeState {
         };
         charge_type_tree(db, ty, &mut self.remaining_types)
     }
+}
+
+pub(crate) fn owner_arg_code<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arg: SemConstId<'db>,
+) -> Result<&'db ItemCode<'db>, String> {
+    match arg.value(db) {
+        SemConstValue::Meta {
+            value: MetaValue::Code(code),
+            ..
+        } if code.kind() == CodeKind::Ty => Ok(code),
+        _ => Err("expected a quoted type argument".into()),
+    }
+}
+
+fn freeze_owner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    arg: Option<SemConstId<'db>>,
+    header_params: &[TyId<'db>],
+    state: &mut FreezeState,
+) -> Result<common::generation::FrozenTy, String> {
+    use common::generation::{FrozenConstructor, FrozenDeclKind, FrozenGenericArg, FrozenTy};
+    let head = build_frozen_ty(db, ty, header_params)?;
+    let Some(arg) = arg else { return Ok(head) };
+    let FrozenTy::Constructor {
+        head: FrozenConstructor::Declared(decl),
+        mut args,
+    } = head
+    else {
+        return Err("expected a unary struct constructor".into());
+    };
+    let code = freeze_item_code_inner(db, owner_arg_code(db, arg)?, header_params, state)?;
+    args.push(FrozenGenericArg::QuotedType(Box::new(code)));
+    Ok(FrozenTy::Declared {
+        kind: FrozenDeclKind::Struct,
+        decl,
+        args: Some(args),
+    })
 }
 
 fn freeze_item_code_inner<'db>(
@@ -1560,9 +1619,9 @@ fn freeze_item_code_inner<'db>(
                 captures: frozen_captures,
             })
         }
-        CodeData::Construct { ty, inits } => {
+        CodeData::Construct { ty, arg, inits } => {
             charge_type_tree(db, *ty, &mut state.remaining_types)?;
-            let frozen_ty = build_frozen_ty(db, *ty, header_params)?;
+            let frozen_ty = freeze_owner(db, *ty, *arg, header_params, state)?;
             let mut frozen_inits = Vec::with_capacity(inits.len());
             for init in inits.iter() {
                 frozen_inits.push(freeze_item_code_inner(db, init, header_params, state)?);
@@ -1612,6 +1671,7 @@ fn freeze_item_code_inner<'db>(
             kind: scope_kind,
             bind_mode,
             target_ty,
+            arg,
             variant_index,
         } => {
             let depth = state
@@ -1630,7 +1690,7 @@ fn freeze_item_code_inner<'db>(
                 };
                 FrozenPatSubject::Variant(freeze_variant_ref(db, &variant, header_params)?)
             } else {
-                FrozenPatSubject::Type(build_frozen_ty(db, *target_ty, header_params)?)
+                FrozenPatSubject::Type(freeze_owner(db, *target_ty, *arg, header_params, state)?)
             };
             Ok(FrozenCode::PatScopePat {
                 depth,
@@ -1654,10 +1714,10 @@ fn freeze_item_code_inner<'db>(
                     "pattern scope field referenced outside its closing callback".to_string()
                 })?;
             state.charge_field(db, field)?;
-            let frozen_field = freeze_field_ref(db, field, header_params)?;
+            // The pattern carries its owner. CTFE checked the field belongs to it.
             Ok(FrozenCode::PatScopeField {
                 depth,
-                field: frozen_field,
+                index: field.index,
             })
         }
         CodeData::ClosedScope {
@@ -2861,6 +2921,7 @@ mod tests {
         let expr = ItemCode::leaf(
             CodeKind::Expr,
             CodeData::Construct {
+                arg: None,
                 ty,
                 inits: Box::new([]),
             },

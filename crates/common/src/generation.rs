@@ -182,6 +182,8 @@ pub enum FrozenConst {
 /// Frozen generic argument.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenGenericArg {
+    /// A type supplied in the lexical scope of the generated method.
+    QuotedType(Box<FrozenCode>),
     Type(FrozenTy),
     Const(FrozenConst),
 }
@@ -360,7 +362,7 @@ pub enum FrozenCode {
     /// Field reference bound by an enclosing `BindScoped` (`PatScope::field`).
     PatScopeField {
         depth: usize,
-        field: FrozenFieldRef,
+        index: usize,
     },
 }
 
@@ -394,6 +396,21 @@ impl FrozenCode {
     pub fn collect_contributors(&self, out: &mut Vec<QuoteProvenance>) {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
+            if let Self::ConstructType { ty, .. }
+            | Self::PatScopePat {
+                subject: FrozenPatSubject::Type(ty),
+                ..
+            } = node
+                && let FrozenTy::Declared {
+                    args: Some(args), ..
+                } = ty
+            {
+                for arg in args {
+                    if let FrozenGenericArg::QuotedType(quoted) = arg {
+                        stack.push(quoted.as_ref());
+                    }
+                }
+            }
             match node {
                 Self::Template {
                     quote_file,

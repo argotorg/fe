@@ -320,6 +320,11 @@ pub struct BadProv {}
             "opaque type parameter",
         ),
         (
+            "all_fields_visible_param",
+            "let _ = reflect::all_fields_visible(p)\nlet v: usize = 0",
+            "opaque type parameter",
+        ),
+        (
             "arity_param",
             "let v = reflect::arity(p)",
             "opaque type parameter",
@@ -766,6 +771,77 @@ pub fn idle() -> usize {
 
     run_matrix(false);
     run_matrix(true);
+}
+
+#[test]
+fn derive_body_denies_untrusted_unsafe_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let u_dir = tmp.path().join("u");
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(u_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+
+    std::fs::write(
+        u_dir.join("fe.toml"),
+        "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        u_dir.join("src/lib.fe"),
+        r#"
+pub fn unsafe_const() -> usize {
+    unsafe { 4 }
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/lib.fe"),
+        r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::Reflect
+use u::unsafe_const
+
+pub trait Bad {
+    const N: usize
+}
+
+pub struct BadP {}
+
+impl Derive<trait Bad> for BadP {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        let n = unsafe_const()
+        quote {
+            const N: usize = ${n}
+        }
+    }
+}
+
+pub struct Local {}
+impl Bad for Local with (BadP)
+"#,
+    )
+    .unwrap();
+
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut deny_db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut deny_db, &app_url));
+    let deny_gen_diags = ingot_gen_diags(&deny_db, &app_url);
+    let deny_formatted = deny_db.format_complete_diagnostics(&deny_gen_diags);
+    assert!(
+        !deny_gen_diags.is_empty()
+            && deny_formatted.contains("`u`")
+            && deny_formatted.contains("unsafe"),
+        "expected untrusted derive-body unsafe call to be rejected, got:\n{deny_formatted}"
+    );
 }
 
 #[test]
@@ -2127,5 +2203,353 @@ fn pair(_ x: Apply<generated::TupleFirst>) -> (u8, u16) {{ x }}
         "captured_prefix_as_whole_target",
         &source.replace("${partial}<bool>", "${partial}"),
         "expected `*` kind",
+    );
+}
+
+#[test]
+fn generated_const_domains_after_generation() {
+    for (goal, mismatch) in [
+        ("SameDomain<Left, Right>", "2-0012"),
+        ("Family<trait SameDomain<Left, Right>>", "3-0001"),
+    ] {
+        let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+pub struct Maker {}
+impl Generate for Maker {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub type Count = DOMAIN }
+    }
+}
+pub mod generated with (Maker)
+pub struct Left<const N: generated::Count> {}
+pub struct Right<const N: usize> {}
+pub trait Family<P: * -> Constraint> {}
+pub trait SameDomain<kind K, A: (K), B: (K)> {}
+pub struct V {}
+impl GOAL for V {}
+"#
+        .replace("GOAL", goal);
+        assert_ok("settled_domain", &source.replace("DOMAIN", "usize"));
+        assert_err_contains(
+            "settled_mismatch",
+            &source.replace("DOMAIN", "u32"),
+            mismatch,
+        );
+    }
+}
+
+#[test]
+fn applied_owner_rejects_wrong_head_and_field_handles() {
+    assert_err_contains(
+        "applied_owner_head",
+        &generated_from_constructor(
+            r#"
+        let body = construct_applied(Box<u16>, quote type { u8 }, init(quote { 1 }))
+        quote { pub fn test() -> Box<u16> { ${body} } }
+    "#,
+        ),
+        "expected a unary struct constructor",
+    );
+
+    for (case, field_expr) in [
+        ("other_field_owner", "reflect::field(Pair, 0)"),
+        ("applied_field_owner", "reflect::field(Box<u16>, 0)"),
+    ] {
+        let body = r#"
+        let head = reflect::app_head(Box<u16>)
+        let field = FIELD_EXPR
+        with_applied_type_pat<Item>(head, quote type { u16 }, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            let value = scope.field(field)
+            quote {
+                pub fn test(_ b: Box<u16>) -> u16 {
+                    let ${pat} = b
+                    ${value}
+                }
+            }
+        })
+    "#
+        .replace("FIELD_EXPR", field_expr);
+        assert_err_contains(
+            case,
+            &generated_from_constructor(&body),
+            "field handle does not belong to this pattern scope",
+        );
+    }
+
+    let source = generated_from_constructor(
+        r#"
+        let head = reflect::app_head(hidden::Secret<u16>)
+        with_applied_type_pat<Item>(head, quote type { u16 }, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            quote { pub fn test(_ value: hidden::Secret<u16>) { let ${pat} = value } }
+        })
+    "#,
+    )
+    .replace(
+        "pub mod generated with (Gen)",
+        "mod hidden { pub struct Secret<T> { pub visible: T, hidden: T } }\npub mod generated with (Gen)",
+    );
+    assert_err_contains(
+        "applied_owner_visibility",
+        &source,
+        "cannot construct or destructure a struct with inaccessible fields",
+    );
+}
+
+#[test]
+fn only_core_applied_owners_accept_an_opaque_constructor() {
+    for name in ["construct_applied", "with_applied_type_pat"] {
+        let src = format!(
+            "fn {name}(_ t: Type) -> Type {{ t }}\nfn leak(_ f: Type<* -> *>) -> Type {{ {name}(f) }}"
+        );
+        assert_err_contains(name, &src, "type mismatch");
+    }
+}
+
+#[test]
+fn partially_applied_binary_owner_constructs_and_projects_fields() {
+    let source = r#"
+use core::meta::*
+use core::reflect::{self, Reflect}
+
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+pub struct Gen {}
+
+impl Generate for Gen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let head: Type<* -> *> = Pair<u8>
+        let last = quote type { bool }
+        let first_field = reflect::field(head, 0)
+        let second_field = reflect::field(head, 1)
+        let values = append<Init>(init(quote { 37 }), init(quote { true }))
+        let value = construct_applied(head, last, values)
+        let inspect = with_applied_type_pat<Item>(head, last, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            let first = scope.field(first_field)
+            let second = scope.field(second_field)
+            quote {
+                pub const fn fields_match(_ pair: Pair<u8, bool>) -> bool {
+                    let ${pat} = pair
+                    let first: u8 = ${first}
+                    let second: bool = ${second}
+                    first == 37 && second
+                }
+            }
+        })
+        quote {
+            pub const fn make() -> Pair<u8, bool> { ${value} }
+            ${inspect}
+        }
+    }
+}
+
+pub mod generated with (Gen)
+
+static_assert(generated::fields_match(generated::make()))
+"#;
+    assert_ok("partially_applied_binary_owner", source);
+}
+
+#[test]
+fn phantom_applied_owner_keeps_its_type_argument() {
+    let source = r#"
+use core::meta::*
+use core::reflect::{self, Reflect}
+
+pub struct Token<A> { pub flag: bool }
+pub struct Gen {}
+
+impl Generate for Gen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let head = reflect::app_head(Token<u16>)
+        let field = reflect::field(head, 0)
+        let t = ident_of("T")
+        let u = ident_of("U")
+        let input = quote type { ${t} }
+        let output = quote type { ${u} }
+        with_applied_type_pat<Item>(head, input, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            let flag = scope.field(field)
+            let result = construct_applied(head, output, init(quote { ${flag} }))
+            quote {
+                pub fn change<T, U>(_ input: own Token<T>) -> Token<U> {
+                    let ${pat} = input
+                    ${result}
+                }
+            }
+        })
+    }
+}
+pub mod generated with (Gen)
+fn call(_ x: own Token<u8>) -> Token<bool> { generated::change<u8, bool>(x) }
+"#;
+    assert_ok("phantom_applied_owner", source);
+
+    let wrong_construct = source.replace(
+        "construct_applied(head, output,",
+        "construct_applied(head, input,",
+    );
+    assert_err_contains(
+        "phantom_wrong_construct",
+        &wrong_construct,
+        "expected `Token<U>`, but `Token<T>` is given",
+    );
+
+    let wrong_pattern = source.replace(
+        "with_applied_type_pat<Item>(head, input,",
+        "with_applied_type_pat<Item>(head, output,",
+    );
+    assert_err_contains(
+        "phantom_wrong_pattern",
+        &wrong_pattern,
+        "expected `Token<T>`, but `Token<U>` is given",
+    );
+}
+
+#[test]
+fn all_fields_visible_checks_constructors_visibility_and_shapes() {
+    assert_ok(
+        "all_fields_visible_shapes",
+        r#"
+use core::reflect::{self, Reflect}
+
+pub struct Visible<T> { pub value: T, pub tag: u8 }
+pub struct Both<A, B> { pub first: A, pub second: B }
+mod hidden { pub struct Secret<T> { pub value: T, secret: u8 } }
+pub type Pair = (u8, u16)
+pub enum Choice { Empty, One(u8) }
+
+const VISIBLE: bool uses (Reflect) = reflect::all_fields_visible(Visible)
+const FULL: bool uses (Reflect) = reflect::all_fields_visible(Both<u8, bool>)
+const PARTIAL: bool uses (Reflect) = reflect::all_fields_visible(Both<u8>)
+const SECRET: bool uses (Reflect) = reflect::all_fields_visible(hidden::Secret)
+const TUPLE: bool uses (Reflect) = reflect::all_fields_visible(Pair)
+const ENUM: bool uses (Reflect) = reflect::all_fields_visible(Choice)
+
+static_assert(VISIBLE)
+static_assert(FULL && PARTIAL)
+static_assert(!SECRET)
+static_assert(TUPLE)
+static_assert(!ENUM)
+"#,
+    );
+    assert_err_contains(
+        "binary_field_owner",
+        r#"
+use core::reflect::{self, Reflect}
+pub struct Pair<A, B> { pub first: A, pub second: B }
+const V: bool uses (Reflect) = reflect::all_fields_visible(reflect::app_head(Pair<u8, bool>))
+static_assert(V)
+"#,
+        "expected a type or unary type constructor",
+    );
+}
+
+#[test]
+fn all_fields_visible_uses_request_visibility_only_for_the_derive_subject() {
+    assert_ok(
+        "all_fields_visible_subject",
+        r#"
+use core::derive::Derive
+use core::meta::*
+use core::reflect::{self, Reflect}
+
+pub trait Report where Self: * -> * {
+    const CHECKED: bool
+    fn read(_ input: own Self<u8>) -> u8
+}
+pub struct Inspect {}
+pub struct Witness<A> {}
+
+mod hidden {
+    use super::{Inspect, Report, Witness}
+    pub struct Subject<T> { pub witness: Witness<Subject<T>>, secret: T }
+    pub struct Neighbor<T> { secret: T }
+    impl Report for Subject with (Inspect)
+}
+
+impl Derive<trait Report> for Inspect {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let sees_subject = reflect::all_fields_visible(subject)
+        let witness = reflect::field_type(subject, 0)
+        let applied_subject = reflect::app_arg(witness, 0)
+        let sees_applied_subject = reflect::all_fields_visible(applied_subject)
+        let sees_neighbor = reflect::all_fields_visible(hidden::Neighbor)
+        let checked = sees_subject && !sees_applied_subject && !sees_neighbor
+        let secret = reflect::field(subject, 1)
+        with_applied_type_pat<Item>(subject, quote type { u8 }, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+            let value = scope.field(secret)
+            quote {
+                const CHECKED: bool = ${checked}
+                fn read(_ input: own Self<u8>) -> u8 {
+                    let ${pat} = input
+                    ${value}
+                }
+            }
+        })
+    }
+}
+static_assert(hidden::Subject::CHECKED)
+"#,
+    );
+}
+
+#[test]
+fn generated_domain_preserves_constructor_identity() {
+    let template = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+pub struct Maker {}
+impl Generate for Maker {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub type Count = usize }
+    }
+}
+pub mod generated with (Maker)
+pub struct Left<const N: generated::Count> {}
+pub struct Right<const N: usize> {}
+pub trait Poly<kind K, A: (K)> { const TAG: usize }
+pub struct V {}
+IMPLS
+pub struct Probe {}
+impl Generate for Probe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let tag = <V as Poly<HEAD>>::TAG
+        quote { pub const TAG: usize = ${tag} }
+    }
+}
+pub mod probe with (Probe)
+static_assert(probe::TAG == EXPECTED)
+static_assert(<V as Poly<Left>>::TAG == 11)
+"#;
+    let left = "impl Poly<Left> for V { const TAG: usize = 11 }";
+    let right = "impl Poly<Right> for V { const TAG: usize = 22 }";
+    let lookup = |head: &str, tag: &str, impls: &str| {
+        template
+            .replace("IMPLS", impls)
+            .replace("HEAD", head)
+            .replace("EXPECTED", tag)
+    };
+    let both = format!("{left}\n{right}");
+    assert_ok("left_first", &lookup("Right", "22", &both));
+    assert_ok(
+        "right_first",
+        &lookup("Right", "22", &format!("{right}\n{left}")),
+    );
+
+    let (failed, pending) = check_single_file("lookup_left", &lookup("Left", "11", &both));
+    assert!(
+        failed && pending.contains("19-0000") && pending.contains("generated modules are pending"),
+        "{pending}"
+    );
+    let (failed, missing) = check_single_file("missing_right", &lookup("Right", "22", left));
+    assert!(
+        failed
+            && missing.contains("6-0003")
+            && missing.contains("Poly")
+            && !missing.contains("pending"),
+        "{missing}"
     );
 }
