@@ -1536,7 +1536,7 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
         ConstTyData::Abstract(expr, expected_ty)
             if !matches!(
                 expr.data(db),
-                ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
+                ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_) | ConstExpr::Invocation(_)
             ) =>
         {
             evaluate_type_level_int_const_expr(db, *expr, *expected_ty)
@@ -1544,12 +1544,13 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
         }
         // A deferred body or a selected constant reduces as far as its
         // specialized inputs permit, as a type argument's does when applied.
-        ConstTyData::UnEvaluated {
-            ty: Some(expected_ty),
-            ..
-        }
-        | ConstTyData::Abstract(_, expected_ty) => {
-            let normalized = const_ty.evaluate(db, Some(*expected_ty));
+        ConstTyData::UnEvaluated { ty: Some(_), .. }
+        | ConstTyData::Abstract(..)
+        | ConstTyData::Computation { .. } => {
+            let normalized = const_ty.evaluate(db, Some(const_ty.ty(db)));
+            if normalized.ty(db).has_pending(db) {
+                return normalized.ty(db);
+            }
             if normalized.ty(db).invalid_cause(db).is_none()
                 && !matches!(normalized.data(db), ConstTyData::UnEvaluated { .. })
             {
@@ -1588,6 +1589,12 @@ pub(crate) fn const_body_failure<'db>(
     diags: &[FuncBodyDiag<'db>],
     typed_body: &super::ty_check::TypedBody<'db>,
 ) -> Option<InvalidCause<'db>> {
+    if typed_body.pending_dependency().is_some() || typed_body.result_ty().has_pending(db) {
+        return Some(InvalidCause::PendingDependency(
+            crate::analysis::ty::trait_resolution::PendingReason::Input,
+            None,
+        ));
+    }
     if let Some((expected, given)) = diags.iter().find_map(|diag| match diag {
         FuncBodyDiag::Body(BodyDiag::TypeMismatch {
             expected, given, ..
@@ -1901,10 +1908,14 @@ fn eval_int_expr<'db>(
                     const_ty_from_trait_const(db, solve_cx, inst, name)
                         .ok_or(ConstIntError::NotIntExpr)?
                 }
-                PathRes::InherentConst(recv_ty, impl_, name) => {
-                    const_ty_from_inherent_const(db, impl_, recv_ty, name)
-                        .ok_or(ConstIntError::NotIntExpr)?
-                }
+                PathRes::InherentConst(recv_ty, impl_, name) => const_ty_from_inherent_const(
+                    db,
+                    TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions),
+                    impl_,
+                    recv_ty,
+                    name,
+                )
+                .ok_or(ConstIntError::NotIntExpr)?,
                 _ => return Err(ConstIntError::NotIntExpr),
             };
             let Some(value) = const_ty.evaluate(db, None).integer_value(db) else {
@@ -2233,7 +2244,22 @@ fn evaluate_const_ty_impl<'db>(
             use_item = parent.scope().parent_item(db);
         }
         let use_scope = use_item.map_or(body.scope(), ScopeId::Item);
-        if let Ok(resolved_path) = resolve_path(db, path, body.scope(), assumptions, true) {
+        let resolution = resolve_path(db, path, body.scope(), assumptions, true);
+        if let Err(err) = &resolution {
+            use super::trait_resolution::PendingReason;
+            use crate::analysis::name_resolution::path_resolver::PathResErrorKind;
+            let dependency = match err.kind {
+                PathResErrorKind::PendingDependency(module) => {
+                    Some((PendingReason::GeneratedModule, Some(module)))
+                }
+                PathResErrorKind::PendingMember(reason) => Some((reason, None)),
+                _ => None,
+            };
+            if let Some((reason, module)) = dependency {
+                return ConstTyId::invalid(db, InvalidCause::PendingDependency(reason, module));
+            }
+        }
+        if let Ok(resolved_path) = resolution {
             match resolved_path {
                 PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                     if let TyData::ConstTy(const_ty) = ty.data(db) {
@@ -2316,7 +2342,13 @@ fn evaluate_const_ty_impl<'db>(
                         ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
                     };
 
-                    if let Some(const_ty) = const_ty_from_inherent_const(db, impl_, recv_ty, name) {
+                    if let Some(const_ty) = const_ty_from_inherent_const(
+                        db,
+                        TraitSolveCx::new(db, use_scope).with_assumptions(assumptions),
+                        impl_,
+                        recv_ty,
+                        name,
+                    ) {
                         let evaluated = evaluate(const_ty, expected_ty, origin);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
@@ -2441,10 +2473,11 @@ fn evaluate_const_ty_impl<'db>(
         },
         EvalOutcome::Blocked(_) => validated.const_ty,
         EvalOutcome::Failed(failure) => {
-            if const_def.is_some() {
+            let cause = invalid_cause_from_eval_failure(db, owner, failure);
+            if const_def.is_some() && !matches!(cause, InvalidCause::PendingDependency(..)) {
                 return ConstTyId::invalid(db, InvalidCause::Other);
             }
-            return ConstTyId::invalid(db, invalid_cause_from_eval_failure(db, owner, failure));
+            return ConstTyId::invalid(db, cause);
         }
     };
 
@@ -2472,64 +2505,80 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
     let Some(body) = owner.body(db) else {
         return InvalidCause::Other;
     };
-    let expr = origin_expr_for_const_eval_diag(db, body, origin);
+    let expr = || origin_expr_for_const_eval_diag(db, body, origin);
     match root_err {
+        CtfeError::PendingDependency { .. } => InvalidCause::PendingDependency(
+            crate::analysis::ty::trait_resolution::PendingReason::Input,
+            None,
+        ),
         CtfeError::AssertionFailed { message, .. } => InvalidCause::ConstEvalAssertionFailed {
             body,
-            expr,
+            expr: expr(),
             message: message.clone(),
         },
         CtfeError::Aborted { abort, .. } => InvalidCause::ConstEvalAborted {
             body,
-            expr,
+            expr: expr(),
             abort: *abort,
         },
-        CtfeError::DivisionByZero { .. } => InvalidCause::ConstEvalDivisionByZero { body, expr },
-        CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr },
+        CtfeError::DivisionByZero { .. } => {
+            InvalidCause::ConstEvalDivisionByZero { body, expr: expr() }
+        }
+        CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr: expr() },
         CtfeError::InvalidOperation { message, .. } => InvalidCause::ConstEvalInvalidOperation {
             body,
-            expr,
+            expr: expr(),
             message: message.clone(),
         },
         CtfeError::UserFail { report, .. } => InvalidCause::ConstEvalUserFail {
             body,
-            expr,
+            expr: expr(),
             report: report.clone(),
         },
-        CtfeError::InvalidBorrow { .. } => InvalidCause::ConstEvalInvalidBorrow { body, expr },
-        CtfeError::InvalidProviderUse { .. } => {
-            InvalidCause::ConstEvalInvalidProviderUse { body, expr }
+        CtfeError::InvalidBorrow { .. } => {
+            InvalidCause::ConstEvalInvalidBorrow { body, expr: expr() }
         }
-        CtfeError::VariantMismatch { .. } => InvalidCause::ConstEvalVariantMismatch { body, expr },
+        CtfeError::InvalidProviderUse { .. } => {
+            InvalidCause::ConstEvalInvalidProviderUse { body, expr: expr() }
+        }
+        CtfeError::VariantMismatch { .. } => {
+            InvalidCause::ConstEvalVariantMismatch { body, expr: expr() }
+        }
         CtfeError::UninitializedLocal { .. } => {
-            InvalidCause::ConstEvalUninitializedLocal { body, expr }
+            InvalidCause::ConstEvalUninitializedLocal { body, expr: expr() }
         }
         CtfeError::ArithmeticOverflow { .. } => {
-            InvalidCause::ConstEvalArithmeticOverflow { body, expr }
+            InvalidCause::ConstEvalArithmeticOverflow { body, expr: expr() }
         }
         CtfeError::NegativeExponent { .. } => {
-            InvalidCause::ConstEvalNegativeExponent { body, expr }
+            InvalidCause::ConstEvalNegativeExponent { body, expr: expr() }
         }
         CtfeError::StepLimitExceeded { .. } => {
-            InvalidCause::ConstEvalStepLimitExceeded { body, expr }
+            InvalidCause::ConstEvalStepLimitExceeded { body, expr: expr() }
         }
         CtfeError::RecursionLimitExceeded { .. } => {
-            InvalidCause::ConstEvalRecursionLimitExceeded { body, expr }
+            InvalidCause::ConstEvalRecursionLimitExceeded { body, expr: expr() }
         }
-        CtfeError::RecursiveConst { .. } => InvalidCause::ConstEvalRecursiveConst { body, expr },
-        CtfeError::NonConstCall { .. } => InvalidCause::ConstEvalNonConstCall { body, expr },
+        CtfeError::RecursiveConst { .. } => {
+            InvalidCause::ConstEvalRecursiveConst { body, expr: expr() }
+        }
+        CtfeError::NonConstCall { .. } => {
+            InvalidCause::ConstEvalNonConstCall { body, expr: expr() }
+        }
         CtfeError::CapabilityDenied { required, .. } => InvalidCause::ConstEvalCapabilityDenied {
             body,
-            expr,
+            expr: expr(),
             required: *required,
         },
         CtfeError::InvalidBody { .. } => InvalidCause::Other,
         CtfeError::BodyCheckFailed { diagnostic, .. } => InvalidCause::ConstEvalBodyCheck {
             body,
-            expr,
+            expr: expr(),
             diagnostic: *diagnostic,
         },
-        CtfeError::NotConstEvaluable { .. } => InvalidCause::ConstEvalUnsupported { body, expr },
+        CtfeError::NotConstEvaluable { .. } => {
+            InvalidCause::ConstEvalUnsupported { body, expr: expr() }
+        }
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
         }
@@ -2604,6 +2653,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::AssertionFailed { origin, .. }
         | CtfeError::Aborted { origin, .. }
         | CtfeError::InvalidOperation { origin, .. }
+        | CtfeError::PendingDependency { origin, .. }
         | CtfeError::UserFail { origin, .. }
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }
@@ -2789,7 +2839,11 @@ fn evaluate_const_ty_cycle_fn<'db>(
     _expected_ty: Option<TyId<'db>>,
     _caller: Option<CallerContext<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
+    if last.0.ty(db).has_pending(db)
+        || (!value.0.ty(db).has_pending(db)
+            && cycle.iteration() >= 8
+            && non_cycle_const_failure(db, last.0))
+    {
         *last
     } else {
         value
@@ -2981,10 +3035,16 @@ pub(super) fn const_ty_from_trait_const<'db>(
     inst: TraitInstId<'db>,
     name: IdentId<'db>,
 ) -> Option<ConstTyId<'db>> {
-    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, inst) else {
-        return None;
-    };
-    const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)
+    match resolve_trait_impl_instance(db, solve_cx, inst) {
+        Selection::PendingDependency(reason) => Some(ConstTyId::invalid(
+            db,
+            InvalidCause::PendingDependency(reason, None),
+        )),
+        Selection::Unique(resolved) => {
+            const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)
+        }
+        Selection::NotFound | Selection::Ambiguous(_) => None,
+    }
 }
 
 pub(crate) fn const_ty_from_resolved_trait_const<'db>(
@@ -2993,6 +3053,15 @@ pub(crate) fn const_ty_from_resolved_trait_const<'db>(
     resolved: ResolvedImplInstance<'db>,
     name: IdentId<'db>,
 ) -> Option<ConstTyId<'db>> {
+    if resolved.selected().is_pending_derive(db) {
+        return Some(ConstTyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if name.data(db) == "BITS"
         && let Some(bits) = super::sol_codec::sol_codec_bits(db, resolved)
     {
@@ -3053,6 +3122,18 @@ pub(crate) fn unify_inherent_impl_receiver<'db>(
     Some(inst.iter().map(|&ty| ty.fold_with(db, table)).collect())
 }
 
+fn inherent_const_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: crate::hir_def::Impl<'db>,
+    args: &[TyId<'db>],
+) -> Result<PredicateListId<'db>, super::trait_resolution::PendingReason> {
+    use super::trait_resolution::constraint::{collect_decl_constraints, decl_bounds_pending};
+    if let Some(reason) = decl_bounds_pending(db, impl_.into()) {
+        return Err(reason);
+    }
+    Ok(collect_decl_constraints(db, impl_.into()).instantiate(db, args))
+}
+
 /// The declared type of an inherent const, instantiated for `receiver_ty`
 /// within the given unification table (so inference vars stay connected to
 /// the caller's inference context).
@@ -3062,11 +3143,17 @@ pub(crate) fn instantiate_inherent_const_decl_ty<'db>(
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
-) -> Option<TyId<'db>> {
+) -> Option<(
+    TyId<'db>,
+    Result<PredicateListId<'db>, super::trait_resolution::PendingReason>,
+)> {
     let impl_args = unify_inherent_impl_receiver(db, table, impl_, receiver_ty)?;
     let decl_ty = inherent_const_decl_ty(db, impl_, name)?;
     let decl_ty = super::binder::Binder::bind(impl_.into(), decl_ty).instantiate(db, &impl_args);
-    Some(table.instantiate_to_term(decl_ty))
+    Some((
+        table.instantiate_to_term(decl_ty),
+        inherent_const_bounds(db, impl_, &impl_args),
+    ))
 }
 
 /// Looks up the HIR body for an associated const defined in an inherent
@@ -3109,13 +3196,36 @@ pub(crate) fn inherent_const_expected_ty<'db>(
         .map(|ty| super::binder::Binder::bind(impl_.into(), ty).instantiate(db, &impl_args))
 }
 
-pub(crate) fn const_ty_from_inherent_const<'db>(
+fn const_ty_from_inherent_const<'db>(
     db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
 ) -> Option<ConstTyId<'db>> {
     let (body, impl_args) = inherent_const_body_and_impl_args(db, impl_, receiver_ty, name)?;
+    use super::trait_resolution::{GoalSatisfiability, is_goal_satisfiable};
+    let bounds = match inherent_const_bounds(db, impl_, &impl_args) {
+        Ok(bounds) => bounds,
+        Err(reason) => {
+            return Some(ConstTyId::invalid(
+                db,
+                InvalidCause::PendingDependency(reason, None),
+            ));
+        }
+    };
+    for &goal in bounds.list(db) {
+        let result = is_goal_satisfiable(db, solve_cx, goal);
+        if let GoalSatisfiability::PendingDependency(reason) = result {
+            return Some(ConstTyId::invalid(
+                db,
+                InvalidCause::PendingDependency(reason, None),
+            ));
+        }
+        if !result.proves(db, goal) {
+            return Some(ConstTyId::invalid(db, InvalidCause::Other));
+        }
+    }
     let template_ty = inherent_const_decl_ty(db, impl_, name);
     let declared_ty = template_ty
         .map(|ty| super::binder::Binder::bind(impl_.into(), ty).instantiate(db, &impl_args));
@@ -3133,7 +3243,13 @@ pub(crate) fn const_ty_from_inherent_const_use<'db>(
     db: &'db dyn HirAnalysisDb,
     use_: super::assoc_const::InherentConstUse<'db>,
 ) -> Option<ConstTyId<'db>> {
-    const_ty_from_inherent_const(db, use_.impl_(), use_.receiver_ty(), use_.name())
+    const_ty_from_inherent_const(
+        db,
+        TraitSolveCx::new(db, use_.origin_scope()).with_assumptions(use_.assumptions()),
+        use_.impl_(),
+        use_.receiver_ty(),
+        use_.name(),
+    )
 }
 
 /// Like [`const_ty_or_abstract_from_assoc_const_use`], but for inherent-impl
@@ -3174,6 +3290,26 @@ pub(crate) fn check_const_argument_type<'db>(
         return Err(ArgumentFailure::Forwarded(cause));
     }
 
+    if let Some(reason) = super::visitor::pending_reason(db, const_ty_ty) {
+        if let Some(expected) = expected_ty
+            && super::visitor::has_only_pending_errors(db, const_ty_ty)
+        {
+            // A probe can bind inference variables in one component before another
+            // rules out the application. Only the settled path below commits bindings.
+            let snapshot = table.snapshot();
+            let result = table.probe_partial_match(expected, const_ty_ty);
+            table.rollback_to(snapshot);
+            if matches!(result, Err(super::unify::UnificationError::TypeMismatch)) {
+                return Err(ArgumentFailure::Local(InvalidCause::ConstTyMismatch {
+                    expected,
+                    given: const_ty_ty,
+                }));
+            }
+        }
+        return Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(
+            reason, None,
+        )));
+    }
     if const_ty_ty.has_invalid(db) {
         return Err(ArgumentFailure::Forwarded(InvalidCause::Other));
     }
@@ -3182,14 +3318,22 @@ pub(crate) fn check_const_argument_type<'db>(
         return Ok(const_ty_ty);
     };
 
-    if table.unify(expected_ty, const_ty_ty).is_ok() {
-        Ok(expected_ty)
-    } else {
-        let invalid = InvalidCause::ConstTyMismatch {
-            expected: expected_ty,
-            given: const_ty_ty,
-        };
-        Err(ArgumentFailure::Local(invalid))
+    match table.unify(expected_ty, const_ty_ty) {
+        Ok(()) => Ok(expected_ty),
+        Err(super::unify::UnificationError::PendingDependency) => {
+            let reason = super::visitor::pending_reason(db, expected_ty)
+                .unwrap_or(super::trait_resolution::PendingReason::Input);
+            Err(ArgumentFailure::Forwarded(InvalidCause::PendingDependency(
+                reason, None,
+            )))
+        }
+        Err(_) => {
+            let invalid = InvalidCause::ConstTyMismatch {
+                expected: expected_ty,
+                given: const_ty_ty,
+            };
+            Err(ArgumentFailure::Local(invalid))
+        }
     }
 }
 

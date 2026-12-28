@@ -464,7 +464,11 @@ pub fn generated_callee_key<'db>(
     // The call proves its goal and its callee's bounds where it is made, as
     // the checker proves a written call's.
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    callable.record_evidence(db, solve_cx);
+    let mut pending = None;
+    callable.record_evidence(db, solve_cx, &mut pending);
+    if pending.is_some() {
+        return Err(MethodArgMapError::MissingBody);
+    }
     callable.record_bound_evidence(db, solve_cx);
     let callee = semantic_callee_key_with_assumptions(
         db,

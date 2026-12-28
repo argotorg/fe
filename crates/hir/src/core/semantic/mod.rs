@@ -4899,7 +4899,7 @@ impl<'db> ImplTrait<'db> {
         if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
             return Err(TraitRefLowerError::Ignored);
         }
-        if ty.has_invalid(db) {
+        if ty.has_invalid(db) && !(defer_const_bodies && ty.has_pending(db)) {
             return Err(TraitRefLowerError::Ignored);
         }
 
@@ -4935,6 +4935,16 @@ impl<'db> ImplTrait<'db> {
             trait_inst
         };
 
+        if defer_const_bodies
+            && (ty.has_pending(db)
+                || crate::analysis::ty::trait_resolution::constraint::candidate_bounds_pending(
+                    db,
+                    self.into(),
+                )
+                .is_some())
+        {
+            return Ok(trait_inst);
+        }
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
@@ -4994,8 +5004,11 @@ impl<'db> ImplTrait<'db> {
             return false;
         }
 
-        Self::marker_impls(db, marker)
-            .all(|impl_| Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot))
+        Self::marker_impls(db, marker).all(|impl_| {
+            (impl_.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
+                && impl_.ty(db).has_pending(db))
+                || Self::impl_trait_targets_local_nominal_root(db, impl_, impl_trait_ingot)
+        })
     }
 
     /// Impls of `marker` in its own ingot. The raw trait index narrows the
@@ -5160,6 +5173,19 @@ impl<'db> ImplTrait<'db> {
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
         let trait_def = trait_inst.def(db);
+        if self.is_pending_derive(db) {
+            let pending = TyId::invalid(
+                db,
+                InvalidCause::PendingDependency(
+                    crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                    None,
+                ),
+            );
+            return trait_def
+                .assoc_types(db)
+                .filter_map(|assoc| assoc.name(db).map(|name| (name, pending)))
+                .collect();
+        }
         let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
             Some(expected) => TyId::invalid(
                 db,
