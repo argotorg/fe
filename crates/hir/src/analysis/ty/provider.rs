@@ -1,4 +1,8 @@
-use common::{compilation::Target, ingot::IngotKind};
+use common::{
+    compilation::Target,
+    ingot::{Ingot, IngotKind},
+    stdlib::{BuiltinLibrary, is_authorized_builtin_library},
+};
 use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 
@@ -200,6 +204,31 @@ pub const TARGET_GATED_PRIM_SPECS: &[TargetGatedPrimSpec] = &[TargetGatedPrimSpe
     capability: U64_ROOT_CAPABILITY_SPEC,
 }];
 
+/// Resolves the authorized built-in `core` or `std` ingot bound in `scope`
+/// through its canonical dependency alias (`"core"` or `"std"`), verifying
+/// built-in library authority rather than matching arbitrary dependencies
+/// named `core` or `std` under another alias.
+pub(crate) fn authorized_builtin_ingot_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    library: BuiltinLibrary,
+) -> Option<Ingot<'db>> {
+    let (kind, alias_name) = match library {
+        BuiltinLibrary::Core => (IngotKind::Core, "core"),
+        BuiltinLibrary::Std => (IngotKind::Std, "std"),
+    };
+    let current_ingot = scope.ingot(db);
+    if current_ingot.kind(db) == kind && is_authorized_builtin_library(db, current_ingot, library) {
+        return Some(current_ingot);
+    }
+    current_ingot
+        .resolved_external_ingots(db)
+        .iter()
+        .find(|(alias, _)| alias.data(db) == alias_name)
+        .map(|(_, ext)| *ext)
+        .filter(|&ext| ext.kind(db) == kind && is_authorized_builtin_library(db, ext, library))
+}
+
 /// Returns the canonical root module scope of built-in ingot `kind`, immune to
 /// local `mod core` / `mod std` shadowing in `scope`.
 fn builtin_ingot_root_scope<'db>(
@@ -207,15 +236,12 @@ fn builtin_ingot_root_scope<'db>(
     scope: ScopeId<'db>,
     kind: IngotKind,
 ) -> Option<ScopeId<'db>> {
-    let current_ingot = scope.ingot(db);
-    if current_ingot.kind(db) == kind {
-        return Some(current_ingot.root_mod(db).scope());
-    }
-    current_ingot
-        .resolved_external_ingots(db)
-        .iter()
-        .find(|(_, ext)| ext.kind(db) == kind)
-        .map(|(_, ext)| ext.root_mod(db).scope())
+    let library = match kind {
+        IngotKind::Core => BuiltinLibrary::Core,
+        IngotKind::Std => BuiltinLibrary::Std,
+        _ => return None,
+    };
+    authorized_builtin_ingot_in_scope(db, scope, library).map(|ingot| ingot.root_mod(db).scope())
 }
 
 /// Resolves a registered built-in item directly from its canonical ingot root

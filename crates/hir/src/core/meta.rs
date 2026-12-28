@@ -2922,28 +2922,71 @@ fn hook_failure<'db>(
     ordinary(message)
 }
 
-/// Resolves `core::derive::Derive` directly from the builtin `core` ingot.
-pub fn find_core_derive_trait<'db>(
+fn find_core_trait_in_ingot<'db>(
     db: &'db dyn HirAnalysisDb,
-    _scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    core_ingot: common::ingot::Ingot<'db>,
+    module_name: &str,
+    trait_name: &str,
 ) -> Option<crate::hir_def::Trait<'db>> {
     use crate::hir_def::{IngotView, ItemKind};
-    let core_url = url::Url::parse(common::stdlib::BUILTIN_CORE_BASE_URL).ok()?;
-    let core_ingot = db.workspace().containing_ingot(db, core_url)?;
     let tree = IngotView::prepared(db, core_ingot).module_tree_at(db);
-    for top_mod in tree.all_modules() {
-        if top_mod.name(db).data(db) != "derive" {
+    let root = tree.root_data()?;
+    for top_mod in tree.children(root.top_mod) {
+        if top_mod.name(db).data(db) != module_name {
             continue;
         }
         for item in top_mod.scope_graph(db).items_dfs() {
             if let ItemKind::Trait(t) = item
-                && t.name(db).to_opt().is_some_and(|n| n.data(db) == "Derive")
+                && t.scope().parent(db) == Some(top_mod.scope())
+                && t.name(db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(db) == trait_name)
             {
                 return Some(t);
             }
         }
     }
     None
+}
+
+/// Resolves the authorized `core` ingot visible in `scope`, falling back to
+/// the embedded `builtin-core:/` package when `scope` has no authorized `core`
+/// binding (including when an unauthorized explicit `core` override is
+/// declared). This preserves embedded protocol lookup, intentionally differing
+/// from `Ingot::dependencies` (which injects implicit `core` only when the
+/// `"core"` alias is absent) and from `provider.rs` registered-item lookup
+/// (which has no fallback).
+fn core_ingot_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: crate::hir_def::scope_graph::ScopeId<'db>,
+) -> Option<common::ingot::Ingot<'db>> {
+    use crate::analysis::ty::provider::authorized_builtin_ingot_in_scope;
+    use common::stdlib::{BUILTIN_CORE_BASE_URL, BuiltinLibrary};
+
+    if let Some(core_ingot) = authorized_builtin_ingot_in_scope(db, scope, BuiltinLibrary::Core) {
+        return Some(core_ingot);
+    }
+    let core_url = url::Url::parse(BUILTIN_CORE_BASE_URL).ok()?;
+    db.workspace().containing_ingot(db, core_url)
+}
+
+fn find_core_trait_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    module_name: &str,
+    trait_name: &str,
+) -> Option<crate::hir_def::Trait<'db>> {
+    let core_ingot = core_ingot_in_scope(db, scope)?;
+    find_core_trait_in_ingot(db, core_ingot, module_name, trait_name)
+}
+
+/// Resolves `core::derive::Derive` from the authorized `core` ingot bound in
+/// `scope` (matching the workspace's authorized source `core` or embedded `core`).
+pub fn find_core_derive_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: crate::hir_def::scope_graph::ScopeId<'db>,
+) -> Option<crate::hir_def::Trait<'db>> {
+    find_core_trait_in_scope(db, scope, "derive", "Derive")
 }
 
 fn impl_trait_ast_node<'db>(
@@ -3312,25 +3355,9 @@ pub fn resolve_derive_provider<'db>(
 pub fn find_core_generate_trait<'db>(
     db: &'db dyn HirAnalysisDb,
 ) -> Option<crate::hir_def::Trait<'db>> {
-    use crate::hir_def::{IngotView, ItemKind};
     let core_url = url::Url::parse(common::stdlib::BUILTIN_CORE_BASE_URL).ok()?;
     let core_ingot = db.workspace().containing_ingot(db, core_url)?;
-    let tree = IngotView::prepared(db, core_ingot).module_tree_at(db);
-    for top_mod in tree.all_modules() {
-        if top_mod.name(db).data(db) != "meta" {
-            continue;
-        }
-        for item in top_mod.scope_graph(db).items_dfs() {
-            if let ItemKind::Trait(t) = item
-                && t.name(db)
-                    .to_opt()
-                    .is_some_and(|n| n.data(db) == "Generate")
-            {
-                return Some(t);
-            }
-        }
-    }
-    None
+    find_core_trait_in_ingot(db, core_ingot, "meta", "Generate")
 }
 
 /// Resolves the `core::meta::Generate` provider for an authored
@@ -3359,7 +3386,8 @@ pub fn resolve_module_provider<'db>(
     if provider_ty.has_invalid(db) {
         return Err("could not resolve module generator provider type".into());
     }
-    let Some(generate_trait) = find_core_generate_trait(db) else {
+    let Some(generate_trait) = find_core_trait_in_scope(db, parent_scope, "meta", "Generate")
+    else {
         return Err("`core::meta::Generate` trait not found".into());
     };
     let goal = TraitInstId::new(
