@@ -86,6 +86,7 @@ pub enum TyLowerDiag<'db> {
     ModeArgNotShape(DynLazySpan<'db>),
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall(DynLazySpan<'db>),
+    NamedKindInType(DynLazySpan<'db>),
     KindArgOutsideType(DynLazySpan<'db>),
     /// An associated type binding as a generic argument of anything but a
     /// trait.
@@ -263,6 +264,11 @@ pub enum TyLowerDiag<'db> {
     },
 
     KindBoundNotAllowed(DynLazySpan<'db>),
+    KindParam {
+        span: DynLazySpan<'db>,
+        name: IdentId<'db>,
+        issue: KindParamIssue,
+    },
 
     GenericParamAlreadyDefinedInParent {
         span: LazyGenericParamSpan<'db>,
@@ -447,6 +453,16 @@ pub enum RevealedBy {
     Evaluation,
 }
 
+/// A kind name at its declaration or at a use in a bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum KindParamIssue {
+    Unbound,
+    Unused,
+    Reserved,
+    Duplicate,
+    ConflictsWithParam,
+}
+
 /// Why the caller outside Fe cannot call an `#[unsafe(export)]` function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum ExportIssue {
@@ -481,6 +497,7 @@ impl TyLowerDiag<'_> {
             Self::ModeArgNotShape(_) => 83,
             Self::InferArgOutsideCall(_) => 94,
             Self::KindArgOutsideType(_) => 100,
+            Self::NamedKindInType(_) => 103,
             Self::AssocBindingNotOnTrait(_) => 89,
             Self::ShapeWithoutMode(_) => 84,
             Self::ProductReceiver(_) => 74,
@@ -512,7 +529,7 @@ impl TyLowerDiag<'_> {
             Self::UnboundTypeAliasParam { .. } => 3,
             Self::TypeAliasCycle { .. } => 4,
             Self::InconsistentKindBound { .. } => 5,
-            Self::KindBoundNotAllowed(_) => 6,
+            Self::KindBoundNotAllowed(_) | Self::KindParam { .. } => 6,
             Self::GenericParamAlreadyDefinedInParent { .. } => 7,
             Self::DuplicateArgName { .. } => 8,
             Self::InvalidConstParamTy { .. } => 9,

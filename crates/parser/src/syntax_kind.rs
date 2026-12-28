@@ -566,6 +566,8 @@ pub enum SyntaxKind {
     ConstGenericParam,
     /// `shape A`
     ShapeGenericParam,
+    /// `kind K`
+    KindGenericParam,
     /// `<T: Trait, U, const N: usize>`
     GenericParamList,
 
@@ -912,6 +914,7 @@ impl SyntaxKind {
             SyntaxKind::TypeGenericParam => "generic type parameter",
             SyntaxKind::ConstGenericParam => "constant generic parameter",
             SyntaxKind::ShapeGenericParam => "shape generic parameter",
+            SyntaxKind::KindGenericParam => "kind generic parameter",
             SyntaxKind::GenericParamList => "generic parameter list",
             SyntaxKind::FuncSignature => "function signature",
             SyntaxKind::FuncParamList => "function parameter list",

@@ -34,7 +34,10 @@ pub(crate) type UnificationTable<'db> = UnificationTableBase<'db, InPlace<Infere
 pub(crate) type PersistentUnificationTable<'db> =
     UnificationTableBase<'db, ena::unify::Persistent<InferenceKey<'db>>>;
 
-pub type Snapshot<U> = ena::unify::Snapshot<U>;
+pub struct Snapshot<U: ena::unify::UnificationStore> {
+    raw: ena::unify::Snapshot<U>,
+    kind: (usize, usize),
+}
 pub type UnificationResult = Result<(), UnificationError>;
 
 /// Walk the two application trees in argument order. Resolve each pair
@@ -110,6 +113,7 @@ where
 {
     pub db: &'db dyn HirAnalysisDb,
     table: ena::unify::UnificationTable<U>,
+    kind_unifier: super::ty_def::KindUnifier<'db>,
 }
 
 impl<'db, U> UnificationTableBase<'db, U>
@@ -120,6 +124,7 @@ where
         Self {
             db,
             table: ena::unify::UnificationTable::new(),
+            kind_unifier: super::ty_def::KindUnifier::default(),
         }
     }
 
@@ -133,15 +138,19 @@ where
     }
 
     pub fn rollback_to(&mut self, snapshot: Snapshot<U>) {
-        self.table.rollback_to(snapshot);
+        self.table.rollback_to(snapshot.raw);
+        self.kind_unifier.rollback_to(snapshot.kind);
     }
 
     pub fn snapshot(&mut self) -> Snapshot<U> {
-        self.table.snapshot()
+        Snapshot {
+            raw: self.table.snapshot(),
+            kind: self.kind_unifier.snapshot(),
+        }
     }
 
     pub fn commit(&mut self, snapshot: Snapshot<U>) {
-        self.table.commit(snapshot);
+        self.table.commit(snapshot.raw);
     }
 
     pub fn unify<T>(&mut self, lhs: T, rhs: T) -> UnificationResult
@@ -151,7 +160,7 @@ where
         let snapshot = self.snapshot();
         match lhs.unify(self, rhs) {
             Ok(()) => {
-                self.table.commit(snapshot);
+                self.commit(snapshot);
                 Ok(())
             }
             Err(err) => {
@@ -159,6 +168,29 @@ where
                 Err(err)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolved_kind(&self, kind: &Kind<'db>) -> Kind<'db> {
+        self.kind_unifier.resolve(kind)
+    }
+
+    pub(super) fn kind_unifier(&mut self) -> &mut super::ty_def::KindUnifier<'db> {
+        &mut self.kind_unifier
+    }
+
+    pub(super) fn fresh_kind_var(&mut self) -> Kind<'db> {
+        self.kind_unifier.fresh_var()
+    }
+
+    pub(super) fn unify_kind(&mut self, lhs: &Kind<'db>, rhs: &Kind<'db>) -> UnificationResult {
+        self.kind_unifier.unify(lhs, rhs).map_err(|err| match err {
+            super::ty_def::KindUnifyError::Pending(_) => UnificationError::PendingDependency,
+            super::ty_def::KindUnifyError::Invalid(_) | super::ty_def::KindUnifyError::Mismatch => {
+                UnificationError::TypeMismatch
+            }
+            super::ty_def::KindUnifyError::Cycle => UnificationError::OccursCheckFailed,
+        })
     }
 
     /// Compare types in a speculative table. A pending component
@@ -194,15 +226,22 @@ where
     /// refer to `unify`[Self::unify] if you need to roll back the table
     /// automatically when unification fails.
     fn unify_ty(&mut self, ty1: TyId<'db>, ty2: TyId<'db>) -> UnificationResult {
-        let ty1 = ty1.fold_with(self.db, self);
-        let ty2 = ty2.fold_with(self.db, self);
+        // Keep kind equations in the table. Expanding both operands here
+        // copies shared subgraphs into each successive variable binding.
+        let db = self.db;
+        let mut resolver = TyVarResolver {
+            table: self,
+            applications: FxHashMap::default(),
+            var_stack: vec![],
+            resolve_kinds: false,
+        };
+        let ty1 = ty1.fold_with(db, &mut resolver);
+        let ty2 = ty2.fold_with(db, &mut resolver);
 
         if ty1.has_pending(self.db) || ty2.has_pending(self.db) {
             return Err(UnificationError::PendingDependency);
         }
-        if !ty1.kind(self.db).does_match(ty2.kind(self.db)) {
-            return Err(UnificationError::TypeMismatch);
-        }
+        self.unify_kind(ty1.kind(self.db), ty2.kind(self.db))?;
 
         match (ty1.data(self.db), ty2.data(self.db)) {
             (TyData::TyVar(_), TyData::TyVar(_)) => self.unify_var_var(ty1, ty2),
@@ -650,6 +689,7 @@ where
             &mut FreshVarFolder {
                 table: self,
                 freshened: FxHashMap::default(),
+                kind_params: FxHashMap::default(),
             },
         )
     }
@@ -661,7 +701,10 @@ where
             return ty;
         }
 
-        while ty.kind(self.db) != kind
+        // Recovery kinds accept written arguments but supply no arity for
+        // inference. Only a known arrow justifies adding a fresh argument.
+        while !ty.is_star_kind(self.db)
+            && ty.kind(self.db) != kind
             && let Some(prop) = ty.applicable_ty(self.db)
         {
             let arg = self.new_var_for(prop);
@@ -671,17 +714,8 @@ where
         ty
     }
 
-    pub fn instantiate_to_term(&mut self, mut ty: TyId<'db>) -> TyId<'db> {
-        if ty.has_invalid(self.db) {
-            return ty;
-        };
-
-        while let Some(prop) = ty.applicable_ty(self.db) {
-            let arg = self.new_var_for(prop);
-            ty = TyId::app(self.db, ty, arg);
-        }
-
-        ty
+    pub fn instantiate_to_term(&mut self, ty: TyId<'db>) -> TyId<'db> {
+        self.instantiate_to_kind(ty, &Kind::Star)
     }
 
     /// Records that a value of type `!` coerced to `var`. That doesn't fix it,
@@ -930,7 +964,9 @@ impl UnifyValue for InferenceValue<'_> {
     fn unify_values(v1: &Self, v2: &Self) -> Result<Self, Self::Error> {
         match (v1, v2) {
             (InferenceValue::Unbound(k1, sort1), InferenceValue::Unbound(k2, sort2)) => {
-                assert!(k1.does_match(k2));
+                debug_assert!(
+                    k1.does_match(k2) || k1.contains_kind_var() || k2.contains_kind_var()
+                );
                 // Two string literals merge to one that holds both: the longer
                 // length, and a `DynString` fallback if either has it. A literal
                 // can be a `DynString` by default with a short length (one that
@@ -1073,6 +1109,7 @@ where
             table: self,
             applications: FxHashMap::default(),
             var_stack: vec![],
+            resolve_kinds: true,
         };
 
         ty.fold_with(db, &mut resolver)
@@ -1087,6 +1124,7 @@ where
     // One read of the table. A binding or rollback starts a new fold.
     applications: FxHashMap<TyId<'db>, TyId<'db>>,
     var_stack: Vec<InferenceKey<'db>>,
+    resolve_kinds: bool,
 }
 
 impl<'db, U> TyFolder<'db> for TyVarResolver<'_, 'db, U>
@@ -1118,7 +1156,18 @@ where
                 }
                 match self.table.probe_impl(var.key) {
                     Either::Left(ty) => (ty, var.key),
-                    Either::Right(var) => return TyId::ty_var(db, var.sort, var.kind, var.key),
+                    Either::Right(var) => {
+                        return TyId::ty_var(
+                            db,
+                            var.sort,
+                            if self.resolve_kinds {
+                                self.table.kind_unifier.resolve(&var.kind)
+                            } else {
+                                var.kind
+                            },
+                            var.key,
+                        );
+                    }
                 }
             }
 
@@ -1168,6 +1217,24 @@ where
     // Share folded subtrees as well as variables. Different owners may
     // reuse a parameter index, so the whole type is the key.
     freshened: FxHashMap<TyId<'db>, TyId<'db>>,
+    // Fresh kind variables for any `Kind::Param` encountered in folded params.
+    kind_params: FxHashMap<super::ty_def::KindParam<'db>, Kind<'db>>,
+}
+
+impl<'db, U> FreshVarFolder<'_, 'db, U>
+where
+    U: UnificationStore<'db>,
+{
+    fn freshen_kind(&mut self, kind: &Kind<'db>) -> Kind<'db> {
+        kind.map_nodes(|k| k, &mut |kind| match kind {
+            Kind::Param(kp) => self
+                .kind_params
+                .entry(**kp)
+                .or_insert_with(|| self.table.kind_unifier.fresh_var())
+                .clone(),
+            other => other.clone(),
+        })
+    }
 }
 
 impl<'db, U> TyFolder<'db> for FreshVarFolder<'_, 'db, U>
@@ -1189,6 +1256,13 @@ where
         };
         let fresh = if !is_param {
             ty.super_fold_with(db, self)
+        } else if let TyData::TyParam(param) = ty.data(db) {
+            let freshened_kind = self.freshen_kind(&param.kind);
+            if freshened_kind != param.kind {
+                self.table.new_var(TyVarSort::General, &freshened_kind)
+            } else {
+                self.table.new_var_from_param(ty)
+            }
         } else {
             self.table.new_var_from_param(ty)
         };

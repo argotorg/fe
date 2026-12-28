@@ -1,6 +1,6 @@
 use crate::core::hir_def::{
-    GenericParam, GenericParamOwner, GenericParamView, IdentId, ItemKind, PathId, Trait,
-    TraitRefId, TypeBound, WhereClauseOwner, scope_graph::ScopeId, types::TypeId as HirTypeId,
+    GenericParam, GenericParamOwner, IdentId, ItemKind, PathId, Trait, TraitRefId, TypeBound,
+    WhereClauseOwner, scope_graph::ScopeId, types::TypeId as HirTypeId,
 };
 use crate::hir_def::CallableDef;
 use crate::hir_def::ModeMarker;
@@ -277,7 +277,7 @@ fn collect_func_def_constraints_cycle_initial<'db>(
 pub(crate) enum PredicateSource<'db> {
     GenericParamBound {
         owner: GenericParamOwner<'db>,
-        param_idx: usize,
+        ast_idx: usize,
         bound_idx: usize,
     },
     WherePredicateBound {
@@ -384,12 +384,11 @@ fn collect_decl_constraint_pairs_impl<'db>(
 
     // Generic parameter bounds
     let param_set = collect_generic_params(db, owner);
-    let params = owner.params(db);
-    for (idx, GenericParamView { param, .. }) in params.enumerate() {
-        let GenericParam::Type(hir_param) = param else {
+    for view in owner.params(db) {
+        let GenericParam::Type(hir_param) = view.param else {
             continue;
         };
-        let Some(ty) = param_set.param_by_original_idx(db, idx) else {
+        let Some(ty) = param_set.param_by_original_idx(db, view.idx) else {
             continue;
         };
         for (bound_idx, bound) in hir_param.bounds.iter().enumerate() {
@@ -401,7 +400,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
                     scope: owner_scope,
                     source: PredicateSource::GenericParamBound {
                         owner,
-                        param_idx: idx,
+                        ast_idx: view.ast_idx,
                         bound_idx,
                     },
                 });

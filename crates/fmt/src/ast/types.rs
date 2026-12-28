@@ -566,6 +566,13 @@ impl ToDoc for ast::GenericParam {
                 );
                 alloc.text("shape ").append(name)
             }
+            GenericParamKind::Kind(kind_param) => token_doc(
+                ctx,
+                kind_param.syntax(),
+                ctx.config.indent_width as isize,
+                |node| ast::QuoteHole::cast(node).map(|hole| TokenPiece::new(hole.to_doc(ctx))),
+                |token| Some(TokenPiece::new(ctx.alloc.text(ctx.token(&token))).space_after()),
+            ),
         }
     }
 }
@@ -869,8 +876,8 @@ impl ToDoc for ast::TypeBound {
                 None => trait_bound.to_doc(ctx),
             }
         } else if let Some(kind_bound) = self.kind_bound() {
-            match constraint_kind_text(self.syntax()) {
-                // A kind that names `Constraint` keeps its parentheses, which
+            match named_kind_text(self.syntax()) {
+                // A named kind keeps its parentheses, which
                 // are part of it: `G: (Constraint)` is not `G: Constraint`.
                 Some(text) => alloc.text(text),
                 // Any other kind is formatted as it has always been.
@@ -882,13 +889,11 @@ impl ToDoc for ast::TypeBound {
     }
 }
 
-/// The kind bound `bound` written as one canonical text, when it names
-/// `Constraint`: no space inside parentheses and one on each side of an arrow.
-/// `None` when it names no `Constraint`, or holds a token other than those of a
-/// kind (a comment in a kind bound does not parse).
-fn constraint_kind_text(bound: &parser::SyntaxNode) -> Option<String> {
+/// Read the whole bound so the parentheses distinguishing a kind name
+/// from a trait bound survive formatting.
+fn named_kind_text(bound: &parser::SyntaxNode) -> Option<String> {
     let mut text = String::new();
-    let mut names_constraint = false;
+    let mut has_name = false;
     for element in bound.descendants_with_tokens() {
         let NodeOrToken::Token(token) = element else {
             continue;
@@ -899,14 +904,14 @@ fn constraint_kind_text(bound: &parser::SyntaxNode) -> Option<String> {
             SyntaxKind::RParen => text.push(')'),
             SyntaxKind::Arrow => text.push_str(" -> "),
             SyntaxKind::Ident => {
-                names_constraint |= token.text() == "Constraint";
+                has_name = true;
                 text.push_str(token.text());
             }
             SyntaxKind::WhiteSpace | SyntaxKind::Newline => {}
             _ => return None,
         }
     }
-    names_constraint.then_some(text)
+    has_name.then_some(text)
 }
 
 impl ToDoc for ast::TraitRef {

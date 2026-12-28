@@ -80,8 +80,8 @@ const MAX_HEADER_SUBGOAL_CHECKS: usize = 16;
 
 type Key<'db> = Canonical<SolverGoal<'db>>;
 type TraitQuery<'db> = Canonical<TraitSolverQuery<'db>>;
-type GoalSolution<'db> = Solution<TraitGoalSolution<'db>>;
-type UnsatSubgoal<'db> = Solution<TraitInstId<'db>>;
+type GoalSolution<'db> = Solution<'db, TraitGoalSolution<'db>>;
+type UnsatSubgoal<'db> = Solution<'db, TraitInstId<'db>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) enum TraitAnswer<'db> {
@@ -142,8 +142,8 @@ pub(crate) enum SolverAnswer<'db> {
     /// decide whether this branch matters.
     Blocked(BlockedProof),
     Trait(TraitAnswer<'db>),
-    NormalizesTo(Solution<NormalizeAnswer<'db>>),
-    NormalizeEither(Solution<EitherNormalizeAnswer<'db>>),
+    NormalizesTo(Solution<'db, NormalizeAnswer<'db>>),
+    NormalizeEither(Solution<'db, EitherNormalizeAnswer<'db>>),
 }
 
 /// The predicate's trait and arguments, without its associated equalities
@@ -237,6 +237,15 @@ fn pending_header_may_match<'db>(
         if let (TyData::ConstTy(c), _) | (_, TyData::ConstTy(c)) = (lhs.data(db), rhs.data(db))
             && !matches!(c.data(db), ConstTyData::Value(_) | ConstTyData::TyVar(..))
         {
+            continue;
+        }
+        // Pending const domains cannot change nominal identity.
+        if let (TyData::TyBase(TyBase::Adt(a)), TyData::TyBase(TyBase::Adt(b))) =
+            (lhs.data(db), rhs.data(db))
+        {
+            if a != b {
+                return false;
+            }
             continue;
         }
         if lhs.has_invalid(db)
@@ -1128,9 +1137,9 @@ pub(crate) enum TargetSolutionStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
-pub(crate) enum TargetSolutionMatch {
+pub(crate) enum TargetSolutionMatch<'db> {
     Equal,
-    NotEqual,
+    NotEqual(Option<super::super::canonical::KindRefinements<'db>>),
 }
 
 #[derive(Clone, Copy)]
@@ -1176,7 +1185,7 @@ struct DeferredHeader<'db> {
 struct CandidateStateKey<'db> {
     parent: Key<'db>,
     finished: bool,
-    state: Solution<CandidateStatePayload<'db>>,
+    state: Solution<'db, CandidateStatePayload<'db>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -1545,7 +1554,7 @@ enum Branch<'db> {
         assoc_ty: TyId<'db>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
-        header_answer: Option<Solution<NormalizeAnswer<'db>>>,
+        header_answer: Option<Solution<'db, NormalizeAnswer<'db>>>,
         force_binds_query_var: bool,
         premises: ImplPremises<'db>,
         assumptions: PredicateListId<'db>,
@@ -1588,7 +1597,7 @@ enum PreparedQuery<'db> {
 struct TargetAnswer<'db> {
     root: Key<'db>,
     inst: Canonical<TraitInstId<'db>>,
-    relation: TargetSolutionMatch,
+    relation: TargetSolutionMatch<'db>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2410,7 +2419,9 @@ impl<'db> TraitResolutionContext<'db> {
             let equal = Canonical::new(self.db, answer.value.inst) == target.inst;
             match target.relation {
                 TargetSolutionMatch::Equal => equal,
-                TargetSolutionMatch::NotEqual => !equal,
+                TargetSolutionMatch::NotEqual(refinements) => {
+                    !equal || answer.refinements != refinements
+                }
             }
         }) {
             Transition::Stop(StopReason::TargetFound)
@@ -2687,6 +2698,7 @@ impl<'db> TraitResolutionContext<'db> {
                     Ok(Some(pair)) => pair,
                     Ok(None) => {
                         return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            refinements: None,
                             value: NormalizeAnswer::BindsQueryVar,
                         }));
                     }
@@ -2718,6 +2730,7 @@ impl<'db> TraitResolutionContext<'db> {
                 return Transition::Answer(SolverAnswer::NormalizesTo(sol));
             }
             return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                refinements: None,
                 value: NormalizeAnswer::BindsQueryVar,
             }));
         }
@@ -3182,6 +3195,7 @@ impl<'db> TraitResolutionContext<'db> {
             } => {
                 if saw_undecided || binds_query_var(self.db, &mut table, orig_trait_ref) {
                     return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                        refinements: None,
                         value: NormalizeAnswer::BindsQueryVar,
                     }));
                 }
@@ -3204,6 +3218,7 @@ impl<'db> TraitResolutionContext<'db> {
             } => {
                 if saw_undecided || binds_query_var(self.db, &mut table, orig_trait_ref) {
                     return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                        refinements: None,
                         value: NormalizeAnswer::BindsQueryVar,
                     }));
                 }
@@ -3318,6 +3333,7 @@ impl<'db> TraitResolutionContext<'db> {
                     || binds_query_var(self.db, &mut table, orig_trait_ref)
                 {
                     return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                        refinements: None,
                         value: NormalizeAnswer::BindsQueryVar,
                     }));
                 }
@@ -4478,6 +4494,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 match rebase.extract_solution(&mut table, sol) {
                     NormalizeAnswer::BindsQueryVar => {
                         Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            refinements: None,
                             value: NormalizeAnswer::BindsQueryVar,
                         }))
                     }
@@ -4532,6 +4549,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 match rebase.extract_solution(&mut table, sol) {
                     NormalizeAnswer::BindsQueryVar => {
                         Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            refinements: None,
                             value: NormalizeAnswer::BindsQueryVar,
                         }))
                     }
@@ -4658,6 +4676,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         || binds_query_var(self.db, &mut table, orig_trait_ref)
                     {
                         Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            refinements: None,
                             value: NormalizeAnswer::BindsQueryVar,
                         }))
                     } else {
@@ -4928,7 +4947,7 @@ pub(super) fn solve_normalize<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
+) -> Solution<'db, ProjectionStep<'db>> {
     let mut root_table = PersistentUnificationTable::new(db);
     let root_goal = SolverGoal::NormalizesTo(query.extract_identity(&mut root_table));
     let mut context = TraitResolutionContext::new_normalize(db, origin_ingot, root_goal, query);
@@ -4952,11 +4971,13 @@ pub(super) fn solve_normalize<'db>(
         .has_fixed_inputs(db)
         && matches!(report.answers.as_slice(),
             [SolverAnswer::NormalizesTo(Solution {
+                refinements: None,
                 value: NormalizeAnswer::Resolved { ty, .. }
             })] if !ty.has_invalid(db) && !ty.has_var(db)
         );
     if let Some(reason) = context.pending.and_then(|p| p.required(fixed_projection)) {
         return Solution {
+            refinements: None,
             value: ProjectionStep::Resolved {
                 ty: TyId::invalid(
                     db,
@@ -4975,112 +4996,70 @@ pub(super) fn solve_normalize<'db>(
     );
     let has_var = query.flags(db).contains(TyFlags::HAS_VAR);
 
-    let mut assumption_raw: Vec<(TyId<'db>, Option<ImplTrait<'db>>)> = Vec::new();
-    let mut assumption_seen: FxHashSet<TyId<'db>> = FxHashSet::default();
-    let mut callable_raw: Vec<(TyId<'db>, Option<ImplTrait<'db>>)> = Vec::new();
-    let mut callable_seen: FxHashSet<TyId<'db>> = FxHashSet::default();
-    let mut impl_dedup: FxHashMap<TyId<'db>, usize> = FxHashMap::default();
-    let mut impl_raw: Vec<(TyId<'db>, Option<ImplTrait<'db>>)> = Vec::new();
+    let mut assumptions = Vec::new();
+    let mut callables = Vec::new();
+    let mut impls = Vec::new();
     let mut saw_binds_query_var = false;
 
     for ans in report.answers {
         let SolverAnswer::NormalizesTo(sol) = ans else {
             unreachable!("NormalizesTo query only produces NormalizesTo answers");
         };
+        // A standalone projection has no caller table in which to commit
+        // narrowing. Nested solver queries can still replay their equations.
+        if sol.refinements.is_some() {
+            saw_binds_query_var = true;
+            continue;
+        }
         match sol.value {
-            NormalizeAnswer::BindsQueryVar => {
-                saw_binds_query_var = true;
+            NormalizeAnswer::BindsQueryVar => saw_binds_query_var = true,
+            NormalizeAnswer::Resolved { ty, source } => {
+                let (group, origin) = match source {
+                    NormalizeSource::Assumption => (&mut assumptions, None),
+                    NormalizeSource::Callable => (&mut callables, None),
+                    NormalizeSource::Impl(origin) => (&mut impls, origin),
+                };
+                group.push((ty, origin));
             }
-            NormalizeAnswer::Resolved { ty, source } => match source {
-                NormalizeSource::Assumption => {
-                    if assumption_seen.insert(ty) {
-                        assumption_raw.push((ty, None));
-                    }
-                }
-                NormalizeSource::Callable => {
-                    if callable_seen.insert(ty) {
-                        callable_raw.push((ty, None));
-                    }
-                }
-                NormalizeSource::Impl(origin) => {
-                    if let Some(&idx) = impl_dedup.get(&ty) {
-                        if impl_raw[idx].1.is_none() {
-                            impl_raw[idx].1 = origin;
-                        }
-                    } else {
-                        let idx = impl_raw.len();
-                        impl_dedup.insert(ty, idx);
-                        impl_raw.push((ty, origin));
-                    }
-                }
-            },
         }
     }
 
     let q = query.value();
-    if !assumption_raw.is_empty() {
-        let dedup =
-            dedup_normalized_answers(db, &assumption_raw, q.scope, q.assumptions, q.resolve_impls);
-        return if dedup.len() == 1 {
-            Solution {
-                value: ProjectionStep::Resolved {
-                    ty: dedup[0].0,
-                    origin: None,
-                },
-            }
-        } else {
-            Solution {
-                value: ProjectionStep::Unresolved,
-            }
-        };
+    let unresolved = Solution {
+        refinements: None,
+        value: ProjectionStep::Unresolved,
+    };
+    let project = |raw: Vec<_>| {
+        let dedup = dedup_normalized_answers(db, &raw, q.scope, q.assumptions, q.resolve_impls);
+        match dedup.as_slice() {
+            &[(ty, origin)] => Solution {
+                refinements: None,
+                value: ProjectionStep::Resolved { ty, origin },
+            },
+            _ => unresolved,
+        }
+    };
+    if !assumptions.is_empty() {
+        return project(assumptions);
     }
-
-    if !callable_raw.is_empty() {
-        let dedup =
-            dedup_normalized_answers(db, &callable_raw, q.scope, q.assumptions, q.resolve_impls);
-        return if dedup.len() == 1 {
-            Solution {
-                value: ProjectionStep::Resolved {
-                    ty: dedup[0].0,
-                    origin: None,
-                },
-            }
-        } else {
-            Solution {
-                value: ProjectionStep::Unresolved,
-            }
-        };
+    if !callables.is_empty() {
+        return project(callables);
     }
 
     if saw_binds_query_var {
-        return Solution {
-            value: ProjectionStep::Unresolved,
-        };
+        return unresolved;
     }
-
     if hit_limit {
-        return Solution {
-            value: if impl_raw.is_empty() && !has_var {
-                ProjectionStep::Limit
-            } else {
-                ProjectionStep::Unresolved
-            },
+        return if impls.is_empty() && !has_var {
+            Solution {
+                refinements: None,
+                value: ProjectionStep::Limit,
+            }
+        } else {
+            unresolved
         };
     }
-
-    let dedup = dedup_normalized_answers(db, &impl_raw, q.scope, q.assumptions, q.resolve_impls);
-    if dedup.len() == 1 {
-        Solution {
-            value: ProjectionStep::Resolved {
-                ty: dedup[0].0,
-                origin: dedup[0].1,
-            },
-        }
-    } else {
-        Solution {
-            value: ProjectionStep::Unresolved,
-        }
-    }
+    project(impls)
 }
 
 pub(super) fn has_solution<'db>(
@@ -5088,7 +5067,7 @@ pub(super) fn has_solution<'db>(
     origin_ingot: crate::hir_def::IngotView<'db>,
     query: TraitQuery<'db>,
     target: Canonical<TraitInstId<'db>>,
-    relation: TargetSolutionMatch,
+    relation: TargetSolutionMatch<'db>,
 ) -> TargetSolutionStatus {
     let mut root_table = PersistentUnificationTable::new(db);
     let root_goal = SolverGoal::Trait(query.extract_identity(&mut root_table));

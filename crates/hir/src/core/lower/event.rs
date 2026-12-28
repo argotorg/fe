@@ -61,7 +61,8 @@ pub(super) fn lower_event_struct<'db>(
 
     let vis = super::lower_visibility(&ast);
     let generic_params = GenericParamListId::lower_ast_opt(builder.ctxt(), ast.generic_params());
-    if !generic_params.data(db).is_empty() {
+    let has_generic_params = generic_params.has_declared_params(db);
+    if has_generic_params {
         let range = ast
             .generic_params()
             .map_or_else(|| ast.syntax().text_range(), |g| g.syntax().text_range());
@@ -96,7 +97,7 @@ pub(super) fn lower_event_struct<'db>(
     if !parsed_fields.is_valid {
         return struct_;
     }
-    if !generic_params.data(db).is_empty() {
+    if has_generic_params {
         return struct_;
     }
 

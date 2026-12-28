@@ -61,12 +61,12 @@ impl<'db> MethodCandidate<'db> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct TraitMethodCand<'db> {
-    pub inst: Solution<TraitInstId<'db>>,
+    pub inst: Solution<'db, TraitInstId<'db>>,
     pub method: Func<'db>,
 }
 
 impl<'db> TraitMethodCand<'db> {
-    fn new(inst: Solution<TraitInstId<'db>>, method: Func<'db>) -> Self {
+    fn new(inst: Solution<'db, TraitInstId<'db>>, method: Func<'db>) -> Self {
         Self { inst, method }
     }
 }
@@ -1149,9 +1149,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         candidate: TraitMethodCand<'db>,
         confirmed: TraitMethodCand<'db>,
     ) -> bool {
-        let mut table = UnificationTable::new(self.db);
-        let candidate_inst = self.receiver.extract_solution(&mut table, candidate.inst);
-        let confirmed_inst = self.receiver.extract_solution(&mut table, confirmed.inst);
+        // The caller has ruled out inference variables in the receiver.
+        // Any kind equations in this probe are local to the candidate.
+        // Only the independently confirmed solution will be committed.
+        let candidate_inst = candidate.inst.value;
+        let confirmed_inst = confirmed.inst.value;
         if candidate_inst.def(self.db) != confirmed_inst.def(self.db)
             || candidate.method.name(self.db) != confirmed.method.name(self.db)
         {
@@ -1161,21 +1163,18 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
         let query = CanonicalGoalQuery::new(self.db, candidate_inst, self.assumptions);
         let confirmed = Canonical::new(self.db, confirmed_inst);
-        let mut table = UnificationTable::new(self.db);
         match is_goal_query_satisfiable(self.db, solve_cx, &query) {
             GoalSatisfiability::Satisfied(solution) => {
-                Canonical::new(self.db, query.extract_solution(&mut table, solution).inst)
-                    == confirmed
+                Canonical::new(self.db, solution.value.inst) == confirmed
             }
             GoalSatisfiability::NeedsConfirmation {
                 solutions,
                 completion,
             } => {
                 let reached_answer_cutoff = completion.hit_root_answer_limit();
-                let contains_confirmed = solutions.into_iter().any(|solution| {
-                    Canonical::new(self.db, query.extract_solution(&mut table, solution).inst)
-                        == confirmed
-                });
+                let contains_confirmed = solutions
+                    .into_iter()
+                    .any(|solution| Canonical::new(self.db, solution.value.inst) == confirmed);
                 contains_confirmed
                     || (reached_answer_cutoff
                         && goal_query_has_solution(self.db, solve_cx, &query, confirmed))

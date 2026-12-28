@@ -40,11 +40,26 @@ impl<'db> GenericArgListId<'db> {
 
 impl<'db> GenericParamListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericParamList) -> Self {
-        let params = ast
-            .into_iter()
-            .map(|param| GenericParam::lower_ast(ctxt, param))
-            .collect::<Vec<_>>();
-        Self::new(ctxt.db(), params)
+        let mut params = Vec::new();
+        let mut kind_params = Vec::new();
+        for param in ast {
+            match param.kind() {
+                ast::GenericParamKind::Kind(kind_param) => {
+                    kind_params.push(KindGenericParam {
+                        name: super::item::lower_declared_name(
+                            ctxt,
+                            kind_param.name(),
+                            kind_param.name_hole(),
+                        ),
+                        ordinary_before: params.len(),
+                    });
+                }
+                _ => {
+                    params.push(GenericParam::lower_ast(ctxt, param));
+                }
+            }
+        }
+        Self::new(ctxt.db(), params, kind_params)
     }
 
     pub(super) fn lower_ast_opt(
@@ -52,7 +67,7 @@ impl<'db> GenericParamListId<'db> {
         ast: Option<ast::GenericParamList>,
     ) -> Self {
         ast.map(|ast| Self::lower_ast(ctxt, ast))
-            .unwrap_or_else(|| Self::new(ctxt.db(), Vec::new()))
+            .unwrap_or_else(|| Self::new(ctxt.db(), Vec::new(), Vec::new()))
     }
 }
 
@@ -321,6 +336,7 @@ impl<'db> GenericParam<'db> {
                 default_ty: None,
             }
             .into(),
+            ast::GenericParamKind::Kind(_) => unreachable!("kind params are lowered separately"),
         }
     }
 }
@@ -481,10 +497,11 @@ impl KindBound {
 
             Partial::Present(KindBound::Abs(lhs, rhs))
         } else if let Some(mono) = ast.mono() {
-            Partial::Present(if mono.is_constraint() {
-                KindBound::Constraint
-            } else {
-                KindBound::Mono
+            Partial::Present(match mono.ident() {
+                Some(tok) if tok.text() == "Constraint" => KindBound::Constraint,
+                Some(tok) if tok.text() == "shape" => KindBound::Shape,
+                Some(tok) => KindBound::Param(tok.text().to_string()),
+                None => KindBound::Mono,
             })
         } else {
             Partial::Absent

@@ -26,7 +26,7 @@ use crate::hir_def::CallableDef;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct ProbedMethod<'db> {
     pub def: CallableDef<'db>,
-    bound: Solution<BoundInherentMethod<'db>>,
+    bound: Solution<'db, BoundInherentMethod<'db>>,
     pub(crate) query: MethodProbe<'db>,
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn probe_method_with_pending<'db>(
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
 struct ProbeResult<'db> {
-    methods: Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)>,
+    methods: Vec<(CallableDef<'db>, Solution<'db, BoundInherentMethod<'db>>)>,
     pending_candidates: Vec<CallableDef<'db>>,
 }
 
@@ -251,23 +251,18 @@ impl<'db> MethodBucket<'db> {
     ) -> ProbeResult<'db> {
         let db = table.db;
         let mut result = ProbeResult::default();
-        let ty = saturate_ty_for_method_probe(table, query.receiver);
+        let ty = table.instantiate_to_term(query.receiver);
         for (&cand_key, funcs) in self.methods.iter() {
             let Some(&func) = funcs.get(&name) else {
                 continue;
             };
             let snapshot = table.snapshot();
 
-            let ty = table.instantiate_to_term(ty);
             // Apply fresh vars along the candidate's full binder spine, then
             // express the probe key in terms of those same vars (key params
             // index into the callable's arg list), so a successful match
             // yields the bound candidate, not just its identity.
-            let mut func_ty = TyId::func(db, func);
-            while let Some(prop) = func_ty.applicable_ty(db) {
-                let arg = table.new_var_for(prop);
-                func_ty = TyId::app(db, func_ty, arg);
-            }
+            let func_ty = table.instantiate_to_term(TyId::func(db, func));
             let key_ty = cand_key.instantiate(db, func_ty.generic_args(db));
             let key_ty = table.instantiate_to_term(key_ty);
 
@@ -358,28 +353,6 @@ fn match_probe_key<'db>(
             return Err(UnificationError::TypeMismatch);
         }
     }
-}
-
-fn saturate_ty_for_method_probe<'db>(
-    table: &mut UnificationTable<'db>,
-    mut ty: TyId<'db>,
-) -> TyId<'db> {
-    let db = table.db;
-    while !ty.is_star_kind(db) {
-        let Some(prop) = ty.applicable_ty(db) else {
-            break;
-        };
-
-        // Fresh vars, not invalid placeholders: the padding args can be
-        // unified into the candidate's binder args during the probe, and the
-        // bound candidate is part of the probe's result — a baked invalid
-        // type poisons downstream bound checks (goals containing invalids
-        // are skipped).
-        let arg = table.new_var_for(prop);
-
-        ty = TyId::app(db, ty, arg);
-    }
-    ty
 }
 
 struct MethodCollector<'db> {

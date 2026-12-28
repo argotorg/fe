@@ -134,7 +134,7 @@ impl<'db> CanonicalSolverGoal<'db> {
     pub(crate) fn extract_solution<S, U>(
         &self,
         table: &mut crate::analysis::ty::unify::UnificationTableBase<'db, S>,
-        solution: Solution<U>,
+        solution: Solution<'db, U>,
     ) -> U
     where
         S: crate::analysis::ty::unify::UnificationStore<'db>,
@@ -191,7 +191,7 @@ impl<'db> CanonicalGoalQuery<'db> {
     pub fn extract_solution<S, U>(
         &self,
         table: &mut crate::analysis::ty::unify::UnificationTableBase<'db, S>,
-        solution: Solution<U>,
+        solution: Solution<'db, U>,
     ) -> U
     where
         S: crate::analysis::ty::unify::UnificationStore<'db>,
@@ -203,12 +203,12 @@ impl<'db> CanonicalGoalQuery<'db> {
     pub fn extract_subgoal<S>(
         &self,
         table: &mut crate::analysis::ty::unify::UnificationTableBase<'db, S>,
-        solution: Solution<TraitInstId<'db>>,
+        solution: Solution<'db, TraitInstId<'db>>,
     ) -> TraitInstId<'db>
     where
         S: crate::analysis::ty::unify::UnificationStore<'db>,
     {
-        self.extract_solution(table, solution)
+        self.original.preview_solution(table, solution)
     }
 }
 
@@ -465,9 +465,10 @@ fn normalize_projection_step_query<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
+) -> Solution<'db, ProjectionStep<'db>> {
     if let Some(reason) = super::visitor::pending_reason(db, query.value().trait_ref) {
         return Solution {
+            refinements: None,
             value: ProjectionStep::Resolved {
                 ty: TyId::invalid(
                     db,
@@ -479,6 +480,7 @@ fn normalize_projection_step_query<'db>(
     }
     if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
         return Solution {
+            refinements: None,
             value: ProjectionStep::Unresolved,
         };
     }
@@ -491,8 +493,9 @@ fn normalize_projection_step_cycle_initial<'db>(
     _: salsa::Id,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
+) -> Solution<'db, ProjectionStep<'db>> {
     Solution {
+        refinements: None,
         value: ProjectionStep::Unresolved,
     }
 }
@@ -500,11 +503,11 @@ fn normalize_projection_step_cycle_initial<'db>(
 fn normalize_projection_step_cycle_fn<'db>(
     db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &Solution<ProjectionStep<'db>>,
-    value: Solution<ProjectionStep<'db>>,
+    last: &Solution<'db, ProjectionStep<'db>>,
+    value: Solution<'db, ProjectionStep<'db>>,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<ProjectionStep<'db>> {
+) -> Solution<'db, ProjectionStep<'db>> {
     if matches!(last.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
         return *last;
     }
@@ -513,6 +516,7 @@ fn normalize_projection_step_cycle_fn<'db>(
     }
     if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
         Solution {
+            refinements: None,
             value: ProjectionStep::Unresolved,
         }
     } else {
@@ -544,7 +548,7 @@ pub(crate) fn normalize_projection_step<'db>(
     let sol =
         normalize_projection_step_query(db, solve_cx.origin_view(), canonicalized.canonical());
     let mut table = UnificationTable::new(db);
-    canonicalized.extract_solution(&mut table, sol)
+    canonicalized.preview_solution(&mut table, sol)
 }
 
 #[salsa::tracked(
@@ -557,7 +561,7 @@ fn query_has_solution<'db>(
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<TraitSolverQuery<'db>>,
     target: Canonical<TraitInstId<'db>>,
-    relation: TargetSolutionMatch,
+    relation: TargetSolutionMatch<'db>,
 ) -> TargetSolutionStatus {
     if query.flags(db).contains(TyFlags::HAS_PENDING) {
         return TargetSolutionStatus::Incomplete;
@@ -574,7 +578,7 @@ fn query_has_solution_cycle_initial<'db>(
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
     _target: Canonical<TraitInstId<'db>>,
-    _relation: TargetSolutionMatch,
+    _relation: TargetSolutionMatch<'db>,
 ) -> TargetSolutionStatus {
     TargetSolutionStatus::Incomplete
 }
@@ -588,7 +592,7 @@ fn query_has_solution_cycle_fn<'db>(
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
     _target: Canonical<TraitInstId<'db>>,
-    _relation: TargetSolutionMatch,
+    _relation: TargetSolutionMatch<'db>,
 ) -> TargetSolutionStatus {
     if cycle.iteration() >= 8 && *last != value {
         TargetSolutionStatus::Incomplete
@@ -619,15 +623,18 @@ pub(crate) fn goal_query_has_no_distinct_solution<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
-    target: Canonical<TraitInstId<'db>>,
+    target: (
+        Canonical<TraitInstId<'db>>,
+        Option<super::canonical::KindRefinements<'db>>,
+    ),
 ) -> bool {
     matches!(
         query_has_solution(
             db,
             solve_cx.origin_view(),
             query.canonical(),
-            target,
-            TargetSolutionMatch::NotEqual,
+            target.0,
+            TargetSolutionMatch::NotEqual(target.1),
         ),
         TargetSolutionStatus::NotFound
     )
@@ -1734,12 +1741,12 @@ impl PendingReason {
 pub enum GoalSatisfiability<'db> {
     PendingDependency(PendingReason),
     /// Goal is satisfied with the unique solution.
-    Satisfied(Solution<TraitGoalSolution<'db>>),
+    Satisfied(Solution<'db, TraitGoalSolution<'db>>),
     /// The goal has multiple complete answers or resolution stopped before
     /// satisfiability and uniqueness could be decided.
     NeedsConfirmation {
         /// Complete or partial answers proved before resolution stopped.
-        solutions: IndexSet<Solution<TraitGoalSolution<'db>>>,
+        solutions: IndexSet<Solution<'db, TraitGoalSolution<'db>>>,
         /// Whether the answer set is complete, or why resolution stopped.
         completion: TraitSolveCompletion,
     },
@@ -1749,7 +1756,7 @@ pub enum GoalSatisfiability<'db> {
     /// The goal is not satisfied.
     /// It contains an unsatisfied subgoal if we can know the exact subgoal
     /// that makes the proof step stuck.
-    UnSat(Option<Solution<TraitInstId<'db>>>),
+    UnSat(Option<Solution<'db, TraitInstId<'db>>>),
 }
 
 impl GoalSatisfiability<'_> {

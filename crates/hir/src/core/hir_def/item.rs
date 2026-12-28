@@ -10,7 +10,7 @@ use parser::ast;
 
 use super::{
     AttrListId, Body, CompBinOp, EffectParamListId, FuncParamListId, FuncParamName,
-    GenericParamListId, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, KindBound,
+    GenericParamListId, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint,
     ManualContractRootAttr, Partial, Pat, PatId, TupleTypeId, TypeBound, TypeId, UseAlias,
     WhereClauseId,
     scope_graph::{ScopeGraph, ScopeId},
@@ -247,7 +247,7 @@ impl<'db> GenericParamOwner<'db> {
         ItemKind::from(self).top_mod(db)
     }
 
-    pub(in crate::core) fn params_list(self, db: &'db dyn HirDb) -> GenericParamListId<'db> {
+    pub(crate) fn params_list(self, db: &'db dyn HirDb) -> GenericParamListId<'db> {
         match self {
             GenericParamOwner::Func(func) => func.generic_params(db),
             GenericParamOwner::Struct(struct_) => struct_.generic_params(db),
@@ -283,7 +283,7 @@ impl<'db> GenericParamOwner<'db> {
         }
     }
 
-    pub(in crate::core) fn params_span(self) -> LazyGenericParamListSpan<'db> {
+    pub(crate) fn params_span(self) -> LazyGenericParamListSpan<'db> {
         match self {
             GenericParamOwner::Func(func) => func.span().generic_params(),
             GenericParamOwner::Struct(struct_) => struct_.span().generic_params(),
@@ -884,7 +884,7 @@ impl<'db> Func<'db> {
             || self.is_associated_func(db)
             || self.is_extern(db)
             || self.params(db).next().is_some()
-            || !self.generic_params(db).data(db).is_empty()
+            || self.generic_params(db).has_declared_params(db)
         {
             return Some(ManualContractRootAttr::Error(
                 crate::hir_def::ManualContractRootAttrError::WrongTarget,
@@ -1451,6 +1451,7 @@ impl<'db> Trait<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct AssocTyDecl<'db> {
+    pub(crate) shape_declaration: bool,
     pub attributes: AttrListId<'db>,
     pub name: Partial<IdentId<'db>>,
     pub bounds: Vec<TypeBound<'db>>,
@@ -1461,9 +1462,7 @@ impl AssocTyDecl<'_> {
     /// Whether the item is an associated shape, `shape Step`: an associated
     /// type of the `shape` kind.
     pub fn is_shape(&self) -> bool {
-        self.bounds
-            .iter()
-            .any(|bound| matches!(bound, TypeBound::Kind(Partial::Present(KindBound::Shape))))
+        self.shape_declaration
     }
 }
 

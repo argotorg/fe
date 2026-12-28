@@ -93,6 +93,23 @@ fn byte_literal_printing_roundtrips_every_byte() {
     assert_eq!(LitKind::Byte(b'\'').pretty_print(&db), r"b'\''");
     assert_eq!(LitKind::Byte(0).pretty_print(&db), r"b'\x00'");
 }
+
+#[test]
+fn kind_binders_keep_their_source_positions() {
+    // Preserve even a misplaced binder so the printed header shows the error.
+    let source = "trait Leading<kind K, kind L, A, B> {}
+trait Mixed<A, kind K, B, kind L> {}
+";
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("kind_positions.fe".into(), source);
+    let printed = map_file_to_mod(&db, file).pretty_print(&db);
+    assert!(
+        printed.contains("Leading<kind K, kind L, A, B>"),
+        "{printed}"
+    );
+    assert!(printed.contains("Mixed<A, kind K, B, kind L>"), "{printed}");
+}
+
 #[test]
 fn standalone_constraint_kind_roundtrips() {
     let source = "trait Constraint {}

@@ -47,6 +47,12 @@ module.exports = grammar({
     // which the compiler's parser does not read as a record initializer. A record
     // expression allows only `}` after it, so the `{` is an error there.
     $._record_brace_misplaced,
+    $._kind_generic_start,
+    $._kind_name,
+    $._kind_arrow_name,
+    $._kind_open,
+    $._kind_close,
+    $._kind_star,
   ],
 
   word: $ => $.identifier,
@@ -65,7 +71,6 @@ module.exports = grammar({
     [$._type, $._expression, $._quoted_name, $._pattern],
     [$.path_type, $._expression, $._pattern_path],
     [$.path_type, $._expression, $._pattern_path, $._path],
-    [$._kind_expression, $._quoted_name],
     [$.path_type, $._condition_operand, $._path],
     [$._expression, $._pattern_path],
     [$._expression, $._pattern_path, $._path],
@@ -129,8 +134,6 @@ module.exports = grammar({
     // `Fn(..)` callable shape vs a path in a where-clause bound
     [$.fn_shape, $.path_segment],
     [$.fn_shape, $._path, $.path_segment],
-    // Parenthesized Constraint can begin a kind or a type path.
-    [$._kind_expression, $.path_segment],
     // `Step<ref> = ..` vs a generic type argument `Step<T>`, until the `=`
     [$.assoc_type_generic_arg, $._path, $.path_segment],
     // recv arm pattern
@@ -291,7 +294,7 @@ module.exports = grammar({
       // e.g., `from sender: address`, `_ val: u256`, `var _ p: own Packed`
       seq(
         optional(choice('mut', 'var', 'ref', 'own')),
-        field('label', choice($.identifier, '_')),
+        field('label', choice($._contextual_identifier, '_')),
         field('name', choice($._quoted_name, '_')),
         ':',
         field('type', $._type),
@@ -683,8 +686,24 @@ module.exports = grammar({
 
     generic_param_list: $ => seq(
       $._generic_open,
-      sepTrailing(choice($.type_generic_param, $.const_generic_param, $.shape_generic_param), ','),
+      sepTrailing(
+        choice(
+          $.type_generic_param,
+          $.const_generic_param,
+          $.shape_generic_param,
+          $.kind_generic_param,
+        ),
+        ',',
+      ),
       '>',
+    ),
+
+    // `kind K`: an inferred kind variable on a trait or trait impl.
+    // Matched as a contextual identifier followed by a binder name so `kind`
+    // remains an ordinary identifier everywhere else in the grammar.
+    kind_generic_param: $ => seq(
+      field('keyword', 'kind'),
+      field('name', choice(alias($._kind_name, $.identifier), $.quote_splice)),
     ),
 
     // `shape A`: a callable's parameter list
@@ -722,15 +741,19 @@ module.exports = grammar({
     ),
 
     kind_bound: $ => prec.right(choice(
-      seq('*', optional(seq('->', $._kind_expression))),
-      seq('(', $._kind_expression, ')', optional(seq('->', $._kind_expression))),
-      seq('Constraint', '->', $._kind_expression),
+      seq(alias($._kind_star, '*'), optional($._kind_arrow)),
+      seq(
+        alias($._kind_open, '('),
+        $._kind_expression,
+        alias($._kind_close, ')'),
+        optional($._kind_arrow),
+      ),
+      seq(alias($._kind_arrow_name, $.identifier), $._kind_arrow),
     )),
 
-    _kind_expression: $ => choice(
-      $.kind_bound,
-      'Constraint',
-    ),
+    _kind_arrow: $ => seq('->', $._kind_expression),
+
+    _kind_expression: $ => choice($.kind_bound, alias($._kind_name, $.identifier)),
 
     // Uses external scanner token _generic_open instead of '<' to avoid
     // precedence conflict with binary_expression's '<' operator.
@@ -744,7 +767,9 @@ module.exports = grammar({
       '>',
     ),
 
-    kind_generic_arg: $ => $.kind_bound,
+    // A generic argument can start with a structural kind or an arrow from
+    // a built-in kind. The rest follows the bound grammar.
+    kind_generic_arg: $ => seq($._kind_generic_start, $.kind_bound),
 
     _generic_arg: $ => choice(
       $.kind_generic_arg,
@@ -1177,7 +1202,7 @@ module.exports = grammar({
         ':',
         field('value', $._expression),
       ),
-      field('value', choice($.identifier, $.quote_splice)),
+      field('value', choice($._contextual_identifier, $.quote_splice)),
     ),
 
     // A list splice makes the parentheses a tuple, as in the compiler's parser:
@@ -1686,7 +1711,7 @@ module.exports = grammar({
     // `x`, `x: own`, `x: own u256`, `x: u256`, `(a, b)`.
     closure_parameter: $ => seq(
       choice(
-        seq(optional('mut'), field('name', choice($.identifier, '_'))),
+        seq(optional('mut'), field('name', choice($._contextual_identifier, '_'))),
         field('pattern', $._parameter_pattern),
       ),
       optional(seq(':', field('type', choice($._type, $.closure_mode)))),
@@ -1965,7 +1990,7 @@ module.exports = grammar({
     // They serve as ordinary identifiers in other name positions.
     _contextual_identifier: $ => choice(
       $.identifier,
-      alias(choice('Constraint', 'Fn', 'FnMut'), $.identifier),
+      alias(choice('Constraint', 'Fn', 'FnMut', 'kind'), $.identifier),
     ),
 
     // ==================== ATTRIBUTES ====================

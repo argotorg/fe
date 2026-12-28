@@ -1494,11 +1494,7 @@ impl<'db> TraitInstId<'db> {
         def: Trait<'db>,
         table: &mut UnificationTable<'db>,
     ) -> Self {
-        let args = def
-            .params(db)
-            .iter()
-            .map(|ty| table.new_var_from_param(*ty))
-            .collect::<Vec<_>>();
+        let args = table.instantiate_with_fresh_vars(def.params(db).to_vec());
         Self::new_simple(db, def, args)
     }
 

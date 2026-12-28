@@ -278,9 +278,12 @@ fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
 
     #[test]
     fn test_can_load_grammar() {
+        let language = super::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
         parser
-            .set_language(&super::LANGUAGE.into())
+            .set_language(&language)
             .expect("Error loading Fe parser");
+        tree_sitter::Query::new(&language, super::HIGHLIGHTS_QUERY)
+            .expect("the highlight query must match the grammar");
     }
 }

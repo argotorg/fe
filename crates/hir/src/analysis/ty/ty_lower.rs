@@ -4,7 +4,7 @@ use crate::core::hir_def::{
     TypeAlias as HirTypeAlias, TypeBound, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
     scope_graph::ScopeId,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 use smallvec::smallvec;
 
@@ -30,8 +30,8 @@ use super::{
         },
     },
     ty_def::{
-        ArgumentFailureOrigin, FamilyCon, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags,
-        TyId, TyParam,
+        ArgumentFailureOrigin, FamilyCon, InvalidCause, Kind, KindSubst, ShapeMode, TyBase, TyData,
+        TyFlags, TyId, TyParam,
     },
     visitor::TyVisitor,
 };
@@ -617,7 +617,7 @@ fn probe_type_expr_result<'db>(
                 receiver,
                 MethodCandidate::TraitMethod(cand) | MethodCandidate::NeedsConfirmation(cand),
             ) => Canonicalized::new(db, receiver)
-                .extract_solution(&mut UnificationTable::new(db), cand.inst)
+                .preview_solution(&mut UnificationTable::new(db), cand.inst)
                 .args(db),
             _ => &[],
         };
@@ -2301,7 +2301,11 @@ impl<'db> GenericParamCollector<'db> {
                 GenericParam::Type(param) => {
                     let name = param.name;
 
-                    let kind = lower_kind_in_bounds(param.bounds.as_slice());
+                    let kind = lower_kind_in_bounds_in_scope(
+                        hir_db,
+                        self.owner.scope(),
+                        param.bounds.as_slice(),
+                    );
                     let default_hir_ty = param.default_ty;
                     self.params
                         .push(TyParamPrecursor::ty_param(name, kind, default_hir_ty));
@@ -2559,24 +2563,161 @@ fn non_recursive_const_param_ty<'db>(
     }
 }
 
-pub(crate) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
+/// Returns the universal kind binders (`kind K`) declared on `owner`.
+/// Only `Trait` and `ImplTrait` headers admit kind binders.
+pub(crate) fn owner_kind_params<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> Vec<super::ty_def::KindParam<'db>> {
+    if !matches!(
+        owner,
+        GenericParamOwner::Trait(_) | GenericParamOwner::ImplTrait(_)
+    ) {
+        return Vec::new();
+    }
+    let scope = owner.scope();
+    owner
+        .params_list(db)
+        .kind_params(db)
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, kp)| {
+            let name = kp.name.to_opt()?;
+            Some(super::ty_def::KindParam { scope, idx, name })
+        })
+        .collect()
+}
+
+/// Index the header once for both kind lowering and unbound-name checks.
+/// A duplicate is diagnosed separately and still resolves to the first binder.
+#[salsa::tracked(returns(ref))]
+fn kind_params_by_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> FxHashMap<IdentId<'db>, super::ty_def::KindParam<'db>> {
+    let mut params = FxHashMap::default();
+    for param in owner_kind_params(db, owner) {
+        params.entry(param.name).or_insert(param);
+    }
+    params
+}
+
+/// Resolves a kind variable name `name` in `scope`, checking `Trait` and
+/// `ImplTrait` headers (and the enclosing `Trait` or `ImplTrait` for a method).
+fn resolve_kind_param_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    name: IdentId<'db>,
+) -> Option<super::ty_def::KindParam<'db>> {
+    let find_in_owner = |owner| kind_params_by_name(db, owner).get(&name).copied();
+    match scope.item() {
+        ItemKind::Trait(t) => find_in_owner(GenericParamOwner::Trait(t)),
+        ItemKind::ImplTrait(it) => find_in_owner(GenericParamOwner::ImplTrait(it)),
+        ItemKind::Func(_) => {
+            let parent = scope.parent(db)?;
+            match parent.item() {
+                ItemKind::Trait(t) => find_in_owner(GenericParamOwner::Trait(t)),
+                ItemKind::ImplTrait(it) => find_in_owner(GenericParamOwner::ImplTrait(it)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Computes the solved kind substitution for a `TraitInstId`'s `kind K`
+/// parameters by unifying the trait's formal parameter kinds against the
+/// actual argument kinds in `trait_inst`.
+pub(crate) fn solve_trait_kind_subst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_inst: super::trait_def::TraitInstId<'db>,
+) -> Option<KindSubst<'db>> {
+    let trait_ = trait_inst.def(db);
+    let kind_params = owner_kind_params(db, GenericParamOwner::Trait(trait_));
+    if kind_params.is_empty() {
+        return Some(KindSubst::new());
+    }
+    let mut unifier = super::ty_def::KindMatcher::default();
+    let var_map: KindSubst<'db> = kind_params
+        .iter()
+        .map(|&kp| (kp, unifier.fresh_var()))
+        .collect();
+    let formals = trait_.params(db);
+    let actuals = trait_inst.args(db);
+    if formals.len() != actuals.len() {
+        return None;
+    }
+    for (&formal, &actual) in formals.iter().zip(actuals.iter()) {
+        let expected = formal.kind(db).subst_kind_params(&var_map);
+        unifier.unify(&expected, actual.kind(db)).ok()?;
+    }
+    var_map
+        .into_iter()
+        .map(|(kp, kv)| unifier.solution(&kv).map(|kind| (kp, kind)))
+        .collect()
+}
+
+fn lower_kind_with<'db>(
+    kind: &HirKindBound,
+    resolve: &mut impl FnMut(&str) -> Kind<'db>,
+) -> Kind<'db> {
     match kind {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Constraint => Kind::Constraint,
         HirKindBound::Shape => Kind::Shape,
-        HirKindBound::Abs(lhs, rhs) => match (lhs, rhs) {
-            (Partial::Present(lhs), Partial::Present(rhs)) => {
-                Kind::Abs(Box::new((lower_kind(lhs), lower_kind(rhs))))
-            }
-            (Partial::Present(lhs), Partial::Absent) => {
-                Kind::Abs(Box::new((lower_kind(lhs), Kind::Any)))
-            }
-            (Partial::Absent, Partial::Present(rhs)) => {
-                Kind::Abs(Box::new((Kind::Any, lower_kind(rhs))))
-            }
-            (Partial::Absent, Partial::Absent) => Kind::Abs(Box::new((Kind::Any, Kind::Any))),
-        },
+        HirKindBound::Param(name) => resolve(name),
+        HirKindBound::Abs(lhs, rhs) => {
+            let mut lower = |part: &Partial<Box<HirKindBound>>| match part {
+                Partial::Present(inner) => lower_kind_with(inner, resolve),
+                Partial::Absent => Kind::Any,
+            };
+            Kind::abs(lower(lhs), lower(rhs))
+        }
     }
+}
+
+pub(crate) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
+    lower_kind_with(kind, &mut |_| Kind::Any)
+}
+
+pub(crate) fn kind_bound_has_param(kind: &HirKindBound) -> bool {
+    match kind {
+        HirKindBound::Param(_) => true,
+        HirKindBound::Abs(lhs, rhs) => {
+            matches!(lhs, Partial::Present(l) if kind_bound_has_param(l))
+                || matches!(rhs, Partial::Present(r) if kind_bound_has_param(r))
+        }
+        HirKindBound::Mono | HirKindBound::Constraint | HirKindBound::Shape => false,
+    }
+}
+
+/// Keep the recovered kind and the first unbound name from the same traversal.
+/// An unknown name becomes `Any` for recovery, but is an error at the bound.
+pub(crate) fn resolve_kind_bound<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    kind: &HirKindBound,
+) -> (Kind<'db>, Option<IdentId<'db>>) {
+    let mut missing = None;
+    let resolved = lower_kind_with(kind, &mut |name| {
+        let name = IdentId::new(db, name);
+        match resolve_kind_param_in_scope(db, scope, name) {
+            Some(param) => Kind::Param(Box::new(param)),
+            None => {
+                missing.get_or_insert(name);
+                Kind::Any
+            }
+        }
+    });
+    (resolved, missing)
+}
+
+pub(crate) fn lower_kind_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    kind: &HirKindBound,
+) -> Kind<'db> {
+    resolve_kind_bound(db, scope, kind).0
 }
 
 /// Helper for extracting a lowered kind from a slice of HIR `TypeBound`s.
@@ -2585,6 +2726,19 @@ pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kin
     for bound in bounds {
         if let TypeBound::Kind(Partial::Present(k)) = bound {
             return Some(lower_kind(k));
+        }
+    }
+    None
+}
+
+pub(crate) fn lower_kind_in_bounds_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    bounds: &[TypeBound<'db>],
+) -> Option<Kind<'db>> {
+    for bound in bounds {
+        if let TypeBound::Kind(Partial::Present(k)) = bound {
+            return Some(lower_kind_in_scope(db, scope, k));
         }
     }
     None
@@ -2984,10 +3138,7 @@ mod m {
             fam_ab.base_ty(&db).data(&db),
             TyData::TyBase(TyBase::TraitFamily(_))
         ));
-        assert_eq!(
-            *fam_ab.kind(&db),
-            Kind::Abs(Box::new((Kind::Star, Kind::Constraint)))
-        );
+        assert_eq!(*fam_ab.kind(&db), Kind::abs(Kind::Star, Kind::Constraint));
         assert!(fam_ab.kind(&db).yields_constraint());
         assert!(!fam_ab.is_star_kind(&db));
 
@@ -3002,6 +3153,118 @@ mod m {
             "u8: HasItems<u8, First = u8, Second = bool>"
         );
         assert_eq!(subject.kind(&db), &Kind::Star);
+    }
+
+    #[test]
+    fn caller_kind_variables_survive_family_application() {
+        use crate::analysis::ty::{ty_def::TyVarSort, unify::UnificationTable};
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "caller_kinds.fe".into(),
+            "trait Both<kind K, A: (K), B: (K)> {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let family = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                module.all_traits(&db)[0],
+                2,
+                Vec::new(),
+            ))),
+        );
+        let mut table = UnificationTable::new(&db);
+        for _ in 0..3 {
+            let kind = table.fresh_kind_var();
+            let arg = table.new_var(TyVarSort::General, &kind);
+            let partial = TyId::app(&db, family, arg);
+            assert_eq!(partial.applicable_ty(&db).unwrap().kind, kind);
+            assert!(!TyId::app(&db, partial, arg).has_invalid(&db));
+        }
+    }
+
+    #[test]
+    fn recursive_family_keeps_distinct_caller_and_callee_binders() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "two_kinds.fe".into(),
+            "trait Multi<kind K, kind L, A: (K), B: (L), C: (K)> {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let multi = module.all_traits(&db)[0];
+        let rigid = multi.params(&db)[2];
+        let family = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                multi,
+                3,
+                Vec::new(),
+            ))),
+        );
+        let prefix = TyId::app(&db, TyId::app(&db, family, rigid), TyId::bool(&db));
+        assert_eq!(prefix.applicable_ty(&db).unwrap().kind, *rigid.kind(&db));
+        assert!(!TyId::app(&db, prefix, rigid).has_invalid(&db));
+        assert!(TyId::app(&db, prefix, TyId::bool(&db)).has_invalid(&db));
+    }
+
+    #[test]
+    fn recursive_family_keeps_the_first_rigid_argument() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "recursive_kind.fe".into(),
+            "trait Both<kind K, A: (K), B: (K)> {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let both = module.all_traits(&db)[0];
+        let params = both.params(&db);
+        let family = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                both,
+                2,
+                Vec::new(),
+            ))),
+        );
+        let first = TyId::app(&db, family, params[1]);
+        assert!(!TyId::app(&db, first, params[2]).has_invalid(&db));
+        assert!(TyId::app(&db, first, TyId::bool(&db)).has_invalid(&db));
+        assert_eq!(
+            GenericParamOwner::Trait(both)
+                .params_list(&db)
+                .pretty_print_params(&db),
+            "<kind K, A: (K), B: (K)>"
+        );
+    }
+
+    #[test]
+    fn trait_kind_solution_rejects_conflict_and_incomplete_arguments() {
+        use crate::analysis::ty::trait_def::TraitInstId;
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "kind_solution.fe".into(),
+            "trait Both<kind K, A: (K), B: (K)> {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let both = module.all_traits(&db)[0];
+        let byte = TyId::from_hir_prim_ty(&db, HirPrimTy::Uint(HirUintTy::U8));
+        let family = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                both,
+                0,
+                Vec::new(),
+            ))),
+        );
+        let solve =
+            |args| super::solve_trait_kind_subst(&db, TraitInstId::new_simple(&db, both, args));
+        assert!(solve(vec![byte, byte, family]).is_none());
+        assert!(solve(vec![byte, byte]).is_none());
+        let binder = owner_kind_params(&db, GenericParamOwner::Trait(both))[0];
+        let solution = solve(vec![byte, byte, byte]).unwrap();
+        assert_eq!(solution.get(&binder), Some(&Kind::Star));
     }
 
     #[test]
@@ -3024,10 +3287,8 @@ mod m {
             ))),
         );
 
-        let expected_head_kind = Kind::ConstAbs(Box::new((
-            Some(usize_ty),
-            Kind::Abs(Box::new((Kind::Star, Kind::Constraint))),
-        )));
+        let expected_head_kind =
+            Kind::const_arrow(&db, usize_ty, Kind::abs(Kind::Star, Kind::Constraint));
         assert_eq!(*head.kind(&db), expected_head_kind);
         assert!(head.kind(&db).yields_constraint());
         assert!(!head.is_star_kind(&db));
@@ -3035,10 +3296,7 @@ mod m {
             head.kind(&db).pretty_print(&db),
             "const usize -> * -> Constraint"
         );
-        let two_type_slots = Kind::Abs(Box::new((
-            Kind::Star,
-            Kind::Abs(Box::new((Kind::Star, Kind::Constraint))),
-        )));
+        let two_type_slots = Kind::abs(Kind::Star, Kind::abs(Kind::Star, Kind::Constraint));
         assert!(!two_type_slots.does_match(head.kind(&db)));
 
         // Applying a matching usize constant produces `* -> Constraint`;
@@ -3046,10 +3304,7 @@ mod m {
         let four = TyId::const_ty(&db, ConstTyId::integer(&db, usize_ty, 4usize.into()));
         let fam = TyId::app(&db, head, four);
         assert!(!fam.has_invalid(&db));
-        assert_eq!(
-            *fam.kind(&db),
-            Kind::Abs(Box::new((Kind::Star, Kind::Constraint)))
-        );
+        assert_eq!(*fam.kind(&db), Kind::abs(Kind::Star, Kind::Constraint));
 
         let bad_ty = TyId::app(&db, head, u8_ty);
         assert!(bad_ty.has_invalid(&db));

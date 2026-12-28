@@ -14,9 +14,9 @@ use crate::analysis::{
         closure::func_item_callable_inst,
         diagnostics::{
             BodyDiag, CallConstraintDiagInfo, ContractFieldLayoutIssue, DefConflictError,
-            ExportIssue, FuncBodyDiag, ImplDiag, MarkerPosition, MustUseSubject, MutabilityFix,
-            ReadOnlyProvider, RevealedBy, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection,
-            TyLowerDiag, VariadicIssue,
+            ExportIssue, FuncBodyDiag, ImplDiag, KindParamIssue, MarkerPosition, MustUseSubject,
+            MutabilityFix, ReadOnlyProvider, RevealedBy, TraitConstraintDiag, TraitLowerDiag,
+            TyDiagCollection, TyLowerDiag, VariadicIssue,
         },
         trait_def::TraitInstId,
         ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
@@ -1948,6 +1948,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::NamedKindInType(span) => primary_diag(
+                Severity::Error,
+                "named kinds are unsupported in `Type`",
+                "use a concrete kind here",
+                span.resolve(db),
+                error_code,
+            ),
             Self::KindArgOutsideType(span) => primary_diag(
                 Severity::Error,
                 "kind arguments are only allowed on `Type`",
@@ -2530,6 +2537,32 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 span.resolve(db),
                 error_code,
             ),
+            Self::KindParam { span, name, issue } => {
+                let name = name.data(db);
+                let (title, detail) = match issue {
+                    KindParamIssue::Unbound => (
+                        "unknown kind",
+                        format!("kind `{name}` is not in scope"),
+                    ),
+                    KindParamIssue::Unused => (
+                        "unused kind binder",
+                        format!("kind binder `{name}` is unused. Remove it or use it in a parameter kind such as `F: {name} -> *`"),
+                    ),
+                    KindParamIssue::Reserved => (
+                        "reserved kind name",
+                        format!("`{name}` is reserved and cannot name a kind binder"),
+                    ),
+                    KindParamIssue::Duplicate => (
+                        "duplicate kind binder",
+                        format!("kind binder `{name}` is declared more than once"),
+                    ),
+                    KindParamIssue::ConflictsWithParam => (
+                        "conflicting parameter names",
+                        format!("kind binder `{name}` has the same name as a generic parameter"),
+                    ),
+                };
+                primary_diag(Severity::Error, title, detail, span.resolve(db), error_code)
+            }
 
             Self::GenericParamAlreadyDefinedInParent {
                 span,

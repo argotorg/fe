@@ -242,7 +242,7 @@ fn param_slot_kind<'db>(
     const_ty: Option<TyId<'db>>,
 ) -> Kind<'db> {
     if let Some(const_ty) = const_ty {
-        Kind::const_abs((!const_ty.has_invalid(db)).then_some(const_ty), Kind::Star)
+        Kind::const_arrow(db, const_ty, Kind::Star)
     } else if param.has_invalid(db) {
         // A parameter that is already invalid (e.g. a parse-errored const param
         // missing its type annotation) has been reported; it matches any slot.
@@ -269,12 +269,19 @@ fn compare_generic_param_kind<'db>(
         .chain(impl_explicit.iter())
         .any(|param| param.const_ty_ty(db).is_some());
 
+    let Some(kind_subst) = super::ty_lower::solve_trait_kind_subst(db, trait_inst) else {
+        // The trait header owns the argument diagnostic. Never compare a partial substitution.
+        return false;
+    };
     let mut const_cmp_ctx = has_const_param.then(|| {
         let mut partial_subst = trait_inst_param_subst(db, trait_m, trait_inst);
         for (&trait_param, &impl_param) in trait_explicit.iter().zip(impl_explicit.iter()) {
             if trait_param.const_ty_ty(db).is_none()
                 && impl_param.const_ty_ty(db).is_none()
-                && trait_param.kind(db).does_match(impl_param.kind(db))
+                && trait_param
+                    .kind(db)
+                    .subst_kind_params(&kind_subst)
+                    .does_match(impl_param.kind(db))
             {
                 insert_param_mapping(db, &mut partial_subst, trait_param, impl_param);
             }
@@ -337,9 +344,20 @@ fn compare_generic_param_kind<'db>(
                 (None, None)
             };
 
-        let trait_slot = param_slot_kind(db, trait_m_param, expected_const_ty);
+        let trait_slot =
+            param_slot_kind(db, trait_m_param, expected_const_ty).subst_kind_params(&kind_subst);
         let impl_slot = param_slot_kind(db, impl_m_param, given_const_ty);
 
+        // A const-vs-type mismatch is independent of the domain. For two
+        // const slots the declaration owns any domain error, and a pending
+        // domain cannot yet justify a mismatch or a substitution.
+        if matches!(
+            (&trait_slot, &impl_slot),
+            (Kind::ConstAbs(_), Kind::ConstAbs(_))
+        ) && (trait_slot.domain_error().is_some() || impl_slot.domain_error().is_some())
+        {
+            continue;
+        }
         if trait_slot.does_match(&impl_slot) {
             if expected_const_ty.is_some()
                 && let Some((partial_subst, _, _)) = const_cmp_ctx.as_mut()
