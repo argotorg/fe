@@ -1,3 +1,5 @@
+//! See [provider guidance](../../../docs/language/providers.md).
+
 use super::marker::Copy
 use super::meta::Ident
 use super::ops::Eq

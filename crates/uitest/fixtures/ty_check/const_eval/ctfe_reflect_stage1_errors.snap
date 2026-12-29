@@ -4,9 +4,9 @@ expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage1_errors.fe
 ---
 error[3-0037]: recursive constant definition
-    ┌─ src/reflect.fe:240:9
+    ┌─ src/reflect.fe:242:9
     │
-240 │         __reflect_size_of(t)
+242 │         __reflect_size_of(t)
     │         ^^^^^^^^^^^^^^^^^^^^ this constant requires its own value
 
 error[3-0073]: recursive constant definition
@@ -15,9 +15,9 @@ error[3-0073]: recursive constant definition
  48 │ const SELF_SIZE: usize uses (Reflect) = size_of(SelfRef)
     │                                         ^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:240:9
+    ┌─ src/reflect.fe:242:9
     │
-240 │         __reflect_size_of(t)
+242 │         __reflect_size_of(t)
     │         -------------------- this constant requires its own value
 
 error[3-0099]: `CompileTime` is a compile-time-only type

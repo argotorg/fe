@@ -15,9 +15,9 @@ error[3-0073]: invalid operation in const context
  54 │     let _ = ident_of([102, 110])
     │             ^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/meta.fe:183:5
+    ┌─ src/meta.fe:185:5
     │
-183 │     __meta_ident_of(bytes)
+185 │     __meta_ident_of(bytes)
     │     ---------------------- `fn` is not a valid Fe identifier
 
 error[3-0073]: invalid operation in const context
@@ -26,9 +26,9 @@ error[3-0073]: invalid operation in const context
  60 │     let _ = field_name(field((u8, u256), 0))
     │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:268:9
+    ┌─ src/reflect.fe:270:9
     │
-268 │         __reflect_field_name(f)
+270 │         __reflect_field_name(f)
     │         ----------------------- unnamed field has no identifier name
 
 error[3-0073]: invalid operation in const context
@@ -40,9 +40,9 @@ error[3-0073]: invalid operation in const context
  69 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:142:9
+    ┌─ src/meta.fe:144:9
     │
-142 │         __meta_pat_scope_field(self.pat, f)
+144 │         __meta_pat_scope_field(self.pat, f)
     │         ----------------------------------- field handle does not belong to this pattern scope
 
 error[3-0073]: invalid operation in const context
@@ -51,9 +51,9 @@ error[3-0073]: invalid operation in const context
 108 │     let _ = construct(vault::Secret, empty<Init>())
     │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/meta.fe:232:5
+    ┌─ src/meta.fe:234:5
     │
-232 │     __meta_construct(ty, inits)
+234 │     __meta_construct(ty, inits)
     │     --------------------------- cannot construct or destructure a struct with inaccessible fields
 
 error[3-0073]: invalid operation in const context
@@ -65,9 +65,9 @@ error[3-0073]: invalid operation in const context
 115 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:305:15
+    ┌─ src/meta.fe:307:15
     │
-305 │     let pat = __meta_open_type_pat(ty, mode)
+307 │     let pat = __meta_open_type_pat(ty, mode)
     │               ------------------------------ cannot construct or destructure a struct with inaccessible fields
 
 error[3-0073]: invalid operation in const context
@@ -79,9 +79,9 @@ error[3-0073]: invalid operation in const context
 122 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:305:15
+    ┌─ src/meta.fe:307:15
     │
-305 │     let pat = __meta_open_type_pat(ty, mode)
+307 │     let pat = __meta_open_type_pat(ty, mode)
     │               ------------------------------ cannot construct or destructure a struct with inaccessible fields
 
 error[3-0073]: invalid operation in const context
@@ -94,9 +94,9 @@ error[3-0073]: invalid operation in const context
 142 │ │         })
     │ ╰──────────^ while evaluating this
     │
-    ┌─ src/meta.fe:263:5
+    ┌─ src/meta.fe:265:5
     │
-263 │     __meta_close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
+265 │     __meta_close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
     │     ------------------------------------------------------------------------- scoped binding escaped its closing callback
 
 error[3-0073]: invalid operation in const context
@@ -109,9 +109,9 @@ error[3-0073]: invalid operation in const context
 155 │ │         })
     │ ╰──────────^ while evaluating this
     │
-    ┌─ src/meta.fe:253:5
+    ┌─ src/meta.fe:255:5
     │
-253 │     __meta_close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
+255 │     __meta_close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
     │     --------------------------------------------------------------------- scoped binding escaped its closing callback
 
 error[3-0073]: invalid operation in const context
@@ -124,9 +124,9 @@ error[3-0073]: invalid operation in const context
 168 │ │         })
     │ ╰──────────^ while evaluating this
     │
-    ┌─ src/meta.fe:307:5
+    ┌─ src/meta.fe:309:5
     │
-307 │     __meta_close_pat_scope<K>(pat, body(pat, scope))
+309 │     __meta_close_pat_scope<K>(pat, body(pat, scope))
     │     ------------------------------------------------ scoped binding escaped its closing callback
 
 error[3-0073]: invalid operation in const context
@@ -138,9 +138,9 @@ error[3-0073]: invalid operation in const context
 181 │ │     })
     │ ╰──────^ while evaluating this
     │
-    ┌─ src/meta.fe:142:9
+    ┌─ src/meta.fe:144:9
     │
-142 │         __meta_pat_scope_field(self.pat, f)
+144 │         __meta_pat_scope_field(self.pat, f)
     │         ----------------------------------- field handle does not belong to this pattern scope
 
 error[3-0099]: `Code<Item>` is a compile-time-only type
@@ -239,9 +239,9 @@ error[6-0003]: trait bound is not satisfied
 210 │     let _ = with_type_pat<Init>(Point, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
     │             ^^^^^^^^^^^^^^^^^^^ `Init` doesn't implement `PatResult`
     │
-    ┌─ src/meta.fe:300:25
+    ┌─ src/meta.fe:302:25
     │
-300 │ pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+302 │ pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
     │                         --------- required by this bound on `with_type_pat`
 
 error[8-0000]: type mismatch

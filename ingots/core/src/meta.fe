@@ -1,3 +1,5 @@
+//! See [provider guidance](../../../docs/language/providers.md).
+
 use super::functional::Fn
 use super::marker::Copy
 use super::ops::Eq
