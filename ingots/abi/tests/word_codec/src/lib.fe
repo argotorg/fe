@@ -1,7 +1,9 @@
 use abi::{SolCompat, SolFixedBytes}
+use abi::bytes::bytes_view_canonical
 use core::codec::{
     ArraySink,
     ByteCursor,
+    ByteSeq,
     ByteSink,
     CodecError,
     CountingSink,
@@ -10,6 +12,43 @@ use core::codec::{
 }
 use core::keccak
 use core::result::Result
+
+// The length word is followed by 768 bytes. Reading any data except the two
+// requested positions would fail, including a copy of the complete payload.
+struct SparseInput {}
+impl Copy for SparseInput {}
+impl ByteSeq for SparseInput {
+    fn byte_len(self) -> usize {
+        800
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        if index == 30 { return 3 }
+        if index < 32 { return 0 }
+        if index == 32 { return 0xaa }
+        if index == 799 {
+            return 0xbb
+        }
+        core::panic()
+    }
+}
+
+#[test]
+fn test_bytes_view_reads_only_requested_payload_bytes() {
+    let input = ByteCursor::new(SparseInput {})
+    let view = match bytes_view_canonical(input) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(view.remaining() == 768)
+    assert!(expect_ok(view.peek_at(0)) == 0xaa)
+    assert!(expect_ok(view.peek_at(767)) == 0xbb)
+    match view.peek_at(768) {
+        Result::Err(CodecError::Truncated) => {},
+        _ => core::panic(),
+    }
+    view.abort()
+}
 
 // A generic caller needs only the bytes of the signature, even as its length changes.
 const fn name_hash<const N: usize>() -> u256 {

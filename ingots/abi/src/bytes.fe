@@ -327,48 +327,47 @@ fn encode_dyn_bytes_body<const MAX: usize, K: ByteSink>(
     }
 }
 
-fn decode_dyn_bytes_body<const MAX: usize, S: ByteSeq + Copy>(
-    _ cursor: own ByteCursor<S>,
-    _ canonical: bool,
-) -> Result<SolError, ([u8; MAX], usize)> {
-    let (len_u256, var cur) = match cursor.read_be_u256() {
+fn read_bytes_length<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>, _ limit: u256) -> Result<
+    SolError,
+    (usize, ByteCursor<S>),
+> {
+    let (len_u256, cur) = match cursor.read_be_u256() {
         Result::Ok(v) => v,
-        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        Result::Err(e) => {
+            return Result::Err(SolError::from_codec(e))
+        },
     }
-    if len_u256 > MAX_SOL_OFFSET || len_u256 > (MAX as u256) {
+    // Check the full word before converting to the target's usize.
+    if len_u256 > MAX_SOL_OFFSET || len_u256 > limit || len_u256 > (cur.remaining() as u256) {
         cur.abort()
         return Result::Err(SolError::InvalidLength { len: len_u256 })
     }
     let len: usize = len_u256.downcast_truncate()
-    if len > cur.remaining() {
-        cur.abort()
-        return Result::Err(SolError::InvalidLength { len: len_u256 })
-    }
-    var data: [u8; MAX] = [0; MAX]
-    var i: usize = 0
-    while i < len {
-        let (b, next) = match cur.read_u8() {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
-        }
-        data[i] = b
-        cur = next
-        i += 1
-    }
+    Result::Ok((len, cur))
+}
+
+fn finish_bytes<S: ByteSeq + Copy>(
+    _ tail: own ByteCursor<S>,
+    _ len: usize,
+    _ canonical: bool,
+) -> Result<SolError, ()> {
+    var cur = tail
     if canonical {
         let padded = match align_up(len, WORD_BYTES) {
             Result::Ok(v) => v,
             Result::Err(e) => {
                 cur.abort()
                 return Result::Err(SolError::from_codec(e))
-            }
+            },
         }
         let pad = padded - len
         var p: usize = 0
         while p < pad {
             let (b, next) = match cur.read_u8() {
                 Result::Ok(v) => v,
-                Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+                Result::Err(e) => {
+                    return Result::Err(SolError::from_codec(e))
+                },
             }
             cur = next
             if b != 0 {
@@ -378,11 +377,88 @@ fn decode_dyn_bytes_body<const MAX: usize, S: ByteSeq + Copy>(
             p += 1
         }
         match cur.finish() {
-            Result::Ok(()) => {}
-            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+            Result::Ok(()) => {},
+            Result::Err(e) => {
+                return Result::Err(SolError::from_codec(e))
+            },
         }
     } else {
         cur.abort()
+    }
+    Result::Ok(())
+}
+
+fn bytes_view<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>, _ canonical: bool) -> Result<
+    SolError,
+    ByteCursor<S>,
+> {
+    let (len, cur) = match read_bytes_length(cursor, MAX_SOL_OFFSET) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    let (view, tail) = match cur.take_slice(len) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(SolError::from_codec(e))
+        },
+    }
+    match finish_bytes(tail, len, canonical) {
+        Result::Ok(()) => Result::Ok(view),
+        Result::Err(e) => {
+            view.abort()
+            Result::Err(e)
+        },
+    }
+}
+
+/// Read a Solidity bytes body starting at its length word.
+/// The returned cursor covers only the data and retains the original source.
+pub fn bytes_view_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<
+    SolError,
+    ByteCursor<S>,
+> {
+    bytes_view(cursor, false)
+}
+
+/// Read a bytes body, requiring exact framing and zero padding.
+/// Neither the length word nor padding is visible through the returned cursor.
+pub fn bytes_view_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<
+    SolError,
+    ByteCursor<S>,
+> {
+    bytes_view(cursor, true)
+}
+
+fn decode_dyn_bytes_body<const MAX: usize, S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ canonical: bool,
+) -> Result<SolError, ([u8; MAX], usize)> {
+    let (len, var cur) = match read_bytes_length(cursor, MAX as u256) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    var data: [u8; MAX] = [0; MAX]
+    var i: usize = 0
+    while i < len {
+        let (b, next) = match cur.read_u8() {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                return Result::Err(SolError::from_codec(e))
+            },
+        }
+        data[i] = b
+        cur = next
+        i += 1
+    }
+    match finish_bytes(cur, len, canonical) {
+        Result::Ok(()) => {},
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
     }
     Result::Ok((data, len))
 }

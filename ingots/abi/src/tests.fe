@@ -6,7 +6,14 @@ use core::codec::{
 use core::marker::Copy
 use core::ops::Eq
 use core::result::Result
-use ingot::bytes::{SolAddress, SolDynBytes, SolDynString, SolFixedBytes}
+use ingot::bytes::{
+    SolAddress,
+    SolDynBytes,
+    SolDynString,
+    SolFixedBytes,
+    bytes_view_canonical,
+    bytes_view_permissive,
+}
 use ingot::derive::SolProduct
 use ingot::error::SolError
 use ingot::layout::{
@@ -26,6 +33,70 @@ fn assert_err_eq<E: Eq, T>(_ res: own Result<E, T>, _ expected: E) {
         Result::Err(e) => assert!(e == expected),
         Result::Ok(_) => core::panic(),
     }
+}
+
+#[test]
+fn test_bytes_view_rejects_lengths_before_narrowing() {
+    var wire: [u8; 33] = [0; 33]
+    wire[27] = 1
+    wire[31] = 1
+    wire[32] = 0xab
+    assert_err_eq(
+        bytes_view_permissive(ByteCursor::new(wire)),
+        SolError::InvalidLength { len: 0x100000001 },
+    )
+    assert_err_eq(
+        bytes_view_canonical(ByteCursor::new(wire)),
+        SolError::InvalidLength { len: 0x100000001 },
+    )
+}
+
+#[test]
+fn test_bytes_view_excludes_the_header_padding_and_siblings() {
+    var wire: [u8; 66] = [0; 66]
+    wire[0] = 0xff
+    wire[32] = 1
+    wire[33] = 0xab
+    wire[65] = 0xee
+    let body = match ByteCursor::subrange(wire, 1, 65) {
+        Result::Ok(cur) => cur,
+        Result::Err(_) => core::panic(),
+    }
+    let view = match bytes_view_canonical(body) {
+        Result::Ok(cur) => cur,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(view.position() == 33 && view.remaining() == 1)
+    assert_ok_eq(view.peek_at(0), 0xab)
+    assert_err_eq(view.peek_at(1), CodecError::Truncated)
+    view.abort()
+}
+
+#[test]
+fn test_bytes_view_distinguishes_missing_padding_from_nonzero_padding() {
+    var wire: [u8; 64] = [0; 64]
+    wire[31] = 1
+    wire[32] = 0xa5
+    wire[33] = 0xff
+    let short = match ByteCursor::subrange(wire, 0, 33) {
+        Result::Ok(cur) => cur,
+        Result::Err(_) => core::panic(),
+    }
+    assert_err_eq(
+        bytes_view_canonical(short),
+        SolError::from_codec(CodecError::Truncated),
+    )
+    assert_err_eq(
+        bytes_view_canonical(ByteCursor::new(wire)),
+        SolError::NonZeroPadding,
+    )
+    let view = match bytes_view_permissive(short) {
+        Result::Ok(cur) => cur,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(view.remaining() == 1)
+    assert_ok_eq(view.peek_at(0), 0xa5)
+    view.abort()
 }
 
 fn assert_counting_law<T: SolEncode + Copy>(_ val: T) {
