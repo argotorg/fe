@@ -1,0 +1,1025 @@
+use core::{AsBytes, ByteWriter}
+use core::codec::{ByteCursor, ByteSeq, ByteSink, HeadScan, write_be_u256}
+use core::marker::Copy
+use core::num::IntDowncast
+use core::option::Option
+use core::result::Result
+use ingot::error::SolError
+use ingot::layout::{
+    MAX_SOL_OFFSET, SolCompat, SolDecode, SolEncode, SolLayout, WORD_BYTES, checked_add_len,
+    decimal_digits, field_head_size,
+}
+
+/// Canonical fixed-array type-name suffix `[N]`.
+pub struct SolArraySuffix<const LEN: usize> {}
+
+impl<const LEN: usize> Copy for SolArraySuffix<LEN> {}
+
+impl<const LEN: usize> AsBytes for SolArraySuffix<LEN> {
+    const N: usize = decimal_digits(LEN) + 2
+
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_byte(b'[')
+        var rem = LEN
+        var divisor: usize = 1
+        while rem >= 10 {
+            rem /= 10
+            divisor *= 10
+        }
+        rem = LEN
+        while divisor != 0 {
+            out.push_byte((48 + rem / divisor).downcast_truncate())
+            rem %= divisor
+            divisor /= 10
+        }
+        out.push_byte(b']')
+    }
+}
+
+fn read_word<S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ canonical: bool,
+) -> Result<SolError, u256> {
+    let (word, rest) = match cursor.read_be_u256() {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+    }
+    if canonical {
+        match rest.finish() {
+            Result::Ok(()) => {}
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+    } else {
+        rest.abort()
+    }
+    Result::Ok(word)
+}
+
+fn check_canonical_unsigned(_ word: u256, _ bits: u256) -> Result<SolError, u256> {
+    if word >> bits != 0 {
+        return Result::Err(SolError::NonCanonical { word })
+    }
+    Result::Ok(word)
+}
+
+fn check_canonical_signed(_ word: u256, _ bits: u256) -> Result<SolError, u256> {
+    let sign_bit: u256 = (word >> (bits - 1)) & 1
+    let upper = word >> bits
+    if sign_bit == 0 {
+        if upper != 0 {
+            return Result::Err(SolError::NonCanonical { word })
+        }
+    } else {
+        let all_ones: u256 = (1 << (256 - bits)) - 1
+        if upper != all_ones {
+            return Result::Err(SolError::NonCanonical { word })
+        }
+    }
+    Result::Ok(word)
+}
+
+fn write_word<K: ByteSink>(_ sink: own K, _ word: u256) -> Result<SolError, K> {
+    match write_be_u256(sink, word) {
+        Result::Ok(s) => Result::Ok(s),
+        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+    }
+}
+
+/// Extracts a bounded sub-cursor `[offset, offset + len)` from `cursor`.
+pub fn sol_cursor_slice<S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ offset: usize,
+    _ len: usize,
+) -> Result<SolError, ByteCursor<S>> {
+    let rest = match cursor.skip(offset) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+    }
+    let (sub, _tail) = match rest.take_slice(len) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+    }
+    Result::Ok(sub)
+}
+
+// Unit ()
+
+impl SolLayout for () {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = 0
+    const FIXED_SIZE: usize = 0
+    const IS_PARAM_LIST: bool = false
+}
+
+impl SolEncode for () {
+    fn encoded_len(self) -> usize {
+        0
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        Result::Ok(sink)
+    }
+}
+
+impl SolDecode for () {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        cursor.abort()
+        Result::Ok(())
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        match cursor.finish() {
+            Result::Ok(()) => Result::Ok(()),
+            Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        }
+    }
+}
+
+impl SolCompat for () {
+    type S = String<2>
+    const SOL_TYPE: Self::S = "()"
+}
+
+// bool
+
+impl SolLayout for bool {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+
+impl SolEncode for bool {
+    fn encoded_len(self) -> usize {
+        WORD_BYTES
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, if self { 1 } else { 0 })
+    }
+}
+
+impl SolDecode for bool {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let word = match read_word(cursor, false) {
+            Result::Ok(w) => w,
+            Result::Err(e) => return Result::Err(e),
+        }
+        if word == 0 {
+            Result::Ok(false)
+        } else if word == 1 {
+            Result::Ok(true)
+        } else {
+            Result::Err(SolError::InvalidBool { word })
+        }
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let word = match read_word(cursor, true) {
+            Result::Ok(w) => w,
+            Result::Err(e) => return Result::Err(e),
+        }
+        if word == 0 {
+            Result::Ok(false)
+        } else if word == 1 {
+            Result::Ok(true)
+        } else {
+            Result::Err(SolError::InvalidBool { word })
+        }
+    }
+}
+
+impl SolCompat for bool {
+    type S = String<4>
+    const SOL_TYPE: Self::S = "bool"
+}
+
+// Unsigned integers: u8, u16, u32, u64, u128, u256, usize
+
+impl SolLayout for u8 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for u8 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self as u256)
+    }
+}
+impl SolDecode for u8 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 8) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 8) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for u8 {
+    type S = String<5>
+    const SOL_TYPE: Self::S = "uint8"
+}
+
+impl SolLayout for u16 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for u16 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self as u256)
+    }
+}
+impl SolDecode for u16 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 16) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 16) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for u16 {
+    type S = String<6>
+    const SOL_TYPE: Self::S = "uint16"
+}
+
+impl SolLayout for u32 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for u32 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self as u256)
+    }
+}
+impl SolDecode for u32 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 32) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 32) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for u32 {
+    type S = String<6>
+    const SOL_TYPE: Self::S = "uint32"
+}
+
+impl SolLayout for u64 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for u64 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self as u256)
+    }
+}
+impl SolDecode for u64 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 64) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 64) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for u64 {
+    type S = String<6>
+    const SOL_TYPE: Self::S = "uint64"
+}
+
+impl SolLayout for u128 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for u128 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self as u256)
+    }
+}
+impl SolDecode for u128 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 128) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_unsigned(w, 128) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for u128 {
+    type S = String<7>
+    const SOL_TYPE: Self::S = "uint128"
+}
+
+impl SolLayout for u256 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for u256 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self)
+    }
+}
+impl SolDecode for u256 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        read_word(cursor, false)
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        read_word(cursor, true)
+    }
+}
+impl SolCompat for u256 {
+    type S = String<7>
+    const SOL_TYPE: Self::S = "uint256"
+}
+
+impl SolLayout for usize {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for usize {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self as u256)
+    }
+}
+impl SolDecode for usize {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        if w > (usize::max() as u256) {
+            return Result::Err(SolError::NonCanonical { word: w })
+        }
+        Result::Ok(w.downcast_truncate())
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        if w > (usize::max() as u256) {
+            return Result::Err(SolError::NonCanonical { word: w })
+        }
+        Result::Ok(w.downcast_truncate())
+    }
+}
+impl SolCompat for usize {
+    type S = String<7>
+    const SOL_TYPE: Self::S = "uint256"
+}
+
+// Signed integers: i8, i16, i32, i64, i128, i256, isize
+
+impl SolLayout for i8 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for i8 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self.downcast_unchecked())
+    }
+}
+impl SolDecode for i8 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 8) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 8) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for i8 {
+    type S = String<4>
+    const SOL_TYPE: Self::S = "int8"
+}
+
+impl SolLayout for i16 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for i16 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self.downcast_unchecked())
+    }
+}
+impl SolDecode for i16 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 16) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 16) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for i16 {
+    type S = String<5>
+    const SOL_TYPE: Self::S = "int16"
+}
+
+impl SolLayout for i32 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for i32 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self.downcast_unchecked())
+    }
+}
+impl SolDecode for i32 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 32) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 32) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for i32 {
+    type S = String<5>
+    const SOL_TYPE: Self::S = "int32"
+}
+
+impl SolLayout for i64 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for i64 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self.downcast_unchecked())
+    }
+}
+impl SolDecode for i64 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 64) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 64) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for i64 {
+    type S = String<5>
+    const SOL_TYPE: Self::S = "int64"
+}
+
+impl SolLayout for i128 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for i128 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self.downcast_unchecked())
+    }
+}
+impl SolDecode for i128 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 128) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        match check_canonical_signed(w, 128) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for i128 {
+    type S = String<6>
+    const SOL_TYPE: Self::S = "int128"
+}
+
+impl SolLayout for i256 {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for i256 {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self.downcast_unchecked())
+    }
+}
+impl SolDecode for i256 {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        match read_word(cursor, false) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        match read_word(cursor, true) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+impl SolCompat for i256 {
+    type S = String<6>
+    const SOL_TYPE: Self::S = "int256"
+}
+
+impl SolLayout for isize {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+impl SolEncode for isize {
+    fn encoded_len(self) -> usize { WORD_BYTES }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        write_word(sink, self.downcast_unchecked())
+    }
+}
+impl SolDecode for isize {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, false) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        let signed: i256 = w.downcast_unchecked()
+        match signed.downcast() {
+            Option::Some(v) => Result::Ok(v),
+            Option::None => Result::Err(SolError::NonCanonical { word: w }),
+        }
+    }
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let w = match read_word(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        let signed: i256 = w.downcast_unchecked()
+        match signed.downcast() {
+            Option::Some(v) => Result::Ok(v),
+            Option::None => Result::Err(SolError::NonCanonical { word: w }),
+        }
+    }
+}
+impl SolCompat for isize {
+    type S = String<6>
+    const SOL_TYPE: Self::S = "int256"
+}
+
+// Fixed-size arrays `[T; N]` (including `N == 0`)
+
+impl<T: SolLayout, const N: usize> SolLayout for [T; N] {
+    const IS_FIXED: bool = T::IS_FIXED || N == 0
+    const HEAD_SIZE: usize = if N == 0 {
+        0
+    } else if T::IS_FIXED {
+        N * T::HEAD_SIZE
+    } else {
+        N * WORD_BYTES
+    }
+    const FIXED_SIZE: usize = if T::IS_FIXED || N == 0 {
+        if N == 0 {
+            0
+        } else {
+            N * T::HEAD_SIZE
+        }
+    } else {
+        0
+    }
+    const IS_PARAM_LIST: bool = false
+}
+
+impl<T: SolEncode + Copy, const N: usize> SolEncode for [T; N] {
+    fn encoded_len(self) -> usize {
+        if N == 0 {
+            return 0
+        }
+        if T::IS_FIXED {
+            return N * T::HEAD_SIZE
+        }
+        var total = N * WORD_BYTES
+        var i: usize = 0
+        while i < N {
+            total = checked_add_len(total, self[i].encoded_len())
+            i += 1
+        }
+        total
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        if N == 0 {
+            return Result::Ok(sink)
+        }
+        var s = sink
+        if T::IS_FIXED {
+            var i: usize = 0
+            while i < N {
+                s = match self[i].encode_to(s) {
+                    Result::Ok(next) => next,
+                    Result::Err(e) => return Result::Err(e),
+                }
+                i += 1
+            }
+            return Result::Ok(s)
+        }
+        var cur_off = N * WORD_BYTES
+        var i: usize = 0
+        while i < N {
+            s = match write_be_u256(s, cur_off as u256) {
+                Result::Ok(next) => next,
+                Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+            }
+            let elen = self[i].encoded_len()
+            cur_off = checked_add_len(cur_off, elen)
+            i += 1
+        }
+        var j: usize = 0
+        while j < N {
+            s = match self[j].encode_to(s) {
+                Result::Ok(next) => next,
+                Result::Err(e) => return Result::Err(e),
+            }
+            j += 1
+        }
+        Result::Ok(s)
+    }
+}
+
+impl<T: SolDecode + Copy + core::Default, const N: usize> SolDecode for [T; N] {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        var out: [T; N] = [T::default(); N]
+        if N == 0 {
+            cursor.abort()
+            return Result::Ok(out)
+        }
+        let scope = cursor.remaining()
+        let head_size = Self::HEAD_SIZE
+        if scope < head_size {
+            cursor.abort()
+            return Result::Err(SolError::from_codec(core::codec::CodecError::Truncated))
+        }
+        if T::IS_FIXED {
+            var pos: usize = 0
+            var i: usize = 0
+            while i < N {
+                let sub = match sol_cursor_slice(cursor, pos, T::HEAD_SIZE) {
+                    Result::Ok(c) => c,
+                    Result::Err(e) => {
+                        cursor.abort()
+                        return Result::Err(e)
+                    }
+                }
+                out[i] = match T::decode_permissive(sub) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => {
+                        cursor.abort()
+                        return Result::Err(e)
+                    }
+                }
+                pos += T::HEAD_SIZE
+                i += 1
+            }
+            cursor.abort()
+            return Result::Ok(out)
+        }
+        var hcur = cursor
+        var i: usize = 0
+        while i < N {
+            let (off_u256, next_h) = match hcur.read_be_u256() {
+                Result::Ok(v) => v,
+                Result::Err(e) => {
+                    cursor.abort()
+                    return Result::Err(SolError::from_codec(e))
+                }
+            }
+            hcur = next_h
+            if off_u256 > MAX_SOL_OFFSET || off_u256 > (scope as u256) {
+                hcur.abort()
+                cursor.abort()
+                return Result::Err(SolError::InvalidOffset { offset: off_u256 })
+            }
+            let off: usize = off_u256.downcast_truncate()
+            let sub = match sol_cursor_slice(cursor, off, scope - off) {
+                Result::Ok(c) => c,
+                Result::Err(e) => {
+                    hcur.abort()
+                    cursor.abort()
+                    return Result::Err(e)
+                }
+            }
+            out[i] = match T::decode_permissive(sub) {
+                Result::Ok(v) => v,
+                Result::Err(e) => {
+                    hcur.abort()
+                    cursor.abort()
+                    return Result::Err(e)
+                }
+            }
+            i += 1
+        }
+        hcur.abort()
+        cursor.abort()
+        Result::Ok(out)
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        var out: [T; N] = [T::default(); N]
+        if N == 0 {
+            return match cursor.finish() {
+                Result::Ok(()) => Result::Ok(out),
+                Result::Err(e) => Result::Err(SolError::from_codec(e)),
+            }
+        }
+        let scope = cursor.remaining()
+        let head_size = Self::HEAD_SIZE
+        if T::IS_FIXED {
+            if scope < head_size {
+                cursor.abort()
+                return Result::Err(SolError::from_codec(core::codec::CodecError::Truncated))
+            }
+            if scope > head_size {
+                let pos = cursor.position() + head_size
+                let end = cursor.end()
+                cursor.abort()
+                return Result::Err(SolError::from_codec(
+                    core::codec::CodecError::TrailingBytes { pos, end },
+                ))
+            }
+            var pos: usize = 0
+            var i: usize = 0
+            while i < N {
+                let sub = match sol_cursor_slice(cursor, pos, T::HEAD_SIZE) {
+                    Result::Ok(c) => c,
+                    Result::Err(e) => {
+                        cursor.abort()
+                        return Result::Err(e)
+                    }
+                }
+                out[i] = match T::decode_canonical(sub) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => {
+                        cursor.abort()
+                        return Result::Err(e)
+                    }
+                }
+                pos += T::HEAD_SIZE
+                i += 1
+            }
+            cursor.abort()
+            return Result::Ok(out)
+        }
+        if scope < head_size {
+            cursor.abort()
+            return Result::Err(SolError::from_codec(core::codec::CodecError::Truncated))
+        }
+        // Pass 1 (O(1) stack): validate contiguous monotonic offsets with HeadScan.
+        var scan = HeadScan::new(head_size, scope)
+        var hcur = cursor
+        var i: usize = 0
+        while i < N {
+            let (off_u256, next_h) = match hcur.read_be_u256() {
+                Result::Ok(v) => v,
+                Result::Err(e) => {
+                    cursor.abort()
+                    return Result::Err(SolError::from_codec(e))
+                }
+            }
+            hcur = next_h
+            if off_u256 > MAX_SOL_OFFSET || off_u256 > (scope as u256) {
+                hcur.abort()
+                cursor.abort()
+                return Result::Err(SolError::InvalidOffset { offset: off_u256 })
+            }
+            let off: usize = off_u256.downcast_truncate()
+            scan = match scan.step(off) {
+                Result::Ok(ns) => ns,
+                Result::Err(e) => {
+                    hcur.abort()
+                    cursor.abort()
+                    return Result::Err(SolError::from_codec(e))
+                }
+            }
+            i += 1
+        }
+        hcur.abort()
+        match scan.finish() {
+            Result::Ok(_) => {}
+            Result::Err(e) => {
+                cursor.abort()
+                return Result::Err(SolError::from_codec(e))
+            }
+        }
+        // Pass 2 (O(1) stack): stream head offsets via a second head cursor copy
+        // and decode each element slice `[cur_off, next_off_or_scope)`.
+        var h2 = cursor
+        let (first_u256, next_h2) = match h2.read_be_u256() {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                cursor.abort()
+                return Result::Err(SolError::from_codec(e))
+            }
+        }
+        h2 = next_h2
+        var cur_off: usize = first_u256.downcast_truncate()
+        var j: usize = 0
+        while j < N {
+            let end_off: usize = if j + 1 < N {
+                let (next_u256, nh) = match h2.read_be_u256() {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => {
+                        cursor.abort()
+                        return Result::Err(SolError::from_codec(e))
+                    }
+                }
+                h2 = nh
+                next_u256.downcast_truncate()
+            } else {
+                scope
+            }
+            let sub = match sol_cursor_slice(cursor, cur_off, end_off - cur_off) {
+                Result::Ok(c) => c,
+                Result::Err(e) => {
+                    h2.abort()
+                    cursor.abort()
+                    return Result::Err(e)
+                }
+            }
+            out[j] = match T::decode_canonical(sub) {
+                Result::Ok(v) => v,
+                Result::Err(e) => {
+                    h2.abort()
+                    cursor.abort()
+                    return Result::Err(e)
+                }
+            }
+            cur_off = end_off
+            j += 1
+        }
+        h2.abort()
+        cursor.abort()
+        Result::Ok(out)
+    }
+}
+
+impl<T: SolCompat, const N: usize> SolCompat for [T; N] {
+    type S = (T::S, SolArraySuffix<N>)
+    const SOL_TYPE: Self::S = (T::SOL_TYPE, SolArraySuffix<N> {})
+}

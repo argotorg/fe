@@ -1,0 +1,105 @@
+use core::AsBytes
+use core::codec::{ByteCursor, ByteSeq, ByteSink}
+use core::marker::Copy
+use core::ops::CheckedAdd
+use core::option::Option
+use core::panic
+use core::result::Result
+use ingot::error::SolError
+
+/// Solidity ABI word size in bytes.
+pub const WORD_BYTES: usize = 32
+
+/// Maximum supported ABI byte offset or length (`2^64 - 1`).
+pub const MAX_SOL_OFFSET: u256 = 0xffffffffffffffff
+
+/// Checked `usize` addition for `encoded_len` calculations.
+pub const fn checked_add_len(_ a: usize, _ b: usize) -> usize {
+    match a.checked_add(b) {
+        Option::Some(v) => v,
+        Option::None => panic(),
+    }
+}
+
+/// Number of base-10 digits in `value` (at least 1).
+pub const fn decimal_digits(_ value: usize) -> usize {
+    var rem = value
+    var digits: usize = 1
+    while rem >= 10 {
+        rem /= 10
+        digits += 1
+    }
+    digits
+}
+
+/// Static Solidity ABI head/tail layout metadata.
+///
+/// Invariants:
+/// - `IS_FIXED ==> FIXED_SIZE == HEAD_SIZE`
+/// - `!IS_FIXED ==> FIXED_SIZE == 0`
+/// - When embedded as a field of an enclosing struct or array, a field occupies
+///   `HEAD_SIZE` bytes if `IS_FIXED`, or `WORD_BYTES` (32) bytes if `!IS_FIXED`.
+pub trait SolLayout {
+    const IS_FIXED: bool
+    const HEAD_SIZE: usize
+    const FIXED_SIZE: usize
+    const IS_PARAM_LIST: bool
+}
+
+/// Canonical Solidity ABI encoder into any `core::codec::ByteSink`.
+pub trait SolEncode: SolLayout {
+    fn encoded_len(self) -> usize
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+}
+
+/// Solidity ABI decoder with explicit offset-table policy separation:
+/// - `decode_permissive`: matches `solc` calldata decoding (allows gaps,
+///   unaligned offsets, absent zero padding, and trailing bytes while keeping
+///   scalar canonicality strict).
+/// - `decode_canonical`: enforces strict canonical framing (`HeadScan`
+///   contiguous monotonic offsets, zero padding, and exact cursor exhaustion).
+pub trait SolDecode: SolLayout {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self>
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self>
+}
+
+/// Canonical Solidity ABI type signature projection (one-way `AsBytes` view).
+pub trait SolCompat {
+    type S: AsBytes + Copy
+    const SOL_TYPE: Self::S
+}
+
+/// Encodes `val` into `sink` and finalizes the sink output.
+pub fn encode_sol_to<T: SolEncode, K: ByteSink>(
+    _ val: T,
+    _ sink: own K,
+) -> Result<SolError, K::Output> {
+    let s1 = match val.encode_to(sink) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err(e),
+    }
+    match s1.finish() {
+        Result::Ok(out) => Result::Ok(out),
+        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+    }
+}
+
+/// Decodes `T` from `src` under the permissive (`solc`-compatible) policy.
+pub fn decode_sol_permissive<T: SolDecode, S: ByteSeq + Copy>(_ src: own S) -> Result<SolError, T> {
+    T::decode_permissive(ByteCursor::new(src))
+}
+
+/// Decodes `T` from `src` under the strict canonical policy.
+pub fn decode_sol_canonical<T: SolDecode, S: ByteSeq + Copy>(_ src: own S) -> Result<SolError, T> {
+    T::decode_canonical(ByteCursor::new(src))
+}
+
+/// Returns the head width occupied by a field of type `T` inside an enclosing
+/// composite (`T::HEAD_SIZE` if fixed, otherwise `WORD_BYTES`).
+pub const fn field_head_size<T: SolLayout>() -> usize {
+    if T::IS_FIXED {
+        T::HEAD_SIZE
+    } else {
+        WORD_BYTES
+    }
+}

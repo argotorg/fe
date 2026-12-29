@@ -1,0 +1,714 @@
+use core::codec::{ByteCursor, ByteSeq, ByteSink, CodecError, HeadScan, write_be_u256}
+use core::derive::{Derive, complete_field_count, field_requirements}
+use core::marker::Copy
+use core::meta::{
+    BindMode, Code, DiagSite, Expr, Init, Item, ParamBinding, Pat, PatScope, Stmts, Ty, Where, append,
+    bind_locals, bind_param, construct, empty, fail, ident_eq, ident_of, init, with_type_pat,
+}
+use core::num::IntDowncast
+use core::reflect::{
+    AttrValueKind, Reflect, attr_arg_count, attr_name, attr_value_kind, field, field_attr,
+    field_attr_count, field_ty,
+}
+use core::result::Result
+use ingot::basic::sol_cursor_slice
+use ingot::error::SolError
+use ingot::layout::{
+    MAX_SOL_OFFSET, SolCompat, SolDecode, SolEncode, SolLayout, WORD_BYTES, checked_add_len,
+    field_head_size,
+}
+
+// ============================================================================
+// Pure runtime helpers called by derived Solidity ABI implementations
+// ============================================================================
+
+/// Starts a two-pass Solidity ABI struct encode.
+pub fn sol_encode_head_init<K: ByteSink>(
+    _ sink: own K,
+    _ head_size: usize,
+) -> Result<SolError, (K, usize)> {
+    Result::Ok((sink, head_size))
+}
+
+/// Encodes one field's head entry (inline fixed bytes or 32-byte BE offset).
+pub fn sol_encode_head_field<T: SolEncode, K: ByteSink>(
+    _ acc: own Result<SolError, (K, usize)>,
+    _ val: T,
+) -> Result<SolError, (K, usize)> {
+    let (s, cur_offset) = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if T::IS_FIXED {
+        return match val.encode_to(s) {
+            Result::Ok(next) => Result::Ok((next, cur_offset)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    let next = match write_be_u256(s, cur_offset as u256) {
+        Result::Ok(n) => n,
+        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+    }
+    let flen = val.encoded_len()
+    let next_off = checked_add_len(cur_offset, flen)
+    Result::Ok((next, next_off))
+}
+
+/// Drops the running offset after Pass 1 completes.
+pub fn sol_encode_finish_head<K: ByteSink>(
+    _ acc: own Result<SolError, (K, usize)>,
+) -> Result<SolError, K> {
+    match acc {
+        Result::Ok((s, _off)) => Result::Ok(s),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+/// Encodes one dynamic field's tail payload (no-op for fixed fields).
+pub fn sol_encode_tail_field<T: SolEncode, K: ByteSink>(
+    _ acc: own Result<SolError, K>,
+    _ val: T,
+) -> Result<SolError, K> {
+    let s = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if T::IS_FIXED {
+        Result::Ok(s)
+    } else {
+        val.encode_to(s)
+    }
+}
+
+/// Validates head scope for permissive struct decoding and returns `(cursor, scope)`.
+pub fn sol_decode_perm_init<S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ head_size: usize,
+) -> Result<SolError, (ByteCursor<S>, usize)> {
+    let scope = cursor.remaining()
+    if scope < head_size {
+        cursor.abort()
+        return Result::Err(SolError::from_codec(CodecError::Truncated))
+    }
+    Result::Ok((cursor, scope))
+}
+
+/// Decodes one field at `head_offset` under the permissive policy.
+pub fn sol_decode_perm_field<T: SolDecode, S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ scope: usize,
+    _ head_offset: usize,
+) -> Result<SolError, T> {
+    if T::IS_FIXED {
+        let sub = match sol_cursor_slice(cursor, head_offset, T::HEAD_SIZE) {
+            Result::Ok(c) => c,
+            Result::Err(e) => return Result::Err(e),
+        }
+        return T::decode_permissive(sub)
+    }
+    let word_cur = match sol_cursor_slice(cursor, head_offset, WORD_BYTES) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(e),
+    }
+    let (off_u256, rest) = match word_cur.read_be_u256() {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+    }
+    rest.abort()
+    if off_u256 > MAX_SOL_OFFSET || off_u256 > (scope as u256) {
+        return Result::Err(SolError::InvalidOffset { offset: off_u256 })
+    }
+    let off: usize = off_u256.downcast_truncate()
+    let sub = match sol_cursor_slice(cursor, off, scope - off) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(e),
+    }
+    T::decode_permissive(sub)
+}
+
+/// O(1)-stack canonical Pass-1 state over an unbounded struct, backed by `HeadScan`.
+pub struct SolCanonHeadState<S: ByteSeq + Copy> {
+    pub cur: ByteCursor<S>,
+    pub head_cur: ByteCursor<S>,
+    pub scan: HeadScan,
+    pub scope: usize,
+}
+
+pub fn sol_decode_canon_init<S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ is_fixed: bool,
+    _ head_size: usize,
+) -> Result<SolError, SolCanonHeadState<S>> {
+    let scope = cursor.remaining()
+    if scope < head_size {
+        cursor.abort()
+        return Result::Err(SolError::from_codec(CodecError::Truncated))
+    }
+    if is_fixed && scope > head_size {
+        let pos = cursor.position() + head_size
+        let end = cursor.end()
+        cursor.abort()
+        return Result::Err(SolError::from_codec(CodecError::TrailingBytes { pos, end }))
+    }
+    Result::Ok(SolCanonHeadState {
+        cur: cursor,
+        head_cur: cursor,
+        scan: HeadScan::new(head_size, scope),
+        scope,
+    })
+}
+
+pub fn sol_decode_canon_step<T: SolLayout, S: ByteSeq + Copy>(
+    _ acc: own Result<SolError, SolCanonHeadState<S>>,
+) -> Result<SolError, SolCanonHeadState<S>> {
+    var st = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    if T::IS_FIXED {
+        let next_h = match st.head_cur.skip(T::HEAD_SIZE) {
+            Result::Ok(c) => c,
+            Result::Err(e) => {
+                st.cur.abort()
+                return Result::Err(SolError::from_codec(e))
+            }
+        }
+        st.head_cur = next_h
+    } else {
+        let (off_u256, next_h) = match st.head_cur.read_be_u256() {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                st.cur.abort()
+                return Result::Err(SolError::from_codec(e))
+            }
+        }
+        if off_u256 > MAX_SOL_OFFSET || off_u256 > (st.scope as u256) {
+            next_h.abort()
+            st.cur.abort()
+            return Result::Err(SolError::InvalidOffset { offset: off_u256 })
+        }
+        let off: usize = off_u256.downcast_truncate()
+        st.scan = match st.scan.step(off) {
+            Result::Ok(ns) => ns,
+            Result::Err(e) => {
+                next_h.abort()
+                st.cur.abort()
+                return Result::Err(SolError::from_codec(e))
+            }
+        }
+        st.head_cur = next_h
+    }
+    Result::Ok(st)
+}
+
+pub fn sol_decode_canon_finish<S: ByteSeq + Copy>(
+    _ acc: own Result<SolError, SolCanonHeadState<S>>,
+) -> Result<SolError, (ByteCursor<S>, usize)> {
+    let st = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    st.head_cur.abort()
+    match st.scan.finish() {
+        Result::Ok(_) => {}
+        Result::Err(e) => {
+            st.cur.abort()
+            return Result::Err(SolError::from_codec(e))
+        }
+    }
+    Result::Ok((st.cur, st.scope))
+}
+
+/// Reads an offset word already validated by Pass 1 at `head_offset`.
+pub fn sol_canon_read_off<S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ head_offset: usize,
+) -> usize {
+    let word_cur = match sol_cursor_slice(cursor, head_offset, WORD_BYTES) {
+        Result::Ok(c) => c,
+        Result::Err(_) => core::panic(),
+    }
+    let (off_u256, rest) = match word_cur.read_be_u256() {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    rest.abort()
+    off_u256.downcast_truncate()
+}
+
+/// Decodes a fixed-size field canonically at `head_offset` in O(1) stack.
+pub fn sol_decode_canon_fixed_field<T: SolDecode, S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ head_offset: usize,
+) -> Result<SolError, T> {
+    let sub = match sol_cursor_slice(cursor, head_offset, T::HEAD_SIZE) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(e),
+    }
+    T::decode_canonical(sub)
+}
+
+/// Decodes a dynamic field canonically over `[off, next_end)` in O(1) stack.
+pub fn sol_decode_canon_dyn_range<T: SolDecode, S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ off: usize,
+    _ next_end: usize,
+) -> Result<SolError, T> {
+    let sub = match sol_cursor_slice(cursor, off, next_end - off) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(e),
+    }
+    T::decode_canonical(sub)
+}
+
+/// Decodes one field in reverse order from `state = (head_off, next_end)` and
+/// returns `(value, (prev_head_off, updated_next_end))` in O(1) stack.
+pub fn sol_decode_canon_rev_step<T: SolDecode, S: ByteSeq + Copy>(
+    _ cursor: ByteCursor<S>,
+    _ state: (usize, usize),
+) -> Result<SolError, (T, (usize, usize))> {
+    let (head_off, next_end) = state
+    let field_head = head_off - field_head_size<T>()
+    if T::IS_FIXED {
+        let val = match sol_decode_canon_fixed_field<T, S>(cursor, field_head) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        return Result::Ok((val, (field_head, next_end)))
+    }
+    let off = sol_canon_read_off(cursor, field_head)
+    let val = match sol_decode_canon_dyn_range<T, S>(cursor, off, next_end) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    }
+    Result::Ok((val, (field_head, off)))
+}
+
+/// Validates Solidity field attributes (`#[indexed]`, `#[payable]`) on `subject`,
+/// reporting located diagnostics at the offending attribute span via `DiagSite::Attr`.
+pub fn validate_sol_field_attrs(_ subject: Type) uses (Reflect) {
+    let indexed_id = ident_of([105, 110, 100, 101, 120, 101, 100]) // "indexed"
+    let payable_id = ident_of([112, 97, 121, 97, 98, 108, 101]) // "payable"
+    let n = complete_field_count(subject)
+    var indexed_count: usize = 0
+    var i: usize = 0
+    while i < n {
+        let f = field(subject, i)
+        let ac = field_attr_count(f)
+        var field_indexed = false
+        var a_idx: usize = 0
+        while a_idx < ac {
+            let a = field_attr(f, a_idx)
+            let name = attr_name(a)
+            if ident_eq(name, indexed_id) {
+                if field_indexed {
+                    fail(
+                        DiagSite::Attr(a),
+                        [
+                            100, 117, 112, 108, 105, 99, 97, 116, 101, 32, 35, 91, 105, 110, 100,
+                            101, 120, 101, 100, 93, 32, 97, 116, 116, 114, 105, 98, 117, 116, 101,
+                        ], // "duplicate #[indexed] attribute"
+                    )
+                }
+                if attr_arg_count(a) > 0 || attr_value_kind(a) != AttrValueKind::None {
+                    fail(
+                        DiagSite::Attr(a),
+                        [
+                            35, 91, 105, 110, 100, 101, 120, 101, 100, 93, 32, 116, 97, 107, 101,
+                            115, 32, 110, 111, 32, 97, 114, 103, 117, 109, 101, 110, 116, 115,
+                        ], // "#[indexed] takes no arguments"
+                    )
+                }
+                field_indexed = true
+                indexed_count += 1
+                if indexed_count > 3 {
+                    fail(
+                        DiagSite::Attr(a),
+                        [
+                            97, 116, 32, 109, 111, 115, 116, 32, 51, 32, 35, 91, 105, 110, 100,
+                            101, 120, 101, 100, 93, 32, 102, 105, 101, 108, 100, 115,
+                        ], // "at most 3 #[indexed] fields"
+                    )
+                }
+            } else if ident_eq(name, payable_id) {
+                fail(
+                    DiagSite::Attr(a),
+                    [
+                        35, 91, 112, 97, 121, 97, 98, 108, 101, 93, 32, 105, 115, 32, 110, 111,
+                        116, 32, 118, 97, 108, 105, 100, 32, 111, 110, 32, 102, 105, 101, 108,
+                        100, 115,
+                    ], // "#[payable] is not valid on fields"
+                )
+            }
+            a_idx += 1
+        }
+        i += 1
+    }
+}
+
+// ============================================================================
+// Pure-Fe Solidity ABI Derive providers
+// ============================================================================
+
+/// Derives ordinary Solidity product traits for structs and tuples. `SolDecode` emits
+/// permissive and canonical decoders; `SolCompat` checks field attributes and signatures.
+/// Opt in explicitly per trait: `impl SolLayout for Header with (SolProduct)` and
+/// `impl SolEncode for Header with (SolProduct)`.
+pub struct SolProduct {}
+impl Copy for SolProduct {}
+
+impl Derive<trait SolLayout> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolLayout })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        var is_fixed_expr: Code<Expr> = quote { true }
+        var head_size_expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            is_fixed_expr = quote { (${is_fixed_expr}) && <${ft} as SolLayout>::IS_FIXED }
+            head_size_expr = quote { (${head_size_expr}) + field_head_size<${ft}>() }
+            i += 1
+        }
+        quote {
+            const IS_FIXED: bool = ${is_fixed_expr}
+            const HEAD_SIZE: usize = ${head_size_expr}
+            const FIXED_SIZE: usize = if (${is_fixed_expr}) { ${head_size_expr} } else { 0 }
+            const IS_PARAM_LIST: bool = false
+        }
+    }
+}
+
+impl Derive<trait SolEncode> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolEncode })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        let len_method: Code<Item> =
+            with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                var total_expr: Code<Expr> = quote { <Self as SolLayout>::HEAD_SIZE }
+                var i: usize = 0
+                while i < n {
+                    let f = field(subject, i)
+                    let ft = field_ty(f)
+                    let fv = scope.field(f)
+                    total_expr = quote {
+                        checked_add_len(
+                            ${total_expr},
+                            if <${ft} as SolLayout>::IS_FIXED {
+                                0
+                            } else {
+                                <${ft} as SolEncode>::encoded_len(${fv})
+                            },
+                        )
+                    }
+                    i += 1
+                }
+                quote {
+                    fn encoded_len(self) -> usize {
+                        let ${pat} = self
+                        ${total_expr}
+                    }
+                }
+            })
+
+        let enc_method: Code<Item> =
+            with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                bind_param<Item>(ident_of([115]), |sb: ParamBinding| {
+                    let sp = sb.pattern()
+                    let sv = sb.value()
+                    let labels = [ident_of("head"), ident_of("tail")]
+                    let steps = bind_locals<2>(labels, |bs: [ParamBinding; 2]| {
+                        let hp = bs[0].pattern()
+                        let head = bs[0].value()
+                        let tp = bs[1].pattern()
+                        let tail = bs[1].value()
+                        var heads = empty<Stmts>()
+                        var tails = empty<Stmts>()
+                        var i: usize = 0
+                        while i < n {
+                            let value = scope.field(field(subject, i))
+                            heads = append<Stmts>(heads, quote stmts {
+                                ${head} = sol_encode_head_field(${head}, ${value})
+                            })
+                            tails = append<Stmts>(tails, quote stmts {
+                                ${tail} = sol_encode_tail_field(${tail}, ${value})
+                            })
+                            i += 1
+                        }
+                        quote stmts {
+                            var ${hp} = sol_encode_head_init(${sv}, <Self as SolLayout>::HEAD_SIZE)
+                            ${heads}
+                            var ${tp} = sol_encode_finish_head(${head})
+                            ${tails}
+                            return ${tail}
+                        }
+                    })
+                    quote {
+                        fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+                            let ${pat} = self
+                            let ${sp} = sink
+                            ${steps}
+                        }
+                    }
+                })
+            })
+
+        append<Item>(len_method, enc_method)
+    }
+}
+
+/// Emit a reverse pass in batches of eight, four, two or one fields.
+/// Each field needs one binding for its value. The running offsets have
+/// the same type throughout the pass and share one mutable local.
+fn build_canon_pass2_rev(
+    _ subject: Type,
+    _ end: usize,
+    _ cursor: Code<Expr>,
+    _ offsets: Code<Expr>,
+    _ tail: Code<Init>,
+) -> Code<Stmts> uses (Reflect) {
+    if end >= 8 {
+        return decode_chunk<8>(subject, end, cursor, offsets, tail)
+    }
+    if end >= 4 {
+        return decode_chunk<4>(subject, end, cursor, offsets, tail)
+    }
+    if end >= 2 {
+        return decode_chunk<2>(subject, end, cursor, offsets, tail)
+    }
+    if end == 1 {
+        return decode_chunk<1>(subject, end, cursor, offsets, tail)
+    }
+    let ctor = construct(subject, tail)
+    quote stmts {
+        let value = ${ctor}
+        (${cursor}).abort()
+        return Result::Ok(value)
+    }
+}
+
+fn decode_chunk<const N: usize>(
+    _ subject: Type,
+    _ end: usize,
+    _ cursor: Code<Expr>,
+    _ offsets: Code<Expr>,
+    _ tail: Code<Init>,
+) -> Code<Stmts> uses (Reflect) where N > 0 {
+    let label = ident_of("field")
+    bind_locals<N>([label; N], |bindings: [ParamBinding; N]| {
+        var stmts = empty<Stmts>()
+        var inits = tail
+        var i: usize = 0
+        while i < N {
+            let ft = field_ty(field(subject, end - 1 - i))
+            let pat = bindings[i].pattern()
+            let step: Code<Stmts> = quote stmts {
+                let ${pat} = match sol_decode_canon_rev_step<${ft}, _>(${cursor}, ${offsets}) {
+                    Result::Ok((value, next)) => {
+                        ${offsets} = next
+                        value
+                    }
+                    Result::Err(e) => {
+                        (${cursor}).abort()
+                        return Result::Err(e)
+                    }
+                }
+            }
+            stmts = append<Stmts>(stmts, step)
+            // The reads run in reverse order. The constructor uses source order.
+            inits = append<Init>(init(bindings[i].value()), inits)
+            i += 1
+        }
+        let rest = build_canon_pass2_rev(subject, end - N, cursor, offsets, inits)
+        append<Stmts>(stmts, rest)
+    })
+}
+
+impl Derive<trait SolDecode> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolDecode })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        if n == 0 {
+            let empty_ctor = construct(subject, empty<Init>())
+            return quote {
+                fn decode_permissive<S: ByteSeq + Copy>(
+                    _ cursor: own ByteCursor<S>,
+                ) -> Result<SolError, Self> {
+                    cursor.abort()
+                    Result::Ok(${empty_ctor})
+                }
+
+                fn decode_canonical<S: ByteSeq + Copy>(
+                    _ cursor: own ByteCursor<S>,
+                ) -> Result<SolError, Self> {
+                    match cursor.finish() {
+                        Result::Ok(()) => Result::Ok(${empty_ctor}),
+                        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+                    }
+                }
+            }
+        }
+
+        let perm_method: Code<Item> = bind_param<Item>(ident_of([99]), |cb: ParamBinding| {
+            let cp = cb.pattern()
+            let cv = cb.value()
+            let labels = [ident_of("cursor"), ident_of("scope"), ident_of("offset")]
+            let body_stmts: Code<Stmts> = bind_locals<3>(labels, |bs: [ParamBinding; 3]| {
+                let cur_p = bs[0].pattern()
+                let cur_v = bs[0].value()
+                let scope_p = bs[1].pattern()
+                let scope_v = bs[1].value()
+                let offset_p = bs[2].pattern()
+                let offset_v = bs[2].value()
+
+                // Each initializer advances this shared offset after a successful decode.
+                var inits: Code<Init> = empty<Init>()
+                var i: usize = 0
+                while i < n {
+                    let ft = field_ty(field(subject, i))
+                    let f_expr: Code<Expr> = quote {
+                        match sol_decode_perm_field<${ft}, _>(${cur_v}, ${scope_v}, ${offset_v}) {
+                            Result::Ok(v) => {
+                                ${offset_v} = checked_add_len(${offset_v}, field_head_size<${ft}>())
+                                v
+                            },
+                            Result::Err(e) => {
+                                (${cur_v}).abort()
+                                return Result::Err(e)
+                            }
+                        }
+                    }
+                    inits = append<Init>(inits, init(f_expr))
+                    i += 1
+                }
+                let ctor = construct(subject, inits)
+                quote stmts {
+                    let (${cur_p}, ${scope_p}) = match sol_decode_perm_init(
+                        ${cv},
+                        <Self as SolLayout>::HEAD_SIZE,
+                    ) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(e),
+                    }
+                    var ${offset_p}: usize = 0
+                    let value = ${ctor}
+                    (${cur_v}).abort()
+                    return Result::Ok(value)
+                }
+            })
+            quote {
+                fn decode_permissive<S: ByteSeq + Copy>(
+                    _ cursor: own ByteCursor<S>,
+                ) -> Result<SolError, Self> {
+                    let ${cp} = cursor
+                    ${body_stmts}
+                }
+            }
+        })
+
+        let canon_method: Code<Item> = bind_param<Item>(ident_of([99]), |cb: ParamBinding| {
+            let cp = cb.pattern()
+            let cv = cb.value()
+            var head_acc: Code<Expr> = quote {
+                sol_decode_canon_init(
+                    ${cv},
+                    <Self as SolLayout>::IS_FIXED,
+                    <Self as SolLayout>::HEAD_SIZE,
+                )
+            }
+            var i: usize = 0
+            while i < n {
+                let ft = field_ty(field(subject, i))
+                head_acc = quote {
+                    sol_decode_canon_step<${ft}, _>(${head_acc})
+                }
+                i += 1
+            }
+
+            let labels = [ident_of("cursor"), ident_of("scope"), ident_of("offsets")]
+            let body_stmts: Code<Stmts> = bind_locals<3>(labels, |bs: [ParamBinding; 3]| {
+                let cur_p = bs[0].pattern()
+                let cur_v = bs[0].value()
+                let scope_p = bs[1].pattern()
+                let scope_v = bs[1].value()
+                let offsets_p = bs[2].pattern()
+                let offsets_v = bs[2].value()
+
+                let rev_stmts = build_canon_pass2_rev(
+                    subject,
+                    n,
+                    cur_v,
+                    offsets_v,
+                    empty<Init>(),
+                )
+                quote stmts {
+                    let (${cur_p}, ${scope_p}) = match sol_decode_canon_finish(${head_acc}) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(e),
+                    }
+                    var ${offsets_p} = (<Self as SolLayout>::HEAD_SIZE, ${scope_v})
+                    ${rev_stmts}
+                }
+            })
+            quote {
+                fn decode_canonical<S: ByteSeq + Copy>(
+                    _ cursor: own ByteCursor<S>,
+                ) -> Result<SolError, Self> {
+                    let ${cp} = cursor
+                    ${body_stmts}
+                }
+            }
+        })
+
+        append<Item>(perm_method, canon_method)
+    }
+}
+
+/// Builds the signature and its byte representation together. Each subtree
+/// writes to the same checked byte writer through the tuple AsBytes impl.
+/// A balanced split keeps the nesting logarithmic for wide records.
+fn signature_fields(
+    _ subject: Type,
+    _ first: usize,
+    _ count: usize,
+) -> (Code<Ty>, Code<Expr>) uses (Reflect) {
+    if count == 1 {
+        let ft = field_ty(field(subject, first))
+        return (quote type { <${ft} as SolCompat>::S }, quote { <${ft} as SolCompat>::SOL_TYPE })
+    }
+    let half = count / 2
+    let (lt, lv) = signature_fields(subject, first, half)
+    let (rt, rv) = signature_fields(subject, first + half, count - half)
+    (quote type { (${lt}, u8, ${rt}) }, quote { (${lv}, b',', ${rv}) })
+}
+
+impl Derive<trait SolCompat> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolCompat })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        validate_sol_field_attrs(subject)
+        let n = complete_field_count(subject)
+        if n == 0 {
+            return quote {
+                type S = String<2>
+                const SOL_TYPE: Self::S = "()"
+            }
+        }
+        let (types, values) = signature_fields(subject, 0, n)
+        quote {
+            type S = (u8, ${types}, u8)
+            const SOL_TYPE: Self::S = (b'(', ${values}, b')')
+        }
+    }
+}

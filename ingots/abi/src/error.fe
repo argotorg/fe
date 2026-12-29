@@ -1,0 +1,56 @@
+use core::codec::CodecError
+use core::marker::Copy
+use core::ops::Eq
+
+/// Pure, target-neutral Solidity ABI codec errors.
+pub enum SolError {
+    /// Framing, cursor, sink, or canonical offset-table error from `core::codec`.
+    Codec(CodecError),
+    /// Boolean word was neither `0` nor `1`.
+    InvalidBool { pub word: u256 },
+    /// Scalar word had non-canonical padding or sign-extension bits.
+    NonCanonical { pub word: u256 },
+    /// Dynamic offset exceeded `2^64 - 1` or pointed out of bounds.
+    InvalidOffset { pub offset: u256 },
+    /// Dynamic length exceeded `2^64 - 1`, capacity, or enclosing scope.
+    InvalidLength { pub len: u256 },
+    /// Canonical string payload contained invalid UTF-8 bytes.
+    InvalidUtf8,
+    /// Encoded byte length overflowed `usize`.
+    LengthOverflow,
+    /// Trailing padding bytes in a canonical bytes/string tail were non-zero.
+    NonZeroPadding,
+    /// Fixed-bytes width `N` was outside `1..=32`.
+    WidthOutOfRange { pub width: usize },
+}
+
+impl Copy for SolError {}
+
+impl SolError {
+    pub const fn from_codec(_ err: CodecError) -> Self {
+        SolError::Codec(err)
+    }
+}
+
+impl Eq for SolError {
+    const fn eq(self, _ other: Self) -> bool {
+        match (self, other) {
+            (SolError::Codec(a), SolError::Codec(b)) => a == b,
+            (SolError::InvalidBool { word: a }, SolError::InvalidBool { word: b }) => a == b,
+            (SolError::NonCanonical { word: a }, SolError::NonCanonical { word: b }) => a == b,
+            (SolError::InvalidOffset { offset: a }, SolError::InvalidOffset { offset: b }) => a == b,
+            (SolError::InvalidLength { len: a }, SolError::InvalidLength { len: b }) => a == b,
+            (SolError::InvalidUtf8, SolError::InvalidUtf8) => true,
+            (SolError::LengthOverflow, SolError::LengthOverflow) => true,
+            (SolError::NonZeroPadding, SolError::NonZeroPadding) => true,
+            (SolError::WidthOutOfRange { width: a }, SolError::WidthOutOfRange { width: b }) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}

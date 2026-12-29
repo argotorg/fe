@@ -1,0 +1,585 @@
+use core::{AsBytes, ByteWriter}
+use core::codec::{ByteCursor, ByteSeq, ByteSink, align_up, write_be_u256, write_zeros}
+use core::default::Default
+use core::marker::Copy
+use core::num::IntDowncast
+use core::ops::Eq
+use core::result::Result
+use ingot::error::SolError
+use ingot::layout::{
+    MAX_SOL_OFFSET, SolCompat, SolDecode, SolEncode, SolLayout, WORD_BYTES, checked_add_len,
+    decimal_digits,
+}
+
+/// Canonical `bytesN` type-name carrier (`bytes1`..`bytes32`).
+///
+/// `SolCompat` projects the decimal `bytes{N}` name without a const-generic
+/// range predicate; valid Solidity widths (`1 <= N <= 32`) are enforced by
+/// `SolFixedBytes::new`, `word`, `from_word`, encoding, and decoding.
+pub struct SolBytesName<const N: usize> {}
+
+impl<const N: usize> Copy for SolBytesName<N> {}
+
+impl<const N: usize> AsBytes for SolBytesName<N> {
+    const N: usize = 5 + decimal_digits(N)
+
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_byte(b'b')
+        out.push_byte(b'y')
+        out.push_byte(b't')
+        out.push_byte(b'e')
+        out.push_byte(b's')
+        var rem = N
+        var divisor: usize = 1
+        while rem >= 10 {
+            rem /= 10
+            divisor *= 10
+        }
+        rem = N
+        while divisor != 0 {
+            out.push_byte((48 + rem / divisor).downcast_truncate())
+            rem %= divisor
+            divisor /= 10
+        }
+    }
+}
+
+/// Pure, target-neutral 20-byte Ethereum address (`address`).
+pub struct SolAddress {
+    pub inner: u256,
+}
+
+impl Copy for SolAddress {}
+
+impl Default for SolAddress {
+    fn default() -> Self {
+        Self { inner: 0 }
+    }
+}
+
+impl Eq for SolAddress {
+    const fn eq(self, _ other: Self) -> bool {
+        self.inner == other.inner
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        self.inner != other.inner
+    }
+}
+
+impl SolAddress {
+    pub const fn from_u256(_ value: u256) -> Result<SolError, Self> {
+        if value >> 160 != 0 {
+            return Result::Err(SolError::NonCanonical { word: value })
+        }
+        Result::Ok(Self { inner: value })
+    }
+}
+
+impl SolLayout for SolAddress {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+
+impl SolEncode for SolAddress {
+    fn encoded_len(self) -> usize {
+        WORD_BYTES
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        if self.inner >> 160 != 0 {
+            sink.abort()
+            return Result::Err(SolError::NonCanonical { word: self.inner })
+        }
+        match write_be_u256(sink, self.inner) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        }
+    }
+}
+
+impl SolDecode for SolAddress {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let (word, rest) = match cursor.read_be_u256() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        rest.abort()
+        SolAddress::from_u256(word)
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let (word, rest) = match cursor.read_be_u256() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        match rest.finish() {
+            Result::Ok(()) => {}
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        SolAddress::from_u256(word)
+    }
+}
+
+impl SolCompat for SolAddress {
+    type S = String<7>
+    const SOL_TYPE: Self::S = "address"
+}
+
+/// Pure Solidity `bytesN` (`1 <= N <= 32`) with right-aligned `val` storage
+/// and left-aligned zero-padded wire representation.
+pub struct SolFixedBytes<const N: usize> {
+    pub val: u256,
+}
+
+impl<const N: usize> Copy for SolFixedBytes<N> {}
+
+impl<const N: usize> Default for SolFixedBytes<N> {
+    fn default() -> Self {
+        Self { val: 0 }
+    }
+}
+
+impl<const N: usize> Eq for SolFixedBytes<N> {
+    const fn eq(self, _ other: Self) -> bool {
+        self.val == other.val
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        self.val != other.val
+    }
+}
+
+impl<const N: usize> SolFixedBytes<N> {
+    pub const fn new(_ val: u256) -> Result<SolError, Self> {
+        if N == 0 || N > 32 {
+            return Result::Err(SolError::WidthOutOfRange { width: N })
+        }
+        if N < 32 && (val >> ((N * 8) as u256)) != 0 {
+            return Result::Err(SolError::NonCanonical { word: val })
+        }
+        Result::Ok(Self { val })
+    }
+
+    pub const fn word(self) -> Result<SolError, u256> {
+        if N == 0 || N > 32 {
+            return Result::Err(SolError::WidthOutOfRange { width: N })
+        }
+        if N == 32 {
+            return Result::Ok(self.val)
+        }
+        if (self.val >> ((N * 8) as u256)) != 0 {
+            return Result::Err(SolError::NonCanonical { word: self.val })
+        }
+        Result::Ok(self.val << (((32 - N) * 8) as u256))
+    }
+
+    pub const fn from_word(_ word: u256) -> Result<SolError, Self> {
+        if N == 0 || N > 32 {
+            return Result::Err(SolError::WidthOutOfRange { width: N })
+        }
+        if N == 32 {
+            return Result::Ok(Self { val: word })
+        }
+        if (word << ((N * 8) as u256)) != 0 {
+            return Result::Err(SolError::NonCanonical { word })
+        }
+        Result::Ok(Self {
+            val: word >> (((32 - N) * 8) as u256),
+        })
+    }
+}
+
+impl<const N: usize> SolLayout for SolFixedBytes<N> {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = WORD_BYTES
+    const IS_PARAM_LIST: bool = false
+}
+
+impl<const N: usize> SolEncode for SolFixedBytes<N> {
+    fn encoded_len(self) -> usize {
+        WORD_BYTES
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        let w = match self.word() {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                sink.abort()
+                return Result::Err(e)
+            }
+        }
+        match write_be_u256(sink, w) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        }
+    }
+}
+
+impl<const N: usize> SolDecode for SolFixedBytes<N> {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let (word, rest) = match cursor.read_be_u256() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        rest.abort()
+        SolFixedBytes<N>::from_word(word)
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let (word, rest) = match cursor.read_be_u256() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        match rest.finish() {
+            Result::Ok(()) => {}
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        SolFixedBytes<N>::from_word(word)
+    }
+}
+
+impl<const N: usize> SolCompat for SolFixedBytes<N> {
+    type S = SolBytesName<N>
+    const SOL_TYPE: Self::S = SolBytesName<N> {}
+}
+
+/// Pure, bounded dynamic byte array (`bytes`) with `align_up` and `write_zeros`.
+pub struct SolDynBytes<const MAX: usize> {
+    pub data: [u8; MAX],
+    pub len: usize,
+}
+
+impl<const MAX: usize> Copy for SolDynBytes<MAX> {}
+
+impl<const MAX: usize> Default for SolDynBytes<MAX> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const MAX: usize> Eq for SolDynBytes<MAX> {
+    const fn eq(self, _ other: Self) -> bool {
+        if self.len != other.len {
+            return false
+        }
+        var i: usize = 0
+        while i < self.len {
+            if self.data[i] != other.data[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const MAX: usize> SolDynBytes<MAX> {
+    pub const fn empty() -> Self {
+        Self {
+            data: [0; MAX],
+            len: 0,
+        }
+    }
+
+    pub const fn from_parts(_ data: [u8; MAX], _ len: usize) -> Result<SolError, Self> {
+        if len > MAX {
+            return Result::Err(SolError::InvalidLength { len: len as u256 })
+        }
+        Result::Ok(Self { data, len })
+    }
+}
+
+fn encode_dyn_bytes_body<const MAX: usize, K: ByteSink>(
+    _ data: [u8; MAX],
+    _ len: usize,
+    _ sink: own K,
+) -> Result<SolError, K> {
+    let padded = match align_up(len, WORD_BYTES) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            sink.abort()
+            return Result::Err(SolError::from_codec(e))
+        }
+    }
+    var s = match write_be_u256(sink, len as u256) {
+        Result::Ok(next) => next,
+        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+    }
+    var i: usize = 0
+    while i < len {
+        s = match s.write_byte(data[i]) {
+            Result::Ok(next) => next,
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        i += 1
+    }
+    match write_zeros(s, padded - len) {
+        Result::Ok(next) => Result::Ok(next),
+        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+    }
+}
+
+fn decode_dyn_bytes_body<const MAX: usize, S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ canonical: bool,
+) -> Result<SolError, ([u8; MAX], usize)> {
+    let (len_u256, var cur) = match cursor.read_be_u256() {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+    }
+    if len_u256 > MAX_SOL_OFFSET || len_u256 > (MAX as u256) {
+        cur.abort()
+        return Result::Err(SolError::InvalidLength { len: len_u256 })
+    }
+    let len: usize = len_u256.downcast_truncate()
+    if len > cur.remaining() {
+        cur.abort()
+        return Result::Err(SolError::InvalidLength { len: len_u256 })
+    }
+    var data: [u8; MAX] = [0; MAX]
+    var i: usize = 0
+    while i < len {
+        let (b, next) = match cur.read_u8() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+        data[i] = b
+        cur = next
+        i += 1
+    }
+    if canonical {
+        let padded = match align_up(len, WORD_BYTES) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                cur.abort()
+                return Result::Err(SolError::from_codec(e))
+            }
+        }
+        let pad = padded - len
+        var p: usize = 0
+        while p < pad {
+            let (b, next) = match cur.read_u8() {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+            }
+            cur = next
+            if b != 0 {
+                cur.abort()
+                return Result::Err(SolError::NonZeroPadding)
+            }
+            p += 1
+        }
+        match cur.finish() {
+            Result::Ok(()) => {}
+            Result::Err(e) => return Result::Err(SolError::from_codec(e)),
+        }
+    } else {
+        cur.abort()
+    }
+    Result::Ok((data, len))
+}
+
+impl<const MAX: usize> SolLayout for SolDynBytes<MAX> {
+    const IS_FIXED: bool = false
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = 0
+    const IS_PARAM_LIST: bool = false
+}
+
+impl<const MAX: usize> SolEncode for SolDynBytes<MAX> {
+    fn encoded_len(self) -> usize {
+        let padded = match align_up(self.len, WORD_BYTES) {
+            Result::Ok(v) => v,
+            Result::Err(_) => core::panic(),
+        }
+        checked_add_len(WORD_BYTES, padded)
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        encode_dyn_bytes_body(self.data, self.len, sink)
+    }
+}
+
+impl<const MAX: usize> SolDecode for SolDynBytes<MAX> {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        match decode_dyn_bytes_body<MAX, S>(cursor, false) {
+            Result::Ok((data, len)) => Result::Ok(Self { data, len }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        match decode_dyn_bytes_body<MAX, S>(cursor, true) {
+            Result::Ok((data, len)) => Result::Ok(Self { data, len }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl<const MAX: usize> SolCompat for SolDynBytes<MAX> {
+    type S = String<5>
+    const SOL_TYPE: Self::S = "bytes"
+}
+
+/// Validates RFC 3629 UTF-8 over `data[0..len]`.
+pub const fn is_valid_utf8<const MAX: usize>(_ data: [u8; MAX], _ len: usize) -> bool {
+    var i: usize = 0
+    while i < len {
+        let b0 = data[i]
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xc2 && b0 <= 0xdf {
+            if i + 1 >= len {
+                return false
+            }
+            let b1 = data[i + 1]
+            if (b1 & 0xc0) != 0x80 {
+                return false
+            }
+            i += 2
+        } else if b0 >= 0xe0 && b0 <= 0xef {
+            if i + 2 >= len {
+                return false
+            }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+                return false
+            }
+            if b0 == 0xe0 && b1 < 0xa0 {
+                return false
+            }
+            if b0 == 0xed && b1 >= 0xa0 {
+                return false
+            }
+            i += 3
+        } else if b0 >= 0xf0 && b0 <= 0xf4 {
+            if i + 3 >= len {
+                return false
+            }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+                return false
+            }
+            if b0 == 0xf0 && b1 < 0x90 {
+                return false
+            }
+            if b0 == 0xf4 && b1 >= 0x90 {
+                return false
+            }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Pure, bounded UTF-8 dynamic string (`string`) using `align_up` and `write_zeros`.
+pub struct SolDynString<const MAX: usize> {
+    pub data: [u8; MAX],
+    pub len: usize,
+}
+
+impl<const MAX: usize> Copy for SolDynString<MAX> {}
+
+impl<const MAX: usize> Default for SolDynString<MAX> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const MAX: usize> Eq for SolDynString<MAX> {
+    const fn eq(self, _ other: Self) -> bool {
+        if self.len != other.len {
+            return false
+        }
+        var i: usize = 0
+        while i < self.len {
+            if self.data[i] != other.data[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const MAX: usize> SolDynString<MAX> {
+    pub const fn empty() -> Self {
+        Self {
+            data: [0; MAX],
+            len: 0,
+        }
+    }
+
+    pub const fn from_parts(_ data: [u8; MAX], _ len: usize) -> Result<SolError, Self> {
+        if len > MAX {
+            return Result::Err(SolError::InvalidLength { len: len as u256 })
+        }
+        if !is_valid_utf8(data, len) {
+            return Result::Err(SolError::InvalidUtf8)
+        }
+        Result::Ok(Self { data, len })
+    }
+}
+
+impl<const MAX: usize> SolLayout for SolDynString<MAX> {
+    const IS_FIXED: bool = false
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = 0
+    const IS_PARAM_LIST: bool = false
+}
+
+impl<const MAX: usize> SolEncode for SolDynString<MAX> {
+    fn encoded_len(self) -> usize {
+        let padded = match align_up(self.len, WORD_BYTES) {
+            Result::Ok(v) => v,
+            Result::Err(_) => core::panic(),
+        }
+        checked_add_len(WORD_BYTES, padded)
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+        encode_dyn_bytes_body(self.data, self.len, sink)
+    }
+}
+
+impl<const MAX: usize> SolDecode for SolDynString<MAX> {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        match decode_dyn_bytes_body<MAX, S>(cursor, false) {
+            Result::Ok((data, len)) => Result::Ok(Self { data, len }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        let (data, len) = match decode_dyn_bytes_body<MAX, S>(cursor, true) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        if !is_valid_utf8(data, len) {
+            return Result::Err(SolError::InvalidUtf8)
+        }
+        Result::Ok(Self { data, len })
+    }
+}
+
+impl<const MAX: usize> SolCompat for SolDynString<MAX> {
+    type S = String<6>
+    const SOL_TYPE: Self::S = "string"
+}
