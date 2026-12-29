@@ -1,0 +1,39 @@
+use core::codec::ByteSeq
+use core::num::IntDowncast
+use ingot::code::decode_with
+use ingot::machine::execute
+use ingot::spec::demand
+
+// The additional single-byte operations are MUL, SLOAD and SSTORE.
+// This analysis takes no suggestions, even for the argument positions.
+const EXTRA: u256 = (1 << 0x02) | (1 << 0x54) | (1 << 0x55)
+
+pub(ingot) struct Inputs<S> { pub creation: S, pub runtime: S }
+
+impl<S: Copy> Copy for Inputs<S> {}
+
+pub(ingot) fn check_range<S: ByteSeq + Copy>(_ inputs: Inputs<S>, _ lo: usize, _ hi: usize) -> u32 {
+    let creation = inputs.creation
+    let runtime = inputs.runtime
+    let n = runtime.byte_len()
+    let init = decode_with(creation, creation.byte_len() - n, EXTRA)
+    let run = decode_with(runtime, n, EXTRA)
+    if !init.valid || !run.valid {
+        return 1
+    }
+    var i = lo
+    while i < hi {
+        let call = demand(i)
+        let verdict = if call.creation {
+            execute(creation, init, call, n)
+        } else {
+            execute(runtime, run, call, n)
+        }
+        if verdict != 0 {
+            let row: u32 = i.downcast().unwrap()
+            return verdict + row
+        }
+        i += 1
+    }
+    0
+}

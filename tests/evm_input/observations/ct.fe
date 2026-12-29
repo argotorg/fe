@@ -1,0 +1,56 @@
+use core::asset::{Asset, Assets, open}
+use core::meta::{Code, DiagSite, Generate, Item, empty, fail}
+use core::reflect::Reflect
+use ingot::analysis::Inputs
+use ingot::check::{self, Piece}
+use ingot::spec::CASES
+
+// All four checks read the same immutable inputs. Each constant gets the
+// ordinary evaluation allowance. The corresponding Wasm call uses one piece.
+const fn inputs() -> Inputs<Asset> uses (Assets) {
+    Inputs { creation: open("creation.bin"), runtime: open("runtime.bin") }
+}
+
+const ENTRY: Piece<0, 12> uses (Assets) = check::inspect(inputs())
+const ADD: Piece<12, 15> uses (Assets) = check::inspect(inputs())
+const BAD_MIX: Piece<15, 19> uses (Assets) = check::inspect(inputs())
+const MIX: Piece<19, CASES> uses (Assets) = check::inspect(inputs())
+
+const VERDICT: u32 uses (Assets) = check::finish(
+    inputs(),
+    ENTRY.followed_by(ADD).followed_by(BAD_MIX.followed_by(MIX)),
+)
+
+struct CheckCounter {}
+impl Generate for CheckCounter {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        if VERDICT == 2 {
+            fail(DiagSite::Call, "checked images differ")
+        }
+        if VERDICT == 1 {
+            fail(
+                DiagSite::Call,
+                "unverified input format or runtime suffix",
+            )
+        }
+        if VERDICT >= 500 {
+            fail(DiagSite::Call, "counter analysis is inconclusive")
+        }
+        if VERDICT >= 400 {
+            fail(DiagSite::Call, "cannot verify counter overflow handling")
+        }
+        if VERDICT >= 300 {
+            fail(DiagSite::Call, "cannot verify counter reply")
+        }
+        if VERDICT >= 200 {
+            fail(DiagSite::Call, "cannot verify stored counter")
+        }
+        if VERDICT != 0 {
+            fail(DiagSite::Call, "cannot verify counter exit")
+        }
+        empty<Item>()
+    }
+}
+
+mod checked with (CheckCounter)

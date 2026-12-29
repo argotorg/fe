@@ -1,0 +1,127 @@
+// The public counter, independent of the generated encoders and both
+// dispatch trees. The three selectors are for get(), add(uint32) and
+// mix(uint32,uint32,uint32), in increasing order.
+use ingot::linear::{LIMIT, OLD, Sum, Value}
+use ingot::word::{MAX, Word, any, exact}
+
+const GET: u256 = 0x6d4ce63c
+const ADD: u256 = 0xcbe3a072
+const MIX: u256 = 0xdf5f8908
+const KEYS: [u256; 3] = [GET, ADD, MIX]
+pub(ingot) const CASES: usize = 20
+
+// The selector and argument of the 36-byte revert on checked overflow.
+pub(ingot) const PANIC: u256 = 0x4e487b71
+pub(ingot) const ARITHMETIC: u256 = 0x11
+
+pub(ingot) enum Goal {
+    Install,
+    Reject,
+    Read,
+    Update(Sum),
+}
+impl Copy for Goal {}
+
+pub(ingot) struct Call {
+    pub creation: bool,
+    pub payment: Word,
+    pub size: Word,
+    pub first: Word,
+    pub arguments: [Value; 3],
+    pub goal: Goal,
+}
+impl Copy for Call {}
+
+impl Call {
+    pub fn total(self) -> Sum {
+        match self.goal {
+            Goal::Update(p) => p,
+            _ => OLD,
+        }
+    }
+}
+
+fn prefix(_ lo: u256, _ hi: u256) -> Word {
+    Word { low: lo << 224, high: (hi << 224) | (MAX >> 32) }
+}
+
+pub(ingot) fn demand(_ row: usize) -> Call {
+    let none = exact(0)
+    let paid = Word { low: 1, high: MAX }
+    var call = Call {
+        creation: row < 2,
+        payment: none,
+        size: any(),
+        first: any(),
+        arguments: [Value::Range(any()); 3],
+        goal: Goal::Reject,
+    }
+    if row < 2 {
+        call.size = none
+        call.first = none
+        if row == 0 {
+            call.goal = Goal::Install
+        } else {
+            call.payment = paid
+        }
+        return call
+    }
+    if row == 2 {
+        call.payment = paid
+        return call
+    }
+    // A zero-padded short selector has last byte zero, unlike every
+    // declared key. Four gaps therefore cover all short calls too.
+    if row < 11 {
+        let i = (row - 3) % 4
+        let lo = if i == 0 { 0 } else { KEYS[i - 1] + 1 }
+        let hi = if i == 3 { LIMIT } else { KEYS[i] - 1 }
+        call.first = prefix(lo, hi)
+        call.size = if row < 7 {
+            Word { low: 0, high: 3 }
+        } else {
+            Word { low: 4, high: MAX }
+        }
+        return call
+    }
+    if row == 11 {
+        call.first = prefix(GET, GET)
+        call.size = Word { low: 4, high: MAX }
+        call.goal = Goal::Read
+        return call
+    }
+
+    // Each method has a short class, one for each possible first bad
+    // word, and a final class with independent canonical arguments.
+    let mix = row >= 15
+    let key = if mix { MIX } else { ADD }
+    let min: u256 = if mix { 100 } else { 36 }
+    let index = if mix { row - 15 } else { row - 12 }
+    call.first = prefix(key, key)
+    if index == 0 {
+        call.size = Word { low: 4, high: min - 1 }
+        return call
+    }
+    call.size = Word { low: min, high: MAX }
+    let vars = [
+        Sum { state: 0, a: 1, b: 0, c: 0 },
+        Sum { state: 0, a: 0, b: 1, c: 0 },
+        Sum { state: 0, a: 0, b: 0, c: 1 },
+    ]
+    var i: usize = 0
+    while i < index - 1 {
+        call.arguments[i] = Value::Linear(vars[i])
+        i += 1
+    }
+    if row == 14 || row == 19 {
+        let total = if mix {
+            Sum { state: 1, a: 100, b: 10, c: 1 }
+        } else {
+            Sum { state: 1, a: 1, b: 0, c: 0 }
+        }
+        call.goal = Goal::Update(total)
+    } else {
+        call.arguments[i] = Value::Range(Word { low: LIMIT + 1, high: MAX })
+    }
+    call
+}

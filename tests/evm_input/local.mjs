@@ -94,3 +94,7 @@ export async function call(to, hex, value = "0x0") {
 export async function balance(to) {
     return BigInt(await result("eth_getBalance", [to, "latest"]))
 }
+
+export async function storageZero(to) {
+    return BigInt(await result("eth_getStorageAt", [to, "0x0", "latest"]))
+}

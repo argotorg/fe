@@ -122,6 +122,41 @@ Only the last command is needed to replay saved inputs. It uses Node.js and the 
 
 The host limits each input buffer to 65,536 bytes. This adapter takes two buffers for the program and one for the index. The checker accepts no host import except the Fe failure hook. The host supplies bytes and manages memory. The verdict comes from the Fe code in the module. This separates replay from the compiler's evaluator and asset reader. The compiler still produces the module, and shared primitive semantics remain assumptions.
 
+### Check the stored value and reply in optimized bytecode
+
+From state 10, `mix(2, 7, 1)` must return 281 and store 281. One test contract returns 281 but stores 2. A second stores 281 but returns 7. The example in `observations` checks both requirements on the emitted bytes. It also checks that an addition past the maximum `u32` reverts with the arithmetic panic and preserves the old state.
+
+```sh
+run_bounded env FE="$FE" node "$examples/observations.mjs"
+```
+
+Two further programs test the difference between premature failure and rollback. Doubling an input of 2,147,483,648 overflows before an otherwise valid addition. The checker refuses this program. A second writes 99 before attempting the addition. On overflow, the EVM undoes that write. A valid addition overwrites it with the correct sum. The checker accepts this behavior.
+
+The script checks each distinct pair of creation and runtime images in compile-time Fe and WebAssembly. It deliberately deploys the altered contracts on a local EVM. It compares exact replies and revert data, transaction status, storage slot zero, `get()` and balance. A separate test tries to combine the passing cases of two faulty constructors. The checker compares the exact bytes at each join and at the final result. The script also changes each of the two multipliers to every other one-byte value in both generated programs and checks those edits in WebAssembly.
+
+An overflow must return the exact 36-byte panic. A write at offset four replaces the last 28 bytes of the first word. Changing a bit in that overwritten region leaves the result unchanged. Changing a visible selector byte or the panic code fails the overflow check. Moving the write to offset five is outside the supported memory operations and yields no approval.
+
+The independent specification in `observations/src/spec.fe` covers installation, payments, short and unknown selectors, truncated arguments, invalid words and valid calls with arbitrary trailing data. The state starts at 10. For a valid call the checker follows the coefficients of the old state and the three arguments. For example, the required coefficients for `mix` are `(1, 100, 10, 1)`. Each intermediate overflow check must be justified by the specified total, and the whole total must be checked. Each failure path must produce the expected panic. Both the reply and the resulting slot must equal the total on success.
+
+For standalone replay, use the images built under “Generate both sides from requests”. Keep the manifest beside the module.
+
+```sh
+src="$out/observations-source"
+mkdir -p "$src/src"
+printf '%s\n' '[ingot]' 'name = "check_counter"' 'version = "0.1.0"' > "$src/fe.toml"
+for file in check code frame word
+do
+    cp "$examples/image/src/$file.fe" "$src/src/"
+done
+cp "$examples/image/guest.fe" "$examples"/observations/src/*.fe "$src/src/"
+cp "$examples/observations/wasm.fe" "$src/src/lib.fe"
+run_bounded "$FE" build --backend wasm --emit wasm --out-dir "$out/observations" "$src"
+pair="$out/protocol/GeneratedCounter"
+run_bounded node "$examples/observations/host.mjs" "$out/observations" "$pair.bin" "$pair.runtime.bin"
+```
+
+Only `accepted` with exit status zero approves a pair. An unverified obligation can indicate an unsupported program. The checker assumes a Cancun EVM, sufficient gas, fresh deployment of the supplied code without constructor arguments and a single `u32` slot. It handles a restricted instruction set, 1,024 executable bytes per section, 16 stack slots, five aligned memory words, one terminal unaligned panic write and at most 512 steps per case including the overflow paths. It depends on the checker's own compilation. A private field rotation reversed by a handler can produce exactly the same public bytecode. The earlier argument check remains necessary to check the private request itself.
+
 ## Explicit deployment and runtime functions
 
 Three independent builds expose the same four calls. The ordinary contract uses named receivers. The second example writes the deployment and runtime functions by hand. The third generates both functions and derives the dispatcher from actor requests. It has no `contract` or `recv` declaration.

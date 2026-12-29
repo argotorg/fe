@@ -1,0 +1,157 @@
+// A linear form denotes a function of the old slot and three independent
+// u32 arguments. Coefficients are at most LIMIT. The maximum possible
+// value of a retained form is 4 * LIMIT * LIMIT, well below a u256.
+use ingot::frame::Refinement
+use ingot::word::{MAX, Word, any, exact}
+
+pub(ingot) const LIMIT: u256 = 0xffffffff
+
+pub(ingot) struct Sum { pub state: u256, pub a: u256, pub b: u256, pub c: u256 }
+impl Copy for Sum {}
+
+pub(ingot) const OLD: Sum = Sum { state: 1, a: 0, b: 0, c: 0 }
+
+impl Sum {
+    pub fn within(self, _ q: Sum) -> bool {
+        self.state <= q.state && self.a <= q.a && self.b <= q.b && self.c <= q.c
+    }
+
+    pub fn same(self, _ q: Sum) -> bool {
+        self.within(q) && q.within(self)
+    }
+
+    fn upper(self) -> u256 {
+        (self.state + self.a + self.b + self.c) * LIMIT
+    }
+
+    fn checked(self) -> Value {
+        if self.state > LIMIT || self.a > LIMIT || self.b > LIMIT || self.c > LIMIT {
+            return Value::Range(any())
+        }
+        Value::Linear(self)
+    }
+
+    fn plus(self, _ q: Sum) -> Value {
+        Sum { state: self.state + q.state, a: self.a + q.a, b: self.b + q.b, c: self.c + q.c }
+            .checked()
+    }
+
+    fn times(self, _ x: Word) -> Value {
+        if !x.known() || x.low > LIMIT {
+            return Value::Range(any())
+        }
+        Sum { state: self.state * x.low, a: self.a * x.low, b: self.b * x.low, c: self.c * x.low }
+            .checked()
+    }
+}
+
+// Low(p) is p modulo 2^32. Guard(p, true) is the proposition p <= LIMIT.
+// Guard(p, false) is its negation. A successful comparison lets subsequent
+// uses of the same low word recover the exact linear expression.
+pub(ingot) enum Value {
+    Range(Word),
+    Linear(Sum),
+    Low(Sum),
+    Guard(Sum, bool),
+}
+impl Copy for Value {}
+
+pub(ingot) fn literal(_ n: u256) -> Value {
+    Value::Range(exact(n))
+}
+
+impl Refinement<Value> for Sum {
+    fn apply(self, _ x: Value) -> Value {
+        match x {
+            Value::Low(p) => {
+                if p.within(self) {
+                    return Value::Linear(p)
+                }
+                x
+            },
+            _ => x,
+        }
+    }
+}
+
+impl Value {
+    pub fn bounds(self) -> Word {
+        match self {
+            Value::Range(x) => x,
+            Value::Linear(p) => Word { low: 0, high: p.upper() },
+            Value::Low(_) => Word { low: 0, high: LIMIT },
+            Value::Guard(_, _) => Word { low: 0, high: 1 },
+        }
+    }
+
+    pub fn represents(self, _ goal: Sum) -> bool {
+        match self {
+            Value::Linear(p) => p.same(goal),
+            _ => false,
+        }
+    }
+
+    pub fn is_zero(self) -> Value {
+        match self {
+            Value::Guard(p, fits) => Value::Guard(p, !fits),
+            _ => Value::Range(self.bounds().is_zero()),
+        }
+    }
+
+    pub fn binary(self, _ op: u8, _ rhs: Value) -> Value {
+        // SHL takes the shift count from the top of the stack. A shift
+        // by fewer than 32 bits is multiplication by a bounded constant.
+        if op == 0x1b {
+            match (self, rhs) {
+                (Value::Range(n), Value::Linear(p)) => {
+                    if n.known() && n.low < 32 {
+                        return p.times(exact(1 << n.low))
+                    }
+                },
+                _ => (),
+            }
+        }
+        // Collect the symmetric cases once. All other operations retain
+        // EVM operand order in the range calculation below.
+        let operands = match rhs {
+            Value::Linear(_) => (rhs, self),
+            _ => (self, rhs),
+        }
+        match operands {
+            (Value::Linear(p), Value::Linear(q)) => {
+                if op == 0x01 {
+                    return p.plus(q)
+                }
+            },
+            (Value::Linear(p), Value::Range(x)) => {
+                if op == 0x02 {
+                    return p.times(x)
+                }
+                if op == 0x16 && x.is(LIMIT) {
+                    if p.upper() <= LIMIT {
+                        return Value::Linear(p)
+                    }
+                    return Value::Low(p)
+                }
+                if op == 0x01 && x.is(0) {
+                    return Value::Linear(p)
+                }
+            },
+            (Value::Linear(p), Value::Low(q)) => {
+                if op == 0x14 && p.same(q) {
+                    return Value::Guard(p, true)
+                }
+            },
+            _ => (),
+        }
+        let x = self.bounds()
+        let y = rhs.bounds()
+        if op == 0x02 {
+            if x.high == 0 || y.high <= MAX / x.high {
+                return Value::Range(Word { low: x.low * y.low, high: x.high * y.high })
+            }
+            return Value::Range(any())
+        }
+        Value::Range(x.binary(op, y))
+    }
+}

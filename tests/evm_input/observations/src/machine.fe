@@ -1,0 +1,296 @@
+use core::codec::ByteSeq
+use core::num::IntDowncast
+use core::option::Option
+use ingot::code::{Shape, binary, push, shuffle}
+use ingot::frame::{Frame, Refinement, start}
+use ingot::linear::{OLD, Sum, Value, literal}
+use ingot::spec::{ARITHMETIC, PANIC, Call, Goal}
+use ingot::word::Word
+
+// A successful return has two obligations. The observation after a revert
+// is always the incoming slot, even if a store preceded the revert.
+const EXIT: u32 = 100
+const SLOT: u32 = 200
+const REPLY: u32 = 300
+const OVERFLOW: u32 = 400
+const UNKNOWN: u32 = 500
+
+struct Machine {
+    f: Frame<Value>,
+    memory: [Value; 5],
+    slot: Value,
+    wrote: bool,
+    copied: bool,
+    word_at_four: Option<Word>,
+    checks_total: bool,
+    within_total: bool,
+}
+impl Copy for Machine {}
+
+impl Machine {
+    fn refine(mut self, _ proof: Sum) {
+        self.f.refine(proof)
+        self.slot = proof.apply(self.slot)
+        var i: usize = 0
+        while i < 5 {
+            self.memory[i] = proof.apply(self.memory[i])
+            i += 1
+        }
+    }
+
+    fn load(mut self, _ call: Call) {
+        let offset = self.f.pop().bounds()
+        if offset.is(0) {
+            self.f.push(Value::Range(call.first))
+        } else if offset.is(4) {
+            self.f.push(call.arguments[0])
+        } else if offset.is(36) {
+            self.f.push(call.arguments[1])
+        } else if offset.is(68) {
+            self.f.push(call.arguments[2])
+        } else {
+            self.f.ok = false
+        }
+    }
+
+    fn storage(mut self, _ write: bool) {
+        if !self.f.pop().bounds().is(0) {
+            self.f.ok = false
+            return
+        }
+        if write {
+            self.slot = self.f.pop()
+            self.wrote = true
+        } else {
+            let x = self.slot
+            self.f.push(x)
+        }
+    }
+
+    fn access(mut self, _ write: bool) {
+        // The last store may overlap the first two words. Keep the new
+        // bytes separately and forbid further access through stale words.
+        if self.word_at_four.is_some() {
+            self.f.ok = false
+            return
+        }
+        let offset = self.f.pop().bounds()
+        if write && offset.is(4) {
+            self.word_at_four = Option::Some(self.f.pop().bounds())
+            return
+        }
+        if !offset.known() || offset.low > 128 || offset.low % 32 != 0 {
+            self.f.ok = false
+            return
+        }
+        let i: usize = (offset.low / 32).downcast().unwrap()
+        if write {
+            let x = self.f.pop()
+            self.memory[i] = x
+        } else {
+            let x = self.memory[i]
+            self.f.push(x)
+        }
+    }
+
+    fn install(mut self, _ start_at: usize, _ n: usize) {
+        let dest = self.f.pop().bounds()
+        let origin = self.f.pop().bounds()
+        let size = self.f.pop().bounds()
+        if !dest.is(0) || !origin.is(start_at as u256) || !size.is(n as u256) {
+            self.f.ok = false
+            return
+        }
+        self.copied = true
+    }
+
+    fn finish(mut self, _ call: Call, _ revert: bool, _ n: usize, _ failing: bool) -> u32 {
+        let offset = self.f.pop().bounds()
+        let size = self.f.pop().bounds()
+        if !self.f.ok {
+            return UNKNOWN
+        }
+        if failing {
+            if !revert || !offset.is(0) || !size.is(36) {
+                return OVERFLOW
+            }
+            // Bytes 0..4 survive the second store. Bytes 4..36 are
+            // entirely determined by it, regardless of the old padding.
+            let code = match self.word_at_four {
+                Option::Some(x) => x,
+                Option::None => {
+                    return UNKNOWN
+                },
+            }
+            let first = self.memory[0].bounds()
+            let selector = first.low >> 224
+            if selector != first.high >> 224 || !code.known() {
+                return UNKNOWN
+            }
+            if selector != PANIC || !code.is(ARITHMETIC) {
+                return OVERFLOW
+            }
+            return 0
+        }
+        if self.word_at_four.is_some() {
+            return UNKNOWN
+        }
+        match call.goal {
+            Goal::Reject => {
+                if revert && size.is(0) {
+                    return 0
+                }
+                return EXIT
+            },
+            Goal::Install => {
+                if revert || !offset.is(0) || !size.is(n as u256) || !self.copied {
+                    return EXIT
+                }
+                if !self.slot.bounds().is(10) {
+                    return SLOT
+                }
+                return 0
+            },
+            Goal::Read => {
+                if self.wrote { return SLOT }
+            },
+            Goal::Update(_) => (),
+        }
+        if revert || !offset.is(0) || !size.is(32) {
+            return EXIT
+        }
+        let goal = call.total()
+        // First compare the two expressions on calls whose total fits.
+        // The independent checks below still require the overflow branch.
+        if !goal.apply(self.slot).represents(goal) {
+            return SLOT
+        }
+        if !goal.apply(self.memory[0]).represents(goal) {
+            return REPLY
+        }
+        if !self.checks_total || !self.within_total {
+            return OVERFLOW
+        }
+        0
+    }
+}
+
+// A guard on x means x <= 2^32 - 1. Check its failure continuation first
+// and then resume on success. There is only one saved continuation. A
+// further ambiguous jump on the failure path is outside this fragment.
+pub(ingot) fn execute<S: ByteSeq + Copy>(
+    _ src: S,
+    _ shape: Shape,
+    _ call: Call,
+    _ n: usize,
+) -> u32 {
+    let zero = literal(0)
+    let total = call.total()
+    var m = Machine {
+        f: start(zero),
+        memory: [zero; 5],
+        slot: if call.creation {
+            zero
+        } else {
+            Value::Linear(OLD)
+        },
+        wrote: false,
+        copied: false,
+        word_at_four: Option::None,
+        checks_total: OLD.same(total),
+        within_total: true,
+    }
+    var saved = m
+    var failing = false
+    var steps: usize = 0
+    while m.f.ok && m.f.pc < shape.len && steps < 512 {
+        steps += 1
+        let op = src.byte_at(m.f.pc)
+        m.f.pc += 1
+        if push(op) {
+            let x = m.f.immediate(src, op)
+            m.f.push(literal(x))
+        } else if binary(op) || op == 0x02 {
+            let a = m.f.pop()
+            let b = m.f.pop()
+            m.f.push(a.binary(op, b))
+        } else if shuffle(op) {
+            m.f.shuffle(op)
+        } else {
+            match op {
+                0x15 => {
+                    let x = m.f.pop()
+                    m.f.push(x.is_zero())
+                },
+                0x34 => m.f.push(Value::Range(call.payment)),
+                0x35 => m.load(call),
+                0x36 => m.f.push(Value::Range(call.size)),
+                0x39 => {
+                    if !call.creation {
+                        return UNKNOWN
+                    }
+                    m.install(shape.len, n)
+                },
+                0x50 => {
+                    let _ = m.f.pop()
+                },
+                0x51 | 0x52 => {
+                    if call.creation {
+                        return UNKNOWN
+                    }
+                    m.access(op == 0x52)
+                },
+                0x54 | 0x55 => m.storage(op == 0x55),
+                0x56 => {
+                    let dest = m.f.pop().bounds()
+                    m.f.jump(shape, dest)
+                },
+                0x57 => {
+                    let dest = m.f.pop().bounds()
+                    let condition = m.f.pop()
+                    if !m.f.ok { return UNKNOWN }
+                    match condition {
+                        Value::Guard(p, taken_on_success) => {
+                            if failing || OLD.same(total) {
+                                return UNKNOWN
+                            }
+                            saved = m
+                            // Nonnegative coefficients make p <= total
+                            // sufficient to justify an early overflow exit.
+                            saved.within_total = m.within_total && p.within(total)
+                            saved.checks_total = m.checks_total || p.same(total)
+                            saved.refine(p)
+                            if taken_on_success {
+                                saved.f.jump(shape, dest)
+                            } else {
+                                m.f.jump(shape, dest)
+                            }
+                            failing = true
+                        },
+                        _ => {
+                            let test = condition.bounds()
+                            if test.low > 0 {
+                                m.f.jump(shape, dest)
+                            } else if test.high != 0 {
+                                return UNKNOWN
+                            }
+                        },
+                    }
+                },
+                0x5b => (),
+                0xf3 | 0xfd => {
+                    let status = m.finish(call, op == 0xfd, n, failing)
+                    if !failing || status != 0 {
+                        return status
+                    }
+                    m = saved
+                    failing = false
+                },
+                _ => {
+                    return UNKNOWN
+                },
+            }
+        }
+    }
+    UNKNOWN
+}
