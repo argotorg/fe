@@ -258,8 +258,6 @@ pub struct VariantHandle<'db> {
 pub struct FieldHandle<'db> {
     pub owner: FieldOwner<'db>,
     pub index: usize,
-    pub name: Option<String>,
-    pub ty: TyId<'db>,
 }
 
 /// Declaration owning a reflected normal attribute.
@@ -931,8 +929,6 @@ impl<'db> MetaValue<'db> {
             b: &FieldHandle<'db>,
         ) -> bool {
             a.index == b.index
-                && a.name == b.name
-                && const_identity_ty(db, a.ty) == const_identity_ty(db, b.ty)
                 && match (&a.owner, &b.owner) {
                     (FieldOwner::Struct(ta), FieldOwner::Struct(tb))
                     | (FieldOwner::Tuple(ta), FieldOwner::Tuple(tb)) => {
