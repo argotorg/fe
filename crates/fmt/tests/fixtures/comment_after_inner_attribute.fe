@@ -1,0 +1,9 @@
+#![cold]
+// own line
+fn a() {} // after function
+
+mod inner {
+    #![cold]
+    // own line in a module
+    fn b() {}
+}

@@ -1,0 +1,67 @@
+use core::ops::Add // after use
+// before const
+const A: u256 = 1 // after const: größe
+type Word = u256 // after type alias
+
+struct Point { x: u256 } // after struct
+struct Pair(u256, u256) // after tuple struct
+enum Side { Left, Right } // after enum
+
+fn one() -> u256 { 1 } // after function
+/// Documents two
+fn two() -> u256 { 2 }
+// before trait
+trait Shape {
+    type Unit // after associated type
+    const SIDES: u256 // after associated const
+    fn area(self) -> u256 // after method signature
+    // before perimeter
+    fn perimeter(self) -> u256
+}
+
+impl Point {
+    fn x(self) -> u256 { self.x } // after method
+    // before double
+    fn double(self) -> u256 { self.x * 2 }
+
+    fn triple(self) -> u256 { self.x * 3 } // last in the block — ok
+} // after impl
+
+impl Shape for Point {
+    fn area(self) -> u256 { 0 } // after trait method
+} // after trait impl
+
+pub mod generated with (Generator<u256>) // after module request
+// before module
+mod inner {
+    const B: u256 = 2 // after nested const
+    // before nested function
+    fn three() -> u256 { 3 }
+} // after module
+
+msg Vault {
+    #[selector = 1]
+    Deposit { amount: u256 } -> bool, // after variant
+}
+
+extern {
+    fn trap() -> ! // after extern function
+}
+
+static_assert(true) // after static assert
+
+contract Safe { // on the brace line
+    owner: u256, // after first field: 名前
+    // before second field
+    limit: u256,
+    // before third field
+    total: u256 // after third field
+
+    init() {} // after init
+
+    recv Vault {
+        Deposit { amount } -> bool { true } // after arm
+    } // after recv ✓
+    // end of contract
+}
+fn last() {} // end of file
