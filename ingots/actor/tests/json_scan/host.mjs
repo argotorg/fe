@@ -19,14 +19,15 @@ function instance(module) {
 }
 
 // Workers keep their local prefixes until the outer scan supplies the offsets.
-async function worker({ module, bytes, block }) {
-  const { scan4, combine } = instance(module);
+async function worker({ module, bytes, block, plain }) {
+  const { scan4, scan_word, combine } = instance(module);
+  const scan = plain ? scan_word : scan4;
   const rows = [];
   for (let start = 0; start < bytes.length; start += block) {
     const length = Math.min(block, bytes.length - start);
     let word = 0;
     for (let i = 0; i < length; i++) word |= bytes[start + i] << (8 * i);
-    rows.push(scan4(word, length));
+    rows.push(scan(word, length));
   }
   const offsets = once(parentPort, "message");
   parentPort.postMessage(rows.map((row) => row >>> 20));
@@ -73,8 +74,30 @@ function reference(bytes) {
       else if (states[i] === 1 && byte === 92) states[i] = 2;
     }
   }
-  assert.equal(states[0], 0);
   return { before, total: encode() };
+}
+
+// A quote, a backslash and an ordinary byte represent all transitions.
+// Try every block of up to four bytes, including unfinished strings.
+// Bytes above the length contain quotes so a missing length check is visible.
+function checkBlocks({ scan4, scan_word }) {
+  const classes = [34, 92, 97];
+  let checked = 0;
+  for (let n = 0; n <= 4; n++) {
+    for (let i = 0; i < 3 ** n; i++) {
+      const bytes = Buffer.alloc(4, 34);
+      for (let j = 0; j < n; j++)
+        bytes[j] = classes[Math.floor(i / 3 ** j) % 3];
+      const { before, total } = reference(bytes.subarray(0, n));
+      let expected = total << 20;
+      for (let j = 0; j < 4; j++)
+        expected |= (before[j] ?? total) << (5 * j);
+      for (const scan of [scan4, scan_word])
+        assert.equal(scan(bytes.readUInt32LE(), n), expected);
+      checked++;
+    }
+  }
+  console.log(`Function and actor matched the serial reader on ${checked} blocks.`);
 }
 
 // Place both escaped and closing quotes at worker and workgroup boundaries.
@@ -158,7 +181,9 @@ async function runProfile(
 ) {
   const { schedule, combine } = instance(module);
   const plan = schedule(profile);
-  const block = plan & 15;
+  if (!plan) throw new Error("no compatible scan");
+  const block = plan & 7;
+  const plain = Boolean(plan & 8);
   const workers = (plan >>> 4) & 255;
   const lanes = (plan >>> 12) & 255;
   const slots = plan >>> 20;
@@ -172,7 +197,7 @@ async function runProfile(
       assert.equal(part[0], 34);
     }
     const thread = new Worker(new URL(import.meta.url), {
-      workerData: { module, bytes: part, block },
+      workerData: { module, bytes: part, block, plain },
     });
     return { thread, totals: once(thread, "message") };
   });
@@ -214,6 +239,7 @@ async function runProfile(
       assert.equal(x, oracle.before[i], "prefix at byte " + i),
     );
     console.log({
+      leaf: plain ? "function" : "actor",
       workers,
       block,
       lanes,
@@ -234,13 +260,23 @@ async function main(args) {
     );
   const [wasm, emitter, runner, scratch] = args;
   const module = await WebAssembly.compile(fs.readFileSync(wasm));
-  const { parser_plan } = instance(module);
-  assert.deepEqual([0, 1, 2, 3, 4].map((i) => parser_plan(i)), [41, 40, 21, 0, 255]);
-  const table = operation(instance(module).combine);
+  const api = instance(module);
+  checkBlocks(api);
+  const { parser_plan } = api;
+  assert.deepEqual(
+    [0, 1, 2, 3, 4].map((i) => parser_plan(i)),
+    [41, 40, 21, 0, 255],
+  );
+  const table = operation(api.combine);
   console.log("Identity, closure and all 19683 associativity cases passed.");
   const bytes = fixture();
   const oracle = reference(bytes);
-  for (const profile of [0, 1, 2])
+  assert.equal(oracle.total % 3, 0);
+  await assert.rejects(
+    runProfile(module, 4, bytes, oracle, table),
+    /no compatible scan/,
+  );
+  for (const profile of [0, 1, 2, 3, 5])
     await runProfile(
       module,
       profile,

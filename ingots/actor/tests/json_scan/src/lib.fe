@@ -54,28 +54,26 @@ impl Request for ScanBlock {
 pub struct ScanActor {}
 impl Handles<ScanBlock> for ScanActor {
     fn handle(mut self, _ block: own ScanBlock) -> u32 {
-        if block.len > 4 {
-            core::panic()
-        }
-        let input: Comp<Pair, Pair, u32> = Comp {
-            inner: Pair {
-                a: Pair {
-                    a: byte_transition(block.bytes, 0, block.len),
-                    b: byte_transition(block.bytes, 1, block.len),
-                },
-                b: Pair {
-                    a: byte_transition(block.bytes, 2, block.len),
-                    b: byte_transition(block.bytes, 3, block.len),
-                },
-            },
-        }
-        let (prefixes, total) = <Comp<Pair, Pair> as LScan>::lscan<StringStateMonoid, u32>(input)
-        prefixes.inner.a.a
-            | (prefixes.inner.a.b << 5)
-            | (prefixes.inner.b.a << 10)
-            | (prefixes.inner.b.b << 15)
-            | (total << 20)
+        scan_word(block.bytes, block.len)
     }
+}
+
+// The host may call the same scan as an ordinary function or send a request.
+#[unsafe(export)]
+pub fn scan_word(_ bytes: u32, _ len: u32) -> u32 {
+    if len > 4 { core::panic() }
+    let input: Comp<Pair, Pair, u32> = Comp {
+        inner: Pair {
+            a: Pair { a: byte_transition(bytes, 0, len), b: byte_transition(bytes, 1, len) },
+            b: Pair { a: byte_transition(bytes, 2, len), b: byte_transition(bytes, 3, len) },
+        },
+    }
+    let (prefixes, total) = <Comp<Pair, Pair> as LScan>::lscan<StringStateMonoid, u32>(input)
+    prefixes.inner.a.a
+        | (prefixes.inner.a.b << 5)
+        | (prefixes.inner.b.a << 10)
+        | (prefixes.inner.b.b << 15)
+        | (total << 20)
 }
 
 #[unsafe(export)]
@@ -119,40 +117,68 @@ fn scan4_checks_order_tail_and_escaped_quote() {
     assert(state_after((escaped_quote >> 20) & 31, OUT) == OUT)
 }
 
-// The local actor accepts one to four bytes. A worker scans a contiguous
-// interval of blocks. Slot zero of the outer scan is reserved for the
-// identity. Zero lanes selects a sequential scan of the same block totals.
-struct Resources { workers: u32, block_bytes: u32, lanes: u32 }
+// Each implementation returns one exclusive prefix per byte and the
+// same block total. Workers receive consecutive blocks in source order.
+struct Local { bytes: u32, workers: u32, plain: bool }
+impl Copy for Local {}
 
-const fn lower_scan(_ capacity: u32, _ r: Resources) -> u32 {
-    assert(r.block_bytes > 0 && r.block_bytes <= 4)
-    assert(r.workers > 0 && r.workers < 256)
-    assert(r.lanes <= 128)
-    if r.lanes != 0 {
-        assert((r.lanes & (r.lanes - 1)) == 0)
-    }
-    let blocks = (capacity + r.block_bytes - 1) / r.block_bytes
+const LOCALS: [Local; 4] = [
+    Local { bytes: 4, workers: 1, plain: false },
+    Local { bytes: 4, workers: 3, plain: false },
+    Local { bytes: 2, workers: 5, plain: false },
+    Local { bytes: 4, workers: 3, plain: true },
+]
+// Zero lanes denotes a sequential scan. Parallel passes read the previous
+// result, with an extra slot for the identity before the first block.
+const LANES: [u32; 3] = [0, 32, 64]
+const CAPACITY: u32 = 1020
+
+const fn slots_for(_ local: Local, _ lanes: u32) -> u32 {
+    let blocks = (CAPACITY + local.bytes - 1) / local.bytes
     var slots: u32 = 1
-    while slots <= blocks || slots < r.lanes {
+    while slots <= blocks || slots < lanes {
         slots *= 2
     }
-    assert(slots < 4096)
-    r.block_bytes | (r.workers << 4) | (r.lanes << 12) | (slots << 20)
+    slots
 }
 
-const CAPACITY: u32 = 1020
-const SERIAL: u32 = lower_scan(
-    CAPACITY,
-    Resources { workers: 1, block_bytes: 4, lanes: 0 },
-)
-const WIDE: u32 = lower_scan(
-    CAPACITY,
-    Resources { workers: 3, block_bytes: 4, lanes: 64 },
-)
-const NARROW: u32 = lower_scan(
-    CAPACITY,
-    Resources { workers: 5, block_bytes: 2, lanes: 32 },
-)
+// Prices are illustrative. A zero price removes an implementation.
+// Check the *pair* before comparing prices. A smaller block can double
+// the number of workgroups needed by the same prefix implementation.
+const fn choose_scan(
+    _ local_prices: [u32; 4],
+    _ prefix_prices: [u32; 3],
+    _ max_groups: u32,
+) -> u32 {
+    let best = plan_choice::cheapest(
+        12,
+        |i: usize| {
+            let a = i / 3
+            let b = i % 3
+            let lanes = LANES[b]
+            if local_prices[a] == 0 || prefix_prices[b] == 0 {
+                0
+            } else if lanes != 0 && slots_for(LOCALS[a], lanes) / lanes > max_groups {
+                0
+            } else {
+                local_prices[a] + prefix_prices[b]
+            }
+        },
+    )
+    if best == 12 { return 0 }
+    let leaf = LOCALS[best / 3]
+    let lanes = LANES[best % 3]
+    let slots = slots_for(leaf, lanes)
+    let plain = if leaf.plain { 8 } else { 0 }
+    leaf.bytes | plain | (leaf.workers << 4) | (lanes << 12) | (slots << 20)
+}
+
+const SERIAL: u32 = choose_scan([1, 0, 0, 0], [1, 0, 0], 0)
+const WIDE: u32 = choose_scan([0, 2, 1, 3], [0, 1, 2], 4)
+const NARROW: u32 = choose_scan([0, 2, 1, 3], [0, 1, 2], 16)
+const FUNCTION: u32 = choose_scan([0, 0, 1, 3], [0, 1, 2], 4)
+const NO_MATCH: u32 = choose_scan([0, 2, 1, 3], [0, 1, 2], 3)
+const HOST_ONLY: u32 = choose_scan([0, 2, 1, 3], [3, 1, 2], 3)
 
 #[unsafe(export)]
 pub fn schedule(_ profile: u32) -> u32 {
@@ -160,8 +186,22 @@ pub fn schedule(_ profile: u32) -> u32 {
         0 => SERIAL,
         1 => WIDE,
         2 => NARROW,
+        3 => FUNCTION,
+        4 => NO_MATCH,
+        5 => HOST_ONLY,
         _ => 0,
     }
+}
+
+#[test]
+fn blocks_and_prefixes_must_fit_together() {
+    // Each result states width, worker count, lanes and padded slots.
+    assert(SERIAL == (4 | (1 << 4) | (256 << 20)))
+    assert(WIDE == (4 | (3 << 4) | (64 << 12) | (256 << 20)))
+    assert(NARROW == (2 | (5 << 4) | (32 << 12) | (512 << 20)))
+    assert(FUNCTION == (WIDE | 8))
+    assert(NO_MATCH == 0)
+    assert(HOST_ONLY == (2 | (5 << 4) | (512 << 20)))
 }
 
 // Median complete parser times in nanoseconds on the shared RTX 5090.

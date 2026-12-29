@@ -5,9 +5,10 @@ previous block can change the meaning of its very first byte. This example
 uses a transition on three states to summarize a block. The states are
 outside a string, inside a string and immediately after an escape.
 
-`ScanActor` computes the state transitions before each byte in a block of
-up to four bytes. A worker keeps its local results and sends only block
-totals. The caller scans those totals in order, then sends each worker the
+A worker can send a `ScanBlock` to `ScanActor` or call `scan_word` directly.
+Both compute the state transitions before each byte in a block of up to
+four bytes. The worker keeps the local prefixes and sends only block totals.
+The caller scans those totals in order, then sends each worker the
 transition up to its first byte. Reversing two parts can change the answer.
 
 ## Run from the repository root
@@ -23,11 +24,21 @@ fe build --backend wasm --emit wasm --out-dir "$out" "$base/json_scan"
 node "$base/json_scan/host.mjs" "$out/json_scan.wasm"
 ```
 
-The host compares every position in a 1,019-byte input with a serial reader.
-One worker uses a serial scan. With three and five workers, the host computes
-successive passes over the block totals using the same Fe operation. Every
-pass reads a complete result from the preceding pass. This mode needs no GPU.
-It also checks identity, closure and associativity for the 27 transitions.
+The host tries all 121 blocks of zero to four bytes drawn from the three
+byte classes. It checks each function and actor reply against a serial reader.
+It also checks identity, closure and associativity for all 27 transitions.
+
+Fe chooses a block implementation and a scan of the block totals together
+at compile time. For example, four-byte blocks need 256 slots including
+the leading identity. With 64 lanes per group that takes four workgroups.
+The cheaper two-byte blocks need eight groups at that width. They are
+ineligible if the caller allows only four.
+
+The host checks all 1,019 positions under five plans. One uses a single
+worker. Two use three workers with either a function or an actor. The final
+two use five workers with a parallel or a sequential scan of the totals.
+If no available pair fits, the host starts no workers. The default replay
+runs parallel passes locally, each reading only the preceding pass.
 
 The [transform planner](../ntt_planner/src/lib.fe) and the parser example use
 [the same choice function](../plan_choice/src/lib.fe). A layer needed by a
@@ -38,13 +49,16 @@ measure the machine running the commands.
 
 ## Optional external execution
 
-To compare a shader implementation, append three arguments to the Node.js
-command. These are the path to an emitter, the path to a runner and an
-existing scratch directory. The tools are external to the Fe build.
+To run the parallel passes as shaders, append three arguments to the Node.js
+command. Supply a shader emitter, a runner and an existing scratch directory.
+For example, the [Sonatina shader backend](https://github.com/fe-lang/sonatina/pull/700)
+provides `scan_probe` and separate Vulkan, WebGPU and CUDA runners.
+
 The host invokes the emitter with a per-run directory, lane count, table
 order and input length. It expects numbered LLVM IR files starting at
 `0.ll` with a `scan_step` kernel. It invokes `llvm-as` and `llc` with NVPTX
 support to check the kernels. The runner receives the directory and reads
-`input.bin` and the table for each pass in `N.params`. It must write one
-little-endian 32-bit result per input to `actual.bin`. The host checks that
-file against the serial scan before distributing offsets to the workers.
+`input.bin`, `expected.bin` and the table for each pass in `N.params`.
+It must write one little-endian 32-bit result per input to `actual.bin`.
+The host checks that file against the serial scan before distributing
+offsets to the workers.
