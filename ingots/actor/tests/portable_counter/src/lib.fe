@@ -1,0 +1,60 @@
+use actor::{Handles, Request}
+use core::codec::{ByteCursor, ByteSeq, u32_to_le_bytes}
+use core::result::Result
+
+pub struct Add { pub delta: u32 }
+impl Request for Add {
+    type Reply = u32
+}
+pub struct CounterState { pub count: u32 }
+pub struct CounterActor {}
+impl Handles<Add> for CounterActor {
+    uses E = (state: mut CounterState)
+    fn handle(mut self, _ req: own Add) -> u32 uses E {
+        state.count += req.delta
+        state.count
+    }
+}
+
+pub enum OneByteError {
+    Unknown,
+    Malformed,
+}
+
+pub fn tagged_frame(_ value: u32) -> [u8; 5] {
+    let bytes = u32_to_le_bytes(value)
+    [0xa5, bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+pub fn one_byte_enter<S: ByteSeq + Copy>(_ target: mut CounterActor, _ input: S) -> Result<
+    OneByteError,
+    [u8; 5],
+>
+uses (state: mut CounterState)
+{
+    let cursor = ByteCursor::new(input)
+    let (tag, cursor) = match cursor.read_u8() {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => {
+            return Result::Err(OneByteError::Malformed)
+        },
+    }
+    if tag != 0xa5 {
+        cursor.abort()
+        return Result::Err(OneByteError::Unknown)
+    }
+    let (delta, cursor) = match cursor.read_le_u32() {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => {
+            return Result::Err(OneByteError::Malformed)
+        },
+    }
+    match cursor.finish() {
+        Result::Ok(()) => {},
+        Result::Err(_) => {
+            return Result::Err(OneByteError::Malformed)
+        },
+    }
+    let reply = <CounterActor as Handles<Add>>::handle(mut target, Add { delta })
+    Result::Ok(tagged_frame(reply))
+}

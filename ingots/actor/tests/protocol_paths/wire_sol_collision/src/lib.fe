@@ -1,0 +1,51 @@
+use actor::{Handles, Request}
+use abi::{SolDecode, SolLayout, SolProduct}
+use actor_sol::{SolEntry, SolEntryItems, SolWire}
+
+pub struct ProbeActor {}
+
+pub struct First { pub value: u32 }
+impl Request for First {
+    type Reply = u32
+}
+impl Handles<First> for ProbeActor {
+    uses E = ()
+    fn handle(mut self, _ message: own First) -> u32 uses E {
+        message.value
+    }
+}
+impl SolLayout for First with (SolProduct)
+impl SolDecode for First with (SolProduct)
+impl SolWire for First {
+    const SELECTOR: u32 = 77
+}
+
+pub struct Second { pub value: u32 }
+impl Request for Second {
+    type Reply = u32
+}
+impl Handles<Second> for ProbeActor {
+    uses E = ()
+    fn handle(mut self, _ message: own Second) -> u32 uses E {
+        message.value
+    }
+}
+impl SolLayout for Second with (SolProduct)
+impl SolDecode for Second with (SolProduct)
+impl SolWire for Second {
+    const SELECTOR: u32 = 77
+}
+
+pub enum Left {
+    First(First),
+}
+pub enum Right {
+    Second(Second),
+}
+pub enum Root {
+    #[compose]
+    Left(Left),
+    #[compose]
+    Right(Right),
+}
+impl SolEntry<ProbeActor> for Root with (SolEntryItems)

@@ -1,0 +1,133 @@
+use abi::{SolDecode, SolLayout, SolProduct}
+use actor::{Direct, Send}
+use ingot::{Add, CounterActor, CounterState, OneByteError, one_byte_enter, tagged_frame}
+use actor_sol::{DispatchError, SolEntry, SolEntryItems, SolWire}
+use actor_ssz::{SszEntry, SszEntryItems, SszInert, SszOutcome, SszWire}
+use core::codec::ArraySink
+use core::option::Option
+use core::result::Result
+use ssz::{Ssz, SszDecode, SszEncode, SszLayout}
+
+impl SszLayout for Add with (Ssz)
+impl SszEncode for Add with (Ssz)
+impl SszDecode for Add with (Ssz)
+impl SszWire for Add {
+    const SELECTOR: u32 = 0x01020304
+}
+impl SolLayout for Add with (SolProduct)
+impl SolDecode for Add with (SolProduct)
+impl SolWire for Add {
+    const SELECTOR: u32 = 0x01020304
+}
+pub enum CounterProtocol {
+    Add(Add),
+}
+impl SszEntry<CounterActor, SszInert> for CounterProtocol with (SszEntryItems)
+impl SolEntry<CounterActor> for CounterProtocol with (SolEntryItems)
+fn byte_at(_ span: ref core::ptr::MemSpan, _ i: usize) -> u8 {
+    match span.get(i) {
+        Option::Some(b) => b,
+        Option::None => core::panic(),
+    }
+}
+
+#[test]
+fn one_handler_serves_direct_calls_and_three_wires() {
+    var state = CounterState { count: 0 }
+    var direct = Direct { actor: CounterActor {} }
+    let first = with (CounterState = mut state) {
+        direct.send(Add { delta: 3 })
+    }
+    assert!(first == 3 && state.count == 3)
+
+    var ssz_frame: [u8; 8] = [0x04, 0x03, 0x02, 0x01, 0x05, 0, 0, 0]
+    var counter = CounterActor {}
+    var fallback = SszInert {}
+    with (CounterState = mut state) {
+        match <CounterProtocol as SszEntry<CounterActor, SszInert>>::enter(
+            mut counter,
+            mut fallback,
+            ssz_frame,
+        ) {
+            SszOutcome::Replied(reply) => {
+                assert!(reply.len() == 4)
+                let span = reply.span()
+                assert!(byte_at(span, 0) == 8 && byte_at(span, 1) == 0)
+                assert!(byte_at(span, 2) == 0 && byte_at(span, 3) == 0)
+            },
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 8)
+
+    let wrong_wire = ssz_frame
+    with (CounterState = mut state) {
+        match <CounterProtocol as SolEntry<CounterActor>>::enter(
+            mut counter,
+            wrong_wire,
+            ArraySink<32>::new(),
+        ) {
+            Result::Err(DispatchError::Unknown) => {},
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 8)
+
+    var sol_frame: [u8; 36] = [0; 36]
+    sol_frame[0] = 0x01
+    sol_frame[1] = 0x02
+    sol_frame[2] = 0x03
+    sol_frame[3] = 0x04
+    sol_frame[35] = 7
+    with (CounterState = mut state) {
+        match <CounterProtocol as SolEntry<CounterActor>>::enter(
+            mut counter,
+            sol_frame,
+            ArraySink<32>::new(),
+        ) {
+            Result::Ok(reply) => {
+                var i: usize = 0
+                while i < 31 {
+                    assert!(reply[i] == 0)
+                    i += 1
+                }
+                assert!(reply[31] == 15)
+            },
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 15)
+
+    let byte_frame = tagged_frame(7)
+    assert!(byte_frame[0] == 0xa5)
+    assert!(byte_frame[1] == 7 && byte_frame[2] == 0)
+    assert!(byte_frame[3] == 0 && byte_frame[4] == 0)
+
+    with (CounterState = mut state) {
+        match one_byte_enter<[u8; 4]>(mut counter, [0xa5, 7, 0, 0]) {
+            Result::Err(OneByteError::Malformed) => {},
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 15)
+
+    with (CounterState = mut state) {
+        match one_byte_enter<[u8; 5]>(mut counter, [0xa4, 7, 0, 0, 0]) {
+            Result::Err(OneByteError::Unknown) => {},
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 15)
+
+    with (CounterState = mut state) {
+        match one_byte_enter(mut counter, byte_frame) {
+            Result::Ok(reply) => {
+                assert!(reply[0] == 0xa5)
+                assert!(reply[1] == 22 && reply[2] == 0)
+                assert!(reply[3] == 0 && reply[4] == 0)
+            },
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 22)
+}

@@ -1,0 +1,80 @@
+use actor::protocol::fold_protocol_groups
+use actor::Request
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{Code, DiagSite, Item, empty, fail}
+use core::option::Option
+use core::reflect::{Reflect, Variant, type_eq, variant_index}
+
+pub struct Ping {}
+impl Request for Ping {
+    type Reply = u32
+}
+pub struct Pong {}
+impl Request for Pong {
+    type Reply = u32
+}
+
+pub trait FoldCheck {}
+pub struct FoldCheckItems {}
+impl Copy for FoldCheckItems {}
+impl Derive<trait FoldCheck> for FoldCheckItems {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        // Left.Ping, Left.Pong, end Left, Direct, end Empty,
+        // Right.Ping, Right.Pong, end Right.
+        let count = fold_protocol_groups(
+            subject,
+            0,
+            |step: usize, outer: Variant, inner: Option<Variant>, payload: Type| {
+                match inner {
+                    Option::None => {
+                        assert(
+                            step == 3 && variant_index(outer) == 1 && type_eq(payload, Ping),
+                        )
+                    },
+                    Option::Some(child) => {
+                        let index = variant_index(outer)
+                        let slot = variant_index(child)
+                        assert(
+                            (index == 0 && step == slot) || (index == 3 && step == 5 + slot),
+                        )
+                        assert(type_eq(payload, if slot == 0 { Ping } else { Pong }))
+                    },
+                }
+                step + 1
+            },
+            |step: usize, outer: Variant| {
+                let index = variant_index(outer)
+                assert(
+                    (step == 2 && index == 0)
+                        || (step == 4 && index == 2)
+                        || (step == 7 && index == 3),
+                )
+                step + 1
+            },
+        )
+        if count != 8 {
+            fail(
+                DiagSite::Type(subject),
+                "fold lost a repeated or empty composed child",
+            )
+        }
+        empty<Item>()
+    }
+}
+
+pub enum Child {
+    Ping(Ping),
+    Pong(Pong),
+}
+pub enum EmptyChild {}
+pub enum Root {
+    #[compose]
+    Left(Child),
+    Direct(Ping),
+    #[compose]
+    Empty(EmptyChild),
+    #[compose]
+    Right(Child),
+}
+impl FoldCheck for Root with (FoldCheckItems)

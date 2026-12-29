@@ -1,0 +1,6 @@
+[ingot]
+name = "actor_wasm_host"
+version = "0.1.0"
+
+[dependencies]
+portable_counter = { path = "../portable_counter" }

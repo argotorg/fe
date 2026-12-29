@@ -1,0 +1,9 @@
+pub enum Child {}
+
+pub enum Root {
+    #[compose = 1]
+    #[compose]
+    Child(Child),
+}
+
+pub mod checked with (actor::ProtocolItems<Root>)

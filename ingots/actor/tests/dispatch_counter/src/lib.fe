@@ -1,0 +1,190 @@
+use actor::{Handles, Request}
+use abi::{SolDecode, SolLayout, SolProduct}
+use actor_sol::{SolEntry, SolEntryItems, SolWire}
+use core::abi::ByteSource
+use core::codec::{ArraySink, ByteSeq}
+use core::result::Result
+use core::num::IntDowncast
+use core::ptr::MemBuffer
+use std::evm::encode_msg_calldata
+use std::abi::sol
+use std::evm::{Call, Create, Evm, RawOps}
+use std::evm::calldata::CallData
+
+pub struct State { pub value: u32 }
+
+msg CounterMsg {
+    #[selector = sol("add(uint32)")]
+    Add { delta: u32 } -> u32,
+    #[selector = sol("get()")]
+    Get {} -> u32,
+}
+
+fn add(_ delta: u32) -> u32 uses (state: mut State) {
+    state.value += delta
+    state.value
+}
+
+fn get() -> u32 uses (state: State) {
+    state.value
+}
+
+pub contract OrdinaryCounter {
+    mut state: State,
+
+    init() uses (mut state) { state.value = 10 }
+
+    recv CounterMsg {
+        Add { delta } -> u32 uses (mut state) {
+            add(delta)
+        }
+        Get {} -> u32 uses (state) {
+            get()
+        }
+    }
+}
+
+pub struct Add { pub delta: u32 }
+pub struct Get {}
+impl Request for Add {
+    type Reply = u32
+}
+impl Request for Get {
+    type Reply = u32
+}
+impl SolLayout for Add with (SolProduct)
+impl SolDecode for Add with (SolProduct)
+impl SolLayout for Get with (SolProduct)
+impl SolDecode for Get with (SolProduct)
+impl SolWire for Add {
+    const SELECTOR: u32 = sol("add(uint32)")
+}
+impl SolWire for Get {
+    const SELECTOR: u32 = sol("get()")
+}
+
+struct Input {}
+impl Copy for Input {}
+impl ByteSeq for Input {
+    fn byte_len(self) -> usize {
+        CallData::new().size().downcast().unwrap()
+    }
+    fn byte_at(self, _ index: usize) -> u8 {
+        CallData::new().byte_at(index as u256)
+    }
+}
+
+pub enum CounterProto {
+    Add(Add),
+    Get(Get),
+}
+
+pub struct CounterActor {}
+
+impl Handles<Add> for CounterActor {
+    uses E = (state: mut State)
+    fn handle(mut self, _ msg_value: own Add) -> u32 uses E {
+        add(msg_value.delta)
+    }
+}
+
+impl Handles<Get> for CounterActor {
+    uses E = (state: State)
+    fn handle(mut self, _ msg_value: own Get) -> u32 uses E {
+        get()
+    }
+}
+
+impl SolEntry<CounterActor> for CounterProto with (SolEntryItems)
+
+pub contract GeneratedCounter uses (ops: RawOps) {
+    mut state: State,
+
+    init() uses (mut state) { state.value = 10 }
+
+    recv {
+        _ uses (mut state, ops) {
+            var target = CounterActor {}
+            match <CounterProto as SolEntry<CounterActor>>::enter(
+                mut target,
+                Input {},
+                ArraySink<32>::new(),
+            ) {
+                Result::Ok(reply) => {
+                    var buf = MemBuffer::new(32)
+                    var i: usize = 0
+                    while i < 32 {
+                        buf.write_be(offset: i, value: reply[i])
+                        i += 1
+                    }
+                    ops.return_data(data: buf.span())
+                },
+                Result::Err(_) => ops.revert(data: MemBuffer::new(0).span()),
+            }
+        }
+    }
+}
+
+fn exercise(_ addr: Address) uses (evm: mut Evm) {
+    assert!(addr != Address::zero())
+    let initial: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Get {},
+        )
+    assert!(initial == 10)
+    let first: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Add { delta: 5 },
+        )
+    assert!(first == 15)
+    let second: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Add { delta: 7 },
+        )
+    assert!(second == 22)
+    let unknown = MemBuffer::new(4)
+    let unknown_result = evm
+        .try_call_raw(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: unknown.span(),
+        )
+    assert!(!unknown_result.success())
+    let known = encode_msg_calldata(CounterMsg::Add { delta: 1 })
+    let malformed_result = evm
+        .try_call_raw(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: known.slice(offset: 0, len: 4),
+        )
+    assert!(!malformed_result.success())
+    let count: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Get {},
+        )
+    assert!(count == 22)
+}
+
+#[test]
+fn compare_counters() uses (evm: mut Evm) {
+    exercise(
+        evm.create2<OrdinaryCounter>(value: Wei::zero(), args: (), salt: 0),
+    )
+    exercise(
+        evm.create2<GeneratedCounter>(value: Wei::zero(), args: (), salt: 0),
+    )
+}

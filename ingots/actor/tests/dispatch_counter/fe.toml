@@ -1,0 +1,8 @@
+[ingot]
+name = "dispatch_counter"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../.." }
+abi = { path = "../../../abi" }
+actor_sol = { path = "../../../actor_sol" }

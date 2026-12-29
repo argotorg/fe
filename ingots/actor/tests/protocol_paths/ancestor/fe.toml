@@ -1,0 +1,6 @@
+[ingot]
+name = "actor_protocol_paths"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../../.." }

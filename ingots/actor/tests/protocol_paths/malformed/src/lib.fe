@@ -1,0 +1,17 @@
+use actor::Request
+
+pub struct Ping {}
+impl Request for Ping {
+    type Reply = u32
+}
+
+pub enum Child {
+    Ping(Ping),
+}
+pub enum Root {
+    #[compose]
+    #[compose(foo)]
+    Child(Child),
+}
+
+pub mod checked with (actor::ProtocolItems<Root>)

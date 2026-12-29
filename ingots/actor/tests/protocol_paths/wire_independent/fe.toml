@@ -1,0 +1,10 @@
+[ingot]
+name = "wire_independent"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../../../../actor" }
+actor_sol = { path = "../../../../actor_sol" }
+actor_ssz = { path = "../../../../actor_ssz" }
+abi = { path = "../../../../abi" }
+ssz = { path = "../../../../ssz" }

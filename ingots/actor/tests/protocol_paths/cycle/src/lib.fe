@@ -1,0 +1,10 @@
+pub enum Empty {}
+
+pub enum Recursive {
+    #[compose]
+    Before(Empty),
+    #[compose]
+    Again(Recursive),
+}
+
+pub mod checked with (actor::ProtocolItems<Recursive>)

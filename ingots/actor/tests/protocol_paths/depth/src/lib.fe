@@ -1,0 +1,13 @@
+pub enum Root {
+    #[compose]
+    Middle(Middle),
+}
+pub enum Middle {
+    #[compose]
+    Leaf(Leaf),
+}
+pub enum Leaf {
+    Ping(u32),
+}
+
+pub mod checked with (actor::ProtocolItems<Root>)

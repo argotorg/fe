@@ -1,0 +1,8 @@
+pub struct Plain {}
+
+pub enum Root {
+    #[compose]
+    Bad(Plain),
+}
+
+pub mod checked with (actor::ProtocolItems<Root>)

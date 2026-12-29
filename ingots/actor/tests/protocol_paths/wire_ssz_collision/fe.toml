@@ -1,0 +1,8 @@
+[ingot]
+name = "wire_ssz_collision"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../../../../actor" }
+actor_ssz = { path = "../../../../actor_ssz" }
+ssz = { path = "../../../../ssz" }

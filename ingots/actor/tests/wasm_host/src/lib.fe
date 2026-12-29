@@ -1,0 +1,24 @@
+use core::codec::u64_to_le_bytes
+use core::result::Result
+use portable_counter::{CounterActor, CounterState, one_byte_enter}
+
+/// The host packs a five-byte frame into the low bytes of a u64.
+#[unsafe(export)]
+pub fn dispatch(_ count: u32, _ frame: u64) -> u32 {
+    if frame >> 40 != 0 {
+        return count
+    }
+    let b = u64_to_le_bytes(frame)
+    let input = [b[0], b[1], b[2], b[3], b[4]]
+    var target = CounterActor {}
+    var state = CounterState { count }
+    with (CounterState = mut state) {
+        match one_byte_enter(mut target, input) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                return count
+            },
+        }
+    }
+    state.count
+}
