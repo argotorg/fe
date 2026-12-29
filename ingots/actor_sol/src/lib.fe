@@ -9,6 +9,8 @@ use core::option::Option
 use core::reflect::{Reflect, Variant}
 use core::result::Result
 
+pub use word::{self, WordSink}
+
 /// Associates a request with its four-byte Solidity function selector.
 pub trait SolWire: Request + SolDecode {
     const SELECTOR: u32

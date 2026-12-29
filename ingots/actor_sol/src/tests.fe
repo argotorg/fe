@@ -1,9 +1,9 @@
 use abi::{SolDecode, SolDynBytes, SolLayout, SolProduct}
 use actor::{Handles, Request}
-use core::codec::{ArraySink, ByteSeq}
+use core::codec::{ArraySink, ByteSeq, ByteSink, CodecError}
 use core::marker::Copy
 use core::result::Result
-use ingot::{DispatchError, SolEntry, SolEntryItems, SolWire}
+use ingot::{DispatchError, SolEntry, SolEntryItems, SolWire, WordSink}
 
 pub struct Add { pub delta: u32 }
 pub struct Get {}
@@ -89,6 +89,43 @@ fn assert_word(_ result: own Result<DispatchError, [u8; 32]>, _ n: u8) {
             }
             assert!(bytes[31] == n)
         },
+    }
+}
+
+fn expect_ok<T>(_ result: own Result<CodecError, T>) -> T {
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+#[test]
+fn one_word_accepts_chunks_and_rejects_incomplete_or_extra_bytes() {
+    let word: u256 = 0xab0000000000000000000000000000000000000000000000000000000000cdef
+    let direct = expect_ok(WordSink::new().write_be_u256(word))
+    assert!(expect_ok(direct.finish()) == word)
+
+    let first = expect_ok(WordSink::new().write_byte(0xab))
+    let middle = expect_ok(first.write_bytes([0; 29]))
+    let last = expect_ok(middle.write_bytes([0xcd, 0xef]))
+    assert!(expect_ok(last.finish()) == word)
+
+    let short = expect_ok(WordSink::new().write_bytes([0; 31]))
+    match short.finish() {
+        Result::Err(CodecError::Underflow { written, expected }) => {
+            assert!(written == 31 && expected == 32)
+        },
+        _ => core::panic(),
+    }
+    let full = expect_ok(WordSink::new().write_be_u256(word))
+    match full.write_byte(0) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    let prefix = expect_ok(WordSink::new().write_byte(0))
+    match prefix.write_be_u256(word) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
     }
 }
 

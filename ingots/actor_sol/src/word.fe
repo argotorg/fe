@@ -1,0 +1,46 @@
+use core::codec::{ByteSink, CodecError}
+use core::result::Result
+
+/// A sink for protocols whose replies are exactly one 32-byte Solidity word.
+/// It returns the big-endian value. The caller chooses where to put that word.
+/// For variable-length replies, pass a byte buffer to the entry instead.
+pub struct WordSink { word: u256, written: usize }
+
+impl WordSink {
+    pub const fn new() -> Self {
+        Self { word: 0, written: 0 }
+    }
+}
+
+impl ByteSink for WordSink {
+    type Output = u256
+
+    const fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self> {
+        if N > 32 - self.written {
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var word = self.word
+        var i: usize = 0
+        while i < N {
+            word = (word << 8) | (bytes[i] as u256)
+            i += 1
+        }
+        Result::Ok(Self { word, written: self.written + N })
+    }
+
+    const fn write_be_u256(own self, _ value: u256) -> Result<CodecError, Self> {
+        if self.written != 0 {
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        Result::Ok(Self { word: value, written: 32 })
+    }
+
+    const fn finish(own self) -> Result<CodecError, u256> {
+        if self.written != 32 {
+            return Result::Err(
+                CodecError::Underflow { written: self.written, expected: 32 },
+            )
+        }
+        Result::Ok(self.word)
+    }
+}
