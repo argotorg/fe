@@ -84,6 +84,20 @@ impl Eq for CodecError {
 pub trait ByteSeq {
     fn byte_len(self) -> usize
     fn byte_at(self, _ index: usize) -> u8
+
+    /// Read W consecutive bytes as a big-endian unsigned integer.
+    /// The caller must establish that the range fits in the source and W is at
+    /// most 32. A source with wider loads can override the byte-by-byte default.
+    const fn be_uint_at<const W: usize>(self, _ start: usize) -> u256 {
+        assert!(W <= 32)
+        var val: u256 = 0
+        var i: usize = 0
+        while i < W {
+            val = (val << 8) | (self.byte_at(start + i) as u256)
+            i += 1
+        }
+        val
+    }
 }
 
 impl<const N: usize> ByteSeq for [u8; N] {
@@ -105,6 +119,11 @@ pub trait ByteSink {
     fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self>
     fn write_byte(own self, _ b: u8) -> Result<CodecError, Self> {
         self.write_bytes([b])
+    }
+
+    /// Write exactly the 32 bytes of the big-endian representation.
+    const fn write_be_u256(own self, _ value: u256) -> Result<CodecError, Self> {
+        self.write_bytes(u256_to_be_bytes(value))
     }
     fn finish(own self) -> Result<CodecError, Self::Output>
     fn abort(own self) {}
@@ -238,11 +257,14 @@ impl<S: ByteSeq> ByteCursor<S> {
     }
 
     pub fn read_be_u256_width<const W: usize>(own self) -> Result<CodecError, (u256, Self)> {
-        let (bytes, next) = match self.read_exact<W>() {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
+        if W > self.end - self.pos {
+            return Result::Err(CodecError::Truncated)
         }
-        Result::Ok((decode_be_u256(bytes), next))
+        assert!(W <= 32)
+        let value = self.src.be_uint_at<W>(self.pos)
+        Result::Ok(
+            (value, Self { src: self.src, pos: self.pos + W, end: self.end }),
+        )
     }
 
     pub fn read_le_u16(own self) -> Result<CodecError, (u16, Self)> {
@@ -462,14 +484,7 @@ pub const fn decode_le_u256<const W: usize>(_ bytes: [u8; W]) -> u256 {
 }
 
 pub const fn decode_be_u256<const W: usize>(_ bytes: [u8; W]) -> u256 {
-    assert!(W <= 32)
-    var val: u256 = 0
-    var i: usize = 0
-    while i < W {
-        val = (val << 8) | (bytes[i] as u256)
-        i += 1
-    }
-    val
+    bytes.be_uint_at<W>(0)
 }
 
 pub const fn encode_le<const W: usize>(_ v: u256) -> [u8; W] {
@@ -555,7 +570,7 @@ pub const fn write_be_u128<K: ByteSink>(_ sink: own K, _ v: u128) -> Result<Code
     sink.write_bytes(u128_to_be_bytes(v))
 }
 pub const fn write_be_u256<K: ByteSink>(_ sink: own K, _ v: u256) -> Result<CodecError, K> {
-    sink.write_bytes(u256_to_be_bytes(v))
+    sink.write_be_u256(v)
 }
 
 // Alignment and zero-padding helpers
