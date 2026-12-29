@@ -61,9 +61,13 @@ fn selector_edits_invalidate_only_the_affected_wire_and_recover() {
             "impl SszEntry<ProbeActor, SszInert> for Root",
         ),
     ] {
-        let selector = |n| format!("impl {wire} for Second {{\n    const SELECTOR: u32 = {n}");
-        let edited = original.replace(&selector(from), &selector(to));
-        assert_ne!(edited, original);
+        // Keep the editor buffer's line endings and change only this wire's selector.
+        let header = format!("impl {wire} for Second {{");
+        let (prefix, body) = original.split_once(&header).unwrap();
+        let selector = |n| format!("const SELECTOR: u32 = {n}");
+        assert!(body.trim_start().starts_with(&selector(from)));
+        let updated = body.replacen(&selector(from), &selector(to), 1);
+        let edited = format!("{prefix}{header}{updated}");
         warm.workspace()
             .update(&mut warm, url.clone(), edited.clone());
         let actual = check(&warm, &url, &edited, Some(entry));
