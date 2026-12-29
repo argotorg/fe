@@ -1,0 +1,6 @@
+[ingot]
+name = "structure_tests_representation"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../.." }
