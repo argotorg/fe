@@ -2,7 +2,7 @@ use actor::{Handles, Request}
 use abi::{SolDecode, SolLayout, SolProduct}
 use actor_sol::{SolEntry, SolEntryItems, SolWire}
 use core::abi::ByteSource
-use core::codec::{ArraySink, ByteSeq}
+use core::codec::{ByteSeq, ByteSink, CodecError}
 use core::result::Result
 use core::num::IntDowncast
 use core::ptr::MemBuffer
@@ -74,6 +74,38 @@ impl ByteSeq for Input {
     }
 }
 
+struct ReplyBuffer { buf: MemBuffer, pos: usize }
+
+impl ReplyBuffer {
+    fn new(_ len: usize) -> Self {
+        Self { buf: MemBuffer::new(len), pos: 0 }
+    }
+}
+
+impl ByteSink for ReplyBuffer {
+    type Output = MemBuffer
+
+    fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self> {
+        if N > self.buf.len() - self.pos {
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var buf = self.buf
+        var i: usize = 0
+        while i < N {
+            buf.write_be(offset: self.pos + i, value: bytes[i])
+            i += 1
+        }
+        Result::Ok(Self { buf, pos: self.pos + N })
+    }
+
+    fn finish(own self) -> Result<CodecError, MemBuffer> {
+        if self.pos != self.buf.len() {
+            return Result::Err(CodecError::Underflow { written: self.pos, expected: self.buf.len() })
+        }
+        Result::Ok(self.buf)
+    }
+}
+
 pub enum CounterProto {
     Add(Add),
     Get(Get),
@@ -108,17 +140,9 @@ pub contract GeneratedCounter uses (ops: RawOps) {
             match <CounterProto as SolEntry<CounterActor>>::enter(
                 mut target,
                 Input {},
-                ArraySink<32>::new(),
+                ReplyBuffer::new(32),
             ) {
-                Result::Ok(reply) => {
-                    var buf = MemBuffer::new(32)
-                    var i: usize = 0
-                    while i < 32 {
-                        buf.write_be(offset: i, value: reply[i])
-                        i += 1
-                    }
-                    ops.return_data(data: buf.span())
-                },
+                Result::Ok(reply) => ops.return_data(data: reply.span()),
                 Result::Err(_) => ops.revert(data: MemBuffer::new(0).span()),
             }
         }
