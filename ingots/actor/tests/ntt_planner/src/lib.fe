@@ -1,0 +1,521 @@
+use plan_choice::cheapest
+use actor::{Request, Handles, Direct, Send}
+use core::num::IntDowncast
+
+/// A reader after a layer either needs an actual pass boundary or can
+/// consume a separately published copy. An unobserved layer costs nothing.
+pub struct Reader { pub visible: bool, pub copyable: bool, pub cost: u32 }
+impl Copy for Reader {}
+
+/// next retains the best first width for every suffix (zero if infeasible).
+/// publish describes only the chosen path from layer zero. A pass ending
+/// at a visible boundary already provides its value without an extra copy.
+pub struct Cover<const D: usize> {
+    pub next: [usize; D],
+    pub publish: [bool; D],
+    pub work: u64,
+    pub feasible: bool,
+}
+
+/// Offered kernels must support all permitted copies together. The caller
+/// accounts for storage and guarantees that copies have no aliases.
+/// Costs of distinct publications add. No observation can be bought away.
+pub const fn observed_segments<const D: usize, const K: usize>(
+    _ widths: [usize; K],
+    _ costs: [[u32; K]; D],
+    _ boundary: u32,
+    _ readers: [Reader; D],
+) -> Cover<D> {
+    var next: [usize; D] = [0; D]
+    var total: [u64; D] = [0; D]
+    var publish = [false; D]
+    // Each layer pays at most one u32 pass price and either a boundary
+    // or a copy. The same bound applies to every candidate suffix.
+    assert(D <= 0x7fffffff)
+    // A backward scan gives the nearest mandatory cut and suffix
+    // publication prices. Each candidate then takes constant work.
+    var limit = D
+    var copies: [u64; D] = [0; D]
+    var i = D
+    while i > 0 {
+        i -= 1
+        let reader = readers[i]
+        if reader.visible && !reader.copyable {
+            limit = i + 1
+        }
+        let rest: u64 = if i + 1 == D { 0 } else { copies[i + 1] }
+        copies[i] = if reader.visible {
+            rest + (reader.cost as u64)
+        } else {
+            rest
+        }
+        var k: usize = 0
+        while k < K {
+            let w = widths[k]
+            let ns = costs[i][k]
+            if w != 0 && w <= limit - i && ns != 0 {
+                let end = i + w
+                if end == D || next[end] != 0 {
+                    let tail: u64 = if end == D {
+                        0
+                    } else {
+                        total[end] + (boundary as u64)
+                    }
+                    // The pass already returns its endpoint.
+                    let extra = copies[i] - copies[end - 1]
+                    let candidate = (ns as u64) + tail + extra
+                    if next[i] == 0
+                        || candidate < total[i]
+                        || (candidate == total[i] && w < next[i]) {
+                        total[i] = candidate
+                        next[i] = w
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    let feasible = D == 0 || next[0] != 0
+    if feasible {
+        while i < D {
+            let end = i + next[i]
+            while i + 1 < end {
+                publish[i] = readers[i].visible
+                i += 1
+            }
+            i = end
+        }
+    }
+    Cover { next, publish, work: if D == 0 { 0 } else { total[0] }, feasible }
+}
+/// Requirements on one immutable output of one producer occurrence.
+/// Multiple consumers may share the same publication. They retain their
+/// own reply identities and leases. An early consumer requires a cut.
+pub struct Demand { pub visible: bool, pub early: bool }
+impl Copy for Demand {}
+pub const UNUSED: Demand = Demand { visible: false, early: false }
+pub const SNAPSHOT: Demand = Demand { visible: true, early: false }
+/// The consumer describes when it needs the value. The implementation
+/// supplies its ability to publish a copy and the price for doing so.
+pub const fn requirements<const D: usize>(
+    _ ports: [Demand; D],
+    _ copies: [bool; D],
+    _ price: [u32; D],
+) -> [Reader; D] {
+    var result = [Reader { visible: false, copyable: false, cost: 0 }; D]
+    var i: usize = 0
+    while i < D {
+        let port = ports[i]
+        assert(!port.early || port.visible)
+        result[i] = Reader {
+            visible: port.visible,
+            copyable: copies[i] && !port.early,
+            cost: price[i],
+        }
+        i += 1
+    }
+    result
+}
+// An observer names the output of a logical layer. The enclosing
+// request always requires the final transform, whatever the placement.
+const fn at_layer<const D: usize>(_ completed: usize, _ demand: Demand) -> [Demand; D] {
+    assert(completed > 0 && completed <= D)
+    var ports = [UNUSED; D]
+    ports[completed - 1] = demand
+    ports
+}
+// Native RTX 5090 pass medians in ns, columns 1, 2, 4, 7.
+// The native probe transports up to ten literal three-bit widths.
+struct NativePlan { word: u32, work: u64 }
+const fn native_schedule<const D: usize>(_ costs: [[u32; 4]; D], _ boundary: u32) -> u32 {
+    priced_native<D>(costs, boundary).word
+}
+
+const fn priced_native<const D: usize>(_ costs: [[u32; 4]; D], _ boundary: u32) -> NativePlan {
+    let readers = requirements<D>(at_layer<D>(D, SNAPSHOT), [false; D], [0; D])
+    let plan = observed_segments<D, 4>([1, 2, 4, 7], costs, boundary, readers)
+    assert(plan.feasible)
+    var pos: usize = 0
+    var result: u32 = 0
+    var shift: u32 = 0
+    while pos < D {
+        assert(shift <= 27)
+        let width = plan.next[pos]
+        assert(width == 1 || width == 2 || width == 4 || width == 7)
+        let tag: u32 = width.downcast_truncate()
+        result = result | (tag << shift)
+        shift += 3
+        pos += width
+    }
+    assert(pos == D)
+    NativePlan { word: result, work: plan.work }
+}
+const INTERVAL22: u32 = native_schedule<22>(
+    [
+        [24160, 39728, 51536, 132176],
+        [23232, 38496, 46832, 128624],
+        [22656, 36336, 45808, 140048],
+        [22432, 36368, 45504, 154320],
+        [22400, 35968, 45280, 155264],
+        [22256, 35904, 47072, 151280],
+        [22048, 35584, 52096, 149728],
+        [21792, 43648, 55792, 145216],
+        [38960, 45520, 59632, 141296],
+        [22016, 35680, 45040, 126064],
+        [21952, 35360, 44896, 150480],
+        [22016, 35872, 44784, 167872],
+        [21888, 35552, 44880, 172848],
+        [22016, 35760, 47520, 182304],
+        [21936, 35440, 48272, 201616],
+        [22048, 42624, 52080, 212224],
+        [38688, 42576, 56832, 0],
+        [21824, 35680, 44816, 0],
+        [21856, 35328, 44640, 0],
+        [22016, 35712, 0, 0],
+        [22208, 35440, 0, 0],
+        [22112, 0, 0, 0],
+    ],
+    13424,
+)
+
+// Whole-path observations capture interactions between consecutive passes.
+// A price applies only to a complete private cover with the same depth.
+// Retain the additive estimate if no measured alternative is available.
+const fn observed_path<const N: usize>(
+    _ depth: u32,
+    _ fallback: u32,
+    _ rows: [[u32; 2]; N],
+) -> u32 {
+    var best = fallback
+    var price: u32 = 0
+    var i: usize = 0
+    while i < N {
+        var word = rows[i][0]
+        var total: u32 = 0
+        while word != 0 {
+            let width = word & 7
+            assert(width == 1 || width == 2 || width == 4 || width == 7)
+            total += width
+            word = word >> 3
+        }
+        assert(total == depth && depth > 0)
+        let ns = rows[i][1]
+        if ns != 0 && (price == 0 || ns < price) {
+            best = rows[i][0]
+            price = ns
+        }
+        i += 1
+    }
+    best
+}
+
+// Generated by sweep22.py --fe. Holdout runs are excluded.
+const OBSERVED22: [[u32; 2]; 46] = [
+    [4089, 496368], // 1777
+    [32530, 525040], // 22477
+    [31186, 542016], // 22747
+    [20434, 471776], // 22774
+    [32418, 528864], // 24277
+    [149794, 453920], // 244444
+    [30178, 544976], // 24727
+    [12258, 518544], // 24772
+    [30906, 529088], // 27247
+    [20154, 456576], // 27274
+    [30010, 528992], // 27427
+    [12090, 505392], // 27472
+    [17914, 395520], // 27724
+    [10746, 432496], // 27742
+    [32404, 554992], // 42277
+    [149780, 470464], // 424444
+    [30164, 568208], // 42727
+    [12244, 540960], // 42772
+    [149668, 479472], // 442444
+    [148772, 479488], // 444244
+    [141604, 484592], // 444424
+    [84260, 521056], // 444442
+    [4068, 550624], // 4477
+    [29884, 572352], // 47227
+    [11964, 548752], // 47272
+    [3900, 567744], // 4747
+    [9724, 534192], // 47722
+    [2556, 494656], // 4774
+    [4047, 503744], // 7177
+    [30871, 522688], // 72247
+    [20119, 450256], // 72274
+    [29975, 522176], // 72427
+    [12055, 497040], // 72472
+    [17879, 389632], // 72724
+    [10711, 425616], // 72742
+    [29863, 524960], // 74227
+    [11943, 498928], // 74272
+    [3879, 517808], // 7447
+    [9703, 486144], // 74722
+    [2535, 445104], // 7474
+    [3711, 511504], // 7717
+    [17599, 423040], // 77224
+    [10431, 461808], // 77242
+    [9535, 449712], // 77422
+    [2367, 408480], // 7744
+    [1023, 513296], // 7771
+]
+
+// Compare the observed winner with the best short cover after
+// specialization. Old, unspecialized timings only nominate candidates.
+const fn short_cover(_ rows: [[u32; 2]; 46]) -> u32 {
+    var limited = rows
+    var i: usize = 0
+    while i < 46 {
+        if rows[i][0] >> 12 != 0 {
+            limited[i] = [rows[i][0], 0]
+        }
+        i += 1
+    }
+    observed_path<46>(22, INTERVAL22, limited)
+}
+
+const FINALISTS: [u32; 2] = [observed_path<46>(22, INTERVAL22, OBSERVED22), short_cover(OBSERVED22)]
+
+// Each cooperative pass consumes one three-bit tile count. Private
+// passes consume none. Counts compose because the global layout is
+// natural at every boundary. A row prices the complete composition.
+const fn legal_tiles(_ cover: u32, _ packed: u32, _ limit: u32) -> bool {
+    var path = cover
+    var counts = packed
+    var depth: u32 = 0
+    while path != 0 {
+        let width = path & 7
+        if width == 7 {
+            let tiles = counts & 7
+            if (tiles != 1 && tiles != 2 && tiles != 4) || tiles > limit / 64 {
+                return false
+            }
+            counts = counts >> 3
+        } else if width != 1 && width != 2 && width != 4 {
+            return false
+        }
+        depth += width
+        path = path >> 3
+    }
+    depth == 22 && counts == 0 && limit >= 64
+}
+
+const fn placement<const N: usize>(
+    _ finalists: [u32; 2],
+    _ limit: u32,
+    _ prices: [[u32; 3]; N],
+) -> [u32; 3] {
+    let index = cheapest(
+        N,
+        |i: usize| {
+            let row = prices[i]
+            if (row[0] == finalists[0] || row[0] == finalists[1])
+                && legal_tiles(row[0], row[1], limit) {
+                row[2]
+            } else {
+                0
+            }
+        },
+    )
+    if index == N {
+        // No observations for either cover. Use one tile per exchange.
+        var path = finalists[0]
+        var packed: u32 = 0
+        while path != 0 {
+            if path & 7 == 7 {
+                packed = (packed << 3) | 1
+            }
+            path = path >> 3
+        }
+        assert(legal_tiles(finalists[0], packed, limit))
+        return [finalists[0], packed, 0]
+    }
+    prices[index]
+}
+
+// cross_report.py --train. Mirrored runs are held out.
+const PLACEMENTS: [[u32; 3]; 18] = [
+    [17879, 9, 307072],
+    [17879, 17, 288448],
+    [17879, 33, 282896],
+    [17879, 10, 306256],
+    [17879, 18, 279088],
+    [17879, 34, 273120],
+    [17879, 12, 299872],
+    [17879, 20, 272256],
+    [17879, 36, 266848],
+    [2367, 9, 344784],
+    [2367, 17, 304080],
+    [2367, 33, 283584],
+    [2367, 10, 369056],
+    [2367, 18, 316128],
+    [2367, 34, 294256],
+    [2367, 12, 362688],
+    [2367, 20, 310848],
+    [2367, 36, 291088],
+]
+const PLACED22: [u32; 3] = placement<18>(FINALISTS, 256, PLACEMENTS)
+const RTX22: u32 = PLACED22[0]
+
+// Prices are whole compositions for one cover and tile placement.
+// Bit zero permits extended products in exchange passes, bit one in
+// private passes. A missing observation never authorizes a substitution.
+const fn product_plan(_ placed: [u32; 3], _ available: u32, _ prices: [[u32; 4]; 4]) -> u32 {
+    let index = cheapest(
+        4,
+        |i: usize| {
+            let row = prices[i]
+            if row[0] == placed[0]
+                && row[1] == placed[1]
+                && row[2] < 4
+                && (row[2] & available) == row[2] {
+                row[3]
+            } else {
+                0
+            }
+        },
+    )
+    let policy: u32 = if index == 4 { 0 } else { prices[index][2] }
+    var cover = placed[0]
+    var mask: u32 = 0
+    var bit: u32 = 1
+    while cover != 0 {
+        let kind: u32 = if cover & 7 == 7 { 1 } else { 2 }
+        if (policy & kind) != 0 {
+            mask = mask | bit
+        }
+        bit = bit << 1
+        cover = cover >> 3
+    }
+    mask
+}
+
+// Forward calibration only. The reverse order is held out.
+const PRODUCT_PRICES: [[u32; 4]; 4] = [
+    [17879, 36, 0, 267584],
+    [17879, 36, 1, 257408],
+    [17879, 36, 2, 301888],
+    [17879, 36, 3, 291552],
+]
+const PRODUCTS22: u32 = product_plan(PLACED22, 3, PRODUCT_PRICES)
+const GUARD: u32 = 0xdeadbeef
+pub const VECTORS: u32 = 3
+
+// The queue receipt is the actor's persisted state. The handler is a
+// pure transition that checks the receipt before advancing.
+struct Executor { base: u32, ready: u32, expected: u32, count: u32, publishes: bool }
+
+struct Advance<const SNAPSHOT: bool> { word: u32, fault: u32, guard: u32 }
+
+enum Decision {
+    Reject,
+    Setup,
+    LaunchPass(u32, u32),
+    Finished,
+}
+
+impl<const SNAPSHOT: bool> Request for Advance<SNAPSHOT> {
+    type Reply = Decision
+}
+
+impl<const SNAPSHOT: bool> Handles<Advance<SNAPSHOT>> for Executor {
+    uses E = ()
+
+    fn handle(mut self, _ m: own Advance<SNAPSHOT>) -> Decision uses E {
+        if SNAPSHOT != self.publishes {
+            return Decision::Reject
+        }
+        if self.base < 2 || self.base % 2 != 0 || self.ready < self.base || self.ready % 2 != 0 {
+            return Decision::Reject
+        }
+        if m.fault != 0 || m.guard != GUARD {
+            return Decision::Reject
+        }
+        let total = 1 + VECTORS * self.count
+        if self.base > 0xfffffffe - 2 * total {
+            return Decision::Reject
+        }
+        let completed = (self.ready - self.base) / 2
+        if completed == 0 {
+            if m.word != 0 {
+                return Decision::Reject
+            }
+            return Decision::Setup
+        }
+        if m.word != self.expected || completed > total {
+            return Decision::Reject
+        }
+        if completed == total {
+            return Decision::Finished
+        }
+        Decision::LaunchPass((completed - 1) % self.count, (completed - 1) / self.count)
+    }
+}
+
+const fn count_passes(_ plan: u32) -> u32 {
+    var remaining = plan
+    var count: u32 = 0
+    while remaining != 0 {
+        assert((remaining & 7) != 0)
+        count += 1
+        remaining = remaining >> 3
+    }
+    count
+}
+const PASSES: u32 = count_passes(RTX22)
+static_assert(PASSES == 5)
+
+const LIMITED: [u32; 3] = placement<18>(FINALISTS, 128, PLACEMENTS)
+const LIMITED_PRODUCTS: u32 = product_plan(LIMITED, 3, PRODUCT_PRICES)
+const BASIC_PRODUCTS: u32 = product_plan(PLACED22, 0, PRODUCT_PRICES)
+static_assert(RTX22 == 17879 && PLACED22[1] == 36 && PRODUCTS22 == 5)
+static_assert(LIMITED[0] == RTX22 && LIMITED[1] == 18 && LIMITED_PRODUCTS == 0)
+static_assert(BASIC_PRODUCTS == 0)
+
+fn check_rejected(_ d: own Decision) {
+    match d {
+        Decision::Reject => {},
+        _ => core::panic(),
+    }
+}
+
+#[test]
+fn advance_selected_passes() {
+    // The NTT planner chose five passes of widths 7, 2, 7, 2 and 4.
+    var direct = Direct {
+        actor: Executor { base: 2, ready: 2, expected: RTX22, count: PASSES, publishes: false },
+    }
+    match direct.send(Advance<false> { word: 0, fault: 0, guard: GUARD }) {
+        Decision::Setup => {},
+        _ => core::panic(),
+    }
+    direct.actor.ready = 4
+    check_rejected(
+        direct.send(Advance<false> { word: RTX22, fault: 1, guard: GUARD }),
+    )
+    check_rejected(
+        direct.send(Advance<false> { word: 2367, fault: 0, guard: GUARD }),
+    )
+    check_rejected(
+        direct.send(Advance<true> { word: RTX22, fault: 0, guard: GUARD }),
+    )
+    let widths: [u32; 5] = [7, 2, 7, 2, 4]
+    var i: u32 = 0
+    while i < VECTORS * PASSES {
+        match direct.send(Advance<false> { word: RTX22, fault: 0, guard: GUARD }) {
+            Decision::LaunchPass(pass, vector) => {
+                assert(pass == i % PASSES && vector == i / PASSES)
+                assert(((RTX22 >> (3 * pass)) & 7) == widths[pass as usize])
+                assert(
+                    ((PRODUCTS22 >> pass) & 1 == 1) == (pass == 0 || pass == 2),
+                )
+            },
+            _ => core::panic(),
+        }
+        direct.actor.ready += 2
+        i += 1
+    }
+    match direct.send(Advance<false> { word: RTX22, fault: 0, guard: GUARD }) {
+        Decision::Finished => {},
+        _ => core::panic(),
+    }
+}

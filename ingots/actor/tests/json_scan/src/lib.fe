@@ -1,0 +1,227 @@
+use actor::{Direct, Handles, Request, Send}
+use structure::{Comp, LScan, Monoid, Pair}
+
+// A transition encodes its three results as base-three digits,
+// starting with the result for a scanner outside a string.
+const OUT: u32 = 0
+const IN: u32 = 1
+const ESC: u32 = 2
+const IDENTITY: u32 = 21
+const QUOTE: u32 = 10
+const BACKSLASH: u32 = 15
+const OTHER: u32 = 12
+
+fn state_after(_ transition: u32, _ state: u32) -> u32 {
+    if state == OUT {
+        transition % 3
+    } else if state == IN {
+        (transition / 3) % 3
+    } else {
+        (transition / 9) % 3
+    }
+}
+
+pub struct StringStateMonoid {}
+impl Monoid<u32> for StringStateMonoid {
+    fn empty() -> u32 {
+        IDENTITY
+    }
+
+    // Apply the earlier block first, then the later block.
+    fn op(_ earlier: own u32, _ later: own u32) -> u32 {
+        let from_out = state_after(later, state_after(earlier, OUT))
+        let from_in = state_after(later, state_after(earlier, IN))
+        let from_esc = state_after(later, state_after(earlier, ESC))
+        from_out + 3 * from_in + 9 * from_esc
+    }
+}
+
+fn byte_transition(_ bytes: u32, _ index: u32, _ len: u32) -> u32 {
+    if index >= len {
+        return IDENTITY
+    }
+    let byte = (bytes >> (index * 8)) & 255
+    if byte == 34 {
+        QUOTE
+    } else if byte == 92 { BACKSLASH } else { OTHER }
+}
+
+pub struct ScanBlock { pub bytes: u32, pub len: u32 }
+impl Request for ScanBlock {
+    type Reply = u32
+}
+
+pub struct ScanActor {}
+impl Handles<ScanBlock> for ScanActor {
+    fn handle(mut self, _ block: own ScanBlock) -> u32 {
+        if block.len > 4 {
+            core::panic()
+        }
+        let input: Comp<Pair, Pair, u32> = Comp {
+            inner: Pair {
+                a: Pair {
+                    a: byte_transition(block.bytes, 0, block.len),
+                    b: byte_transition(block.bytes, 1, block.len),
+                },
+                b: Pair {
+                    a: byte_transition(block.bytes, 2, block.len),
+                    b: byte_transition(block.bytes, 3, block.len),
+                },
+            },
+        }
+        let (prefixes, total) = <Comp<Pair, Pair> as LScan>::lscan<StringStateMonoid, u32>(input)
+        prefixes.inner.a.a
+            | (prefixes.inner.a.b << 5)
+            | (prefixes.inner.b.a << 10)
+            | (prefixes.inner.b.b << 15)
+            | (total << 20)
+    }
+}
+
+#[unsafe(export)]
+pub fn scan4(_ bytes: u32, _ len: u32) -> u32 {
+    var direct = Direct { actor: ScanActor {} }
+    direct.send(ScanBlock { bytes, len })
+}
+
+#[unsafe(export)]
+pub fn combine(_ earlier: u32, _ later: u32) -> u32 {
+    <StringStateMonoid as Monoid<u32>>::op(earlier, later)
+}
+
+#[test]
+fn scan4_checks_order_tail_and_escaped_quote() {
+    let quote_then_backslash = combine(QUOTE, BACKSLASH)
+    let backslash_then_quote = combine(BACKSLASH, QUOTE)
+    assert(quote_then_backslash == 20)
+    assert(backslash_then_quote == 4)
+    assert(state_after(quote_then_backslash, OUT) == ESC)
+    assert(state_after(backslash_then_quote, OUT) == IN)
+
+    // Bytes after len are ignored and contribute the monoid identity.
+    let tail = scan4(0x22225c22, 2)
+    assert((tail & 31) == IDENTITY)
+    assert(((tail >> 5) & 31) == QUOTE)
+    assert(((tail >> 10) & 31) == quote_then_backslash)
+    assert(((tail >> 15) & 31) == quote_then_backslash)
+    assert(((tail >> 20) & 31) == quote_then_backslash)
+
+    // The quote after the backslash is escaped, so it leaves the state inside the string.
+    let escaped_quote = scan4(0x22225c22, 4)
+    assert(((escaped_quote >> 0) & 31) == IDENTITY)
+    assert(((escaped_quote >> 5) & 31) == QUOTE)
+    assert(((escaped_quote >> 10) & 31) == quote_then_backslash)
+    assert(((escaped_quote >> 15) & 31) == 13)
+    assert(state_after((escaped_quote >> 0) & 31, OUT) == OUT)
+    assert(state_after((escaped_quote >> 5) & 31, OUT) == IN)
+    assert(state_after((escaped_quote >> 10) & 31, OUT) == ESC)
+    assert(state_after((escaped_quote >> 15) & 31, OUT) == IN)
+    assert(state_after((escaped_quote >> 20) & 31, OUT) == OUT)
+}
+
+// The local actor accepts one to four bytes. A worker scans a contiguous
+// interval of blocks. Slot zero of the outer scan is reserved for the
+// identity. Zero lanes selects a sequential scan of the same block totals.
+struct Resources { workers: u32, block_bytes: u32, lanes: u32 }
+
+const fn lower_scan(_ capacity: u32, _ r: Resources) -> u32 {
+    assert(r.block_bytes > 0 && r.block_bytes <= 4)
+    assert(r.workers > 0 && r.workers < 256)
+    assert(r.lanes <= 128)
+    if r.lanes != 0 {
+        assert((r.lanes & (r.lanes - 1)) == 0)
+    }
+    let blocks = (capacity + r.block_bytes - 1) / r.block_bytes
+    var slots: u32 = 1
+    while slots <= blocks || slots < r.lanes {
+        slots *= 2
+    }
+    assert(slots < 4096)
+    r.block_bytes | (r.workers << 4) | (r.lanes << 12) | (slots << 20)
+}
+
+const CAPACITY: u32 = 1020
+const SERIAL: u32 = lower_scan(
+    CAPACITY,
+    Resources { workers: 1, block_bytes: 4, lanes: 0 },
+)
+const WIDE: u32 = lower_scan(
+    CAPACITY,
+    Resources { workers: 3, block_bytes: 4, lanes: 64 },
+)
+const NARROW: u32 = lower_scan(
+    CAPACITY,
+    Resources { workers: 5, block_bytes: 2, lanes: 32 },
+)
+
+#[unsafe(export)]
+pub fn schedule(_ profile: u32) -> u32 {
+    match profile {
+        0 => SERIAL,
+        1 => WIDE,
+        2 => NARROW,
+        _ => 0,
+    }
+}
+
+// Median complete parser times in nanoseconds on the shared RTX 5090.
+// Each row holds the plan code, dense time, and sparse time. Both
+// calibration inputs contain 1,048,577 bytes. Charge one of each.
+// The tens digit denotes quote transitions per thread (0 is the
+// original struct). The units digit enables paired validation scans.
+const PROFILES: [[u32; 3]; 8] = [
+    [0, 219920, 193088],
+    [1, 204560, 177824],
+    [10, 209792, 183344],
+    [11, 192176, 167024],
+    [20, 206720, 180480],
+    [21, 192016, 165072],
+    [40, 205760, 178928],
+    [41, 188224, 162736],
+]
+
+const NO_PLAN: u32 = 255
+
+// Restrict the offered components before consulting their prices.
+// A consumer requiring separate scans rules out the product scan.
+const fn choose_parser(_ max_items: u32, _ allow_pair: bool, _ allow_separate: bool) -> u32 {
+    let best = plan_choice::cheapest(
+        8,
+        |i: usize| {
+            let offer = PROFILES[i]
+            let paired = offer[0] % 10 == 1
+            if offer[0] / 10 <= max_items
+                && (if paired { allow_pair } else { allow_separate })
+                && offer[1] != 0
+                && offer[2] != 0 {
+                offer[1] + offer[2]
+            } else {
+                0
+            }
+        },
+    )
+    if best == 8 {
+        NO_PLAN
+    } else {
+        PROFILES[best][0]
+    }
+}
+
+const FULL: u32 = choose_parser(4, true, true)
+const SEPARATE: u32 = choose_parser(4, false, true)
+const HALF: u32 = choose_parser(2, true, true)
+const ORIGINAL: u32 = choose_parser(0, false, true)
+const UNAVAILABLE: u32 = choose_parser(4, false, false)
+static_assert(FULL == 41 && SEPARATE == 40 && HALF == 21)
+static_assert(ORIGINAL == 0 && UNAVAILABLE == NO_PLAN)
+
+#[unsafe(export)]
+pub fn parser_plan(_ profile: u32) -> u32 {
+    match profile {
+        0 => FULL,
+        1 => SEPARATE,
+        2 => HALF,
+        3 => ORIGINAL,
+        _ => NO_PLAN,
+    }
+}

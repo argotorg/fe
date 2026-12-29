@@ -1,0 +1,8 @@
+[ingot]
+name = "json_scan"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../.." }
+structure = { path = "../../../structure" }
+plan_choice = { path = "../plan_choice" }

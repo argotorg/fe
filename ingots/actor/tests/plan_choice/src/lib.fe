@@ -1,0 +1,18 @@
+// Return the first minimum among feasible offers. A zero price is
+// unavailable. Returning count keeps the fallback in the caller.
+pub const fn cheapest<F: Fn(usize) -> u32>(_ count: usize, _ price: F) -> usize
+uses F::E
+{
+    var best = count
+    var cost: u32 = 0
+    var i: usize = 0
+    while i < count {
+        let candidate = price(i)
+        if candidate != 0 && (cost == 0 || candidate < cost) {
+            cost = candidate
+            best = i
+        }
+        i += 1
+    }
+    best
+}

@@ -1,0 +1,7 @@
+[ingot]
+name = "ntt_planner"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../.." }
+plan_choice = { path = "../plan_choice" }
