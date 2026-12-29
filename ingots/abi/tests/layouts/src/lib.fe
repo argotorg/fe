@@ -1,0 +1,50 @@
+//! Both format traits define the same layout names. The derives must choose
+//! their own format at every use, regardless of the order of imports.
+use abi::{
+    SolDecode, SolEncode, SolLayout, decode_sol_canonical, decode_sol_permissive, encode_sol_to,
+}
+use core::codec::ArraySink
+use core::marker::Copy
+use core::result::Result
+use ssz::{SszDecode, SszEncode, SszLayout, decode_from, encode_fixed}
+
+pub fn round_trips<T: Copy + SszEncode + SszDecode + SolEncode + SolDecode>(
+    _ value: T,
+) -> (T, T, T) {
+    assert!(<T as SszLayout>::HEAD_SIZE == 3)
+    assert!(<T as SolLayout>::HEAD_SIZE == 64)
+    assert!(<T as SszEncode>::encoded_len(value) == 3)
+    assert!(<T as SolEncode>::encoded_len(value) == 64)
+
+    let first = match encode_fixed<T, 3>(value) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => panic(),
+    }
+    assert!(first[0] == 0x34 && first[1] == 0x12 && first[2] == 1)
+    let from_first = match decode_from<T, [u8; 3]>([0x34, 0x12, 1]) {
+        Result::Ok(record) => record,
+        Result::Err(_) => panic(),
+    }
+    let second = match encode_sol_to<T, ArraySink<64>>(value, ArraySink<64>::new()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => panic(),
+    }
+    var expected: [u8; 64] = [0; 64]
+    expected[30] = 0x12
+    expected[31] = 0x34
+    expected[63] = 1
+    var i: usize = 0
+    while i < 64 {
+        assert!(second[i] == expected[i])
+        i += 1
+    }
+    let canonical = match decode_sol_canonical<T, [u8; 64]>(expected) {
+        Result::Ok(record) => record,
+        Result::Err(_) => panic(),
+    }
+    let permissive = match decode_sol_permissive<T, [u8; 64]>(expected) {
+        Result::Ok(record) => record,
+        Result::Err(_) => panic(),
+    }
+    (from_first, canonical, permissive)
+}

@@ -1,0 +1,26 @@
+use abi::{SolLayout, SolEncode, SolDecode, SolProduct}
+use ssz::{SszLayout, SszEncode, SszDecode, SszHash, SszHasher, Ssz}
+use core::marker::Copy
+use ingot::round_trips
+
+pub struct Record {
+    number: u16,
+    active: bool,
+}
+
+impl Copy for Record {}
+impl SszLayout for Record with (Ssz)
+impl SszEncode for Record with (Ssz)
+impl SszDecode for Record with (Ssz)
+impl<H: SszHasher> SszHash<H> for Record with (Ssz)
+impl SolLayout for Record with (SolProduct)
+impl SolEncode for Record with (SolProduct)
+impl SolDecode for Record with (SolProduct)
+
+#[test]
+fn both_layouts_with_abi_first() {
+    let (a, b, c) = round_trips(Record { number: 0x1234, active: true })
+    assert!(a.number == 0x1234 && a.active)
+    assert!(b.number == 0x1234 && b.active)
+    assert!(c.number == 0x1234 && c.active)
+}

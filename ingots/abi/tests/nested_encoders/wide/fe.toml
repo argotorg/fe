@@ -1,0 +1,8 @@
+[ingot]
+name = "wide_nested_encoders"
+version = "0.1.0"
+
+[dependencies]
+abi = { path = "../../.." }
+ssz = { path = "../../../../ssz" }
+nested_encoders = { path = ".." }

@@ -1,0 +1,7 @@
+[ingot]
+name = "codec_layouts"
+version = "0.1.0"
+
+[dependencies]
+abi = { path = "../.." }
+ssz = { path = "../../../ssz" }

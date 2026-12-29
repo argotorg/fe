@@ -1,0 +1,143 @@
+// Preserve the original nested head and tail folds as compiler controls.
+// Every field is a fixed-width byte, so encoded_len is the layout head size.
+use abi::{SolEncode, SolError, SolLayout, SolProduct}
+use abi::derive::{
+    sol_encode_head_init,
+    sol_encode_head_field,
+    sol_encode_finish_head,
+    sol_encode_tail_field,
+}
+use core::codec::ByteSink
+use core::derive::{Derive, complete_field_count}
+use core::meta::{
+    BindMode,
+    Code,
+    Expr,
+    Item,
+    ParamBinding,
+    Pat,
+    PatScope,
+    append,
+    bind_param,
+    ident_of,
+    with_type_pat,
+}
+use core::reflect::{Reflect, field}
+use core::result::Result
+use ssz::{Ssz, SszEncode, SszError, SszLayout}
+use ssz::derive::{
+    ssz_encode_head_init,
+    ssz_encode_head_field,
+    ssz_encode_finish_head,
+    ssz_encode_tail_field,
+}
+
+pub struct Nested {}
+
+impl Derive<trait SolEncode> for Nested {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        let len_method: Code<Item> = quote {
+            fn encoded_len(self) -> usize {
+                <Self as SolLayout>::HEAD_SIZE
+            }
+        }
+        let enc_method: Code<Item> = with_type_pat<Item>(
+            subject,
+            BindMode::Ref,
+            |pat: Code<Pat>, scope: PatScope| {
+                bind_param<Item>(
+                    ident_of([115]),
+                    |sb: ParamBinding| {
+                        let sp = sb.pattern()
+                        let sv = sb.value()
+                        var acc: Code<
+                            Expr,
+                        > = quote { sol_encode_head_init(${sv}, <Self as SolLayout>::HEAD_SIZE) }
+                        var i: usize = 0
+                        while i < n {
+                            let fv = scope.field(field(subject, i))
+                            acc = quote { sol_encode_head_field(${acc}, ${fv}) }
+                            i += 1
+                        }
+                        acc = quote { sol_encode_finish_head(${acc}) }
+                        var j: usize = 0
+                        while j < n {
+                            let fv = scope.field(field(subject, j))
+                            acc = quote { sol_encode_tail_field(${acc}, ${fv}) }
+                            j += 1
+                        }
+                        quote {
+                            fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+                                let ${pat} = self
+                                let ${sp} = sink
+                                ${acc}
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        append<Item>(len_method, enc_method)
+    }
+}
+
+impl Derive<trait SszEncode> for Nested {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        let len_method: Code<Item> = quote {
+            fn encoded_len(self) -> usize {
+                <Self as SszLayout>::HEAD_SIZE
+            }
+        }
+        let enc_method: Code<Item> = with_type_pat<Item>(
+            subject,
+            BindMode::Ref,
+            |pat: Code<Pat>, scope: PatScope| {
+                bind_param<Item>(
+                    ident_of([115]),
+                    |sb: ParamBinding| {
+                        let sp = sb.pattern()
+                        let sv = sb.value()
+                        var acc: Code<
+                            Expr,
+                        > = quote {
+                        ssz_encode_head_init(${sv}, <Self as SszLayout>::HEAD_SIZE)
+                    }
+                        var i: usize = 0
+                        while i < n {
+                            let f = field(subject, i)
+                            let fv = scope.field(f)
+                            acc = quote { ssz_encode_head_field(${acc}, ${fv}) }
+                            i += 1
+                        }
+                        acc = quote { ssz_encode_finish_head(${acc}) }
+                        var j: usize = 0
+                        while j < n {
+                            let f = field(subject, j)
+                            let fv = scope.field(f)
+                            acc = quote { ssz_encode_tail_field(${acc}, ${fv}) }
+                            j += 1
+                        }
+                        quote {
+                            fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+                                let ${pat} = self
+                                let ${sp} = sink
+                                ${acc}
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        append<Item>(len_method, enc_method)
+    }
+}
+
+struct Small { pub f0: u8, pub f1: u8 }
+impl SolLayout for Small with (SolProduct)
+impl SszLayout for Small with (Ssz)
+impl SolEncode for Small with (Nested)
+impl SszEncode for Small with (Nested)
