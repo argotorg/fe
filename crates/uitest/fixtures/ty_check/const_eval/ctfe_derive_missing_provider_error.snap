@@ -9,8 +9,8 @@ error[6-0002]: not all trait methods are implemented
 8 │ impl Dummy for PublicC with (NotADerive)
   │                ^^^^^^^ missing implementations: dummy
 
-error[8-0090]: `NotADerive` does not implement `core::derive::Derive` for trait `Dummy`
-  ┌─ ctfe_derive_missing_provider_error.fe:8:1
+error[8-0090]: `NotADerive` does not implement `Derive<trait Dummy>`
+  ┌─ ctfe_derive_missing_provider_error.fe:8:24
   │
 8 │ impl Dummy for PublicC with (NotADerive)
-  │ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NotADerive` does not implement `core::derive::Derive` for trait `Dummy`
+  │                        ^^^^^^^^^^^^^^^^^ `NotADerive` does not implement `Derive<trait Dummy>`

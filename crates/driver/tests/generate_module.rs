@@ -5415,3 +5415,242 @@ fn unrelated_missing_bound_is_not_pending() {
         "{formatted}"
     );
 }
+
+#[test]
+fn assumption_only_derive_provider_reports_diagnostic_at_with_clause_and_bound() {
+    for (name, source, bound_text) in [
+        (
+            "param_bound",
+            r#"
+use core::derive::Derive
+
+pub trait Mark {}
+pub struct Wrapper<P> { pub inner: P }
+impl<P: Derive<trait Mark>> Mark for Wrapper<P> with (P)
+"#,
+            "Derive<trait Mark>",
+        ),
+        (
+            "where_bound",
+            r#"
+use core::derive::Derive
+
+pub trait Mark {}
+pub struct Wrapper<P> { pub inner: P }
+impl<P> Mark for Wrapper<P> with (P) where P: Derive<trait Mark>
+"#,
+            "Derive<trait Mark>",
+        ),
+        (
+            "multi_derive_bounds",
+            r#"
+use core::derive::Derive
+
+pub trait Other {}
+pub trait Mark {}
+pub struct Wrapper<P> { pub inner: P }
+impl<P: Derive<trait Other> + Derive<trait Mark>> Mark for Wrapper<P> with (P)
+"#,
+            "Derive<trait Mark>",
+        ),
+        (
+            "multi_derive_bounds_normalized",
+            r#"
+use core::derive::Derive
+
+pub trait ParamMark<A> {}
+pub trait Id { type Out }
+pub struct Key {}
+impl Id for Key { type Out = u8 }
+pub struct Wrapper<P> { pub inner: P }
+impl<P: Derive<trait ParamMark<u16>> + Derive<trait ParamMark<u8>>> ParamMark<Key::Out> for Wrapper<P> with (P)
+"#,
+            "Derive<trait ParamMark<u8>>",
+        ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse(&format!("file:///assumption_only_{name}.fe")).unwrap(),
+            Some(source.to_string()),
+        );
+        let generation = file_gen_diags(&db, file);
+        let formatted = db.format_complete_diagnostics(&generation);
+        let diag = generation
+            .iter()
+            .find(|diag| diag.message.contains("generation needs an implementation"))
+            .unwrap_or_else(|| panic!("{name}: missing executable provider error:\n{formatted}"));
+        let primary = diag
+            .primary_span()
+            .unwrap_or_else(|| panic!("{name}: missing primary span:\n{formatted}"));
+        let with_start = source.find("with (P)").expect("with (P) clause in source");
+        assert_eq!(primary.file, file, "{name}: {formatted}");
+        assert_eq!(
+            std::ops::Range::<usize>::from(primary.range),
+            with_start..with_start + "with (P)".len(),
+            "{name}: primary span should point at with (P):\n{formatted}"
+        );
+        let secondary = diag
+            .sub_diagnostics
+            .iter()
+            .find(|sub| sub.style == common::diagnostics::LabelStyle::Secondary)
+            .and_then(|sub| sub.span.as_ref())
+            .unwrap_or_else(|| panic!("{name}: missing secondary bound label:\n{formatted}"));
+        let bound_start = source.find(bound_text).expect("bound in source");
+        assert_eq!(secondary.file, file, "{name}: {formatted}");
+        assert_eq!(
+            std::ops::Range::<usize>::from(secondary.range),
+            bound_start..bound_start + bound_text.len(),
+            "{name}: secondary label should point at bound:\n{formatted}"
+        );
+    }
+}
+
+#[test]
+fn concrete_derive_provider_with_redundant_assumption_and_header_prerequisite_passes() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::Reflect
+
+pub trait Helper {}
+pub trait Mark {
+    fn tag() -> usize
+}
+pub struct RealProv {}
+impl Derive<trait Mark> for RealProv {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote {
+            fn tag() -> usize { 1 }
+        }
+    }
+}
+
+pub struct S<T> { pub x: T }
+impl<T> Mark for S<T> with (RealProv) where RealProv: Derive<trait Mark>
+
+pub struct ParamProv<T> {}
+impl<T: Helper> Derive<trait Mark> for ParamProv<T> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote {
+            fn tag() -> usize { 2 }
+        }
+    }
+}
+
+pub struct Boxed<T> { pub x: T }
+impl<T: Helper> Mark for Boxed<T> with (ParamProv<T>)
+
+pub struct Good {}
+impl Helper for Good {}
+static_assert(S<u8>::tag() == 1)
+static_assert(Boxed<Good>::tag() == 2)
+"#;
+    check_reflection_request(source, None);
+}
+
+#[test]
+fn unresolved_generated_alias_derive_provider_stays_pending() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Generate, Item}
+
+pub trait Mark {}
+pub struct RealProv {}
+impl Derive<trait Mark> for RealProv {}
+
+pub struct MakeAlias {}
+impl Generate for MakeAlias {
+    fn generate() -> Code<Item> uses (core::reflect::Reflect) {
+        quote { pub type Chosen = RealProv }
+    }
+}
+
+pub mod generated with (MakeAlias)
+pub struct Subject {}
+impl Mark for Subject with (generated::Chosen)
+"#;
+    let message = assert_generation_waits(source.to_string());
+    assert!(
+        message.contains("pending") || message.contains("generated"),
+        "expected pending diagnostic for generated alias provider:\n{message}"
+    );
+}
+
+#[test]
+fn ambiguous_derive_providers_report_ambiguity_diagnostic() {
+    let source = r#"
+use core::derive::Derive
+
+pub trait Mark {}
+pub struct Prov {}
+impl Derive<trait Mark> for Prov {}
+impl Derive<trait Mark> for Prov {}
+
+pub struct Subject {}
+impl Mark for Subject with (Prov)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///ambiguous_provider.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let generation = file_gen_diags(&db, file);
+    let formatted = db.format_complete_diagnostics(&generation);
+    assert!(
+        generation.iter().any(|diag| diag
+            .message
+            .contains("ambiguous `Derive<trait Mark>` provider")),
+        "expected ambiguity diagnostic:\n{formatted}"
+    );
+}
+
+#[test]
+fn projected_derive_provider_normalizes_and_runs() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::Reflect
+
+pub trait TagVal {
+    const VAL: usize
+}
+pub trait HasRepr {
+    type Repr: TagVal
+}
+pub trait Mark {
+    fn tag() -> usize
+}
+pub struct Make<R: TagVal> {}
+impl<R: TagVal> Derive<trait Mark> for Make<R> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote {
+            fn tag() -> usize { R::VAL }
+        }
+    }
+}
+pub struct TagA {}
+impl TagVal for TagA {
+    const VAL: usize = 7
+}
+pub struct TagB {}
+impl TagVal for TagB {
+    const VAL: usize = 11
+}
+pub struct HolderA {}
+impl HasRepr for HolderA {
+    type Repr = TagA
+}
+pub struct HolderB {}
+impl HasRepr for HolderB {
+    type Repr = TagB
+}
+pub struct Subject<T> { pub x: T }
+impl<T: HasRepr> Mark for Subject<T> with (Make<T::Repr>)
+
+static_assert(Subject<HolderA>::tag() == 7)
+static_assert(Subject<HolderB>::tag() == 11)
+"#;
+    check_reflection_request(source, None);
+}

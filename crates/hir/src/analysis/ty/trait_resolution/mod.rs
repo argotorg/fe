@@ -220,6 +220,18 @@ pub enum Selection<T> {
     NotFound,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum DetailedSelection<T> {
+    PendingDependency(PendingReason),
+    Unique(T),
+    Ambiguous(IndexSet<T>),
+    Incomplete {
+        candidates: IndexSet<T>,
+        completion: TraitSolveCompletion,
+    },
+    NotFound,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct TraitSolveCx<'db> {
     origin_view: crate::hir_def::IngotView<'db>,
@@ -254,6 +266,20 @@ impl<'db> TraitSolveCx<'db> {
         db: &'db dyn HirAnalysisDb,
         inst: TraitInstId<'db>,
     ) -> Selection<ImplementorId<'db>> {
+        match self.select_impl_detailed(db, inst) {
+            DetailedSelection::PendingDependency(reason) => Selection::PendingDependency(reason),
+            DetailedSelection::Unique(selected) => Selection::Unique(selected),
+            DetailedSelection::Ambiguous(candidates) => Selection::Ambiguous(candidates),
+            DetailedSelection::Incomplete { candidates, .. } => Selection::Ambiguous(candidates),
+            DetailedSelection::NotFound => Selection::NotFound,
+        }
+    }
+
+    pub(crate) fn select_impl_detailed(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        inst: TraitInstId<'db>,
+    ) -> DetailedSelection<ImplementorId<'db>> {
         let scope = self.normalization_scope_for_trait_inst(db, inst);
         let inst = normalize_trait_inst_preserving_validity(db, inst, scope, self.assumptions);
         // An assumption proves a bound; it is not a second implementation.
@@ -282,18 +308,7 @@ impl<'db> TraitSolveCx<'db> {
                 result => result,
             }
         };
-        match result {
-            GoalSatisfiability::Satisfied(solution) => {
-                Selection::Unique(solution.value.implementor)
-            }
-            GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
-                Selection::Ambiguous(solutions.iter().map(|s| s.value.implementor).collect())
-            }
-            GoalSatisfiability::PendingDependency(reason) => Selection::PendingDependency(reason),
-            GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => {
-                Selection::NotFound
-            }
-        }
+        selection_from_satisfiability(result)
     }
 
     pub(crate) fn search_ingots_for_trait_inst(
@@ -361,6 +376,35 @@ impl<'db> TraitSolveCx<'db> {
 
     pub(crate) fn origin_scope(self, db: &'db dyn HirAnalysisDb) -> ScopeId<'db> {
         self.origin_view.root_mod_at(db).scope()
+    }
+}
+
+fn selection_from_satisfiability<'db>(
+    result: GoalSatisfiability<'db>,
+) -> DetailedSelection<ImplementorId<'db>> {
+    match result {
+        GoalSatisfiability::Satisfied(solution) => {
+            DetailedSelection::Unique(solution.value.implementor)
+        }
+        GoalSatisfiability::NeedsConfirmation {
+            solutions,
+            completion,
+        } if solutions.len() > 1 || completion.is_saturated() => {
+            DetailedSelection::Ambiguous(solutions.iter().map(|s| s.value.implementor).collect())
+        }
+        GoalSatisfiability::NeedsConfirmation {
+            solutions,
+            completion,
+        } => DetailedSelection::Incomplete {
+            candidates: solutions.iter().map(|s| s.value.implementor).collect(),
+            completion,
+        },
+        GoalSatisfiability::PendingDependency(reason) => {
+            DetailedSelection::PendingDependency(reason)
+        }
+        GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => {
+            DetailedSelection::NotFound
+        }
     }
 }
 
@@ -2954,11 +2998,14 @@ fn predicate_has_recursive_assoc_projection<'db>(
 
 #[cfg(test)]
 mod tests {
+    use camino::Utf8PathBuf;
     use common::indexmap::{IndexMap, IndexSet};
 
     use super::{
-        CanonicalGoalQuery, GoalSatisfiability, Selection, TraitInstId, TraitSolveCompletion,
-        TraitSolveCx, goal_query_has_solution, is_goal_query_satisfiable, is_goal_satisfiable,
+        CanonicalGoalQuery, DetailedSelection, GoalSatisfiability, ImplementorId, Selection,
+        Solution, TraitGoalSolution, TraitInstId, TraitSolveCompletion, TraitSolveCx,
+        goal_query_has_solution, is_goal_query_satisfiable, is_goal_satisfiable,
+        selection_from_satisfiability,
     };
     use crate::{
         analysis::ty::{
@@ -4201,5 +4248,97 @@ fn probe<H: Holder, U>() {}
                 .any(|inst| inst.def(&db) == marker),
             "mode-qualified binding on projection subject must still trigger assoc-bound propagation: {extended:?}"
         );
+    }
+
+    #[test]
+    fn selection_from_satisfiability_separates_incomplete_from_ambiguous() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("selection_incomplete_vs_ambiguous.fe"),
+            "trait Tr {}\nstruct A {}\nstruct B {}\n",
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let tr = named_trait(&db, top_mod, "Tr");
+        let a = top_mod
+            .all_structs(&db)
+            .iter()
+            .copied()
+            .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "A"))
+            .unwrap();
+        let b = top_mod
+            .all_structs(&db)
+            .iter()
+            .copied()
+            .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "B"))
+            .unwrap();
+        let inst_a =
+            TraitInstId::new_simple(&db, tr, vec![TyId::adt(&db, AdtRef::Struct(a).as_adt(&db))]);
+        let inst_b =
+            TraitInstId::new_simple(&db, tr, vec![TyId::adt(&db, AdtRef::Struct(b).as_adt(&db))]);
+        let sol_a = Solution {
+            refinements: None,
+            value: TraitGoalSolution {
+                inst: inst_a,
+                implementor: ImplementorId::assumption(&db, inst_a),
+            },
+        };
+        let sol_b = Solution {
+            refinements: None,
+            value: TraitGoalSolution {
+                inst: inst_b,
+                implementor: ImplementorId::assumption(&db, inst_b),
+            },
+        };
+
+        let mut single = IndexSet::new();
+        single.insert(sol_a);
+        let incomplete = selection_from_satisfiability(GoalSatisfiability::NeedsConfirmation {
+            solutions: single.clone(),
+            completion: TraitSolveCompletion::StepLimit { limit: 1 },
+        });
+        assert!(matches!(
+            incomplete,
+            DetailedSelection::Incomplete {
+                candidates,
+                completion: TraitSolveCompletion::StepLimit { limit: 1 },
+            } if candidates.len() == 1
+        ));
+
+        let root_limit_single =
+            selection_from_satisfiability(GoalSatisfiability::NeedsConfirmation {
+                solutions: single,
+                completion: TraitSolveCompletion::RootAnswerLimit { limit: 2 },
+            });
+        assert!(matches!(
+            root_limit_single,
+            DetailedSelection::Incomplete {
+                candidates,
+                completion: TraitSolveCompletion::RootAnswerLimit { limit: 2 },
+            } if candidates.len() == 1
+        ));
+
+        let mut pair = IndexSet::new();
+        pair.insert(sol_a);
+        pair.insert(sol_b);
+        let root_limit_pair =
+            selection_from_satisfiability(GoalSatisfiability::NeedsConfirmation {
+                solutions: pair.clone(),
+                completion: TraitSolveCompletion::RootAnswerLimit { limit: 2 },
+            });
+        assert!(matches!(
+            root_limit_pair,
+            DetailedSelection::Ambiguous(cands) if cands.len() == 2
+        ));
+        let ambiguous = selection_from_satisfiability(GoalSatisfiability::NeedsConfirmation {
+            solutions: pair,
+            completion: TraitSolveCompletion::StepLimit { limit: 2 },
+        });
+        assert!(matches!(ambiguous, DetailedSelection::Ambiguous(cands) if cands.len() == 2));
+
+        let saturated = selection_from_satisfiability(GoalSatisfiability::NeedsConfirmation {
+            solutions: IndexSet::new(),
+            completion: TraitSolveCompletion::Saturated,
+        });
+        assert!(matches!(saturated, DetailedSelection::Ambiguous(_)));
     }
 }

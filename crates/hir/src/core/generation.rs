@@ -228,6 +228,18 @@ fn plain_diag(key: &RequestKey, message: String) -> FrozenGenerationDiag {
 fn hook_issue<'db>(key: &RequestKey, error: HookEvalError<'db>) -> GenerationDiag<'db> {
     match error {
         HookEvalError::Message(message) => plain_diag(key, message).into(),
+        HookEvalError::Located {
+            message,
+            primary_range,
+            secondary_labels,
+        } => FrozenGenerationDiag {
+            message,
+            file: key.file.clone(),
+            range: primary_range.unwrap_or(key.range),
+            is_pending_dependency: false,
+            secondary_labels,
+        }
+        .into(),
         HookEvalError::PendingDependency(message) => FrozenGenerationDiag {
             is_pending_dependency: true,
             ..plain_diag(key, message)
