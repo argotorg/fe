@@ -1,0 +1,105 @@
+//! A radix-two layer is a cut between two consecutive Pair leaves.
+//! The smallest composition containing both leaves contributes the phase.
+//! Its other ancestors only replicate this local transform.
+use core::Copy
+use ingot::blocks::{Par1, Pair, Comp}
+use ingot::container::Shape
+
+pub trait RadixTree: Shape where Self: * -> * {
+    // Count Pair leaves. Composition multiplies sizes and adds stages.
+    // Law: Self::SIZE == 1 << Self::STAGES.
+    const STAGES: usize
+
+    // At an interior cut after g positions, return the sizes of the two
+    // children meeting at the cut. A leaf has no interior cuts.
+    const fn split(_ g: usize) -> (usize, usize)
+}
+
+impl RadixTree for Par1 {
+    const STAGES: usize = 0
+    const fn split(_ g: usize) -> (usize, usize) { (0, 0) }
+}
+impl RadixTree for Pair {
+    const STAGES: usize = 1
+    const fn split(_ g: usize) -> (usize, usize) { (0, 0) }
+}
+impl<G: * -> * + RadixTree, F: * -> * + RadixTree> RadixTree for Comp<G, F> {
+    const STAGES: usize = G::STAGES + F::STAGES
+    const fn split(_ g: usize) -> (usize, usize) {
+        if g < G::SIZE { G::split(g) }
+        else if g == G::SIZE { (G::SIZE, F::SIZE) }
+        else { F::split(g / G::SIZE) }
+    }
+}
+
+pub struct Layer {
+    pub prefix: usize,
+    pub suffix: usize,
+    pub before: usize,
+    pub after: usize,
+}
+impl Copy for Layer {}
+
+pub const fn stages<S: * -> * + RadixTree, const D: usize = { S::STAGES }>() -> [Layer; D]
+    where S::SIZE == 1 << D
+{
+    var layers = [Layer { prefix: 1, suffix: S::SIZE, before: 1, after: 1 }; D]
+    var d: usize = 1
+    while d < D {
+        let g: usize = 1 << d
+        let f = S::SIZE / g
+        let (a, b) = S::split(g)
+        layers[d] = Layer { prefix: g, suffix: f, before: g / a, after: f / b }
+        d = d + 1
+    }
+    layers
+}
+
+// Input slot j*g+u represents remaining input j and completed frequency u.
+// The local phase is omega_local^(j_local*u_local). Its root is the full
+// root raised to the product of the two exterior sizes.
+pub const fn phase(_ layer: Layer, _ slot: usize) -> usize {
+    let u = slot % layer.prefix
+    let j = slot / layer.prefix
+    (u / layer.before) * (j / layer.after) * layer.before * layer.after
+}
+
+// One index in the first half labels a butterfly. Adding the next frequency
+// bit expands the completed prefix from g to 2g, leaving j modulo f/2.
+pub const fn destinations(_ layer: Layer, _ i: usize) -> (usize, usize) {
+    let g = layer.prefix
+    let sum = (i / g) * (2 * g) + (i % g)
+    (sum, sum + g)
+}
+
+/// One node of the logical circuit. Weight the ordered inputs by the
+/// root raised to left and right, then send their sum and difference
+/// to the two output slots. No storage layout is implied.
+pub struct Butterfly {
+    pub low: usize,
+    pub high: usize,
+    pub sum: usize,
+    pub difference: usize,
+    pub left: usize,
+    pub right: usize,
+}
+impl Copy for Butterfly {}
+
+/// Each first-half slot names exactly one butterfly in a layer.
+pub const fn butterfly(_ layer: Layer, _ i: usize) -> Butterfly {
+    let half = layer.prefix * layer.suffix / 2
+    assert(i < half)
+    let (sum, difference) = destinations(layer, i)
+    Butterfly {
+        low: i, high: i + half, sum, difference,
+        left: phase(layer, i), right: phase(layer, i + half),
+    }
+}
+
+// A cut leaves n/r independent transforms. After s layers of one such
+// transform, width=2^s frequency digits have moved to the low side.
+// Local slot t*width+q denotes global slot (i/g+t*stride/g)*g*width+q*g+i%g.
+pub const fn slot_at(_ i: usize, _ stride: usize, _ g: usize, _ width: usize, _ slot: usize) -> usize {
+    let base = i + (slot / width) * stride
+    (base / g) * g * width + (slot % width) * g + (base % g)
+}

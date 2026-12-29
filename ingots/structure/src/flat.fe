@@ -1,0 +1,90 @@
+//! Flat arrays: conversion between containers and arrays, and the oracles.
+
+use core::Copy
+use ingot::blocks::Ap
+use ingot::container::{Container, Index}
+use ingot::field::{Field, NttField, pow_size}
+use ingot::fft::Fft
+use ingot::monoid::Count
+
+pub fn iota<S: * -> * + Container>() -> S<usize> {
+    let (ix, _) = S::lscan<Count, usize>(S::repeat(1))
+    ix
+}
+pub fn from_array<S: * -> * + Container, K: Copy, const N: usize>(_ xs: own [K; N]) -> S<K> {
+    assert(S::SIZE == N)
+    S::map(iota<S>(), |i: own usize| xs[i])
+}
+pub fn to_array<S: * -> * + Index, K: Field, const N: usize>(_ x: own S<K>) -> [K; N] {
+    var out: [K; N] = [K::zero(); N]
+    for i in 0..N { out[i] = S::at(x, i) }
+    out
+}
+
+/// Direct evaluation: `out[k] = sum over n of xs[n] * w^(n * k)`.
+pub fn dft<K: Field, const N: usize>(_ xs: own [K; N], _ w: own K) -> [K; N] uses K::E {
+    var out: [K; N] = [K::zero(); N]
+    for k in 0..N {
+        var acc = K::zero()
+        for n in 0..N {
+            acc = acc + K::fmul(xs[n], pow_size(w, n * k))
+        }
+        out[k] = acc
+    }
+    out
+}
+
+/// Schoolbook product modulo `x^N + 1` on arrays.
+pub fn negacyclic_direct<K: Field, const N: usize>(_ a: own [K; N], _ b: own [K; N]) -> [K; N] uses K::E {
+    var c: [K; N] = [K::zero(); N]
+    for i in 0..N {
+        for j in 0..N {
+            let prod = K::fmul(a[i], b[j])
+            if i + j < N { c[i + j] = c[i + j] + prod } else { c[i + j - N] = c[i + j - N] - prod }
+        }
+    }
+    c
+}
+
+/// Element-wise equality of two arrays.
+pub fn same<K: Field, const N: usize>(_ a: own [K; N], _ b: own [K; N]) -> bool {
+    var ok = true
+    for i in 0..N { if !(a[i] == b[i]) { ok = false } }
+    ok
+}
+
+/// The input `x[i] = i + 1`.
+pub fn ramp<K: Field, const N: usize>() -> [K; N] {
+    var xs: [K; N] = [K::zero(); N]
+    for i in 0..N {
+        xs[i] = K::from_size(i + 1)
+    }
+    xs
+}
+
+/// The array `[a, b, ...]` read as canonical residues in the field's exchange
+/// type.
+pub fn from_reps<K: Field, const N: usize>(_ a: own [K::Rep; N]) -> [K; N] uses K::E {
+    var out: [K; N] = [K::zero(); N]
+    for i in 0..N { out[i] = K::from_rep(a[i]) }
+    out
+}
+
+/// Whether the transform of the ramp at shape `S` equals direct evaluation,
+/// with `w = primitive_root(N)`.
+pub fn check_shape<S: * -> * + Container + Fft, K: NttField, const N: usize>() -> bool uses (K::E, K::NttE) {
+    let xs: [K; N] = ramp<K, N>()
+    let w = K::primitive_root(N)
+    let got: [K; N] = to_array<S::Out, K, N>(S::fft<K>(from_array<S, K, N>(xs), w))
+    same(got, dft(xs, w))
+}
+
+/// Whether the transform of the ramp at shape `S` equals direct evaluation
+/// and the listed values (canonical residues in `K::Rep`), with
+/// `w = primitive_root(N)`.
+pub fn check_shape_expected<S: * -> * + Container + Fft, K: NttField, const N: usize>(_ want: own [K::Rep; N]) -> bool uses (K::E, K::NttE) {
+    let xs: [K; N] = ramp<K, N>()
+    let w = K::primitive_root(N)
+    let got: [K; N] = to_array<S::Out, K, N>(S::fft<K>(from_array<S, K, N>(xs), w))
+    same(got, dft(xs, w)) && same(got, from_reps<K, N>(want))
+}

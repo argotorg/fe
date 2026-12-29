@@ -1,0 +1,85 @@
+//! Fields for the transform.
+//!
+//! `Field` is a commutative ring whose non-zero elements have inverses.
+//! `Field` carries an effect row `uses E` so 31-bit Montgomery fields can
+//! request the target root's `WideningMul` capability while keeping
+//! `core::ops::Mul` pure and leaving canonical fields (`Fp`, `Fp16`) pure.
+
+use core::{Copy, Add, Sub, Eq}
+
+pub trait Field: Copy + Eq + Add<Output = Self> + Sub<Output = Self> {
+    uses E
+
+    /// The exchange type: canonical residues enter and leave as values of it.
+    type Rep: Copy + Eq
+    /// The modulus `P`, in the exchange type.
+    const MODULUS: Self::Rep
+    fn zero() -> Self
+    fn one() -> Self
+    /// Field multiplication, using `E`.
+    fn fmul(self, _ other: Self) -> Self uses E
+    /// The multiplicative inverse of a non-zero element; `inv(0) = 0`.
+    fn inv(self) -> Self uses E
+    /// `r mod P`: the image of the exchange value under the ring map from the
+    /// integers.
+    fn from_rep(_ r: Self::Rep) -> Self uses E
+    /// The canonical residue, in `0 .. P`.
+    fn to_rep(self) -> Self::Rep uses E
+    /// `n mod P`: `n` copies of `one` added by doubling, the image of the
+    /// natural number `n` under the ring map. An instance may override it
+    /// with a faster form.
+    fn from_size(_ n: usize) -> Self {
+        var acc = Self::zero()
+        var unit = Self::one()
+        var k = n
+        while k > 0 {
+            if k % 2 == 1 { acc = acc + unit }
+            unit = unit + unit
+            k = k / 2
+        }
+        acc
+    }
+}
+
+pub trait NttField: Field {
+    uses NttE
+    /// The largest `k` with `2^k` dividing `P - 1`; transform sizes up to
+    /// `2^TWO_ADICITY` are supported.
+    const TWO_ADICITY: usize
+    /// `g^((P - 1) / n)` for the instance's generator `g`; `n` must be a power
+    /// of two dividing `P - 1`.
+    fn primitive_root(_ n: usize) -> Self uses NttE
+}
+
+/// Unsigned integer types usable as exponents of `pow_by`.
+pub trait Exponent: Copy {
+    fn is_zero(self) -> bool
+    fn is_odd(self) -> bool
+    fn halve(self) -> Self
+}
+impl Exponent for usize {
+    fn is_zero(self) -> bool { self == 0 }
+    fn is_odd(self) -> bool { self % 2 == 1 }
+    fn halve(self) -> usize { self / 2 }
+}
+impl Exponent for u32 {
+    fn is_zero(self) -> bool { self == 0 }
+    fn is_odd(self) -> bool { self % 2 == 1 }
+    fn halve(self) -> u32 { self / 2 }
+}
+
+/// `b^e` by repeated squaring, for any exponent type.
+pub fn pow_by<K: Field, X: Exponent>(_ b: own K, _ e: X) -> K uses K::E {
+    var acc = K::one()
+    var base = b
+    var k = e
+    while !k.is_zero() {
+        if k.is_odd() { acc = K::fmul(acc, base) }
+        base = K::fmul(base, base)
+        k = k.halve()
+    }
+    acc
+}
+
+/// `b^e` for a `usize` exponent, with no conversion.
+pub fn pow_size<K: Field>(_ b: own K, _ e: usize) -> K uses K::E { pow_by(b, e) }

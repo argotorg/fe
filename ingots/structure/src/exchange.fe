@@ -1,0 +1,227 @@
+//! A route names the source of each requested output. It is a pullback
+//! on values. Composition follows the requests back to their sources.
+//! These operations model immutable values and require no device effects.
+use core::Copy
+
+pub const fn identity<const N: usize>() -> [usize; N] {
+    var out: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        out[i] = i
+        i += 1
+    }
+    out
+}
+
+pub const fn compose<const N: usize>(_ first: [usize; N], _ second: [usize; N]) -> [usize; N] {
+    var out: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        assert(first[i] < N && second[i] < N)
+        out[i] = first[second[i]]
+        i += 1
+    }
+    out
+}
+
+pub fn gather<A: Copy, const N: usize>(_ route: [usize; N], _ xs: [A; N]) -> [A; N] {
+    var out = xs
+    for i in 0..N { out[i] = xs[route[i]] }
+    out
+}
+
+// A tile of N values contains N/2 lanes. Lane k owns result ports
+// 2*k and 2*k+1. The next butterfly reads positions k and k+N/2.
+// Remove the bit inserted at this stage to recover the producer lane.
+pub const fn butterfly_route<const N: usize>(_ step: usize) -> [usize; N] {
+    assert(N >= 2 && (N & (N-1)) == 0 && step < 32)
+    let bit: usize = 1 << step
+    assert(bit <= N/2)
+    var out: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        let slot = i/2 + (i%2)*(N/2)
+        let producer = (slot / (bit*2))*bit + slot%bit
+        out[i] = 2*producer + (slot/bit)%2
+        i += 1
+    }
+    out
+}
+
+// Scope is a supplied partition of physical lanes. No relation between
+// hardware subgroup IDs and local invocation indices is assumed.
+pub const fn local_to<const N: usize, const W: usize>(
+    _ route: [usize; N], _ partition: [usize; W],
+) -> bool {
+    if N%2 != 0 || N/2 != W { return false }
+    var i: usize = 0
+    while i < N {
+        if route[i] >= N || partition[i/2] != partition[route[i]/2] { return false }
+        i += 1
+    }
+    true
+}
+
+// Closed form for one output of the route, in physical word indices.
+// The bit inserted at the current step becomes the producer's port.
+pub const fn source_word(_ step: u32, _ slot: u32) -> u32 {
+    assert(step < 31)
+    let bit: u32 = 1 << step
+    let lower = slot & (bit-1)
+    let higher = slot >> (step+1)
+    ((higher << step) | lower) * 2 + ((slot >> step) & 1)
+}
+
+/// For each producer pair (i, i+W), find both consumer lanes in port
+/// order. A valid block is a permutation of four words with the two
+/// left inputs from i and the two right inputs from i+W. The consumer
+/// numbering can change at each boundary. Reject a nonlocal route.
+pub const fn register_pairs<const N: usize, const W: usize>(
+    _ route: [usize; N],
+) -> [[usize; 2]; W] {
+    assert(N/4 == W && N%4 == 0 && W > 0)
+    var dest = [[N; 2]; W]
+    var k: usize = 0
+    while k < N/2 {
+        let left = route[2*k]
+        let right = route[2*k+1]
+        assert(left < N/2 && right == left + N/2)
+        assert(dest[left/2][left%2] == N)
+        dest[left/2][left%2] = k
+        k += 1
+    }
+    dest
+}
+
+/// Layouts map logical ports to physical words. Fan-out is legal for
+/// reads, never for ownership. Invalid layouts and missing sources fail.
+pub const fn valid_transport<const N: usize>(
+    _ producer: [usize; N], _ route: [usize; N], _ consumer: [usize; N],
+) -> bool {
+    var written = [false; N]
+    var assigned = [false; N]
+    var i: usize = 0
+    while i < N {
+        if producer[i] >= N || consumer[i] >= N || route[i] >= N { return false }
+        if written[producer[i]] || assigned[consumer[i]] { return false }
+        written[producer[i]] = true
+        assigned[consumer[i]] = true
+        i += 1
+    }
+    true
+}
+
+/// Reading physical[consumer[j]] must fetch producer[route[j]].
+pub const fn transport<const N: usize>(
+    _ producer: [usize; N], _ route: [usize; N], _ consumer: [usize; N],
+) -> [usize; N] {
+    assert(valid_transport<N>(producer, route, consumer))
+    var physical: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        physical[consumer[i]] = producer[route[i]]
+        i += 1
+    }
+    physical
+}
+
+/// Candidate layout for two butterflies per invocation. Pair local
+/// results first. Across owners, each keeps one port and sends the other.
+/// The caller checks that this is a permutation before using it.
+pub const fn paired_layout<const N: usize>(
+    _ previous: [usize; N], _ route: [usize; N],
+) -> [usize; N] {
+    assert(N%4 == 0)
+    var next: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        let a = previous[route[i]]
+        let b = previous[route[i+1]]
+        let base = if a/2 == b/2 { a - a%2 }
+            else if a/4 == b/4 { 4*(a/4) + 2*(a%2) }
+            else if a%2 == 0 { a } else { b - b%2 }
+        next[i] = base
+        next[i+1] = base+1
+        i += 2
+    }
+    next
+}
+
+/// Recognize local pairing, identity or an XOR exchange. N means
+/// unsupported. A shuffle must deliver the correct operand and port,
+/// not merely reach the right invocation.
+pub const fn paired_mask<const N: usize>(_ reads: [usize; N]) -> usize {
+    assert(N >= 4 && N%4 == 0)
+    let mask = reads[1]/4
+    if mask >= N/4 || (mask != 0 && (mask & (mask-1)) != 0) { return N }
+    var i: usize = 0
+    while i < N {
+        let p = i/4
+        let r = (i/2)%2
+        let j = i%2
+        let high: usize = if (p & mask) == 0 { 0 } else { 1 }
+        let owner = if j == high { p } else { p ^ mask }
+        let expected = if mask == 0 {
+            if reads[1] == 1 { i } else { 4*p + 2*j + r }
+        } else { 4*owner + 2*r + high }
+        if reads[i] != expected { return N }
+        i += 1
+    }
+    mask
+}
+
+/// A binary linear map is determined by its images of the input bits.
+/// Columns can mix bits or drop them. Bijectivity is a separate layout law.
+pub const fn apply_bits<const D: usize>(_ columns: [usize; D], _ x: usize) -> usize {
+    var y: usize = 0
+    var bits = x
+    var i: usize = 0
+    while i < D {
+        if bits%2 != 0 { y = y ^ columns[i] }
+        bits = bits >> 1
+        i += 1
+    }
+    assert(bits == 0)
+    y
+}
+
+/// Apply first and then second, with no intermediate table.
+pub const fn then_bits<const D: usize, const E: usize>(
+    _ first: [usize; D], _ second: [usize; E],
+) -> [usize; D] {
+    var out: [usize; D] = [0; D]
+    var i: usize = 0
+    while i < D {
+        out[i] = apply_bits<E>(second, first[i])
+        i += 1
+    }
+    out
+}
+
+/// A basis sample alone cannot certify an arbitrary route.
+pub const fn agrees_bits<const D: usize, const N: usize>(
+    _ columns: [usize; D], _ table: [usize; N],
+) -> bool {
+    if D >= 32 || N != (1 << D) { return false }
+    var i: usize = 0
+    while i < N {
+        if apply_bits<D>(columns, i) != table[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Inclusive prefix doubling. Each right half requests the left total.
+/// Left-half requests are identities whose values are ignored. Fan-out
+/// makes this a read route, not an ownership permutation.
+pub const fn prefix_route<const N: usize>(_ half: usize) -> [usize; N] {
+    assert(half > 0 && half <= N/2 && N % (2*half) == 0)
+    var route = identity<N>()
+    var i: usize = 0
+    while i < N {
+        let offset = i % (2*half)
+        if offset >= half { route[i] = i - offset + half - 1 }
+        i += 1
+    }
+    route
+}

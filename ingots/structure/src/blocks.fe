@@ -1,0 +1,35 @@
+//! Building blocks.
+//!
+//! Every container in this ingot is a representable (Naperian) functor: a
+//! value of `S<A>` is a function from a finite index set `Ix(S)` to `A`, and
+//! nothing else (one shape, no empty case). The three blocks:
+//!
+//! - `Par1<A>`: `Ix = {0}`.
+//! - `Pair<A>`: `Ix = {0, 1}`.
+//! - `Comp<G, F, A>`: `Ix(G) x Ix(F)`, that is, a `G` of `F`s of `A`. In flat
+//!   order (see `container`) position `(i, j)` is `i * |F| + j`.
+//!
+//! `Ap<F, A>` applies a computed or associated container to an element type
+//! (the spelling `X<A>` is refused for those today); it is replaced by the
+//! direct spelling when the compiler accepts it.
+
+pub struct Par1<A> { pub a: A }
+pub struct Pair<A> { pub a: A, pub b: A }
+pub struct Prod<L: * -> *, R: * -> *, A> { pub left: L<A>, pub right: R<A> }
+pub struct Comp<G: * -> *, F: * -> *, A> { pub inner: G<F<A>> }
+
+pub type Ap<F: * -> *, A> = F<A>
+
+// Function items used where a closure would otherwise have to capture a view.
+// Each is the identity on the data.
+pub fn comp_wrap<G: * -> *, F: * -> *, A>(_ x: own G<F<A>>) -> Comp<G, F, A> { Comp { inner: x } }
+pub fn comp_unwrap<G: * -> *, F: * -> *, A>(_ x: own Comp<G, F, A>) -> G<F<A>> { x.inner }
+pub fn par1_of<A>(_ a: own A) -> Par1<A> { Par1 { a } }
+pub fn pair_of<A>(_ p: own (A, A)) -> Pair<A> {
+    let (a, b) = p
+    Pair { a, b }
+}
+pub fn prod_of<L: * -> *, R: * -> *, A>(_ p: own (L<A>, R<A>)) -> Prod<L, R, A> {
+    let (left, right) = p
+    Prod { left, right }
+}

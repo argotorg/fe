@@ -1,0 +1,195 @@
+//! Lower the shared postfix circuit to adjacent layers of paired operations.
+
+use core::Copy
+use ingot::circuit::{TraceStep, Wire}
+use ingot::container::{Container, Index}
+use ingot::fft::CircuitFft
+use ingot::field::{Field, NttField}
+use ingot::flat::from_array
+
+/// Read and weight two inputs, then write their sum and difference.
+pub struct PairRecord<K: Field> {
+    pub lhs: usize,
+    pub rhs: usize,
+    pub sum: usize,
+    pub difference: usize,
+    pub lhs_factor: K,
+    pub rhs_factor: K,
+}
+impl<K: Field> Copy for PairRecord<K> {}
+
+/// L layers of N/2 records, with capacity P. Layer zero reads the input;
+/// each subsequent layer reads the previous layer's complete buffer.
+pub struct Schedule<K: Field, const N: usize, const L: usize, const P: usize> {
+    records: [PairRecord<K>; P],
+}
+
+impl<K: Field, const N: usize, const L: usize, const P: usize> Schedule<K, N, L, P> {
+    pub fn pair(self, _ layer: usize, _ i: usize) -> PairRecord<K> {
+        assert(layer < L && i < N / 2)
+        self.records[layer * (N / 2) + i]
+    }
+}
+
+struct Edge<K: Field> {
+    layer: usize,
+    producer: usize,
+    factor: K,
+}
+impl<K: Field> Copy for Edge<K> {}
+
+struct Builder<K: Field, const N: usize, const L: usize, const P: usize> {
+    records: [PairRecord<K>; P],
+    counts: [usize; L],
+    saw_sum: [bool; P],
+    saw_difference: [bool; P],
+}
+
+impl<K: Field, const N: usize, const L: usize, const P: usize> Builder<K, N, L, P> {
+    fn intern(mut self, _ lhs: Edge<K>, _ rhs: Edge<K>, _ is_sum: bool) -> Option<Edge<K>> {
+        let layer = lhs.layer
+        if layer != rhs.layer || layer >= L { return Option::None }
+        let start = layer * (N / 2)
+        let count = self.counts[layer]
+        var index = count
+        for i in 0..count {
+            let pair = self.records[start + i]
+            if pair.lhs == lhs.producer && pair.rhs == rhs.producer
+                && pair.lhs_factor == lhs.factor && pair.rhs_factor == rhs.factor
+            {
+                index = i
+                break
+            }
+        }
+        let slot = start + index
+        if index == count {
+            if count >= N / 2 { return Option::None }
+            // Final addresses are assigned by output enumeration.
+            let sum = if layer + 1 == L { N } else { 2 * index }
+            let difference = if layer + 1 == L { N } else { 2 * index + 1 }
+            self.records[slot] = PairRecord {
+                lhs: lhs.producer, rhs: rhs.producer,
+                sum, difference, lhs_factor: lhs.factor, rhs_factor: rhs.factor,
+            }
+            self.counts[layer] = count + 1
+        }
+        let producer = if is_sum {
+            self.saw_sum[slot] = true
+            2 * index
+        } else {
+            self.saw_difference[slot] = true
+            2 * index + 1
+        }
+        Option::Some(Edge { layer: layer + 1, producer, factor: K::one() })
+    }
+
+    fn trace<const C: usize>(mut self, _ wire: Wire<K, C>) -> Option<Edge<K>> uses K::E {
+        var stack: [Edge<K>; C] = [Edge { layer: 0, producer: 0, factor: K::one() }; C]
+        var top: usize = 0
+        for i in 0..wire.len() {
+            let step = wire.step(i)
+            match step {
+                TraceStep::Source(address) => {
+                    if address >= N || top >= C { return Option::None }
+                    stack[top] = Edge { layer: 0, producer: address, factor: K::one() }
+                    top = top + 1
+                }
+                TraceStep::Scale(factor) => {
+                    if top == 0 { return Option::None }
+                    stack[top - 1].factor = K::fmul(stack[top - 1].factor, factor)
+                }
+                _ => {
+                    if top < 2 { return Option::None }
+                    let is_sum = match step { TraceStep::Add => true, _ => false }
+                    let edge = match self.intern(stack[top - 2], stack[top - 1], is_sum) {
+                        Option::Some(edge) => edge,
+                        Option::None => return Option::None,
+                    }
+                    top = top - 1
+                    stack[top - 1] = edge
+                }
+            }
+        }
+        if top != 1 { return Option::None }
+        Option::Some(stack[0])
+    }
+
+    fn assign_output(mut self, _ edge: Edge<K>, _ destination: usize) -> bool {
+        if edge.layer != L || edge.factor != K::one() { return false }
+        if L == 0 { return edge.producer == destination }
+        let slot = (L - 1) * (N / 2) + edge.producer / 2
+        if edge.producer % 2 == 0 {
+            if self.records[slot].sum != N { return false }
+            self.records[slot].sum = destination
+        } else {
+            if self.records[slot].difference != N { return false }
+            self.records[slot].difference = destination
+        }
+        true
+    }
+
+    fn valid(self) -> bool {
+        for layer in 0..L {
+            if self.counts[layer] != N / 2 { return false }
+            var written: [bool; N] = [false; N]
+            for i in 0..N / 2 {
+                let slot = layer * (N / 2) + i
+                let pair = self.records[slot]
+                if !self.saw_sum[slot] || !self.saw_difference[slot] { return false }
+                if pair.lhs >= N || pair.rhs >= N || pair.sum >= N || pair.difference >= N {
+                    return false
+                }
+                if pair.sum == pair.difference || written[pair.sum] || written[pair.difference] {
+                    return false
+                }
+                written[pair.sum] = true
+                written[pair.difference] = true
+            }
+            // N/2 pairs with distinct destinations cover all N slots.
+        }
+        true
+    }
+}
+
+/// Lower wires in natural output order. Reject traces that do not fit a
+/// complete layered pair schedule with the requested depth and capacity.
+pub fn lower_schedule<K: Field, const N: usize, const L: usize, const C: usize, const P: usize>(
+    _ outputs: own [Wire<K, C>; N],
+) -> Option<Schedule<K, N, L, P>> uses K::E {
+    if L == 0 {
+        if N != 1 { return Option::None }
+    } else {
+        if N < 2 || N % 2 != 0 { return Option::None }
+        if L > P / (N / 2) { return Option::None }
+    }
+
+    var builder: Builder<K, N, L, P> = Builder {
+        records: [PairRecord {
+            lhs: 0, rhs: 0, sum: 0, difference: 0, lhs_factor: K::one(), rhs_factor: K::one(),
+        }; P],
+        counts: [0; L], saw_sum: [false; P], saw_difference: [false; P],
+    }
+    for i in 0..N {
+        let edge = match builder.trace(outputs[i]) {
+            Option::Some(edge) => edge,
+            Option::None => return Option::None,
+        }
+        if !builder.assign_output(edge, i) { return Option::None }
+    }
+    if !builder.valid() { return Option::None }
+    Option::Some(Schedule { records: builder.records })
+}
+
+/// Derive the schedule from the existing transform at root w. C is the
+/// checked ancestry capacity of each wire, and P is the plan record capacity.
+pub fn fft_schedule<
+    S: * -> * + CircuitFft + Container, K: NttField,
+    const N: usize, const L: usize, const C: usize, const P: usize,
+>(_ w: K) -> Option<Schedule<K, N, L, P>> uses K::E {
+    if S::SIZE != N { return Option::None }
+    var wires: [Wire<K, C>; N] = [Wire<K, C>::source(0); N]
+    for i in 0..N { wires[i] = Wire<K, C>::source(i) }
+    let outputs = S::circuit<K, C>(from_array<S, Wire<K, C>, N>(wires), w)
+    for i in 0..N { wires[i] = S::Out::at(outputs, i) }
+    lower_schedule<K, N, L, C, P>(wires)
+}

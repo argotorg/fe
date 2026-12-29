@@ -1,0 +1,249 @@
+//! The container vocabulary: `Functor`, `Zip`, `Repeat`, `Transpose`,
+//! `LScan`, `Shape` and `Index`, with instances for `Par1`, `Pair` and
+//! `Comp`.
+//!
+//! Meaning. A container `S` stands for a finite index set `Ix(S)`, and a value
+//! `S<A>` is a function `Ix(S) -> A`. Each container has a canonical
+//! enumeration of its positions, `flat_S : Ix(S) -> {0 .. |S| - 1}`: `Par1`
+//! gives 0, `Pair` gives 0 then 1, and `Comp<G, F>` is row-major with `G`
+//! outer, so position `(i, j)` is `i * |F| + j`. Write `x[k]` for the element
+//! at flat position `k` (`Index::at`) and `n = |S|` (`Shape::SIZE`).
+//!
+//! Laws, each checked by a test in `tests/laws`:
+//! - `map(x, h)[k] = h(x[k])`; `map(x, id) = x`; `map(map(x, h1), h2) =
+//!   map(x, h2 . h1)`.
+//! - `map_under(x, h) = map(x, fa -> F::map(fa, h))`, for `x: G<F<T>>`.
+//! - `zip(x, y)[k] = (x[k], y[k])` and `unzip(zip(x, y)) = (x, y)`.
+//! - `repeat(a)[k] = a`.
+//! - `at(at(transpose(x), j), i) = at(at(x, i), j)`; the result has type
+//!   `G<S<A>>`. This is `sequenceA` for the zippy applicative of `G`, which
+//!   needs only `zip` because the shapes are never empty.
+//! - `lscan<M>(x) = (y, t)` with `y[k] = x[0] + ... + x[k - 1]` (the empty sum
+//!   is `M::empty()`) and `t = x[0] + ... + x[n - 1]`, where `+` is `M::op`.
+//! - `S::SIZE = n`.
+//!
+//! `Zip` and `Repeat` stand where core `Applicative` would: `pure` cannot be
+//! implemented for a container with more than one position, because it takes
+//! its value by `own` and has no `Copy` bound (16-0002). `Zip` is the zippy
+//! applicative's product without `pure`; `Repeat` is `pure` for copyable
+//! values. Core `Applicative` is unchanged.
+//!
+//! `MapUnder` is temporary scaffolding. The natural `Functor` instance for a
+//! composition maps `F::map(fa, func)` inside a closure that captures `func`,
+//! which the capture rule refuses (8-0111) until scoped capture exists.
+//! `map_under` is that closure written as a method, so `func` stays a view
+//! parameter. It restricts nothing (`Functor::map` keeps the core signature,
+//! any function and any depth work). When scoped capture lands, the `Comp`
+//! instance of `Functor::map` becomes
+//! `Comp { inner: G::map(self.inner, |fa: own F<T>| F::map(fa, func)) }`,
+//! and `MapUnder`, its three instances and the `MapUnder` bounds are deleted
+//! (every `MapUnder` bound is replaced by `Functor`).
+
+use core::{Copy, Fn, Functor}
+use ingot::blocks::{Par1, Pair, Prod, Comp, comp_wrap, comp_unwrap, par1_of, pair_of, prod_of}
+use ingot::monoid::Monoid
+
+pub trait Shape where Self: * -> * { const SIZE: usize }
+
+/// `map_under(x, h) == map(x, |fa| F::map(fa, h))`. Exists only until scoped
+/// capture is built (see the module comment).
+pub trait MapUnder: Functor where Self: * -> * {
+    fn map_under<F: * -> * + Functor, T, U, H: Fn(own T) -> U>(self: own Self<F<T>>, _ h: H) -> Self<F<U>> uses H::E
+}
+pub trait Zip: Functor where Self: * -> * {
+    fn zip<A, B>(self: own Self<A>, _ other: own Self<B>) -> Self<(A, B)>
+    fn unzip<A, B>(self: own Self<(A, B)>) -> (Self<A>, Self<B>)
+}
+pub trait Repeat where Self: * -> * {
+    fn repeat<A: Copy>(_ a: own A) -> Self<A>
+}
+/// `transpose: Self<G<A>> -> G<Self<A>>`, for a zippable `G`.
+pub trait Transpose where Self: * -> * {
+    fn transpose<G: * -> * + Zip, A>(self: own Self<G<A>>) -> G<Self<A>>
+}
+/// Exclusive left scan over the monoid `M`.
+pub trait LScan where Self: * -> * {
+    fn lscan<M: Monoid<A>, A: Copy>(self: own Self<A>) -> (Self<A>, A) uses M::E
+}
+pub trait Container: MapUnder + Zip + Repeat + Transpose + LScan + Shape where Self: * -> * {}
+
+/// Reads the element at a flat position. A projection, so reading through
+/// `Comp` needs no `Copy` bound on `F<A>`. Conversion and test support; the
+/// algorithms do not use it.
+pub trait Index where Self: * -> * {
+    fn at<A>(self: Self<A>, _ i: usize) -> ref A
+}
+
+// ---------------------------------------------------------------- Par1
+impl Shape for Par1 { const SIZE: usize = 1 }
+impl Functor for Par1 {
+    fn map<T, U, H: Fn(own T) -> U>(self: own Self<T>, _ func: H) -> Self<U> uses H::E { Par1 { a: func(self.a) } }
+}
+impl MapUnder for Par1 {
+    fn map_under<F: * -> * + Functor, T, U, H: Fn(own T) -> U>(self: own Self<F<T>>, _ h: H) -> Self<F<U>> uses H::E {
+        Par1 { a: F::map(self.a, h) }
+    }
+}
+impl Zip for Par1 {
+    fn zip<A, B>(self: own Self<A>, _ other: own Self<B>) -> Self<(A, B)> { Par1 { a: (self.a, other.a) } }
+    fn unzip<A, B>(self: own Self<(A, B)>) -> (Self<A>, Self<B>) {
+        let (a, b) = self.a
+        (Par1 { a }, Par1 { a: b })
+    }
+}
+impl Repeat for Par1 { fn repeat<A: Copy>(_ a: own A) -> Self<A> { Par1 { a } } }
+impl Transpose for Par1 {
+    fn transpose<G: * -> * + Zip, A>(self: own Self<G<A>>) -> G<Self<A>> { G::map(self.a, par1_of<A>) }
+}
+impl LScan for Par1 {
+    fn lscan<M: Monoid<A>, A: Copy>(self: own Self<A>) -> (Self<A>, A) uses M::E { (Par1 { a: M::empty() }, self.a) }
+}
+impl Container for Par1 {}
+impl Index for Par1 { fn at<A>(self: Self<A>, _ i: usize) -> ref A { ref self.a } }
+
+// ---------------------------------------------------------------- Pair
+impl Shape for Pair { const SIZE: usize = 2 }
+impl Functor for Pair {
+    fn map<T, U, H: Fn(own T) -> U>(self: own Self<T>, _ func: H) -> Self<U> uses H::E { Pair { a: func(self.a), b: func(self.b) } }
+}
+impl MapUnder for Pair {
+    fn map_under<F: * -> * + Functor, T, U, H: Fn(own T) -> U>(self: own Self<F<T>>, _ h: H) -> Self<F<U>> uses H::E {
+        Pair { a: F::map(self.a, h), b: F::map(self.b, h) }
+    }
+}
+impl Zip for Pair {
+    fn zip<A, B>(self: own Self<A>, _ other: own Self<B>) -> Self<(A, B)> { Pair { a: (self.a, other.a), b: (self.b, other.b) } }
+    fn unzip<A, B>(self: own Self<(A, B)>) -> (Self<A>, Self<B>) {
+        let (a0, b0) = self.a
+        let (a1, b1) = self.b
+        (Pair { a: a0, b: a1 }, Pair { a: b0, b: b1 })
+    }
+}
+impl Repeat for Pair { fn repeat<A: Copy>(_ a: own A) -> Self<A> { Pair { a, b: a } } }
+impl Transpose for Pair {
+    fn transpose<G: * -> * + Zip, A>(self: own Self<G<A>>) -> G<Self<A>> { G::map(G::zip(self.a, self.b), pair_of<A>) }
+}
+impl LScan for Pair {
+    fn lscan<M: Monoid<A>, A: Copy>(self: own Self<A>) -> (Self<A>, A) uses M::E {
+        (Pair { a: M::empty(), b: self.a }, M::op(self.a, self.b))
+    }
+}
+impl Container for Pair {}
+impl Index for Pair {
+    fn at<A>(self: Self<A>, _ i: usize) -> ref A {
+        if i == 0 { ref self.a } else { ref self.b }
+    }
+}
+
+// ---------------------------------------------------------------- Prod
+impl<L: * -> * + Shape, R: * -> * + Shape> Shape for Prod<L, R> {
+    const SIZE: usize = L::SIZE + R::SIZE
+}
+impl<L: * -> * + Functor, R: * -> * + Functor> Functor for Prod<L, R> {
+    fn map<T, U, H: Fn(own T) -> U>(self: own Self<T>, _ func: H) -> Self<U> uses H::E {
+        Prod { left: L::map(self.left, func), right: R::map(self.right, func) }
+    }
+}
+impl<L: * -> * + MapUnder, R: * -> * + MapUnder> MapUnder for Prod<L, R> {
+    fn map_under<F: * -> * + Functor, T, U, H: Fn(own T) -> U>(self: own Self<F<T>>, _ h: H) -> Self<F<U>> uses H::E {
+        Prod { left: L::map_under<F, T, U, H>(self.left, h), right: R::map_under<F, T, U, H>(self.right, h) }
+    }
+}
+impl<L: * -> * + Zip, R: * -> * + Zip> Zip for Prod<L, R> {
+    fn zip<A, B>(self: own Self<A>, _ other: own Self<B>) -> Self<(A, B)> {
+        Prod { left: L::zip(self.left, other.left), right: R::zip(self.right, other.right) }
+    }
+    fn unzip<A, B>(self: own Self<(A, B)>) -> (Self<A>, Self<B>) {
+        let (la, lb) = L::unzip(self.left)
+        let (ra, rb) = R::unzip(self.right)
+        (Prod { left: la, right: ra }, Prod { left: lb, right: rb })
+    }
+}
+impl<L: * -> * + Repeat, R: * -> * + Repeat> Repeat for Prod<L, R> {
+    fn repeat<A: Copy>(_ a: own A) -> Self<A> {
+        Prod { left: L::repeat(a), right: R::repeat(a) }
+    }
+}
+impl<L: * -> * + Transpose, R: * -> * + Transpose> Transpose for Prod<L, R> {
+    fn transpose<G: * -> * + Zip, A>(self: own Self<G<A>>) -> G<Self<A>> {
+        G::map(G::zip(L::transpose<G, A>(self.left), R::transpose<G, A>(self.right)), prod_of<L, R, A>)
+    }
+}
+impl<L: * -> * + LScan, R: * -> * + LScan + Functor> LScan for Prod<L, R> {
+    fn lscan<M: Monoid<A>, A: Copy>(self: own Self<A>) -> (Self<A>, A) uses M::E {
+        let (left_scan, left_tot) = L::lscan<M, A>(self.left)
+        let (right_scan, right_tot) = R::lscan<M, A>(self.right)
+        let shifted = R::map(right_scan, |x: own A| M::op(left_tot, x))
+        (Prod { left: left_scan, right: shifted }, M::op(left_tot, right_tot))
+    }
+}
+impl<L: * -> * + Container, R: * -> * + Container> Container for Prod<L, R> {}
+impl<L: * -> * + Index + Shape, R: * -> * + Index> Index for Prod<L, R> {
+    fn at<A>(self: Self<A>, _ i: usize) -> ref A {
+        if i < L::SIZE { ref L::at(self.left, i) } else { ref R::at(self.right, i - L::SIZE) }
+    }
+}
+
+// ---------------------------------------------------------------- Comp
+fn zip_inner<F: * -> * + Zip, A, B>(_ p: own (F<A>, F<B>)) -> F<(A, B)> {
+    let (x, y) = p
+    F::zip(x, y)
+}
+fn unzip_inner<F: * -> * + Zip, A, B>(_ x: own F<(A, B)>) -> (F<A>, F<B>) { F::unzip(x) }
+fn adjust<F: * -> * + Functor, M: Monoid<A>, A: Copy>(_ p: own (A, F<A>)) -> F<A> uses M::E {
+    let (t, fa) = p
+    F::map(fa, |x: own A| M::op(t, x))
+}
+
+impl<G: * -> * + Shape, F: * -> * + Shape> Shape for Comp<G, F> { const SIZE: usize = G::SIZE * F::SIZE }
+
+/// `map` through `G` of `F`. The `F` level goes through `G::map_under`.
+impl<G: * -> * + MapUnder, F: * -> * + Functor> Functor for Comp<G, F> {
+    fn map<T, U, H: Fn(own T) -> U>(self: own Self<T>, _ func: H) -> Self<U> uses H::E {
+        Comp { inner: G::map_under<F, T, U, H>(self.inner, func) }
+    }
+}
+/// Well founded: calls `G1::map_under` (a smaller outer structure) and
+/// `G1::map` with function items; no closure is built. The wrap and unwrap
+/// passes are identities on the data.
+impl<G1: * -> * + MapUnder, G2: * -> * + MapUnder> MapUnder for Comp<G1, G2> {
+    fn map_under<F: * -> * + Functor, T, U, H: Fn(own T) -> U>(self: own Self<F<T>>, _ h: H) -> Self<F<U>> uses H::E {
+        let wrapped = G1::map(self.inner, comp_wrap<G2, F, T>)
+        let mapped = G1::map_under<Comp<G2, F>, T, U, H>(wrapped, h)
+        Comp { inner: G1::map(mapped, comp_unwrap<G2, F, U>) }
+    }
+}
+impl<G: * -> * + Zip + MapUnder, F: * -> * + Zip> Zip for Comp<G, F> {
+    fn zip<A, B>(self: own Self<A>, _ other: own Self<B>) -> Self<(A, B)> {
+        Comp { inner: G::map(G::zip(self.inner, other.inner), zip_inner<F, A, B>) }
+    }
+    fn unzip<A, B>(self: own Self<(A, B)>) -> (Self<A>, Self<B>) {
+        let (x, y) = G::unzip(G::map(self.inner, unzip_inner<F, A, B>))
+        (Comp { inner: x }, Comp { inner: y })
+    }
+}
+impl<G: * -> * + Repeat + Functor, F: * -> * + Repeat> Repeat for Comp<G, F> {
+    fn repeat<A: Copy>(_ a: own A) -> Self<A> { Comp { inner: G::map(G::repeat(a), F::repeat<A>) } }
+}
+/// Transpose the inner level, then the outer one, then restore the wrapper.
+impl<F1: * -> * + Transpose + Functor, F2: * -> * + Transpose> Transpose for Comp<F1, F2> {
+    fn transpose<G: * -> * + Zip, A>(self: own Self<G<A>>) -> G<Self<A>> {
+        let inner_t = F1::map(self.inner, F2::transpose<G, A>)
+        G::map(F1::transpose<G, F2<A>>(inner_t), comp_wrap<F1, F2, A>)
+    }
+}
+/// Scan each row, scan the row totals, then add each row's offset to the row.
+/// Correct for any monoid, by associativity.
+impl<G: * -> * + LScan + Zip, F: * -> * + LScan + Functor> LScan for Comp<G, F> {
+    fn lscan<M: Monoid<A>, A: Copy>(self: own Self<A>) -> (Self<A>, A) uses M::E {
+        let (gfa, tots) = G::unzip(G::map(self.inner, F::lscan<M, A>))
+        let (tots2, tot) = G::lscan<M, A>(tots)
+        (Comp { inner: G::map(G::zip(tots2, gfa), adjust<F, M, A>) }, tot)
+    }
+}
+impl<G: * -> * + Container, F: * -> * + Container> Container for Comp<G, F> {}
+impl<G: * -> * + Index, F: * -> * + Index + Shape> Index for Comp<G, F> {
+    fn at<A>(self: Self<A>, _ i: usize) -> ref A {
+        ref F::at(G::at(self.inner, i / F::SIZE), i % F::SIZE)
+    }
+}
