@@ -1,0 +1,370 @@
+use public_counter::CounterMsg
+use actor::{Direct, Handles, Request, Send}
+use actor::protocol::fold_protocol
+use core::meta::*
+use core::option::Option
+use core::reflect::{
+    Reflect,
+    Variant,
+    all_fields_visible,
+    field,
+    field_count,
+    field_name,
+    field_ty,
+    type_eq,
+    variant_name,
+}
+use std::evm::encode_msg_calldata
+use abi::{SolDecode, SolLayout, SolProduct}
+use actor_sol::{SolEntry, SolEntryItems, SolWire, WordSink}
+use core::abi::ByteSource
+use core::codec::ByteSeq
+use core::result::Result
+use core::num::IntDowncast
+use core::ptr::MemBuffer
+use std::evm::calldata::CallData
+use core::MsgVariant
+use std::abi::{Sol, sol}
+use std::evm::{Call, Create, Evm, RawOps}
+
+pub struct State { pub value: u32 }
+
+fn add(_ delta: u32) -> u32 uses (state: mut State) {
+    state.value += delta
+    state.value
+}
+
+fn mix(_ a: u32, _ b: u32, _ c: u32) -> u32 uses (state: mut State) {
+    state.value = state.value + a * 100 + b * 10 + c
+    state.value
+}
+
+fn get() -> u32 uses (state: State) {
+    state.value
+}
+
+pub contract OrdinaryCounter {
+    mut state: State,
+
+    init() uses (mut state) { state.value = 10 }
+
+    recv CounterMsg {
+        Add { delta } -> u32 uses (mut state) {
+            add(delta)
+        }
+        Get {} -> u32 uses (state) {
+            get()
+        }
+        Mix { a, b, c } -> u32 uses (mut state) {
+            mix(a, b, c)
+        }
+    }
+}
+
+pub struct Add { pub delta: u32 }
+pub struct Get {}
+pub struct Mix { pub a: u32, pub b: u32, pub c: u32 }
+
+impl Request for Mix {
+    type Reply = u32
+}
+impl SolLayout for Mix with (SolProduct)
+impl SolDecode for Mix with (SolProduct)
+impl SolWire for Mix {
+    const SELECTOR: u32 = <entry::ActorMethods::Mix as MsgVariant<Sol>>::SELECTOR
+}
+
+impl Request for Add {
+    type Reply = u32
+}
+impl Request for Get {
+    type Reply = u32
+}
+
+impl SolLayout for Add with (SolProduct)
+impl SolDecode for Add with (SolProduct)
+impl SolLayout for Get with (SolProduct)
+impl SolDecode for Get with (SolProduct)
+impl SolWire for Add {
+    const SELECTOR: u32 = <entry::ActorMethods::Add as MsgVariant<Sol>>::SELECTOR
+}
+impl SolWire for Get {
+    const SELECTOR: u32 = <entry::ActorMethods::Get as MsgVariant<Sol>>::SELECTOR
+}
+
+struct Input {}
+impl Copy for Input {}
+impl ByteSeq for Input {
+    fn byte_len(self) -> usize {
+        CallData::new().size().downcast().unwrap()
+    }
+    fn byte_at(self, _ index: usize) -> u8 {
+        CallData::new().byte_at(index as u256)
+    }
+
+    fn be_uint_at<const W: usize>(self, _ start: usize) -> u256 {
+        assert!(W <= 32)
+        if W == 0 { return 0 }
+        let word = CallData::new().word_at(start as u256)
+        word >> (((32 - W) * 8) as u256)
+    }
+}
+
+pub enum CounterRequests {
+    Add(Add),
+    Get(Get),
+    Mix(Mix),
+}
+
+fn receiver(
+    _ method: Ident,
+    _ leaf: Type,
+    _ pattern: Code<PatFields>,
+    _ request: Code<Expr>,
+    _ access: Code<Uses>,
+) -> Code<RecvArms>
+uses (Reflect)
+{
+    quote recv_arms {
+        ${method} { ${..pattern} } -> <${leaf} as Request>::Reply
+        uses (${..access})
+        {
+            var target = Direct { actor: CounterActor {} }
+            target.send(${request})
+        }
+    }
+}
+
+fn wire_method(_ v: Variant, _ leaf: Type) -> (Code<Expr>, Code<Uses>)
+uses (Reflect)
+{
+    if type_eq(leaf, Add) {
+        return (quote { sol("add(uint32)") }, quote uses { mut state })
+    }
+    if type_eq(leaf, Get) {
+        return (quote { sol("get()") }, quote uses { state })
+    }
+    if type_eq(leaf, Mix) {
+        return (quote { sol("mix(uint32,uint32,uint32)") }, quote uses { mut state })
+    }
+    fail(DiagSite::Variant(v), "missing counter method")
+}
+
+fn bind_fields(
+    _ method: Ident,
+    _ leaf: Type,
+    _ access: Code<Uses>,
+    _ i: usize,
+    _ pats: Code<PatFields>,
+    _ values: Code<Init>,
+) -> Code<RecvArms>
+uses (Reflect)
+{
+    if i == field_count(leaf) {
+        return receiver(method, leaf, pats, construct(leaf, values), access)
+    }
+    let name = field_name(field(leaf, i))
+    bind_param<RecvArms>(
+        name,
+        |b: ParamBinding| {
+            let pat = b.pattern()
+            let binding: Code<PatFields> = quote pat_fields { ${name}: ${pat} }
+            bind_fields(
+                method,
+                leaf,
+                access,
+                i + 1,
+                append<PatFields>(pats, binding),
+                append<Init>(values, init(b.value())),
+            )
+        },
+    )
+}
+
+fn emit_method(_ v: Variant, _ leaf: Type) -> (Code<MsgVariants>, Code<RecvArms>)
+uses (Reflect)
+{
+    let method = variant_name(v)
+    let (selector, access) = wire_method(v, leaf)
+    if !all_fields_visible(leaf) {
+        fail(DiagSite::Variant(v), "all request fields must be visible")
+    }
+    var fields = empty<Fields>()
+    var i: usize = 0
+    while i < field_count(leaf) {
+        let f = field(leaf, i)
+        let name = field_name(f)
+        let ty = field_ty(f)
+        fields = append<Fields>(fields, quote fields { ${name}: ${ty} })
+        i += 1
+    }
+    let arms = bind_fields(method, leaf, access, 0, empty<PatFields>(), empty<Init>())
+    let variants: Code<MsgVariants> = quote msg_variants {
+        #[selector = ${selector}]
+        ${method} { ${..fields} } -> <${leaf} as Request>::Reply,
+    }
+    (variants, arms)
+}
+
+struct ActorEntry {}
+impl Generate for ActorEntry {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let (variants, arms) = fold_protocol(
+            CounterRequests,
+            (empty<MsgVariants>(), empty<RecvArms>()),
+            |
+                out: (Code<MsgVariants>, Code<RecvArms>),
+                outer: Variant,
+                inner: Option<Variant>,
+                leaf: Type
+            | {
+                let v = match inner {
+                    Option::Some(child) => child,
+                    Option::None => outer,
+                }
+                let (methods, handlers) = out
+                let (method, handler) = emit_method(v, leaf)
+                (append<MsgVariants>(methods, method), append<RecvArms>(handlers, handler))
+            },
+        )
+        quote {
+            pub msg ActorMethods {
+                ${..variants},
+            }
+            pub contract NamedCounter {
+                mut state: State,
+
+                init() uses (mut state) { state.value = 10 }
+
+                recv ActorMethods {
+                    ${..arms}
+                }
+            }
+            pub contract GeneratedCounter uses (ops: RawOps) {
+                mut state: State,
+
+                init() uses (mut state) { state.value = 10 }
+
+                recv {
+                    _ uses (mut state, ops) {
+                        var target = CounterActor {}
+                        match <CounterRequests as SolEntry<CounterActor>>::enter(
+                            mut target,
+                            Input {},
+                            WordSink::new(),
+                        ) {
+                            Result::Ok(reply) => {
+                                var buf = MemBuffer::new(32)
+                                buf.write_be(offset: 0, value: reply)
+                                ops.return_data(data: buf.span())
+                            },
+                            Result::Err(_) => ops.revert(data: MemBuffer::new(0).span()),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub mod entry with (ActorEntry)
+
+pub struct CounterActor {}
+
+impl Handles<Add> for CounterActor {
+    uses E = (state: mut State)
+    fn handle(mut self, _ msg_value: own Add) -> u32 uses E {
+        add(msg_value.delta)
+    }
+}
+
+impl Handles<Mix> for CounterActor {
+    uses E = (state: mut State)
+    fn handle(mut self, _ m: own Mix) -> u32 uses E {
+        mix(m.a, m.b, m.c)
+    }
+}
+
+impl Handles<Get> for CounterActor {
+    uses E = (state: State)
+    fn handle(mut self, _ msg_value: own Get) -> u32 uses E {
+        get()
+    }
+}
+
+impl SolEntry<CounterActor> for CounterRequests with (SolEntryItems)
+
+fn exercise(_ addr: Address) uses (evm: mut Evm) {
+    assert!(addr != Address::zero())
+    let initial: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: entry::ActorMethods::Get {},
+        )
+    assert!(initial == 10)
+    let first: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: entry::ActorMethods::Add { delta: 5 },
+        )
+    assert!(first == 15)
+    let second: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: entry::ActorMethods::Add { delta: 7 },
+        )
+    assert!(second == 22)
+    let unknown = MemBuffer::new(4)
+    let unknown_result = evm
+        .try_call_raw(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: unknown.span(),
+        )
+    assert!(!unknown_result.success())
+    let known = encode_msg_calldata(entry::ActorMethods::Add { delta: 1 })
+    let malformed_result = evm
+        .try_call_raw(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: known.slice(offset: 0, len: 4),
+        )
+    assert!(!malformed_result.success())
+    let count: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: entry::ActorMethods::Get {},
+        )
+    assert!(count == 22)
+    let mixed: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: entry::ActorMethods::Mix { a: 2, b: 7, c: 1 },
+        )
+    assert!(mixed == 293)
+}
+
+#[test]
+fn compare_counters() uses (evm: mut Evm) {
+    exercise(
+        evm.create2<OrdinaryCounter>(value: Wei::zero(), args: (), salt: 0),
+    )
+    exercise(
+        evm.create2<entry::NamedCounter>(value: Wei::zero(), args: (), salt: 1),
+    )
+    exercise(
+        evm.create2<entry::GeneratedCounter>(value: Wei::zero(), args: (), salt: 2),
+    )
+}

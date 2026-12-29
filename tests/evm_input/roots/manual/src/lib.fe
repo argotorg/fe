@@ -1,0 +1,42 @@
+use core::num::IntDowncast
+use core::ptr::{MemBuffer, MemSpan}
+use std::evm::{Ctx, Evm, RawOps}
+
+#[contract_init(ManualAnswer)]
+fn install() uses (evm: mut Evm) {
+    if evm.value().as_wei() != 0 {
+        evm.revert(data: MemSpan::empty())
+    }
+    let len = evm.code_region_len(run)
+    let offset = evm.code_region_offset(run)
+    var image = MemBuffer::new(len.downcast().unwrap())
+    evm.codecopy(dest: mut image, dest_offset: 0, src_offset: offset, len)
+    evm.return_data(data: image.span())
+}
+
+#[contract_runtime(ManualAnswer)]
+fn run() uses (evm: mut Evm) {
+    if evm.value().as_wei() != 0 || evm.calldatasize() < 4 {
+        evm.revert(data: MemSpan::empty())
+    }
+    let key = evm.calldataload(0) >> 224
+    let result: u256 = if key == 0x85bb7d69 {
+        42
+    } else if key == 0x12345600 {
+        9
+    } else {
+        if evm.calldatasize() < 36 || evm.calldataload(4) > 1 {
+            evm.revert(data: MemSpan::empty())
+        }
+        if key == 0x23222c81 {
+            17
+        } else if key == 0x1d263f67 {
+            1 - evm.calldataload(4)
+        } else {
+            evm.revert(data: MemSpan::empty())
+        }
+    }
+    var data = MemBuffer::new(32)
+    data.write_be(offset: 0, value: result)
+    evm.return_data(data: data.span())
+}

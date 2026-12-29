@@ -1,0 +1,29 @@
+use std::abi::sol
+
+pub msg Interface {
+    #[selector = sol("answer()")]
+    Answer {} -> u256,
+    #[selector = 0x12345600]
+    Zero {} -> u256,
+    #[selector = sol("forget(bool)")]
+    Forget { ignored: bool } -> u256,
+    #[selector = sol("flip(bool)")]
+    Flip { bit: bool } -> bool,
+}
+
+pub contract PlannedAnswer {
+    recv Interface {
+        Zero {} -> u256 {
+            9
+        }
+        Forget { ignored } -> u256 {
+            17
+        }
+        Flip { bit } -> bool {
+            !bit
+        }
+        Answer {} -> u256 {
+            42
+        }
+    }
+}

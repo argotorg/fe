@@ -40,7 +40,7 @@ run_bounded "$FE" build --backend sonatina -O 2 --emit bytecode,runtime-bytecode
 run_bounded node "$examples/counters.mjs" "$out/counters"
 ```
 
-The two deployments start with the same value. First, 57 independent calls compare exact results, including revert bytes. A series of transactions then reads the value, applies two additions, attempts two invalid calls and reads the value again. The table reports transaction gas including overhead. The final column contains runtime bytes for deployment and the expected result for each other row.
+The two deployments start with the same value. First, 57 independent calls compare exact results, including revert bytes. A series of transactions then reads the value, applies two additions, attempts an unknown selector, a truncated call and two calls with value and reads the value again. Each transaction also checks the stored value and balance. The table reports transaction gas including overhead. The final column contains runtime bytes for deployment and the expected result for each other row.
 
 ### Named methods
 
@@ -54,6 +54,53 @@ run_bounded node "$examples/counters.mjs" "$out/named" NamedCounter
 ```
 
 The caller also compares the two ABI files and checks the argument and return types. Only `get()` is read-only. The Fe test uses distinct deployment salts so identical creation bytecode can deploy twice.
+
+### Generate both sides from requests
+
+The provider in `protocol` builds two contracts from one request enum. Its named receiver has a compiler-generated dispatcher and per-method ABI entries. Its fallback receiver uses `SolEntryItems` for dispatch, Fe codecs for the payload and a sink for one-word replies. Both send requests to the same actor implementations. The request selectors come from the generated message variants, so a change to the protocol's Solidity signature reaches both paths.
+
+The provider supplies a signature and state access for each request. The counter has requests with zero, one and three fields. The generated receiver binds each field by name and constructs the request in declaration order. The independent handwritten counter has its own message declaration.
+
+```sh
+run_bounded "$FE" test --backend sonatina --jobs 1 --filter compare_counters "$examples/protocol"
+run_bounded "$FE" build --backend sonatina -O 2 --emit bytecode,runtime-bytecode,abi \
+    --out-dir "$out/protocol" "$examples/protocol"
+run_bounded node "$examples/counters.mjs" "$out/protocol" NamedCounter GeneratedCounter --mix
+```
+
+The caller checks the exported methods on the named receiver and the constructor and fallback on the Fe-dispatched receiver. Only the named receiver publishes methods in its own ABI. Matching outputs on these inputs do not make the interfaces interchangeable for client tools.
+
+The `mix` method adds `100 * a + 10 * b + c` to the current state. From 22, the arguments 2, 7 and 1 give 293. The caller tests all six orders independently, every shorter payload, integers outside the argument range and trailing bytes. It checks state and balance after all twelve transactions, including the rejected calls.
+
+### Check an expansion against the public interface
+
+The handwritten counter takes its messages from `public`. A separate ingot, `agreement`, reads that declaration and the completed output of `protocol`. This keeps the check independent of the producer and lets it inspect types that would still be pending during generation.
+
+```sh
+run_bounded "$FE" test --backend sonatina --jobs 1 --filter test_coverage "$examples/agreement"
+run_bounded env FE="$FE" node "$examples/agreement.mjs"
+```
+
+For each declared correspondence, the checker compares the public message, actor request and generated client message. It checks the selector, reply type, fixed head size, and the name and type at each input position. Names stand for argument identity in this example. They do not contribute to a Solidity selector. Every declared selector must map to a distinct request and the mapping must cover the flat protocol.
+
+The script builds temporary variants. Reordering methods is valid. Reordering fields, widening an argument or changing either selector fails checking. Reversing the values passed to the constructor leaves the declarations unchanged. The script deploys that version and checks that `mix(2, 7, 1)` returns 182 on the affected path where the two controls return 281. This last check exercises the body. The declaration check alone cannot establish handler behavior.
+
+## Explicit deployment and runtime functions
+
+Three independent builds expose the same four calls. The ordinary contract uses named receivers. The second example writes the deployment and runtime functions by hand. The third generates both functions and derives the dispatcher from actor requests. It has no `contract` or `recv` declaration.
+
+```sh
+for kind in planned manual generated
+do
+    run_bounded "$FE" build --backend sonatina -O 2 --emit bytecode,runtime-bytecode,ir \
+        --out-dir "$out/roots/$kind" "$examples/roots/$kind"
+done
+run_bounded node "$examples/roots.mjs" "$out/roots"
+```
+
+The caller supplies selectors independently of the builds. It checks that creation returns the emitted runtime exactly and that paid creation and paid calls revert with empty data. `answer()` returns 42. The full selector `0x12345600` returns 9, while the three bytes `0x123456` must fail. `forget(bool)` returns 17 but still requires a valid boolean. `flip(bool)` negates its input. Trailing bytes are allowed.
+
+The test checks return and revert data, transaction status, logs and balances for the listed inputs. It makes no assumption that a generated ABI file describes an explicit runtime.
 
 ## Payable bytes and a read-only query
 

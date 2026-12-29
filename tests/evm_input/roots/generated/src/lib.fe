@@ -1,0 +1,146 @@
+use actor::{Handles, Request}
+use actor_sol::{SolEntry, SolEntryItems, SolWire, WordSink}
+use abi::{SolLayout, SolDecode, SolProduct}
+use core::abi::ByteSource
+use core::codec::ByteSeq
+use core::meta::{Code, Generate, Item}
+use core::num::IntDowncast
+use core::ptr::{MemBuffer, MemSpan}
+use core::reflect::Reflect
+use core::result::Result
+use std::abi::sol
+use std::evm::{CallData, Ctx, Evm, RawOps}
+
+pub struct Answer {}
+impl Request for Answer {
+    type Reply = u256
+}
+impl SolLayout for Answer with (SolProduct)
+impl SolDecode for Answer with (SolProduct)
+impl SolWire for Answer {
+    const SELECTOR: u32 = sol("answer()")
+}
+
+pub enum Methods {
+    Answer(Answer),
+    Zero(Zero),
+    Forget(Forget),
+    Flip(Flip),
+}
+
+pub struct Service {}
+impl Handles<Answer> for Service {
+    uses E = ()
+    fn handle(mut self, _ request: own Answer) -> u256 {
+        42
+    }
+}
+
+pub struct Zero {}
+impl Request for Zero {
+    type Reply = u256
+}
+impl SolLayout for Zero with (SolProduct)
+impl SolDecode for Zero with (SolProduct)
+impl SolWire for Zero {
+    const SELECTOR: u32 = 0x12345600
+}
+impl Handles<Zero> for Service {
+    uses E = ()
+    fn handle(mut self, _ request: own Zero) -> u256 {
+        9
+    }
+}
+
+pub struct Forget { pub ignored: bool }
+impl Request for Forget {
+    type Reply = u256
+}
+impl SolLayout for Forget with (SolProduct)
+impl SolDecode for Forget with (SolProduct)
+impl SolWire for Forget {
+    const SELECTOR: u32 = sol("forget(bool)")
+}
+impl Handles<Forget> for Service {
+    uses E = ()
+    fn handle(mut self, _ request: own Forget) -> u256 {
+        17
+    }
+}
+
+pub struct Flip { pub bit: bool }
+impl Request for Flip {
+    type Reply = bool
+}
+impl SolLayout for Flip with (SolProduct)
+impl SolDecode for Flip with (SolProduct)
+impl SolWire for Flip {
+    const SELECTOR: u32 = sol("flip(bool)")
+}
+impl Handles<Flip> for Service {
+    uses E = ()
+    fn handle(mut self, _ request: own Flip) -> bool {
+        !request.bit
+    }
+}
+
+impl SolEntry<Service> for Methods with (SolEntryItems)
+
+struct Input {}
+impl Copy for Input {}
+impl ByteSeq for Input {
+    fn byte_len(self) -> usize {
+        CallData::new().size().downcast().unwrap()
+    }
+    fn byte_at(self, _ index: usize) -> u8 {
+        CallData::new().byte_at(index as u256)
+    }
+
+    fn be_uint_at<const W: usize>(self, _ start: usize) -> u256 {
+        assert!(W <= 32)
+        if W == 0 { return 0 }
+        let word = CallData::new().word_at(start as u256)
+        word >> (((32 - W) * 8) as u256)
+    }
+}
+
+struct Roots {}
+impl Generate for Roots {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            #[contract_init(GeneratedAnswer)]
+            fn install() uses (evm: mut Evm) {
+                if evm.value().as_wei() != 0 {
+                    evm.revert(data: MemSpan::empty())
+                }
+                let len = evm.code_region_len(dispatch)
+                let offset = evm.code_region_offset(dispatch)
+                var image = MemBuffer::new(len.downcast().unwrap())
+                evm.codecopy(dest: mut image, dest_offset: 0, src_offset: offset, len)
+                evm.return_data(data: image.span())
+            }
+
+            #[contract_runtime(GeneratedAnswer)]
+            fn dispatch() uses (evm: mut Evm) {
+                if evm.value().as_wei() != 0 {
+                    evm.revert(data: MemSpan::empty())
+                }
+                var service = Service {}
+                match <Methods as SolEntry<Service>>::enter(
+                    mut service,
+                    Input {},
+                    WordSink::new(),
+                ) {
+                    Result::Ok(reply) => {
+                        var out = MemBuffer::new(32)
+                        out.write_be(offset: 0, value: reply)
+                        evm.return_data(data: out.span())
+                    },
+                    Result::Err(_) => evm.revert(data: MemSpan::empty()),
+                }
+            }
+        }
+    }
+}
+
+pub mod generated with (Roots)

@@ -1,0 +1,10 @@
+[ingot]
+name = "counter_audit"
+version = "0.1.0"
+
+[dependencies]
+public_counter = { path = "../public" }
+candidate = { path = "../protocol" }
+actor = { path = "../../../ingots/actor" }
+actor_sol = { path = "../../../ingots/actor_sol" }
+abi = { path = "../../../ingots/abi" }

@@ -1,0 +1,145 @@
+use core::meta::{DiagSite, fail, ident_eq}
+use core::abi::AbiSize
+use core::MsgVariant
+use std::abi::Sol
+use actor::Request
+use abi::SolLayout
+use actor_sol::SolWire
+use core::reflect::{
+    Reflect,
+    all_fields_visible,
+    field,
+    field_count,
+    field_name,
+    field_ty,
+    is_tuple_variant,
+    type_eq,
+    variant,
+    variant_count,
+    variant_field,
+    variant_field_count,
+}
+
+fn check_positions(_ reference: Type, _ implementation: Type)
+uses (Reflect)
+{
+    if !all_fields_visible(reference) || !all_fields_visible(implementation) {
+        fail(
+            DiagSite::Type(implementation),
+            "interface fields must be visible",
+        )
+    }
+    if field_count(reference) != field_count(implementation) {
+        fail(
+            DiagSite::Type(implementation),
+            "public method and implementation differ in arity",
+        )
+    }
+    var i: usize = 0
+    while i < field_count(reference) {
+        let expected = field(reference, i)
+        let actual = field(implementation, i)
+        if !ident_eq(field_name(expected), field_name(actual)) {
+            fail(
+                DiagSite::Field(actual),
+                "name differs from the public field at this position",
+            )
+        }
+        if !type_eq(field_ty(expected), field_ty(actual)) {
+            fail(
+                DiagSite::Field(actual),
+                "type differs from the public field at this position",
+            )
+        }
+        i += 1
+    }
+}
+
+pub struct Binding { selector: u32, index: usize }
+impl Copy for Binding {}
+
+// A total injection between two finite sets of equal size is a bijection.
+// This part needs only integers and equality. It does not use reflection.
+pub const fn covers<const N: usize>(_ size: usize, _ methods: [Binding; N]) -> bool {
+    if size != N { return false }
+    var i: usize = 0
+    while i < N {
+        if methods[i].index >= size {
+            return false
+        }
+        var j: usize = 0
+        while j < i {
+            if methods[i].selector == methods[j].selector || methods[i].index == methods[j].index {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+// Match against the flat sum directly, without using the provider's traversal.
+fn locate(_ protocol: Type, _ request: Type) -> usize uses (Reflect) {
+    let size = variant_count(protocol)
+    var i: usize = 0
+    while i < size {
+        let v = variant(protocol, i)
+        if !is_tuple_variant(v) || variant_field_count(v) != 1 {
+            fail(DiagSite::Variant(v), "expected a flat request variant")
+        }
+        if type_eq(request, field_ty(variant_field(v, 0))) {
+            return i
+        }
+        i += 1
+    }
+    fail(
+        DiagSite::Type(request),
+        "request is absent from the protocol",
+    )
+}
+
+/// Check a fixed-layout method against its independent public message.
+pub fn check_method<Public, M: Request + SolLayout + SolWire, Client>(_ protocol: Type) -> Binding
+uses (Reflect)
+where Public: MsgVariant<Sol, Return = M::Reply>, Client: MsgVariant<Sol, Return = M::Reply>
+{
+    check_positions(Public, M)
+    check_positions(Public, Client)
+    let selector = <Public as MsgVariant<Sol>>::SELECTOR
+    if selector != <Client as MsgVariant<Sol>>::SELECTOR || selector != <M as SolWire>::SELECTOR {
+        fail(
+            DiagSite::Type(M),
+            "selector differs from the public method",
+        )
+    }
+    if !<M as SolLayout>::IS_FIXED
+        || <Public as AbiSize>::IS_DYNAMIC
+        || <Client as AbiSize>::IS_DYNAMIC {
+        fail(
+            DiagSite::Type(M),
+            "only fixed method layouts are supported",
+        )
+    }
+    let size = <Public as AbiSize>::HEAD_SIZE
+    if size != <Client as AbiSize>::HEAD_SIZE || size != (<M as SolLayout>::HEAD_SIZE as u256) {
+        fail(
+            DiagSite::Type(M),
+            "head size differs from the public method",
+        )
+    }
+    Binding { selector, index: locate(protocol, M) }
+}
+
+#[test]
+fn test_coverage() {
+    let a = Binding { selector: 1, index: 1 }
+    let b = Binding { selector: 2, index: 0 }
+    assert!(covers(2, [a, b]))
+    assert!(covers(2, [b, a]))
+    assert!(!covers(3, [a, b]))
+    assert!(!covers(1, [a, b]))
+    assert!(!covers(2, [a, Binding { selector: 1, index: 0 }]))
+    assert!(!covers(2, [a, Binding { selector: 2, index: 1 }]))
+    assert!(!covers(2, [a, Binding { selector: 2, index: 2 }]))
+}

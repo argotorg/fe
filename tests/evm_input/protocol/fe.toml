@@ -1,0 +1,9 @@
+[ingot]
+name = "both_counters"
+version = "0.1.0"
+
+[dependencies]
+public_counter = { path = "../public" }
+actor = { path = "../../../ingots/actor" }
+abi = { path = "../../../ingots/abi" }
+actor_sol = { path = "../../../ingots/actor_sol" }

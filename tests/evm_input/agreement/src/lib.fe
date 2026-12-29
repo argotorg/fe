@@ -1,0 +1,29 @@
+use core::meta::{Code, DiagSite, Generate, Item, empty, fail}
+use core::reflect::{Reflect, TypeKind, kind_of, variant_count}
+use public_counter::CounterMsg
+use candidate::{Add, Get, Mix, entry, CounterRequests}
+use ingot::schema::{check_method, covers}
+
+struct CheckCounter {}
+impl Generate for CheckCounter {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let p: Type = CounterRequests
+        if kind_of(p) != TypeKind::Enum {
+            fail(DiagSite::Type(p), "expected a protocol enum")
+        }
+        let methods = [
+            check_method<CounterMsg::Add, Add, entry::ActorMethods::Add>(p),
+            check_method<CounterMsg::Get, Get, entry::ActorMethods::Get>(p),
+            check_method<CounterMsg::Mix, Mix, entry::ActorMethods::Mix>(p),
+        ]
+        if !covers(variant_count(p), methods) {
+            fail(
+                DiagSite::Type(p),
+                "each selector must name a different request and cover the whole protocol",
+            )
+        }
+        empty<Item>()
+    }
+}
+
+mod checked with (CheckCounter)
