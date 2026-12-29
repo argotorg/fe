@@ -9,13 +9,14 @@ use core::option::Option
 use core::reflect::{Reflect, Variant, variant_field}
 use ingot::protocol::{fold_protocol, fold_protocol_groups}
 
-/// Request-keyed one-shot continuation consuming `own self` and `own M::Reply`.
+/// Receives the reply to a particular request.
 ///
-/// Keyed by `M` rather than `M::Reply` so distinct requests sharing the same
-/// reply type route to distinct continuations. Taking `own self` keeps the
-/// interface linear-ready.
+/// Two requests with the same reply type can use different implementations.
+/// The caller can supply effects for recording a reply independently of the
+/// handler's effects.
 pub trait ReplyTo<M: Request> {
-    fn put(own self, _ reply: own M::Reply)
+    uses E
+    fn put(own self, _ reply: own M::Reply) uses E
 }
 
 /// Universal coproduct eliminator over a protocol enum `Self`, dispatching
@@ -26,7 +27,7 @@ pub trait Serve<A, K> {
 }
 
 /// Generic `Derive` provider for `Serve<A, K>` using `BindMode::Own` and
-/// qualified effect-row composition (`uses E = (<A as Handles<M_i>>::E, ...)`).
+/// the effects of both handling a request and delivering its reply.
 pub struct ServeDerive {}
 
 impl Copy for ServeDerive {}
@@ -108,7 +109,10 @@ impl<A, K> Derive<trait Serve<A, K>> for ServeDerive {
                         let (rows, current_arms, current_subs) = state
                         let next_rows = append<Uses>(
                             rows,
-                            quote uses { <A as Handles<${leaf_ty}>>::E },
+                            quote uses {
+                                <A as Handles<${leaf_ty}>>::E,
+                                <K as ReplyTo<${leaf_ty}>>::E,
+                            },
                         )
                         match inner {
                             Option::Some(_) => (

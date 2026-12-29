@@ -111,20 +111,31 @@ impl Matches for Closed {
     }
 }
 
-// Check the destination as well as the reply. The documents have identical APIs.
-pub struct Expect { pub first: bool, pub answer: Answer }
+// Checking a value inside put cannot detect a missing call. Each delivery
+// must advance this caller's sequence exactly once, in request order.
+pub struct Replies { pub next: u32 }
+
+pub struct Expect { pub index: u32, pub first: bool, pub answer: Answer }
 
 impl<M: Request> ReplyTo<Left<M>> for Expect where M::Reply: Matches {
-    fn put(own self, _ reply: own M::Reply) {
+    uses E = (replies: mut Replies)
+
+    fn put(own self, _ reply: own M::Reply) uses E {
+        assert!(replies.next == self.index)
         assert!(self.first)
         assert!(reply.matches(self.answer))
+        replies.next += 1
     }
 }
 
 impl<M: Request> ReplyTo<Right<M>> for Expect where M::Reply: Matches {
-    fn put(own self, _ reply: own M::Reply) {
+    uses E = (replies: mut Replies)
+
+    fn put(own self, _ reply: own M::Reply) uses E {
+        assert!(replies.next == self.index)
         assert!(!self.first)
         assert!(reply.matches(self.answer))
+        replies.next += 1
     }
 }
 
@@ -140,12 +151,12 @@ pub enum Reads {
 pub mod reading with (ProtocolItems<Reads>)
 impl Serve<Window, Expect> for Reads with (ServeDerive)
 
-fn first(_ answer: own Answer) -> Expect {
-    Expect { first: true, answer }
+fn first(_ index: u32, _ answer: own Answer) -> Expect {
+    Expect { index, first: true, answer }
 }
 
-fn second(_ answer: own Answer) -> Expect {
-    Expect { first: false, answer }
+fn second(_ index: u32, _ answer: own Answer) -> Expect {
+    Expect { index, first: false, answer }
 }
 
 #[test]
@@ -161,8 +172,12 @@ fn test_document_reads_without_store() {
     var docs = Both { left: new_doc(), right: Document { text: x, open: true } }
     let a: Reads = <Left<GetText> as Member<reading::Proto>>::inject(Left { message: GetText {} })
     let b: Reads = <Right<GetText> as Member<reading::Proto>>::inject(Right { message: GetText {} })
-    a.serve(mut docs, first(Answer::Read(empty())))
-    b.serve(mut docs, second(Answer::Read(x)))
+    var replies = Replies { next: 0 }
+    with (Replies = mut replies) {
+        a.serve(mut docs, first(0, Answer::Read(empty())))
+        b.serve(mut docs, second(1, Answer::Read(x)))
+    }
+    assert!(replies.next == 2)
 }
 
 #[test]
@@ -200,27 +215,29 @@ fn test_document_trace() {
 
     var docs = Both { left: new_doc(), right: new_doc() }
     var actual = Store { last: empty(), writes: 0 }
-    with (Store = mut actual) {
-        left(edit(0, 66)).serve(mut docs, first(Answer::Edit(start)))
-        left(edit(0, 65)).serve(mut docs, first(Answer::Edit(insert)))
-        right(edit(0, 88)).serve(mut docs, second(Answer::Edit(other)))
-        right(edit(2, 89)).serve(mut docs, second(Answer::Edit(bad)))
-        left(Save {}).serve(mut docs, first(Answer::Save(saved)))
+    var replies = Replies { next: 0 }
+    with (Store = mut actual, Replies = mut replies) {
+        left(edit(0, 66)).serve(mut docs, first(0, Answer::Edit(start)))
+        left(edit(0, 65)).serve(mut docs, first(1, Answer::Edit(insert)))
+        right(edit(0, 88)).serve(mut docs, second(2, Answer::Edit(other)))
+        right(edit(2, 89)).serve(mut docs, second(3, Answer::Edit(bad)))
+        left(Save {}).serve(mut docs, first(4, Answer::Save(saved)))
     }
     assert!(actual.writes == 1 && same(actual.last, read_a))
-    with (Store = mut actual) {
-        left(Close {}).serve(mut docs, first(Answer::Close(closed)))
-        left(edit(2, 67)).serve(mut docs, first(Answer::Edit(late)))
-        left(Save {}).serve(mut docs, first(Answer::Save(refused)))
-        left(GetText {}).serve(mut docs, first(Answer::Read(read_a)))
-        right(GetText {}).serve(mut docs, second(Answer::Read(read_b)))
+    with (Store = mut actual, Replies = mut replies) {
+        left(Close {}).serve(mut docs, first(5, Answer::Close(closed)))
+        left(edit(2, 67)).serve(mut docs, first(6, Answer::Edit(late)))
+        left(Save {}).serve(mut docs, first(7, Answer::Save(refused)))
+        left(GetText {}).serve(mut docs, first(8, Answer::Read(read_a)))
+        right(GetText {}).serve(mut docs, second(9, Answer::Read(read_b)))
     }
     assert!(!docs.left.open && docs.right.open)
     assert!(actual.writes == 1 && same(actual.last, read_a))
-    with (Store = mut actual) {
-        right(Save {}).serve(mut docs, second(Answer::Save(saved_b)))
-        right(Close {}).serve(mut docs, second(Answer::Close(closed_b)))
+    with (Store = mut actual, Replies = mut replies) {
+        right(Save {}).serve(mut docs, second(10, Answer::Save(saved_b)))
+        right(Close {}).serve(mut docs, second(11, Answer::Close(closed_b)))
     }
+    assert!(replies.next == 12)
     assert!(!docs.left.open && !docs.right.open)
     assert!(
         same(docs.left.text, read_a) && same(docs.right.text, read_b),

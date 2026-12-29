@@ -23,9 +23,11 @@ The [tests](src/tests.fe) compare the generated routes with direct calls.
 Two inserts on the left and one on the right produce `AB` and `X`. A closed
 document can still be read. It refuses edits and saves.
 
-The full protocol needs a mutable `Store` because it includes `Save`.
-A separate `Reads` protocol serves the same two read requests without
-storage. All calls are synchronous.
+The generated `Serve` combines the effects of the handlers and the reply
+receiver. The handlers need a `Store` for `Save`. The receiver advances a
+counter in `Replies` so the caller can check that all twelve replies arrived
+in order. A separate `Reads` protocol uses the same receiver without a
+`Store`. All calls are synchronous.
 
 From the repository root, each command runs the three tests on one backend.
 
