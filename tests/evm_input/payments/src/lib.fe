@@ -1,0 +1,196 @@
+use abi::{SolDecode, SolError, SolLayout, SolProduct, WORD_BYTES}
+use abi::bytes::{bytes_view_canonical, bytes_view_permissive}
+use actor::{Handles, Request}
+use actor_sol::{SolEntry, SolEntryItems, SolWire, WordSink}
+use core::abi::ByteSource
+use core::codec::{ByteCursor, ByteSeq}
+use core::num::IntDowncast
+use core::ptr::MemBuffer
+use core::result::Result
+use reduction::sum_word
+use std::abi::{Bytes, sol}
+use std::evm::{CallData, Ctx, RawOps}
+
+pub struct State { pub total: u256 }
+
+fn credit(_ value: u256, _ sum: u256) -> u256 uses (state: mut State) {
+    state.total += value + sum
+    state.total
+}
+
+msg MeterMsg {
+    #[selector = sol("put(bytes)")]
+    Put { data: Bytes } -> u256,
+    #[selector = sol("get()")]
+    Get -> u256,
+}
+
+pub contract OrdinaryMeter uses (ctx: Ctx) {
+    mut state: State,
+
+    init() uses (mut state) { state.total = 10 }
+
+    recv MeterMsg {
+        #[payable]
+        Put { ref data } -> u256 uses (ctx, mut state) {
+            var sum: u256 = 0
+            var i: usize = 0
+            while data.len() - i >= 32 {
+                sum += sum_word(data.word_at(i))
+                i += 32
+            }
+            while i < data.len() {
+                sum += data.byte_at(i) as u256
+                i += 1
+            }
+            credit(ctx.value().as_wei(), sum)
+        }
+
+        Get -> u256 uses (state) {
+            state.total
+        }
+    }
+}
+
+// This application needs only the sum. Consume the bounded view while it
+// still carries its source and pass the result to the handler.
+pub struct ByteSum { pub value: u256 }
+
+impl SolLayout for ByteSum {
+    const IS_FIXED: bool = false
+    const HEAD_SIZE: usize = WORD_BYTES
+    const FIXED_SIZE: usize = 0
+    const IS_PARAM_LIST: bool = false
+}
+
+fn sum_bytes<S: ByteSeq + Copy>(_ result: own Result<SolError, ByteCursor<S>>) -> Result<
+    SolError,
+    ByteSum,
+> {
+    var view = match result {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    var value: u256 = 0
+    while view.remaining() >= 32 {
+        let (word, next) = match view.read_be_u256() {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                return Result::Err(SolError::from_codec(e))
+            },
+        }
+        value += sum_word(word)
+        view = next
+    }
+    while view.remaining() != 0 {
+        let (b, next) = match view.read_u8() {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                return Result::Err(SolError::from_codec(e))
+            },
+        }
+        value += b as u256
+        view = next
+    }
+    match view.finish() {
+        Result::Ok(()) => Result::Ok(ByteSum { value }),
+        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+    }
+}
+
+impl SolDecode for ByteSum {
+    fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        sum_bytes(bytes_view_permissive(cursor))
+    }
+
+    fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
+        sum_bytes(bytes_view_canonical(cursor))
+    }
+}
+
+pub struct Put { pub data: ByteSum }
+pub struct Get {}
+
+impl Request for Put {
+    type Reply = u256
+}
+impl Request for Get {
+    type Reply = u256
+}
+impl SolLayout for Put with (SolProduct)
+impl SolDecode for Put with (SolProduct)
+impl SolLayout for Get with (SolProduct)
+impl SolDecode for Get with (SolProduct)
+impl SolWire for Put {
+    const SELECTOR: u32 = sol("put(bytes)")
+}
+impl SolWire for Get {
+    const SELECTOR: u32 = sol("get()")
+}
+
+pub enum Protocol {
+    Put(Put),
+    Get(Get),
+}
+
+pub struct Meter { value: u256 }
+
+impl Handles<Put> for Meter {
+    uses E = (state: mut State)
+    fn handle(mut self, _ request: own Put) -> u256 uses E {
+        credit(self.value, request.data.value)
+    }
+}
+
+impl Handles<Get> for Meter {
+    uses E = (state: State)
+    fn handle(mut self, _ request: own Get) -> u256 uses E {
+        if self.value != 0 {
+            std::evm::revert(())
+        }
+        state.total
+    }
+}
+
+impl SolEntry<Meter> for Protocol with (SolEntryItems)
+
+struct Input {}
+impl Copy for Input {}
+impl ByteSeq for Input {
+    fn byte_len(self) -> usize {
+        CallData::new().size().downcast().unwrap()
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        CallData::new().byte_at(index as u256)
+    }
+
+    fn be_uint_at<const W: usize>(self, _ start: usize) -> u256 {
+        assert!(W <= 32)
+        if W == 0 { return 0 }
+        CallData::new().word_at(start as u256) >> (((32 - W) * 8) as u256)
+    }
+}
+
+pub contract GeneratedMeter uses (ctx: Ctx, ops: RawOps) {
+    mut state: State,
+
+    init() uses (mut state) { state.total = 10 }
+
+    recv {
+        #[payable]
+        _ uses (ctx, mut state, ops) {
+            var target = Meter { value: ctx.value().as_wei() }
+            match <Protocol as SolEntry<Meter>>::enter(mut target, Input {}, WordSink::new()) {
+                Result::Ok(reply) => {
+                    var buf = MemBuffer::new(32)
+                    buf.write_be(offset: 0, value: reply)
+                    ops.return_data(data: buf.span())
+                },
+                Result::Err(_) => ops.revert(data: MemBuffer::new(0).span()),
+            }
+        }
+    }
+}

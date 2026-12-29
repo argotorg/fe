@@ -1,0 +1,44 @@
+use core::abi::ByteSource
+use core::num::IntDowncast
+use core::ptr::MemBuffer
+use std::evm::RawOps
+use std::evm::calldata::CallData
+
+const CAPACITY: usize = 1536
+
+struct Frame { data: [u8; CAPACITY], len: usize }
+
+fn take_word(_ frame: own Frame) -> u256 {
+    if frame.len < 32 { return 0 }
+    var value: u256 = 0
+    var i: usize = 0
+    while i < frame.len {
+        value = (value << 8) | (frame.data[i] as u256)
+        i += 1
+    }
+    value
+}
+
+fn read_first_word() -> u256 {
+    let input = CallData::new()
+    let len: usize = input.size().downcast().unwrap()
+    assert!(len <= 32)
+    var data: [u8; CAPACITY] = [0; CAPACITY]
+    var i: usize = 0
+    while i < len {
+        data[i] = input.byte_at(i as u256)
+        i += 1
+    }
+    take_word(Frame { data, len })
+}
+
+pub contract DecodeWord uses (ops: RawOps) {
+    recv {
+        _ uses (ops) {
+            let value = read_first_word()
+            var buf = MemBuffer::new(32)
+            buf.write_be(offset: 0, value)
+            ops.return_data(data: buf.span())
+        }
+    }
+}

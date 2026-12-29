@@ -1,0 +1,6 @@
+[ingot]
+name = "named_counter"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../../../ingots/actor" }

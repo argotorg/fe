@@ -1,0 +1,27 @@
+// Each 16-bit field holds the sum of two bytes. A base of 2^16
+// is one modulo 65,535, so taking the remainder adds the fields.
+// The largest possible sum is 32 * 255 = 8,160.
+pub const fn sum_word(_ input: u256) -> u256 {
+    let mask = u256::max() / 257
+    let pairs = (input & mask) + ((input >> 8) & mask)
+    pairs % 65535
+}
+
+const MAX_SUM: u256 = sum_word(u256::max())
+
+#[test]
+fn test_byte_sums() {
+    assert!(MAX_SUM == 8160)
+    assert!(sum_word(0) == 0)
+    var shift: u256 = 0
+    while shift < 256 {
+        var byte: u256 = 0
+        while byte < 256 {
+            let x = byte << shift
+            assert!(sum_word(x) == byte)
+            assert!(sum_word(u256::max() - x) == MAX_SUM - byte)
+            byte += 1
+        }
+        shift += 8
+    }
+}

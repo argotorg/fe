@@ -1,0 +1,8 @@
+[ingot]
+name = "payments"
+version = "0.1.0"
+
+[dependencies]
+abi = { path = "../../../ingots/abi" }
+actor = { path = "../../../ingots/actor" }
+actor_sol = { path = "../../../ingots/actor_sol" }

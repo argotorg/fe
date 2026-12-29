@@ -1,0 +1,6 @@
+[ingot]
+name = "wide_calldata"
+version = "0.1.0"
+
+[dependencies]
+abi = { path = "../../../ingots/abi" }

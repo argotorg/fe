@@ -1,0 +1,159 @@
+use actor::{Direct, Handles, Request, Send}
+use core::MsgVariant
+use core::derive::Derive
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use std::evm::encode_msg_calldata
+use std::abi::{Sol, sol}
+use std::evm::{Call, Create, Evm}
+
+pub struct State { pub value: u32 }
+
+msg CounterMsg {
+    #[selector = sol("add(uint32)")]
+    Add { delta: u32 } -> u32,
+    #[selector = sol("get()")]
+    Get {} -> u32,
+}
+
+fn add(_ delta: u32) -> u32 uses (state: mut State) {
+    state.value += delta
+    state.value
+}
+
+fn get() -> u32 uses (state: State) {
+    state.value
+}
+
+pub contract OrdinaryCounter {
+    mut state: State,
+
+    init() uses (mut state) { state.value = 10 }
+
+    recv CounterMsg {
+        Add { delta } -> u32 uses (mut state) {
+            add(delta)
+        }
+        Get {} -> u32 uses (state) {
+            get()
+        }
+    }
+}
+
+struct ActorEntry {}
+impl Generate for ActorEntry {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub contract NamedCounter {
+                mut state: State,
+
+                init() uses (mut state) { state.value = 10 }
+
+                recv CounterMsg {
+                    Add { delta } -> u32 uses (mut state) {
+                        var target = Direct { actor: CounterActor {} }
+                        target.send(CounterMsg::Add { delta })
+                    }
+                    Get {} -> u32 uses (state) {
+                        var target = Direct { actor: CounterActor {} }
+                        target.send(CounterMsg::Get {})
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub mod entry with (ActorEntry)
+
+struct ReplyFromMessage {}
+impl Derive<trait Request> for ReplyFromMessage {
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote {
+            type Reply = <Self as MsgVariant<Sol>>::Return
+        }
+    }
+}
+
+impl Request for CounterMsg::Add with (ReplyFromMessage)
+impl Request for CounterMsg::Get with (ReplyFromMessage)
+
+pub struct CounterActor {}
+
+impl Handles<CounterMsg::Add> for CounterActor {
+    uses E = (state: mut State)
+    fn handle(mut self, _ msg_value: own CounterMsg::Add) -> u32 uses E {
+        add(msg_value.delta)
+    }
+}
+
+impl Handles<CounterMsg::Get> for CounterActor {
+    uses E = (state: State)
+    fn handle(mut self, _ msg_value: own CounterMsg::Get) -> u32 uses E {
+        get()
+    }
+}
+
+fn exercise(_ addr: Address) uses (evm: mut Evm) {
+    assert!(addr != Address::zero())
+    let initial: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Get {},
+        )
+    assert!(initial == 10)
+    let first: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Add { delta: 5 },
+        )
+    assert!(first == 15)
+    let second: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Add { delta: 7 },
+        )
+    assert!(second == 22)
+    let unknown = MemBuffer::new(4)
+    let unknown_result = evm
+        .try_call_raw(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: unknown.span(),
+        )
+    assert!(!unknown_result.success())
+    let known = encode_msg_calldata(CounterMsg::Add { delta: 1 })
+    let malformed_result = evm
+        .try_call_raw(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: known.slice(offset: 0, len: 4),
+        )
+    assert!(!malformed_result.success())
+    let count: u32 = evm
+        .call(
+            addr: addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: CounterMsg::Get {},
+        )
+    assert!(count == 22)
+}
+
+#[test]
+fn compare_counters() uses (evm: mut Evm) {
+    exercise(
+        evm.create2<OrdinaryCounter>(value: Wei::zero(), args: (), salt: 0),
+    )
+    exercise(
+        evm.create2<entry::NamedCounter>(value: Wei::zero(), args: (), salt: 1),
+    )
+}

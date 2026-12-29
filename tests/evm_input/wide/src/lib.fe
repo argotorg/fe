@@ -1,0 +1,155 @@
+use abi::{SolAddress, SolDecode, SolDynBytes, SolDynString, SolFixedBytes, SolLayout, SolProduct}
+use core::abi::ByteSource
+use core::codec::{ByteCursor, ByteSeq}
+use core::num::IntDowncast
+use core::ops::Eq
+use core::ptr::MemBuffer
+use core::result::Result
+use std::evm::RawOps
+use std::evm::calldata::CallData
+
+struct Input {}
+impl Copy for Input {}
+impl ByteSeq for Input {
+    fn byte_len(self) -> usize {
+        CallData::new().size().downcast().unwrap()
+    }
+    fn byte_at(self, _ index: usize) -> u8 {
+        CallData::new().byte_at(index as u256)
+    }
+}
+
+pub struct Wide20 {
+    pub f0: u8,
+    pub f1: u16,
+    pub f2: u32,
+    pub f3: u64,
+    pub f4: u128,
+    pub f5: u256,
+    pub f6: i8,
+    pub f7: i16,
+    pub f8: i32,
+    pub f9: i64,
+    pub f10: i128,
+    pub f11: i256,
+    pub f12: bool,
+    pub f13: SolAddress,
+    pub f14: SolFixedBytes<1>,
+    pub f15: SolFixedBytes<4>,
+    pub f16: SolFixedBytes<32>,
+    pub f17: SolDynBytes<8>,
+    pub f18: SolDynString<8>,
+    pub f19: usize,
+}
+impl Copy for Wide20 {}
+impl SolLayout for Wide20 with (SolProduct)
+impl SolDecode for Wide20 with (SolProduct)
+
+fn make_wide20() -> Wide20 {
+    let addr = match SolAddress::from_u256(0xabc) {
+        Result::Ok(a) => a,
+        Result::Err(_) => core::panic(),
+    }
+    let b1 = match SolFixedBytes<1>::new(0x55) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let b4 = match SolFixedBytes<4>::new(0x11223344) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    let b32 = match SolFixedBytes<32>::new(0x99) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    var dyn_b_arr: [u8; 8] = [0; 8]
+    dyn_b_arr[0] = 0xfe
+    let dyn_b = match SolDynBytes<8>::from_parts(dyn_b_arr, 1) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    var dyn_s_arr: [u8; 8] = [0; 8]
+    dyn_s_arr[0] = b'o'
+    dyn_s_arr[1] = b'k'
+    let dyn_s = match SolDynString<8>::from_parts(dyn_s_arr, 2) {
+        Result::Ok(v) => v,
+        Result::Err(_) => core::panic(),
+    }
+    Wide20 {
+        f0: 1,
+        f1: 2,
+        f2: 3,
+        f3: 4,
+        f4: 5,
+        f5: 6,
+        f6: -1,
+        f7: -2,
+        f8: -3,
+        f9: -4,
+        f10: -5,
+        f11: -6,
+        f12: true,
+        f13: addr,
+        f14: b1,
+        f15: b4,
+        f16: b32,
+        f17: dyn_b,
+        f18: dyn_s,
+        f19: 99,
+    }
+}
+
+fn assert_wide20_eq(_ actual: Wide20, _ expected: Wide20) {
+    assert!(actual.f0 == expected.f0)
+    assert!(actual.f1 == expected.f1)
+    assert!(actual.f2 == expected.f2)
+    assert!(actual.f3 == expected.f3)
+    assert!(actual.f4 == expected.f4)
+    assert!(actual.f5 == expected.f5)
+    assert!(actual.f6 == expected.f6)
+    assert!(actual.f7 == expected.f7)
+    assert!(actual.f8 == expected.f8)
+    assert!(actual.f9 == expected.f9)
+    assert!(actual.f10 == expected.f10)
+    assert!(actual.f11 == expected.f11)
+    assert!(actual.f12 == expected.f12)
+    assert!(actual.f13 == expected.f13)
+    assert!(actual.f14 == expected.f14)
+    assert!(actual.f15 == expected.f15)
+    assert!(actual.f16 == expected.f16)
+    assert!(actual.f17 == expected.f17)
+    assert!(actual.f18 == expected.f18)
+    assert!(actual.f19 == expected.f19)
+}
+
+pub contract Canonical uses (ops: RawOps) {
+    recv {
+        _ uses (ops) {
+            match Wide20::decode_canonical(ByteCursor::new(Input {})) {
+                Result::Ok(value) => {
+                    assert_wide20_eq(value, make_wide20())
+                    var buf = MemBuffer::new(32)
+                    buf.write_be(offset: 0, value: 1 as u256)
+                    ops.return_data(data: buf.span())
+                },
+                Result::Err(_) => ops.revert(data: MemBuffer::new(0).span()),
+            }
+        }
+    }
+}
+
+pub contract Permissive uses (ops: RawOps) {
+    recv {
+        _ uses (ops) {
+            match Wide20::decode_permissive(ByteCursor::new(Input {})) {
+                Result::Ok(value) => {
+                    assert_wide20_eq(value, make_wide20())
+                    var buf = MemBuffer::new(32)
+                    buf.write_be(offset: 0, value: 1 as u256)
+                    ops.return_data(data: buf.span())
+                },
+                Result::Err(_) => ops.revert(data: MemBuffer::new(0).span()),
+            }
+        }
+    }
+}
