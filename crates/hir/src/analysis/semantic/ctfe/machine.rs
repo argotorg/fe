@@ -180,6 +180,9 @@ pub enum CtfeError<'db> {
     RecursionLimitExceeded {
         origin: SemOrigin<'db>,
     },
+    /// Resource bound exceeded with explicit phase, metric, usage, limit, and
+    /// innermost producing quotation span when available.
+    LimitExceeded(Box<super::limits::ExhaustionCause<'db>>),
     /// Evaluating the const required its own value (directly or through a
     /// cycle of const items). Produced as the fixpoint-initial value of the
     /// eval queries below, so a recursive definition converges to this error
@@ -2472,8 +2475,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::ItemQuote { expression, holes } => {
                 use crate::core::meta::{
-                    CodeData, ItemCode, MAX_CODE_NODES, MetaValue, code_kind_from_ty,
-                    merge_open_scopes, sem_const_code_node_count, sem_const_open_scopes,
+                    CodeData, ItemCode, MetaValue, code_kind_from_ty, merge_open_scopes,
+                    sem_const_code_node_count, sem_const_open_scopes,
                 };
                 let args = self.eval_value_args(frame_idx, &holes, origin)?;
                 let Some(kind) = code_kind_from_ty(self.db, result_ty) else {
@@ -2486,13 +2489,30 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let Some(body) = self.frames[frame_idx].body.template_owner.body(self.db) else {
                     return Err(CtfeError::InvalidBody { origin }.into());
                 };
-                let Some(mut total_nodes) =
-                    crate::core::meta::quote_syntax_cost(self.db, body, expression)
-                else {
+                super::limits::record_quote_construction();
+                let budgets = super::limits::current_generation_budgets();
+                let Some(mut total_nodes) = crate::core::meta::quote_syntax_cost(
+                    self.db,
+                    body,
+                    expression,
+                    budgets.max_code_nodes,
+                ) else {
                     return Err(CtfeError::InvalidBody { origin }.into());
                 };
-                if total_nodes > MAX_CODE_NODES {
-                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                if total_nodes > budgets.max_code_nodes {
+                    let quote_site =
+                        crate::core::meta::quote_site_for_expr(self.db, body, expression);
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::QuoteConstruction,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            total_nodes,
+                            budgets.max_code_nodes,
+                            origin,
+                        )
+                        .with_quote_site(quote_site),
+                    ))
+                    .into());
                 }
                 let mut open_scopes: Box<[u64]> = Box::new([]);
                 let mut materialized_holes = Vec::with_capacity(args.len());
@@ -2506,10 +2526,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .into());
                     }
                     let hole = arg.materialize(self.db);
-                    total_nodes =
-                        total_nodes.saturating_add(sem_const_code_node_count(self.db, hole));
-                    if total_nodes > MAX_CODE_NODES {
-                        return Err(CtfeError::StepLimitExceeded { origin }.into());
+                    total_nodes = total_nodes.saturating_add(sem_const_code_node_count(
+                        self.db,
+                        hole,
+                        budgets.max_code_nodes,
+                    ));
+                    if total_nodes > budgets.max_code_nodes {
+                        let quote_site =
+                            crate::core::meta::quote_site_for_expr(self.db, body, expression);
+                        return Err(CtfeError::LimitExceeded(Box::new(
+                            super::limits::ExhaustionCause::new(
+                                super::limits::ExhaustionPhase::QuoteConstruction,
+                                super::limits::ExhaustionMetric::ExpandedNodes,
+                                total_nodes,
+                                budgets.max_code_nodes,
+                                origin,
+                            )
+                            .with_quote_site(quote_site),
+                        ))
+                        .into());
                     }
                     let hole_scopes = sem_const_open_scopes(self.db, hole);
                     if !hole_scopes.is_empty() {
@@ -2623,6 +2658,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .checked_add(len)
                     .filter(|steps| *steps <= self.config.step_limit)
                     .ok_or(CtfeError::StepLimitExceeded { origin })?;
+                super::limits::record_ctfe_steps(len);
                 Ok(self.make_aggregate_value(result_ty, vec![value; len]))
             }
             SExpr::EnumMake {
@@ -3330,6 +3366,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         return;
                     }
                     *self.steps += 1;
+                    super::limits::record_ctfe_steps(1);
                     if self.seen.insert(ty) {
                         // An applied parameter can hide an ADT with projected fields.
                         if matches!(ty.data(self.db), TyData::TyApp(..))
@@ -3371,6 +3408,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return true;
                 }
                 *refs.steps += 1;
+                super::limits::record_ctfe_steps(1);
                 if cur_args.len() > adt.params(db).len() {
                     return true;
                 }
@@ -3422,7 +3460,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db: &'db dyn HirAnalysisDb,
             ty: TyId<'db>,
             max_depth: usize,
-        ) -> bool {
+        ) -> Option<usize> {
             struct Nesting<'db> {
                 db: &'db dyn HirAnalysisDb,
                 pending: Vec<(TyId<'db>, usize)>,
@@ -3444,7 +3482,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             let mut deepest = FxHashMap::default();
             while let Some((ty, depth)) = nesting.pending.pop() {
                 if depth > max_depth {
-                    return true;
+                    return Some(depth);
                 }
                 let seen = deepest.entry(ty).or_insert(0);
                 if depth > *seen {
@@ -3453,7 +3491,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     walk_ty(&mut nesting, ty);
                 }
             }
-            false
+            None
         }
 
         enum CollectorAction<'db> {
@@ -3493,10 +3531,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         impl IngotCollector<'_, '_> {
             fn charge_step(&mut self) -> bool {
                 *self.steps += 1;
+                super::limits::record_ctfe_steps(1);
                 if *self.steps > self.step_limit {
-                    self.step_error = Some(CtfeError::StepLimitExceeded {
-                        origin: self.origin,
-                    });
+                    self.step_error = Some(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::ReflectionEvidence,
+                            super::limits::ExhaustionMetric::CtfeSteps,
+                            *self.steps,
+                            self.step_limit,
+                            self.origin,
+                        ),
+                    )));
                     return false;
                 }
                 true
@@ -3513,10 +3558,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         impl<'db> IngotCollector<'db, '_> {
             fn check_nesting(&mut self, ty: TyId<'db>) -> bool {
-                if ty_nesting_exceeds(self.db, ty, MAX_REFLECT_EVIDENCE_DEPTH * 4) {
-                    self.step_error = Some(CtfeError::StepLimitExceeded {
-                        origin: self.origin,
-                    });
+                let allowed = MAX_REFLECT_EVIDENCE_DEPTH * 4;
+                if let Some(used) = ty_nesting_exceeds(self.db, ty, allowed) {
+                    self.step_error = Some(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::ReflectionEvidence,
+                            super::limits::ExhaustionMetric::TypeNesting,
+                            used,
+                            allowed,
+                            self.origin,
+                        ),
+                    )));
                     return false;
                 }
                 true
@@ -3642,9 +3694,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if !path.is_empty() {
                     self.active_adt_reentries += 1;
                     if self.active_adt_reentries >= MAX_REFLECT_EVIDENCE_DEPTH {
-                        self.step_error = Some(CtfeError::StepLimitExceeded {
-                            origin: self.origin,
-                        });
+                        self.step_error = Some(CtfeError::LimitExceeded(Box::new(
+                            super::limits::ExhaustionCause::new(
+                                super::limits::ExhaustionPhase::ReflectionEvidence,
+                                super::limits::ExhaustionMetric::ReflectionDepth,
+                                self.active_adt_reentries,
+                                MAX_REFLECT_EVIDENCE_DEPTH - 1,
+                                self.origin,
+                            ),
+                        )));
                         return;
                     }
                 }
@@ -4355,6 +4413,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let extra_steps = bytes_touched / 64;
         if extra_steps > 0 {
             self.steps = self.steps.saturating_add(extra_steps);
+            super::limits::record_ctfe_steps(extra_steps);
             if self.steps > self.config.step_limit {
                 return Err(CtfeError::StepLimitExceeded { origin }.into());
             }
@@ -4731,7 +4790,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 ))
             }
             AssetIntrinsic::StringLitFrom => {
-                const MAX_CODE_STRING_BYTES: usize = 4 * 1024 * 1024;
+                let budgets = super::limits::current_generation_budgets();
                 let [asset, start, end] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
@@ -4745,13 +4804,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let slice_len = end - start;
                 self.charge_scan_bytes(slice_len, origin)?;
                 let new_total = self.code_string_bytes.saturating_add(slice_len);
-                if new_total > MAX_CODE_STRING_BYTES {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: format!(
-                            "cumulative compile-time string literal size exceeds limit ({MAX_CODE_STRING_BYTES} bytes)"
+                if new_total > budgets.max_code_string_bytes {
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::QuoteConstruction,
+                            super::limits::ExhaustionMetric::StringBytes,
+                            new_total,
+                            budgets.max_code_string_bytes,
+                            origin,
                         ),
-                    }
+                    ))
                     .into());
                 }
                 self.code_string_bytes = new_total;
@@ -4781,8 +4843,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         use crate::core::meta::{
-            CodeData, CodeKind, FieldOwner, IdentHandle, ItemCode, MAX_CODE_NODES, MetaValue,
-            ScopedBindingKind, code_kind_from_ty, merge_open_scopes, remove_open_scope,
+            CodeData, CodeKind, FieldOwner, IdentHandle, ItemCode, MetaValue, ScopedBindingKind,
+            code_kind_from_ty, merge_open_scopes, remove_open_scope,
         };
 
         match kind {
@@ -4916,12 +4978,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if matches!(rhs.data(), CodeData::Empty) {
                     return Ok(CtfeConstValue::meta(result_ty, MetaValue::Code(lhs)));
                 }
+                let budgets = super::limits::current_generation_budgets();
                 let node_count = lhs
                     .node_count()
                     .saturating_add(rhs.node_count())
                     .saturating_add(1);
-                if node_count > MAX_CODE_NODES {
-                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                if node_count > budgets.max_code_nodes {
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::QuoteConstruction,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            node_count,
+                            budgets.max_code_nodes,
+                            origin,
+                        )
+                        .with_quote_site(
+                            crate::core::meta::code_quote_site(self.db, &lhs)
+                                .or_else(|| crate::core::meta::code_quote_site(self.db, &rhs)),
+                        ),
+                    ))
+                    .into());
                 }
                 let open_scopes = merge_open_scopes(&[lhs.open_scopes(), rhs.open_scopes()]);
                 let kind = lhs.kind();
@@ -4947,9 +5023,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
+                let budgets = super::limits::current_generation_budgets();
                 let elem_nodes = expr.node_count().saturating_add(1);
-                if elem_nodes > MAX_CODE_NODES {
-                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                if elem_nodes > budgets.max_code_nodes {
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::QuoteConstruction,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            elem_nodes,
+                            budgets.max_code_nodes,
+                            origin,
+                        )
+                        .with_quote_site(crate::core::meta::code_quote_site(self.db, &expr)),
+                    ))
+                    .into());
                 }
                 let elem_scopes = expr.open_scopes().to_vec().into_boxed_slice();
                 Ok(CtfeConstValue::meta(
@@ -5000,12 +5087,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
+                let budgets = super::limits::current_generation_budgets();
                 let node_count = inits_code
                     .node_count()
                     .saturating_add(1)
                     .saturating_add(arg_cost);
-                if node_count > MAX_CODE_NODES {
-                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                if node_count > budgets.max_code_nodes {
+                    let quote_site = arg
+                        .and_then(|a| crate::core::meta::owner_arg_code(self.db, a).ok())
+                        .and_then(|c| crate::core::meta::code_quote_site(self.db, c))
+                        .or_else(|| crate::core::meta::code_quote_site(self.db, &inits_code));
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::QuoteConstruction,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            node_count,
+                            budgets.max_code_nodes,
+                            origin,
+                        )
+                        .with_quote_site(quote_site),
+                    ))
+                    .into());
                 }
                 let open_scopes = merge_open_scopes(&[inits_code.open_scopes(), arg_scopes]);
                 Ok(CtfeConstValue::meta(
@@ -5055,9 +5157,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
+                let budgets = super::limits::current_generation_budgets();
                 let node_count = inits_code.node_count().saturating_add(1);
-                if node_count > MAX_CODE_NODES {
-                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                if node_count > budgets.max_code_nodes {
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::QuoteConstruction,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            node_count,
+                            budgets.max_code_nodes,
+                            origin,
+                        )
+                        .with_quote_site(crate::core::meta::code_quote_site(self.db, &inits_code)),
+                    ))
+                    .into());
                 }
                 let open_scopes = inits_code.open_scopes().to_vec().into_boxed_slice();
                 Ok(CtfeConstValue::meta(
@@ -5157,14 +5270,39 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let id = *id;
                 let scope_kind = *scope_kind;
+                super::limits::record_scope_closure();
+                let budgets = super::limits::current_generation_budgets();
                 self.check_no_escaped_scope_in_outer_frames(id, origin)?;
                 let node_count = inner.node_count().saturating_add(1);
-                if node_count > MAX_CODE_NODES {
-                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                if node_count > budgets.max_code_nodes {
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::ScopeClosure,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            node_count,
+                            budgets.max_code_nodes,
+                            origin,
+                        )
+                        .with_quote_site(crate::core::meta::code_quote_site(self.db, &inner)),
+                    ))
+                    .into());
                 }
                 if scope_kind == crate::core::meta::ScopedBindingKind::Local {
-                    crate::core::meta::check_code_tree(self.db, &inner, Some(id))
-                        .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+                    crate::core::meta::check_code_tree(
+                        self.db,
+                        &inner,
+                        Some(id),
+                        origin,
+                        super::limits::ExhaustionPhase::ScopeClosure,
+                    )
+                    .map_err(|err| match err {
+                        crate::core::meta::CodeTreeError::Limit(cause) => {
+                            CtfeError::LimitExceeded(cause)
+                        }
+                        crate::core::meta::CodeTreeError::Message(message) => {
+                            CtfeError::InvalidOperation { origin, message }
+                        }
+                    })?;
                 }
                 let open_scopes = remove_open_scope(inner.open_scopes(), id);
                 let kind = inner.kind();
@@ -5331,10 +5469,22 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let id = *id;
                 let scope_kind = *scope_kind;
+                super::limits::record_scope_closure();
+                let budgets = super::limits::current_generation_budgets();
                 self.check_no_escaped_scope_in_outer_frames(id, origin)?;
                 let node_count = inner.node_count().saturating_add(1);
-                if node_count > MAX_CODE_NODES {
-                    return Err(CtfeError::StepLimitExceeded { origin }.into());
+                if node_count > budgets.max_code_nodes {
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::ScopeClosure,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            node_count,
+                            budgets.max_code_nodes,
+                            origin,
+                        )
+                        .with_quote_site(crate::core::meta::code_quote_site(self.db, &inner)),
+                    ))
+                    .into());
                 }
                 let open_scopes = remove_open_scope(inner.open_scopes(), id);
                 let kind = inner.kind();
@@ -5802,8 +5952,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             let code = crate::core::meta::owner_arg_code(self.db, arg)
                 .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
-            if code.node_count() >= crate::core::meta::MAX_CODE_NODES {
-                return Err(CtfeError::StepLimitExceeded { origin }.into());
+            let budgets = super::limits::current_generation_budgets();
+            if code.node_count() >= budgets.max_code_nodes {
+                return Err(CtfeError::LimitExceeded(Box::new(
+                    super::limits::ExhaustionCause::new(
+                        super::limits::ExhaustionPhase::QuoteConstruction,
+                        super::limits::ExhaustionMetric::CodeNodes,
+                        code.node_count().saturating_add(1),
+                        budgets.max_code_nodes,
+                        origin,
+                    )
+                    .with_quote_site(crate::core::meta::code_quote_site(self.db, code)),
+                ))
+                .into());
             }
             (opened, code.node_count(), code.open_scopes())
         } else {
@@ -7596,6 +7757,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn bump(&mut self, origin: SemOrigin<'db>) -> Result<(), CtfeError<'db>> {
         self.steps += 1;
+        super::limits::record_ctfe_steps(1);
         if self.steps > self.config.step_limit {
             return Err(CtfeError::StepLimitExceeded { origin });
         }
@@ -8538,8 +8700,12 @@ const K: Type = discard(0)
              struct Wide {{ {fields} }}
              const K: TypeKind uses (Reflect) = kind_of(Wide)"
         );
-        assert_reflection_budget(&source, 128, true);
-        assert_reflection_budget(&source, 32, false);
+        assert_reflection_budget(&source, 128, None);
+        assert_reflection_budget(
+            &source,
+            32,
+            Some(super::super::limits::ExhaustionMetric::CtfeSteps),
+        );
     }
 
     #[test]
@@ -8557,10 +8723,14 @@ const K: Type = discard(0)
             )
         };
         // One field walk fits. A second one for the prefix Wide<u8> would not.
-        assert_reflection_budget(&source("Wide<u8, bool>"), 128, true);
+        assert_reflection_budget(&source("Wide<u8, bool>"), 128, None);
         // A partial constructor passed as an argument still needs its own walk.
-        assert_reflection_budget(&source("Hold<Wide<u8>>"), 32, false);
-        assert_reflection_budget(&source("Hold<Wide<u8>>"), 128, true);
+        assert_reflection_budget(
+            &source("Hold<Wide<u8>>"),
+            32,
+            Some(super::super::limits::ExhaustionMetric::CtfeSteps),
+        );
+        assert_reflection_budget(&source("Hold<Wide<u8>>"), 128, None);
     }
 
     #[test]
@@ -8576,7 +8746,7 @@ struct D3<T> { pub value: T }
 const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
 "#,
             20,
-            false,
+            Some(super::super::limits::ExhaustionMetric::CtfeSteps),
         );
     }
 
@@ -8589,7 +8759,7 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
              struct R<T> {{ next: R<[T; 1]> }}
              const K: TypeKind uses (Reflect) = kind_of({tree})"
         );
-        assert_reflection_budget(&source, 200, true);
+        assert_reflection_budget(&source, 200, None);
         assert!(REFLECTION_VISITS.get() <= 6 * 20);
     }
 
@@ -8602,14 +8772,22 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
              struct R<T> {{ next: {tree} }}
              const K: TypeKind uses (Reflect) = kind_of(R<u8>)"
         );
-        assert_reflection_budget(&source, 100, false);
+        assert_reflection_budget(
+            &source,
+            100,
+            Some(super::super::limits::ExhaustionMetric::CtfeSteps),
+        );
     }
 
     fn tuple_tree(leaf: &str, depth: usize) -> String {
         (0..depth).fold(leaf.to_owned(), |sub, _| format!("Pair<{sub}>"))
     }
 
-    fn assert_reflection_budget(source: &str, step_limit: usize, should_finish: bool) {
+    fn assert_reflection_budget(
+        source: &str,
+        step_limit: usize,
+        expected_metric: Option<super::super::limits::ExhaustionMetric>,
+    ) {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone("budget.fe".into(), source);
         let (module, _) = db.top_mod(file);
@@ -8636,14 +8814,17 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
             REFLECTION_VISITS.get() > 0,
             "budget exhausted before reflection"
         );
-        if should_finish {
+        let Some(metric) = expected_metric else {
             assert!(matches!(outcome, EvalOutcome::Ready(_)), "{outcome:?}");
             return;
-        }
-        assert_step_limit(outcome);
+        };
+        assert_reflection_limit(outcome, metric);
     }
 
-    fn assert_step_limit(outcome: EvalOutcome<'_, impl std::fmt::Debug>) {
+    fn assert_reflection_limit(
+        outcome: EvalOutcome<'_, impl std::fmt::Debug>,
+        expected_metric: super::super::limits::ExhaustionMetric,
+    ) {
         let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
             panic!("expected CTFE failure, got {outcome:?}");
         };
@@ -8651,8 +8832,14 @@ const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
             error = *source;
         }
         assert!(
-            matches!(error, CtfeError::StepLimitExceeded { .. }),
-            "{error:?}"
+            matches!(
+                error,
+                CtfeError::LimitExceeded(ref cause)
+                    if cause.phase == super::super::limits::ExhaustionPhase::ReflectionEvidence
+                        && cause.metric == expected_metric
+                        && cause.used > cause.allowed
+            ),
+            "expected {expected_metric:?}, got {error:?}"
         );
     }
 
@@ -8689,7 +8876,7 @@ struct R<F: * -> *, T> {
 const K: TypeKind uses (Reflect) = kind_of(R<Phantom, u8>)
 "#,
             200,
-            true,
+            None,
         );
     }
 
@@ -8707,7 +8894,7 @@ struct R<F: * -> *, T> {
 const K: TypeKind uses (Reflect) = kind_of(R<Relay<Phantom>, u8>)
 "#,
             200,
-            true,
+            None,
         );
     }
 
@@ -8769,7 +8956,7 @@ struct R<T: Trait> {
 const K: TypeKind uses (Reflect) = kind_of(R<A>)
 "#,
             1_000_000,
-            false,
+            Some(super::super::limits::ExhaustionMetric::ReflectionDepth),
         );
     }
 
@@ -8780,7 +8967,10 @@ struct Container<T> { pub inner: T }
 struct Wrapper<T: Trait> { pub value: T::Output }
 impl<T> Trait for Container<T> { type Output = Wrapper<Container<Container<T>>> }
 "#;
-        assert_projection_growth_limited(source);
+        assert_projection_growth_limited(
+            source,
+            super::super::limits::ExhaustionMetric::ReflectionDepth,
+        );
     }
 
     #[test]
@@ -8799,12 +8989,18 @@ impl<T> Trait for Container<T> { type Output = A0<Container<Container<T>>> }
         }
         source.push_str("struct A15<T: Trait> { next: Wrapper<T> }\n");
         REFLECTION_VISITS.set(0);
-        assert_projection_growth_limited(&source);
+        assert_projection_growth_limited(
+            &source,
+            super::super::limits::ExhaustionMetric::ReflectionDepth,
+        );
         // A per-definition limit would allow thousands of expansions.
         assert!(REFLECTION_VISITS.get() < 2000);
     }
 
-    fn assert_projection_growth_limited(source: &str) {
+    fn assert_projection_growth_limited(
+        source: &str,
+        expected_metric: super::super::limits::ExhaustionMetric,
+    ) {
         use crate::analysis::ty::adt_def::AdtRef;
 
         let mut db = HirAnalysisTestDb::default();
@@ -8825,15 +9021,20 @@ impl<T> Trait for Container<T> { type Output = A0<Container<Container<T>>> }
                 ..CtfeConfig::default()
             },
         );
-        let result = machine.record_reflected_ty(ty, SemOrigin::Synthetic);
+        let (result, metrics) = super::super::limits::with_generation_metrics(|| {
+            machine.record_reflected_ty(ty, SemOrigin::Synthetic)
+        });
+        assert!(metrics.ctfe_steps > 0, "expected charged reflection steps");
         assert!(
             matches!(
                 result,
                 Err(EvalStop::Failed(EvalFailure::Ctfe(
-                    CtfeError::StepLimitExceeded { .. }
-                )))
+                    CtfeError::LimitExceeded(ref cause)
+                ))) if cause.phase == super::super::limits::ExhaustionPhase::ReflectionEvidence
+                    && cause.metric == expected_metric
+                    && cause.used > cause.allowed
             ),
-            "{result:?}"
+            "expected {expected_metric:?}, got {result:?}"
         );
     }
 

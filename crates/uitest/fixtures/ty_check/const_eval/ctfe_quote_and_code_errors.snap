@@ -3,11 +3,11 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_quote_and_code_errors.fe
 ---
-error[3-0026]: const evaluation exceeded the step limit
+error[3-0052]: invalid operation in const context
     ┌─ ctfe_quote_and_code_errors.fe:190:13
     │
 190 │         c = quote { (${c}, ${c}) }
-    │             ^^^^^^^^^^^^^^^^^^^^^^ const evaluation takes too many steps
+    │             ^^^^^^^^^^^^^^^^^^^^^^ quotation expansion limit exceeded (phase: quote construction, metric: expanded nodes, used 90080, allowed 65536)
 
 error[3-0073]: invalid operation in const context
     ┌─ ctfe_quote_and_code_errors.fe:54:13

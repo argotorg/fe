@@ -27,5 +27,6 @@ petgraph.workspace = true
 glob.workspace = true
 
 [dev-dependencies]
+hir = { workspace = true, features = ["testutils"] }
 tempfile = "3.13"
 test-utils.workspace = true

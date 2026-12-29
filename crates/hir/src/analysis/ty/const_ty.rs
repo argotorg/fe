@@ -2593,6 +2593,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         CtfeError::RecursionLimitExceeded { .. } => {
             InvalidCause::ConstEvalRecursionLimitExceeded { body, expr: expr() }
         }
+        CtfeError::LimitExceeded(cause) => InvalidCause::ConstEvalInvalidOperation {
+            body,
+            expr: expr(),
+            message: cause.format_message(),
+        },
         CtfeError::RecursiveConst { .. } => {
             InvalidCause::ConstEvalRecursiveConst { body, expr: expr() }
         }
@@ -2704,6 +2709,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::StepLimitExceeded { origin }
         | CtfeError::RecursionLimitExceeded { origin }
         | CtfeError::RecursiveConst { origin } => (owner, err, *origin),
+        CtfeError::LimitExceeded(cause) => (owner, err, cause.origin),
     }
 }
 

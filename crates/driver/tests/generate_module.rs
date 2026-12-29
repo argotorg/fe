@@ -5605,7 +5605,6 @@ impl Mark for Subject with (Prov)
         "expected ambiguity diagnostic:\n{formatted}"
     );
 }
-
 #[test]
 fn projected_derive_provider_normalizes_and_runs() {
     let source = r#"
@@ -5653,4 +5652,173 @@ static_assert(Subject<HolderA>::tag() == 7)
 static_assert(Subject<HolderB>::tag() == 11)
 "#;
     check_reflection_request(source, None);
+}
+
+#[test]
+fn typed_code_depth_exhaustion_labels_innermost_producing_quotation() {
+    let source = r#"
+use core::meta::{Code, Expr, Generate, Item}
+
+pub struct Deep {}
+impl Generate for Deep {
+    fn generate() -> Code<Item> {
+        let e0: Code<Expr> = quote { 1 }
+        let e1: Code<Expr> = quote { ${e0} + 1 }
+        let e2: Code<Expr> = quote { ${e1} + 1 }
+        let e3: Code<Expr> = quote { ${e2} + 1 }
+        quote { pub const X: usize = ${e3} }
+    }
+}
+pub mod generated with (Deep)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///typed_code_depth.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let (generation, metrics) = hir::analysis::semantic::ctfe::with_generation_metrics(|| {
+        hir::analysis::semantic::ctfe::with_generation_budgets(
+            hir::analysis::semantic::ctfe::GenerationBudgets {
+                max_code_depth: 2,
+                ..hir::analysis::semantic::ctfe::GenerationBudgets::default()
+            },
+            || file_gen_diags(&db, file),
+        )
+    });
+    let formatted = db.format_complete_diagnostics(&generation);
+    assert!(metrics.quote_constructions >= 4 && metrics.code_checks >= 1);
+    let diag = generation
+        .iter()
+        .find(|d| d.message.contains("metric: code depth, used 3, allowed 2"))
+        .unwrap_or_else(|| panic!("expected typed CodeDepth diagnostic:\n{formatted}"));
+    assert!(
+        diag.message.contains("phase: code check")
+            && diag.message.contains("quotation expansion limit exceeded"),
+        "{formatted}"
+    );
+    assert!(!diag.message.contains("step limit"), "{formatted}");
+    let secondary = diag
+        .sub_diagnostics
+        .iter()
+        .find(|sub| {
+            sub.style == common::diagnostics::LabelStyle::Secondary
+                && sub.message.contains("innermost producing quotation")
+        })
+        .and_then(|sub| sub.span.as_ref())
+        .unwrap_or_else(|| panic!("expected secondary quote_site label:\n{formatted}"));
+    let expected_quote = "quote { ${e0} + 1 }";
+    let start = source.find(expected_quote).expect("e1 quote in source");
+    assert_eq!(secondary.file, file, "{formatted}");
+    assert_eq!(
+        std::ops::Range::<usize>::from(secondary.range),
+        start..start + expected_quote.len(),
+        "secondary label must point at e1 (depth 3), not e2:\n{formatted}"
+    );
+}
+
+#[test]
+fn typed_root_code_nodes_exhaustion_labels_root_quotation() {
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+
+pub struct Big {}
+impl Generate for Big {
+    fn generate() -> Code<Item> {
+        quote { pub const X: usize = 1 }
+    }
+}
+pub mod generated with (Big)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///typed_root_nodes.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let generation = hir::analysis::semantic::ctfe::with_generation_budgets(
+        hir::analysis::semantic::ctfe::GenerationBudgets {
+            max_code_nodes: 1,
+            ..hir::analysis::semantic::ctfe::GenerationBudgets::default()
+        },
+        || file_gen_diags(&db, file),
+    );
+    let formatted = db.format_complete_diagnostics(&generation);
+    let diag = generation
+        .iter()
+        .find(|d| d.message.contains("metric: code nodes") && d.message.contains("allowed 1"))
+        .unwrap_or_else(|| panic!("expected typed CodeNodes diagnostic:\n{formatted}"));
+    let secondary = diag
+        .sub_diagnostics
+        .iter()
+        .find(|sub| {
+            sub.style == common::diagnostics::LabelStyle::Secondary
+                && sub.message.contains("innermost producing quotation")
+        })
+        .and_then(|sub| sub.span.as_ref())
+        .unwrap_or_else(|| panic!("expected secondary quote_site label:\n{formatted}"));
+    let expected_quote = "quote { pub const X: usize = 1 }";
+    let start = source.find(expected_quote).expect("root quote in source");
+    assert_eq!(secondary.file, file, "{formatted}");
+    assert_eq!(
+        std::ops::Range::<usize>::from(secondary.range),
+        start..start + expected_quote.len(),
+        "secondary label must point at root quote:\n{formatted}"
+    );
+}
+
+#[test]
+fn typed_quoted_owner_code_nodes_exhaustion_labels_owner_quote() {
+    let source = r#"
+use core::meta::{Code, Generate, Item, Ty, construct_applied, ident_of, init}
+use core::reflect::{self, Reflect}
+
+pub struct Box<T = u8> { pub x: T }
+pub struct BigOwner {}
+impl Generate for BigOwner {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let head = reflect::app_head(Box<u16>)
+        let t = ident_of("T")
+        let owner_ty: Code<Ty> = quote type { ${t} }
+        let body = construct_applied(head, owner_ty, init(quote { 1 }))
+        quote { pub fn f<T>() -> Box<T> { ${body} } }
+    }
+}
+pub mod generated with (BigOwner)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///typed_quoted_owner_nodes.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let generation = hir::analysis::semantic::ctfe::with_generation_budgets(
+        hir::analysis::semantic::ctfe::GenerationBudgets {
+            max_code_nodes: 25,
+            ..hir::analysis::semantic::ctfe::GenerationBudgets::default()
+        },
+        || file_gen_diags(&db, file),
+    );
+    let formatted = db.format_complete_diagnostics(&generation);
+    let diag = generation
+        .iter()
+        .find(|d| d.message.contains("metric: code nodes") && d.message.contains("allowed 25"))
+        .unwrap_or_else(|| panic!("expected typed CodeNodes diagnostic:\n{formatted}"));
+    let secondary = diag
+        .sub_diagnostics
+        .iter()
+        .find(|sub| {
+            sub.style == common::diagnostics::LabelStyle::Secondary
+                && sub.message.contains("innermost producing quotation")
+        })
+        .and_then(|sub| sub.span.as_ref())
+        .unwrap_or_else(|| panic!("expected secondary quote_site label:\n{formatted}"));
+    let expected_quote = "quote type { ${t} }";
+    let start = source.find(expected_quote).expect("owner quote in source");
+    assert_eq!(secondary.file, file, "{formatted}");
+    assert_eq!(
+        std::ops::Range::<usize>::from(secondary.range),
+        start..start + expected_quote.len(),
+        "secondary label must point at owner quote:\n{formatted}"
+    );
 }

@@ -807,6 +807,7 @@ impl<'db> FileLowerCtxt<'db> {
     }
 
     pub(super) fn lower_frozen_ty_code(&mut self, code: &FrozenCode) -> TypeSource<'db> {
+        crate::analysis::semantic::ctfe::record_frozen_lowering();
         let db = self.db();
         match code {
             FrozenCode::Template {
@@ -991,6 +992,7 @@ impl<'db> FileLowerCtxt<'db> {
         functions: &mut FxHashMap<IdentId<'db>, Option<PendingInterface<'db>>>,
         phase: DerivePhase,
     ) {
+        crate::analysis::semantic::ctfe::record_frozen_lowering();
         self.visit_items(code, &mut |ctxt, child| {
             let mut ty = None;
             let mut constant = None;
@@ -1234,6 +1236,7 @@ impl<'db> BodyCtxt<'_, 'db> {
     }
 
     pub(super) fn lower_frozen_expr_code(&mut self, code: &FrozenCode) -> ExprId {
+        crate::analysis::semantic::ctfe::record_frozen_lowering();
         let db = self.f_ctxt.db();
         let origin = self.gen_origin();
         match code {
@@ -1595,6 +1598,7 @@ impl<'db> BodyCtxt<'_, 'db> {
     }
 
     pub(super) fn lower_frozen_pat_code(&mut self, code: &FrozenCode) -> PatId {
+        crate::analysis::semantic::ctfe::record_frozen_lowering();
         let db = self.f_ctxt.db();
         let origin = self.gen_pat_origin();
         match code {
@@ -2075,6 +2079,7 @@ impl<'db> FileLowerCtxt<'db> {
     /// (structs, enums, functions, consts, type aliases, traits, impls, uses,
     /// submodules, and `extern { ... }` blocks) inside a generated `mod name with (Provider)`.
     pub(super) fn lower_frozen_module_items(&mut self, code: &FrozenCode) {
+        crate::analysis::semantic::ctfe::record_frozen_lowering();
         self.visit_items(code, &mut |ctxt, child| {
             if let Some(item) = ast::Item::cast(child) {
                 crate::hir_def::ItemKind::lower_ast(ctxt, item);

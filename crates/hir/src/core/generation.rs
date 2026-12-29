@@ -240,6 +240,17 @@ fn hook_issue<'db>(key: &RequestKey, error: HookEvalError<'db>) -> GenerationDia
             secondary_labels,
         }
         .into(),
+        HookEvalError::Exhaustion(cause) => {
+            let cause = cause.with_parent_request(key.clone());
+            FrozenGenerationDiag {
+                message: cause.format_message(),
+                file: key.file.clone(),
+                range: key.range,
+                is_pending_dependency: false,
+                secondary_labels: cause.secondary_labels(),
+            }
+            .into()
+        }
         HookEvalError::PendingDependency(message) => FrozenGenerationDiag {
             is_pending_dependency: true,
             ..plain_diag(key, message)
@@ -301,6 +312,7 @@ fn eval_module_at<'db>(
     let Some((key, mod_)) = resolve_module_slot(db, slot, stage) else {
         return Err(stale_slot_diag(db, slot).into());
     };
+    crate::analysis::semantic::ctfe::maybe_trace_request(&key, "module");
     let provider = resolve_module_provider(db, mod_).map_err(|error| hook_issue(&key, error))?;
     let eval = provider
         .eval_generate(db)
@@ -332,6 +344,7 @@ fn eval_derive_at<'db>(
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, stage) else {
         return Err(stale_slot_diag(db, slot).into());
     };
+    crate::analysis::semantic::ctfe::maybe_trace_request(&key, "derive_interface");
     let provider =
         resolve_derive_provider(db, impl_trait).map_err(|error| hook_issue(&key, error))?;
     let req_res = provider.eval_hook(db, "requires", CodeKind::Where);
@@ -374,6 +387,7 @@ fn eval_derive_body_at<'db>(
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, stage) else {
         return Err(stale_slot_diag(db, slot).into());
     };
+    crate::analysis::semantic::ctfe::maybe_trace_request(&key, "derive_body");
     let provider =
         resolve_derive_provider(db, impl_trait).map_err(|error| hook_issue(&key, error))?;
     provider
