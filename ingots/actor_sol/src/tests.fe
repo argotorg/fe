@@ -156,6 +156,45 @@ fn counter_calldata() {
     assert!(counter.count == 15)
 }
 
+// A receiver can answer an unrecognized selector without hiding a bad
+// argument to a method it does implement.
+fn dispatch_or_fallback<S: ByteSeq + Copy>(_ counter: mut Counter, _ input: S) -> Result<
+    DispatchError,
+    [u8; 32],
+> {
+    dispatch(mut counter, input).or_else(fallback)
+}
+
+fn fallback(_ error: own DispatchError) -> Result<DispatchError, [u8; 32]> {
+    match error {
+        DispatchError::Unknown => {
+            var reply: [u8; 32] = [0; 32]
+            reply[31] = 99
+            Result::Ok(reply)
+        },
+        other => Result::Err(other),
+    }
+}
+
+#[test]
+fn fallback_distinguishes_unknown_from_malformed() {
+    var counter = Counter { count: 10 }
+    assert_word(
+        dispatch_or_fallback<[u8; 3]>(mut counter, [0xcb, 0xe3, 0xa0]),
+        99,
+    )
+    assert_word(dispatch_or_fallback<[u8; 4]>(mut counter, [0; 4]), 99)
+    assert_word(
+        dispatch_or_fallback<[u8; 4]>(mut counter, [0x6d, 0x4c, 0xe6, 0x3c]),
+        10,
+    )
+    match dispatch_or_fallback<[u8; 4]>(mut counter, [0xcb, 0xe3, 0xa0, 0x72]) {
+        Result::Err(DispatchError::Malformed(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 10)
+}
+
 #[test]
 fn dynamic_argument_offset() {
     var counter = Counter { count: 2 }
