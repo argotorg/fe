@@ -1,6 +1,7 @@
 use actor::{
     Both,
     Direct,
+    Handles,
     Left,
     Member,
     ProtocolItems,
@@ -145,6 +146,13 @@ fn first(_ answer: own Answer) -> Expect {
 
 fn second(_ answer: own Answer) -> Expect {
     Expect { first: false, answer }
+}
+
+#[test]
+fn closing_one_document_keeps_the_other_open() {
+    var docs = Both { left: new_doc(), right: new_doc() }
+    let _ = docs.handle(Left { message: Close {} })
+    assert!(!docs.left.open && docs.right.open)
 }
 
 #[test]

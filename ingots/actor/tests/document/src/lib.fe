@@ -113,4 +113,7 @@ pub enum Commands {
     Second(Second),
 }
 
+// ProtocolItems generates membership::Proto and a route for each request.
+// For example, injecting a Left<Close> named msg constructs
+// Commands::First(First::Close(msg)). Serving that command runs the handler.
 pub mod membership with (ProtocolItems<Commands>)
