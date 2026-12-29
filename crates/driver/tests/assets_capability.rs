@@ -989,3 +989,54 @@ fn removed_asset_declarations_release_inputs() {
     assert!(db.workspace().get_asset(&db, &url).is_none());
     assert!(db.workspace().get_asset_path(&db, file).is_none());
 }
+
+#[test]
+fn string_lit_from_reports_typed_string_bytes_exhaustion_under_injected_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("data.txt"), "hello").unwrap();
+    std::fs::write(
+        dir.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\nassets = [\"data.txt\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.fe"),
+        r#"
+use core::asset::{Assets, len, open, string_lit_from}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+pub struct G {}
+impl Generate for G {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        let a = open("data.txt")
+        let lit = string_lit_from(a, 0, len(a))
+        quote { pub const TEXT: [u8; 5] = ${lit} }
+    }
+}
+pub mod generated with (G)
+"#,
+    )
+    .unwrap();
+    let mut db = DriverDataBase::default();
+    let root = Url::from_directory_path(dir).unwrap();
+    assert!(!fe_driver::init_ingot(&mut db, &root));
+    let ingot = db.workspace().containing_ingot(&db, root).unwrap();
+    let diags = hir::analysis::semantic::ctfe::with_generation_budgets(
+        hir::analysis::semantic::ctfe::GenerationBudgets {
+            max_code_string_bytes: 4,
+            ..hir::analysis::semantic::ctfe::GenerationBudgets::default()
+        },
+        || db.run_on_ingot(ingot),
+    );
+    let formatted = diags.format_diags(&db);
+    assert!(
+        formatted.contains("string literal byte limit exceeded")
+            && formatted.contains("phase: quote construction")
+            && formatted.contains("metric: string bytes, used 5, allowed 4"),
+        "expected typed StringBytes diagnostic:\n{formatted}"
+    );
+    assert!(!formatted.contains("step limit"), "{formatted}");
+}

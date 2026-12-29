@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Maximum logical node budget for a single `Code<K>` fragment tree.
-pub const MAX_CODE_NODES: usize = 65_536;
+pub use crate::analysis::semantic::ctfe::DEFAULT_MAX_CODE_NODES as MAX_CODE_NODES;
 
 /// Syntactic category `K` of a `core::meta::Code<K>` fragment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -830,13 +830,17 @@ pub fn remove_open_scope(scopes: &[u64], id: u64) -> Box<[u64]> {
 }
 
 /// Computes the logical `Code<K>` node count contributed by a `SemConstId`,
-/// stopping early once `total > MAX_CODE_NODES`.
-pub fn sem_const_code_node_count<'db>(db: &'db dyn HirAnalysisDb, val: SemConstId<'db>) -> usize {
+/// stopping early once `total > max_nodes`.
+pub fn sem_const_code_node_count<'db>(
+    db: &'db dyn HirAnalysisDb,
+    val: SemConstId<'db>,
+    max_nodes: usize,
+) -> usize {
     let mut total = 0usize;
     let mut stack = vec![val];
     while let Some(cur) = stack.pop() {
         total += 1;
-        if total > MAX_CODE_NODES {
+        if total > max_nodes {
             return total;
         }
         match cur.value(db) {
@@ -845,7 +849,7 @@ pub fn sem_const_code_node_count<'db>(db: &'db dyn HirAnalysisDb, val: SemConstI
                 ..
             } => {
                 total = total.saturating_add(code.node_count());
-                if total > MAX_CODE_NODES {
+                if total > max_nodes {
                     return total;
                 }
             }
@@ -1338,38 +1342,149 @@ pub fn quote_syntax_kinds(quote: &ast::QuoteExpr) -> &'static [CodeKind] {
     &[CodeKind::Expr]
 }
 
-// Append spines are flattened iteratively. Every other nested code edge
-// consumes stack during freezing, cloning and reopening.
-const MAX_CODE_DEPTH: usize = 32;
+pub(crate) fn quote_site_for_expr<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expr: ExprId,
+) -> Option<(url::Url, parser::TextRange)> {
+    let origin = body.source_map(db).expr_map.node_to_source.get(expr)?;
+    let crate::span::HirOrigin::Raw(ptr) = origin else {
+        return None;
+    };
+    let file = body.top_mod(db).file(db).url(db)?;
+    Some((file, ptr.syntax_node_ptr().text_range()))
+}
+
+pub(crate) enum CodeTreeError<'db> {
+    Limit(Box<crate::analysis::semantic::ctfe::ExhaustionCause<'db>>),
+    Message(String),
+}
+
+pub(crate) fn code_quote_site<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: &ItemCode<'db>,
+) -> Option<(url::Url, parser::TextRange)> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.data() {
+            CodeData::Quote { body, expr, .. } => {
+                if let Some(site) = quote_site_for_expr(db, *body, *expr) {
+                    return Some(site);
+                }
+            }
+            CodeData::Append(left, right) => {
+                stack.push(right);
+                stack.push(left);
+            }
+            CodeData::ClosedScope { inner, .. } | CodeData::InitElem(inner) => {
+                stack.push(inner);
+            }
+            CodeData::Construct { inits, .. } | CodeData::ConstructVariant { inits, .. } => {
+                stack.extend(inits.iter().rev());
+            }
+            CodeData::Empty
+            | CodeData::StringLiteral(_)
+            | CodeData::ScopedBinding { .. }
+            | CodeData::PatScope { .. }
+            | CodeData::PatScopeField { .. } => {}
+        }
+    }
+    None
+}
 
 pub(crate) fn check_code_tree<'db>(
     db: &'db dyn HirAnalysisDb,
     root: &ItemCode<'db>,
     closing_local: Option<u64>,
-) -> Result<(), String> {
+    origin: crate::analysis::semantic::SemOrigin<'db>,
+    phase: crate::analysis::semantic::ctfe::ExhaustionPhase,
+) -> Result<(), CodeTreeError<'db>> {
+    use crate::analysis::semantic::ctfe::{
+        ExhaustionCause, ExhaustionMetric, current_generation_budgets, record_code_check,
+    };
+
+    type QuoteOrigin<'db> = (Body<'db>, ExprId);
+    type CodeCheckFrame<'a, 'db> = (&'a ItemCode<'db>, usize, Option<QuoteOrigin<'db>>);
+
+    let budgets = current_generation_budgets();
     let mut declarations = 0usize;
-    let mut stack = vec![(root, 0usize)];
-    let mut remaining = MAX_CODE_NODES;
-    while let Some((node, depth)) = stack.pop() {
-        if remaining == 0 || node.node_count() > MAX_CODE_NODES || depth > MAX_CODE_DEPTH {
-            return Err("quotation expansion limit exceeded".into());
+    let mut visited = 0usize;
+    let mut max_depth_seen = 0usize;
+    let mut stack: Vec<CodeCheckFrame<'_, 'db>> = vec![(root, 0usize, None)];
+    let mut remaining = budgets.max_code_nodes;
+    while let Some((node, depth, inherited_quote)) = stack.pop() {
+        max_depth_seen = max_depth_seen.max(depth);
+        let current_quote = match node.data() {
+            CodeData::Quote { body, expr, .. } => Some((*body, *expr)),
+            _ => inherited_quote,
+        };
+        let resolve_quote_site = || {
+            current_quote
+                .and_then(|(body, expr)| quote_site_for_expr(db, body, expr))
+                .or_else(|| {
+                    inherited_quote.and_then(|(body, expr)| quote_site_for_expr(db, body, expr))
+                })
+        };
+        if node.node_count() > budgets.max_code_nodes {
+            record_code_check(visited, max_depth_seen);
+            return Err(CodeTreeError::Limit(Box::new(
+                ExhaustionCause::new(
+                    phase,
+                    ExhaustionMetric::CodeNodes,
+                    node.node_count(),
+                    budgets.max_code_nodes,
+                    origin,
+                )
+                .with_quote_site(resolve_quote_site()),
+            )));
+        }
+        if depth > budgets.max_code_depth {
+            record_code_check(visited, max_depth_seen);
+            return Err(CodeTreeError::Limit(Box::new(
+                ExhaustionCause::new(
+                    phase,
+                    ExhaustionMetric::CodeDepth,
+                    depth,
+                    budgets.max_code_depth,
+                    origin,
+                )
+                .with_quote_site(resolve_quote_site()),
+            )));
+        }
+        if remaining == 0 {
+            record_code_check(visited, max_depth_seen);
+            return Err(CodeTreeError::Limit(Box::new(
+                ExhaustionCause::new(
+                    phase,
+                    ExhaustionMetric::ExpandedNodes,
+                    visited.saturating_add(1),
+                    budgets.max_code_nodes,
+                    origin,
+                )
+                .with_quote_site(resolve_quote_site()),
+            )));
         }
         remaining -= 1;
+        visited += 1;
         if let CodeData::Construct { arg: Some(arg), .. }
         | CodeData::PatScope { arg: Some(arg), .. } = node.data()
         {
-            stack.push((owner_arg_code(db, *arg)?, depth + 1));
+            stack.push((
+                owner_arg_code(db, *arg).map_err(CodeTreeError::Message)?,
+                depth + 1,
+                current_quote,
+            ));
         }
         match node.data() {
             CodeData::Append(left, right) => {
-                stack.push((right, depth));
-                stack.push((left, depth));
+                stack.push((right, depth, current_quote));
+                stack.push((left, depth, current_quote));
             }
             CodeData::ClosedScope { inner, .. } | CodeData::InitElem(inner) => {
-                stack.push((inner, depth + 1))
+                stack.push((inner, depth + 1, current_quote))
             }
             CodeData::Construct { inits, .. } | CodeData::ConstructVariant { inits, .. } => {
-                stack.extend(inits.iter().map(|child| (child, depth + 1)));
+                stack.extend(inits.iter().map(|child| (child, depth + 1, current_quote)));
             }
             CodeData::Quote { holes, .. } => {
                 for hole in holes {
@@ -1378,7 +1493,7 @@ pub(crate) fn check_code_tree<'db>(
                         ..
                     } = hole.value(db)
                     {
-                        stack.push((child, depth + 1));
+                        stack.push((child, depth + 1, current_quote));
                     }
                 }
             }
@@ -1394,8 +1509,11 @@ pub(crate) fn check_code_tree<'db>(
             | CodeData::PatScopeField { .. } => {}
         }
     }
+    record_code_check(visited, max_depth_seen);
     if closing_local.is_some() && declarations != 1 {
-        return Err("a scoped local pattern must be declared exactly once".into());
+        return Err(CodeTreeError::Message(
+            "a scoped local pattern must be declared exactly once".into(),
+        ));
     }
     Ok(())
 }
@@ -1404,15 +1522,51 @@ pub(crate) fn quote_syntax_cost<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expr: ExprId,
+    max_nodes: usize,
 ) -> Option<usize> {
     let (_, quote, _, _) = find_quote_ast_node(db, body, expr)?;
     Some(
         quote
             .syntax()
             .descendants_with_tokens()
-            .take(MAX_CODE_NODES + 1)
+            .take(max_nodes.saturating_add(1))
             .count(),
     )
+}
+
+pub(crate) enum FreezeError<'db> {
+    Limit(Box<crate::analysis::semantic::ctfe::ExhaustionCause<'db>>),
+    Message(String),
+}
+
+impl From<String> for FreezeError<'_> {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for FreezeError<'_> {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_string())
+    }
+}
+
+impl<'db> From<CodeTreeError<'db>> for FreezeError<'db> {
+    fn from(err: CodeTreeError<'db>) -> Self {
+        match err {
+            CodeTreeError::Limit(cause) => Self::Limit(cause),
+            CodeTreeError::Message(message) => Self::Message(message),
+        }
+    }
+}
+
+impl FreezeError<'_> {
+    fn into_message(self) -> String {
+        match self {
+            Self::Limit(cause) => cause.format_message(),
+            Self::Message(message) => message,
+        }
+    }
 }
 
 /// Freezes a closed compile-time [`ItemCode`] tree into a stage-independent
@@ -1426,34 +1580,68 @@ pub fn freeze_item_code<'db>(
     code: &ItemCode<'db>,
     header_params: &[TyId<'db>],
 ) -> Result<common::generation::FrozenCode, String> {
-    check_code_tree(db, code, None)?;
+    freeze_item_code_with_cause(
+        db,
+        code,
+        header_params,
+        crate::analysis::semantic::SemOrigin::Synthetic,
+    )
+    .map_err(FreezeError::into_message)
+}
+
+pub(crate) fn freeze_item_code_with_cause<'db>(
+    db: &'db dyn HirAnalysisDb,
+    code: &ItemCode<'db>,
+    header_params: &[TyId<'db>],
+    origin: crate::analysis::semantic::SemOrigin<'db>,
+) -> Result<common::generation::FrozenCode, FreezeError<'db>> {
+    use crate::analysis::semantic::ctfe::{ExhaustionPhase, current_generation_budgets};
+    check_code_tree(db, code, None, origin, ExhaustionPhase::CodeCheck)?;
     if code.has_unclosed_scopes() {
-        return Err("cannot freeze `Code<K>` containing unclosed scoped bindings".into());
+        return Err(FreezeError::Message(
+            "cannot freeze `Code<K>` containing unclosed scoped bindings".into(),
+        ));
     }
+    let budgets = current_generation_budgets();
     let mut state = FreezeState {
         active_scopes: Vec::new(),
-        remaining_types: MAX_CODE_NODES,
+        remaining_types: budgets.max_code_nodes,
+        max_types: budgets.max_code_nodes,
+        origin,
+        quote_site: None,
     };
     freeze_item_code_inner(db, code, header_params, &mut state)
 }
 
-struct FreezeState {
+struct FreezeState<'db> {
     active_scopes: Vec<(u64, ScopedBindingKind)>,
     // All templates and append leaves materialize into one frozen fragment.
     remaining_types: usize,
+    max_types: usize,
+    origin: crate::analysis::semantic::SemOrigin<'db>,
+    quote_site: Option<(url::Url, parser::TextRange)>,
 }
 
-impl FreezeState {
-    fn charge_field<'db>(
+impl<'db> FreezeState<'db> {
+    fn charge_field(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         field: &FieldHandle<'db>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FreezeError<'db>> {
         let ty = match &field.owner {
             FieldOwner::Struct(ty) | FieldOwner::Tuple(ty) => *ty,
             FieldOwner::Variant(variant) => variant.enum_ty,
         };
-        charge_type_tree(db, ty, &mut self.remaining_types)
+        charge_type_tree(
+            db,
+            ty,
+            &mut self.remaining_types,
+            self.max_types,
+            crate::analysis::semantic::ctfe::ExhaustionPhase::CodeFreeze,
+            self.origin,
+            self.quote_site.clone(),
+        )
+        .map_err(FreezeError::Limit)
     }
 }
 
@@ -1475,8 +1663,8 @@ fn freeze_owner<'db>(
     ty: TyId<'db>,
     arg: Option<SemConstId<'db>>,
     header_params: &[TyId<'db>],
-    state: &mut FreezeState,
-) -> Result<common::generation::FrozenTy, String> {
+    state: &mut FreezeState<'db>,
+) -> Result<common::generation::FrozenTy, FreezeError<'db>> {
     use common::generation::{FrozenConstructor, FrozenDeclKind, FrozenGenericArg, FrozenTy};
     let head = build_frozen_ty(db, ty, header_params)?;
     let Some(arg) = arg else { return Ok(head) };
@@ -1485,7 +1673,7 @@ fn freeze_owner<'db>(
         mut args,
     } = head
     else {
-        return Err("expected a unary struct constructor".into());
+        return Err("expected a unary struct constructor".to_string().into());
     };
     let code = freeze_item_code_inner(db, owner_arg_code(db, arg)?, header_params, state)?;
     args.push(FrozenGenericArg::QuotedType(Box::new(code)));
@@ -1500,8 +1688,8 @@ fn freeze_item_code_inner<'db>(
     db: &'db dyn HirAnalysisDb,
     code: &ItemCode<'db>,
     header_params: &[TyId<'db>],
-    state: &mut FreezeState,
-) -> Result<common::generation::FrozenCode, String> {
+    state: &mut FreezeState<'db>,
+) -> Result<common::generation::FrozenCode, FreezeError<'db>> {
     use common::generation::{FrozenCode, FrozenIdent, FrozenPatSubject};
 
     let kind = code.kind().to_frozen();
@@ -1581,11 +1769,21 @@ fn freeze_item_code_inner<'db>(
                     "quote template hole count mismatch: template has {} holes, evaluated {}",
                     hole_nodes.len(),
                     holes.len()
-                ));
+                )
+                .into());
             }
+            let prev_quote_site = state.quote_site.clone();
+            state.quote_site = Some((quote_file.clone(), quote_range));
             let mut frozen_holes = Vec::with_capacity(holes.len());
             for &hole_const in holes.iter() {
-                frozen_holes.push(freeze_hole_value(db, hole_const, header_params, state)?);
+                let hole = match freeze_hole_value(db, hole_const, header_params, state) {
+                    Ok(hole) => hole,
+                    Err(err) => {
+                        state.quote_site = prev_quote_site;
+                        return Err(err);
+                    }
+                };
+                frozen_holes.push(hole);
             }
             let mentioned_idents = collect_quote_ident_tokens(&quote_node);
             let mut frozen_captures = Vec::with_capacity(captures.len());
@@ -1594,7 +1792,18 @@ fn freeze_item_code_inner<'db>(
                 if !mentioned_idents.contains(name.as_str()) {
                     continue;
                 }
-                charge_type_tree(db, ty, &mut state.remaining_types)?;
+                if let Err(cause) = charge_type_tree(
+                    db,
+                    ty,
+                    &mut state.remaining_types,
+                    state.max_types,
+                    crate::analysis::semantic::ctfe::ExhaustionPhase::TypeFreeze,
+                    state.origin,
+                    state.quote_site.clone(),
+                ) {
+                    state.quote_site = prev_quote_site;
+                    return Err(FreezeError::Limit(cause));
+                }
                 let frozen = match ty.data(db) {
                     TyData::ConstTy(ct) => freeze_const_ty(db, *ct, header_params)
                         .map(common::generation::FrozenTy::Const),
@@ -1603,12 +1812,15 @@ fn freeze_item_code_inner<'db>(
                 match frozen {
                     Ok(frozen_ty) => frozen_captures.push((name.to_string(), frozen_ty)),
                     Err(err) => {
+                        state.quote_site = prev_quote_site;
                         return Err(format!(
                             "cannot freeze captured generic parameter `{name}` in `quote`: {err}"
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
+            state.quote_site = prev_quote_site;
             Ok(FrozenCode::Template {
                 kind,
                 quote_file,
@@ -1620,7 +1832,16 @@ fn freeze_item_code_inner<'db>(
             })
         }
         CodeData::Construct { ty, arg, inits } => {
-            charge_type_tree(db, *ty, &mut state.remaining_types)?;
+            charge_type_tree(
+                db,
+                *ty,
+                &mut state.remaining_types,
+                state.max_types,
+                crate::analysis::semantic::ctfe::ExhaustionPhase::CodeFreeze,
+                state.origin,
+                state.quote_site.clone(),
+            )
+            .map_err(FreezeError::Limit)?;
             let frozen_ty = freeze_owner(db, *ty, *arg, header_params, state)?;
             let mut frozen_inits = Vec::with_capacity(inits.len());
             for init in inits.iter() {
@@ -1632,7 +1853,16 @@ fn freeze_item_code_inner<'db>(
             })
         }
         CodeData::ConstructVariant { variant, inits } => {
-            charge_type_tree(db, variant.enum_ty, &mut state.remaining_types)?;
+            charge_type_tree(
+                db,
+                variant.enum_ty,
+                &mut state.remaining_types,
+                state.max_types,
+                crate::analysis::semantic::ctfe::ExhaustionPhase::CodeFreeze,
+                state.origin,
+                state.quote_site.clone(),
+            )
+            .map_err(FreezeError::Limit)?;
             let frozen_variant = freeze_variant_ref(db, variant, header_params)?;
             let mut frozen_inits = Vec::with_capacity(inits.len());
             for init in inits.iter() {
@@ -1682,7 +1912,16 @@ fn freeze_item_code_inner<'db>(
                 .ok_or_else(|| {
                     "pattern scope referenced outside its closing callback".to_string()
                 })?;
-            charge_type_tree(db, *target_ty, &mut state.remaining_types)?;
+            charge_type_tree(
+                db,
+                *target_ty,
+                &mut state.remaining_types,
+                state.max_types,
+                crate::analysis::semantic::ctfe::ExhaustionPhase::CodeFreeze,
+                state.origin,
+                state.quote_site.clone(),
+            )
+            .map_err(FreezeError::Limit)?;
             let subject = if let Some(variant_idx) = *variant_index {
                 let variant = VariantHandle {
                     enum_ty: *target_ty,
@@ -1788,8 +2027,8 @@ fn freeze_hole_value<'db>(
     db: &'db dyn HirAnalysisDb,
     val: SemConstId<'db>,
     header_params: &[TyId<'db>],
-    state: &mut FreezeState,
-) -> Result<common::generation::FrozenHoleValue, String> {
+    state: &mut FreezeState<'db>,
+) -> Result<common::generation::FrozenHoleValue, FreezeError<'db>> {
     use common::generation::{FrozenHoleValue, FrozenIdent};
     match val.value(db) {
         SemConstValue::Meta { value, .. } => match value {
@@ -1810,15 +2049,26 @@ fn freeze_hole_value<'db>(
                     header_params,
                 )?))
             }
-            MetaValue::Variant(_) => {
-                Err("cannot splice `Variant` handle directly into `quote`".into())
-            }
-            MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`".into()),
+            MetaValue::Variant(_) => Err("cannot splice `Variant` handle directly into `quote`"
+                .to_string()
+                .into()),
+            MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`"
+                .to_string()
+                .into()),
         },
         SemConstValue::Type(crate::analysis::semantic::SemTypeValue {
             represented: ty, ..
         }) => {
-            charge_type_tree(db, *ty, &mut state.remaining_types)?;
+            charge_type_tree(
+                db,
+                *ty,
+                &mut state.remaining_types,
+                state.max_types,
+                crate::analysis::semantic::ctfe::ExhaustionPhase::TypeFreeze,
+                state.origin,
+                state.quote_site.clone(),
+            )
+            .map_err(FreezeError::Limit)?;
             Ok(FrozenHoleValue::Type(build_frozen_ty(
                 db,
                 *ty,
@@ -1828,9 +2078,9 @@ fn freeze_hole_value<'db>(
         SemConstValue::Scalar { ty, value } => {
             Ok(FrozenHoleValue::Scalar(freeze_scalar(db, *ty, value)?))
         }
-        other => Err(format!(
-            "unsupported compile-time value spliced into `quote`: `{other:?}`"
-        )),
+        other => {
+            Err(format!("unsupported compile-time value spliced into `quote`: `{other:?}`").into())
+        }
     }
 }
 
@@ -2047,8 +2297,18 @@ pub fn freeze_ty<'db>(
     ty: TyId<'db>,
     header_params: &[TyId<'db>],
 ) -> Result<common::generation::FrozenTy, String> {
-    let mut remaining = MAX_CODE_NODES;
-    charge_type_tree(db, ty, &mut remaining)?;
+    let budgets = crate::analysis::semantic::ctfe::current_generation_budgets();
+    let mut remaining = budgets.max_code_nodes;
+    charge_type_tree(
+        db,
+        ty,
+        &mut remaining,
+        budgets.max_code_nodes,
+        crate::analysis::semantic::ctfe::ExhaustionPhase::TypeFreeze,
+        crate::analysis::semantic::SemOrigin::Synthetic,
+        None,
+    )
+    .map_err(|cause| cause.format_message())?;
     build_frozen_ty(db, ty, header_params)
 }
 
@@ -2056,12 +2316,43 @@ fn charge_type_tree<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     remaining: &mut usize,
-) -> Result<(), String> {
+    max_nodes: usize,
+    phase: crate::analysis::semantic::ctfe::ExhaustionPhase,
+    origin: crate::analysis::semantic::SemOrigin<'db>,
+    quote_site: Option<(url::Url, parser::TextRange)>,
+) -> Result<(), Box<crate::analysis::semantic::ctfe::ExhaustionCause<'db>>> {
+    use crate::analysis::semantic::ctfe::{
+        ExhaustionCause, ExhaustionMetric, current_generation_budgets, record_type_visit,
+    };
+
+    let budgets = current_generation_budgets();
     // Count each occurrence since sharing is lost when building FrozenTy.
     let mut stack = vec![(ty, 0usize)];
     while let Some((node, depth)) = stack.pop() {
-        if *remaining == 0 || depth > MAX_CODE_DEPTH {
-            return Err("frozen type expansion limit exceeded".into());
+        record_type_visit(depth);
+        if depth > budgets.max_type_depth {
+            return Err(Box::new(
+                ExhaustionCause::new(
+                    phase,
+                    ExhaustionMetric::TypeDepth,
+                    depth,
+                    budgets.max_type_depth,
+                    origin,
+                )
+                .with_quote_site(quote_site),
+            ));
+        }
+        if *remaining == 0 {
+            return Err(Box::new(
+                ExhaustionCause::new(
+                    phase,
+                    ExhaustionMetric::ExpandedNodes,
+                    max_nodes.saturating_add(1),
+                    max_nodes,
+                    origin,
+                )
+                .with_quote_site(quote_site),
+            ));
         }
         *remaining -= 1;
         // A projection retains both the trait inputs (including Self) and
@@ -2072,7 +2363,20 @@ fn charge_type_tree<'db>(
         };
         for args in [node.generic_args(db), trait_args] {
             if args.len() > remaining.saturating_sub(stack.len()) {
-                return Err("frozen type expansion limit exceeded".into());
+                let used = max_nodes
+                    .saturating_sub(*remaining)
+                    .saturating_add(stack.len())
+                    .saturating_add(args.len());
+                return Err(Box::new(
+                    ExhaustionCause::new(
+                        phase,
+                        ExhaustionMetric::ExpandedNodes,
+                        used,
+                        max_nodes,
+                        origin,
+                    )
+                    .with_quote_site(quote_site),
+                ));
             }
             stack.extend(args.iter().map(|&arg| (arg, depth + 1)));
         }
@@ -2311,6 +2615,8 @@ pub enum HookEvalError<'db> {
         primary_range: Option<parser::TextRange>,
         secondary_labels: Vec<common::generation::FrozenDiagLabel>,
     },
+    /// A typed resource-exhaustion cause carrying phase, metric, usage, limit, and quote span.
+    Exhaustion(Box<crate::analysis::semantic::ctfe::ExhaustionCause<'db>>),
     /// Evaluation stopped because a dependency is still being generated.
     PendingDependency(String),
     /// A provider-authored report with lazy source locations.
@@ -2430,7 +2736,16 @@ fn finish_evaluated_hook<'db>(
                     )
                     .into());
                 }
-                let code = freeze_item_code(db, code, header_params)?;
+                let code = freeze_item_code_with_cause(
+                    db,
+                    code,
+                    header_params,
+                    crate::analysis::semantic::SemOrigin::Synthetic,
+                )
+                .map_err(|err| match err {
+                    FreezeError::Limit(cause) => HookEvalError::Exhaustion(cause),
+                    FreezeError::Message(message) => HookEvalError::Message(message),
+                })?;
                 Ok(EvaluatedHook {
                     code,
                     reflected_ingots,
@@ -2600,6 +2915,7 @@ fn hook_failure<'db>(
             CtfeError::RecursionLimitExceeded { .. } => {
                 "const evaluation recursion limit exceeded".to_string()
             }
+            CtfeError::LimitExceeded(cause) => return HookEvalError::Exhaustion(cause),
             CtfeError::RecursiveConst { .. } => "cyclic const evaluation".to_string(),
         };
     };
@@ -3182,5 +3498,155 @@ mod tests {
         assert_eq!(&*after, &[1, 2, 5]);
         let unchanged = remove_open_scope(&after, 99);
         assert_eq!(&*unchanged, &[1, 2, 5]);
+    }
+
+    #[test]
+    fn typed_exhaustion_causes_distinguish_metrics_under_injected_budgets() {
+        use crate::analysis::semantic::SemOrigin;
+        use crate::analysis::semantic::ctfe::{
+            ExhaustionMetric, ExhaustionPhase, GenerationBudgets, with_generation_budgets,
+            with_generation_metrics,
+        };
+
+        let db = crate::test_db::HirAnalysisTestDb::default();
+        // CodeDepth
+        let mut deep = ItemCode::empty(CodeKind::Expr);
+        for i in 0..5 {
+            deep = ItemCode::with_metadata(
+                CodeKind::Expr,
+                CodeData::ClosedScope {
+                    id: i,
+                    kind: ScopedBindingKind::Local,
+                    inner: deep,
+                },
+                i as usize + 2,
+                Box::new([]),
+            );
+        }
+        let (depth_res, depth_metrics) = with_generation_metrics(|| {
+            with_generation_budgets(
+                GenerationBudgets {
+                    max_code_depth: 3,
+                    ..GenerationBudgets::default()
+                },
+                || {
+                    check_code_tree(
+                        &db,
+                        &deep,
+                        None,
+                        SemOrigin::Synthetic,
+                        ExhaustionPhase::CodeCheck,
+                    )
+                },
+            )
+        });
+        assert!(depth_metrics.code_checks >= 1 && depth_metrics.max_code_depth_seen == 4);
+        match depth_res {
+            Err(CodeTreeError::Limit(cause)) => {
+                assert_eq!(cause.phase, ExhaustionPhase::CodeCheck);
+                assert_eq!(cause.metric, ExhaustionMetric::CodeDepth);
+                assert_eq!((cause.used, cause.allowed), (4, 3));
+                let msg = cause.format_message();
+                assert!(msg.contains("quotation expansion limit exceeded"), "{msg}");
+                assert!(!msg.contains("step limit"), "{msg}");
+            }
+            _ => panic!("expected CodeDepth exhaustion"),
+        }
+
+        // CodeNodes
+        let node_res = with_generation_budgets(
+            GenerationBudgets {
+                max_code_nodes: 2,
+                ..GenerationBudgets::default()
+            },
+            || {
+                check_code_tree(
+                    &db,
+                    &deep,
+                    None,
+                    SemOrigin::Synthetic,
+                    ExhaustionPhase::ScopeClosure,
+                )
+            },
+        );
+        match node_res {
+            Err(CodeTreeError::Limit(cause)) => {
+                assert_eq!(cause.phase, ExhaustionPhase::ScopeClosure);
+                assert_eq!(cause.metric, ExhaustionMetric::CodeNodes);
+                assert_eq!(cause.allowed, 2);
+                assert!(cause.used > 2);
+            }
+            _ => panic!("expected CodeNodes exhaustion"),
+        }
+
+        // ExpandedNodes (small reported node_count, larger expanded walk)
+        let leaf = ItemCode::leaf(CodeKind::Expr, CodeData::StringLiteral("x".into()));
+        let pair = ItemCode::with_metadata(
+            CodeKind::Expr,
+            CodeData::Append(leaf.clone(), leaf),
+            1,
+            Box::new([]),
+        );
+        let expanded_res = with_generation_budgets(
+            GenerationBudgets {
+                max_code_nodes: 2,
+                ..GenerationBudgets::default()
+            },
+            || {
+                check_code_tree(
+                    &db,
+                    &pair,
+                    None,
+                    SemOrigin::Synthetic,
+                    ExhaustionPhase::CodeCheck,
+                )
+            },
+        );
+        match expanded_res {
+            Err(CodeTreeError::Limit(cause)) => {
+                assert_eq!(cause.metric, ExhaustionMetric::ExpandedNodes);
+                assert_eq!((cause.used, cause.allowed), (3, 2));
+            }
+            _ => panic!("expected ExpandedNodes exhaustion"),
+        }
+
+        // TypeDepth
+        let mut ty = TyId::u8(&db);
+        for _ in 0..4 {
+            ty = TyId::tuple_with_elems(&db, &[ty, ty]);
+        }
+        let (ty_res, ty_metrics) = with_generation_metrics(|| {
+            with_generation_budgets(
+                GenerationBudgets {
+                    max_type_depth: 2,
+                    ..GenerationBudgets::default()
+                },
+                || freeze_ty(&db, ty, &[]),
+            )
+        });
+        assert!(ty_metrics.type_nodes_visited > 0 && ty_metrics.max_type_depth_seen == 3);
+        let ty_msg = ty_res.expect_err("expected TypeDepth exhaustion");
+        assert!(
+            ty_msg.contains("frozen type expansion limit exceeded"),
+            "{ty_msg}"
+        );
+        assert!(
+            ty_msg.contains("metric: type depth, used 3, allowed 2"),
+            "{ty_msg}"
+        );
+        assert!(!ty_msg.contains("step limit"), "{ty_msg}");
+
+        // Metrics do not perturb FrozenCode equality or hashing.
+        let simple = ItemCode::leaf(CodeKind::Expr, CodeData::StringLiteral("ok".into()));
+        let f1 = freeze_item_code(&db, &simple, &[]).expect("freeze without metrics");
+        let (f2, metrics) = with_generation_metrics(|| freeze_item_code(&db, &simple, &[]));
+        let f2 = f2.expect("freeze with metrics");
+        assert!(metrics.code_checks >= 1);
+        assert_eq!(f1, f2);
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        f1.hash(&mut h1);
+        f2.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
     }
 }
