@@ -109,7 +109,7 @@ fn transform_requires_an_explicit_compatible_output_family() {
     );
     check(
         &format!("{duo}\nimpl Fft for Duo with (ByRepr)"),
-        Some("`ByRepr` does not implement `core::derive::Derive` for trait `Fft`"),
+        Some("`ByRepr` does not implement `Derive<trait Fft>`"),
     );
     check(
         &format!("{duo}\nimpl Fft for Duo with (ByReprInto<Par1>)"),
