@@ -50,6 +50,43 @@ async function checkPieces(ct) {
     console.log("Fe accepted regrouping and refused gaps, overlaps, partial coverage and a fabricated verdict")
 }
 
+// Matching endpoints do not authorize a piece or a whole proof for
+// different creation bytes, even when the runtime suffix is unchanged.
+async function checkSubjects(ct, creation) {
+    const manifest = join(ct, "fe.toml")
+    const path = join(ct, "src/lib.fe")
+    const config = await readFile(manifest, "utf8")
+    const original = await readFile(path, "utf8")
+    const source = original.replace("const FIRST:", `const fn other() -> Inputs<Asset> uses (Assets) {
+    Inputs { creation: open("other.bin"), runtime: open("runtime.bin"), split: open("split.bin") }
+}
+
+const FIRST:`)
+    const mixed = source.replace("Piece<15, 27> uses (Assets) = check::inspect(inputs())",
+        "Piece<15, 27> uses (Assets) = check::inspect(other())")
+    const relabeled = source.replace("check::finish(\n    inputs(),", "check::finish(\n    other(),")
+    assert.notEqual(mixed, source)
+    assert.notEqual(relabeled, source)
+    await writeFile(manifest, config.replace("assets = [", 'assets = ["other.bin", '))
+    await writeFile(path, mixed)
+    await writeFile(join(ct, "other.bin"), creation)
+    const same = invoke("check", ct)
+    assert.equal(same.status, 0, same.output)
+
+    const changed = Buffer.from(creation)
+    changed[0] ^= 1
+    await writeFile(join(ct, "other.bin"), changed)
+    for (const check of [mixed, relabeled]) {
+        await writeFile(path, check)
+        const result = invoke("check", ct)
+        assert.equal(result.status, 1, result.output)
+        assert.match(result.output, /checked images differ/)
+    }
+    await writeFile(manifest, config)
+    await writeFile(path, original)
+    console.log("Fe accepted equal image bytes at two paths and refused substitution at a join and at the final check")
+}
+
 await mkdir(target, { recursive: true })
 const tmp = await mkdtemp(join(target, "entry-image-"))
 try {
@@ -92,7 +129,10 @@ try {
         const checked = invoke("check", ct)
         assert.equal(checked.status, valid ? 0 : 1, checked.output)
         if (!valid) assert.match(checked.output, /entry image has a different outcome/)
-        if (name === "planned") await checkPieces(ct)
+        if (name === "planned") {
+            await checkPieces(ct)
+            await checkSubjects(ct, creation)
+        }
         results.push({ name, dir, contract, creation, runtime, verdict, split, guard })
         console.log(name + " checked at compile time and in Wasm, verdict " + verdict)
     }
