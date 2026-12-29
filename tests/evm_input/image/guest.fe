@@ -1,0 +1,23 @@
+use core::codec::ByteSeq
+use core::ptr::MemSpan
+use std::wasm::HostText
+
+pub(ingot) struct Image { pub data: HostText }
+impl Copy for Image {}
+
+impl ByteSeq for Image {
+    fn byte_len(self) -> usize {
+        self.data.len() as usize
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        // The host lends the buffer only for this call. No pointer escapes.
+        unsafe {
+            let span = MemSpan::from_raw_parts(
+                ptr: (self.data.addr() as usize) as *u8,
+                len: self.data.len() as usize,
+            )
+            span.byte_at(index)
+        }
+    }
+}

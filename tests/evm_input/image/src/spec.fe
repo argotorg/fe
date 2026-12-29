@@ -1,0 +1,116 @@
+// Independent public observations for the four entry methods. The actual
+// bytecode and its dispatch order play no part in building this partition.
+use ingot::word::{MAX, Word, any, exact}
+
+const ZERO: u256 = 0x12345600
+const FLIP: u256 = 0x1d263f67
+const FORGET: u256 = 0x23222c81
+const ANSWER: u256 = 0x85bb7d69
+const KEYS: [u256; 4] = [ZERO, FLIP, FORGET, ANSWER]
+
+pub(ingot) enum Expected {
+    Install,
+    Reject,
+    Reply(u256),
+}
+impl Copy for Expected {}
+
+pub(ingot) struct Call {
+    pub creation: bool,
+    pub value: Word,
+    pub size: Word,
+    pub first: Word,
+    pub argument: Word,
+    pub expected: Expected,
+}
+impl Copy for Call {}
+
+// Each selector and each interval between consecutive selectors (including
+// the two ends) is a separate class. Order is part of this specification.
+fn selector(_ group: usize) -> Word {
+    let i = group / 2
+    if group % 2 == 1 {
+        return exact(KEYS[i])
+    }
+    let low = if i == 0 { 0 } else { KEYS[i - 1] + 1 }
+    let high = if i == 4 { 0xffffffff } else { KEYS[i] - 1 }
+    Word { low, high }
+}
+
+fn result(_ key: Word, _ payload: usize) -> Expected {
+    if key.is(ZERO) {
+        return Expected::Reply(9)
+    }
+    if key.is(ANSWER) {
+        return Expected::Reply(42)
+    }
+    if payload == 1 || payload == 2 {
+        if key.is(FORGET) {
+            return Expected::Reply(17)
+        }
+        if key.is(FLIP) {
+            return Expected::Reply(if payload == 1 { 1 } else { 0 })
+        }
+    }
+    Expected::Reject
+}
+
+// For each payment class, check a short selector and four payload
+// classes for each of the nine selector classes. Creation is separate.
+const CALLS: usize = 1 + 9 * 4
+pub(ingot) const CASES: usize = 2 + 2 * CALLS
+
+pub(ingot) fn demand(_ row: usize) -> Call {
+    let paid = Word { low: 1, high: MAX }
+    if row < 2 {
+        let value = if row == 0 { exact(0) } else { paid }
+        let expected = if row == 0 {
+            Expected::Install
+        } else {
+            Expected::Reject
+        }
+        return Call {
+            creation: true,
+            value,
+            size: exact(0),
+            first: exact(0),
+            argument: exact(0),
+            expected,
+        }
+    }
+    let i = (row - 2) % CALLS
+    let paying = row >= 2 + CALLS
+    let value = if paying { paid } else { exact(0) }
+    if i == 0 {
+        return Call {
+            creation: false,
+            value,
+            size: Word { low: 0, high: 3 },
+            first: any(),
+            argument: any(),
+            expected: Expected::Reject,
+        }
+    }
+    let key = selector((i - 1) / 4)
+    let payload = (i - 1) % 4
+    let size = if payload == 0 {
+        Word { low: 4, high: 35 }
+    } else {
+        Word { low: 36, high: MAX }
+    }
+    let argument = match payload {
+        0 => any(),
+        1 => exact(0),
+        2 => exact(1),
+        _ => Word { low: 2, high: MAX },
+    }
+    // The first load includes 28 more bytes. Forgetting their overlap with
+    // the load at byte four enlarges the set of calls to check.
+    let first = Word { low: key.low << 224, high: (key.high << 224) | (MAX >> 32) }
+    let expected = if paying {
+        Expected::Reject
+    } else {
+        result(key, payload)
+    }
+    Call { creation: false, value, size, first, argument, expected }
+}

@@ -1,0 +1,14 @@
+use std::wasm::HostText
+use ingot::analysis::Inputs
+use ingot::check
+use ingot::guest::Image
+
+#[unsafe(export)]
+pub fn verify(_ creation: HostText, _ runtime: HostText, _ split: HostText) -> u32 {
+    let inputs = Inputs {
+        creation: Image { data: creation },
+        runtime: Image { data: runtime },
+        split: Image { data: split },
+    }
+    check::finish(inputs, check::inspect(inputs))
+}

@@ -1,0 +1,105 @@
+// Closed intervals of unsigned EVM words. An operation can forget information
+// by returning the whole interval. It must never remove a possible result.
+pub(ingot) const MAX: u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+
+pub(ingot) struct Word { pub low: u256, pub high: u256 }
+impl Copy for Word {}
+
+pub(ingot) fn exact(_ x: u256) -> Word {
+    Word { low: x, high: x }
+}
+
+pub(ingot) fn any() -> Word {
+    Word { low: 0, high: MAX }
+}
+
+impl Word {
+    pub fn known(self) -> bool {
+        self.low == self.high
+    }
+
+    pub fn is(self, _ x: u256) -> bool {
+        self.low == x && self.high == x
+    }
+
+    pub fn is_zero(self) -> Word {
+        if self.high == 0 {
+            return exact(1)
+        }
+        if self.low > 0 {
+            return exact(0)
+        }
+        Word { low: 0, high: 1 }
+    }
+
+    fn less(self, _ b: Word) -> Word {
+        if self.high < b.low {
+            return exact(1)
+        }
+        if self.low >= b.high {
+            return exact(0)
+        }
+        Word { low: 0, high: 1 }
+    }
+
+    fn equal(self, _ b: Word) -> Word {
+        if self.known() && b.is(self.low) {
+            return exact(1)
+        }
+        if self.high < b.low || b.high < self.low {
+            return exact(0)
+        }
+        Word { low: 0, high: 1 }
+    }
+
+    pub fn invert(self) -> Word {
+        Word { low: MAX - self.high, high: MAX - self.low }
+    }
+
+    // a is the top of stack. This also determines the operand order for
+    // subtraction, comparisons and shifts. Widen if arithmetic might wrap.
+    pub fn binary(self, _ op: u8, _ b: Word) -> Word {
+        let a = self
+        match op {
+            0x01 => {
+                if a.high > MAX - b.high {
+                    return any()
+                }
+                Word { low: a.low + b.low, high: a.high + b.high }
+            },
+            0x03 => {
+                if a.low < b.high {
+                    return any()
+                }
+                Word { low: a.low - b.high, high: a.high - b.low }
+            },
+            0x10 => a.less(b),
+            0x11 => b.less(a),
+            0x14 => a.equal(b),
+            0x16 => {
+                if a.known() && b.known() {
+                    return exact(a.low & b.low)
+                }
+                any()
+            },
+            0x1b => {
+                if !a.known() { return any() }
+                if a.low >= 256 {
+                    return exact(0)
+                }
+                if b.high > (MAX >> a.low) {
+                    return any()
+                }
+                Word { low: b.low << a.low, high: b.high << a.low }
+            },
+            0x1c => {
+                if !a.known() { return any() }
+                if a.low >= 256 {
+                    return exact(0)
+                }
+                Word { low: b.low >> a.low, high: b.high >> a.low }
+            },
+            _ => any(),
+        }
+    }
+}

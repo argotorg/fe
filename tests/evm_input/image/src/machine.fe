@@ -1,0 +1,180 @@
+// Restricted EVM execution on sets of inputs. A branch needs a uniform
+// truth value. Stack, memory, instruction and step bounds are limits of
+// this checker. Exceeding one yields no conclusion.
+use core::codec::ByteSeq
+use core::num::IntDowncast
+use ingot::code::{Shape, binary, push, shuffle}
+use ingot::frame::{Frame, start}
+use ingot::spec::Call
+use ingot::word::{Word, exact}
+
+pub(ingot) enum Exit {
+    Installed,
+    Returned(Word),
+    Empty,
+    Reverted,
+    Undecided(u256),
+    Unknown,
+}
+impl Copy for Exit {}
+
+struct Machine { f: Frame<Word>, memory: [Word; 5], copied: bool }
+
+impl Machine {
+    fn access(mut self, _ write: bool) {
+        let offset = self.f.pop()
+        if !offset.known() || offset.low > 128 || offset.low % 32 != 0 {
+            self.f.ok = false
+            return
+        }
+        let index: usize = (offset.low / 32).downcast().unwrap()
+        if write {
+            let x = self.f.pop()
+            self.memory[index] = x
+        } else {
+            let x = self.memory[index]
+            self.f.push(x)
+        }
+    }
+
+    // The only creation memory operations supported here write the entire
+    // output from offset zero. CALLDATACOPY clears it (empty creation input).
+    // CODECOPY must select exactly the suffix checked against the runtime.
+    fn copy_image(mut self, _ from_code: bool, _ start: usize, _ len: usize) {
+        let dest = self.f.pop()
+        let source = self.f.pop()
+        let size = self.f.pop()
+        if !dest.is(0) || !size.is(len as u256) || (from_code && !source.is(start as u256)) {
+            self.f.ok = false
+            return
+        }
+        self.copied = from_code
+    }
+
+    fn finish(mut self, _ revert: bool, _ creation: bool, _ len: usize) -> Exit {
+        let offset = self.f.pop()
+        let size = self.f.pop()
+        if !self.f.ok {
+            return Exit::Unknown
+        }
+        if size.is(0) {
+            return if revert { Exit::Reverted } else { Exit::Empty }
+        }
+        if revert || !offset.is(0) {
+            return Exit::Unknown
+        }
+        if creation {
+            if self.copied && size.is(len as u256) {
+                return Exit::Installed
+            }
+        } else if size.is(32) {
+            return Exit::Returned(self.memory[0])
+        }
+        Exit::Unknown
+    }
+}
+
+pub(ingot) fn execute<S: ByteSeq + Copy>(
+    _ src: S,
+    _ shape: Shape,
+    _ call: Call,
+    _ runtime_len: usize,
+) -> Exit {
+    if !shape.valid {
+        return Exit::Unknown
+    }
+    var m = Machine { f: start(exact(0)), memory: [exact(0); 5], copied: false }
+    // An uncertain comparison can suggest a selector. Zero also covers
+    // ISZERO. The suggestion never selects a branch. A retry checks every
+    // nonempty part of the original interval.
+    var suggestion: u256 = 0
+    var steps: usize = 0
+    while m.f.ok && m.f.pc < shape.len && steps < 256 {
+        steps += 1
+        let op = src.byte_at(m.f.pc)
+        m.f.pc += 1
+        if push(op) {
+            let value = m.f.immediate(src, op)
+            m.f.push(exact(value))
+        } else if binary(op) {
+            let a = m.f.pop()
+            let b = m.f.pop()
+            let result = a.binary(op, b)
+            if (op == 0x10 || op == 0x11 || op == 0x14) && !result.known() {
+                if a.known() {
+                    suggestion = a.low
+                } else if b.known() {
+                    suggestion = b.low
+                }
+            }
+            m.f.push(result)
+        } else if shuffle(op) {
+            m.f.shuffle(op)
+        } else {
+            match op {
+                0x00 => {
+                    return Exit::Empty
+                },
+                0x15 => {
+                    let x = m.f.pop()
+                    m.f.push(x.is_zero())
+                },
+                0x19 => {
+                    let x = m.f.pop()
+                    m.f.push(x.invert())
+                },
+                0x34 => m.f.push(call.value),
+                0x35 => {
+                    let at = m.f.pop()
+                    if at.is(0) {
+                        m.f.push(call.first)
+                    } else if at.is(4) {
+                        m.f.push(call.argument)
+                    } else {
+                        return Exit::Unknown
+                    }
+                },
+                0x36 => m.f.push(call.size),
+                0x37 | 0x39 => {
+                    if !call.creation {
+                        return Exit::Unknown
+                    }
+                    m.copy_image(op == 0x39, shape.len, runtime_len)
+                },
+                0x50 => {
+                    let _ = m.f.pop()
+                },
+                0x51 | 0x52 => {
+                    if call.creation {
+                        return Exit::Unknown
+                    }
+                    m.access(op == 0x52)
+                },
+                0x56 | 0x57 => {
+                    let target = m.f.pop()
+                    if op == 0x57 {
+                        let condition = m.f.pop()
+                        if !m.f.ok {
+                            return Exit::Unknown
+                        }
+                        if condition.high == 0 {
+                            continue
+                        }
+                        if condition.low == 0 {
+                            return Exit::Undecided(suggestion)
+                        }
+                    }
+                    m.f.jump(shape, target)
+                },
+                0x5b => (),
+                0xf3 | 0xfd => {
+                    return m.finish(op == 0xfd, call.creation, runtime_len)
+                },
+                _ => {
+                    return Exit::Unknown
+                },
+            }
+        }
+    }
+    Exit::Unknown
+}

@@ -1,0 +1,135 @@
+use core::codec::ByteSeq
+use core::num::IntDowncast
+use core::option::Option
+use ingot::code::{Shape, decode}
+use ingot::machine::{Exit, execute}
+use ingot::spec::{Call, Expected, demand}
+use ingot::word::{MAX, Word}
+
+// Zero means that every represented call has its required observation.
+// 100 + row means the observation is different. 200 + row means that the
+// checker could not determine it. Format or suffix failures give 1.
+// A disagreement between the images of two pieces gives 2.
+fn compare(_ actual: Exit, _ expected: Expected, _ row: usize) -> u32 {
+    let index: u32 = row.downcast().unwrap()
+    let different = 100 + index
+    let unknown = 200 + index
+    match (actual, expected) {
+        (Exit::Installed, Expected::Install) => 0,
+        (Exit::Reverted, Expected::Reject) => 0,
+        (Exit::Returned(x), Expected::Reply(y)) => {
+            if x.is(y) { return 0 }
+            if x.low > y || x.high < y {
+                return different
+            }
+            unknown
+        },
+        (Exit::Unknown, _) => unknown,
+        (Exit::Undecided(_), _) => unknown,
+        _ => different,
+    }
+}
+
+// Replacing a first-word interval by at most three nonempty intervals
+// increases the outstanding count by at most two. A cut never drops a
+// class or changes its expected answer. Exhaustion leaves no approval.
+const CUTS: usize = 4
+const CAPACITY: usize = 1 + 2 * CUTS
+
+fn runtime_case<S: ByteSeq + Copy>(
+    _ src: S,
+    _ shape: Shape,
+    _ call: Call,
+    _ row: usize,
+    _ explicit: Option<u256>,
+) -> u32 {
+    var pending: [Word; CAPACITY] = [call.first; CAPACITY]
+    var count: usize = 1
+    var cuts: usize = 0
+    var conclusion: u32 = 0
+    while count > 0 {
+        count -= 1
+        let first = pending[count]
+        var part = call
+        part.first = first
+        let actual = execute(src, shape, part, shape.len)
+        let verdict = compare(actual, call.expected, row)
+        if verdict == 0 { continue }
+        if verdict < 200 {
+            return verdict
+        }
+        if cuts == CUTS || call.size.low < 4 {
+            conclusion = verdict
+            continue
+        }
+        let hint = match (explicit, actual) {
+            (Option::Some(x), _) => x,
+            (Option::None, Exit::Undecided(x)) => x,
+            _ => {
+                conclusion = verdict
+                continue
+            },
+        }
+        if hint > 0xffffffff {
+            conclusion = verdict
+            continue
+        }
+        let low = hint << 224
+        let high = low | (MAX >> 32)
+        if low < first.low || high > first.high || (low == first.low && high == first.high) {
+            conclusion = verdict
+            continue
+        }
+        cuts += 1
+        // Insert from right to left to visit the lowest selector first.
+        if high < first.high {
+            pending[count] = Word { low: high + 1, high: first.high }
+            count += 1
+        }
+        pending[count] = Word { low, high }
+        count += 1
+        if low > first.low {
+            pending[count] = Word { low: first.low, high: low - 1 }
+            count += 1
+        }
+    }
+    conclusion
+}
+
+pub(ingot) struct Inputs<S> { pub creation: S, pub runtime: S, pub split: S }
+
+impl<S: Copy> Copy for Inputs<S> {}
+
+pub(ingot) fn check_range<S: ByteSeq + Copy>(_ inputs: Inputs<S>, _ lo: usize, _ hi: usize) -> u32 {
+    let creation = inputs.creation
+    let runtime = inputs.runtime
+    let split = inputs.split
+    let hint = match split.byte_len() {
+        0 => Option::None,
+        4 => Option::Some(split.be_uint_at<4>(0)),
+        _ => {
+            return 1
+        },
+    }
+    let len = runtime.byte_len()
+    let init_shape = decode(creation, creation.byte_len() - len)
+    let run_shape = decode(runtime, len)
+    if !init_shape.valid || !run_shape.valid {
+        return 1
+    }
+    var row: usize = lo
+    while row < hi {
+        let case = demand(row)
+        let verdict = if case.creation {
+            let exit = execute(creation, init_shape, case, len)
+            compare(exit, case.expected, row)
+        } else {
+            runtime_case(runtime, run_shape, case, row, hint)
+        }
+        if verdict != 0 {
+            return verdict
+        }
+        row += 1
+    }
+    0
+}

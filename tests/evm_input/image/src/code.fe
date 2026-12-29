@@ -1,0 +1,93 @@
+// Only executable bytes are decoded. Creation must end in the complete
+// runtime, and no jump into that suffix (or into PUSH data) is permitted.
+use core::codec::ByteSeq
+
+pub(ingot) struct Shape { pub len: usize, pub valid: bool, jumps: [u256; 4] }
+impl Copy for Shape {}
+
+impl Shape {
+    pub fn destination(self, _ pc: usize) -> bool {
+        if pc >= self.len {
+            return false
+        }
+        let bit: u256 = 1 << ((pc % 256) as u256)
+        (self.jumps[pc / 256] & bit) != 0
+    }
+}
+
+pub(ingot) fn binary(_ op: u8) -> bool {
+    op == 0x01
+        || op == 0x03
+        || op == 0x10
+        || op == 0x11
+        || op == 0x14
+        || op == 0x16
+        || op == 0x1b
+        || op == 0x1c
+}
+
+pub(ingot) fn push(_ op: u8) -> bool {
+    op >= 0x5f && op <= 0x7f
+}
+
+pub(ingot) fn shuffle(_ op: u8) -> bool {
+    op >= 0x80 && op <= 0x9f
+}
+
+fn supported(_ op: u8) -> bool {
+    op == 0
+        || binary(op)
+        || op == 0x15
+        || op == 0x19
+        || (op >= 0x34 && op <= 0x37)
+        || op == 0x39
+        || (op >= 0x50 && op <= 0x52)
+        || op == 0x56
+        || op == 0x57
+        || shuffle(op)
+        || op == 0xf3
+        || op == 0xfd
+}
+
+pub(ingot) fn decode<S: ByteSeq + Copy>(_ src: S, _ len: usize) -> Shape {
+    decode_with(src, len, 0)
+}
+
+// A second interpreter may admit additional single-byte operations.
+pub(ingot) fn decode_with<S: ByteSeq + Copy>(_ src: S, _ len: usize, _ extra: u256) -> Shape {
+    var jumps: [u256; 4] = [0; 4]
+    var pc: usize = 0
+    var valid = len != 0 && len <= 1024 && len <= src.byte_len()
+    while valid && pc < len {
+        let op = src.byte_at(pc)
+        if op == 0x5b {
+            let bit: u256 = 1 << ((pc % 256) as u256)
+            jumps[pc / 256] = jumps[pc / 256] | bit
+        } else if push(op) {
+            pc += (op - 0x5f) as usize
+        } else if !supported(op) && ((extra >> (op as u256)) & 1) == 0 {
+            valid = false
+        }
+        pc += 1
+    }
+    Shape { len, valid: valid && pc == len, jumps }
+}
+
+pub(ingot) fn suffix<S: ByteSeq + Copy>(_ init: S, _ runtime: S) -> bool {
+    let n = runtime.byte_len()
+    if n == 0 || n > 1024 || init.byte_len() <= n {
+        return false
+    }
+    let start = init.byte_len() - n
+    if start > 1024 {
+        return false
+    }
+    var i: usize = 0
+    while i < n {
+        if init.byte_at(start + i) != runtime.byte_at(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}

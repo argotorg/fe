@@ -1,0 +1,92 @@
+// The two value domains use identical stack, immediate and jump rules.
+// On underflow the placeholder is never observed by a successful execution.
+use core::codec::ByteSeq
+use core::num::IntDowncast
+use ingot::code::Shape
+use ingot::word::Word
+
+pub(ingot) struct Frame<V: Copy> { pub pc: usize, depth: usize, stack: [V; 16], pub ok: bool }
+
+impl<V: Copy> Copy for Frame<V> {}
+
+pub(ingot) trait Refinement<V> {
+    fn apply(self, _ x: V) -> V
+}
+
+pub(ingot) fn start<V: Copy>(_ zero: V) -> Frame<V> {
+    Frame { pc: 0, depth: 0, stack: [zero; 16], ok: true }
+}
+
+impl<V: Copy> Frame<V> {
+    // New information at a branch applies to every live copy of a word.
+    pub fn refine<E: Copy + Refinement<V>>(mut self, _ evidence: E) {
+        var i: usize = 0
+        while i < self.depth {
+            self.stack[i] = evidence.apply(self.stack[i])
+            i += 1
+        }
+    }
+
+    pub fn immediate<S: ByteSeq + Copy>(mut self, _ src: S, _ op: u8) -> u256 {
+        let end = self.pc + ((op - 0x5f) as usize)
+        var value: u256 = 0
+        while self.pc < end {
+            value = (value << 8) | (src.byte_at(self.pc) as u256)
+            self.pc += 1
+        }
+        value
+    }
+
+    pub fn push(mut self, _ x: V) {
+        if self.depth >= 16 {
+            self.ok = false
+            return
+        }
+        self.stack[self.depth] = x
+        self.depth += 1
+    }
+
+    pub fn pop(mut self) -> V {
+        if self.depth == 0 {
+            self.ok = false
+            return self.stack[0]
+        }
+        self.depth -= 1
+        self.stack[self.depth]
+    }
+
+    pub fn shuffle(mut self, _ op: u8) {
+        if op <= 0x8f {
+            let n = (op - 0x80) as usize + 1
+            if self.depth < n {
+                self.ok = false
+                return
+            }
+            let x = self.stack[self.depth - n]
+            self.push(x)
+        } else {
+            let n = (op - 0x90) as usize + 1
+            if self.depth <= n {
+                self.ok = false
+                return
+            }
+            let top = self.depth - 1
+            let tmp = self.stack[top]
+            self.stack[top] = self.stack[top - n]
+            self.stack[top - n] = tmp
+        }
+    }
+
+    pub fn jump(mut self, _ shape: Shape, _ target: Word) {
+        if !target.known() || target.low >= (shape.len as u256) {
+            self.ok = false
+            return
+        }
+        let pc: usize = target.low.downcast().unwrap()
+        if !shape.destination(pc) {
+            self.ok = false
+            return
+        }
+        self.pc = pc
+    }
+}

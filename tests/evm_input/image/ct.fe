@@ -1,0 +1,51 @@
+use core::asset::{Asset, Assets, open}
+use core::meta::{Code, DiagSite, Generate, Item, empty, fail}
+use core::reflect::Reflect
+use ingot::analysis::Inputs
+use ingot::check::{self, Piece}
+use ingot::spec::CASES
+
+// All four checks read the same immutable inputs. Each constant gets the
+// ordinary evaluation allowance. The corresponding Wasm call uses one piece.
+const fn inputs() -> Inputs<Asset> uses (Assets) {
+    Inputs {
+        creation: open("creation.bin"),
+        runtime: open("runtime.bin"),
+        split: open("split.bin"),
+    }
+}
+
+const FIRST: Piece<0, 15> uses (Assets) = check::inspect(inputs())
+const SECOND: Piece<15, 27> uses (Assets) = check::inspect(inputs())
+const THIRD: Piece<27, 39> uses (Assets) = check::inspect(inputs())
+const PAID: Piece<39, CASES> uses (Assets) = check::inspect(inputs())
+
+const VERDICT: u32 uses (Assets) = check::finish(
+    inputs(),
+    FIRST.followed_by(SECOND).followed_by(THIRD.followed_by(PAID)),
+)
+
+struct CheckImage {}
+impl Generate for CheckImage {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        if VERDICT == 2 {
+            fail(DiagSite::Call, "checked images differ")
+        }
+        if VERDICT == 1 {
+            fail(
+                DiagSite::Call,
+                "unverified input format or runtime suffix",
+            )
+        }
+        if VERDICT >= 200 {
+            fail(DiagSite::Call, "entry image check is inconclusive")
+        }
+        if VERDICT != 0 {
+            fail(DiagSite::Call, "entry image has a different outcome")
+        }
+        empty<Item>()
+    }
+}
+
+mod checked with (CheckImage)

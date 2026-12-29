@@ -1,0 +1,88 @@
+use core::codec::ByteSeq
+use ingot::analysis::{Inputs, check_range}
+use ingot::code::suffix
+use ingot::spec::CASES
+
+// A compile-time asset handle cannot escape into a constant. Keep the
+// bytes themselves. A verified suffix is determined by the creation bytes
+// and the runtime length. Two sections of at most 1024 bytes fit in 64 words.
+struct Subject { len: usize, runtime_len: usize, words: [u256; 64] }
+impl Copy for Subject {}
+
+fn capture<S: ByteSeq + Copy>(_ inputs: Inputs<S>) -> Subject {
+    let src = inputs.creation
+    var subject = Subject { len: 0, runtime_len: 0, words: [0; 64] }
+    if !suffix(src, inputs.runtime) {
+        return subject
+    }
+    subject.len = src.byte_len()
+    subject.runtime_len = inputs.runtime.byte_len()
+    var i: usize = 0
+    while i < subject.len {
+        let slot = i / 32
+        let end = i + 32
+        var word: u256 = 0
+        while i < subject.len && i < end {
+            word = (word << 8) | (src.byte_at(i) as u256)
+            i += 1
+        }
+        subject.words[slot] = word
+    }
+    subject
+}
+
+impl Subject {
+    fn same(self, _ other: Subject) -> bool {
+        if self.len != other.len || self.runtime_len != other.runtime_len {
+            return false
+        }
+        var i: usize = 0
+        while i * 32 < self.len {
+            if self.words[i] != other.words[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+}
+
+// A piece covers [L, H) for one pair of images. Hints affect only the
+// search, so two different suggestions may establish adjacent pieces.
+pub(ingot) struct Piece<const L: usize, const H: usize> { subject: Subject, verdict: u32 }
+impl<const L: usize, const H: usize> Copy for Piece<L, H> {}
+
+impl<const L: usize, const H: usize> Piece<L, H> {
+    pub fn followed_by<const K: usize>(self, _ next: Piece<H, K>) -> Piece<L, K> {
+        let verdict = if self.verdict != 0 {
+            self.verdict
+        } else if !self.subject.same(next.subject) {
+            2
+        } else {
+            next.verdict
+        }
+        Piece { subject: self.subject, verdict }
+    }
+}
+
+pub(ingot) fn finish<S: ByteSeq + Copy>(_ expected: Inputs<S>, _ whole: Piece<0, CASES>) -> u32 {
+    if whole.verdict != 0 {
+        return whole.verdict
+    }
+    if !whole.subject.same(capture(expected)) {
+        return 2
+    }
+    0
+}
+
+pub(ingot) fn inspect<S: ByteSeq + Copy, const L: usize, const H: usize>(
+    _ inputs: Inputs<S>,
+) -> Piece<L, H> {
+    let subject = capture(inputs)
+    let verdict = if subject.len == 0 || L > H || H > CASES {
+        1
+    } else {
+        check_range(inputs, L, H)
+    }
+    Piece { subject, verdict }
+}

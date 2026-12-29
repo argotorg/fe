@@ -139,6 +139,40 @@ The caller supplies selectors independently of the builds. It checks that creati
 
 The test checks return and revert data, transaction status, logs and balances for the listed inputs. It makes no assumption that a generated ABI file describes an explicit runtime.
 
+### Check the emitted entry images in Fe
+
+One extra method can pass every sampled input. The example in `image` builds a provider that returns 9 for the additional selector `0x600df00d` and another that rejects it early. Both match the same 76 sample observations, including deployment. Their behavior differs at the extra selector.
+
+```sh
+run_bounded env FE="$FE" node "$examples/image.mjs"
+```
+
+The script builds the three original implementations and eleven variations at optimization level 2. It checks the actual creation and runtime bytes in compile-time Fe and in WebAssembly. Eight further builds move the extra method through all five gaps between and outside the public selectors, including zero and the maximum selector. The WebAssembly checker locates each disagreement. One more program needs five splits to isolate an extra method. The script exercises all 23 examples on a local EVM to confirm their behavior.
+
+The specification in `image/src/spec.fe` divides calls by payment, input length, selector and boolean value. It includes the intervals between all four selectors, short inputs, arbitrary trailing data and all invalid boolean words. The checker executes each class with a range of possible values in each stack and memory slot. It follows a conditional jump only when every value agrees on the branch. It checks that creation copies and returns the entire runtime suffix.
+
+At compile time four constants check adjacent ranges of cases using the same three assets. A result of type `Piece<15, 27>` covers cases 15 through 26. Only a piece starting at 27 can follow it. The final comparison requires `Piece<0, 76>`. Each piece preserves the complete creation bytes and the length of the verified runtime suffix. Combining pieces and applying the final result both require the same two images. This lets each constant use the default evaluation allowance. WebAssembly checks the full range in one pass.
+
+When a branch is undecided, Fe tries up to four splits per original case. A comparison can suggest a four-byte selector. Fe checks the suggested selector and every nonempty range below and above it, each with the original required outcome. The early rejection passes and the extra method fails without any caller input beyond the two images. If any branch remains undecided, the check cannot approve the image. A fifth split in the same case exceeds the limit. Supplying that selector directly can still demonstrate an incorrect return.
+
+To keep a checker for standalone use, build it from the repository root. The following commands use the original images from the preceding example. An optional final argument of eight hexadecimal digits overrides the suggested split. For example, forcing `00000000` leaves the branch at `600df00d` undecided. A suggestion cannot remove an input.
+
+```sh
+src="$out/image-source"
+mkdir -p "$src/src"
+printf '%s\n' '[ingot]' 'name = "check_image"' 'version = "0.1.0"' > "$src/fe.toml"
+cp "$examples"/image/src/*.fe "$src/src/"
+cp "$examples/image/guest.fe" "$src/src/"
+cp "$examples/image/wasm.fe" "$src/src/lib.fe"
+run_bounded "$FE" build --backend wasm --emit wasm --out-dir "$out/image-checker" "$src"
+pair="$out/roots/generated/GeneratedAnswer"
+run_bounded node "$examples/image/host.mjs" "$out/image-checker" "$pair.bin" "$pair.runtime.bin"
+```
+
+The last command reads the compiler's hexadecimal files and prints `accepted` only on success. A different outcome, incomplete analysis, malformed input or host error gives no approval. Keep the WebAssembly manifest beside its module.
+
+The scope is a stateless, four-method contract on a Cancun EVM with sufficient gas. The checker supports a small set of instructions, 1,024 executable bytes per section, 16 stack slots, five aligned runtime memory words and 256 steps per path. It refuses unsupported operations and unresolved branches. It does not check arbitrary contracts, exact gas, compiler origins or that a deployment service installed the checked bytes. The Fe interval and instruction rules and their compilation remain assumptions.
+
 ## Payable bytes and a read-only query
 
 ```sh
