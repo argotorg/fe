@@ -1,0 +1,199 @@
+use ingot::actor::{Handles, Request}
+use ingot::direct::{Direct, Send}
+use ingot::protocol::{Member, ProtocolItems}
+use ingot::serve::{ReplyTo, Serve, ServeDerive}
+
+// Non-Copy requests with a shared reply type exercise ownership and
+// request-keyed continuation dispatch without any wire representation.
+pub struct NonCopyTicket {
+    pub value: u32,
+}
+
+pub struct Blur {
+    pub ticket: NonCopyTicket,
+}
+
+impl Request for Blur {
+    type Reply = u32
+}
+
+pub struct Threshold {
+    pub cutoff: u32,
+}
+
+impl Request for Threshold {
+    type Reply = u32
+}
+
+pub enum ImageCmd {
+    Blur(Blur),
+    Threshold(Threshold),
+}
+
+pub mod image_proto with (ProtocolItems<ImageCmd>)
+
+pub struct ImageActor {
+    pub factor: u32,
+}
+
+impl Handles<Blur> for ImageActor {
+    uses E = ()
+
+    fn handle(mut self, _ message: own Blur) -> u32 {
+        let Blur { ticket } = message
+        ticket.value * self.factor
+    }
+}
+
+impl Handles<Threshold> for ImageActor {
+    uses E = ()
+
+    fn handle(mut self, _ message: own Threshold) -> u32 {
+        message.cutoff + self.factor
+    }
+}
+
+pub struct ImageSink {
+    pub expected_blur: u32,
+    pub expected_threshold: u32,
+}
+
+impl ReplyTo<Blur> for ImageSink {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.expected_blur)
+    }
+}
+
+impl ReplyTo<Threshold> for ImageSink {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.expected_threshold)
+    }
+}
+
+impl Serve<ImageActor, ImageSink> for ImageCmd with (ServeDerive)
+
+#[test]
+fn test_wire_free_non_copy_requests_and_distinct_reply_to() {
+    var actor = ImageActor { factor: 3 }
+    let blur: ImageCmd = <Blur as Member<image_proto::Proto>>::inject(Blur {
+        ticket: NonCopyTicket { value: 7 },
+    })
+    blur.serve(
+        mut actor,
+        ImageSink {
+            expected_blur: 21,
+            expected_threshold: 0,
+        },
+    )
+
+    let threshold: ImageCmd =
+        <Threshold as Member<image_proto::Proto>>::inject(Threshold { cutoff: 10 })
+    threshold.serve(
+        mut actor,
+        ImageSink {
+            expected_blur: 0,
+            expected_threshold: 13,
+        },
+    )
+
+    var direct = Direct {
+        actor: ImageActor { factor: 5 },
+    }
+    assert!(direct.send(Threshold { cutoff: 4 }) == 9)
+}
+
+// A composed protocol demonstrates generated leaf injection and serving over
+// ordinary request structs. Add and Get intentionally share the same reply.
+pub struct Add {
+    pub delta: u32,
+}
+
+impl Request for Add {
+    type Reply = u32
+}
+
+pub struct Get {}
+
+impl Request for Get {
+    type Reply = u32
+}
+
+pub enum CounterRequests {
+    Add(Add),
+    Get(Get),
+}
+
+pub enum CounterProtocol {
+    #[compose]
+    Counter(CounterRequests),
+}
+
+pub mod counter_protocol with (ProtocolItems<CounterProtocol>)
+
+pub struct CounterState {
+    pub count: u32,
+}
+
+pub struct CounterActor {}
+
+impl Handles<Add> for CounterActor {
+    uses E = (state: mut CounterState)
+
+    fn handle(mut self, _ message: own Add) -> u32 uses E {
+        state.count += message.delta
+        state.count
+    }
+}
+
+impl Handles<Get> for CounterActor {
+    uses E = (state: CounterState)
+
+    fn handle(mut self, _ message: own Get) -> u32 uses E {
+        let _ = message
+        state.count
+    }
+}
+
+pub struct ExpectedCounterReply {
+    pub value: u32,
+}
+
+impl ReplyTo<Add> for ExpectedCounterReply {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.value)
+    }
+}
+
+impl ReplyTo<Get> for ExpectedCounterReply {
+    fn put(own self, _ reply: own u32) {
+        assert!(reply == self.value)
+    }
+}
+
+impl Serve<CounterActor, ExpectedCounterReply> for CounterProtocol with (ServeDerive)
+
+#[test]
+fn test_composed_counter_protocol() {
+    var state = CounterState { count: 10 }
+    var actor = CounterActor {}
+
+    let add_five: CounterProtocol =
+        <Add as Member<counter_protocol::Proto>>::inject(Add { delta: 5 })
+    with (CounterState = mut state) {
+        add_five.serve(mut actor, ExpectedCounterReply { value: 15 })
+    }
+    assert!(state.count == 15)
+
+    let add_seven: CounterProtocol =
+        <Add as Member<counter_protocol::Proto>>::inject(Add { delta: 7 })
+    with (CounterState = mut state) {
+        add_seven.serve(mut actor, ExpectedCounterReply { value: 22 })
+    }
+    assert!(state.count == 22)
+
+    let get: CounterProtocol = <Get as Member<counter_protocol::Proto>>::inject(Get {})
+    with (CounterState = mut state) {
+        get.serve(mut actor, ExpectedCounterReply { value: 22 })
+    }
+    assert!(state.count == 22)
+}

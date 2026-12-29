@@ -1,0 +1,157 @@
+use ingot::actor::{Handles, Request}
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{
+    Arm, BindMode, Code, Item, ParamBinding, Pat, PatScope, Ty, Uses, Where, append, bind_param,
+    empty, ident_of, with_variant_pat,
+}
+use core::option::Option
+use core::reflect::{Reflect, Variant, variant_field}
+use ingot::protocol::{fold_protocol, fold_protocol_groups}
+
+/// Request-keyed one-shot continuation consuming `own self` and `own M::Reply`.
+///
+/// Keyed by `M` rather than `M::Reply` so distinct requests sharing the same
+/// reply type route to distinct continuations. Taking `own self` keeps the
+/// interface linear-ready.
+pub trait ReplyTo<M: Request> {
+    fn put(own self, _ reply: own M::Reply)
+}
+
+/// Universal coproduct eliminator over a protocol enum `Self`, dispatching
+/// each variant to `A: Handles<M>` and forwarding its reply to `K: ReplyTo<M>`.
+pub trait Serve<A, K> {
+    uses E
+    fn serve(own self, _ actor: mut A, _ reply_to: own K) uses E
+}
+
+/// Generic `Derive` provider for `Serve<A, K>` using `BindMode::Own` and
+/// qualified effect-row composition (`uses E = (<A as Handles<M_i>>::E, ...)`).
+pub struct ServeDerive {}
+
+impl Copy for ServeDerive {}
+
+fn serve_leaf_arm(
+    _ outer: Variant,
+    _ inner: Option<Variant>,
+    _ leaf_ty: Type,
+    _ actor_ty: Code<Ty>,
+    _ reply_to_ty: Code<Ty>,
+    _ actor: Code<core::meta::Expr>,
+    _ reply_to: Code<core::meta::Expr>,
+) -> Code<Arm> uses (Reflect) {
+    match inner {
+        Option::Some(sv) => with_variant_pat<Arm>(
+            sv,
+            BindMode::Own,
+            |pat: Code<Pat>, scope: PatScope| {
+                let req = scope.field(variant_field(sv, 0))
+                quote {
+                    ${pat} => {
+                        let reply = <${actor_ty} as Handles<${leaf_ty}>>::handle(mut ${actor}, ${req})
+                        <${reply_to_ty} as ReplyTo<${leaf_ty}>>::put(${reply_to}, reply)
+                    }
+                }
+            },
+        ),
+        Option::None => with_variant_pat<Arm>(
+            outer,
+            BindMode::Own,
+            |pat: Code<Pat>, scope: PatScope| {
+                let req = scope.field(variant_field(outer, 0))
+                quote {
+                    ${pat} => {
+                        let reply = <${actor_ty} as Handles<${leaf_ty}>>::handle(mut ${actor}, ${req})
+                        <${reply_to_ty} as ReplyTo<${leaf_ty}>>::put(${reply_to}, reply)
+                    }
+                }
+            },
+        ),
+    }
+}
+
+fn serve_composed_arm(_ outer: Variant, _ sub_arms: Code<Arm>) -> Code<Arm> uses (Reflect) {
+    with_variant_pat<Arm>(outer, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+        let sub_value = scope.field(variant_field(outer, 0))
+        quote {
+            ${pat} => match ${sub_value} {
+                ${sub_arms}
+            },
+        }
+    })
+}
+
+impl<A, K> Derive<trait Serve<A, K>> for ServeDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        fold_protocol(subject, empty<Where>(), |preds: Code<Where>, outer: Variant, inner: Option<Variant>, leaf_ty: Type| {
+            let _ = outer
+            let _ = inner
+            let with_handle = append<Where>(preds, quote { where A: Handles<${leaf_ty}> })
+            append<Where>(with_handle, quote { where K: ReplyTo<${leaf_ty}> })
+        })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        bind_param<Item>(ident_of([97]), |ab: ParamBinding| {
+            let ap = ab.pattern()
+            let av = ab.value()
+            bind_param<Item>(ident_of([107]), |kb: ParamBinding| {
+                let kp = kb.pattern()
+                let kv = kb.value()
+                let actor_ty: Code<Ty> = quote type { A }
+                let reply_to_ty: Code<Ty> = quote type { K }
+
+                let (row_items, arms, _) = fold_protocol_groups(
+                    subject,
+                    (empty<Uses>(), empty<Arm>(), empty<Arm>()),
+                    |state: (Code<Uses>, Code<Arm>, Code<Arm>), outer: Variant, inner: Option<Variant>, leaf_ty: Type| {
+                        let (rows, current_arms, current_subs) = state
+                        let next_rows = append<Uses>(
+                            rows,
+                            quote uses { <A as Handles<${leaf_ty}>>::E },
+                        )
+                        match inner {
+                            Option::Some(_) => (
+                                next_rows,
+                                current_arms,
+                                append<Arm>(
+                                    current_subs,
+                                    serve_leaf_arm(outer, inner, leaf_ty, actor_ty, reply_to_ty, av, kv),
+                                ),
+                            ),
+                            Option::None => {
+                                let direct_arm = serve_leaf_arm(
+                                    outer,
+                                    Option::None,
+                                    leaf_ty,
+                                    actor_ty,
+                                    reply_to_ty,
+                                    av,
+                                    kv,
+                                )
+                                (next_rows, append<Arm>(current_arms, direct_arm), current_subs)
+                            }
+                        }
+                    },
+                    |state: (Code<Uses>, Code<Arm>, Code<Arm>), outer: Variant| {
+                        let (rows, current_arms, current_subs) = state
+                        let composed_arm = serve_composed_arm(outer, current_subs)
+                        (rows, append<Arm>(current_arms, composed_arm), empty<Arm>())
+                    },
+                )
+
+                quote {
+                    uses E = (${..row_items})
+
+                    fn serve(own self, _ target: mut A, _ reply_to: own K) uses E {
+                        let ${ap} = mut target
+                        let ${kp} = reply_to
+                        match self {
+                            ${arms}
+                        }
+                    }
+                }
+            })
+        })
+    }
+}

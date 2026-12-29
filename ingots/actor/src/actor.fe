@@ -1,0 +1,10 @@
+/// A typed request paired with its unique reply type.
+pub trait Request {
+    type Reply
+}
+
+/// Effectful handler answering one request type.
+pub trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ message: own M) -> M::Reply uses E
+}

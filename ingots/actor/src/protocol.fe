@@ -1,0 +1,200 @@
+use ingot::actor::Request
+use core::functional::Fn
+use core::marker::Copy
+use core::meta::{
+    Attr, Code, DiagSite, Expr, Generate, Ident, Item, ParamBinding, append, bind_param,
+    construct_variant, empty, fail, ident_eq, ident_of, init,
+}
+use core::option::Option
+use core::reflect::{
+    AttrValueKind, Reflect, TypeKind, attr_arg_count, attr_name, attr_value_kind, field_ty,
+    is_tuple_variant, kind_of, type_eq, variant, variant_attr, variant_attr_count, variant_count,
+    variant_field, variant_field_count,
+}
+
+/// Marker trait for a finite disjoint sum of `Request` types.
+///
+/// Note on sealing: until first-class sealed traits land, `impl Member<P> for M`
+/// can still be written manually in the defining ingot of `P` or `M`. Use
+/// `ProtocolItems<P>` as the canonical generator.
+pub trait Protocol {
+    type Value
+}
+
+/// Injection witness for request type `Self` in protocol `P`.
+/// Implementations may be handwritten; this trait alone does not establish
+/// that every value of `P::Value` is covered.
+pub trait Member<P: Protocol>: Request {
+    fn inject(_ m: own Self) -> P::Value
+}
+
+/// Finds one `#[compose]` marker after checking every retained attribute.
+/// Reflection cannot distinguish `#[compose]` from `#[compose()]`, or an
+/// unqualified marker from a qualified path ending in `compose`.
+fn compose_attr(_ v: core::reflect::Variant) -> Option<Attr> uses (Reflect) {
+    let compose_id = ident_of("compose")
+    let ac = variant_attr_count(v)
+    var found: Option<Attr> = Option::None
+    var i: usize = 0
+    while i < ac {
+        let a = variant_attr(v, i)
+        if ident_eq(attr_name(a), compose_id) {
+            if attr_arg_count(a) != 0 || attr_value_kind(a) != AttrValueKind::None {
+                fail(DiagSite::Attr(a), "#[compose] does not accept arguments")
+            }
+            match found {
+                Option::Some(_) => fail(DiagSite::Attr(a), "duplicate #[compose] attribute"),
+                Option::None => found = Option::Some(a),
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Checks the enum kind before inspecting its variants.
+fn validate_protocol_type(_ ty: Type, _ site: DiagSite) uses (Reflect) {
+    if kind_of(ty) != TypeKind::Enum {
+        fail(site, "protocol must be an enum")
+    }
+}
+
+fn validate_protocol_variant(_ v: core::reflect::Variant) uses (Reflect) {
+    if !is_tuple_variant(v) || variant_field_count(v) != 1 {
+        fail(DiagSite::Variant(v), "protocol variant must have 1 tuple field")
+    }
+}
+
+/// Traverses and validates protocol leaves in declaration order.
+/// `inner` is absent for direct leaves and present for leaves reached through
+/// an explicitly composed outer variant. After all leaves in a composed child,
+/// `after_composed` runs once with its outer variant, including when the child
+/// has no variants. The returned state is exposed only after the full shape is
+/// checked, so a later shape error cannot return a partial generated result.
+///
+/// Two enum levels are supported. A further composition that points back to
+/// either enum on the active path is diagnosed as a cycle; another nested
+/// composition reports the depth limit. Reuse on a separate branch is valid.
+pub fn fold_protocol_groups<
+    A: Copy,
+    F: Fn(A, core::reflect::Variant, Option<core::reflect::Variant>, Type) -> A,
+    G: Fn(A, core::reflect::Variant) -> A,
+>(
+    _ subject: Type,
+    _ init: A,
+    _ step: F,
+    _ after_composed: G,
+) -> A uses (Reflect, F::E, G::E) {
+    validate_protocol_type(subject, DiagSite::Type(subject))
+    var state = init
+    let vc = variant_count(subject)
+    var i: usize = 0
+    while i < vc {
+        let outer = variant(subject, i)
+        validate_protocol_variant(outer)
+        let payload_ty = field_ty(variant_field(outer, 0))
+        match compose_attr(outer) {
+            Option::None => state = step(state, outer, Option::None, payload_ty),
+            Option::Some(marker) => {
+                // Reject a back edge before revisiting any earlier siblings.
+                if type_eq(payload_ty, subject) {
+                    fail(DiagSite::Attr(marker), "cyclical #[compose] on an active protocol path")
+                }
+                validate_protocol_type(payload_ty, DiagSite::Attr(marker))
+                let svc = variant_count(payload_ty)
+                var j: usize = 0
+                while j < svc {
+                    let inner = variant(payload_ty, j)
+                    validate_protocol_variant(inner)
+                    let leaf_ty = field_ty(variant_field(inner, 0))
+                    match compose_attr(inner) {
+                        Option::None => {
+                            state = step(state, outer, Option::Some(inner), leaf_ty)
+                        }
+                        Option::Some(marker) => {
+                            if type_eq(leaf_ty, subject) || type_eq(leaf_ty, payload_ty) {
+                                fail(DiagSite::Attr(marker), "cyclical #[compose] on an active protocol path")
+                            }
+                            fail(DiagSite::Attr(marker), "nested #[compose] beyond 2 levels is not supported")
+                        }
+                    }
+                    j += 1
+                }
+                state = after_composed(state, outer)
+            }
+        }
+        i += 1
+    }
+    state
+}
+
+/// Visits ordered protocol leaves without a composed-child boundary callback.
+pub fn fold_protocol<
+    A: Copy,
+    F: Fn(A, core::reflect::Variant, Option<core::reflect::Variant>, Type) -> A,
+>(
+    _ subject: Type,
+    _ init: A,
+    _ step: F,
+) -> A uses (Reflect, F::E) {
+    fold_protocol_groups(subject, init, step, |state: A, outer: core::reflect::Variant| {
+        let _ = outer
+        state
+    })
+}
+
+fn emit_member_impls(
+    _ proto_name: Ident,
+    _ protocol_ty: Type,
+) -> Code<Item> uses (Reflect) {
+    fold_protocol(
+        protocol_ty,
+        empty<Item>(),
+        |items: Code<Item>, outer: core::reflect::Variant, inner: Option<core::reflect::Variant>, payload_ty: Type| {
+            let member_impl: Code<Item> = bind_param<Item>(ident_of([109]), |mb: ParamBinding| {
+                let mp = mb.pattern()
+                let mv = mb.value()
+                let injection: Code<Expr> = match inner {
+                    Option::Some(iv) => {
+                        let inner_ctor = construct_variant(iv, init(mv))
+                        construct_variant(outer, init(inner_ctor))
+                    },
+                    Option::None => construct_variant(outer, init(mv)),
+                }
+                quote {
+                    impl Member<${proto_name}> for ${payload_ty} {
+                        fn inject(_ m: own Self) -> ${protocol_ty} {
+                            let ${mp} = m
+                            ${injection}
+                        }
+                    }
+                }
+            })
+            append<Item>(items, member_impl)
+        },
+    )
+}
+
+/// Module generator emitting `pub struct Proto {}`, `impl Protocol for Proto`,
+/// and flattened `impl Member<Proto> for M` for every leaf request in `P`
+/// (including `#[compose]` sub-protocols). Duplicate members are rejected by
+/// trait coherence (`5-0001`).
+pub struct ProtocolItems<P> {}
+
+impl<P> Copy for ProtocolItems<P> {}
+
+impl<P> Generate for ProtocolItems<P> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let p_ty: Type = P
+        let proto_name: Ident = ident_of([80, 114, 111, 116, 111]) // "Proto"
+        let proto_impl: Code<Item> = quote {
+            pub struct ${proto_name} {}
+            impl Copy for ${proto_name} {}
+            impl Protocol for ${proto_name} {
+                type Value = ${p_ty}
+            }
+        }
+        let members = emit_member_impls(proto_name, p_ty)
+        append<Item>(proto_impl, members)
+    }
+}
