@@ -1,17 +1,36 @@
 # Two documents behind one generated protocol
 
-The test opens two documents, inserts `B` and then `A` at position zero on the left, and inserts `X` on the right. The resulting texts must be `AB` and `X`. It compares generated dispatch with two separate direct callers, checks which continuation receives the reply, and counts saves. Closing one document prevents further edits and saves on that document. Reading its final text is still allowed.
+Closing the left document leaves the right one open.
 
-`Both<Document, Document>` keeps both states. The request types `Left<M>` and `Right<M>` distinguish the destinations, even when both handlers and both reply types are identical. `ProtocolItems` generates each injection on a marker in the consumer ingot. Existing callers can still use `<M as Member<P>>::inject`.
+```fe
+var docs = Both { left: new_doc(), right: new_doc() }
+let _ = docs.handle(Left { message: Close {} })
+assert!(!docs.left.open && docs.right.open)
+```
 
-`ServeDerive` combines the effects of every possible command. Serving `Commands` needs a mutable `Store` even when the request happens to be a read. The second test generates `Reads` from the same two read requests and serves them without storage. Both tests use synchronous continuations. They make no claim about queued delivery or outstanding requests at shutdown.
+To pass both destinations through one interface, the application declares
+`Commands` and generates the conversions.
 
-From the repository root, use an Fe build that supports the chosen backend.
+```fe
+pub mod membership with (ProtocolItems<Commands>)
+```
+
+For a request `msg` of type `Left<Close>`, the generated route builds
+`Commands::First(First::Close(msg))`. The generated `Serve` implementation
+then calls the left handler and forwards its reply to the caller.
+
+The [tests](src/tests.fe) compare the generated routes with direct calls.
+Two inserts on the left and one on the right produce `AB` and `X`. A closed
+document can still be read. It refuses edits and saves.
+
+The full protocol needs a mutable `Store` because it includes `Save`.
+A separate `Reads` protocol serves the same two read requests without
+storage. All calls are synchronous.
+
+From the repository root, each command runs the three tests on one backend.
 
 ```sh
 fe test --backend native --jobs 1 ingots/actor/tests/document
 fe test --backend wasm --jobs 1 ingots/actor/tests/document
 fe test --backend sonatina --jobs 1 ingots/actor/tests/document
 ```
-
-Each command runs both tests. The four-byte buffer keeps the insertion and refusal cases small.
