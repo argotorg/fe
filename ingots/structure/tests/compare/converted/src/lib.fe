@@ -1,0 +1,164 @@
+//! A small ordinary-Fe test of nominal representation conversions.
+
+use core::Functor
+use core::derive::Derive
+use core::meta::{
+    BindMode, Code, DiagSite, Init, Item, Pat, PatScope,
+    append, construct_applied, fail, ident_of, init, with_applied_type_pat,
+}
+use core::reflect::{Reflect, all_fields_visible, app_arg, field, field_count}
+use structure::{LScan, Monoid, Pair, Zip}
+
+trait Represent where Self: * -> * {
+    type Repr: * -> *
+    fn into_repr<A>(self: own Self<A>) -> Self::Repr<A>
+    fn from_repr<A>(_ value: own Self::Repr<A>) -> Self<A>
+}
+
+/// Derives both owned directions for a two-field unary nominal family.
+struct RepresentDerive<R: * -> *> {}
+impl<R: * -> *> Copy for RepresentDerive<R> {}
+
+impl<R: * -> *> Derive<trait Represent> for RepresentDerive<R> {
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let repr = app_arg(Self, 0)
+        quote { type Repr = ${repr} }
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let repr = app_arg(Self, 0)
+        if !all_fields_visible(subject) || !all_fields_visible(repr) {
+            fail(DiagSite::Call, "Both families must expose all their fields to the provider")
+        }
+        if field_count(subject) != 2 || field_count(repr) != 2 {
+            fail(DiagSite::Call, "RepresentDerive requires two-field input and representation families")
+        }
+
+        let a = ident_of([65])
+        let arg = quote type { ${a} }
+        let source0 = field(subject, 0)
+        let source1 = field(subject, 1)
+        let repr0 = field(repr, 0)
+        let repr1 = field(repr, 1)
+
+        let into_repr: Code<Item> = with_applied_type_pat<Item>(
+            subject,
+            arg,
+            BindMode::Own,
+            |pat: Code<Pat>, scope: PatScope| {
+                let inits = append<Init>(init(scope.field(source0)), init(scope.field(source1)))
+                let built = construct_applied(repr, arg, inits)
+                quote {
+                    fn into_repr<A>(self: own Self<A>) -> Self::Repr<A> {
+                        match self { ${pat} => ${built} }
+                    }
+                }
+            },
+        )
+
+        let from_repr: Code<Item> = with_applied_type_pat<Item>(
+            repr,
+            arg,
+            BindMode::Own,
+            |pat: Code<Pat>, scope: PatScope| {
+                let inits = append<Init>(init(scope.field(repr0)), init(scope.field(repr1)))
+                let built = construct_applied(subject, arg, inits)
+                quote {
+                    fn from_repr<A>(_ value: own Self::Repr<A>) -> Self<A> {
+                        match value { ${pat} => ${built} }
+                    }
+                }
+            },
+        )
+
+        append<Item>(into_repr, from_repr)
+    }
+}
+
+/// This is the only opt-in mapping from the nominal family to its layout.
+struct Duo<A> {
+    a: A,
+    b: A,
+}
+impl Represent for Duo with (RepresentDerive<Pair>)
+
+fn map_represented<C: * -> * + Represent, A, B, F: Fn(own A) -> B>(
+    _ xs: own C<A>,
+    _ f: F,
+) -> C<B> uses F::E
+    where C::Repr: Functor
+{
+    let represented: C::Repr<A> = C::into_repr(xs)
+    let mapped: C::Repr<B> = C::Repr::map(represented, f)
+    C::from_repr(mapped)
+}
+
+fn zip_represented<C: * -> * + Represent, A, B>(
+    _ left: own C<A>,
+    _ right: own C<B>,
+) -> C<(A, B)>
+    where C::Repr: Zip
+{
+    let left_repr: C::Repr<A> = C::into_repr(left)
+    let right_repr: C::Repr<B> = C::into_repr(right)
+    let zipped: C::Repr<(A, B)> = C::Repr::zip(left_repr, right_repr)
+    C::from_repr(zipped)
+}
+
+struct Token { value: u32 }
+struct Tag { value: u32 }
+
+fn tag(_ token: own Token) -> Tag {
+    Tag { value: token.value + 10 }
+}
+
+struct Stamp { value: u32 }
+
+fn combine(_ pair: own (Token, Stamp)) -> u32 {
+    let (token, stamp) = pair
+    token.value * 100 + stamp.value
+}
+
+fn scan_represented<C: * -> * + Represent, M: Monoid<A>, A: Copy>(
+    _ xs: own C<A>,
+) -> (C<A>, A) uses M::E
+    where C::Repr: LScan
+{
+    let (prefixes, total) = C::Repr::lscan<M, A>(C::into_repr(xs))
+    (C::from_repr(prefixes), total)
+}
+
+// Function composition makes a reversed scan distinguishable from a forward scan.
+struct Affine { scale: u32, offset: u32 }
+impl Copy for Affine {}
+
+struct Compose {}
+impl Monoid<Affine> for Compose {
+    fn empty() -> Affine { Affine { scale: 1, offset: 0 } }
+    fn op(_ f: own Affine, _ g: own Affine) -> Affine {
+        Affine { scale: f.scale * g.scale, offset: f.scale * g.offset + f.offset }
+    }
+}
+
+#[unsafe(export)]
+pub fn map_pair(_ a: u32, _ b: u32) -> u32 {
+    let xs = Duo { a: Token { value: a }, b: Token { value: b } }
+    let ys: Duo<Tag> = map_represented(xs, tag)
+    ys.a.value * 3 + ys.b.value
+}
+
+#[unsafe(export)]
+pub fn zip_pair(_ a: u32, _ b: u32) -> u32 {
+    let xs = Duo { a: Token { value: a }, b: Token { value: b } }
+    let ys = Duo { a: Stamp { value: b * 2 + 1 }, b: Stamp { value: a * 3 + 2 } }
+    let pairs: Duo<(Token, Stamp)> = zip_represented(xs, ys)
+    let zs: Duo<u32> = map_represented(pairs, combine)
+    zs.a * 7 + zs.b
+}
+
+#[unsafe(export)]
+pub fn scan_pair(_ a: u32, _ b: u32) -> u32 {
+    let xs = Duo { a: Affine { scale: 2, offset: a }, b: Affine { scale: 3, offset: b } }
+    let (p, t) = scan_represented<Duo, Compose, Affine>(xs)
+    t.scale + t.offset * 5 + p.b.offset * 7 + p.b.scale * 11 + p.a.scale * 17 + p.a.offset
+}

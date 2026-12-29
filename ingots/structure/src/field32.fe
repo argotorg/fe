@@ -1,0 +1,208 @@
+//! Fields stored in one `u32`, for targets whose natural word is 32 bits.
+//!
+//! `Fp16<P, G>` is the integers modulo the prime `P` with `G` a generator of
+//! the multiplicative group, stored canonically.
+//!
+//! `Mont31<P, G>` is the integers modulo an odd prime `P < 2^31`, stored as
+//! `x * 2^32 mod P` (Montgomery form, `R = 2^32`). Multiplication uses the
+//! active target root's `std::root::WideningMul` capability (`mul_wide_u32`
+//! returning `(lo, hi)` with `hi * 2^32 + lo == a * b`).
+
+use core::{Copy, Add, Sub, Mul, Eq}
+use core::ops::{WrappingMul, WrappingSub}
+use ingot::field::{Field, NttField, pow_by}
+pub use std::root::{LimbMul32, MulWide32, WideningMul, mul_wide_u32}
+
+#[cfg(target = "native")]
+pub use std::root::NativeMul32
+
+#[cfg(target = "wasm")]
+pub use std::root::NativeMul32
+
+#[cfg(target = "evm")]
+pub use std::root::NativeMul32
+
+// ------------------------------------------------------------ one word
+
+/// Integers modulo the prime `P` stored canonically in one `u32`, with `G` a
+/// generator of the multiplicative group.
+pub struct Fp16<const P: u32, const G: u32> where P >= 2, P <= 65536 { v: u32 }
+impl<const P: u32, const G: u32> Copy for Fp16<P, G> {}
+impl<const P: u32, const G: u32> Eq for Fp16<P, G> {
+    fn eq(self, _ other: Self) -> bool { self.v == other.v }
+}
+impl<const P: u32, const G: u32> Add for Fp16<P, G> {
+    fn add(own self, _ other: own Self) -> Self {
+        let s: u32 = self.v + other.v
+        if s >= P { Fp16 { v: s - P } } else { Fp16 { v: s } }
+    }
+}
+impl<const P: u32, const G: u32> Sub for Fp16<P, G> {
+    fn sub(own self, _ other: own Self) -> Self {
+        if self.v >= other.v { Fp16 { v: self.v - other.v } } else { Fp16 { v: self.v + P - other.v } }
+    }
+}
+impl<const P: u32, const G: u32> Mul for Fp16<P, G> {
+    fn mul(own self, _ other: own Self) -> Self { Fp16 { v: (self.v * other.v) % P } }
+}
+impl<const P: u32, const G: u32> Field for Fp16<P, G> {
+    type Rep = u32
+    const MODULUS: u32 = P
+    fn zero() -> Self { Fp16 { v: 0 } }
+    fn one() -> Self { Fp16 { v: 1 } }
+    fn fmul(self, _ other: Self) -> Self { self * other }
+    fn from_rep(_ r: u32) -> Self { Fp16 { v: r % P } }
+    fn to_rep(self) -> u32 { self.v }
+    fn inv(self) -> Self { if P == 2 { self } else { pow_by(self, P - 2) } }
+}
+impl<const P: u32, const G: u32> NttField for Fp16<P, G> {
+    const TWO_ADICITY: usize = two_adicity_u32(P)
+    fn primitive_root(_ n: usize) -> Self {
+        let order: usize = (P - 1) as usize
+        assert(order % n == 0)
+        pow_by(Self::from_rep(G), order / n)
+    }
+}
+
+// ------------------------------------------------------------ 31-bit Montgomery
+
+/// `-p^(-1) mod 2^32` for odd `p`, by Newton iteration.
+const fn neg_inv_u32(_ p: u32) -> u32 {
+    assert(p % 2 == 1)
+    var x: u32 = p
+    var i: u32 = 0
+    while i < 4 {
+        x = x.wrapping_mul((2 as u32).wrapping_sub(p.wrapping_mul(x)))
+        i = i + 1
+    }
+    (0 as u32).wrapping_sub(x)
+}
+
+/// `2^k mod p` for `p < 2^31`, by doubling.
+const fn pow2_mod(_ k: u32, _ p: u32) -> u32 {
+    var r: u32 = 1 % p
+    var i: u32 = 0
+    while i < k {
+        r = r + r
+        if r >= p { r = r - p }
+        i = i + 1
+    }
+    r
+}
+
+/// The largest `k` with `2^k` dividing `p - 1`, for `p >= 2`.
+const fn two_adicity_u32(_ p: u32) -> usize {
+    var k: usize = 0
+    var q: u32 = p - 1
+    while q % 2 == 0 {
+        q = q / 2
+        k = k + 1
+    }
+    k
+}
+
+static_assert(neg_inv_u32(2013265921) == 2013265919)
+static_assert(pow2_mod(32, 2013265921) == 268435454)
+static_assert(pow2_mod(64, 2013265921) == 1172168163)
+
+/// Integers modulo the odd prime `P`, `3 <= P < 2^31`, with `G` a generator
+/// of the multiplicative group, stored as `x * 2^32 mod P` in one `u32`.
+pub struct Mont31<const P: u32, const G: u32> where P >= 3, P < 2147483648, P % 2 == 1 { m: u32 }
+
+impl<const P: u32, const G: u32> Mont31<P, G> {
+    /// Reduced residue for transport between operations in a fixed scale.
+    pub fn residue(self) -> u32 { self.m }
+    pub fn from_residue(_ word: u32) -> Self { Mont31 { m: word % P } }
+
+    /// `-P^(-1) mod 2^32`.
+    const NEG_PINV: u32 = neg_inv_u32(P)
+    /// `2^32 mod P`, the stored form of one.
+    const R1: u32 = pow2_mod(32, P)
+    /// `2^64 mod P`.
+    const R2: u32 = pow2_mod(64, P)
+
+    /// `t * 2^(-32) mod P` for `t = hi * 2^32 + lo < P * 2^32`; result below `P`.
+    fn redc(_ lo: u32, _ hi: u32) -> u32 uses (WideningMul) {
+        let q: u32 = lo.wrapping_mul(Self::NEG_PINV)
+        let (_ql, qh) = mul_wide_u32(q, P)
+        let carry: u32 = if lo == 0 { 0 } else { 1 }
+        let u: u32 = hi + qh + carry
+        if u >= P { u - P } else { u }
+    }
+}
+
+impl<const P: u32, const G: u32> Copy for Mont31<P, G> {}
+impl<const P: u32, const G: u32> Eq for Mont31<P, G> {
+    fn eq(self, _ other: Self) -> bool { self.m == other.m }
+}
+impl<const P: u32, const G: u32> Add for Mont31<P, G> {
+    fn add(own self, _ other: own Self) -> Self {
+        let s: u32 = self.m + other.m
+        if s >= P { Mont31 { m: s - P } } else { Mont31 { m: s } }
+    }
+}
+impl<const P: u32, const G: u32> Sub for Mont31<P, G> {
+    fn sub(own self, _ other: own Self) -> Self {
+        if self.m >= other.m { Mont31 { m: self.m - other.m } } else { Mont31 { m: self.m + P - other.m } }
+    }
+}
+impl<const P: u32, const G: u32> Field for Mont31<P, G> {
+    uses E = (WideningMul)
+    type Rep = u32
+    const MODULUS: u32 = P
+    fn zero() -> Self { Mont31 { m: 0 } }
+    fn one() -> Self { Mont31 { m: Self::R1 } }
+    fn fmul(self, _ other: Self) -> Self uses E {
+        let (lo, hi) = mul_wide_u32(self.m, other.m)
+        Mont31 { m: Self::redc(lo, hi) }
+    }
+    fn from_rep(_ r: u32) -> Self uses E {
+        let (lo, hi) = mul_wide_u32(r % P, Self::R2)
+        Mont31 { m: Self::redc(lo, hi) }
+    }
+    fn to_rep(self) -> u32 uses E { Self::redc(self.m, 0) }
+    fn inv(self) -> Self uses E { pow_by(self, P - 2) }
+}
+impl<const P: u32, const G: u32> NttField for Mont31<P, G> {
+    uses NttE = (WideningMul)
+    const TWO_ADICITY: usize = two_adicity_u32(P)
+    fn primitive_root(_ n: usize) -> Self uses NttE {
+        let order: usize = (P - 1) as usize
+        assert(order % n == 0)
+        pow_by(Self::from_rep(G), order / n)
+    }
+}
+
+/// Modulus 17, generator 3, stored canonically in one `u32`; 2-adicity 4.
+pub type F17U32 = Fp16<17, 3>
+/// Modulus 2^31 - 2^27 + 1, generator 31, in Montgomery form; 2-adicity 27.
+pub type BabyBear31 = Mont31<2013265921, 31>
+
+/// Pure 32-bit Montgomery reduction for BabyBear31 (`P = 2013265921`).
+const fn babybear_redc(_ lo: u32, _ hi: u32) -> u32 {
+    let p: u32 = 2013265921
+    let neg_pinv: u32 = 2013265919
+    let q: u32 = lo.wrapping_mul(neg_pinv)
+    let (_ql, qh) = LimbMul32::mul_wide(q, p)
+    let carry: u32 = if lo == 0 { 0 } else { 1 }
+    let u: u32 = hi + qh + carry
+    if u >= p { u - p } else { u }
+}
+
+const fn babybear_mul_mont(_ a: u32, _ b: u32) -> u32 {
+    let (lo, hi) = LimbMul32::mul_wide(a, b)
+    babybear_redc(lo, hi)
+}
+
+/// Canonical primitive root for a closed transform size, computed in pure `u32`.
+pub const fn babybear_root<const N: usize>() -> u32 where N > 0, 2013265920 % N == 0 {
+    var root: u32 = babybear_mul_mont(31, 1172168163)
+    var omega: u32 = 268435454
+    var exponent: usize = 2013265920 / N
+    while exponent > 0 {
+        if exponent % 2 == 1 { omega = babybear_mul_mont(omega, root) }
+        root = babybear_mul_mont(root, root)
+        exponent = exponent / 2
+    }
+    babybear_redc(omega, 0)
+}
