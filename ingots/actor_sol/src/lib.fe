@@ -1,0 +1,155 @@
+use actor::{Handles, Request}
+use actor::protocol::fold_protocol
+use abi::{SolDecode, SolEncode, SolError, encode_sol_to}
+use core::codec::{ByteCursor, ByteSeq, ByteSink}
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{Arm, Code, Item, ParamBinding, Uses, Where, append, bind_param, empty, ident_of}
+use core::option::Option
+use core::reflect::{Reflect, Variant}
+use core::result::Result
+
+/// Associates a request with its four-byte Solidity function selector.
+pub trait SolWire: Request + SolDecode {
+    const SELECTOR: u32
+}
+
+/// Unknown covers absent or unrecognized selectors. Malformed carries the decoder error.
+/// Reply carries an encoding error after the handler has run. Its state changes persist.
+pub enum DispatchError {
+    Unknown,
+    Malformed(SolError),
+    Reply(SolError),
+}
+
+/// Dispatches calldata using permissive ABI decoding starting immediately after the selector.
+/// The sink is aborted if dispatch fails before invoking a handler.
+pub trait SolEntry<A> {
+    uses E
+    fn enter<S: ByteSeq + Copy, K: ByteSink>(
+        _ target: mut A,
+        _ input: own S,
+        _ sink: own K,
+    ) -> Result<DispatchError, K::Output> uses E
+}
+
+/// Decode one selected request before giving its handler access to the actor.
+pub fn dispatch_sol<M: SolWire, A: Handles<M>, S: ByteSeq + Copy, K: ByteSink>(
+    _ target: mut A,
+    _ payload: own ByteCursor<S>,
+    _ sink: own K,
+) -> Result<DispatchError, K::Output>
+uses <A as Handles<M>>::E
+where M::Reply: SolEncode
+{
+    let request = match M::decode_permissive(payload) {
+        Result::Ok(req) => req,
+        Result::Err(e) => {
+            sink.abort()
+            return Result::Err(DispatchError::Malformed(e))
+        },
+    }
+    let reply = target.handle(request)
+    match encode_sol_to(reply, sink) {
+        Result::Ok(out) => Result::Ok(out),
+        Result::Err(e) => Result::Err(DispatchError::Reply(e)),
+    }
+}
+
+/// Generates one selector match over the leaves of a protocol.
+pub struct SolEntryItems {}
+impl Copy for SolEntryItems {}
+
+impl<A> Derive<trait SolEntry<A>> for SolEntryItems {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        fold_protocol(
+            subject,
+            empty<Where>(),
+            |ps: Code<Where>, outer: Variant, inner: Option<Variant>, leaf: Type| {
+                let p = append<Where>(ps, quote { where ${leaf}: SolWire })
+                let q = append<Where>(p, quote { where A: Handles<${leaf}> })
+                append<Where>(q, quote { where <${leaf} as Request>::Reply: SolEncode })
+            },
+        )
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        bind_param<Item>(
+            ident_of("target"),
+            |a: ParamBinding| {
+                bind_param<Item>(
+                    ident_of("payload"),
+                    |c: ParamBinding| {
+                        bind_param<Item>(
+                            ident_of("sink"),
+                            |k: ParamBinding| {
+                                let ap = a.pattern()
+                                let av = a.value()
+                                let cp = c.pattern()
+                                let cv = c.value()
+                                let kp = k.pattern()
+                                let kv = k.value()
+                                let (rows, arms) = fold_protocol(
+                                    subject,
+                                    (empty<Uses>(), empty<Arm>()),
+                                    |
+                                        state: (Code<Uses>, Code<Arm>),
+                                        outer: Variant,
+                                        inner: Option<Variant>,
+                                        leaf: Type
+                                    | {
+                                        let (rows, arms) = state
+                                        let arm: Code<
+                                            Arm,
+                                        > = quote {
+                            <${leaf} as SolWire>::SELECTOR => {
+                                dispatch_sol<${leaf}, A, _, _>(mut ${av}, ${cv}, ${kv})
+                            }
+                        }
+                                        (
+                                            append<Uses>(
+                                                rows,
+                                                quote uses { <A as Handles<${leaf}>>::E },
+                                            ),
+                                            append<Arm>(arms, arm),
+                                        )
+                                    },
+                                )
+                                quote {
+                                    uses E = (${..rows})
+                                    fn enter<S: ByteSeq + Copy, K: ByteSink>(
+                                        _ target: mut A,
+                                        _ input: own S,
+                                        _ sink: own K,
+                                    ) -> Result<DispatchError, K::Output>
+                                    uses E
+                                    {
+                                        let (selector, payload) = match ByteCursor::new(input)
+                                            .read_be_u32() {
+                                            Result::Ok(pair) => pair,
+                                            Result::Err(_) => {
+                                                sink.abort()
+                                                return Result::Err(DispatchError::Unknown)
+                                            },
+                                        }
+                                        let ${ap} = mut target
+                                        let ${cp} = payload
+                                        let ${kp} = sink
+                                        match selector {
+                                ${arms}
+                                _ => {
+                                    (${cv}).abort()
+                                    (${kv}).abort()
+                                    Result::Err(DispatchError::Unknown)
+                                }
+                            }
+                                    }
+                                }
+                            },
+                        )
+                    },
+                )
+            },
+        )
+    }
+}

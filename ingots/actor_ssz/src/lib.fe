@@ -1,0 +1,235 @@
+use actor::{Handles, Request}
+use core::codec::{ByteCursor, ByteSeq, ByteSink, CodecError, write_le_u32}
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{Arm, Code, Item, ParamBinding, Uses, Where, append, bind_param, empty, ident_of}
+use core::ptr::{MemBuffer, MemVec}
+use core::option::Option
+use core::reflect::{Reflect, Variant}
+use core::result::Result
+use actor::protocol::fold_protocol
+use ssz::basic::{SszDecode, SszEncode}
+use ssz::error::SszError
+
+/// Pure, zero-unsafe `ByteSink` backed by `core::ptr::MemVec<u8>`, returning a `MemBuffer`.
+pub struct MemBufferSink { buf: MemVec<u8> }
+
+impl MemBufferSink {
+    pub fn with_capacity(_ cap: usize) -> Self {
+        Self { buf: MemVec<u8>::with_capacity(cap) }
+    }
+}
+
+impl ByteSink for MemBufferSink {
+    type Output = MemBuffer
+
+    fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self> {
+        var out = self.buf
+        var i: usize = 0
+        while i < N {
+            out.push(bytes[i])
+            i += 1
+        }
+        Result::Ok(Self { buf: out })
+    }
+
+    fn finish(own self) -> Result<CodecError, MemBuffer> {
+        Result::Ok(self.buf.into_array().into_buffer())
+    }
+}
+
+/// Wire metadata for an SSZ-dispatched `Request`.
+pub trait SszWire: Request + SszEncode + SszDecode {
+    const SELECTOR: u32
+}
+
+/// Outcome of a single-input SSZ entry dispatch with strict wire framing.
+pub enum SszOutcome {
+    Replied(MemBuffer),
+    Unknown,
+    Malformed(SszError),
+    /// Reply encoding failed after the handler ran. Its state changes persist.
+    Reply(SszError),
+}
+
+/// Optional fallback handler invoked only when the SSZ selector is short or unknown.
+pub trait SszFallback<A> {
+    uses E
+    fn fallback<S: ByteSeq + Copy>(mut self, _ target: mut A, _ input: S) -> SszOutcome uses E
+}
+
+/// Default no-op SSZ fallback returning `SszOutcome::Unknown`.
+pub struct SszInert {}
+
+impl Copy for SszInert {}
+
+impl<A> SszFallback<A> for SszInert {
+    uses E = ()
+
+    fn fallback<S: ByteSeq + Copy>(mut self, _ target: mut A, _ input: S) -> SszOutcome
+    uses E
+    {
+        let _ = target
+        let _ = input
+        SszOutcome::Unknown
+    }
+}
+
+/// Encodes `(M::SELECTOR || payload)` as a canonical SSZ request frame into a `MemBuffer`.
+pub fn encode_ssz_request<M: SszWire>(_ message: M) -> Result<SszError, MemBuffer> {
+    let sink = MemBufferSink::with_capacity(4 + message.encoded_len())
+    let s1 = match write_le_u32(sink, M::SELECTOR) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            return Result::Err(SszError::from_codec(e))
+        },
+    }
+    let s2 = match message.encode_to(s1) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    match s2.finish() {
+        Result::Ok(buf) => Result::Ok(buf),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+/// Encodes an SSZ reply value into a `MemBuffer`.
+pub fn encode_ssz_reply<R: SszEncode>(_ reply: R) -> SszOutcome {
+    let sink = MemBufferSink::with_capacity(reply.encoded_len())
+    let s1 = match reply.encode_to(sink) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            return SszOutcome::Reply(e)
+        },
+    }
+    match s1.finish() {
+        Result::Ok(buf) => SszOutcome::Replied(buf),
+        Result::Err(e) => SszOutcome::Reply(SszError::from_codec(e)),
+    }
+}
+
+/// Decode the complete payload before invoking the selected handler.
+pub fn dispatch_ssz<M: SszWire, A: Handles<M>, S: ByteSeq + Copy>(
+    _ target: mut A,
+    _ payload: own ByteCursor<S>,
+) -> SszOutcome
+uses <A as Handles<M>>::E
+where M::Reply: SszEncode
+{
+    match M::ssz_decode(payload) {
+        Result::Ok(req) => encode_ssz_reply(target.handle(req)),
+        Result::Err(e) => SszOutcome::Malformed(e),
+    }
+}
+
+/// Flat single-input SSZ entry for protocol `Self` over actor `A` and fallback `F`.
+/// Enforces strict wire framing (rejects trailing bytes via `SszDecode` / `ByteCursor::finish`).
+pub trait SszEntry<A, F> {
+    uses E
+    fn enter<S: ByteSeq + Copy>(_ target: mut A, _ fallback: mut F, _ input: S) -> SszOutcome uses E
+}
+
+/// Generic `Derive` provider for `SszEntry<A, F>` emitting a flat `match sel`
+/// jump table with qualified effect-row composition.
+pub struct SszEntryItems {}
+
+impl Copy for SszEntryItems {}
+
+impl<A, F: SszFallback<A>> Derive<trait SszEntry<A, F>> for SszEntryItems {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        fold_protocol(
+            subject,
+            empty<Where>(),
+            |preds: Code<Where>, outer: Variant, inner: Option<Variant>, leaf_ty: Type| {
+                let _ = outer
+                let _ = inner
+                let with_wire = append<Where>(preds, quote { where ${leaf_ty}: SszWire })
+                let with_handle = append<Where>(with_wire, quote { where A: Handles<${leaf_ty}> })
+                append<Where>(
+                    with_handle,
+                    quote { where <${leaf_ty} as Request>::Reply: SszEncode },
+                )
+            },
+        )
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        bind_param<Item>(
+            ident_of("target"),
+            |ab: ParamBinding| {
+                let ap = ab.pattern()
+                let av = ab.value()
+                bind_param<Item>(
+                    ident_of("payload"),
+                    |cb: ParamBinding| {
+                        let cp = cb.pattern()
+                        let cv = cb.value()
+
+                        let (row_items, arms) = fold_protocol(
+                            subject,
+                            (quote uses { <F as SszFallback<A>>::E }, empty<Arm>()),
+                            |
+                                state: (Code<Uses>, Code<Arm>),
+                                outer: Variant,
+                                inner: Option<Variant>,
+                                leaf_ty: Type
+                            | {
+                                let _ = outer
+                                let _ = inner
+                                let (rows, old_arms) = state
+                                let next_rows = append<Uses>(
+                                    rows,
+                                    quote uses { <A as Handles<${leaf_ty}>>::E },
+                                )
+                                let arm: Code<
+                                    Arm,
+                                > = quote {
+                            <${leaf_ty} as SszWire>::SELECTOR => {
+                                dispatch_ssz<${leaf_ty}, A, _>(mut ${av}, ${cv})
+                            }
+                        }
+                                (next_rows, append<Arm>(old_arms, arm))
+                            },
+                        )
+
+                        quote {
+                            uses E = (${..row_items})
+
+                            fn enter<S: ByteSeq + Copy>(
+                                _ target: mut A,
+                                _ fallback: mut F,
+                                _ input: S,
+                            ) -> SszOutcome
+                            uses E
+                            {
+                                let (sel, payload_cur) = match ByteCursor::new(input)
+                                    .read_le_u32() {
+                                    Result::Ok(pair) => pair,
+                                    Result::Err(_) => {
+                                        return <F as SszFallback<A>>::fallback(
+                                            mut fallback,
+                                            mut target,
+                                            input,
+                                        )
+                                    },
+                                }
+                                let ${ap} = mut target
+                                let ${cp} = payload_cur
+                                match sel {
+                            ${arms}
+                            _ => {
+                                (${cv}).abort()
+                                <F as SszFallback<A>>::fallback(mut fallback, mut ${av}, input)
+                            }
+                        }
+                            }
+                        }
+                    },
+                )
+            },
+        )
+    }
+}

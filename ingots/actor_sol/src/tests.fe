@@ -1,0 +1,168 @@
+use abi::{SolDecode, SolDynBytes, SolLayout, SolProduct}
+use actor::{Handles, Request}
+use core::codec::{ArraySink, ByteSeq}
+use core::marker::Copy
+use core::result::Result
+use ingot::{DispatchError, SolEntry, SolEntryItems, SolWire}
+
+pub struct Add { pub delta: u32 }
+pub struct Get {}
+impl Request for Add {
+    type Reply = u32
+}
+impl Request for Get {
+    type Reply = u32
+}
+impl SolLayout for Add with (SolProduct)
+impl SolDecode for Add with (SolProduct)
+impl SolLayout for Get with (SolProduct)
+impl SolDecode for Get with (SolProduct)
+impl SolWire for Add {
+    const SELECTOR: u32 = 0xcbe3a072
+}
+impl SolWire for Get {
+    const SELECTOR: u32 = 0x6d4ce63c
+}
+
+pub struct Counter { pub count: u32 }
+impl Handles<Add> for Counter {
+    uses E = ()
+    fn handle(mut self, _ req: own Add) -> u32 {
+        self.count += req.delta
+        self.count
+    }
+}
+impl Handles<Get> for Counter {
+    uses E = ()
+    fn handle(mut self, _ req: own Get) -> u32 {
+        self.count
+    }
+}
+
+pub struct AddBytes { pub payload: SolDynBytes<8> }
+impl Request for AddBytes {
+    type Reply = u32
+}
+impl SolLayout for AddBytes with (SolProduct)
+impl SolDecode for AddBytes with (SolProduct)
+impl SolWire for AddBytes {
+    const SELECTOR: u32 = 0x12345678
+}
+
+impl Handles<AddBytes> for Counter {
+    uses E = ()
+    fn handle(mut self, _ req: own AddBytes) -> u32 {
+        if req.payload.len > 0 {
+            self.count += req.payload.data[0] as u32
+        }
+        self.count
+    }
+}
+
+pub enum Updates {
+    Add(Add),
+    AddBytes(AddBytes),
+}
+
+pub enum Protocol {
+    #[compose]
+    Updates(Updates),
+    Get(Get),
+}
+impl SolEntry<Counter> for Protocol with (SolEntryItems)
+
+fn dispatch<S: ByteSeq + Copy>(_ counter: mut Counter, _ input: S) -> Result<
+    DispatchError,
+    [u8; 32],
+> {
+    Protocol::enter(mut counter, input, ArraySink<32>::new())
+}
+
+fn assert_word(_ result: own Result<DispatchError, [u8; 32]>, _ n: u8) {
+    match result {
+        Result::Err(_) => core::panic(),
+        Result::Ok(bytes) => {
+            var i: usize = 0
+            while i < 31 {
+                assert!(bytes[i] == 0)
+                i += 1
+            }
+            assert!(bytes[31] == n)
+        },
+    }
+}
+
+#[test]
+fn counter_calldata() {
+    var counter = Counter { count: 10 }
+    var add: [u8; 37] = [0; 37]
+    add[0] = 0xcb
+    add[1] = 0xe3
+    add[2] = 0xa0
+    add[3] = 0x72
+    add[35] = 5
+    add[36] = 0xff
+    assert_word(dispatch(mut counter, add), 15)
+    assert_word(
+        dispatch<[u8; 4]>(mut counter, [0x6d, 0x4c, 0xe6, 0x3c]),
+        15,
+    )
+    match dispatch<[u8; 4]>(mut counter, [0; 4]) {
+        Result::Err(DispatchError::Unknown) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 15)
+    match dispatch<[u8; 5]>(mut counter, [0xcb, 0xe3, 0xa0, 0x72, 5]) {
+        Result::Err(DispatchError::Malformed(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 15)
+}
+
+#[test]
+fn dynamic_argument_offset() {
+    var counter = Counter { count: 2 }
+    // The payload begins at byte 4. Its offset word points to byte 4 + 32.
+    var frame: [u8; 100] = [0; 100]
+    frame[0] = 0x12
+    frame[1] = 0x34
+    frame[2] = 0x56
+    frame[3] = 0x78
+    frame[35] = 32
+    frame[67] = 1
+    frame[68] = 7
+    assert_word(dispatch(mut counter, frame), 9)
+
+    var truncated: [u8; 36] = [0; 36]
+    var i: usize = 0
+    while i < 36 {
+        truncated[i] = frame[i]
+        i += 1
+    }
+    match dispatch(mut counter, truncated) {
+        Result::Err(DispatchError::Malformed(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 9)
+    match dispatch<[u8; 3]>(mut counter, [0x12, 0x34, 0x56]) {
+        Result::Err(DispatchError::Unknown) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 9)
+}
+
+#[test]
+fn failed_reply_keeps_handler_effects() {
+    var counter = Counter { count: 10 }
+    var frame: [u8; 36] = [0; 36]
+    frame[0] = 0xcb
+    frame[1] = 0xe3
+    frame[2] = 0xa0
+    frame[3] = 0x72
+    frame[35] = 5
+    match Protocol::enter(mut counter, frame, ArraySink<31>::new()) {
+        Result::Err(DispatchError::Reply(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 15)
+}

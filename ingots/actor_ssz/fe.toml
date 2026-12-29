@@ -1,0 +1,7 @@
+[ingot]
+name = "actor_ssz"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../actor" }
+ssz = { path = "../ssz" }

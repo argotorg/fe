@@ -1,0 +1,7 @@
+[ingot]
+name = "actor_sol"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../actor" }
+abi = { path = "../abi" }

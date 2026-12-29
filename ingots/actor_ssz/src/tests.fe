@@ -1,0 +1,273 @@
+use core::codec::{ByteCursor, ByteSeq, ByteSink}
+use core::marker::Copy
+use core::result::Result
+use actor::{Handles, Request}
+use actor::protocol::ProtocolItems
+use ingot::{SszEntry, SszEntryItems, SszInert, SszOutcome, SszWire, encode_ssz_request}
+use ssz::basic::{SszDecode, SszEncode, SszLayout}
+use ssz::Ssz
+
+pub struct Add { pub delta: u32 }
+
+impl Request for Add {
+    type Reply = u32
+}
+
+impl SszLayout for Add with (Ssz)
+impl SszEncode for Add with (Ssz)
+impl SszDecode for Add with (Ssz)
+impl SszWire for Add {
+    const SELECTOR: u32 = 0x01020304
+}
+
+pub struct Get {}
+
+impl Request for Get {
+    type Reply = u32
+}
+
+impl SszLayout for Get {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = 0
+}
+
+impl SszEncode for Get {
+    fn encoded_len(self) -> usize {
+        0
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<ssz::error::SszError, K> {
+        Result::Ok(sink)
+    }
+}
+
+impl SszDecode for Get {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<
+        ssz::error::SszError,
+        Self,
+    > {
+        match cursor.finish() {
+            Result::Ok(()) => Result::Ok(Get {}),
+            Result::Err(e) => Result::Err(ssz::error::SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszWire for Get {
+    const SELECTOR: u32 = 0x05060708
+}
+
+pub enum CounterRequests {
+    Add(Add),
+    Get(Get),
+}
+
+pub enum CounterProtocol {
+    #[compose]
+    Counter(CounterRequests),
+}
+
+pub mod counter_protocol with (ProtocolItems<CounterProtocol>)
+
+pub struct CounterState { pub count: u32 }
+
+pub struct CounterActor {}
+
+impl Handles<Add> for CounterActor {
+    uses E = (state: mut CounterState)
+
+    fn handle(mut self, _ message: own Add) -> u32 uses E {
+        state.count += message.delta
+        state.count
+    }
+}
+
+impl Handles<Get> for CounterActor {
+    uses E = (state: CounterState)
+
+    fn handle(mut self, _ message: own Get) -> u32 uses E {
+        let _ = message
+        state.count
+    }
+}
+
+impl SszEntry<CounterActor, SszInert> for CounterProtocol with (SszEntryItems)
+
+fn span_byte(_ span: ref core::ptr::MemSpan, _ i: usize) -> u8 {
+    match span.get(i) {
+        core::option::Option::Some(b) => b,
+        core::option::Option::None => core::panic(),
+    }
+}
+
+#[test]
+fn test_composed_ssz_dispatch_exact_bytes_and_rejections() {
+    var state = CounterState { count: 5 }
+    var target = CounterActor {}
+    var fallback = SszInert {}
+
+    let add_frame = match encode_ssz_request(Add { delta: 7 }) {
+        Result::Ok(buf) => buf,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(add_frame.len() == 8)
+    let add_span = add_frame.span()
+    assert!(span_byte(add_span, 0) == 0x04)
+    assert!(span_byte(add_span, 1) == 0x03)
+    assert!(span_byte(add_span, 2) == 0x02)
+    assert!(span_byte(add_span, 3) == 0x01)
+    assert!(span_byte(add_span, 4) == 0x07)
+    assert!(span_byte(add_span, 5) == 0x00)
+    assert!(span_byte(add_span, 6) == 0x00)
+    assert!(span_byte(add_span, 7) == 0x00)
+
+    let add_wire: [u8; 8] = [
+        span_byte(add_span, 0),
+        span_byte(add_span, 1),
+        span_byte(add_span, 2),
+        span_byte(add_span, 3),
+        span_byte(add_span, 4),
+        span_byte(add_span, 5),
+        span_byte(add_span, 6),
+        span_byte(add_span, 7),
+    ]
+    with (CounterState = mut state) {
+        match <CounterProtocol as SszEntry<CounterActor, SszInert>>::enter(
+            mut target,
+            mut fallback,
+            add_wire,
+        ) {
+            SszOutcome::Replied(reply) => {
+                assert!(reply.len() == 4)
+                let span = reply.span()
+                assert!(span_byte(span, 0) == 0x0c)
+                assert!(span_byte(span, 1) == 0x00)
+                assert!(span_byte(span, 2) == 0x00)
+                assert!(span_byte(span, 3) == 0x00)
+            },
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 12)
+
+    let malformed: [u8; 7] = [0x04, 0x03, 0x02, 0x01, 0x07, 0x00, 0x00]
+    with (CounterState = mut state) {
+        match <CounterProtocol as SszEntry<CounterActor, SszInert>>::enter(
+            mut target,
+            mut fallback,
+            malformed,
+        ) {
+            SszOutcome::Malformed(_) => {},
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 12)
+
+    let short: [u8; 3] = [4, 3, 2]
+    with (CounterState = mut state) {
+        match CounterProtocol::enter(mut target, mut fallback, short) {
+            SszOutcome::Unknown => {},
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 12)
+
+    let unknown: [u8; 4] = [0xef, 0xbe, 0xad, 0xde]
+    with (CounterState = mut state) {
+        match <CounterProtocol as SszEntry<CounterActor, SszInert>>::enter(
+            mut target,
+            mut fallback,
+            unknown,
+        ) {
+            SszOutcome::Unknown => {},
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 12)
+
+    let get_frame = match encode_ssz_request(Get {}) {
+        Result::Ok(buf) => buf,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(get_frame.len() == 4)
+    let get_span = get_frame.span()
+    assert!(span_byte(get_span, 0) == 0x08)
+    assert!(span_byte(get_span, 1) == 0x07)
+    assert!(span_byte(get_span, 2) == 0x06)
+    assert!(span_byte(get_span, 3) == 0x05)
+    let get_wire: [u8; 4] = [
+        span_byte(get_span, 0),
+        span_byte(get_span, 1),
+        span_byte(get_span, 2),
+        span_byte(get_span, 3),
+    ]
+    with (CounterState = mut state) {
+        match <CounterProtocol as SszEntry<CounterActor, SszInert>>::enter(
+            mut target,
+            mut fallback,
+            get_wire,
+        ) {
+            SszOutcome::Replied(reply) => {
+                assert!(reply.len() == 4)
+                let span = reply.span()
+                assert!(span_byte(span, 0) == 0x0c)
+                assert!(span_byte(span, 1) == 0x00)
+                assert!(span_byte(span, 2) == 0x00)
+                assert!(span_byte(span, 3) == 0x00)
+            },
+            _ => core::panic(),
+        }
+    }
+    assert!(state.count == 12)
+}
+
+pub struct FailedReply {}
+impl SszLayout for FailedReply {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = 0
+}
+impl SszEncode for FailedReply {
+    fn encoded_len(self) -> usize {
+        0
+    }
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<ssz::error::SszError, K> {
+        sink.abort()
+        Result::Err(ssz::error::SszError::BufferOverflow)
+    }
+}
+
+pub struct Increment { pub delta: u32 }
+impl Request for Increment {
+    type Reply = FailedReply
+}
+impl SszLayout for Increment with (Ssz)
+impl SszEncode for Increment with (Ssz)
+impl SszDecode for Increment with (Ssz)
+impl SszWire for Increment {
+    const SELECTOR: u32 = 1
+}
+impl Handles<Increment> for CounterState {
+    uses E = ()
+    fn handle(mut self, _ request: own Increment) -> FailedReply {
+        self.count += request.delta
+        FailedReply {}
+    }
+}
+pub enum FailingProtocol {
+    Increment(Increment),
+}
+impl SszEntry<CounterState, SszInert> for FailingProtocol with (SszEntryItems)
+
+#[test]
+fn failed_ssz_reply_keeps_handler_effects() {
+    var target = CounterState { count: 10 }
+    var fallback = SszInert {}
+    let frame: [u8; 8] = [1, 0, 0, 0, 5, 0, 0, 0]
+    match FailingProtocol::enter(mut target, mut fallback, frame) {
+        SszOutcome::Reply(ssz::error::SszError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    assert!(target.count == 15)
+}
