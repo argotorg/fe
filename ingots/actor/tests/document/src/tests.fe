@@ -1,0 +1,224 @@
+use actor::{
+    Both,
+    Direct,
+    Left,
+    Member,
+    ProtocolItems,
+    ReplyTo,
+    Request,
+    Right,
+    Send,
+    Serve,
+    ServeDerive,
+}
+use ingot::{
+    Ack,
+    Close,
+    Closed,
+    Commands,
+    Document,
+    GetText,
+    InsertText,
+    Save,
+    SaveResult,
+    Store,
+    Text,
+    Window,
+    membership,
+}
+
+fn empty() -> Text {
+    Text { bytes: [0; 4], len: 0 }
+}
+
+fn new_doc() -> Document {
+    Document { text: empty(), open: true }
+}
+
+fn edit(_ position: usize, _ letter: u8) -> InsertText {
+    InsertText { position, text: Text { bytes: [letter, 0, 0, 0], len: 1 } }
+}
+
+fn same(_ a: Text, _ b: Text) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    var i: usize = 0
+    while i < a.len {
+        if a.bytes[i] != b.bytes[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn left<M: Request>(_ message: own M) -> Commands where Left<M>: Member<membership::Proto>
+{
+    <Left<M> as Member<membership::Proto>>::inject(Left { message })
+}
+
+fn right<M: Request>(_ message: own M) -> Commands where Right<M>: Member<membership::Proto>
+{
+    <Right<M> as Member<membership::Proto>>::inject(Right { message })
+}
+
+pub enum Answer {
+    Edit(Ack),
+    Read(Text),
+    Save(SaveResult),
+    Close(Closed),
+}
+
+pub trait Matches {
+    fn matches(own self, _ answer: own Answer) -> bool
+}
+
+impl Matches for Ack {
+    fn matches(own self, _ answer: own Answer) -> bool {
+        match answer {
+            Answer::Edit(expected) => self.accepted == expected.accepted,
+            _ => false,
+        }
+    }
+}
+
+impl Matches for Text {
+    fn matches(own self, _ answer: own Answer) -> bool {
+        match answer {
+            Answer::Read(expected) => same(self, expected),
+            _ => false,
+        }
+    }
+}
+
+impl Matches for SaveResult {
+    fn matches(own self, _ answer: own Answer) -> bool {
+        match answer {
+            Answer::Save(expected) => self.written == expected.written,
+            _ => false,
+        }
+    }
+}
+
+impl Matches for Closed {
+    fn matches(own self, _ answer: own Answer) -> bool {
+        match answer {
+            Answer::Close(_) => true,
+            _ => false,
+        }
+    }
+}
+
+// Check the destination as well as the reply. The documents have identical APIs.
+pub struct Expect { pub first: bool, pub answer: Answer }
+
+impl<M: Request> ReplyTo<Left<M>> for Expect where M::Reply: Matches {
+    fn put(own self, _ reply: own M::Reply) {
+        assert!(self.first)
+        assert!(reply.matches(self.answer))
+    }
+}
+
+impl<M: Request> ReplyTo<Right<M>> for Expect where M::Reply: Matches {
+    fn put(own self, _ reply: own M::Reply) {
+        assert!(!self.first)
+        assert!(reply.matches(self.answer))
+    }
+}
+
+impl Serve<Window, Expect> for Commands with (ServeDerive)
+
+// A caller that can only read either document needs no Store. The request
+// types, handlers and continuation are the same as for the full protocol.
+pub enum Reads {
+    ReadFirst(Left<GetText>),
+    ReadSecond(Right<GetText>),
+}
+
+pub mod reading with (ProtocolItems<Reads>)
+impl Serve<Window, Expect> for Reads with (ServeDerive)
+
+fn first(_ answer: own Answer) -> Expect {
+    Expect { first: true, answer }
+}
+
+fn second(_ answer: own Answer) -> Expect {
+    Expect { first: false, answer }
+}
+
+#[test]
+fn test_document_reads_without_store() {
+    let x = Text { bytes: [88, 0, 0, 0], len: 1 }
+    var docs = Both { left: new_doc(), right: Document { text: x, open: true } }
+    let a: Reads = <Left<GetText> as Member<reading::Proto>>::inject(Left { message: GetText {} })
+    let b: Reads = <Right<GetText> as Member<reading::Proto>>::inject(Right { message: GetText {} })
+    a.serve(mut docs, first(Answer::Read(empty())))
+    b.serve(mut docs, second(Answer::Read(x)))
+}
+
+#[test]
+fn test_document_trace() {
+    // Independent addressing for the direct reference.
+    var a = Direct { actor: new_doc() }
+    var b = Direct { actor: new_doc() }
+    let start = a.send(edit(0, 66))
+    let insert = a.send(edit(0, 65))
+    let other = b.send(edit(0, 88))
+    let bad = b.send(edit(2, 89))
+    assert!(
+        start.accepted && insert.accepted && other.accepted && !bad.accepted,
+    )
+    var original = Store { last: empty(), writes: 0 }
+    let saved = with (Store = mut original) {
+        a.send(Save {})
+    }
+    let closed = a.send(Close {})
+    let late = a.send(edit(2, 67))
+    let refused = with (Store = mut original) {
+        a.send(Save {})
+    }
+    let read_a = a.send(GetText {})
+    let read_b = b.send(GetText {})
+    let saved_b = with (Store = mut original) {
+        b.send(Save {})
+    }
+    let closed_b = b.send(Close {})
+    assert!(
+        saved.written && !late.accepted && !refused.written && saved_b.written,
+    )
+    assert!(same(read_a, Text { bytes: [65, 66, 0, 0], len: 2 }))
+    assert!(same(read_b, Text { bytes: [88, 0, 0, 0], len: 1 }))
+
+    var docs = Both { left: new_doc(), right: new_doc() }
+    var actual = Store { last: empty(), writes: 0 }
+    with (Store = mut actual) {
+        left(edit(0, 66)).serve(mut docs, first(Answer::Edit(start)))
+        left(edit(0, 65)).serve(mut docs, first(Answer::Edit(insert)))
+        right(edit(0, 88)).serve(mut docs, second(Answer::Edit(other)))
+        right(edit(2, 89)).serve(mut docs, second(Answer::Edit(bad)))
+        left(Save {}).serve(mut docs, first(Answer::Save(saved)))
+    }
+    assert!(actual.writes == 1 && same(actual.last, read_a))
+    with (Store = mut actual) {
+        left(Close {}).serve(mut docs, first(Answer::Close(closed)))
+        left(edit(2, 67)).serve(mut docs, first(Answer::Edit(late)))
+        left(Save {}).serve(mut docs, first(Answer::Save(refused)))
+        left(GetText {}).serve(mut docs, first(Answer::Read(read_a)))
+        right(GetText {}).serve(mut docs, second(Answer::Read(read_b)))
+    }
+    assert!(!docs.left.open && docs.right.open)
+    assert!(actual.writes == 1 && same(actual.last, read_a))
+    with (Store = mut actual) {
+        right(Save {}).serve(mut docs, second(Answer::Save(saved_b)))
+        right(Close {}).serve(mut docs, second(Answer::Close(closed_b)))
+    }
+    assert!(!docs.left.open && !docs.right.open)
+    assert!(
+        same(docs.left.text, read_a) && same(docs.right.text, read_b),
+    )
+    assert!(actual.writes == 2 && actual.writes == original.writes)
+    assert!(
+        same(actual.last, read_b) && same(actual.last, original.last),
+    )
+}

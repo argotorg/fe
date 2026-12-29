@@ -1,0 +1,116 @@
+use actor::{Both, Handles, Left, ProtocolItems, Request, Right}
+use core::marker::Copy
+
+// Four bytes suffice to distinguish the two documents and the insertion order.
+pub struct Text { pub bytes: [u8; 4], pub len: usize }
+
+impl Copy for Text {}
+
+pub struct Document { pub text: Text, pub open: bool }
+
+pub struct Store { pub last: Text, pub writes: u32 }
+
+pub struct InsertText { pub position: usize, pub text: Text }
+pub struct GetText {}
+pub struct Save {}
+pub struct Close {}
+
+pub struct Ack { pub accepted: bool }
+pub struct SaveResult { pub written: bool }
+pub struct Closed {}
+
+impl Request for InsertText {
+    type Reply = Ack
+}
+impl Request for GetText {
+    type Reply = Text
+}
+impl Request for Save {
+    type Reply = SaveResult
+}
+impl Request for Close {
+    type Reply = Closed
+}
+
+impl Handles<InsertText> for Document {
+    uses E = ()
+
+    fn handle(mut self, _ request: own InsertText) -> Ack {
+        let pos = request.position
+        let n = request.text.len
+        let len = self.text.len
+        if !self.open || pos > len || len > 4 || n > 4 - len {
+            return Ack { accepted: false }
+        }
+        var bytes = self.text.bytes
+        var end = len
+        while end > pos {
+            end -= 1
+            bytes[end + n] = bytes[end]
+        }
+        var i: usize = 0
+        while i < n {
+            bytes[pos + i] = request.text.bytes[i]
+            i += 1
+        }
+        self.text = Text { bytes, len: len + n }
+        Ack { accepted: true }
+    }
+}
+
+impl Handles<GetText> for Document {
+    uses E = ()
+
+    fn handle(mut self, _ request: own GetText) -> Text {
+        let _ = request
+        self.text
+    }
+}
+
+impl Handles<Save> for Document {
+    uses E = (store: mut Store)
+
+    fn handle(mut self, _ request: own Save) -> SaveResult uses E {
+        let _ = request
+        if self.open {
+            store.last = self.text
+            store.writes += 1
+        }
+        SaveResult { written: self.open }
+    }
+}
+
+impl Handles<Close> for Document {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Close) -> Closed {
+        let _ = request
+        self.open = false
+        Closed {}
+    }
+}
+
+pub type Window = Both<Document, Document>
+
+pub enum First {
+    Insert(Left<InsertText>),
+    Read(Left<GetText>),
+    Save(Left<Save>),
+    Close(Left<Close>),
+}
+
+pub enum Second {
+    Insert(Right<InsertText>),
+    Read(Right<GetText>),
+    Save(Right<Save>),
+    Close(Right<Close>),
+}
+
+pub enum Commands {
+    #[compose]
+    First(First),
+    #[compose]
+    Second(Second),
+}
+
+pub mod membership with (ProtocolItems<Commands>)

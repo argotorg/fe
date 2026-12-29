@@ -1,0 +1,36 @@
+use ingot::actor::{Handles, Request}
+
+/// A pair of persistent actors addressed through `Left` and `Right` requests.
+pub struct Both<H, K> { pub left: H, pub right: K }
+
+/// Routes a request to the left actor in a `Both`.
+pub struct Left<M: Request> { pub message: M }
+
+/// Routes a request to the right actor in a `Both`.
+pub struct Right<M: Request> { pub message: M }
+
+impl<M: Request> Request for Left<M> {
+    type Reply = M::Reply
+}
+
+impl<M: Request> Request for Right<M> {
+    type Reply = M::Reply
+}
+
+impl<H, K, M: Request> Handles<Left<M>> for Both<H, K> where H: Handles<M> {
+    uses E = <H as Handles<M>>::E
+
+    fn handle(mut self, _ request: own Left<M>) -> M::Reply uses E {
+        let Left { message } = request
+        <H as Handles<M>>::handle(mut self.left, message)
+    }
+}
+
+impl<H, K, M: Request> Handles<Right<M>> for Both<H, K> where K: Handles<M> {
+    uses E = <K as Handles<M>>::E
+
+    fn handle(mut self, _ request: own Right<M>) -> M::Reply uses E {
+        let Right { message } = request
+        <K as Handles<M>>::handle(mut self.right, message)
+    }
+}

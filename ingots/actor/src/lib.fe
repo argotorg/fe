@@ -1,4 +1,5 @@
 pub use actor::{self, Handles, Request}
+pub use both::{self, Both, Left, Right}
 pub use direct::{self, Direct, Send}
-pub use protocol::{self, Member, Protocol, ProtocolItems}
+pub use protocol::{self, Injection, Member, Protocol, ProtocolItems}
 pub use serve::{self, ReplyTo, Serve, ServeDerive}

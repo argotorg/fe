@@ -14,18 +14,28 @@ use core::reflect::{
 
 /// Marker trait for a finite disjoint sum of `Request` types.
 ///
-/// Note on sealing: until first-class sealed traits land, `impl Member<P> for M`
-/// can still be written manually in the defining ingot of `P` or `M`. Use
-/// `ProtocolItems<P>` as the canonical generator.
+/// Use `ProtocolItems<P>` to generate routes for a protocol. The trait is
+/// open, so a handwritten implementation alone cannot establish coverage.
 pub trait Protocol {
     type Value
 }
 
-/// Injection witness for request type `Self` in protocol `P`.
-/// Implementations may be handwritten; this trait alone does not establish
-/// that every value of `P::Value` is covered.
+/// Injection witness for request type `Self` in protocol `P`. Generated
+/// protocols supply this through `Injection<Self>` on their own marker.
 pub trait Member<P: Protocol>: Request {
     fn inject(_ m: own Self) -> P::Value
+}
+
+/// The protocol defines the route, even for requests from another ingot.
+/// The generated marker belongs to the module that supplies this implementation.
+pub trait Injection<M: Request>: Protocol {
+    fn inject(_ m: own M) -> Self::Value
+}
+
+impl<M: Request, P: Protocol> Member<P> for M where P: Injection<M> {
+    fn inject(_ m: own Self) -> P::Value {
+        <P as Injection<M>>::inject(m)
+    }
 }
 
 /// Finds one `#[compose]` marker after checking every retained attribute.
@@ -162,8 +172,8 @@ fn emit_member_impls(
                     Option::None => construct_variant(outer, init(mv)),
                 }
                 quote {
-                    impl Member<${proto_name}> for ${payload_ty} {
-                        fn inject(_ m: own Self) -> ${protocol_ty} {
+                    impl Injection<${payload_ty}> for ${proto_name} {
+                        fn inject(_ m: own ${payload_ty}) -> ${protocol_ty} {
                             let ${mp} = m
                             ${injection}
                         }
@@ -176,7 +186,7 @@ fn emit_member_impls(
 }
 
 /// Module generator emitting `pub struct Proto {}`, `impl Protocol for Proto`,
-/// and flattened `impl Member<Proto> for M` for every leaf request in `P`
+/// and flattened `impl Injection<M> for Proto` for every leaf request in `P`
 /// (including `#[compose]` sub-protocols). Duplicate members are rejected by
 /// trait coherence (`5-0001`).
 pub struct ProtocolItems<P> {}

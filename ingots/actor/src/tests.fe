@@ -1,4 +1,5 @@
 use ingot::actor::{Handles, Request}
+use ingot::both::{Both, Left, Right}
 use ingot::direct::{Direct, Send}
 use ingot::protocol::{Member, ProtocolItems}
 use ingot::serve::{ReplyTo, Serve, ServeDerive}
@@ -196,4 +197,36 @@ fn test_composed_counter_protocol() {
         get.serve(mut actor, ExpectedCounterReply { value: 22 })
     }
     assert!(state.count == 22)
+}
+
+// One leaf, two protocols with different paths to that leaf.
+pub mod flat_counter with (ProtocolItems<CounterRequests>)
+
+#[test]
+fn test_request_has_one_injection_per_protocol() {
+    let plain: CounterRequests = <Add as Member<flat_counter::Proto>>::inject(Add { delta: 3 })
+    let nested: CounterProtocol = <Add as Member<counter_protocol::Proto>>::inject(Add { delta: 5 })
+    match plain {
+        CounterRequests::Add(add) => assert!(add.delta == 3),
+        _ => assert!(false),
+    }
+    match nested {
+        CounterProtocol::Counter(CounterRequests::Add(add)) => assert!(add.delta == 5),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn test_both_forwards_only_the_selected_handlers_effects() {
+    var pair = Both { left: CounterActor {}, right: ImageActor { factor: 3 } }
+    var state = CounterState { count: 10 }
+    with (CounterState = mut state) {
+        assert!(pair.handle(Left { message: Add { delta: 1 } }) == 11)
+        assert!(pair.handle(Left { message: Add { delta: 2 } }) == 13)
+    }
+
+    // This call needs no counter state and consumes a non-Copy request.
+    let request = Blur { ticket: NonCopyTicket { value: 7 } }
+    assert!(pair.handle(Right { message: request }) == 21)
+    assert!(state.count == 13)
 }
