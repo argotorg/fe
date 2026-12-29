@@ -23,13 +23,10 @@ use crate::analysis::{
         const_ty::LoweringContext,
         corelib::resolve_lib_func_path,
         diagnostics::{BodyDiag, FuncBodyDiag},
-        evidence::{
-            EvidenceId, EvidenceList, declared_bound_evidence, instantiated_selection,
-            prove_reporting,
-        },
+        evidence::{EvidenceId, EvidenceList, declared_bound_evidence, instantiated_selection},
         fold::{TyFoldable, TyFolder},
         generic_defaults::{DefaultApplication, GenericArgError},
-        normalize::{normalize_ty, normalize_with_trait_evidence},
+        normalize::normalize_with_trait_evidence,
         provider::{ProviderSemantics, RootProviderRegistration},
         shape::Shape,
         trait_def::{AssocBinding, ResolvedMethodInstance, TraitInstId},
@@ -344,6 +341,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
             Ok(provided)
         }
     };
+    tc.env.record_observations(lowering_cx.observations());
     if let CallGenericArgPhase::Check(expr) = phase {
         let site = BodyPathSite::Expr(tc.body(), expr);
         tc.env
@@ -580,9 +578,26 @@ impl<'db> Callable<'db> {
         solve_cx: TraitSolveCx<'db>,
         pending: &mut Option<PendingReason>,
     ) {
-        self.evidence = self
-            .trait_inst
-            .and_then(|inst| prove_reporting(db, solve_cx, inst, pending));
+        let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+        self.record_evidence_with_observations(db, solve_cx, pending, &mut observations);
+    }
+
+    pub(crate) fn record_evidence_with_observations(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        solve_cx: TraitSolveCx<'db>,
+        pending: &mut Option<PendingReason>,
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        self.evidence = self.trait_inst.and_then(|inst| {
+            crate::analysis::ty::evidence::prove_reporting_with_observations(
+                db,
+                solve_cx,
+                inst,
+                pending,
+                observations,
+            )
+        });
     }
 
     /// The checker's proof of the call's trait goal.
@@ -693,6 +708,61 @@ impl<'db> Callable<'db> {
         } else {
             value
         }
+    }
+
+    /// Collects evaluation observations from the callee's signature and, for
+    /// trait calls, normalizing its signature under its trait evidence.
+    pub(super) fn signature_observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+        let mut obs = self.callable_def.signature_observations(db, self.mode);
+        if let Some(inst) = self.trait_inst {
+            let ret = self
+                .callable_def
+                .ret_ty(db)
+                .instantiate(db, &self.generic_args);
+            let (_, ret_obs) =
+                crate::analysis::ty::normalize::normalize_with_trait_evidence_with_observations(
+                    db,
+                    ret,
+                    self.callable_def.scope(),
+                    inst,
+                );
+            obs = obs.union(db, ret_obs);
+            if let Some(shape) = self.callable_def.ret_shape(db, self.mode) {
+                let (_, shape_obs) =
+                    crate::analysis::ty::normalize::normalize_with_trait_evidence_with_observations(
+                        db,
+                        shape.instantiate(db, &self.generic_args),
+                        self.callable_def.scope(),
+                        inst,
+                    );
+                obs = obs.union(db, shape_obs);
+            }
+            let (declared, spread) = self.callable_def.param_shapes(db, self.mode);
+            for shape in declared {
+                let (_, p_obs) =
+                    crate::analysis::ty::normalize::normalize_with_trait_evidence_with_observations(
+                        db,
+                        shape.instantiate(db, &self.generic_args),
+                        self.callable_def.scope(),
+                        inst,
+                    );
+                obs = obs.union(db, p_obs);
+            }
+            if let Some(spread) = spread {
+                let (_, s_obs) =
+                    crate::analysis::ty::normalize::normalize_with_trait_evidence_with_observations(
+                        db,
+                        spread.instantiate(db, &self.generic_args),
+                        self.callable_def.scope(),
+                        inst,
+                    );
+                obs = obs.union(db, s_obs);
+            }
+        }
+        obs
     }
 
     pub fn ret_ty(&self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
@@ -1022,7 +1092,13 @@ impl<'db> Callable<'db> {
             _ => return None,
         };
 
-        let expected = normalize_ty(tc.db, expected, tc.env.scope(), tc.env.assumptions());
+        let (expected, norm_obs) = crate::analysis::ty::normalize::normalize_ty_with_observations(
+            tc.db,
+            expected,
+            tc.env.scope(),
+            tc.env.assumptions(),
+        );
+        tc.env.record_observations(norm_obs);
         if tc.string_literal_should_use_byte_array(expected)
             || self
                 .callable_def
@@ -1416,6 +1492,12 @@ impl<'db> Callable<'db> {
     ) -> Option<ClosureExpectation<'db>> {
         let db = tc.db;
         let param_ty = tc.normalize_ty(param_ty);
+        tc.env.record_observations(
+            crate::analysis::ty::trait_resolution::constraint::callable_bounds_observations(
+                db,
+                self.callable_def,
+            ),
+        );
         collect_func_decl_constraints(db, self.callable_def, true)
             .instantiate(db, &self.generic_args)
             .list(db)
@@ -1475,6 +1557,12 @@ impl<'db> Callable<'db> {
         {
             tc.env.defer_for(reason);
         }
+        tc.env.record_observations(
+            crate::analysis::ty::trait_resolution::constraint::callable_bounds_observations(
+                db,
+                self.callable_def,
+            ),
+        );
         let constraints = collect_func_decl_constraints(db, self.callable_def, true);
         let declared = constraints.instantiate_identity();
         let instantiated = constraints.instantiate(db, &self.generic_args);

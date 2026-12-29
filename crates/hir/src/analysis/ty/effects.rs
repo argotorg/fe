@@ -4,8 +4,8 @@ use common::indexmap::IndexMap;
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::name_resolution::{PathRes, resolve_path_with_minter};
 use crate::analysis::ty::const_ty::{
-    ConstCanonEnv, ConstCanonMode, LoweringContext, canonicalize_trait_inst_for_mode,
-    canonicalize_ty_for_mode,
+    ConstCanonEnv, ConstCanonMode, LoweringContext,
+    canonicalize_trait_inst_for_mode_with_observations, canonicalize_ty_for_mode,
 };
 use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::normalize::normalize_from_assumptions;
@@ -301,7 +301,27 @@ pub(crate) fn normalize_effect_identity_trait<'db>(
     assumptions: PredicateListId<'db>,
     assoc_evidence: Option<TraitInstId<'db>>,
 ) -> TraitInstId<'db> {
-    canonicalize_trait_inst_for_mode(
+    normalize_effect_identity_trait_with_observations(
+        db,
+        trait_key,
+        scope,
+        assumptions,
+        assoc_evidence,
+    )
+    .0
+}
+
+pub(crate) fn normalize_effect_identity_trait_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_key: TraitInstId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    assoc_evidence: Option<TraitInstId<'db>>,
+) -> (
+    TraitInstId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    canonicalize_trait_inst_for_mode_with_observations(
         db,
         trait_key,
         ConstCanonEnv::new(scope, assumptions, assoc_evidence),

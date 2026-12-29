@@ -23,7 +23,7 @@ use crate::analysis::{
             PredicateListId, Selection, TraitSolveCx, assoc_type_implied_supertrait_bounds,
         },
         ty_def::{TyBase, TyData, TyId, TyVarSort},
-        ty_lower::{collect_generic_params, lower_hir_ty, lower_hir_ty_with_minter},
+        ty_lower::{collect_generic_params, lower_hir_ty_with_minter},
         unify::InferenceKey,
     },
 };
@@ -103,6 +103,29 @@ pub(crate) fn ty_constraints<'db>(
     }
 
     base_constraints.instantiate(db, &args)
+}
+
+pub(crate) fn ty_constraints_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let base = ty.decompose_ty_app(db).0;
+    let obs = match base.data(db) {
+        TyData::TyBase(TyBase::Adt(adt)) => {
+            decl_bounds_observations(db, adt.as_generic_param_owner(db))
+        }
+        TyData::TyBase(TyBase::Func(func_def)) => callable_bounds_observations(db, *func_def),
+        _ => {
+            return (
+                PredicateListId::empty_list(db),
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            );
+        }
+    };
+    (ty_constraints(db, ty), obs)
 }
 
 /// Collect super traits of the given trait.
@@ -197,6 +220,13 @@ pub(crate) fn collect_func_decl_constraint_pairs<'db>(
     callable_bounds(db, func.generic_owner()).pairs.clone()
 }
 
+pub(crate) fn callable_bounds_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: CallableDef<'db>,
+) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+    callable_bounds(db, func.generic_owner()).observations
+}
+
 pub(crate) fn pending_callable_bound<'db>(
     db: &'db dyn HirAnalysisDb,
     func: CallableDef<'db>,
@@ -206,7 +236,7 @@ pub(crate) fn pending_callable_bound<'db>(
 
 // Lower the method and its parent together. A missing predicate cannot be
 // recovered from a list containing only the successfully resolved bounds.
-#[salsa::tracked(cycle_initial=bounds_initial)]
+#[salsa::tracked(cycle_initial=bounds_initial, cycle_fn=bounds_cycle_fn)]
 fn callable_bounds<'db>(db: &'db dyn HirAnalysisDb, owner: GenericParamOwner<'db>) -> Bounds<'db> {
     let GenericParamOwner::Func(hir_func) = owner else {
         return decl_bounds(db, owner).clone();
@@ -219,17 +249,20 @@ fn callable_bounds<'db>(db: &'db dyn HirAnalysisDb, owner: GenericParamOwner<'db
             if lower_impl_trait(db, impl_trait).is_none() {
                 let mut bounds = decl_bounds(db, owner).clone();
                 bounds.pending = bounds.pending.max(parent.pending);
+                bounds.observations = bounds.observations.union(db, parent.observations);
                 return bounds;
             }
             parent
         }
         _ => return decl_bounds(db, owner).clone(),
     };
+    let lowering_cx = LoweringContext::new();
     let (pairs, pending) =
-        collect_decl_constraint_pairs_impl(db, owner, &parent.pairs, &LoweringContext::new());
+        collect_decl_constraint_pairs_impl(db, owner, &parent.pairs, &lowering_cx);
     Bounds {
         pairs,
         pending: pending.max(parent.pending),
+        observations: parent.observations.union(db, lowering_cx.observations()),
     }
 }
 
@@ -320,17 +353,29 @@ pub(crate) fn decl_bounds_pending<'db>(
     decl_bounds(db, owner).pending
 }
 
-#[salsa::tracked(cycle_initial=bounds_initial)]
+pub(crate) fn decl_bounds_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+    decl_bounds(db, owner).observations
+}
+
+#[salsa::tracked(cycle_initial=bounds_initial, cycle_fn=bounds_cycle_fn)]
 fn decl_bounds<'db>(db: &'db dyn HirAnalysisDb, owner: GenericParamOwner<'db>) -> Bounds<'db> {
-    let (pairs, pending) =
-        collect_decl_constraint_pairs_impl(db, owner, &[], &LoweringContext::new());
-    Bounds { pairs, pending }
+    let lowering_cx = LoweringContext::new();
+    let (pairs, pending) = collect_decl_constraint_pairs_impl(db, owner, &[], &lowering_cx);
+    Bounds {
+        pairs,
+        pending,
+        observations: lowering_cx.observations(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, salsa::SalsaValue)]
 struct Bounds<'db> {
     pairs: Vec<(TraitInstId<'db>, PredicateSource<'db>)>,
     pending: Option<super::PendingReason>,
+    observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 fn bounds_initial<'db>(
@@ -341,7 +386,18 @@ fn bounds_initial<'db>(
     Bounds::default()
 }
 
-#[salsa::tracked(cycle_initial=bounds_initial)]
+fn bounds_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &Bounds<'db>,
+    mut value: Bounds<'db>,
+    _owner: GenericParamOwner<'db>,
+) -> Bounds<'db> {
+    value.observations = last.observations.union(db, value.observations);
+    value
+}
+
+#[salsa::tracked(cycle_initial=bounds_initial, cycle_fn=bounds_cycle_fn)]
 fn candidate_decl_constraint_pairs<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
@@ -355,12 +411,24 @@ fn candidate_decl_constraint_pairs<'db>(
         .as_ref()
         .map(|parent| parent.pairs.as_slice())
         .unwrap_or_default();
-    let (pairs, pending) =
-        collect_decl_constraint_pairs_impl(db, owner, initial, &LoweringContext::deferred());
+    let lowering_cx = LoweringContext::deferred();
+    let (pairs, pending) = collect_decl_constraint_pairs_impl(db, owner, initial, &lowering_cx);
+    let parent_observations = parent.as_ref().map_or(
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        |parent| parent.observations,
+    );
     Bounds {
         pairs,
         pending: pending.or_else(|| parent.and_then(|parent| parent.pending)),
+        observations: parent_observations.union(db, lowering_cx.observations()),
     }
+}
+
+pub(crate) fn candidate_bounds_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+    candidate_decl_constraint_pairs(db, owner).observations
 }
 
 pub(crate) fn candidate_bounds_pending<'db>(
@@ -504,6 +572,25 @@ pub fn collect_constraints<'db>(
     match owner {
         GenericParamOwner::Func(func) => collect_func_def_constraints(db, func.into(), true),
         _ => collect_decl_constraints(db, owner),
+    }
+}
+
+pub(crate) fn collect_constraints_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> (
+    Binder<'db, PredicateListId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    match owner {
+        GenericParamOwner::Func(func) => (
+            collect_func_def_constraints(db, func.into(), true),
+            callable_bounds_observations(db, func.into()),
+        ),
+        _ => (
+            collect_decl_constraints(db, owner),
+            decl_bounds_observations(db, owner),
+        ),
     }
 }
 
@@ -813,7 +900,16 @@ fn try_resolve_type_bound<'db>(
     let ty = match deferred.bound_ty {
         Either::Left(hir_ty) => {
             let ty = match lowering_cx.const_bodies() {
-                ConstBodyLowering::Eager => lower_hir_ty(db, hir_ty, deferred.scope, assumptions),
+                ConstBodyLowering::Eager => {
+                    let (ty, obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+                        db,
+                        hir_ty,
+                        deferred.scope,
+                        assumptions,
+                    );
+                    lowering_cx.record_observations(db, obs);
+                    ty
+                }
                 ConstBodyLowering::Deferred => {
                     lower_hir_ty_with_minter(db, hir_ty, deferred.scope, assumptions, lowering_cx)
                 }
@@ -833,14 +929,18 @@ fn try_resolve_type_bound<'db>(
     };
 
     match lowering_cx.const_bodies() {
-        ConstBodyLowering::Eager => lower_trait_ref(
-            db,
-            ty,
-            deferred.trait_ref,
-            deferred.scope,
-            assumptions,
-            None,
-        ),
+        ConstBodyLowering::Eager => {
+            let (res, obs) = crate::analysis::ty::trait_lower::lower_trait_ref_with_observations(
+                db,
+                ty,
+                deferred.trait_ref,
+                deferred.scope,
+                assumptions,
+                None,
+            );
+            lowering_cx.record_observations(db, obs);
+            res
+        }
         ConstBodyLowering::Deferred => lower_trait_ref_with_minter(
             db,
             ty,

@@ -11,7 +11,8 @@ use crate::analysis::ty::effects::{
     elaborate::{contains_projection_or_invalid_query_state, query_contains_unresolved_inference},
     forwarded_trait_key_is_well_formed, forwarded_type_key_is_well_formed,
     match_::{KeyMatchCommit, patterns_overlap, query_matches_forwarder, query_matches_witness},
-    normalize_effect_identity_trait, stored_trait_key_is_rigid, stored_type_key_is_rigid,
+    normalize_effect_identity_trait_with_observations, stored_trait_key_is_rigid,
+    stored_type_key_is_rigid,
 };
 
 use super::{TyChecker, env::ProvidedEffect};
@@ -122,7 +123,8 @@ impl<'db> EffectFrame<'db> {
         entry: KeyedEffectEntry<'db, ProvidedEffect<'db>>,
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
-    ) {
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+        let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
         let (family, trait_key) = match &entry {
             KeyedEffectEntry::Witness(witness) => (
                 witness.key.clone().family(),
@@ -158,12 +160,24 @@ impl<'db> EffectFrame<'db> {
             let key = TraitInstId::new(db, def, args, bindings, ModeMarker::None);
             // Distinct supertraits can normalize to one key, as
             // `Base<T::Item> + Base<u8>` with `T::Item = u8` does.
-            let implied: IndexSet<_> = PredicateListId::new(db, vec![key])
-                .extend_all_bounds(db)
+            let (extended, ext_obs) =
+                PredicateListId::new(db, vec![key]).extend_all_bounds_with_observations(db);
+            obs = obs.union(db, ext_obs);
+            let implied: IndexSet<_> = extended
                 .list(db)
                 .iter()
                 .filter(|inst| **inst != key && inst.self_ty(db) == provider.ty)
-                .map(|inst| normalize_effect_identity_trait(db, *inst, scope, assumptions, None))
+                .map(|inst| {
+                    let (normalized, norm_obs) = normalize_effect_identity_trait_with_observations(
+                        db,
+                        *inst,
+                        scope,
+                        assumptions,
+                        None,
+                    );
+                    obs = obs.union(db, norm_obs);
+                    normalized
+                })
                 .collect();
             for inst in implied {
                 let def = inst.def(db);
@@ -197,6 +211,7 @@ impl<'db> EffectFrame<'db> {
             }
         }
         self.keyed_by_family.entry(family).or_default().push(entry);
+        obs
     }
 }
 
@@ -246,13 +261,13 @@ impl<'db> EffectEnv<'db> {
         forwarder: EffectForwarder<'db, ProvidedEffect<'db>>,
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
-    ) {
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
         self.frames[0].insert(
             db,
             KeyedEffectEntry::Forwarder(forwarder),
             scope,
             assumptions,
-        );
+        )
     }
 
     fn current_frame_mut(&mut self) -> &mut EffectFrame<'db> {
@@ -270,7 +285,7 @@ impl<'db> EffectEnv<'db> {
         witness: EffectWitness<'db, ProvidedEffect<'db>>,
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
-    ) {
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
         match &witness.key {
             StoredEffectKey::Type(key) => debug_assert!(stored_type_key_is_rigid(db, *key)),
             StoredEffectKey::Trait(key) => {
@@ -278,7 +293,7 @@ impl<'db> EffectEnv<'db> {
             }
         }
         self.current_frame_mut()
-            .insert(db, KeyedEffectEntry::Witness(witness), scope, assumptions);
+            .insert(db, KeyedEffectEntry::Witness(witness), scope, assumptions)
     }
 
     /// Adds `forwarder` to the innermost frame. `scope` and `assumptions`
@@ -290,7 +305,7 @@ impl<'db> EffectEnv<'db> {
         forwarder: EffectForwarder<'db, ProvidedEffect<'db>>,
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
-    ) {
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
         match &forwarder.key {
             ForwardedEffectKey::Type(key) => {
                 debug_assert!(forwarded_type_key_is_well_formed(db, *key))
@@ -304,7 +319,7 @@ impl<'db> EffectEnv<'db> {
             KeyedEffectEntry::Forwarder(forwarder),
             scope,
             assumptions,
-        );
+        )
     }
 
     pub fn insert_barrier(&mut self, pattern: EffectPatternKey<'db>) {

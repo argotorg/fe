@@ -33,13 +33,15 @@ use crate::analysis::ty::diagnostics::{ContractFieldLayoutIssue, ImplDiag, TyLow
 use crate::analysis::ty::effects::rows::RowKey;
 use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::normalize::{
-    impl_assoc_ty_diverges, normalize_from_assumptions, normalize_ty,
-    normalize_ty_preserving_validity,
+    impl_assoc_ty_diverges, normalize_from_assumptions,
+    normalize_from_assumptions_with_observations, normalize_ty,
+    normalize_ty_preserving_validity_with_observations,
 };
 use crate::analysis::ty::shape::{
     Shape, assoc_tys, check_param_product, check_return_shape, check_shape_value, is_param_product,
-    lower_opaque_param, lower_param_product, lower_return_shape, lower_shape_value, may_name_shape,
-    names_assoc_ty, names_shape_without_mode,
+    lower_opaque_param, lower_opaque_param_with_observations, lower_param_product_with_minter,
+    lower_return_shape_with_observations, lower_shape_value, may_name_shape, names_assoc_ty,
+    names_shape_without_mode,
 };
 use crate::analysis::ty::trait_resolution::{
     GoalSatisfiability, assoc_type_implied_supertrait_bounds, is_goal_satisfiable,
@@ -89,7 +91,7 @@ use crate::analysis::ty::trait_def::{
 };
 use crate::analysis::ty::trait_lower::{
     TraitRefLowerError, assoc_ty_mismatch_expected_kind, collect_implementor_methods,
-    collect_trait_impls, lower_impl_trait, lower_trait_ref, lower_trait_ref_deferred,
+    collect_trait_impls, lower_impl_trait, lower_trait_ref,
 };
 use crate::analysis::ty::trait_resolution::constraint::{
     collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
@@ -109,9 +111,8 @@ use crate::analysis::ty::{
     ty_def::{InvalidCause, PrimTy, TyId},
     ty_error::{demanded_ground_const_cause, diag_from_invalid_cause},
     ty_lower::{
-        TyAlias, lower_hir_ty, lower_hir_ty_deferred, lower_hir_ty_with_minter,
-        lower_kind_in_bounds, lower_opt_hir_ty, lower_type_alias, lower_type_alias_from_hir,
-        lower_type_alias_from_hir_deferred,
+        TyAlias, lower_hir_ty, lower_hir_ty_with_minter, lower_kind_in_bounds, lower_opt_hir_ty,
+        lower_type_alias, lower_type_alias_from_hir, lower_type_alias_from_hir_deferred,
     },
 };
 use crate::core::adt_lower::{lower_adt, lower_contract_fields};
@@ -192,23 +193,61 @@ pub fn constraints_for<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> PredicateListId<'db> {
+    constraints_for_with_observations(db, item).0
+}
+
+pub(crate) fn constraints_for_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    use crate::analysis::semantic::access::trust::EvalObservations;
+    use crate::analysis::ty::trait_resolution::constraint::collect_constraints_with_observations;
+
     match item {
-        ItemKind::Struct(s) => collect_constraints(db, s.into()).instantiate_identity(),
-        ItemKind::Enum(e) => collect_constraints(db, e.into()).instantiate_identity(),
-        // Contracts have no generic parameters, so no constraints
-        ItemKind::Contract(_) => PredicateListId::empty_list(db),
-        ItemKind::Func(f) => {
-            collect_func_def_constraints(db, f.into(), true).instantiate_identity()
+        ItemKind::Struct(s) => {
+            let (preds, obs) = collect_constraints_with_observations(db, s.into());
+            (preds.instantiate_identity(), obs)
         }
-        ItemKind::Impl(i) => collect_constraints(db, i.into()).instantiate_identity(),
-        ItemKind::Trait(t) => push_predicate(
-            db,
-            collect_constraints(db, t.into()).instantiate_identity(),
-            trait_self_predicate(db, t),
+        ItemKind::Enum(e) => {
+            let (preds, obs) = collect_constraints_with_observations(db, e.into());
+            (preds.instantiate_identity(), obs)
+        }
+        // Contracts have no generic parameters, so no constraints
+        ItemKind::Contract(_) => (PredicateListId::empty_list(db), EvalObservations::EMPTY),
+        ItemKind::Func(f) => (
+            collect_func_def_constraints(db, f.into(), true).instantiate_identity(),
+            crate::analysis::ty::trait_resolution::constraint::callable_bounds_observations(
+                db,
+                f.into(),
+            ),
         ),
-        ItemKind::ImplTrait(i) => collect_constraints(db, i.into()).instantiate_identity(),
-        ItemKind::TypeAlias(a) => collect_constraints(db, a.into()).instantiate_identity(),
-        _ => PredicateListId::empty_list(db),
+        ItemKind::Impl(i) => {
+            let (preds, obs) = collect_constraints_with_observations(db, i.into());
+            (preds.instantiate_identity(), obs)
+        }
+        ItemKind::Trait(t) => {
+            let (preds, obs) = collect_constraints_with_observations(db, t.into());
+            (
+                push_predicate(
+                    db,
+                    preds.instantiate_identity(),
+                    trait_self_predicate(db, t),
+                ),
+                obs,
+            )
+        }
+        ItemKind::ImplTrait(i) => {
+            let (preds, obs) = collect_constraints_with_observations(db, i.into());
+            (preds.instantiate_identity(), obs)
+        }
+        ItemKind::TypeAlias(a) => {
+            let (preds, obs) = collect_constraints_with_observations(db, a.into());
+            (preds.instantiate_identity(), obs)
+        }
+        _ => (PredicateListId::empty_list(db), EvalObservations::EMPTY),
     }
 }
 
@@ -248,8 +287,22 @@ pub(crate) fn func_body_assumptions<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
 ) -> PredicateListId<'db> {
+    func_body_assumptions_with_observations(db, func).0
+}
+
+pub(crate) fn func_body_assumptions_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let preds = collect_func_decl_constraints(db, func.into(), true).instantiate_identity();
-    match func.scope().parent_item(db) {
+    let obs = crate::analysis::ty::trait_resolution::constraint::callable_bounds_observations(
+        db,
+        func.into(),
+    );
+    let preds = match func.scope().parent_item(db) {
         Some(ItemKind::Trait(trait_)) => push_predicate(
             db,
             preds,
@@ -259,7 +312,8 @@ pub(crate) fn func_body_assumptions<'db>(
             preds.at_mode(db, Some(BorrowKind::Mut))
         }
         _ => preds,
-    }
+    };
+    (preds, obs)
 }
 
 /// Trait header validation must not assume `Self: Trait` yet.
@@ -272,9 +326,26 @@ pub(crate) fn header_constraints_for<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> PredicateListId<'db> {
+    header_constraints_for_with_observations(db, item).0
+}
+
+pub(crate) fn header_constraints_for_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     match item {
-        ItemKind::Trait(trait_) => collect_constraints(db, trait_.into()).instantiate_identity(),
-        _ => constraints_for(db, item),
+        ItemKind::Trait(trait_) => {
+            let (preds, obs) =
+                crate::analysis::ty::trait_resolution::constraint::collect_constraints_with_observations(
+                    db,
+                    trait_.into(),
+                );
+            (preds.instantiate_identity(), obs)
+        }
+        _ => constraints_for_with_observations(db, item),
     }
 }
 
@@ -470,16 +541,34 @@ fn contract_effect_requirements_canonical<'db>(
         .collect()
 }
 
-fn lower_self_fallback_param_ty<'db>(
+fn lower_self_fallback_param_ty_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
     hir_ty: TypeId<'db>,
-) -> TyId<'db> {
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     match hir_ty.data(db) {
-        TypeKind::Path(path) if path.to_opt().is_some_and(|path| path.is_self_ty(db)) => func
-            .expected_self_ty(db)
-            .unwrap_or_else(|| lower_hir_ty(db, hir_ty, func.scope(), func.assumptions(db))),
-        _ => lower_hir_ty(db, hir_ty, func.scope(), func.assumptions(db)),
+        TypeKind::Path(path) if path.to_opt().is_some_and(|path| path.is_self_ty(db)) => {
+            let (self_ty, self_obs) = func.expected_self_ty_with_observations(db);
+            if let Some(ty) = self_ty {
+                return (ty, self_obs);
+            }
+            let (ty, lower_obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+                db,
+                hir_ty,
+                func.scope(),
+                func.assumptions(db),
+            );
+            (ty, self_obs.union(db, lower_obs))
+        }
+        _ => crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+            db,
+            hir_ty,
+            func.scope(),
+            func.assumptions(db),
+        ),
     }
 }
 
@@ -491,29 +580,49 @@ fn func_param_product<'db>(
     func: Func<'db>,
     idx: usize,
     mode: Option<BorrowKind>,
-) -> Option<Shape<'db>> {
-    let hir_ty = func
+) -> (
+    Option<Shape<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    use crate::analysis::semantic::access::trust::EvalObservations;
+
+    let mut obs = EvalObservations::EMPTY;
+    let Some(hir_ty) = func
         .params_list(db)
-        .to_opt()?
-        .data(db)
-        .get(idx)?
-        .ty
-        .to_opt()?;
+        .to_opt()
+        .and_then(|list| list.data(db).get(idx))
+        .and_then(|param| param.ty.to_opt())
+    else {
+        return (None, obs);
+    };
     // A parameter naming an associated shape takes a value of it whole.
     if may_name_shape(db, hir_ty, func.is_maybe_mut(db))
-        && let Some(opaque) =
-            lower_opaque_param(db, hir_ty, func.scope(), func.assumptions(db), mode)
+        && let Some(opaque) = lower_opaque_param_with_observations(
+            db,
+            hir_ty,
+            func.scope(),
+            func.assumptions(db),
+            mode,
+            &mut obs,
+        )
     {
-        return Some(opaque);
+        return (Some(opaque), obs);
     }
     // Decided from the written type, before the function's constraints,
     // which may need its other parameters' types.
     if !is_param_product(db, hir_ty) {
-        return None;
+        return (None, obs);
     }
     let (scope, assumptions) = (func.scope(), func.assumptions(db));
-    let product = lower_param_product(db, hir_ty, scope, assumptions, mode)?;
-    Some(normalize_from_assumptions(db, product, scope, assumptions))
+    let cx = crate::analysis::ty::const_ty::LoweringContext::new();
+    let product = lower_param_product_with_minter(db, hir_ty, scope, assumptions, mode, &cx);
+    obs = obs.union(db, cx.observations());
+    let Some(product) = product else {
+        return (None, obs);
+    };
+    let (normalized, norm_obs) =
+        normalize_from_assumptions_with_observations(db, product, scope, assumptions);
+    (Some(normalized), obs.union(db, norm_obs))
 }
 
 #[salsa::tracked]
@@ -521,10 +630,26 @@ fn func_return_shape<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
     mode: Option<BorrowKind>,
-) -> Option<Shape<'db>> {
-    let hir_ty = func.ret_type_ref(db)?;
-    let shape = lower_return_shape(db, hir_ty, func.scope(), func.assumptions(db), mode);
-    shape.has_access().then_some(shape)
+) -> (
+    Option<Shape<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let Some(hir_ty) = func.ret_type_ref(db) else {
+        return (
+            None,
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
+    };
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    let shape = lower_return_shape_with_observations(
+        db,
+        hir_ty,
+        func.scope(),
+        func.assumptions(db),
+        mode,
+        &mut obs,
+    );
+    (shape.has_access().then_some(shape), obs)
 }
 
 /// Whether `func` is a `mut?` function: its signature mentions `mut?`, in a
@@ -575,11 +700,24 @@ pub(crate) fn signature_mentions_maybe_mut<'db>(
 
 /// Call checking and callee planning elaborate the same parameters repeatedly.
 #[salsa::tracked]
-fn func_arg_tys<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> Vec<Binder<'db, TyId<'db>>> {
-    func.params(db)
+fn func_arg_tys_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+) -> (
+    Vec<Binder<'db, TyId<'db>>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    let tys = func
+        .params(db)
         .enumerate()
-        .map(|(idx, _)| func_arg_ty(db, func, idx).expect("function parameter exists"))
-        .collect()
+        .map(|(idx, _)| {
+            let (ty, arg_obs) = func_arg_ty(db, func, idx).expect("function parameter exists");
+            obs = obs.union(db, arg_obs);
+            ty
+        })
+        .collect();
+    (tys, obs)
 }
 
 #[salsa::tracked(returns(copy))]
@@ -587,21 +725,27 @@ fn func_arg_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
     idx: usize,
-) -> Option<Binder<'db, TyId<'db>>> {
+) -> Option<(
+    Binder<'db, TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+)> {
+    use crate::analysis::semantic::access::trust::EvalObservations;
+
     let param = func.params_list(db).to_opt()?.data(db).get(idx)?;
     // A misplaced spread is reported where it is written, and lists nothing.
     if func.is_misplaced_spread(db, idx) {
-        return Some(Binder::bind(
-            func.into(),
-            TyId::invalid(db, InvalidCause::Other),
+        return Some((
+            Binder::bind(func.into(), TyId::invalid(db, InvalidCause::Other)),
+            EvalObservations::EMPTY,
         ));
     }
     // A product's type is its parts' types.
-    if let Some(product) = func_param_product(db, func, idx, None) {
-        return Some(Binder::bind(func.into(), product.erased_ty(db)));
+    let &(ref product, mut obs) = func_param_product(db, func, idx, None);
+    if let Some(product) = product {
+        return Some((Binder::bind(func.into(), product.erased_ty(db)), obs));
     }
     // The mode is the parameter's, not part of its type.
-    let ty = match (
+    let (ty, ty_obs) = match (
         param
             .ty
             .to_opt()
@@ -609,19 +753,32 @@ fn func_arg_ty<'db>(
         param.is_self_param(db),
         param.self_ty_fallback,
     ) {
-        (Some(hir_ty), true, true) => lower_self_fallback_param_ty(db, func, hir_ty),
+        (Some(hir_ty), true, true) => {
+            lower_self_fallback_param_ty_with_observations(db, func, hir_ty)
+        }
         (Some(hir_ty), _, _) => {
             let assumptions = func.assumptions(db);
-            normalize_from_assumptions(
+            let (lowered, lower_obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
                 db,
-                lower_hir_ty(db, hir_ty, func.scope(), assumptions),
+                hir_ty,
                 func.scope(),
                 assumptions,
-            )
+            );
+            let (normalized, norm_obs) = normalize_from_assumptions_with_observations(
+                db,
+                lowered,
+                func.scope(),
+                assumptions,
+            );
+            (normalized, lower_obs.union(db, norm_obs))
         }
-        (None, _, _) => TyId::invalid(db, InvalidCause::ParseError),
+        (None, _, _) => (
+            TyId::invalid(db, InvalidCause::ParseError),
+            EvalObservations::EMPTY,
+        ),
     };
-    Some(Binder::bind(func.into(), ty))
+    obs = obs.union(db, ty_obs);
+    Some((Binder::bind(func.into(), ty), obs))
 }
 
 #[salsa::tracked]
@@ -716,19 +873,44 @@ impl<'db> Func<'db> {
     /// Explicit return type if annotated in source; `None` when the
     /// function has no explicit return type. A projection's return type is
     /// its shape's erased type.
-    fn explicit_return_ty(self, db: &'db dyn HirAnalysisDb) -> Option<TyId<'db>> {
-        if let Some(shape) = self.return_shape(db, self.modes(db)[0]) {
-            return Some(shape.erased_ty(db));
+    fn explicit_return_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (shape, obs) = self.return_shape_with_observations(db, self.modes(db)[0]);
+        if let Some(shape) = shape {
+            return (Some(shape.erased_ty(db)), obs);
         }
         let assumptions = self.assumptions(db);
-        let hir = self.ret_type_ref(db)?;
-        Some(lower_hir_ty(db, hir, self.scope(), assumptions))
+        let Some(hir) = self.ret_type_ref(db) else {
+            return (None, obs);
+        };
+        let (ty, lower_obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+            db,
+            hir,
+            self.scope(),
+            assumptions,
+        );
+        (Some(ty), obs.union(db, lower_obs))
+    }
+
+    pub(crate) fn return_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (ty, obs) = self.explicit_return_ty_with_observations(db);
+        (ty.unwrap_or_else(|| TyId::unit(db)), obs)
     }
 
     /// Semantic return type. When absent in source, this is `unit`.
     pub fn return_ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
-        self.explicit_return_ty(db)
-            .unwrap_or_else(|| TyId::unit(db))
+        self.return_ty_with_observations(db).0
     }
 
     /// The return shape of a projection used at `mode`: a function whose
@@ -739,7 +921,19 @@ impl<'db> Func<'db> {
         db: &'db dyn HirAnalysisDb,
         mode: Option<BorrowKind>,
     ) -> Option<&'db Shape<'db>> {
-        func_return_shape(db, self, mode).as_ref()
+        func_return_shape(db, self, mode).0.as_ref()
+    }
+
+    pub(crate) fn return_shape_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mode: Option<BorrowKind>,
+    ) -> (
+        Option<&'db Shape<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (shape, obs) = func_return_shape(db, self, mode);
+        (shape.as_ref(), *obs)
     }
 
     /// Whether the function is a projection, at every mode it has.
@@ -778,12 +972,34 @@ impl<'db> Func<'db> {
 
     /// Semantic argument types bound to identity parameters.
     pub fn arg_tys(self, db: &'db dyn HirAnalysisDb) -> &'db [Binder<'db, TyId<'db>>] {
-        func_arg_tys(db, self)
+        self.arg_tys_with_observations(db).0
+    }
+
+    pub(crate) fn arg_tys_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        &'db [Binder<'db, TyId<'db>>],
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (tys, obs) = func_arg_tys_with_evidence(db, self);
+        (tys.as_slice(), *obs)
     }
 
     /// Semantic type of argument `idx` bound to identity parameters, lowering
     /// only that parameter.
     pub fn arg_ty(self, db: &'db dyn HirAnalysisDb, idx: usize) -> Option<Binder<'db, TyId<'db>>> {
+        self.arg_ty_with_observations(db, idx).map(|(b, _)| b)
+    }
+
+    pub(crate) fn arg_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        idx: usize,
+    ) -> Option<(
+        Binder<'db, TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    )> {
         func_arg_ty(db, self, idx)
     }
 
@@ -796,16 +1012,36 @@ impl<'db> Func<'db> {
         }
     }
 
+    pub(crate) fn expected_self_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
+        match self.scope().parent(db) {
+            Some(ScopeId::Item(ItemKind::Trait(tr))) => {
+                (Some(tr.self_param(db)), EvalObservations::EMPTY)
+            }
+            Some(ScopeId::Item(ItemKind::ImplTrait(it))) => {
+                let (ty, obs) = it.ty_with_observations(db);
+                (Some(ty), obs)
+            }
+            Some(ScopeId::Item(ItemKind::Impl(im))) => {
+                let (ty, obs) = im.ty_with_observations(db);
+                (Some(ty), obs)
+            }
+            _ => (None, EvalObservations::EMPTY),
+        }
+    }
+
     /// Expected `Self` type for this function when it is an associated method.
     /// - In trait: the trait's `Self` parameter (identity instantiation)
     /// - In impl/impl_trait: the implementor type
     pub fn expected_self_ty(self, db: &'db dyn HirAnalysisDb) -> Option<TyId<'db>> {
-        match self.scope().parent(db)? {
-            ScopeId::Item(ItemKind::Trait(tr)) => Some(tr.self_param(db)),
-            ScopeId::Item(ItemKind::ImplTrait(it)) => Some(it.ty(db)),
-            ScopeId::Item(ItemKind::Impl(im)) => Some(im.ty(db)),
-            _ => None,
-        }
+        self.expected_self_ty_with_observations(db).0
     }
 
     /// The errors in the explicit return type where it is written (see
@@ -1111,10 +1347,37 @@ impl<'db> CallableDef<'db> {
     }
 
     pub fn arg_tys(self, db: &'db dyn HirAnalysisDb) -> &'db [Binder<'db, TyId<'db>>] {
+        self.arg_tys_with_observations(db).0
+    }
+
+    pub(crate) fn arg_tys_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        &'db [Binder<'db, TyId<'db>>],
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
         match self {
-            Self::Func(func) => func.arg_tys(db),
-            Self::VariantCtor(var) => variant_ctor_arg_tys(db, var.enum_, var.idx as usize),
-            Self::StructCtor(s) => struct_ctor_arg_tys(db, s),
+            Self::Func(func) => func.arg_tys_with_observations(db),
+            Self::VariantCtor(var) => {
+                let obs = var
+                    .enum_
+                    .as_adt(db)
+                    .fields(db)
+                    .get(var.idx as usize)
+                    .map_or(EvalObservations::EMPTY, |fields| fields.observations(db));
+                (variant_ctor_arg_tys(db, var.enum_, var.idx as usize), obs)
+            }
+            Self::StructCtor(s) => {
+                let obs = s
+                    .as_adt(db)
+                    .fields(db)
+                    .first()
+                    .map_or(EvalObservations::EMPTY, |fields| fields.observations(db));
+                (struct_ctor_arg_tys(db, s), obs)
+            }
         }
     }
 
@@ -1131,15 +1394,30 @@ impl<'db> CallableDef<'db> {
     }
 
     pub fn ret_ty(self, db: &'db dyn HirAnalysisDb) -> Binder<'db, TyId<'db>> {
+        self.ret_ty_with_observations(db).0
+    }
+
+    pub(crate) fn ret_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Binder<'db, TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
         match self {
-            Self::Func(func) => Binder::bind(func.into(), func.return_ty(db)),
+            Self::Func(func) => {
+                let (ty, obs) = func.return_ty_with_observations(db);
+                (Binder::bind(func.into(), ty), obs)
+            }
             Self::VariantCtor(var) => {
                 let adt = var.enum_.as_adt(db);
                 let mut ty = TyId::adt(db, adt);
                 for &param in adt.params(db) {
                     ty = TyId::app(db, ty, param);
                 }
-                Binder::bind(var.enum_.into(), ty)
+                (Binder::bind(var.enum_.into(), ty), EvalObservations::EMPTY)
             }
             Self::StructCtor(s) => {
                 let adt = s.as_adt(db);
@@ -1147,7 +1425,7 @@ impl<'db> CallableDef<'db> {
                 for &param in adt.params(db) {
                     ty = TyId::app(db, ty, param);
                 }
-                Binder::bind(s.into(), ty)
+                (Binder::bind(s.into(), ty), EvalObservations::EMPTY)
             }
         }
     }
@@ -1158,12 +1436,65 @@ impl<'db> CallableDef<'db> {
         db: &'db dyn HirAnalysisDb,
         mode: Option<BorrowKind>,
     ) -> Option<Binder<'db, Shape<'db>>> {
+        self.ret_shape_with_observations(db, mode).0
+    }
+
+    pub(crate) fn ret_shape_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mode: Option<BorrowKind>,
+    ) -> (
+        Option<Binder<'db, Shape<'db>>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
         match self {
-            Self::Func(func) => Some(Binder::bind(
-                func.into(),
-                func.return_shape(db, mode)?.clone(),
-            )),
-            Self::VariantCtor(_) | Self::StructCtor(_) => None,
+            Self::Func(func) => {
+                let (shape, obs) = func.return_shape_with_observations(db, mode);
+                (
+                    shape.map(|shape| Binder::bind(func.into(), shape.clone())),
+                    obs,
+                )
+            }
+            Self::VariantCtor(_) | Self::StructCtor(_) => (None, EvalObservations::EMPTY),
+        }
+    }
+
+    /// Collects all evaluation observations produced while lowering the callee's
+    /// signature (return type/shape, parameter types, expected `Self`, bounds,
+    /// or constructor field types).
+    pub(crate) fn signature_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mode: Option<BorrowKind>,
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
+        match self {
+            Self::Func(func) => {
+                let mut obs =
+                    crate::analysis::ty::trait_resolution::constraint::callable_bounds_observations(
+                        db,
+                        func.into(),
+                    );
+                obs = obs.union(db, func.return_ty_with_observations(db).1);
+                obs = obs.union(db, func.return_shape_with_observations(db, mode).1);
+                obs = obs.union(db, func.arg_tys_with_observations(db).1);
+                obs = obs.union(db, func.expected_self_ty_with_observations(db).1);
+                obs
+            }
+            Self::VariantCtor(var) => var
+                .enum_
+                .as_adt(db)
+                .fields(db)
+                .get(var.idx as usize)
+                .map_or(EvalObservations::EMPTY, |fields| fields.observations(db)),
+            Self::StructCtor(s) => s
+                .as_adt(db)
+                .fields(db)
+                .first()
+                .map_or(EvalObservations::EMPTY, |fields| fields.observations(db)),
         }
     }
 
@@ -1344,7 +1675,19 @@ impl<'db> FuncParamView<'db> {
         db: &'db dyn HirAnalysisDb,
         mode: Option<BorrowKind>,
     ) -> Option<&'db Shape<'db>> {
-        func_param_product(db, self.func, self.idx, mode).as_ref()
+        self.product_with_observations(db, mode).0
+    }
+
+    pub(crate) fn product_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mode: Option<BorrowKind>,
+    ) -> (
+        Option<&'db Shape<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (product, obs) = func_param_product(db, self.func, self.idx, mode);
+        (product.as_ref(), *obs)
     }
 
     /// The mode and type of each input the parameter takes where its
@@ -3722,10 +4065,30 @@ impl<'db> WherePredicateView<'db> {
     /// Lower the subject type of this where-predicate into a semantic `TyId`.
     /// Returns `None` if the HIR type is missing or invalid.
     pub fn subject_ty(self, db: &'db dyn HirAnalysisDb) -> Option<TyId<'db>> {
-        let hir_ty = self.hir_pred(db).ty.to_opt()?;
+        self.subject_ty_with_observations(db).0
+    }
+
+    pub(crate) fn subject_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
+        let Some(hir_ty) = self.hir_pred(db).ty.to_opt() else {
+            return (None, EvalObservations::EMPTY);
+        };
         let owner_item = ItemKind::from(self.clause.owner);
-        let assumptions = header_constraints_for(db, owner_item);
-        Some(lower_hir_ty(db, hir_ty, owner_item.scope(), assumptions))
+        let (assumptions, obs) = header_constraints_for_with_observations(db, owner_item);
+        let (ty, ty_obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+            db,
+            hir_ty,
+            owner_item.scope(),
+            assumptions,
+        );
+        (Some(ty), obs.union(db, ty_obs))
     }
 
     /// True if the lowered subject type is a const type.
@@ -3799,17 +4162,31 @@ impl<'db> WherePredicateBoundView<'db> {
     }
 
     /// Lower this bound into a semantic trait instance using the predicate's subject type.
-    pub(in crate::core) fn as_trait_inst(
+    pub(crate) fn as_trait_inst_with_observations(
         self,
         db: &'db dyn HirAnalysisDb,
-    ) -> Option<TraitInstId<'db>> {
-        let subject = self.pred.subject_ty(db)?;
+    ) -> (
+        Option<TraitInstId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (subject, mut obs) = self.pred.subject_ty_with_observations(db);
+        let Some(subject) = subject else {
+            return (None, obs);
+        };
         let owner_item = ItemKind::from(self.pred.clause.owner);
-        let assumptions = header_constraints_for(db, owner_item);
+        let (assumptions, header_obs) = header_constraints_for_with_observations(db, owner_item);
+        obs = obs.union(db, header_obs);
         let scope = owner_item.scope();
-        lower_trait_ref(db, subject, self.trait_ref(db), scope, assumptions, None)
-            .ok()
-            .map(|inst| inst.with_mode(db, self.mode(db)))
+        let (inst, lower_obs) = crate::analysis::ty::trait_lower::lower_trait_ref_with_observations(
+            db,
+            subject,
+            self.trait_ref(db),
+            scope,
+            assumptions,
+            None,
+        );
+        obs = obs.union(db, lower_obs);
+        (inst.ok().map(|inst| inst.with_mode(db, self.mode(db))), obs)
     }
 }
 
@@ -3943,14 +4320,39 @@ impl<'db> Trait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
+        self.super_trait_bounds_with_observations(db).0.into_iter()
+    }
+
+    pub(crate) fn super_trait_bounds_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        IndexSet<TraitInstId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let self_param = self.self_param(db);
         let scope = self.scope();
-        let assumptions = collect_constraints(db, self.into()).instantiate_identity();
+        let (constraints, mut obs) =
+            crate::analysis::ty::trait_resolution::constraint::collect_constraints_with_observations(
+                db,
+                self.into(),
+            );
+        let assumptions = constraints.instantiate_identity();
 
         let mut super_traits = IndexSet::new();
         for view in self.super_trait_refs(db) {
             let super_ref = view.trait_ref(db);
-            if let Ok(inst) = lower_trait_ref(db, self_param, super_ref, scope, assumptions, None) {
+            let (inst, lower_obs) =
+                crate::analysis::ty::trait_lower::lower_trait_ref_with_observations(
+                    db,
+                    self_param,
+                    super_ref,
+                    scope,
+                    assumptions,
+                    None,
+                );
+            obs = obs.union(db, lower_obs);
+            if let Ok(inst) = inst {
                 super_traits.insert(inst);
             }
         }
@@ -3960,22 +4362,39 @@ impl<'db> Trait<'db> {
                 continue;
             }
             for bound in pred.bounds(db) {
-                if let Some(inst) = bound.as_trait_inst(db) {
+                let (inst, bound_obs) = bound.as_trait_inst_with_observations(db);
+                obs = obs.union(db, bound_obs);
+                if let Some(inst) = inst {
                     super_traits.insert(inst);
                 }
             }
         }
 
-        super_traits.into_iter()
+        (super_traits, obs)
     }
 
     pub(crate) fn super_traits(
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> IndexSet<Binder<'db, TraitInstId<'db>>> {
-        self.super_trait_bounds(db)
-            .map(|bound| Binder::bind(self.into(), bound))
-            .collect()
+        self.super_traits_with_observations(db).0
+    }
+
+    pub(crate) fn super_traits_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        IndexSet<Binder<'db, TraitInstId<'db>>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (bounds, obs) = self.super_trait_bounds_with_observations(db);
+        (
+            bounds
+                .into_iter()
+                .map(|bound| Binder::bind(self.into(), bound))
+                .collect(),
+            obs,
+        )
     }
 
     /// Returns all `impl Trait for Type` blocks that implement this trait
@@ -4560,14 +4979,35 @@ impl<'db> Impl<'db> {
     /// Semantic implementor type of this inherent impl, normalized (see
     /// [`normalize_impl_self_ty`]).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        self.ty_with_observations(db).0
+    }
+
+    pub(crate) fn ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let mut obs = crate::analysis::ty::trait_resolution::constraint::decl_bounds_observations(
+            db,
+            self.into(),
+        );
         let assumptions = constraints_for(db, self.into());
-        self.type_ref(db).to_opt().map_or_else(
-            || TyId::invalid(db, InvalidCause::ParseError),
-            |hir_ty| {
-                let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-            },
-        )
+        let Some(hir_ty) = self.type_ref(db).to_opt() else {
+            return (TyId::invalid(db, InvalidCause::ParseError), obs);
+        };
+        let (ty, ty_obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+            db,
+            hir_ty,
+            self.scope(),
+            assumptions,
+        );
+        obs = obs.union(db, ty_obs);
+        let (ty, norm_obs) =
+            normalize_impl_self_ty_with_observations(db, ty, self.scope(), assumptions);
+        obs = obs.union(db, norm_obs);
+        (ty, obs)
     }
 
     /// The errors in the implementor type where it is written (see
@@ -4667,6 +5107,26 @@ impl<'db> Impl<'db> {
         }
     }
 
+    pub(crate) fn admissible_inherent_impl_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (ty, mut obs) = self.ty_with_observations(db);
+        if ty.has_invalid(db) || !ty.is_inherent_impl_allowed(db, self.top_mod(db).ingot(db)) {
+            return (None, obs);
+        }
+        let (wf, wf_obs) = crate::analysis::ty::trait_resolution::check_ty_wf_with_observations(
+            db,
+            TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
+            ty,
+        );
+        obs = obs.union(db, wf_obs);
+        (wf.is_wf().then_some(ty), obs)
+    }
+
     /// Returns the pretty-printed target type name from this impl block.
     /// This is useful for documentation generation.
     /// Returns None if the type reference is missing or malformed.
@@ -4739,30 +5199,57 @@ fn is_assoc_ty_projection<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> boo
 /// `impl Tr for <S as Get>::Out` is `impl Tr for u256` and
 /// `impl Foo<<S as Get>::Out>` is `impl Foo<u256>`, to its ingot check,
 /// overlap checks, impl selection, method lookup and `Self` alike.
-fn normalize_impl_self_ty<'db>(
+fn normalize_impl_self_ty_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> TyId<'db> {
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if ty.has_projection(db) {
-        normalize_ty(db, ty, scope, assumptions)
+        crate::analysis::ty::normalize::normalize_ty_with_observations(db, ty, scope, assumptions)
     } else {
-        ty
+        (
+            ty,
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        )
     }
 }
 
 impl<'db> ImplTrait<'db> {
     /// Semantic self type of this impl-trait block.
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        self.ty_with_observations(db).0
+    }
+
+    pub(crate) fn ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let mut obs = crate::analysis::ty::trait_resolution::constraint::decl_bounds_observations(
+            db,
+            self.into(),
+        );
         let assumptions = constraints_for(db, self.into());
-        self.type_ref(db).to_opt().map_or_else(
-            || TyId::invalid(db, InvalidCause::ParseError),
-            |hir_ty| {
-                let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-            },
-        )
+        let Some(hir_ty) = self.type_ref(db).to_opt() else {
+            return (TyId::invalid(db, InvalidCause::ParseError), obs);
+        };
+        let (ty, ty_obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+            db,
+            hir_ty,
+            self.scope(),
+            assumptions,
+        );
+        obs = obs.union(db, ty_obs);
+        let (ty, norm_obs) =
+            normalize_impl_self_ty_with_observations(db, ty, self.scope(), assumptions);
+        obs = obs.union(db, norm_obs);
+        (ty, obs)
     }
 
     /// The errors in the implementor type where it is written (see
@@ -4843,6 +5330,16 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+        self.trait_inst_result_with_observations(db).0
+    }
+
+    pub(crate) fn trait_inst_result_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         self.trait_inst_result_in_mode(db, false)
     }
 
@@ -4853,6 +5350,16 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+        self.trait_inst_result_in_mode(db, true).0
+    }
+
+    pub(crate) fn candidate_trait_inst_result_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         self.trait_inst_result_in_mode(db, true)
     }
 
@@ -4860,41 +5367,81 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
-    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+    ) -> (
+        Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
         let assumptions = if defer_const_bodies {
+            obs = obs.union(
+                db,
+                crate::analysis::ty::trait_resolution::constraint::candidate_bounds_observations(
+                    db,
+                    self.into(),
+                ),
+            );
             collect_candidate_constraints(db, self.into()).instantiate_identity()
         } else {
             constraints_for(db, self.into())
         };
         let ty = if defer_const_bodies {
-            let hir_ty = self
-                .type_ref(db)
-                .to_opt()
-                .ok_or(TraitRefLowerError::Ignored)?;
-            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+            let Some(hir_ty) = self.type_ref(db).to_opt() else {
+                return (Err(TraitRefLowerError::Ignored), obs);
+            };
+            let (ty, ty_obs) = crate::analysis::ty::ty_lower::lower_hir_ty_deferred_with_evidence(
+                db,
+                hir_ty,
+                self.scope(),
+                assumptions,
+            );
+            obs = obs.union(db, ty_obs);
+            let (ty, norm_obs) =
+                normalize_impl_self_ty_with_observations(db, ty, self.scope(), assumptions);
+            obs = obs.union(db, norm_obs);
+            ty
         } else {
-            self.ty(db)
+            let (ty, ty_obs) = self.ty_with_observations(db);
+            obs = obs.union(db, ty_obs);
+            ty
         };
 
         // Preserve the existing "parse error / invalid type -> early return
         // with no diags from this helper" behavior.
         if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
-            return Err(TraitRefLowerError::Ignored);
+            return (Err(TraitRefLowerError::Ignored), obs);
         }
         if ty.has_invalid(db) && !(defer_const_bodies && ty.has_pending(db)) {
-            return Err(TraitRefLowerError::Ignored);
+            return (Err(TraitRefLowerError::Ignored), obs);
         }
 
         // No trait-ref in source: nothing to report here.
         let Some(trait_ref) = self.trait_ref(db).to_opt() else {
-            return Err(TraitRefLowerError::Ignored);
+            return (Err(TraitRefLowerError::Ignored), obs);
         };
 
-        let trait_inst = if defer_const_bodies {
-            lower_trait_ref_deferred(db, ty, trait_ref, self.scope(), assumptions, None)?
+        let (trait_res, tr_obs) = if defer_const_bodies {
+            crate::analysis::ty::trait_lower::lower_trait_ref_deferred_with_observations(
+                db,
+                ty,
+                trait_ref,
+                self.scope(),
+                assumptions,
+                None,
+            )
         } else {
-            lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
+            crate::analysis::ty::trait_lower::lower_trait_ref_with_observations(
+                db,
+                ty,
+                trait_ref,
+                self.scope(),
+                assumptions,
+                None,
+            )
+        };
+        obs = obs.union(db, tr_obs);
+        let trait_inst = match trait_res {
+            Ok(inst) => inst,
+            Err(err) => return (Err(err), obs),
         };
         let trait_inst = if trait_inst
             .args(db)
@@ -4904,7 +5451,14 @@ impl<'db> ImplTrait<'db> {
             let mut args = trait_inst.args(db).clone();
             for arg in &mut args[1..] {
                 if arg.has_projection(db) {
-                    *arg = normalize_ty_preserving_validity(db, *arg, self.scope(), assumptions);
+                    let (normalized, norm_obs) = normalize_ty_preserving_validity_with_observations(
+                        db,
+                        *arg,
+                        self.scope(),
+                        assumptions,
+                    );
+                    *arg = normalized;
+                    obs = obs.union(db, norm_obs);
                 }
             }
             TraitInstId::new(
@@ -4926,19 +5480,19 @@ impl<'db> ImplTrait<'db> {
                 )
                 .is_some())
         {
-            return Ok(trait_inst);
+            return (Ok(trait_inst), obs);
         }
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
-                return Err(TraitRefLowerError::Ignored);
+                return (Err(TraitRefLowerError::Ignored), obs);
             }
             TraitImplAdmissibility::UnsafeLocalBoundBlanketImpl => {
-                return Err(TraitRefLowerError::UnsafeLocalBoundBlanketImpl);
+                return (Err(TraitRefLowerError::UnsafeLocalBoundBlanketImpl), obs);
             }
         }
 
-        Ok(trait_inst)
+        (Ok(trait_inst), obs)
     }
 
     fn trait_impl_admissibility(
@@ -5138,6 +5692,18 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         trait_inst: TraitInstId<'db>,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
+        self.assoc_type_bindings_for_trait_inst_with_observations(db, trait_inst)
+            .0
+    }
+
+    pub(crate) fn assoc_type_bindings_for_trait_inst_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_inst: TraitInstId<'db>,
+    ) -> (
+        IndexMap<IdentId<'db>, TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         self.assoc_type_bindings_for_trait_inst_in_mode(db, trait_inst, false)
     }
 
@@ -5146,6 +5712,18 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         trait_inst: TraitInstId<'db>,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
+        self.candidate_assoc_type_bindings_for_trait_inst_with_observations(db, trait_inst)
+            .0
+    }
+
+    pub(crate) fn candidate_assoc_type_bindings_for_trait_inst_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_inst: TraitInstId<'db>,
+    ) -> (
+        IndexMap<IdentId<'db>, TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         self.assoc_type_bindings_for_trait_inst_in_mode(db, trait_inst, true)
     }
 
@@ -5154,7 +5732,11 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         trait_inst: TraitInstId<'db>,
         defer_const_bodies: bool,
-    ) -> IndexMap<IdentId<'db>, TyId<'db>> {
+    ) -> (
+        IndexMap<IdentId<'db>, TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
         let trait_def = trait_inst.def(db);
         if self.is_pending_derive(db) {
             let pending = TyId::invalid(
@@ -5164,10 +5746,13 @@ impl<'db> ImplTrait<'db> {
                     None,
                 ),
             );
-            return trait_def
-                .assoc_types(db)
-                .filter_map(|assoc| assoc.name(db).map(|name| (name, pending)))
-                .collect();
+            return (
+                trait_def
+                    .assoc_types(db)
+                    .filter_map(|assoc| assoc.name(db).map(|name| (name, pending)))
+                    .collect(),
+                obs,
+            );
         }
         let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
             Some(expected) => TyId::invalid(
@@ -5183,11 +5768,12 @@ impl<'db> ImplTrait<'db> {
         let mut types: IndexMap<_, _> = self
             .assoc_types(db)
             .filter_map(|view| {
-                let ty = if defer_const_bodies {
-                    view.candidate_ty(db)
+                let (ty, view_obs) = if defer_const_bodies {
+                    view.candidate_ty_with_observations(db)
                 } else {
-                    view.ty(db)
+                    view.ty_with_observations(db)
                 };
+                obs = obs.union(db, view_obs);
                 let (name, ty) = view.name(db).zip(ty)?;
                 Some((name, sanitize(name, ty)))
             })
@@ -5198,11 +5784,12 @@ impl<'db> ImplTrait<'db> {
         // (including Self). This ensures defaults like `type Output = Self` resolve
         // to the implementor's concrete self type rather than remaining as `Self`.
         for view in trait_def.assoc_types(db) {
-            let default = if defer_const_bodies {
-                view.candidate_default_ty(db)
+            let (default, default_obs) = if defer_const_bodies {
+                view.candidate_default_ty_with_observations(db)
             } else {
-                view.default_ty(db)
+                view.default_ty_with_observations(db)
             };
+            obs = obs.union(db, default_obs);
             let (Some(name), Some(default)) = (view.name(db), default) else {
                 continue;
             };
@@ -5214,7 +5801,7 @@ impl<'db> ImplTrait<'db> {
             });
         }
 
-        types
+        (types, obs)
     }
 
     /// Semantic trait instance implemented by this `impl trait` block, if well-formed.
@@ -5434,32 +6021,68 @@ impl<'db> ImplAssocTypeView<'db> {
 
     /// Semantic type of this associated type implementation.
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> Option<TyId<'db>> {
-        let assumptions = constraints_for(db, self.owner.into());
-        self.lower(db, assumptions, LoweringContext::new())
+        self.ty_with_observations(db).0
     }
 
-    pub(crate) fn candidate_ty(self, db: &'db dyn HirAnalysisDb) -> Option<TyId<'db>> {
+    pub(crate) fn ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let obs = crate::analysis::ty::trait_resolution::constraint::decl_bounds_observations(
+            db,
+            self.owner.into(),
+        );
+        let assumptions = constraints_for(db, self.owner.into());
+        let (ty, lower_obs) = self.lower_with_observations(db, assumptions, LoweringContext::new());
+        (ty, obs.union(db, lower_obs))
+    }
+
+    pub(crate) fn candidate_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let obs = crate::analysis::ty::trait_resolution::constraint::candidate_bounds_observations(
+            db,
+            self.owner.into(),
+        );
         let assumptions =
             collect_candidate_constraints(db, self.owner.into()).instantiate_identity();
-        self.lower(db, assumptions, LoweringContext::deferred())
+        let (ty, lower_obs) =
+            self.lower_with_observations(db, assumptions, LoweringContext::deferred());
+        (ty, obs.union(db, lower_obs))
     }
 
     /// The type or, for `shape Step = ..`, the shape term the impl gives.
-    fn lower(
+    fn lower_with_observations(
         self,
         db: &'db dyn HirAnalysisDb,
         assumptions: PredicateListId<'db>,
         lowering_cx: LoweringContext<'db>,
-    ) -> Option<TyId<'db>> {
+    ) -> (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let Some(hir) = self.owner.types(db)[self.idx].type_ref.to_opt() else {
+            return (
+                None,
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            );
+        };
         let def = self.owner.types(db)[self.idx];
-        let hir = def.type_ref.to_opt()?;
         let lowering_cx = lowering_cx.for_impl_assoc_type(self.owner);
         let scope = self.owner.scope();
-        Some(if def.is_shape {
+        let ty = if def.is_shape {
             lower_shape_value(db, hir, scope, assumptions, &lowering_cx)
         } else {
             lower_hir_ty_with_minter(db, hir, scope, assumptions, &lowering_cx)
-        })
+        };
+        (Some(ty), lowering_cx.observations())
     }
 
     /// All type-related diagnostics for this associated type.
@@ -5792,10 +6415,30 @@ impl<'db> Const<'db> {
 
     /// Semantic type of this const definition.
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        self.ty_with_observations(db).0
+    }
+
+    pub(crate) fn ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
         let Some(hir_ty) = self.type_ref(db).to_opt() else {
-            return TyId::invalid(db, InvalidCause::ParseError);
+            return (
+                TyId::invalid(db, InvalidCause::ParseError),
+                EvalObservations::EMPTY,
+            );
         };
-        lower_hir_ty(db, hir_ty, self.scope(), PredicateListId::empty_list(db))
+        crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+            db,
+            hir_ty,
+            self.scope(),
+            PredicateListId::empty_list(db),
+        )
     }
 }
 
@@ -5897,35 +6540,75 @@ impl<'db> TraitAssocTypeView<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Option<crate::analysis::ty::ty_def::TyId<'db>> {
-        let hir = self.default_hir(db)?;
+        self.default_ty_with_observations(db).0
+    }
+
+    pub(crate) fn default_ty_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Option<crate::analysis::ty::ty_def::TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let Some(hir) = self.default_hir(db) else {
+            return (
+                None,
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            );
+        };
         let trait_ = self.owner;
+        let obs = crate::analysis::ty::trait_resolution::constraint::decl_bounds_observations(
+            db,
+            trait_.into(),
+        );
         let assumptions = constraints_for(db, trait_.into());
-        Some(if self.is_shape(db) {
-            lower_shape_value(
+        let (ty, lower_obs) = if self.is_shape(db) {
+            let lowering_cx = LoweringContext::new();
+            let ty = lower_shape_value(db, hir, trait_.scope(), assumptions, &lowering_cx);
+            (ty, lowering_cx.observations())
+        } else {
+            crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
                 db,
                 hir,
                 trait_.scope(),
                 assumptions,
-                &LoweringContext::new(),
             )
-        } else {
-            lower_hir_ty(db, hir, trait_.scope(), assumptions)
-        })
+        };
+        (Some(ty), obs.union(db, lower_obs))
     }
 
-    pub(crate) fn candidate_default_ty(
+    pub(crate) fn candidate_default_ty_with_observations(
         self,
         db: &'db dyn HirAnalysisDb,
-    ) -> Option<crate::analysis::ty::ty_def::TyId<'db>> {
-        let hir = self.default_hir(db)?;
+    ) -> (
+        Option<crate::analysis::ty::ty_def::TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let Some(hir) = self.default_hir(db) else {
+            return (
+                None,
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            );
+        };
         let trait_ = self.owner;
+        let obs = crate::analysis::ty::trait_resolution::constraint::candidate_bounds_observations(
+            db,
+            trait_.into(),
+        );
         let assumptions = collect_candidate_constraints(db, trait_.into()).instantiate_identity();
-        Some(if self.is_shape(db) {
+        let (ty, lower_obs) = if self.is_shape(db) {
             let lowering_cx = LoweringContext::deferred();
-            lower_shape_value(db, hir, trait_.scope(), assumptions, &lowering_cx)
+            let ty = lower_shape_value(db, hir, trait_.scope(), assumptions, &lowering_cx);
+            (ty, lowering_cx.observations())
         } else {
-            lower_hir_ty_deferred(db, hir, trait_.scope(), assumptions)
-        })
+            crate::analysis::ty::ty_lower::lower_hir_ty_deferred_with_evidence(
+                db,
+                hir,
+                trait_.scope(),
+                assumptions,
+            )
+        };
+        (Some(ty), obs.union(db, lower_obs))
     }
 
     /// Semantic trait bounds using the trait's own `Self` as the subject.
@@ -5944,13 +6627,26 @@ impl<'db> TraitAssocTypeView<'db> {
         db: &'db dyn HirAnalysisDb,
         subject: TyId<'db>,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
+        self.bounds_on_subject_with_observations(db, subject)
+            .0
+            .into_iter()
+    }
+
+    pub(crate) fn bounds_on_subject_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subject: TyId<'db>,
+    ) -> (
+        Vec<TraitInstId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let owner_self = self.owner.self_param(db);
         AssocTypeBounds {
             base: self,
             subject,
             owner_self,
         }
-        .bounds(db)
+        .bounds_with_observations(db)
     }
 
     /// Semantic trait bounds for an explicit subject with an explicit owner
@@ -6040,35 +6736,59 @@ struct AssocTypeBounds<'db> {
 
 impl<'db> AssocTypeBounds<'db> {
     fn bounds(self, db: &'db dyn HirAnalysisDb) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
+        self.bounds_with_observations(db).0.into_iter()
+    }
+
+    fn bounds_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Vec<TraitInstId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let owner_trait = self.base.owner;
         let scope = owner_trait.scope();
-        let assumptions = constraints_for(db, owner_trait.into());
-        self.base.bounds(db).filter_map(move |b| {
-            b.to_trait_inst(db, self.subject, self.owner_self, scope, assumptions)
-        })
+        let (assumptions, mut obs) = constraints_for_with_observations(db, owner_trait.into());
+        let mut out = Vec::new();
+        for b in self.base.bounds(db) {
+            let (inst, bound_obs) = b.to_trait_inst_with_observations(
+                db,
+                self.subject,
+                self.owner_self,
+                scope,
+                assumptions,
+            );
+            obs = obs.union(db, bound_obs);
+            if let Some(inst) = inst {
+                out.push(inst);
+            }
+        }
+        (out, obs)
     }
 }
 
 impl<'db> AssocTypeBoundView<'db> {
     /// Lower this bound to a trait instance for the given subject and owner `Self`.
-    fn to_trait_inst(
+    fn to_trait_inst_with_observations(
         self,
         db: &'db dyn HirAnalysisDb,
         subject: TyId<'db>,
         owner_self: TyId<'db>,
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
-    ) -> Option<TraitInstId<'db>> {
-        lower_trait_ref(
+    ) -> (
+        Option<TraitInstId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (inst, obs) = crate::analysis::ty::trait_lower::lower_trait_ref_with_observations(
             db,
             subject,
             self.trait_ref(db),
             scope,
             assumptions,
             Some(owner_self),
-        )
-        .ok()
-        .map(|inst| inst.with_mode(db, self.mode(db)))
+        );
+        (inst.ok().map(|inst| inst.with_mode(db, self.mode(db))), obs)
     }
 }
 
@@ -6126,6 +6846,17 @@ impl<'db> TyId<'db> {
         assoc: TraitAssocTypeView<'db>,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
         assoc.bounds_on_subject(db, self)
+    }
+
+    pub(crate) fn assoc_type_bounds_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assoc: TraitAssocTypeView<'db>,
+    ) -> (
+        Vec<TraitInstId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        assoc.bounds_on_subject_with_observations(db, self)
     }
 }
 

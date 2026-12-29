@@ -4,7 +4,7 @@ use salsa::SalsaValue;
 use smallvec1::SmallVec;
 
 use crate::analysis::HirAnalysisDb;
-use crate::analysis::ty::adt_def::{AdtRef, instantiate_adt_field_shape};
+use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::fold::{TyFoldable, TyFolder};
 use crate::analysis::ty::pattern_analysis::is_exhaustive;
 use crate::analysis::ty::ty_def::TyId;
@@ -145,6 +145,18 @@ pub enum ConstructorKind<'db> {
 
 impl<'db> ConstructorKind<'db> {
     pub fn field_types(&self, db: &'db dyn HirAnalysisDb) -> Vec<TyId<'db>> {
+        self.field_types_with_observations(db).0
+    }
+
+    pub(crate) fn field_types_with_observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Vec<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+
         match self {
             Self::Variant(variant, ty) => {
                 if let Some(adt_def) = ty.adt_def(db) {
@@ -153,27 +165,30 @@ impl<'db> ConstructorKind<'db> {
                         .fields(db)
                         .get(variant.idx as usize)
                         .map(|field_list| {
-                            field_list
-                                .iter_types(db)
-                                .enumerate()
-                                .map(|(field_idx, _)| {
-                                    instantiate_adt_field_shape(
-                                        db,
-                                        adt_def,
-                                        variant.idx as usize,
-                                        field_idx,
-                                        args,
-                                    )
+                            let mut obs = EvalObservations::EMPTY;
+                            let tys = (0..field_list.num_types())
+                                .map(|field_idx| {
+                                    let (field_ty, field_obs) =
+                                        crate::analysis::ty::adt_def::instantiate_adt_field_shape_with_observations(
+                                            db,
+                                            adt_def,
+                                            variant.idx as usize,
+                                            field_idx,
+                                            args,
+                                        );
+                                    obs = obs.union(db, field_obs);
+                                    field_ty
                                 })
-                                .collect()
+                                .collect();
+                            (tys, obs)
                         })
-                        .unwrap_or_default()
+                        .unwrap_or_else(|| (Vec::new(), EvalObservations::EMPTY))
                 } else {
-                    Vec::new()
+                    (Vec::new(), EvalObservations::EMPTY)
                 }
             }
-            Self::Type(ty) => ty.field_types(db),
-            Self::Literal(_, _) => Vec::new(),
+            Self::Type(ty) => ty.field_types_with_observations(db),
+            Self::Literal(_, _) => (Vec::new(), EvalObservations::EMPTY),
         }
     }
 

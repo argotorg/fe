@@ -1,0 +1,5 @@
+trait P { const K: u256 = 1 }
+trait Q {}
+impl<T: Q> P for T {}
+impl<T: P> Q for T {}
+fn probe<T: Q>() -> u256 { <T as P>::K }

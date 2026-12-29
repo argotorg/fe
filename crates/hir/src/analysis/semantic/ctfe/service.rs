@@ -41,8 +41,8 @@ use crate::hir_def::scope_graph::ScopeId;
 
 use super::{
     machine::{
-        CtfeConfig, CtfeError, execute_resolved_const_computation_with_steps, primitive_error,
-        sem_const_dependency,
+        CtfeConfig, CtfeError, execute_resolved_const_computation_with_steps_and_observations,
+        primitive_error, sem_const_dependency,
     },
     outcome::{
         BlockedFrame, BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome,
@@ -242,6 +242,17 @@ pub fn describe_const_computation<'db>(
     computation: ConstComputationId<'db>,
     config: CtfeConfig,
 ) -> EvalOutcome<'db, ConstDesc<'db>> {
+    describe_const_computation_with_observations(db, computation, config).0
+}
+
+pub(crate) fn describe_const_computation_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    computation: ConstComputationId<'db>,
+    config: CtfeConfig,
+) -> (
+    EvalOutcome<'db, ConstDesc<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let mut cx = ForceContext::new(config);
     // Admission applies even when explicit inputs prevent whole-term extraction.
     let admission = match computation.entry(db) {
@@ -253,7 +264,10 @@ pub fn describe_const_computation<'db>(
     // A pending body has no executable meaning yet, even when a generic
     // operand would otherwise let us retain the call as a neutral term.
     if let Err(error @ CtfeError::PendingDependency { .. }) = admission {
-        return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+        return (
+            EvalOutcome::Failed(EvalFailure::Ctfe(error)),
+            cx.observations,
+        );
     }
     let extracted = match admission {
         Ok(Some(key)) if computation.inputs(db).is_empty() => {
@@ -280,19 +294,24 @@ pub fn describe_const_computation<'db>(
                 computation.origin(db),
             ) {
                 Ok(child) => child,
-                Err(stop) => return EvalOutcome::from(Err(stop)),
+                Err(stop) => return (EvalOutcome::from(Err(stop)), cx.observations),
             };
             match force_const_term_operand(db, arg, &mut cx, computation.origin(db), child) {
                 Ok(_) => {}
                 Err(EvalStop::Blocked(_)) => break,
-                Err(EvalStop::Failed(failure)) => return EvalOutcome::Failed(failure),
+                Err(EvalStop::Failed(failure)) => {
+                    return (EvalOutcome::Failed(failure), cx.observations);
+                }
             }
         }
-        return EvalOutcome::Ready(ConstDesc::term_with_provenance(
-            db,
-            computation.parameter_owner(db),
-            provenance.clone(),
-        ));
+        return (
+            EvalOutcome::Ready(ConstDesc::term_with_provenance(
+                db,
+                computation.parameter_owner(db),
+                provenance.clone(),
+            )),
+            cx.observations,
+        );
     }
     if let Some(provenance) = extracted
         && matches!(
@@ -306,13 +325,21 @@ pub fn describe_const_computation<'db>(
             Err(EvalStop::Blocked(_))
         )
     {
-        return EvalOutcome::Ready(ConstDesc::term_with_provenance(
-            db,
-            computation.parameter_owner(db),
-            provenance,
-        ));
+        return (
+            EvalOutcome::Ready(ConstDesc::term_with_provenance(
+                db,
+                computation.parameter_owner(db),
+                provenance,
+            )),
+            cx.observations,
+        );
     }
-    match force_const_computation(db, computation, config) {
+    // Keep speculative term-forcing steps out of the subsequent concrete
+    // execution's budget while retaining observations from both attempts.
+    let (forced_outcome, _, forced_obs) =
+        force_const_computation_with_cost(db, computation, config);
+    cx.observations = cx.observations.union(db, forced_obs);
+    let outcome = match forced_outcome {
         EvalOutcome::Ready(value) => {
             EvalOutcome::Ready(ConstDesc::value(db, value, computation.parameter_owner(db)))
         }
@@ -321,17 +348,24 @@ pub fn describe_const_computation<'db>(
         EvalOutcome::Blocked(info) => {
             if let Err(error) = admission {
                 let Some(root) = info.frontier.last() else {
-                    return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+                    return (
+                        EvalOutcome::Failed(EvalFailure::Ctfe(error)),
+                        cx.observations,
+                    );
                 };
                 // Only the unexecuted suffix can still reach a rejected call.
                 if let Err(error) = admit_term_graph(db, root.key, &config, &info.frontier) {
-                    return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+                    return (
+                        EvalOutcome::Failed(EvalFailure::Ctfe(error)),
+                        cx.observations,
+                    );
                 }
             }
             EvalOutcome::Ready(ConstDesc::deferred(db, computation))
         }
         EvalOutcome::Failed(failure) => EvalOutcome::Failed(failure),
-    }
+    };
+    (outcome, cx.observations)
 }
 
 /// Accept only an expression graph in which every assignment contributes to
@@ -1329,22 +1363,24 @@ impl<'db> BodyTermWalk<'_, 'db> {
 
 /// A forcing attempt shares one budget across term operands and body calls.
 /// Const-item queries inside the machine retain the established query policy.
-struct ForceContext {
+struct ForceContext<'db> {
     config: CtfeConfig,
     steps: usize,
     depth: usize,
+    observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
-impl ForceContext {
+impl<'db> ForceContext<'db> {
     fn new(config: CtfeConfig) -> Self {
         Self {
             config,
             steps: 0,
             depth: 0,
+            observations: crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
         }
     }
 
-    fn charge<'db>(&mut self, count: usize, origin: SemOrigin<'db>) -> EvalResult<'db, ()> {
+    fn charge(&mut self, count: usize, origin: SemOrigin<'db>) -> EvalResult<'db, ()> {
         if count > self.config.step_limit.saturating_sub(self.steps) {
             return Err(CtfeError::StepLimitExceeded { origin }.into());
         }
@@ -1352,7 +1388,7 @@ impl ForceContext {
         Ok(())
     }
 
-    fn force_computation<'db>(
+    fn force_computation(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         computation: ConstComputationId<'db>,
@@ -1362,12 +1398,14 @@ impl ForceContext {
             recursion_limit: self.config.recursion_limit.saturating_sub(self.depth),
             ..self.config
         };
-        let (outcome, steps) = force_const_computation_with_cost(db, computation, config);
+        let (outcome, steps, observations) =
+            force_const_computation_with_cost(db, computation, config);
         self.steps = self.steps.saturating_add(steps);
+        self.observations = self.observations.union(db, observations);
         outcome
     }
 
-    fn execute_body<'db>(
+    fn execute_body(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         key: SemanticInstanceKey<'db>,
@@ -1378,13 +1416,14 @@ impl ForceContext {
             recursion_limit: self.config.recursion_limit.saturating_sub(self.depth),
             ..self.config
         };
-        execute_resolved_const_computation_with_steps(
+        execute_resolved_const_computation_with_steps_and_observations(
             db,
             key,
             args,
             config,
             origin,
             &mut self.steps,
+            &mut self.observations,
         )
     }
 }
@@ -1392,7 +1431,7 @@ impl ForceContext {
 fn force_const_term_operand<'db>(
     db: &'db dyn HirAnalysisDb,
     operand: TyId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
     provenance: Option<&TermProvenance<'db>>,
 ) -> EvalResult<'db, SemConstId<'db>> {
@@ -1426,7 +1465,7 @@ fn force_const_term_operand<'db>(
 fn force_const_term_operand_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     operand: TyId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
     provenance: Option<&TermProvenance<'db>>,
 ) -> EvalResult<'db, SemConstId<'db>> {
@@ -1561,7 +1600,7 @@ fn force_const_term_operand_impl<'db>(
 fn force_immutable_description<'db>(
     db: &'db dyn HirAnalysisDb,
     value: SemConstId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
 ) -> EvalResult<'db, SemConstId<'db>> {
     let fields = match value.value(db) {
@@ -1637,13 +1676,27 @@ pub fn force_const_description<'db>(
     config: CtfeConfig,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
-    force_const_description_in_context(db, description, &mut ForceContext::new(config), origin)
+    force_const_description_with_observations(db, description, config, origin).0
+}
+
+pub(crate) fn force_const_description_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    description: &ConstDesc<'db>,
+    config: CtfeConfig,
+    origin: SemOrigin<'db>,
+) -> (
+    EvalOutcome<'db, VerifiedConstValueId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut cx = ForceContext::new(config);
+    let outcome = force_const_description_in_context(db, description, &mut cx, origin);
+    (outcome, cx.observations)
 }
 
 fn force_const_description_in_context<'db>(
     db: &'db dyn HirAnalysisDb,
     description: &ConstDesc<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
     let value = match description.repr() {
@@ -1687,26 +1740,40 @@ fn force_const_description_in_context<'db>(
 /// Force an already instantiated type-system term through the common service.
 /// Callers without source occurrences use a synthetic origin and retain their
 /// own optional-fold or required-value diagnostic policy.
-pub(crate) fn force_const_term_value<'db>(
+pub(crate) fn force_const_term_value_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     term: ConstTyId<'db>,
     config: CtfeConfig,
     origin: SemOrigin<'db>,
-) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
-    force_const_term_value_with_steps(db, term, config, origin, &mut 0)
+) -> (
+    EvalOutcome<'db, VerifiedConstValueId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    let outcome = force_const_term_value_with_steps_and_observations(
+        db,
+        term,
+        config,
+        origin,
+        &mut 0,
+        &mut observations,
+    );
+    (outcome, observations)
 }
 
-pub(super) fn force_const_term_value_with_steps<'db>(
+pub(super) fn force_const_term_value_with_steps_and_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     term: ConstTyId<'db>,
     config: CtfeConfig,
     origin: SemOrigin<'db>,
     steps: &mut usize,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
     let mut cx = ForceContext::new(config);
     cx.steps = *steps;
     let result = force_const_term_operand(db, TyId::const_ty(db, term), &mut cx, origin, None);
     *steps = cx.steps;
+    *observations = observations.union(db, cx.observations);
     match result {
         Ok(value) => match VerifiedConstValueId::from_complete_execution(db, value) {
             Ok(value) => EvalOutcome::Ready(value),
@@ -1766,7 +1833,7 @@ fn force_const_term<'db>(
     db: &'db dyn HirAnalysisDb,
     term: ConstExprId<'db>,
     result_ty: TyId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
     provenance: Option<&TermProvenance<'db>>,
 ) -> EvalResult<'db, SemConstId<'db>> {
@@ -2015,21 +2082,53 @@ pub fn force_const_computation<'db>(
     force_const_computation_with_cost(db, computation, config).0
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=force_const_computation_cycle_initial)]
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = force_const_computation_cycle_initial,
+    cycle_fn = force_const_computation_cycle_fn
+)]
 fn force_const_computation_with_cost<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
     config: CtfeConfig,
-) -> (EvalOutcome<'db, VerifiedConstValueId<'db>>, usize) {
+) -> (
+    EvalOutcome<'db, VerifiedConstValueId<'db>>,
+    usize,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let mut cx = ForceContext::new(config);
     let outcome = force_const_computation_in_context(db, computation, &mut cx);
-    (outcome, cx.steps)
+    (outcome, cx.steps, cx.observations)
+}
+
+fn force_const_computation_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        EvalOutcome<'db, VerifiedConstValueId<'db>>,
+        usize,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        EvalOutcome<'db, VerifiedConstValueId<'db>>,
+        usize,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _computation: ConstComputationId<'db>,
+    _config: CtfeConfig,
+) -> (
+    EvalOutcome<'db, VerifiedConstValueId<'db>>,
+    usize,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.2 = last.2.union(db, value.2);
+    value
 }
 
 fn force_const_computation_in_context<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
 ) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
     let origin = computation.origin(db);
     if let Err(error) = CtfeError::check_pending(db, origin, computation.result_ty(db)) {
@@ -2146,12 +2245,17 @@ fn force_const_computation_cycle_initial<'db>(
     _: salsa::Id,
     computation: ConstComputationId<'db>,
     _config: CtfeConfig,
-) -> (EvalOutcome<'db, VerifiedConstValueId<'db>>, usize) {
+) -> (
+    EvalOutcome<'db, VerifiedConstValueId<'db>>,
+    usize,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     (
         EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
             origin: computation.origin(db),
         })),
         0,
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
     )
 }
 
@@ -2160,7 +2264,7 @@ fn force_selected_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected: TyId<'db>,
     impl_env: ImplEnv<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
     if let Err(error) = CtfeError::check_pending(db, origin, const_ty.ty(db)) {
@@ -2272,4 +2376,67 @@ fn caller<const N: usize>() -> usize { wrap(N) }
             "{outcome:?}"
         );
     }
+}
+
+#[test]
+fn describe_const_computation_does_not_charge_speculative_term_steps_to_concrete_budget() {
+    use crate::{
+        analysis::semantic::identity_semantic_instance_key, hir_def::Partial,
+        test_db::HirAnalysisTestDb,
+    };
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "speculative_budget.fe".into(),
+        r#"
+fn add_one(_ n: usize) -> usize { n + 1 }
+fn compute() -> usize {
+    let a: usize = add_one(1)
+    add_one(a) + 3
+}
+"#,
+    );
+    let (module, _) = db.top_mod(file);
+    let func = module
+        .all_funcs(&db)
+        .iter()
+        .copied()
+        .find(|func| matches!(func.name(&db), Partial::Present(id) if id.data(&db) == "compute"))
+        .unwrap();
+    let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+    let computation = const_computation_for_instance(&db, key, vec![]);
+    let default_config = CtfeConfig::default();
+    assert!(
+        extract_whole_const_term(&db, key, computation.result_ty(&db), &default_config).is_some(),
+        "expected compute() to exercise speculative whole-term forcing"
+    );
+    let (forced, exact_steps, _) =
+        force_const_computation_with_cost(&db, computation, default_config);
+    let EvalOutcome::Ready(expected_value) = forced else {
+        panic!("expected compute() to fold cleanly: {forced:?}");
+    };
+    assert!(exact_steps > 0, "expected positive concrete step count");
+
+    let tight_config = CtfeConfig {
+        step_limit: exact_steps,
+        ..default_config
+    };
+    assert!(
+        matches!(admit_term_graph(&db, key, &tight_config, &[]), Ok(true)),
+        "expected compute() to pass admission under tight_config"
+    );
+    assert!(
+        extract_whole_const_term(&db, key, computation.result_ty(&db), &tight_config).is_some(),
+        "expected compute() to extract whole term under tight_config"
+    );
+    let (described, _) =
+        describe_const_computation_with_observations(&db, computation, tight_config);
+    let EvalOutcome::Ready(desc) = described else {
+        panic!("speculative forcing must not consume the concrete execution budget: {described:?}");
+    };
+    assert!(
+        matches!(desc.repr(), ConstRepr::Value(v) if *v == expected_value),
+        "expected concrete value {expected_value:?}, got {:?}",
+        desc.repr()
+    );
 }

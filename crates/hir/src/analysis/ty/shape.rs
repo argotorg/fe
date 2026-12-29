@@ -523,41 +523,75 @@ pub fn lower_return_shape<'db>(
     assumptions: PredicateListId<'db>,
     mode: Option<BorrowKind>,
 ) -> Shape<'db> {
-    let lower_opt = |ty: Partial<HirTyId<'db>>| {
-        ty.to_opt().map_or_else(
-            || TyId::invalid(db, InvalidCause::ParseError),
-            |ty| lower_hir_ty(db, ty, scope, assumptions),
-        )
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    lower_return_shape_with_observations(db, ty, scope, assumptions, mode, &mut obs)
+}
+
+pub(crate) fn lower_return_shape_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    mode: Option<BorrowKind>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) -> Shape<'db> {
+    let lower_ty_obs = |ty: HirTyId<'db>,
+                        obs: &mut crate::analysis::semantic::access::trust::EvalObservations<
+        'db,
+    >| {
+        let (lowered, ty_obs) =
+            crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(db, ty, scope, assumptions);
+        *obs = obs.union(db, ty_obs);
+        lowered
     };
+    let lower_opt =
+        |ty: Partial<HirTyId<'db>>,
+         obs: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>| {
+            ty.to_opt().map_or_else(
+                || TyId::invalid(db, InvalidCause::ParseError),
+                |ty| lower_ty_obs(ty, obs),
+            )
+        };
     match ty.data(db) {
-        TypeKind::Mode(TypeMode::Mut, inner) => Shape::Access(BorrowKind::Mut, lower_opt(*inner)),
-        TypeKind::Mode(TypeMode::MaybeMut, inner) => {
-            Shape::Access(maybe_mut_kind(mode), lower_opt(*inner))
+        TypeKind::Mode(TypeMode::Mut, inner) => {
+            Shape::Access(BorrowKind::Mut, lower_opt(*inner, observations))
         }
-        TypeKind::Mode(TypeMode::Ref, inner) => Shape::Access(BorrowKind::Ref, lower_opt(*inner)),
-        TypeKind::Mode(TypeMode::Own, inner) => Shape::Owned(lower_opt(*inner)),
+        TypeKind::Mode(TypeMode::MaybeMut, inner) => {
+            Shape::Access(maybe_mut_kind(mode), lower_opt(*inner, observations))
+        }
+        TypeKind::Mode(TypeMode::Ref, inner) => {
+            Shape::Access(BorrowKind::Ref, lower_opt(*inner, observations))
+        }
+        TypeKind::Mode(TypeMode::Own, inner) => Shape::Owned(lower_opt(*inner, observations)),
         // A tuple is a shape if a part is.
         TypeKind::Tuple(elems) => {
             let parts: Vec<_> = elems
                 .data(db)
                 .iter()
                 .map(|elem| match elem.to_opt() {
-                    Some(elem) => lower_return_shape(db, elem, scope, assumptions, mode),
+                    Some(elem) => lower_return_shape_with_observations(
+                        db,
+                        elem,
+                        scope,
+                        assumptions,
+                        mode,
+                        observations,
+                    ),
                     None => Shape::Owned(TyId::invalid(db, InvalidCause::ParseError)),
                 })
                 .collect();
             if parts.iter().all(|part| matches!(part, Shape::Owned(_))) {
-                Shape::Owned(lower_hir_ty(db, ty, scope, assumptions))
+                Shape::Owned(lower_ty_obs(ty, observations))
             } else {
                 Shape::Tuple(parts)
             }
         }
         TypeKind::Path(Partial::Present(path)) if mentions_mode(db, ty) => {
-            sum_shape(db, *path, scope, assumptions, mode)
-                .unwrap_or_else(|| Shape::Owned(lower_hir_ty(db, ty, scope, assumptions)))
+            sum_shape_with_observations(db, *path, scope, assumptions, mode, observations)
+                .unwrap_or_else(|| Shape::Owned(lower_ty_obs(ty, observations)))
         }
         _ => {
-            let ty = lower_hir_ty(db, ty, scope, assumptions);
+            let ty = lower_ty_obs(ty, observations);
             if is_associated_shape(db, ty) {
                 Shape::Opaque(shape_at_item_mode(db, ty, mode))
             } else {
@@ -593,7 +627,21 @@ pub fn lower_opaque_param<'db>(
     assumptions: PredicateListId<'db>,
     mode: Option<BorrowKind>,
 ) -> Option<Shape<'db>> {
-    let ty = lower_hir_ty(db, ty, scope, assumptions);
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    lower_opaque_param_with_observations(db, ty, scope, assumptions, mode, &mut obs)
+}
+
+pub(crate) fn lower_opaque_param_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    mode: Option<BorrowKind>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) -> Option<Shape<'db>> {
+    let (ty, obs) =
+        crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(db, ty, scope, assumptions);
+    *observations = observations.union(db, obs);
     is_associated_shape(db, ty).then(|| Shape::Opaque(shape_at_item_mode(db, ty, mode)))
 }
 
@@ -633,7 +681,7 @@ pub fn lower_param_product<'db>(
     lower_param_product_with_minter(db, ty, scope, assumptions, mode, &LoweringContext::new())
 }
 
-fn lower_param_product_with_minter<'db>(
+pub(crate) fn lower_param_product_with_minter<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
@@ -1058,11 +1106,24 @@ fn sum_shape_slot<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<(TyId<'db>, u16, usize)> {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    sum_shape_slot_with_observations(db, path, scope, assumptions, &mut obs)
+}
+
+fn sum_shape_slot_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) -> Option<(TyId<'db>, u16, usize)> {
     let ctor_hir = HirTyId::new(
         db,
         TypeKind::Path(Partial::Present(path.strip_generic_args(db))),
     );
-    let ctor = lower_hir_ty(db, ctor_hir, scope, assumptions);
+    let (ctor, obs) =
+        crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(db, ctor_hir, scope, assumptions);
+    *observations = observations.union(db, obs);
     let kind = sum_kind(db, scope, ctor)?;
     Some((ctor, kind.payload_variant(), kind.payload_arg()))
 }
@@ -1082,24 +1143,34 @@ fn sum_type_args<'db>(db: &'db dyn HirAnalysisDb, path: PathId<'db>) -> Option<V
         .collect()
 }
 
-fn sum_shape<'db>(
+fn sum_shape_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     mode: Option<BorrowKind>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Option<Shape<'db>> {
-    let (ctor, variant, arg) = sum_shape_slot(db, path, scope, assumptions)?;
+    let (ctor, variant, arg) =
+        sum_shape_slot_with_observations(db, path, scope, assumptions, observations)?;
     let args = sum_type_args(db, path)?;
     if args.len() != arg + 1 {
         return None;
     }
-    let payload = lower_return_shape(db, args[arg], scope, assumptions, mode);
+    let payload =
+        lower_return_shape_with_observations(db, args[arg], scope, assumptions, mode, observations);
     let ty = args.iter().enumerate().fold(ctor, |acc, (idx, &ty_arg)| {
         let ty_arg = if idx == arg {
             payload.erased_ty(db)
         } else {
-            lower_hir_ty(db, ty_arg, scope, assumptions)
+            let (ty_arg, obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+                db,
+                ty_arg,
+                scope,
+                assumptions,
+            );
+            *observations = observations.union(db, obs);
+            ty_arg
         };
         TyId::app(db, acc, ty_arg)
     });

@@ -151,32 +151,56 @@ pub(crate) fn lower_impl_trait<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<ImplementorId<'db>> {
-    let trait_inst = impl_trait.trait_inst_result(db).ok()?;
+    lower_impl_trait_with_observations(db, impl_trait).0
+}
+
+pub(crate) fn lower_impl_trait_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> (
+    Option<ImplementorId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (trait_res, mut obs) = impl_trait.trait_inst_result_with_observations(db);
+    let Ok(trait_inst) = trait_res else {
+        return (None, obs);
+    };
     let params = impl_trait.impl_params(db);
 
     // This is the checked item-signature path used after candidate lookup or by
     // diagnostics. Raw candidate enumeration uses the deferred path below.
-    let types = impl_trait.assoc_type_bindings_for_trait_inst(db, trait_inst);
+    let (types, types_obs) =
+        impl_trait.assoc_type_bindings_for_trait_inst_with_observations(db, trait_inst);
+    obs = obs.union(db, types_obs);
 
-    Some(ImplementorId::new(
-        db,
-        trait_inst,
-        params,
-        types,
-        ImplementorOrigin::Hir(impl_trait),
-    ))
+    (
+        Some(ImplementorId::new(
+            db,
+            trait_inst,
+            params,
+            types,
+            ImplementorOrigin::Hir(impl_trait),
+        )),
+        obs,
+    )
 }
 
-pub(crate) fn complete_selected_impl<'db>(
+pub(crate) fn complete_selected_impl_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     selected: ImplementorId<'db>,
-) -> Option<ImplementorId<'db>> {
+) -> (
+    Option<ImplementorId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     match selected.origin(db) {
-        ImplementorOrigin::Hir(impl_trait) => lower_impl_trait(db, impl_trait),
+        ImplementorOrigin::Hir(impl_trait) => lower_impl_trait_with_observations(db, impl_trait),
         ImplementorOrigin::VirtualContract(_)
         | ImplementorOrigin::Assumption
         | ImplementorOrigin::Callable
-        | ImplementorOrigin::Structural => Some(selected),
+        | ImplementorOrigin::Structural => (
+            Some(selected),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        ),
     }
 }
 
@@ -206,61 +230,108 @@ pub(crate) fn complete_impl_assoc_ty<'db>(
     implementor: ImplementorId<'db>,
     name: IdentId<'db>,
 ) -> Option<ImplementorId<'db>> {
-    let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
-        return implementor.assoc_ty(db, name).map(|_| implementor);
-    };
-    let ty = lower_checked_impl_assoc_ty(db, impl_trait, name)?;
-    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
-        return None;
-    }
-    Some(with_impl_assoc_ty(db, implementor, name, ty))
+    complete_impl_assoc_ty_with_observations(db, implementor, name).0
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=lower_impl_assoc_ty_cycle_initial)]
-pub(crate) fn lower_checked_impl_assoc_ty<'db>(
+pub(crate) fn complete_impl_assoc_ty_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementor: ImplementorId<'db>,
+    name: IdentId<'db>,
+) -> (
+    Option<ImplementorId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
+        return (
+            implementor.assoc_ty(db, name).map(|_| implementor),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
+    };
+    let (ty, obs) = lower_checked_impl_assoc_ty_with_observations(db, impl_trait, name);
+    let Some(ty) = ty else {
+        return (None, obs);
+    };
+    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
+        return (None, obs);
+    }
+    (Some(with_impl_assoc_ty(db, implementor, name, ty)), obs)
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = lower_impl_assoc_ty_cycle_initial,
+    cycle_fn = lower_impl_assoc_ty_cycle_fn
+)]
+pub(crate) fn lower_checked_impl_assoc_ty_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
-) -> Option<TyId<'db>> {
+) -> (
+    Option<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if impl_trait.is_pending_derive(db) {
-        return Some(TyId::invalid(
-            db,
-            InvalidCause::PendingDependency(
-                crate::analysis::ty::trait_resolution::PendingReason::Derive,
-                None,
-            ),
-        ));
+        return (
+            Some(TyId::invalid(
+                db,
+                InvalidCause::PendingDependency(
+                    crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                    None,
+                ),
+            )),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
     {
-        return assoc.ty(db).map(|ty| without_cycle(db, ty));
+        let (ty, obs) = assoc.ty_with_observations(db);
+        return (ty.map(|ty| without_cycle(db, ty)), obs);
     }
 
-    let trait_inst = impl_trait.trait_inst_result(db).ok()?;
-    let default = trait_inst
+    let (trait_res, mut obs) = impl_trait.trait_inst_result_with_observations(db);
+    let Ok(trait_inst) = trait_res else {
+        return (None, obs);
+    };
+    let Some(assoc) = trait_inst
         .def(db)
         .assoc_types(db)
-        .find(|assoc| assoc.name(db) == Some(name))?
-        .default_ty(db)?;
+        .find(|assoc| assoc.name(db) == Some(name))
+    else {
+        return (None, obs);
+    };
+    let (default, default_obs) = assoc.default_ty_with_observations(db);
+    obs = obs.union(db, default_obs);
+    let Some(default) = default else {
+        return (None, obs);
+    };
     let ty = Binder::bind(trait_inst.def(db).into(), default).instantiate(db, trait_inst.args(db));
-    Some(without_cycle(db, ty))
+    (Some(without_cycle(db, ty)), obs)
 }
 
-pub(crate) fn complete_candidate_impl_assoc_ty<'db>(
+pub(crate) fn complete_candidate_impl_assoc_ty_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     implementor: ImplementorId<'db>,
     name: IdentId<'db>,
-) -> Option<ImplementorId<'db>> {
+) -> (
+    Option<ImplementorId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
-        return implementor.assoc_ty(db, name).map(|_| implementor);
+        return (
+            implementor.assoc_ty(db, name).map(|_| implementor),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     };
-    let ty = lower_candidate_impl_assoc_ty(db, impl_trait, name)?;
+    let (ty, obs) = lower_candidate_impl_assoc_ty_with_observations(db, impl_trait, name);
+    let Some(ty) = ty else {
+        return (None, obs);
+    };
     if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
-        return None;
+        return (None, obs);
     }
-    Some(with_impl_assoc_ty(db, implementor, name, ty))
+    (Some(with_impl_assoc_ty(db, implementor, name, ty)), obs)
 }
 
 fn with_impl_assoc_ty<'db>(
@@ -285,8 +356,35 @@ fn lower_impl_assoc_ty_cycle_initial<'db>(
     _: salsa::Id,
     _impl_trait: ImplTrait<'db>,
     _name: IdentId<'db>,
-) -> Option<TyId<'db>> {
-    Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
+) -> (
+    Option<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle)),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+fn lower_impl_assoc_ty_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _impl_trait: ImplTrait<'db>,
+    _name: IdentId<'db>,
+) -> (
+    Option<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
 }
 
 /// `ty`, an associated type's definition, unless it holds its own cycle's
@@ -305,36 +403,57 @@ fn without_cycle<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
 /// anonymous const bodies. Keeping this query per binding lets sibling
 /// references such as `type B = Self::A` resolve locally without completing
 /// every associated type or recursively re-entering the trait environment.
-#[salsa::tracked(returns(copy), cycle_initial=lower_impl_assoc_ty_cycle_initial)]
-pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = lower_impl_assoc_ty_cycle_initial,
+    cycle_fn = lower_impl_assoc_ty_cycle_fn
+)]
+pub(crate) fn lower_candidate_impl_assoc_ty_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
-) -> Option<TyId<'db>> {
+) -> (
+    Option<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if impl_trait.is_pending_derive(db) {
-        return Some(TyId::invalid(
-            db,
-            InvalidCause::PendingDependency(
-                crate::analysis::ty::trait_resolution::PendingReason::Derive,
-                None,
-            ),
-        ));
+        return (
+            Some(TyId::invalid(
+                db,
+                InvalidCause::PendingDependency(
+                    crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                    None,
+                ),
+            )),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
     {
-        return assoc.candidate_ty(db).map(|ty| without_cycle(db, ty));
+        let (ty, obs) = assoc.candidate_ty_with_observations(db);
+        return (ty.map(|ty| without_cycle(db, ty)), obs);
     }
 
-    let trait_inst = impl_trait.candidate_trait_inst_result(db).ok()?;
-    let default = trait_inst
+    let (trait_res, mut obs) = impl_trait.candidate_trait_inst_result_with_observations(db);
+    let Ok(trait_inst) = trait_res else {
+        return (None, obs);
+    };
+    let Some(assoc) = trait_inst
         .def(db)
         .assoc_types(db)
-        .find(|assoc| assoc.name(db) == Some(name))?
-        .candidate_default_ty(db)?;
+        .find(|assoc| assoc.name(db) == Some(name))
+    else {
+        return (None, obs);
+    };
+    let (default, default_obs) = assoc.candidate_default_ty_with_observations(db);
+    obs = obs.union(db, default_obs);
+    let Some(default) = default else {
+        return (None, obs);
+    };
     let ty = Binder::bind(trait_inst.def(db).into(), default).instantiate(db, trait_inst.args(db));
-    Some(without_cycle(db, ty))
+    (Some(without_cycle(db, ty)), obs)
 }
 
 /// Complete a semantically lowered candidate header with its associated type
@@ -379,15 +498,32 @@ fn lower_impl_trait_candidate<'db>(
 /// so the lowered header is cached per impl. The sealed-marker admissibility
 /// check lowers marker impls eagerly; if that re-enters this header, the impl
 /// is not a candidate until the cycle converges.
-#[salsa::tracked(returns(copy), cycle_initial=lower_impl_trait_header_cycle_initial)]
 pub(crate) fn lower_impl_trait_header<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<ImplementorId<'db>> {
+    lower_impl_trait_header_with_evidence(db, impl_trait).0
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = lower_impl_trait_header_cycle_initial,
+    cycle_fn = lower_impl_trait_header_cycle_fn
+)]
+pub(crate) fn lower_impl_trait_header_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> (
+    Option<ImplementorId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     // Delegate trait-ref lowering and ingot checks to the semantic helper on
     // `ImplTrait`. If lowering fails or the ingot rule is violated, this
     // returns `None`.
-    let trait_inst = impl_trait.candidate_trait_inst_result(db).ok()?;
+    let (res, obs) = impl_trait.candidate_trait_inst_result_with_observations(db);
+    let Ok(trait_inst) = res else {
+        return (None, obs);
+    };
 
     // Semantic generic parameters for this impl-trait block.
     let params = impl_trait.impl_params(db);
@@ -400,15 +536,41 @@ pub(crate) fn lower_impl_trait_header<'db>(
         ImplementorOrigin::Hir(impl_trait),
     );
 
-    Some(implementor)
+    (Some(implementor), obs)
 }
 
 fn lower_impl_trait_header_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _impl_trait: ImplTrait<'db>,
-) -> Option<ImplementorId<'db>> {
-    None
+) -> (
+    Option<ImplementorId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        None,
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+fn lower_impl_trait_header_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        Option<ImplementorId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        Option<ImplementorId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _impl_trait: ImplTrait<'db>,
+) -> (
+    Option<ImplementorId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
 }
 
 /// Lower a trait reference to a trait instance implemented by `self_ty`.
@@ -419,7 +581,6 @@ fn lower_impl_trait_header_cycle_initial<'db>(
 /// bounds of `type Assoc: Encode<Self>` are read for an implementation.
 /// Defaults omitted from the reference, such as `Rhs = Self`, are completed
 /// against `self_ty`.
-#[salsa::tracked(returns(clone), cycle_initial=lower_trait_ref_cycle_initial)]
 pub(crate) fn lower_trait_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     self_ty: TyId<'db>,
@@ -428,52 +589,33 @@ pub(crate) fn lower_trait_ref<'db>(
     assumptions: PredicateListId<'db>,
     owner_self: Option<TyId<'db>>,
 ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    lower_trait_ref_inner(
-        db,
-        self_ty,
-        trait_ref,
-        scope,
-        assumptions,
-        owner_self,
-        ConstBodyLowering::Eager,
-    )
+    lower_trait_ref_with_observations(db, self_ty, trait_ref, scope, assumptions, owner_self).0
 }
 
-pub(crate) fn lower_trait_ref_deferred<'db>(
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = lower_trait_ref_cycle_initial,
+    cycle_fn = lower_trait_ref_cycle_fn
+)]
+pub(crate) fn lower_trait_ref_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     self_ty: TyId<'db>,
     trait_ref: TraitRefId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     owner_self: Option<TyId<'db>>,
-) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    lower_trait_ref_inner(
-        db,
-        self_ty,
-        trait_ref,
-        scope,
-        assumptions,
-        owner_self,
-        ConstBodyLowering::Deferred,
-    )
-}
-
-fn lower_trait_ref_inner<'db>(
-    db: &'db (dyn HirAnalysisDb + 'static),
-    self_ty: TyId<'db>,
-    trait_ref: TraitRefId<'db>,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    owner_self: Option<TyId<'db>>,
-    const_bodies: ConstBodyLowering,
-) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+) -> (
+    Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if !trait_ref.path(db).is_present() {
-        return Err(TraitRefLowerError::Ignored);
+        return (
+            Err(TraitRefLowerError::Ignored),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     }
-
-    let lowering_cx = LoweringContext::for_const_bodies(const_bodies);
-
-    lower_trait_ref_with_minter(
+    let lowering_cx = LoweringContext::for_const_bodies(ConstBodyLowering::Eager);
+    let res = lower_trait_ref_with_minter(
         db,
         self_ty,
         trait_ref,
@@ -481,7 +623,38 @@ fn lower_trait_ref_inner<'db>(
         assumptions,
         owner_self,
         &lowering_cx,
-    )
+    );
+    (res, lowering_cx.observations())
+}
+
+pub(crate) fn lower_trait_ref_deferred_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    self_ty: TyId<'db>,
+    trait_ref: TraitRefId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    owner_self: Option<TyId<'db>>,
+) -> (
+    Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    if !trait_ref.path(db).is_present() {
+        return (
+            Err(TraitRefLowerError::Ignored),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
+    }
+    let lowering_cx = LoweringContext::for_const_bodies(ConstBodyLowering::Deferred);
+    let res = lower_trait_ref_with_minter(
+        db,
+        self_ty,
+        trait_ref,
+        scope,
+        assumptions,
+        owner_self,
+        &lowering_cx,
+    );
+    (res, lowering_cx.observations())
 }
 
 pub(crate) fn lower_trait_ref_with_minter<'db>(
@@ -584,8 +757,39 @@ fn lower_trait_ref_cycle_initial<'db>(
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
     _owner_self: Option<TyId<'db>>,
-) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    Err(TraitRefLowerError::Cycle)
+) -> (
+    Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        Err(TraitRefLowerError::Cycle),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_trait_ref_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _self_ty: TyId<'db>,
+    _trait_ref: TraitRefId<'db>,
+    _scope: ScopeId<'db>,
+    _assumptions: PredicateListId<'db>,
+    _owner_self: Option<TyId<'db>>,
+) -> (
+    Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -738,33 +942,51 @@ fn pending_trait_candidate<'db>(
 /// supply a different visible application. Once Self is fixed by the
 /// receiver, compare the remaining arguments, including defaults. A second
 /// impl of the same application would be an overlap, not another choice.
-pub(crate) fn pending_trait_can_compete<'db>(
+pub(crate) fn pending_trait_can_compete_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ImplTrait<'db>,
     def: Trait<'db>,
     receiver: TyId<'db>,
     proven: Option<TraitInstId<'db>>,
     matched: &CompleteSubst<'db>,
-) -> bool {
+) -> (
+    bool,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if let Some(known) = proven
         && known.def(db) == def
         && known.mode(db) == ModeMarker::None
         && known.self_ty(db) == receiver
         && known.has_fixed_inputs(db)
-        && let Some(args) = pending_trait_args(db, item, def, Some(matched))
     {
-        return args[1..] != known.args(db)[1..];
+        let (args, obs) = pending_trait_args_with_observations(db, item, def, Some(matched));
+        if let Some(args) = args {
+            return (args[1..] != known.args(db)[1..], obs);
+        }
+        return (pending_trait_candidate(db, item, def).is_some(), obs);
     }
-    pending_trait_candidate(db, item, def).is_some()
+    (
+        pending_trait_candidate(db, item, def).is_some(),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
-pub(crate) fn pending_trait_args<'db>(
+pub(crate) fn pending_trait_args_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ImplTrait<'db>,
     def: Trait<'db>,
     matched: Option<&CompleteSubst<'db>>,
-) -> Option<Vec<TyId<'db>>> {
-    let path = pending_trait_candidate(db, item, def)?;
+) -> (
+    Option<Vec<TyId<'db>>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    use crate::analysis::semantic::access::trust::EvalObservations;
+
+    let Some(path) = pending_trait_candidate(db, item, def) else {
+        return (None, EvalObservations::EMPTY);
+    };
+    let mut obs =
+        super::trait_resolution::constraint::candidate_bounds_observations(db, item.into());
     let cx = LoweringContext::deferred();
     let assumptions =
         super::trait_resolution::constraint::collect_candidate_constraints(db, item.into())
@@ -773,16 +995,21 @@ pub(crate) fn pending_trait_args<'db>(
     // Member selection has already matched Self. The solver instead
     // unifies the entire header in its own table.
     let mut explicit = parts.explicit;
-    let mut receiver = item.ty(db);
+    let (mut receiver, ty_obs) = item.ty_with_observations(db);
+    obs = obs.union(db, ty_obs);
     if let Some(subst) = matched {
-        explicit = Binder::bind(item.into(), explicit)
-            .instantiate_subst(db, subst)
-            .ok()?;
-        receiver = Binder::bind(item.into(), receiver)
-            .instantiate_subst(db, subst)
-            .ok()?;
+        let Ok(inst_explicit) = Binder::bind(item.into(), explicit).instantiate_subst(db, subst)
+        else {
+            return (None, obs.union(db, cx.observations()));
+        };
+        let Ok(inst_receiver) = Binder::bind(item.into(), receiver).instantiate_subst(db, subst)
+        else {
+            return (None, obs.union(db, cx.observations()));
+        };
+        explicit = inst_explicit;
+        receiver = inst_receiver;
     }
-    match complete_trait_args(db, def, receiver, &explicit, &cx) {
+    let res = match complete_trait_args(db, def, receiver, &explicit, &cx) {
         Ok(args) => Some(args),
         Err(TraitArgError::InvalidArg { arg, .. }) if arg.has_pending(db) => {
             // A default may be pending. The supplied prefix can still
@@ -792,7 +1019,8 @@ pub(crate) fn pending_trait_args<'db>(
             Some(args)
         }
         Err(_) => None,
-    }
+    };
+    (res, obs.union(db, cx.observations()))
 }
 
 /// The arguments written on a trait path, lowered, without completing them.
@@ -1128,7 +1356,13 @@ mod tests {
             None,
         );
 
-        assert_eq!(result, Err(TraitRefLowerError::Cycle));
+        assert_eq!(
+            result,
+            (
+                Err(TraitRefLowerError::Cycle),
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            )
+        );
     }
 
     #[test]

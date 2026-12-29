@@ -38,7 +38,7 @@ use super::{
     trait_lower::{TraitArgError, complete_trait_args},
     trait_resolution::PredicateListId,
     ty_lower::collect_generic_params,
-    unify::{InferenceKey, UnificationTable},
+    unify::InferenceKey,
     visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
 };
 use crate::analysis::{
@@ -1291,15 +1291,26 @@ impl<'db> TyId<'db> {
     }
 
     pub fn app(db: &'db dyn HirAnalysisDb, lhs: Self, rhs: Self) -> TyId<'db> {
-        Self::app_reporting(db, lhs, rhs, |_| {}, |_, _| {})
+        let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+        Self::app_with_observations(db, lhs, rhs, &mut observations)
     }
 
-    fn app_reporting(
+    pub(crate) fn app_with_observations(
+        db: &'db dyn HirAnalysisDb,
+        lhs: Self,
+        rhs: Self,
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) -> TyId<'db> {
+        Self::app_reporting_with_observations(db, lhs, rhs, |_| {}, |_, _| {}, observations)
+    }
+
+    fn app_reporting_with_observations(
         db: &'db dyn HirAnalysisDb,
         lhs: Self,
         rhs: Self,
         mut report: impl FnMut(&InvalidCause<'db>),
         mut observe: impl FnMut(TyId<'db>, Option<TyId<'db>>),
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
     ) -> TyId<'db> {
         let mut invalid = |cause| {
             report(&cause);
@@ -1317,10 +1328,11 @@ impl<'db> TyId<'db> {
         }
 
         let rhs = rhs
-            .check_argument_const(
+            .check_argument_const_with_observations(
                 db,
                 applicable_ty.const_ty,
                 !rhs.preserves_const_arg_metadata(db),
+                observations,
             )
             .unwrap_or_else(|failure| match failure {
                 ArgumentFailure::Local(cause) => invalid(cause),
@@ -1366,10 +1378,21 @@ impl<'db> TyId<'db> {
         expected_ty: Option<TyId<'db>>,
         evaluate: bool,
     ) -> Result<Self, ArgumentFailure<'db>> {
+        let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+        self.check_argument_const_with_observations(db, expected_ty, evaluate, &mut observations)
+    }
+
+    pub(crate) fn check_argument_const_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        evaluate: bool,
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) -> Result<Self, ArgumentFailure<'db>> {
         if evaluate {
-            self.evaluate_const_arg(db, expected_ty)
+            self.evaluate_const_arg_with_observations(db, expected_ty, observations)
         } else {
-            self.check_const_metadata(db, expected_ty)
+            self.check_const_metadata_with_observations(db, expected_ty, observations)
         }
     }
 
@@ -1384,14 +1407,16 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, InvalidCause<'db>> {
-        self.check_const_metadata(db, expected_ty)
+        let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+        self.check_const_metadata_with_observations(db, expected_ty, &mut observations)
             .map_err(ArgumentFailure::into_cause)
     }
 
-    fn check_const_metadata(
+    fn check_const_metadata_with_observations(
         self,
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
     ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
@@ -1408,18 +1433,19 @@ impl<'db> TyId<'db> {
                     return Ok(TyId::const_ty(db, const_ty.with_ty(db, expected_const_ty)));
                 }
                 if matches!(const_ty.data(db), ConstTyData::UnEvaluated { .. }) {
-                    return super::const_ty::validate_unevaluated_const_arg(
+                    return super::const_ty::validate_unevaluated_const_arg_with_observations(
                         db,
                         *const_ty,
                         Some(expected_const_ty),
+                        observations,
                     )
                     .map(|validated| TyId::const_ty(db, validated.const_ty));
                 }
-                let ty = super::const_ty::check_const_argument_type(
+                let ty = super::const_ty::check_const_argument_type_with_observations(
                     db,
                     const_ty.ty(db),
                     Some(expected_const_ty),
-                    &mut UnificationTable::new(db),
+                    observations,
                 )?;
                 Ok(TyId::const_ty(db, const_ty.with_ty(db, ty)))
             }
@@ -1436,12 +1462,14 @@ impl<'db> TyId<'db> {
             }
             (None, TyData::ConstTy(const_ty)) => {
                 if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
-                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
-                        db,
-                        crate::hir_def::Partial::Present(*body),
-                        capture.clone(),
-                        super::const_ty::ConstBodyLowering::Eager,
-                    );
+                    let (evaluated, obs) =
+                        super::ty_lower::lower_type_expr_body_with_capture_with_evidence(
+                            db,
+                            crate::hir_def::Partial::Present(*body),
+                            capture.clone(),
+                            super::const_ty::ConstBodyLowering::Eager,
+                        );
+                    *observations = observations.union(db, obs);
                     if !evaluated.has_invalid(db) {
                         return Ok(evaluated);
                     }
@@ -1505,6 +1533,22 @@ impl<'db> TyId<'db> {
         Self::foldl_reporting(db, base, args, |_, _| {})
     }
 
+    pub(crate) fn foldl_with_observations(
+        db: &'db dyn HirAnalysisDb,
+        base: Self,
+        args: &[Self],
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) -> Self {
+        Self::foldl_reporting_operands_with_observations(
+            db,
+            base,
+            args,
+            |_, _| {},
+            |_, _| {},
+            observations,
+        )
+    }
+
     pub(crate) fn foldl_reporting(
         db: &'db dyn HirAnalysisDb,
         base: Self,
@@ -1516,14 +1560,40 @@ impl<'db> TyId<'db> {
 
     pub(crate) fn foldl_reporting_operands(
         db: &'db dyn HirAnalysisDb,
+        base: Self,
+        args: &[Self],
+        report: impl FnMut(usize, &InvalidCause<'db>),
+        observe: impl FnMut(TyId<'db>, Option<TyId<'db>>),
+    ) -> Self {
+        let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+        Self::foldl_reporting_operands_with_observations(
+            db,
+            base,
+            args,
+            report,
+            observe,
+            &mut observations,
+        )
+    }
+
+    pub(crate) fn foldl_reporting_operands_with_observations(
+        db: &'db dyn HirAnalysisDb,
         mut base: Self,
         args: &[Self],
         mut report: impl FnMut(usize, &InvalidCause<'db>),
         mut observe: impl FnMut(TyId<'db>, Option<TyId<'db>>),
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
     ) -> Self {
         for (i, arg) in args.iter().enumerate() {
             if base.applicable_ty(db).is_some() {
-                base = Self::app_reporting(db, base, *arg, |cause| report(i, cause), &mut observe);
+                base = Self::app_reporting_with_observations(
+                    db,
+                    base,
+                    *arg,
+                    |cause| report(i, cause),
+                    &mut observe,
+                    observations,
+                );
             } else {
                 let cause = InvalidCause::TooManyGenericArgs {
                     expected: i,
@@ -1561,13 +1631,29 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
+        let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+        self.evaluate_const_arg_with_observations(db, expected_ty, &mut observations)
+    }
+
+    fn evaluate_const_arg_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
                     Err(ArgumentFailure::invalid_expectation(db, expected_const_ty))
                 } else {
-                    let (evaluated_const_ty, origin) =
-                        super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
+                    let (evaluated_const_ty, origin, obs) =
+                        super::const_ty::evaluate_const_ty_in_context_with_observations(
+                            db,
+                            *const_ty,
+                            Some(expected_const_ty),
+                            None,
+                        );
+                    *observations = observations.union(db, obs);
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {
                         Err(origin.failure(cause))
@@ -1592,12 +1678,14 @@ impl<'db> TyId<'db> {
 
             (None, TyData::ConstTy(const_ty)) => {
                 if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
-                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
-                        db,
-                        crate::hir_def::Partial::Present(*body),
-                        capture.clone(),
-                        super::const_ty::ConstBodyLowering::Eager,
-                    );
+                    let (evaluated, obs) =
+                        super::ty_lower::lower_type_expr_body_with_capture_with_evidence(
+                            db,
+                            crate::hir_def::Partial::Present(*body),
+                            capture.clone(),
+                            super::const_ty::ConstBodyLowering::Eager,
+                        );
+                    *observations = observations.union(db, obs);
                     if !evaluated.has_invalid(db) {
                         return Ok(evaluated);
                     }
@@ -1659,40 +1747,68 @@ impl<'db> TyId<'db> {
 
     /// Returns the field types for tuple types and structs
     pub fn field_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyId<'db>> {
-        ty_field_types(db, self).clone()
+        self.field_types_with_observations(db).0
+    }
+
+    pub(crate) fn field_types_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Vec<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        ty_field_types_with_observations(db, self).clone()
     }
 }
 
 // Borrow checking and layout code ask for the same aggregates' field types
 // repeatedly; instantiating ADT field shapes is not free.
 #[salsa::tracked]
-fn ty_field_types<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Vec<TyId<'db>> {
+fn ty_field_types_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> (
+    Vec<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    use crate::analysis::semantic::access::trust::EvalObservations;
+
     if ty.is_tuple(db) {
         let (_, elems) = ty.decompose_ty_app(db);
-        elems.to_vec()
+        (elems.to_vec(), EvalObservations::EMPTY)
     } else if let Some(closure) = ty.as_closure(db) {
-        closure.captures(db).to_vec()
+        (closure.captures(db).to_vec(), EvalObservations::EMPTY)
     } else if let Some(adt_def) = ty.adt_def(db) {
         match adt_def.adt_ref(db) {
             // A field's type normalized, as layouts see an associated type's
             // field, `<K as Tr>::Out`, as the type it names.
             AdtRef::Struct(_) => {
                 let args = ty.generic_args(db);
-                (0..adt_def.fields(db)[0].num_types())
+                let mut obs = EvalObservations::EMPTY;
+                let tys = (0..adt_def.fields(db)[0].num_types())
                     .map(|idx| {
-                        normalize_ty(
-                            db,
-                            instantiate_adt_field_shape(db, adt_def, 0, idx, args),
-                            adt_def.scope(db),
-                            PredicateListId::empty_list(db),
-                        )
+                        let (field_ty, field_obs) =
+                            super::adt_def::instantiate_adt_field_shape_with_observations(
+                                db, adt_def, 0, idx, args,
+                            );
+                        obs = obs.union(db, field_obs);
+                        let (norm, norm_obs) =
+                            crate::analysis::ty::normalize::normalize_ty_with_observations(
+                                db,
+                                field_ty,
+                                adt_def.scope(db),
+                                PredicateListId::empty_list(db),
+                            );
+                        obs = obs.union(db, norm_obs);
+                        norm
                     })
-                    .collect()
+                    .collect();
+                (tys, obs)
             }
-            _ => vec![],
+            _ => (vec![], EvalObservations::EMPTY),
         }
     } else {
-        vec![]
+        (vec![], EvalObservations::EMPTY)
     }
 }
 
@@ -4620,6 +4736,8 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
 
 #[cfg(test)]
 mod tests {
+    use crate::analysis::ty::unify::UnificationTable;
+
     #[test]
     fn shared_kind_impl_overlap() {
         use crate::analysis::ty::{

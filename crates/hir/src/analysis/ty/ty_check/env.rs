@@ -34,7 +34,8 @@ use crate::analysis::{
     ty::{
         closure::closure_effect_requirements,
         const_ty::{
-            CallableInputOrigin, ConstTyData, const_body_assumptions, const_ty_from_sem_const,
+            CallableInputOrigin, ConstTyData, const_body_assumptions_with_observations,
+            const_ty_from_sem_const,
         },
         corelib::resolve_lib_type_path,
         drop_glue::implements_drop,
@@ -44,9 +45,8 @@ use crate::analysis::{
             model::EffectRequirementDecl,
             rows::{RowComponent, RowComponentRequirement, expand_rows},
         },
-        evidence::prove_reporting,
         fold::{TyFoldable, TyFolder},
-        normalize::normalize_ty,
+        normalize::normalize_ty_with_observations,
         provider::AddressSpace,
         shape::Shape,
         trait_def::TraitInstId,
@@ -57,7 +57,6 @@ use crate::analysis::{
             BorrowKind, ClosureDef, ClosureTy, InvalidCause, StringFallback, TyData, TyId,
             TyVarSort,
         },
-        ty_lower::lower_hir_ty,
         unify::UnificationTable,
     },
 };
@@ -74,7 +73,20 @@ pub(crate) fn func_signature<'db>(
     func: Func<'db>,
     mode: Option<BorrowKind>,
 ) -> PredicateListId<'db> {
-    func_declared_bounds(db, func, mode).extend_all_bounds(db)
+    func_signature_with_observations(db, func, mode).0
+}
+
+pub(crate) fn func_signature_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (declared, obs) = func_declared_bounds_with_observations(db, func, mode);
+    let (extended, ext_obs) = declared.extend_all_bounds_with_observations(db);
+    (extended, obs.union(db, ext_obs))
 }
 
 /// The bounds `func`'s body declares at `mode`: its own and its parent's,
@@ -87,26 +99,36 @@ pub(crate) fn func_declared_bounds<'db>(
     func: Func<'db>,
     mode: Option<BorrowKind>,
 ) -> PredicateListId<'db> {
-    let base = crate::semantic::func_body_assumptions(db, func).at_mode(db, mode);
+    func_declared_bounds_with_observations(db, func, mode).0
+}
+
+#[salsa::tracked(returns(copy))]
+pub(crate) fn func_declared_bounds_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (base, mut obs) = crate::semantic::func_body_assumptions_with_observations(db, func);
+    let base = base.at_mode(db, mode);
     let mut preds = base.list(db).to_vec();
     preds.extend(collect_func_effect_provider_constraints(db, func));
     if let Some(body) = func.body(db) {
-        preds.extend(
-            func_row_components(db, func, mode)
-                .iter()
-                .filter_map(|component| {
-                    let trait_inst = component.requirement.key.key_trait()?;
-                    let provider =
-                        row_effect_provider(db, body.scope(), None, &component.requirement);
-                    Some(super::super::instantiate_trait_self(
-                        db,
-                        trait_inst,
-                        provider.provider_ty,
-                    ))
-                }),
-        );
+        let (components, row_obs) = func_row_components_with_observations(db, func, mode);
+        obs = obs.union(db, *row_obs);
+        preds.extend(components.iter().filter_map(|component| {
+            let trait_inst = component.requirement.key.key_trait()?;
+            let provider = row_effect_provider(db, body.scope(), None, &component.requirement);
+            Some(super::super::instantiate_trait_self(
+                db,
+                trait_inst,
+                provider.provider_ty,
+            ))
+        }));
     }
-    PredicateListId::new(db, preds)
+    (PredicateListId::new(db, preds), obs)
 }
 
 /// The components of `func`'s rows its body binds at `mode`, numbered after
@@ -119,15 +141,32 @@ pub(crate) fn func_row_components<'db>(
     func: Func<'db>,
     mode: Option<BorrowKind>,
 ) -> Vec<RowComponentRequirement<'db>> {
+    func_row_components_with_observations(db, func, mode)
+        .0
+        .clone()
+}
+
+#[salsa::tracked(returns(ref))]
+pub(crate) fn func_row_components_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> (
+    Vec<RowComponentRequirement<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (base, mut obs) = crate::semantic::func_body_assumptions_with_observations(db, func);
+    let (extended, ext_obs) = base
+        .at_mode(db, mode)
+        .extend_all_bounds_with_observations(db);
+    obs = obs.union(db, ext_obs);
     let rows = expand_rows(
         db,
         func.effect_requirements(db, mode),
         func.scope(),
-        crate::semantic::func_body_assumptions(db, func)
-            .at_mode(db, mode)
-            .extend_all_bounds(db),
+        extended,
     );
-    if rows.abstract_rows.is_empty()
+    let components = if rows.abstract_rows.is_empty()
         && rows
             .components
             .iter()
@@ -136,11 +175,13 @@ pub(crate) fn func_row_components<'db>(
         rows.components
     } else {
         Vec::new()
-    }
+    };
+    (components, obs)
 }
 
 pub(crate) struct TyCheckEnv<'db> {
     pub(super) pending_dependency: Option<String>,
+    observations: std::cell::Cell<crate::analysis::semantic::access::trust::EvalObservations<'db>>,
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     owner_scope: ScopeId<'db>,
@@ -317,23 +358,29 @@ impl<'db> TyCheckEnv<'db> {
         let owner_scope = owner.scope();
 
         // Compute base assumptions (without effect-derived bounds) up-front
-        let (base_preds, base_assumptions) = match owner {
+        let (base_preds, base_assumptions, init_obs) = match owner {
             BodyOwner::Func(func, mode) => {
                 // Trait methods implicitly assume `Self: Trait` in their bodies so
                 // default method calls resolve against the trait being implemented.
                 // A `mut?` bound is the body's mode's.
-                let preds = crate::semantic::func_body_assumptions(db, func).at_mode(db, mode);
-                let assumptions = preds.extend_all_bounds(db);
-                (preds, assumptions)
+                let (preds, obs) =
+                    crate::semantic::func_body_assumptions_with_observations(db, func);
+                let preds = preds.at_mode(db, mode);
+                let (assumptions, ext_obs) = preds.extend_all_bounds_with_observations(db);
+                (preds, assumptions, obs.union(db, ext_obs))
             }
             BodyOwner::AnonConstBody { .. } | BodyOwner::Const(_) => {
-                let preds = const_body_assumptions(db, owner_scope);
-                let assumptions = preds.extend_all_bounds(db);
-                (preds, assumptions)
+                let (preds, obs) = const_body_assumptions_with_observations(db, owner_scope);
+                let (assumptions, ext_obs) = preds.extend_all_bounds_with_observations(db);
+                (preds, assumptions, obs.union(db, ext_obs))
             }
             _ => {
                 let empty = PredicateListId::empty_list(db);
-                (empty, empty)
+                (
+                    empty,
+                    empty,
+                    crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+                )
             }
         };
 
@@ -345,6 +392,9 @@ impl<'db> TyCheckEnv<'db> {
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
             pending_dependency: None,
+            observations: std::cell::Cell::new(
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            ),
             rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
@@ -403,11 +453,20 @@ impl<'db> TyCheckEnv<'db> {
             const_dependencies: Vec::new(),
         };
 
+        env.record_observations(init_obs);
         env.enter_scope(body.expr(db));
 
         match owner {
             BodyOwner::Func(func, mode) => {
+                env.record_observations(
+                    crate::analysis::ty::trait_resolution::constraint::callable_bounds_observations(
+                        db,
+                        func.into(),
+                    ),
+                );
                 let bindings = func_param_bindings(db, func, mode);
+                env.record_observations(bindings.observations);
+                env.record_observations(func.return_ty_with_observations(db).1);
                 for (view, &var) in func.params(db).zip(&bindings.params) {
                     if let Some(name) = view.hir(db).and_then(FuncParam::binding_name) {
                         env.register_var_in_current_scope(name, var);
@@ -417,7 +476,10 @@ impl<'db> TyCheckEnv<'db> {
                 env.input_bindings = bindings.inputs;
                 env.param_products = bindings.products;
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => {}
+            BodyOwner::Const(const_) => {
+                env.record_observations(const_.ty_with_observations(db).1);
+            }
+            BodyOwner::AnonConstBody { .. } => {}
             BodyOwner::ContractInit { contract } => {
                 let Some(init) = contract.init(db) else {
                     return Ok(env);
@@ -429,7 +491,17 @@ impl<'db> TyCheckEnv<'db> {
                         .to_opt()
                         .and_then(|ty| ty.without_mode(db).to_opt())
                     {
-                        Some(hir_ty) => lower_hir_ty(db, hir_ty, owner_scope, assumptions),
+                        Some(hir_ty) => {
+                            let (ty, obs) =
+                                crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+                                    db,
+                                    hir_ty,
+                                    owner_scope,
+                                    assumptions,
+                                );
+                            env.record_observations(obs);
+                            ty
+                        }
                         None => TyId::invalid(db, InvalidCause::ParseError),
                     };
 
@@ -458,11 +530,16 @@ impl<'db> TyCheckEnv<'db> {
 
         // Finalize assumptions by merging in effect-derived bounds
         env.assumptions = if let BodyOwner::Func(func, mode) = owner {
-            func_signature(db, func, mode)
+            let (sig, sig_obs) = func_signature_with_observations(db, func, mode);
+            env.record_observations(sig_obs);
+            sig
         } else {
             let mut preds = base_preds.list(db).to_vec();
             preds.extend(env.effect_bounds.iter().copied());
-            PredicateListId::new(db, preds).extend_all_bounds(db)
+            let (extended, ext_obs) =
+                PredicateListId::new(db, preds).extend_all_bounds_with_observations(db);
+            env.record_observations(ext_obs);
+            extended
         };
         env.signature = env.assumptions;
 
@@ -814,6 +891,7 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     pub(super) fn register_callable(&mut self, expr: ExprId, callable: Callable<'db>) {
+        self.record_observations(callable.signature_observations(self.db));
         if self.callables[expr].replace(callable).is_some() {
             panic!("callable is already registered for the given expr")
         }
@@ -1066,7 +1144,13 @@ impl<'db> TyCheckEnv<'db> {
                     return TyId::unit(self.db);
                 };
 
-                let ty = lower_hir_ty(self.db, ret_ty, self.owner_scope, self.assumptions());
+                let (ty, obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+                    self.db,
+                    ret_ty,
+                    self.owner_scope,
+                    self.assumptions(),
+                );
+                self.record_observations(obs);
                 if ty.is_star_kind(self.db) {
                     ty
                 } else {
@@ -1444,7 +1528,10 @@ impl<'db> TyCheckEnv<'db> {
         if let Some(bound) = bound {
             let mut preds = self.assumptions.list(db).to_vec();
             preds.push(bound);
-            self.assumptions = PredicateListId::new(db, preds).extend_all_bounds(db);
+            let (extended, ext_obs) =
+                PredicateListId::new(db, preds).extend_all_bounds_with_observations(db);
+            self.record_observations(ext_obs);
+            self.assumptions = extended;
         }
         Some((binding, provided))
     }
@@ -1885,28 +1972,39 @@ impl<'db> TyCheckEnv<'db> {
         // Each trait goal a call or constant uses is now final: prove it once,
         // here, for every later stage.
         let solve_cx = TraitSolveCx::new(self.db, prober.scope).with_assumptions(assumptions);
+        let mut obs = self.observations.get();
         for callable in self
             .semantic_expr_lowering
             .values_mut()
             .flat_map(SemanticExprLowering::callables_mut)
         {
-            callable.record_evidence(self.db, solve_cx, &mut prober.pending);
+            callable.record_evidence_with_observations(
+                self.db,
+                solve_cx,
+                &mut prober.pending,
+                &mut obs,
+            );
             callable.record_bound_evidence(self.db, solve_cx);
         }
         for plan in self.for_loop_plans.values_mut().flatten() {
             for call in &mut plan.calls {
-                call.callable
-                    .record_evidence(self.db, solve_cx, &mut prober.pending);
+                call.callable.record_evidence_with_observations(
+                    self.db,
+                    solve_cx,
+                    &mut prober.pending,
+                    &mut obs,
+                );
                 call.callable.record_bound_evidence(self.db, solve_cx);
             }
         }
         for const_ref in self.const_refs.values_mut().flatten() {
             if let ConstRef::TraitConst { use_, evidence, .. } = const_ref {
-                *evidence = prove_reporting(
+                *evidence = crate::analysis::ty::evidence::prove_reporting_with_observations(
                     self.db,
                     use_.solve_cx(self.db),
                     use_.inst(),
                     &mut prober.pending,
+                    &mut obs,
                 );
             }
             const_ref.record_bound_evidence(self.db);
@@ -1918,6 +2016,8 @@ impl<'db> TyCheckEnv<'db> {
         self.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
+        obs = obs.union(self.db, prober.table.take_observations());
+        self.observations.set(obs);
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {
@@ -1989,8 +2089,24 @@ impl<'db> TyCheckEnv<'db> {
             expr_places,
             path_applications: self.path_applications,
             const_dependencies: self.const_dependencies,
+            observations: self.observations.get(),
         }
         .into()
+    }
+
+    pub(super) fn record_observations(
+        &self,
+        obs: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        if !obs.is_empty() {
+            self.observations
+                .set(self.observations.get().union(self.db, obs));
+        }
+    }
+
+    pub(super) fn record_method_fallback(&self, entry: crate::core::generation::MethodFallback) {
+        self.observations
+            .set(self.observations.get().with_method_fallback(self.db, entry));
     }
 
     pub(super) fn expr_data(&self, expr: ExprId) -> &'db Partial<Expr<'db>> {
@@ -2071,12 +2187,13 @@ impl<'db> TyChecker<'db> {
                     assumptions,
                 )
             {
-                self.env.effect_env_mut().insert_forwarder(
+                let obs = self.env.effect_env_mut().insert_forwarder(
                     self.db,
                     forwarder,
                     const_.scope(),
                     assumptions,
                 );
+                self.env.record_observations(obs);
             }
         }
     }
@@ -2143,12 +2260,13 @@ impl<'db> TyChecker<'db> {
         }
 
         for forwarder in forwarders {
-            self.env.effect_env_mut().insert_forwarder(
+            let obs = self.env.effect_env_mut().insert_forwarder(
                 self.db,
                 forwarder,
                 func.scope(),
                 assumptions,
             );
+            self.env.record_observations(obs);
         }
     }
 
@@ -2229,9 +2347,11 @@ impl<'db> TyChecker<'db> {
             return false;
         }
         self.commit_state(snapshot);
-        self.env
+        let obs = self
+            .env
             .effect_env_mut()
             .insert_witness(self.db, witness, scope, assumptions);
+        self.env.record_observations(obs);
         true
     }
 }
@@ -2430,6 +2550,7 @@ pub(super) struct FuncParamBindings<'db> {
     pub(super) inputs: Vec<LocalBinding<'db>>,
     /// The shapes of the product parameters, by site and index.
     pub(super) products: Vec<(ParamSite<'db>, usize, Shape<'db>)>,
+    pub(super) observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 /// The bindings of `func`'s parameters where it is used at `mode`.
@@ -2438,9 +2559,12 @@ pub(super) fn func_param_bindings<'db>(
     func: Func<'db>,
     mode: Option<BorrowKind>,
 ) -> FuncParamBindings<'db> {
-    let arg_tys = func.arg_tys(db);
+    let (arg_tys, arg_obs) = func.arg_tys_with_observations(db);
     let site = ParamSite::Func(func);
-    let mut bindings = FuncParamBindings::default();
+    let mut bindings = FuncParamBindings {
+        observations: arg_obs,
+        ..FuncParamBindings::default()
+    };
     for (idx, view) in func.params(db).enumerate() {
         let mut ty = *arg_tys
             .get(idx)
@@ -2452,9 +2576,18 @@ pub(super) fn func_param_bindings<'db>(
         }
         // A shape whose impl is known is the parts it lists (`Self::Step` in
         // an impl).
-        let product = view
-            .product(db, mode)
-            .map(|product| normalize_ty(db, product.clone(), func.scope(), func.assumptions(db)));
+        let (product, product_obs) = view.product_with_observations(db, mode);
+        bindings.observations = bindings.observations.union(db, product_obs);
+        let product = product.map(|product| {
+            let (norm, norm_obs) = normalize_ty_with_observations(
+                db,
+                product.clone(),
+                func.scope(),
+                func.assumptions(db),
+            );
+            bindings.observations = bindings.observations.union(db, norm_obs);
+            norm
+        });
         // A product parameter's binding owns the carriers of its parts.
         let param = LocalBinding::Param {
             site,

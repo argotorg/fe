@@ -68,17 +68,17 @@ use crate::analysis::ty::{
     fold::{TyFoldable as _, TyFolder},
     generic_defaults::visit_trait_default_types,
     instantiate_trait_self,
-    normalize::normalize_with_trait_evidence,
     provider::provider_semantics_for_specialized_call,
     shape::{
-        Shape, SumKind, check_param_product, is_param_product, lower_opaque_param,
-        lower_param_product, may_name_shape, sum_kind,
+        Shape, SumKind, check_param_product, is_param_product,
+        lower_opaque_param_with_observations, lower_param_product_with_minter, may_name_shape,
+        sum_kind,
     },
     trait_def::TraitInstId,
     trait_lower::{complete_impl_trait, lower_impl_trait},
     trait_resolution::{
         GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx,
-        explicit_trait_path_arg_count, is_goal_satisfiable,
+        explicit_trait_path_arg_count,
     },
     ty_check::callable::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
@@ -102,20 +102,19 @@ use crate::analysis::{
         is_scope_visible_from,
         method_selection::{
             AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitFilter,
-            TraitMethodCand, select_callable_value_method, select_filtered_method,
-            select_method_candidate, select_trait_method_candidates,
+            TraitMethodCand, select_callable_value_method_with_observations,
+            select_filtered_method_with_observations, select_method_candidate_with_observations,
+            select_trait_method_candidates_with_observations,
         },
         resolve_name_res_with_minter, resolve_query,
     },
     place::resolve_place_field,
     semantic::{
         BinaryOp, CtfeConfig, EvalOutcome, Overflow, SemConstScalar, SemConstValue, SemOrigin,
-        UnaryOp, eval_const_ref, force_const_term_value, instance::resolve_semantic_const_ref,
-        int_const,
+        UnaryOp, instance::resolve_semantic_const_ref, int_const,
     },
     ty::{
         const_ty::{ConstTyId, const_ty_from_sem_const, try_eval_const_int_expr},
-        normalize::normalize_ty,
         ty_check::{RecordInitLowering, TyChecker, path::RecordInitChecker},
         ty_def::{InvalidCause, TyId},
     },
@@ -543,7 +542,13 @@ impl<'db> TyChecker<'db> {
             return typed;
         };
 
-        let expected = normalize_ty(self.db, expected, self.env.scope(), self.env.assumptions());
+        let (expected, obs) = crate::analysis::ty::normalize::normalize_ty_with_observations(
+            self.db,
+            expected,
+            self.env.scope(),
+            self.env.assumptions(),
+        );
+        self.env.record_observations(obs);
 
         self.env.set_never_coercion(expr, false);
         self.env.enter_expr(expr);
@@ -621,7 +626,14 @@ impl<'db> TyChecker<'db> {
             actual.shape = None;
         }
 
-        actual.ty = normalize_ty(self.db, actual.ty, self.env.scope(), self.env.assumptions());
+        let (norm_actual, obs) = crate::analysis::ty::normalize::normalize_ty_with_observations(
+            self.db,
+            actual.ty,
+            self.env.scope(),
+            self.env.assumptions(),
+        );
+        self.env.record_observations(obs);
+        actual.ty = norm_actual;
         self.report_normalization_limit(expr, actual.ty, expected);
         let typeable = Typeable::Expr(expr, actual.clone());
         actual.ty = self.unify_ty(typeable, actual.ty, expected);
@@ -1059,9 +1071,13 @@ impl<'db> TyChecker<'db> {
             && let Some(forwarder) =
                 seed_forwarder_from_requirement(self, &req, provided, scope, assumptions)
         {
-            self.env
-                .effect_env_mut()
-                .insert_base_forwarder(self.db, forwarder, scope, assumptions);
+            let obs = self.env.effect_env_mut().insert_base_forwarder(
+                self.db,
+                forwarder,
+                scope,
+                assumptions,
+            );
+            self.env.record_observations(obs);
         }
     }
 
@@ -1134,31 +1150,43 @@ impl<'db> TyChecker<'db> {
             }
             Some(ty) if is_param_product(db, ty) => {
                 let (scope, assumptions) = (self.env.scope(), self.env.assumptions());
-                let diags =
-                    check_param_product(db, ty, scope, span, assumptions, &LoweringContext::new());
+                let lowering_cx = LoweringContext::new();
+                let diags = check_param_product(db, ty, scope, span, assumptions, &lowering_cx);
+                self.env.record_observations(lowering_cx.observations());
                 if !diags.is_empty() {
                     diags.into_iter().for_each(|diag| self.push_diag(diag));
                     return Shape::Owned(TyId::invalid(db, InvalidCause::Other));
                 }
-                lower_param_product(db, ty, scope, assumptions, self.env.owner().mode())
+                let product = lower_param_product_with_minter(
+                    db,
+                    ty,
+                    scope,
+                    assumptions,
+                    self.env.owner().mode(),
+                    &lowering_cx,
+                );
+                self.env.record_observations(lowering_cx.observations());
+                product
                     .expect("a product lowers to its shape")
                     .map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             // An associated shape's value, taken whole.
-            Some(ty)
-                if mode.is_none()
-                    && may_name_shape(db, ty, self.env.owner().mode().is_some())
-                    && let Some(opaque) = lower_opaque_param(
+            Some(ty) => {
+                if mode.is_none() && may_name_shape(db, ty, self.env.owner().mode().is_some()) {
+                    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+                    let opaque = lower_opaque_param_with_observations(
                         db,
                         ty,
                         self.env.scope(),
                         self.env.assumptions(),
                         self.env.owner().mode(),
-                    ) =>
-            {
-                opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
-            }
-            Some(ty) => {
+                        &mut obs,
+                    );
+                    self.env.record_observations(obs);
+                    if let Some(opaque) = opaque {
+                        return opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty));
+                    }
+                }
                 let lowered = self.lower_ty(ty, payload_span);
                 match expected {
                     // A mode-free annotation constrains a product's type and
@@ -1357,7 +1385,14 @@ impl<'db> TyChecker<'db> {
         let solve_cx =
             TraitSolveCx::new(self.db, self.env.scope()).with_assumptions(self.env.assumptions());
         let implemented = !matches!(
-            is_goal_satisfiable(self.db, solve_cx, goal),
+            {
+                let (res, obs) =
+                    crate::analysis::ty::trait_resolution::is_goal_satisfiable_with_evidence(
+                        self.db, solve_cx, goal,
+                    );
+                self.env.record_observations(obs);
+                res
+            },
             GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
         );
         self.rollback_state(snapshot);
@@ -2075,7 +2110,13 @@ impl<'db> TyChecker<'db> {
         if let Some(const_ref) = self.env.expr_const_ref(expr)
             && let Some(const_ref) =
                 resolve_semantic_const_ref(self.db, const_ref, expected, SemOrigin::Expr(expr))
-            && let EvalOutcome::Ready(value) = eval_const_ref(self.db, const_ref)
+            && let EvalOutcome::Ready(value) = {
+                let report = crate::analysis::semantic::ctfe::eval_const_ref_with_evidence(
+                    self.db, const_ref,
+                );
+                self.env.record_observations(report.evidence.observations);
+                report.outcome
+            }
             && let SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
                 ..
@@ -2352,12 +2393,13 @@ impl<'db> TyChecker<'db> {
                                 keyed.push((witness.key.clone(), span));
                                 let (scope, assumptions) =
                                     (self.env.scope(), self.env.assumptions());
-                                self.env.effect_env_mut().insert_witness(
+                                let obs = self.env.effect_env_mut().insert_witness(
                                     self.db,
                                     witness,
                                     scope,
                                     assumptions,
                                 );
+                                self.env.record_observations(obs);
                             }
                             Err(pattern) => self.insert_effect_barrier(key_path, *pattern),
                         }
@@ -2481,12 +2523,14 @@ impl<'db> TyChecker<'db> {
             callee_prop.ty
         };
         let canonical = Canonicalized::new(self.db, callee_ty);
-        let candidate = match select_callable_value_method(
+        let (candidate, obs) = select_callable_value_method_with_observations(
             self.db,
             &canonical,
             self.env.scope(),
             self.env.assumptions(),
-        ) {
+        );
+        self.env.record_observations(obs);
+        let candidate = match candidate {
             Ok(candidate) => candidate,
             Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
                 self.env.record_value_call(expr);
@@ -2561,22 +2605,28 @@ impl<'db> TyChecker<'db> {
     /// Whether a value of type `ty` has a field `name` that holds a callable
     /// value: a function, or a value a call `f(..)` calls.
     fn is_callable_field(&self, ty: TyId<'db>, name: IdentId<'db>) -> bool {
-        let Some(field_ty) = RecordLike::from_ty(ty).record_field_ty(self.db, name) else {
+        let Some((field_ty, field_obs)) =
+            RecordLike::from_ty(ty).record_field_ty_with_observations(self.db, name)
+        else {
             return false;
         };
+        self.env.record_observations(field_obs);
         if field_ty.has_invalid(self.db) {
             return false;
         }
-        field_ty.is_func(self.db)
-            || !matches!(
-                select_callable_value_method(
-                    self.db,
-                    &Canonicalized::new(self.db, field_ty),
-                    self.env.scope(),
-                    self.env.assumptions(),
-                ),
+        field_ty.is_func(self.db) || {
+            let (selected, obs) = select_callable_value_method_with_observations(
+                self.db,
+                &Canonicalized::new(self.db, field_ty),
+                self.env.scope(),
+                self.env.assumptions(),
+            );
+            self.env.record_observations(obs);
+            !matches!(
+                selected,
                 Err(MethodSelectionError::NotFound | MethodSelectionError::ReceiverTypeMustBeKnown)
             )
+        }
     }
 
     /// The function type of the method `candidate` selects for a receiver of
@@ -2649,7 +2699,7 @@ impl<'db> TyChecker<'db> {
         let snapshot = self.snapshot_state();
         let ty = ty.unwrap_or_else(|| self.fresh_inline_string_ty());
         let canonical = Canonicalized::new(db, ty);
-        let selected = select_method_candidate(
+        let (selected, obs) = select_method_candidate_with_observations(
             db,
             &canonical,
             method_name,
@@ -2657,6 +2707,7 @@ impl<'db> TyChecker<'db> {
             self.env.assumptions(),
             None,
         );
+        self.env.record_observations(obs);
         // A trait the type reaches only through a bound it does not satisfy,
         // as every `ByteSource` type reaches `ByteInput::len`, is not one the
         // type has.
@@ -2676,10 +2727,12 @@ impl<'db> TyChecker<'db> {
         for (cand, needs_confirmation) in unproven {
             if needs_confirmation {
                 let inst = canonical.preview_solution(&mut self.table, cand.inst);
-                if matches!(
-                    is_goal_satisfiable(db, solve_cx, inst),
-                    GoalSatisfiability::UnSat(_)
-                ) {
+                let (res, obs) =
+                    crate::analysis::ty::trait_resolution::is_goal_satisfiable_with_evidence(
+                        db, solve_cx, inst,
+                    );
+                self.env.record_observations(obs);
+                if matches!(res, GoalSatisfiability::UnSat(_)) {
                     unsat.push(cand.method);
                 }
             }
@@ -3773,12 +3826,17 @@ impl<'db> TyChecker<'db> {
                 // A row of an instance no implementation satisfies is the
                 // unsatisfied bound's error, reported once.
                 None if matches!(
-                    is_goal_satisfiable(
-                        self.db,
-                        TraitSolveCx::new(self.db, self.env.scope())
-                            .with_assumptions(self.env.assumptions()),
-                        row.inst,
-                    ),
+                    {
+                        let (res, obs) =
+                            crate::analysis::ty::trait_resolution::is_goal_satisfiable_with_evidence(
+                                self.db,
+                                TraitSolveCx::new(self.db, self.env.scope())
+                                    .with_assumptions(self.env.assumptions()),
+                                row.inst,
+                            );
+                        self.env.record_observations(obs);
+                        res
+                    },
                     GoalSatisfiability::UnSat(_)
                 ) || inference_keys(self.db, &row.inst)
                     .iter()
@@ -4240,7 +4298,12 @@ impl<'db> TyChecker<'db> {
             trait_goal,
             assumptions,
         );
-        crate::analysis::ty::trait_resolution::is_goal_query_satisfiable(self.db, solve_cx, &query)
+        let (res, obs) =
+            crate::analysis::ty::trait_resolution::is_goal_query_satisfiable_with_evidence(
+                self.db, solve_cx, &query,
+            );
+        self.env.record_observations(obs);
+        res
     }
 
     pub(super) fn commit_trait_goal_solution(
@@ -4487,6 +4550,7 @@ impl<'db> TyChecker<'db> {
                 let result =
                     self.trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal);
                 let specialized = if let GoalSatisfiability::PendingDependency(reason) = result {
+                    self.env.record_observations(table.take_observations());
                     self.env.defer_for(reason);
                     return Err(Box::new(EffectPatternKey::Trait(pattern)));
                 } else if fixed_key && result.proves(self.db, trait_goal) {
@@ -4515,6 +4579,7 @@ impl<'db> TyChecker<'db> {
                         solved_inst
                     }
                 } else {
+                    self.env.record_observations(table.take_observations());
                     if emit_diag {
                         self.push_diag(BodyDiag::WithEffectTraitUnsatisfied {
                             primary: span.clone(),
@@ -4525,6 +4590,7 @@ impl<'db> TyChecker<'db> {
                     }
                     return Err(Box::new(EffectPatternKey::Trait(pattern)));
                 };
+                self.env.record_observations(table.take_observations());
                 let Some(key) = finalize_stored_effect_key(
                     self.db,
                     StoredEffectKey::Trait(StoredTraitKey {
@@ -4657,7 +4723,8 @@ impl<'db> TyChecker<'db> {
                 _ => match known {
                     Err(MethodSelectionError::AmbiguousTraitMethod(_)) => true,
                     Ok(MethodCandidate::TraitMethod(cand)) => {
-                        let params = cand.method.arg_tys(db);
+                        let (params, params_obs) = cand.method.arg_tys_with_observations(db);
+                        self.env.record_observations(params_obs);
                         params.len() == args.len() + 1
                             && matches!(
                                 params[i + 1].instantiate_identity().base_ty(db).data(db),
@@ -4693,6 +4760,7 @@ impl<'db> TyChecker<'db> {
             Partial::Present(Expr::Path(Partial::Present(path))) => *path,
             _ => return None,
         };
+        let lowering_cx = LoweringContext::new();
         let resolved = if path.is_bare_ident(db) {
             let span = arg.span(self.body()).into_path_expr();
             resolve_ident_expr(
@@ -4702,20 +4770,21 @@ impl<'db> TyChecker<'db> {
                 span.clone().path(),
                 span.into(),
                 ExpectedPathKind::Value,
-                &LoweringContext::new(),
+                &lowering_cx,
             )
         } else {
-            ResolvedPathInBody::Reso(
-                crate::analysis::name_resolution::resolve_path(
-                    db,
-                    path,
-                    self.env.scope(),
-                    self.env.assumptions(),
-                    true,
-                )
-                .ok()?,
-            )
+            let reso = crate::analysis::name_resolution::resolve_path_with_minter(
+                db,
+                path,
+                self.env.scope(),
+                self.env.assumptions(),
+                true,
+                &lowering_cx,
+            );
+            self.env.record_observations(lowering_cx.observations());
+            ResolvedPathInBody::Reso(reso.ok()?)
         };
+        self.env.record_observations(lowering_cx.observations());
         match resolved {
             ResolvedPathInBody::Binding(binding) => {
                 Some(self.normalize_ty(self.env.lookup_binding_ty(&binding)))
@@ -4870,7 +4939,7 @@ impl<'db> TyChecker<'db> {
             let canonical_r_ty = Canonicalized::new(self.db, selected_receiver_ty);
             let candidate = if let Some(origin) = self.body().expr_quote_origin(self.db, expr) {
                 let producer_scope = origin.producer.resolve(self.db);
-                let producer_cand = select_method_candidate(
+                let (producer_cand, obs) = select_method_candidate_with_observations(
                     self.db,
                     &canonical_r_ty,
                     method_name,
@@ -4878,6 +4947,7 @@ impl<'db> TyChecker<'db> {
                     method_assumptions,
                     None,
                 );
+                self.env.record_observations(obs);
                 match producer_cand {
                     Err(MethodSelectionError::NotFound) => {
                         if let Some(gms) =
@@ -4908,14 +4978,16 @@ impl<'db> TyChecker<'db> {
                                         tr.scope().data(self.db).quote_frame_id == Some(frame_id)
                                     }),
                             };
-                            match select_method_candidate(
+                            let (gms_cand, obs) = select_method_candidate_with_observations(
                                 self.db,
                                 &canonical_r_ty,
                                 method_name,
                                 gms,
                                 method_assumptions,
                                 None,
-                            ) {
+                            );
+                            self.env.record_observations(obs);
+                            match gms_cand {
                                 Ok(cand) if cand_in_frame(&cand) => Ok(cand),
                                 Err(MethodSelectionError::AmbiguousTraitMethod(mut amb)) => {
                                     amb.candidates.retain(|c| {
@@ -4957,14 +5029,16 @@ impl<'db> TyChecker<'db> {
                             )
                         {
                             let frame_id = origin.frame_id;
-                            match select_method_candidate(
+                            let (gms_cand, obs) = select_method_candidate_with_observations(
                                 self.db,
                                 &canonical_r_ty,
                                 method_name,
                                 gms,
                                 method_assumptions,
                                 None,
-                            ) {
+                            );
+                            self.env.record_observations(obs);
+                            match gms_cand {
                                 Ok(cand @ MethodCandidate::InherentMethod(probed))
                                     if match probed.def {
                                         CallableDef::Func(f) => {
@@ -4990,7 +5064,7 @@ impl<'db> TyChecker<'db> {
                     other => other,
                 }
             } else {
-                select_filtered_method(
+                let (selected, obs) = select_filtered_method_with_observations(
                     self.db,
                     &canonical_r_ty,
                     method_name,
@@ -4998,7 +5072,8 @@ impl<'db> TyChecker<'db> {
                     method_assumptions,
                     TraitFilter::Any,
                     |method, known| {
-                        let params = method.arg_tys(self.db);
+                        let (params, params_obs) = method.arg_tys_with_observations(self.db);
+                        self.env.record_observations(params_obs);
                         if params.len() != args.len() + 1 {
                             return false;
                         }
@@ -5049,7 +5124,9 @@ impl<'db> TyChecker<'db> {
                         self.rollback_state(snapshot);
                         fits
                     },
-                )
+                );
+                self.env.record_observations(obs);
+                selected
             };
             let candidate = match candidate {
                 Ok(candidate) => candidate,
@@ -5323,16 +5400,16 @@ impl<'db> TyChecker<'db> {
         let head_path = path.strip_generic_args(self.db);
         let mut lowering_cx = self.operand_lowering_context();
         lowering_cx.constructor_head = Some((head_path, ConstructorUse::DynamicApplication));
-        let head_res = self
-            .resolve_path(
-                head_path,
-                PathUse::ConstructorHead,
-                path_span.clone(),
-                path_expr_span.clone().into(),
-                BodyPathSite::Expr(self.body(), expr),
-                &lowering_cx,
-            )
-            .ok()?;
+        let head_res = self.resolve_path(
+            head_path,
+            PathUse::ConstructorHead,
+            path_span.clone(),
+            path_expr_span.clone().into(),
+            BodyPathSite::Expr(self.body(), expr),
+            &lowering_cx,
+        );
+        self.env.record_observations(lowering_cx.observations());
+        let head_res = head_res.ok()?;
         use super::TypeConstructor;
         let (base, mut cur_kind) = match head_res {
             PathRes::Ty(ty) => {
@@ -5403,9 +5480,17 @@ impl<'db> TyChecker<'db> {
                 }
                 _ => return None,
             };
+            let mut arg_obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
             let lowered = lowered
-                .check_argument_const(self.db, expected_const_ty, true)
+                .check_argument_const_with_observations(
+                    self.db,
+                    expected_const_ty,
+                    true,
+                    &mut arg_obs,
+                )
                 .unwrap_or_else(|failure| TyId::invalid(self.db, failure.into_cause()));
+            self.env.record_observations(operand_cx.observations());
+            self.env.record_observations(arg_obs);
             let cause = lowered.invalid_cause(self.db).or_else(|| {
                 let expected = param_kind?;
                 (!expected.does_match(lowered.kind(self.db))).then_some(
@@ -5601,6 +5686,7 @@ impl<'db> TyChecker<'db> {
                 }
             }
         };
+        self.env.record_observations(lowering_cx.observations());
         match res {
             ResolvedPathInBody::Binding(binding) => {
                 let ty = self
@@ -5803,6 +5889,8 @@ impl<'db> TyChecker<'db> {
                     let mut callable =
                         Callable::new(self.db, ty, expr.span(self.body()).into(), None)
                             .expect("function item path should resolve to callable");
+                    self.env
+                        .record_observations(callable.signature_observations(self.db));
                     if !unify_generic_args(self, &mut callable) {
                         return ExprProp::invalid(self.db);
                     }
@@ -5857,13 +5945,15 @@ impl<'db> TyChecker<'db> {
                     ExprProp::new(ty, true)
                 }
                 PathRes::Method(receiver_ty, candidate) => {
-                    if let Some(name) = path.ident(self.db).to_opt() {
-                        crate::core::generation::record_method_fallback(
+                    if let Some(name) = path.ident(self.db).to_opt()
+                        && let Some(entry) = crate::core::generation::method_fallback_entry(
                             self.db,
                             self.body(),
                             expr,
                             name,
-                        );
+                        )
+                    {
+                        self.env.record_method_fallback(entry);
                     }
                     let canonical_r_ty = Canonicalized::new(self.db, receiver_ty);
                     let (method_ty, trait_inst) = match candidate {
@@ -6015,12 +6105,15 @@ impl<'db> TyChecker<'db> {
                         self.env.scope(),
                     ))
                     .then(|| {
-                        is_goal_satisfiable(
-                            self.db,
-                            TraitSolveCx::new(self.db, self.env.scope())
-                                .with_assumptions(self.env.assumptions()),
-                            inst,
-                        )
+                        let (res, obs) =
+                            crate::analysis::ty::trait_resolution::is_goal_satisfiable_with_evidence(
+                                self.db,
+                                TraitSolveCx::new(self.db, self.env.scope())
+                                    .with_assumptions(self.env.assumptions()),
+                                inst,
+                            );
+                        self.env.record_observations(obs);
+                        res
                     });
                     if let Some(GoalSatisfiability::PendingDependency(reason)) = resolution {
                         self.env.defer_for(reason);
@@ -6310,12 +6403,13 @@ impl<'db> TyChecker<'db> {
             if let Some(crate::hir_def::body::QuoteExprInfo::FieldOwner(owner)) =
                 self.body().quote_info(self.db).expressions.get(&expr)
             {
-                let owner = crate::analysis::ty::ty_lower::lower_hir_ty(
+                let (owner, obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
                     self.db,
                     *owner,
                     self.env.scope(),
                     self.env.assumptions(),
                 );
+                self.env.record_observations(obs);
                 self.equate_ty(resolved_field.base_ty, owner, expr.span(self.body()).into());
             }
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
@@ -6343,7 +6437,10 @@ impl<'db> TyChecker<'db> {
             match label {
                 Some(label) => {
                     let record_like = RecordLike::from_ty(resolved_field.base_ty);
-                    if let Some(field_ty) = record_like.record_field_ty(self.db, label) {
+                    if let Some((field_ty, field_obs)) =
+                        record_like.record_field_ty_with_observations(self.db, label)
+                    {
+                        self.env.record_observations(field_obs);
                         if let Some(scope) = record_like.record_field_scope(self.db, label)
                             && !is_scope_visible_from(self.db, scope, self.env.scope())
                         {
@@ -6396,12 +6493,14 @@ impl<'db> TyChecker<'db> {
 
         let expected = match self.body().quote_info(self.db).expressions.get(&expr) {
             Some(crate::hir_def::body::QuoteExprInfo::TupleConstructor(ty)) => {
-                crate::analysis::ty::ty_lower::lower_hir_ty(
+                let (ty, obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
                     self.db,
                     *ty,
                     self.env.scope(),
                     self.env.assumptions(),
-                )
+                );
+                self.env.record_observations(obs);
+                ty
             }
             _ => expected,
         };
@@ -6577,16 +6676,18 @@ impl<'db> TyChecker<'db> {
     /// mentions one cannot wait.
     fn array_len_const_is_acceptable(&self, const_ty: ConstTyId<'db>) -> bool {
         let len = TyId::const_ty(self.db, const_ty);
-        !len.has_var(self.db)
-            && !matches!(
-                force_const_term_value(
-                    self.db,
-                    const_ty,
-                    CtfeConfig::default(),
-                    SemOrigin::Synthetic
-                ),
-                EvalOutcome::Failed(_)
-            )
+        if len.has_var(self.db) {
+            return false;
+        }
+        let (outcome, obs) =
+            crate::analysis::semantic::ctfe::force_const_term_value_with_observations(
+                self.db,
+                const_ty,
+                CtfeConfig::default(),
+                SemOrigin::Synthetic,
+            );
+        self.env.record_observations(obs);
+        !matches!(outcome, EvalOutcome::Failed(_))
     }
 
     fn check_if(
@@ -6932,14 +7033,16 @@ impl<'db> TyChecker<'db> {
             let mut pending = None;
             for &candidate_ty in &lhs_candidates {
                 let c_candidate_ty = Canonicalized::new(self.db, candidate_ty);
-                match select_trait_method_candidates(
+                let (selected, obs) = select_trait_method_candidates_with_observations(
                     self.db,
                     &c_candidate_ty,
                     op.trait_method(self.db),
                     self.env.scope(),
                     method_assumptions,
                     trait_def,
-                ) {
+                );
+                self.env.record_observations(obs);
+                match selected {
                     Ok(methods) => candidates.extend(
                         methods
                             .candidates
@@ -7101,7 +7204,7 @@ impl<'db> TyChecker<'db> {
                 .body()
                 .expr_quote_origin(self.db, expr)
                 .map_or(self.env.scope(), |origin| origin.producer.resolve(self.db));
-            let method_candidate = select_method_candidate(
+            let (method_candidate, obs) = select_method_candidate_with_observations(
                 self.db,
                 &c_lhs_ty,
                 op.trait_method(self.db),
@@ -7109,6 +7212,7 @@ impl<'db> TyChecker<'db> {
                 method_assumptions,
                 Some(trait_def),
             );
+            self.env.record_observations(obs);
 
             match method_candidate {
                 Ok(MethodCandidate::InherentMethod(_)) => unreachable!(),
@@ -7197,16 +7301,18 @@ impl<'db> TyChecker<'db> {
         let TyData::TyBase(TyBase::Func(func_def)) = base.data(self.db) else {
             return None;
         };
-        let expected_rhs = func_def
-            .arg_tys(self.db)
-            .get(1)?
-            .instantiate(self.db, gen_args);
-        let expected_rhs = self.normalize_ty(normalize_with_trait_evidence(
-            self.db,
-            expected_rhs,
-            self.env.scope(),
-            inst,
-        ));
+        let (params, params_obs) = func_def.arg_tys_with_observations(self.db);
+        self.env.record_observations(params_obs);
+        let expected_rhs = params.get(1)?.instantiate(self.db, gen_args);
+        let (expected_rhs, norm_obs) =
+            crate::analysis::ty::normalize::normalize_with_trait_evidence_with_observations(
+                self.db,
+                expected_rhs,
+                self.env.scope(),
+                inst,
+            );
+        self.env.record_observations(norm_obs);
+        let expected_rhs = self.normalize_ty(expected_rhs);
         Some(expected_rhs)
     }
 

@@ -25,8 +25,10 @@ use super::{
     },
     trait_lower::lower_impl_trait,
     trait_resolution::{
-        PendingReason, PredicateListId, Selection, TraitSolveCx, answering_assumption,
-        constraint::collect_candidate_constraints, normalize_trait_inst_preserving_validity,
+        PendingReason, PredicateListId, Selection, TraitSolveCx,
+        answering_assumption_with_observations, constraint::collect_candidate_constraints,
+        normalize_trait_inst_preserving_validity,
+        normalize_trait_inst_preserving_validity_with_observations,
     },
     ty_check::{BodyOwner, func_declared_bounds, func_signature},
     ty_def::{BorrowKind, TyData, TyFlags},
@@ -34,7 +36,10 @@ use super::{
     visitor::{TyVisitable, TyVisitor, collect_flags, mentions_effect_provider},
 };
 use crate::{
-    analysis::{HirAnalysisDb, semantic::GenericSubst},
+    analysis::{
+        HirAnalysisDb,
+        semantic::{GenericSubst, access::trust::EvalObservations},
+    },
     hir_def::{Body, CallableDef, Func, ItemKind, scope_graph::ScopeId},
 };
 
@@ -302,13 +307,26 @@ pub(crate) fn prove_reporting<'db>(
     goal: TraitInstId<'db>,
     pending: &mut Option<PendingReason>,
 ) -> Option<EvidenceId<'db>> {
+    let mut observations = EvalObservations::EMPTY;
+    prove_reporting_with_observations(db, solve_cx, goal, pending, &mut observations)
+}
+
+pub(crate) fn prove_reporting_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    pending: &mut Option<PendingReason>,
+    observations: &mut EvalObservations<'db>,
+) -> Option<EvidenceId<'db>> {
     // Every body shares a closed goal's proof.
     let solve_cx = if is_closed_goal(db, goal) {
         solve_cx.with_assumptions(PredicateListId::empty_list(db))
     } else {
         solve_cx
     };
-    prove_in(db, solve_cx, goal).unwrap_or_else(|reason| {
+    let (proof, observed) = prove_in(db, solve_cx, goal);
+    *observations = observations.union(db, observed);
+    proof.unwrap_or_else(|reason| {
         reason.record(pending);
         None
     })
@@ -356,27 +374,49 @@ pub(crate) fn declared_bound_evidence<'db>(
     )
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = prove_cycle_initial)]
+type ProofResult<'db> = (
+    Result<Option<EvidenceId<'db>>, PendingReason>,
+    EvalObservations<'db>,
+);
+
+// Prerequisites are proved again as roots, so a finite solver answer can
+// still revisit a goal during reconstruction. Keep cycle recovery here.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = prove_cycle_initial,
+    cycle_fn = prove_cycle_fn
+)]
 fn prove_in<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
-) -> Result<Option<EvidenceId<'db>>, PendingReason> {
+) -> ProofResult<'db> {
     let settled = |flags: TyFlags| !flags.intersects(TyFlags::HAS_VAR | TyFlags::HAS_INVALID);
     if !settled(collect_flags(db, goal)) {
-        return Ok(None);
+        return (Ok(None), EvalObservations::EMPTY);
     }
-    let resolved = match resolve_trait_impl_instance(db, solve_cx, goal) {
+    let (selected, mut observations) =
+        crate::analysis::ty::trait_def::resolve_trait_impl_instance_with_observations(
+            db, solve_cx, goal,
+        );
+    let resolved = match selected {
         Selection::Unique(resolved) => resolved,
-        Selection::PendingDependency(reason) => return Err(reason),
-        Selection::Ambiguous(_) | Selection::NotFound => return Ok(None),
+        Selection::PendingDependency(reason) => return (Err(reason), observations),
+        Selection::Ambiguous(_) | Selection::NotFound => return (Ok(None), observations),
     };
     if !settled(collect_flags(db, resolved)) {
-        return Ok(None);
+        return (Ok(None), observations);
     }
     let mut pending = None;
-    let proof = resolved_evidence(db, solve_cx, goal, resolved, &mut pending);
-    pending.map_or(Ok(proof), Err)
+    let proof = resolved_evidence(
+        db,
+        solve_cx,
+        goal,
+        resolved,
+        &mut pending,
+        &mut observations,
+    );
+    (pending.map_or(Ok(proof), Err), observations)
 }
 
 fn resolved_evidence<'db>(
@@ -385,24 +425,37 @@ fn resolved_evidence<'db>(
     goal: TraitInstId<'db>,
     resolved: ResolvedImplInstance<'db>,
     pending: &mut Option<PendingReason>,
+    observations: &mut EvalObservations<'db>,
 ) -> Option<EvidenceId<'db>> {
     let evidence = match resolved.selected().origin(db) {
         ImplementorOrigin::Assumption => {
-            if let Some(index) = answering_assumption(db, solve_cx, goal) {
+            let (index, ans_obs) = answering_assumption_with_observations(db, solve_cx, goal);
+            *observations = observations.union(db, ans_obs);
+            if let Some(index) = index {
                 Evidence::Assumption(index as u32)
             } else {
                 let scope = solve_cx.normalization_scope_for_trait_inst(db, goal);
-                let assumptions = solve_cx.assumptions().extend_all_bounds(db);
-                let normalized_goal =
-                    normalize_trait_inst_preserving_validity(db, goal, scope, assumptions);
+                let (assumptions, ext_obs) = solve_cx
+                    .assumptions()
+                    .extend_all_bounds_with_observations(db);
+                *observations = observations.union(db, ext_obs);
+                let (normalized_goal, norm_obs) =
+                    normalize_trait_inst_preserving_validity_with_observations(
+                        db,
+                        goal,
+                        scope,
+                        assumptions,
+                    );
+                *observations = observations.union(db, norm_obs);
                 let TyData::AssocTy(assoc_ty) = normalized_goal.self_ty(db).data(db) else {
                     return None;
                 };
-                Evidence::AssocTyBound(prove_reporting(
+                Evidence::AssocTyBound(prove_reporting_with_observations(
                     db,
                     solve_cx,
                     assoc_ty.trait_.as_predicate(db),
                     pending,
+                    observations,
                 )?)
             }
         }
@@ -421,7 +474,15 @@ fn resolved_evidence<'db>(
                     .instantiated_constraints(db)
                     .list(db)
                     .iter()
-                    .map(|&cond| prove_reporting(db, solve_cx, cond.at_mode(db, mode), pending))
+                    .map(|&cond| {
+                        prove_reporting_with_observations(
+                            db,
+                            solve_cx,
+                            cond.at_mode(db, mode),
+                            pending,
+                            observations,
+                        )
+                    })
                     .collect::<Option<_>>()?,
             }
         }
@@ -732,6 +793,18 @@ fn prove_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _goal: TraitInstId<'db>,
-) -> Result<Option<EvidenceId<'db>>, PendingReason> {
-    Ok(None)
+) -> ProofResult<'db> {
+    (Ok(None), EvalObservations::EMPTY)
+}
+
+fn prove_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &ProofResult<'db>,
+    mut value: ProofResult<'db>,
+    _solve_cx: TraitSolveCx<'db>,
+    _goal: TraitInstId<'db>,
+) -> ProofResult<'db> {
+    value.1 = last.1.union(db, value.1);
+    value
 }

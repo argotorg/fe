@@ -6,7 +6,6 @@ use super::{
     binder::Binder,
     canonical::{Canonical, Canonicalized, Solution},
     fold::{TyFoldable, TyFolder},
-    normalize::normalize_ty,
     trait_resolution::PredicateListId,
     ty_def::{TyBase, TyId},
     unify::{UnificationError, UnificationTable},
@@ -135,20 +134,25 @@ pub(crate) fn probe_method_with_pending<'db>(
     query: MethodProbe<'db>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
-) -> (Vec<ProbedMethod<'db>>, &'db [CallableDef<'db>]) {
+) -> (
+    Vec<ProbedMethod<'db>>,
+    &'db [CallableDef<'db>],
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let result = probe_canonical_method(db, view, Canonical::new(db, query), scope, name);
     let methods = result
         .methods
         .iter()
         .map(|&(def, bound)| ProbedMethod { def, bound, query })
         .collect();
-    (methods, &result.pending_candidates)
+    (methods, &result.pending_candidates, result.observations)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
 struct ProbeResult<'db> {
     methods: Vec<(CallableDef<'db>, Solution<'db, BoundInherentMethod<'db>>)>,
     pending_candidates: Vec<CallableDef<'db>>,
+    observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 #[salsa::tracked]
@@ -165,7 +169,10 @@ fn probe_canonical_method<'db>(
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub struct MethodTable<'db> {
-    pub(crate) pending_impls: Vec<Impl<'db>>,
+    pub(crate) pending_impls: Vec<(
+        Impl<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    )>,
     buckets: FxHashMap<TyBase<'db>, MethodBucket<'db>>,
 }
 
@@ -204,7 +211,13 @@ impl<'db> MethodTable<'db> {
         self
     }
 
-    fn insert(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>, func: CallableDef<'db>) {
+    fn insert(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        func: CallableDef<'db>,
+        impl_obs: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let Some(base) = Self::extract_ty_base(ty, db) else {
             return;
         };
@@ -217,7 +230,7 @@ impl<'db> MethodTable<'db> {
             .methods
             .entry(Binder::bind(func.generic_owner(), ty))
             .or_default();
-        methods.insert(name, func);
+        methods.insert(name, (func, impl_obs));
     }
 
     fn extract_ty_base(ty: TyId<'db>, db: &'db dyn HirAnalysisDb) -> Option<&'db TyBase<'db>> {
@@ -231,7 +244,16 @@ impl<'db> MethodTable<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 struct MethodBucket<'db> {
-    methods: FxHashMap<Binder<'db, TyId<'db>>, FxHashMap<IdentId<'db>, CallableDef<'db>>>,
+    methods: FxHashMap<
+        Binder<'db, TyId<'db>>,
+        FxHashMap<
+            IdentId<'db>,
+            (
+                CallableDef<'db>,
+                crate::analysis::semantic::access::trust::EvalObservations<'db>,
+            ),
+        >,
+    >,
 }
 
 impl<'db> MethodBucket<'db> {
@@ -253,9 +275,10 @@ impl<'db> MethodBucket<'db> {
         let mut result = ProbeResult::default();
         let ty = table.instantiate_to_term(query.receiver);
         for (&cand_key, funcs) in self.methods.iter() {
-            let Some(&func) = funcs.get(&name) else {
+            let Some(&(func, impl_obs)) = funcs.get(&name) else {
                 continue;
             };
+            result.observations = result.observations.union(db, impl_obs);
             let snapshot = table.snapshot();
 
             // Apply fresh vars along the candidate's full binder spine, then
@@ -266,7 +289,14 @@ impl<'db> MethodBucket<'db> {
             let key_ty = cand_key.instantiate(db, func_ty.generic_args(db));
             let key_ty = table.instantiate_to_term(key_ty);
 
-            let status = match_probe_key(table, key_ty, ty, scope, query.assumptions);
+            let status = match_probe_key(
+                table,
+                key_ty,
+                ty,
+                scope,
+                query.assumptions,
+                &mut result.observations,
+            );
             match status {
                 Err(UnificationError::PendingDependency) => {
                     result.pending_candidates.push(func);
@@ -289,6 +319,7 @@ impl<'db> MethodBucket<'db> {
             }
             table.rollback_to(snapshot);
         }
+        result.observations = result.observations.union(db, table.take_observations());
 
         result
     }
@@ -303,6 +334,7 @@ fn match_probe_key<'db>(
     receiver: TyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Result<(), UnificationError> {
     let mut status = Ok(());
     let db = table.db;
@@ -333,8 +365,21 @@ fn match_probe_key<'db>(
         let mut progressed = false;
         for (lhs, rhs) in deferred {
             let assumptions = assumptions.fold_with(db, table);
-            let normalized_lhs = normalize_ty(db, lhs.fold_with(db, table), scope, assumptions);
-            let normalized_rhs = normalize_ty(db, rhs.fold_with(db, table), scope, assumptions);
+            let (normalized_lhs, obs_lhs) =
+                crate::analysis::ty::normalize::normalize_ty_with_observations(
+                    db,
+                    lhs.fold_with(db, table),
+                    scope,
+                    assumptions,
+                );
+            let (normalized_rhs, obs_rhs) =
+                crate::analysis::ty::normalize::normalize_ty_with_observations(
+                    db,
+                    rhs.fold_with(db, table),
+                    scope,
+                    assumptions,
+                );
+            *observations = observations.union(db, obs_lhs).union(db, obs_rhs);
             match table.probe_partial_match(normalized_lhs, normalized_rhs) {
                 Ok(()) => progressed = true,
                 Err(UnificationError::PendingDependency) => {
@@ -370,9 +415,14 @@ impl<'db> MethodCollector<'db> {
 
     fn collect_impls(&mut self, impls: &[Impl<'db>]) {
         for &impl_ in impls {
-            let Some(ty) = impl_.admissible_inherent_impl_ty(self.db) else {
-                if impl_.ty(self.db).has_pending(self.db) {
-                    self.method_table.pending_impls.push(impl_);
+            let (admissible_ty, impl_obs) =
+                impl_.admissible_inherent_impl_ty_with_observations(self.db);
+            let Some(ty) = admissible_ty else {
+                let (raw_ty, raw_obs) = impl_.ty_with_observations(self.db);
+                if raw_ty.has_pending(self.db) {
+                    self.method_table
+                        .pending_impls
+                        .push((impl_, impl_obs.union(self.db, raw_obs)));
                 }
                 continue;
             };
@@ -382,7 +432,7 @@ impl<'db> MethodCollector<'db> {
                     continue;
                 };
 
-                self.insert(ty, func)
+                self.insert(ty, func, impl_obs)
             }
         }
     }
@@ -391,7 +441,12 @@ impl<'db> MethodCollector<'db> {
         self.method_table.finalize()
     }
 
-    fn insert(&mut self, ty: TyId<'db>, func: CallableDef<'db>) {
+    fn insert(
+        &mut self,
+        ty: TyId<'db>,
+        func: CallableDef<'db>,
+        impl_obs: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let ty = if let Some(receiver) = func.receiver_ty(self.db) {
             let receiver_ty = receiver.instantiate_identity();
             receiver_ty
@@ -418,7 +473,7 @@ impl<'db> MethodCollector<'db> {
             .methods
             .is_empty()
         {
-            self.method_table.insert(self.db, ty, func)
+            self.method_table.insert(self.db, ty, func, impl_obs)
         }
     }
 }

@@ -662,3 +662,684 @@ fn cold_sparse_git_dep_selects_remote_workspace_sibling_std() {
         "materialized remote workspace std must preserve remote Git provenance"
     );
 }
+
+#[test]
+fn candidate_bound_unsafe_consts_do_not_panic() {
+    const UNSAFE_PEEK_U: &str = r#"
+unsafe const fn raw() -> usize { 1 }
+pub const fn peek() -> usize { unsafe { raw() } }
+"#;
+    let cases = [
+        (
+            "wrapping_add",
+            r#"
+use core::ops::{Add, WrappingAdd}
+pub trait Never {}
+pub struct S<const N: usize> {}
+impl<const N: usize> WrappingAdd for S<N> where [u8; u::peek()]: Never {
+    fn wrapping_add(own self, _ rhs: own Self) -> Self { self }
+}
+impl<const N: usize> Add for S<N> {
+    fn add(own self, _ rhs: own Self) -> Self { self }
+}
+"#,
+            "#[arithmetic(unchecked)]\npub fn f(a: own d::S<1>, b: own d::S<1>) -> d::S<1> { a + b }\n",
+        ),
+        (
+            "string_literal",
+            r#"
+pub trait Probe { fn tag(self) -> usize }
+pub trait Never {}
+impl Probe for String<2> { fn tag(self) -> usize { 1 } }
+impl Probe for core::abi::DynString where [u8; u::peek()]: Never {
+    fn tag(self) -> usize { 2 }
+}
+"#,
+            "use d::Probe\npub fn f() -> usize { \"hi\".tag() }\n",
+        ),
+        (
+            "for_loop_driver",
+            r#"
+use core::iter::{Collection, Driver}
+pub trait Never {}
+pub struct Items { pub v: u8 }
+impl Items {
+    pub fn pass(self) -> Items { Items { v: self.v } }
+}
+impl Collection for Items {
+    uses E = ()
+    type Cursor = bool
+    type Item = u8
+    fn start(self) -> bool { false }
+    fn has(self, _ c: bool) -> bool { false }
+    fn next(self, _ c: bool) -> bool { false }
+    fn at(mut? self, _ c: bool) -> mut? u8 { mut? self.v }
+}
+impl Driver for Items where [u8; u::peek()]: Never {
+    uses E = ()
+    type Base = Items
+    type State = bool
+    shape Step = mut? u8
+    fn start(self, _ base: Items) -> bool uses (Self::Base::E, E) { false }
+    fn has(self, _ base: Items, _ state: bool) -> bool uses (Self::Base::E, E) { false }
+    fn next(self, _ base: Items, _ state: bool) -> bool uses (Self::Base::E, E) { false }
+    fn at(self, _ base: mut? Items, _ state: bool) -> mut? u8 uses (Self::Base::E, E) { mut? base.v }
+}
+"#,
+            "pub fn f() -> u8 {\n    var sum: u8 = 0\n    let items = d::Items { v: 1 }\n    for x in items.pass() { sum += x }\n    sum\n}\n",
+        ),
+    ];
+
+    // Runtime losing-candidate `16-0015` denials are tracked separately under E3;
+    // this regression ensures neither granted nor denied roots hit a Salsa cycle panic.
+    for (name, d_src, root_src) in cases {
+        for grant_d in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            write(
+                &root.join("u/fe.toml"),
+                "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+            );
+            write(&root.join("u/src/lib.fe"), UNSAFE_PEEK_U);
+            write(
+                &root.join("d/fe.toml"),
+                "[ingot]\nname = \"d\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+            );
+            write(&root.join("d/src/lib.fe"), d_src);
+            let grant = if grant_d { ", allow_unsafe = true" } else { "" };
+            write(
+                &root.join("app/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nd = {{ path = \"../d\"{grant} }}\n"
+                ),
+            );
+            write(&root.join("app/src/lib.fe"), root_src);
+
+            let mut db = new_db();
+            let app_url = Url::from_directory_path(root.join("app")).unwrap();
+            let d_url = Url::from_directory_path(root.join("d")).unwrap();
+            assert!(!init_ingot(&mut db, &app_url), "{name} grant_d={grant_d}");
+            let d_ingot = db.workspace().containing_ingot(&db, d_url).unwrap();
+            let d_diags = db.run_on_ingot(d_ingot);
+            assert!(
+                d_diags.is_empty(),
+                "unexpected HIR diagnostics in dependency `d` for {name} grant_d={grant_d}:\n{}",
+                d_diags.format_diags(&db)
+            );
+            let app_ingot = db.workspace().containing_ingot(&db, app_url).unwrap();
+            let _ = trust_diagnostics(&db, app_ingot);
+        }
+    }
+}
+
+#[test]
+fn shared_dependency_grant_edits_match_fresh_workspace_roots() {
+    const MID_SRC: &str = r#"
+use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::{self, Reflect}
+use core::ops::{Add, WrappingAdd}
+use u::choose
+
+pub trait Never {}
+pub struct S<const N: usize> {}
+impl<const N: usize> WrappingAdd for S<N> where [u8; u::LEN]: Never {
+    fn wrapping_add(own self, _ rhs: own Self) -> Self { self }
+}
+impl<const N: usize> Add for S<N> {
+    fn add(own self, _ rhs: own Self) -> Self { self }
+}
+
+pub struct Duo<A> { pub a: A, pub b: A }
+pub trait Width where Self: * -> * { fn width<A>() -> usize }
+pub struct W {}
+impl Derive<trait Width> for W {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = reflect::arity(subject)
+        quote { fn width<A>() -> usize { choose<A>() } }
+    }
+}
+impl Width for Duo with (W)
+pub fn through<A>() -> usize { Duo::width<A>() }
+"#;
+    const ROOT_SRC: &str = r#"
+pub struct Label {}
+
+// This call does not select the unused marker impl in `u`.
+pub fn unselected_impl() -> usize { u::safe_value() }
+
+// This call selects `u`'s marker impl, whose body contains no unsafe code.
+pub fn selected_marker_impl() -> usize { u::check(u::MarkerImpl {}) }
+
+// The WrappingAdd candidate uses a named constant in the rejected bound.
+#[arithmetic(unchecked)]
+pub fn losing_candidate(a: own mid::S<1>, b: own mid::S<1>) -> mid::S<1> { a + b }
+
+// The generated body is contributed by `mid` and calls into `u`.
+pub fn quoted_body() -> usize { mid::through<Label>() }
+"#;
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("u/fe.toml"),
+        "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root.join("u/src/lib.fe"),
+        "pub unsafe trait Marker {}\n\
+         pub struct MarkerImpl {}\n\
+         unsafe impl Marker for MarkerImpl {}\n\
+         pub fn check<T: Marker>(_ value: T) -> usize { 1 }\n\
+         pub fn safe_value() -> usize { 1 }\n\
+         pub fn choose<A>() -> usize { unsafe { 2 } }\n\
+         unsafe const fn raw() -> usize { 1 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n\
+         pub const LEN: usize = peek()\n",
+    );
+    write(
+        &root.join("mid/fe.toml"),
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write(&root.join("mid/src/lib.fe"), MID_SRC);
+
+    let workspace = root.join("ws");
+    write(
+        &workspace.join("fe.toml"),
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/a\", \"ingots/b\"]\n",
+    );
+    let members = ["a", "b"].map(|name| workspace.join("ingots").join(name));
+    for member in &members {
+        write(&member.join("src/lib.fe"), ROOT_SRC);
+    }
+    let urls = members
+        .each_ref()
+        .map(|path| Url::from_directory_path(path).unwrap());
+    let u = Url::from_directory_path(root.join("u")).unwrap();
+    let mid = Url::from_directory_path(root.join("mid")).unwrap();
+    let observe = |db: &DriverDataBase, i: usize, granted: bool| {
+        let url = &urls[i];
+        let trusted = db.dependency_graph().trusted_ingots_for(db, url);
+        assert!(trusted.contains(url) && trusted.contains(&mid));
+        assert_eq!(trusted.contains(&u), granted, "wrong grant for {url}");
+        let ingot = db.workspace().containing_ingot(db, url.clone()).unwrap();
+        let result = trust_diagnostics(db, ingot);
+        (trusted, result)
+    };
+
+    for order in [[0, 1], [1, 0]] {
+        let mut warm = new_db();
+        for granted_member in [0, 1, 0] {
+            for (i, dir) in members.iter().enumerate() {
+                let name = ["a", "b"][i];
+                let grant = if i == granted_member {
+                    ", allow_unsafe = true"
+                } else {
+                    ""
+                };
+                write(
+                    &dir.join("fe.toml"),
+                    &format!(
+                        "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nmid = {{ path = \"../../../mid\", allow_unsafe = true }}\nu = {{ path = \"../../../u\"{grant} }}\n"
+                    ),
+                );
+            }
+            for i in order {
+                assert!(!init_ingot(&mut warm, &urls[i]));
+            }
+            for i in order {
+                let granted = i == granted_member;
+                let mut fresh = new_db();
+                for j in [i, 1 - i] {
+                    assert!(!init_ingot(&mut fresh, &urls[j]));
+                }
+                let expected = observe(&fresh, i, granted);
+                let actual = observe(&warm, i, granted);
+                assert_eq!(
+                    actual, expected,
+                    "member {i}, grant {granted_member}, order {order:?}"
+                );
+                let (_, result) = actual;
+                if granted {
+                    assert!(result.is_empty(), "unexpected denial:\n{result}");
+                } else {
+                    assert!(
+                        result.contains("16-0015") && result.contains("quoted_body"),
+                        "missing denial through the quoted body:\n{result}"
+                    );
+                    assert!(
+                        !result.contains("unselected_impl"),
+                        "unused proof charged:\n{result}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ctfe_inference_trust_warm_db_matches_fresh_roots() {
+    const U_SRC: &str = r#"
+unsafe const fn raw() -> usize { 1 }
+pub const fn peek() -> usize { unsafe { raw() } }
+"#;
+    const MID_DIRECT_SRC: &str = r#"
+pub const fn direct_probe() -> usize {
+    let _buf: [u8; u::peek()] = [0; 1]
+    1
+}
+"#;
+    const MID_CANDIDATE_SRC: &str = r#"
+use core::ops::{Add, WrappingAdd}
+pub trait Never {}
+pub struct S<const N: usize> {}
+impl<const N: usize> WrappingAdd for S<N> where [u8; u::peek()]: Never {
+    fn wrapping_add(own self, _ rhs: own Self) -> Self { self }
+}
+impl<const N: usize> Add for S<N> {
+    fn add(own self, _ rhs: own Self) -> Self { self }
+}
+#[arithmetic(unchecked)]
+pub const fn candidate_probe() -> usize {
+    let a: S<1> = S {}
+    let b: S<1> = S {}
+    let _c: S<1> = a + b
+    1
+}
+"#;
+    const MID_EXPLICIT_ADT_CONST_SRC: &str = r#"
+pub struct Boxed<const N: usize> {}
+pub const fn adt_const_probe() -> usize {
+    let _b: Boxed<{ u::peek() }> = Boxed {}
+    1
+}
+"#;
+    const MID_DYNAMIC_APP_SRC: &str = r#"
+pub struct Pair<T, const N: usize> {}
+pub const fn dynamic_app_probe(_ t: Type) -> usize {
+    let _p = Pair<t, { u::peek() }>
+    1
+}
+"#;
+    const MID_STRING_PROBE_SRC: &str = r#"
+pub trait Probe { fn tag(self) -> usize }
+pub trait Never {}
+impl Probe for String<2> { fn tag(self) -> usize { 1 } }
+impl Probe for core::abi::DynString where [u8; u::peek()]: Never {
+    fn tag(self) -> usize { 2 }
+}
+pub const fn string_probe() -> usize {
+    "hi".tag()
+}
+"#;
+    const MID_STRING_LEN_UNIFY_SRC: &str = r#"
+pub const fn string_len_unify_probe() -> usize {
+    let _s: String<{ u::peek() }> = "a"
+    1
+}
+"#;
+    const MID_INHERENT_PROBE_SRC: &str = r#"
+pub struct Wrap<const N: usize> {}
+impl Wrap<{ u::peek() }> { pub const fn tag(self) -> usize { 2 } }
+impl Wrap<2> { pub const fn tag(self) -> usize { 1 } }
+pub const fn inherent_probe() -> usize {
+    let w: Wrap<2> = Wrap {}
+    w.tag()
+}
+"#;
+    const MID_CONSTRUCTED_REQ_SRC: &str = r#"
+pub struct Guarded<T, const N: usize> where u::peek() == N {}
+pub const fn constructed_req_probe(_ t: Type) -> usize {
+    let _g = Guarded<t, 1>
+    1
+}
+"#;
+    const MID_CONSTRUCTED_DECL_BOUND_SRC: &str = r#"
+pub trait Tag<const N: usize> {}
+impl Tag<1> for u256 {}
+pub struct BoundGuarded<T: Tag<{ u::peek() }>> {}
+pub const fn bound_guarded_probe(_ t: Type) -> usize {
+    let _g = BoundGuarded<t>
+    1
+}
+"#;
+    const MID_NESTED_PRED_FORMATION_SRC: &str = r#"
+pub const fn gated<const N: usize>() -> bool where u::peek() == N { true }
+pub struct Outer<T, const N: usize> where gated<1>() && N == 1 {}
+pub const fn outer_probe(_ t: Type) -> usize {
+    let _o = Outer<t, 1>
+    1
+}
+"#;
+    const MID_PARAM_TY_CONST_SRC: &str = r#"
+pub const fn helper(_ x: [u8; u::peek()]) -> usize { 1 }
+pub const fn param_ty_probe() -> usize {
+    helper([0; 1])
+}
+"#;
+    const MID_SELECTED_IMPL_ASSOC_CONST_SRC: &str = r#"
+pub trait Marker<const N: usize> { type Out }
+pub struct Tag {}
+impl Marker<{ u::peek() }> for Tag {
+    type Out = [u8; u::peek()]
+}
+pub const fn touch<T: Marker<1>>(_ x: T) -> usize { 1 }
+pub const fn selected_impl_probe() -> usize {
+    let t: Tag = Tag {}
+    touch(t)
+}
+"#;
+    const MID_SIBLING_ASSOC_TYPE_CONST_SRC: &str = r#"
+pub trait Marker {
+    type A
+    type B
+}
+pub struct Tag {}
+impl Marker for Tag {
+    type A = [u8; u::peek()]
+    type B = Self::A
+}
+pub const fn sibling_assoc_probe() -> usize {
+    let _buf: Tag::B = [0; 1]
+    1
+}
+"#;
+    const MID_ASSOC_TYPE_SELECTION_ONLY_CONST_SRC: &str = r#"
+pub trait Never {}
+pub trait Other { type Out }
+pub trait Pick { type Out }
+pub struct S {}
+impl Other for S where [u8; u::peek()]: Never {
+    type Out = u16
+}
+impl Pick for S {
+    type Out = u8
+}
+pub const fn selection_only_probe() -> usize {
+    let _x: S::Out = 0
+    1
+}
+"#;
+    const MID_NESTED_ASSOC_BOUND_CONST_SRC: &str = r#"
+pub trait Inner { type Leaf }
+pub trait Outer {
+    type Mid: Inner<Leaf = [u8; u::peek()]>
+}
+pub struct Dummy {}
+impl Inner for Dummy { type Leaf = [u8; 1] }
+impl Outer for Dummy { type Mid = Dummy }
+pub const fn nested_bound_probe<T: Outer>(_ x: T::Mid::Leaf) -> usize { 1 }
+pub const fn run_nested_bound() -> usize {
+    nested_bound_probe<Dummy>([0; 1])
+}
+"#;
+    const MID_IMPLIED_SUPERTRAIT_CONST_SRC: &str = r#"
+pub trait Gate<const N: usize> {}
+pub struct Policy {}
+impl Policy { pub const N: usize = u::peek() }
+pub trait Sub: Gate<{ Policy::N }> {}
+pub struct Ok {}
+impl Gate<1> for Ok {}
+impl Sub for Ok {}
+pub const fn check_sub<T: Sub>() -> usize { 1 }
+pub const fn supertrait_probe() -> usize {
+    check_sub<Ok>()
+}
+"#;
+    const MID_IMPLIED_ASSOC_BOUND_CONST_SRC: &str = r#"
+pub trait Gate<const N: usize> {}
+pub struct Policy {}
+impl Policy { pub const N: usize = u::peek() }
+pub trait Sub {
+    type Out: Gate<{ Policy::N }>
+}
+pub struct Ok {}
+impl Gate<1> for Ok {}
+impl Sub for Ok { type Out = Ok }
+pub const fn check_sub<T: Sub>() -> usize { 1 }
+pub const fn assoc_bound_probe() -> usize {
+    check_sub<Ok>()
+}
+"#;
+    const MID_UNTAKEN_CONST_TYPE_SRC: &str = r#"
+pub const ARR: [u8; u::peek()] = [0; 1]
+pub const fn untaken_const_probe() -> usize {
+    if false { let _ = ARR }
+    1
+}
+"#;
+    const MID_UNTAKEN_STRUCT_FIELD_SRC: &str = r#"
+pub struct Boxed { pub bytes: [u8; u::peek()] }
+pub const fn untaken_field_probe() -> usize {
+    if false {
+        let b: Boxed = core::panic()
+        let _ = b.bytes
+    }
+    1
+}
+"#;
+    const MID_ANON_CONST_SUPERTRAIT_SRC: &str = r#"
+pub trait Gate<const N: usize> {}
+pub struct Policy {}
+impl Policy { pub const N: usize = u::peek() }
+pub trait Base: Gate<{ Policy::N }> {}
+pub struct Ok {}
+impl Gate<1> for Ok {}
+impl Base for Ok {}
+pub const fn anon_const_supertrait_probe<T: Base>() -> usize {
+    let _arr: [u8; { 1 }] = [0; 1]
+    1
+}
+pub const fn run_anon_const_supertrait() -> usize {
+    anon_const_supertrait_probe<Ok>()
+}
+"#;
+    const MID_ASSOC_TY_SUPERTRAIT_CONST_SRC: &str = r#"
+pub trait Gate<const N: usize> {}
+pub struct Policy {}
+impl Policy { pub const N: usize = u::peek() }
+pub trait Leaf: Gate<{ Policy::N }> {
+    const K: usize
+}
+pub trait HasOut {
+    type Out: Leaf
+}
+pub struct Holder {}
+impl Gate<1> for Holder {}
+impl Leaf for Holder { const K: usize = 1 }
+impl HasOut for Holder { type Out = Holder }
+pub const fn read_assoc_const<T: HasOut>() -> usize {
+    T::Out::K
+}
+pub const fn run_assoc_ty_supertrait_const() -> usize {
+    read_assoc_const<Holder>()
+}
+"#;
+
+    for (label, mid_src, root_src) in [
+        (
+            "direct_array_len",
+            MID_DIRECT_SRC,
+            "static_assert(mid::direct_probe() == 1)\n",
+        ),
+        (
+            "losing_candidate",
+            MID_CANDIDATE_SRC,
+            "static_assert(mid::candidate_probe() == 1)\n",
+        ),
+        (
+            "explicit_adt_const",
+            MID_EXPLICIT_ADT_CONST_SRC,
+            "static_assert(mid::adt_const_probe() == 1)\n",
+        ),
+        (
+            "dynamic_type_app",
+            MID_DYNAMIC_APP_SRC,
+            "static_assert(mid::dynamic_app_probe(u256) == 1)\n",
+        ),
+        (
+            "string_probe_candidate",
+            MID_STRING_PROBE_SRC,
+            "static_assert(mid::string_probe() == 1)\n",
+        ),
+        (
+            "string_len_unify",
+            MID_STRING_LEN_UNIFY_SRC,
+            "static_assert(mid::string_len_unify_probe() == 1)\n",
+        ),
+        (
+            "inherent_method_probe",
+            MID_INHERENT_PROBE_SRC,
+            "static_assert(mid::inherent_probe() == 1)\n",
+        ),
+        (
+            "constructed_type_requirement",
+            MID_CONSTRUCTED_REQ_SRC,
+            "static_assert(mid::constructed_req_probe(u256) == 1)\n",
+        ),
+        (
+            "constructed_type_decl_bound",
+            MID_CONSTRUCTED_DECL_BOUND_SRC,
+            "static_assert(mid::bound_guarded_probe(u256) == 1)\n",
+        ),
+        (
+            "nested_predicate_formation",
+            MID_NESTED_PRED_FORMATION_SRC,
+            "static_assert(mid::outer_probe(u256) == 1)\n",
+        ),
+        (
+            "param_type_const",
+            MID_PARAM_TY_CONST_SRC,
+            "static_assert(mid::param_ty_probe() == 1)\n",
+        ),
+        (
+            "selected_impl_assoc_const",
+            MID_SELECTED_IMPL_ASSOC_CONST_SRC,
+            "static_assert(mid::selected_impl_probe() == 1)\n",
+        ),
+        (
+            "sibling_assoc_type_const",
+            MID_SIBLING_ASSOC_TYPE_CONST_SRC,
+            "static_assert(mid::sibling_assoc_probe() == 1)\n",
+        ),
+        (
+            "assoc_type_selection_only_const",
+            MID_ASSOC_TYPE_SELECTION_ONLY_CONST_SRC,
+            "static_assert(mid::selection_only_probe() == 1)\n",
+        ),
+        (
+            "nested_assoc_bound_const",
+            MID_NESTED_ASSOC_BOUND_CONST_SRC,
+            "static_assert(mid::run_nested_bound() == 1)\n",
+        ),
+        (
+            "implied_supertrait_const",
+            MID_IMPLIED_SUPERTRAIT_CONST_SRC,
+            "static_assert(mid::supertrait_probe() == 1)\n",
+        ),
+        (
+            "implied_assoc_bound_const",
+            MID_IMPLIED_ASSOC_BOUND_CONST_SRC,
+            "static_assert(mid::assoc_bound_probe() == 1)\n",
+        ),
+        (
+            "untaken_const_type_const",
+            MID_UNTAKEN_CONST_TYPE_SRC,
+            "static_assert(mid::untaken_const_probe() == 1)\n",
+        ),
+        (
+            "untaken_struct_field_const",
+            MID_UNTAKEN_STRUCT_FIELD_SRC,
+            "static_assert(mid::untaken_field_probe() == 1)\n",
+        ),
+        (
+            "anon_const_body_supertrait",
+            MID_ANON_CONST_SUPERTRAIT_SRC,
+            "static_assert(mid::run_anon_const_supertrait() == 1)\n",
+        ),
+        (
+            "assoc_ty_supertrait_const",
+            MID_ASSOC_TY_SUPERTRAIT_CONST_SRC,
+            "static_assert(mid::run_assoc_ty_supertrait_const() == 1)\n",
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        write(
+            &root.join("u/fe.toml"),
+            "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+        );
+        write(&root.join("u/src/lib.fe"), U_SRC);
+        write(
+            &root.join("mid/fe.toml"),
+            "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+        );
+        write(&root.join("mid/src/lib.fe"), mid_src);
+
+        let workspace = root.join("ws");
+        write(
+            &workspace.join("fe.toml"),
+            "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/a\", \"ingots/b\"]\n",
+        );
+        let members = ["a", "b"].map(|name| workspace.join("ingots").join(name));
+        for member in &members {
+            write(&member.join("src/lib.fe"), root_src);
+        }
+        let urls = members
+            .each_ref()
+            .map(|path| Url::from_directory_path(path).unwrap());
+
+        let observe = |db: &DriverDataBase, i: usize| {
+            let ingot = db
+                .workspace()
+                .containing_ingot(db, urls[i].clone())
+                .unwrap();
+            db.run_on_ingot(ingot).format_diags(db)
+        };
+
+        for order in [[0, 1], [1, 0]] {
+            let mut warm = new_db();
+            for granted_member in [0, 1, 0] {
+                for (i, dir) in members.iter().enumerate() {
+                    let name = ["a", "b"][i];
+                    let grant = if i == granted_member {
+                        ", allow_unsafe = true"
+                    } else {
+                        ""
+                    };
+                    write(
+                        &dir.join("fe.toml"),
+                        &format!(
+                            "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nmid = {{ path = \"../../../mid\"{grant} }}\n"
+                        ),
+                    );
+                }
+                for i in order {
+                    assert!(!init_ingot(&mut warm, &urls[i]), "{label}");
+                }
+                for i in order {
+                    let granted = i == granted_member;
+                    let mut fresh = new_db();
+                    for j in [i, 1 - i] {
+                        assert!(!init_ingot(&mut fresh, &urls[j]), "{label}");
+                    }
+                    let expected = observe(&fresh, i);
+                    let actual = observe(&warm, i);
+                    assert_eq!(
+                        actual, expected,
+                        "{label} member {i}, grant {granted_member}, order {order:?}"
+                    );
+                    if granted {
+                        assert!(actual.is_empty(), "{label} unexpected denial:\n{actual}");
+                    } else {
+                        assert!(
+                            actual.contains("uses unsafe code during compile-time evaluation")
+                                && actual.contains("`u`"),
+                            "{label} missing CTFE inference trust denial:\n{actual}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

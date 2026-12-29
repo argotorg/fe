@@ -22,6 +22,7 @@ use common::{
     ingot::{Ingot, IngotKind},
     stdlib::is_embedded_builtin,
 };
+use salsa::SalsaValue;
 use url::Url;
 
 use crate::{
@@ -153,9 +154,6 @@ pub(crate) fn check_ctfe_owner_trust<'db>(
     if is_embedded_builtin(owner_ingot.base(db)) && !owner_has_derive_contributors(db, owner) {
         return Ok(());
     }
-    if let Some(body) = owner.body(db) {
-        record_unsafe_const_use(db, body, owner);
-    }
     let trust = UnsafeTrust {
         trusted: db.dependency_graph().trusted_ingots_for(db, root.base(db)),
     };
@@ -168,26 +166,147 @@ pub(crate) fn check_ctfe_owner_trust<'db>(
     Ok(())
 }
 
-/// The package responsible for an unsafe constant evaluation. Inference
-/// caches values independently of the package requesting generation, so
-/// retain the evidence alongside the query that produced the value.
-#[salsa::accumulator]
-#[derive(Clone, Debug)]
-pub(crate) struct UnsafeConstUse(pub Url);
+/// Interned, sorted, deduplicated package URLs whose unsafe constants were
+/// reached during evaluation or inference.
+#[salsa::interned]
+#[derive(Debug)]
+struct UnsafeConstPackages<'db> {
+    #[returns(ref)]
+    packages: Vec<Url>,
+}
 
-#[salsa::tracked(returns(copy))]
-fn record_unsafe_const_use<'db>(
-    db: &'db dyn HirAnalysisDb,
-    _body: crate::hir_def::Body<'db>,
-    owner: BodyOwner<'db>,
-) {
-    use salsa::Accumulator;
-    if unsafe_site(db, owner).is_some() {
-        let ingot = owner.scope().ingot(db);
-        if ingot.kind(db) != IngotKind::StandAlone && !is_embedded_builtin(ingot.base(db)) {
-            UnsafeConstUse(ingot.base(db).clone()).accumulate(db);
+/// Copyable handle to the unsafe-constant packages observed during a query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct UnsafeConstEvidence<'db>(Option<UnsafeConstPackages<'db>>);
+
+impl<'db> UnsafeConstEvidence<'db> {
+    pub(crate) const EMPTY: Self = Self(None);
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn as_slice(self, db: &'db dyn HirAnalysisDb) -> &'db [Url] {
+        self.0.map_or(&[], |set| set.packages(db).as_slice())
+    }
+
+    pub(crate) fn single(db: &'db dyn HirAnalysisDb, url: Url) -> Self {
+        Self(Some(UnsafeConstPackages::new(db, vec![url])))
+    }
+
+    pub(crate) fn from_urls(db: &'db dyn HirAnalysisDb, mut urls: Vec<Url>) -> Self {
+        if urls.is_empty() {
+            return Self::EMPTY;
+        }
+        urls.sort();
+        urls.dedup();
+        Self(Some(UnsafeConstPackages::new(db, urls)))
+    }
+
+    pub(crate) fn union(self, db: &'db dyn HirAnalysisDb, other: Self) -> Self {
+        match (self.0, other.0) {
+            (None, _) => other,
+            (_, None) => self,
+            (Some(a), Some(b)) if a == b => self,
+            (Some(a), Some(b)) => {
+                let mut merged = a.packages(db).clone();
+                merged.extend(b.packages(db).iter().cloned());
+                Self::from_urls(db, merged)
+            }
         }
     }
+}
+
+/// Combined non-accumulated observations propagated monotonically alongside
+/// tracked query results so Salsa fixpoint iteration never hits accumulator
+/// restrictions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct EvalObservations<'db> {
+    pub(crate) unsafe_consts: UnsafeConstEvidence<'db>,
+    pub(crate) method_fallbacks: crate::core::generation::MethodFallbackEvidence<'db>,
+}
+
+impl<'db> EvalObservations<'db> {
+    pub(crate) const EMPTY: Self = Self {
+        unsafe_consts: UnsafeConstEvidence::EMPTY,
+        method_fallbacks: crate::core::generation::MethodFallbackEvidence::EMPTY,
+    };
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.unsafe_consts.is_empty() && self.method_fallbacks.is_empty()
+    }
+
+    pub(crate) fn with_unsafe_const(self, db: &'db dyn HirAnalysisDb, url: Url) -> Self {
+        Self {
+            unsafe_consts: self
+                .unsafe_consts
+                .union(db, UnsafeConstEvidence::single(db, url)),
+            method_fallbacks: self.method_fallbacks,
+        }
+    }
+
+    pub(crate) fn with_method_fallback(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        entry: crate::core::generation::MethodFallback,
+    ) -> Self {
+        Self {
+            unsafe_consts: self.unsafe_consts,
+            method_fallbacks: self.method_fallbacks.union(
+                db,
+                crate::core::generation::MethodFallbackEvidence::single(db, entry),
+            ),
+        }
+    }
+
+    pub(crate) fn union(self, db: &'db dyn HirAnalysisDb, other: Self) -> Self {
+        Self {
+            unsafe_consts: self.unsafe_consts.union(db, other.unsafe_consts),
+            method_fallbacks: self.method_fallbacks.union(db, other.method_fallbacks),
+        }
+    }
+}
+
+/// Returns the non-builtin dependency package URL if `owner` directly executes
+/// unsafe code.
+pub(crate) fn direct_unsafe_const_package<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<Url> {
+    let ingot = owner.scope().ingot(db);
+    if ingot.kind(db) == IngotKind::StandAlone || is_embedded_builtin(ingot.base(db)) {
+        return None;
+    }
+    unsafe_site(db, owner).map(|_| ingot.base(db).clone())
+}
+
+fn check_unsafe_const_urls_trust<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: Ingot<'db>,
+    urls: &[Url],
+) -> Result<(), String> {
+    if urls.is_empty() {
+        return Ok(());
+    }
+    let graph = db.dependency_graph();
+    let trusted = graph.trusted_ingots_for(db, root.base(db));
+    for url in urls {
+        if graph.contains_url(db, url) && !trusted.contains(url) {
+            let name = ingot_name(db, url);
+            return Err(format!(
+                "package `{name}` {CTFE_TRUST_ERROR_FRAGMENT}, which is not allowed for this package"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_observed_unsafe_trust<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: Ingot<'db>,
+    observations: EvalObservations<'db>,
+) -> Result<(), String> {
+    check_unsafe_const_urls_trust(db, root, observations.unsafe_consts.as_slice(db))
 }
 
 pub(crate) fn check_inference_trust<'db>(
@@ -202,20 +321,7 @@ pub(crate) fn check_inference_trust<'db>(
         return Ok(());
     }
     let uses = crate::analysis::ty::ty_check::inferred_unsafe_constants(db, owner);
-    if uses.is_empty() {
-        return Ok(());
-    }
-    let graph = db.dependency_graph();
-    let trusted = graph.trusted_ingots_for(db, root.base(db));
-    for url in uses {
-        if graph.contains_url(db, url) && !trusted.contains(url) {
-            let name = ingot_name(db, url);
-            return Err(format!(
-                "package `{name}` {CTFE_TRUST_ERROR_FRAGMENT}, which is not allowed for this package"
-            ));
-        }
-    }
-    Ok(())
+    check_unsafe_const_urls_trust(db, root, uses)
 }
 
 /// Where `owner`'s body runs unsafe code: all of it, for an `unsafe fn` or

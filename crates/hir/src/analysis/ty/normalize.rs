@@ -11,14 +11,13 @@ use salsa::SalsaValue;
 
 use super::{
     const_expr::ConstExpr,
-    const_ty::{
-        ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
-        const_ty_or_abstract_from_assoc_const_use,
-    },
+    const_ty::{ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use},
     fold::{TyFoldable, TyFolder},
     shape::Shape,
     trait_def::TraitInstId,
-    trait_resolution::{PredicateListId, ProjectionStep, TraitSolveCx, normalize_projection_step},
+    trait_resolution::{
+        PredicateListId, ProjectionStep, TraitSolveCx, normalize_projection_step_with_observations,
+    },
     ty_def::{InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId, TyParam},
     ty_error::first_invalid_ty_cause,
     visitor::{TyVisitor, collect_flags, walk_ty},
@@ -41,7 +40,24 @@ pub fn normalize_ty<'db, T>(
 where
     T: TyFoldable<'db>,
 {
-    ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
+    normalize_ty_with_observations(db, ty, scope, assumptions).0
+}
+
+pub(crate) fn normalize_ty_with_observations<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    ty: T,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    T,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+)
+where
+    T: TyFoldable<'db>,
+{
+    let mut normalizer = TypeNormalizer::new(db, scope, assumptions, true);
+    let folded = ty.fold_with(db, &mut normalizer);
+    (folded, normalizer.observations)
 }
 
 /// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
@@ -51,12 +67,25 @@ pub(crate) fn normalize_ty_preserving_validity<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> TyId<'db> {
-    let normalized = normalize_ty(db, ty, scope, assumptions);
-    if !ty.has_invalid(db) && normalized.has_invalid(db) && !normalized.has_pending(db) {
+    normalize_ty_preserving_validity_with_observations(db, ty, scope, assumptions).0
+}
+
+pub(crate) fn normalize_ty_preserving_validity_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (normalized, obs) = normalize_ty_with_observations(db, ty, scope, assumptions);
+    let ty = if !ty.has_invalid(db) && normalized.has_invalid(db) && !normalized.has_pending(db) {
         ty
     } else {
         normalized
-    }
+    };
+    (ty, obs)
 }
 
 /// Whether `projection` is defined by itself under `assumptions`, as `Out` is
@@ -85,7 +114,7 @@ pub(crate) fn defined_by_itself<'db>(
             true,
         );
         matches!(
-            normalize_projection(db, query),
+            normalize_projection(db, query).0,
             NormalizedProjection::SelfDefined(_)
         )
     })
@@ -103,7 +132,24 @@ pub fn normalize_from_assumptions<'db, T>(
 where
     T: TyFoldable<'db>,
 {
-    value.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, false))
+    normalize_from_assumptions_with_observations(db, value, scope, assumptions).0
+}
+
+pub(crate) fn normalize_from_assumptions_with_observations<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    value: T,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    T,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+)
+where
+    T: TyFoldable<'db>,
+{
+    let mut normalizer = TypeNormalizer::new(db, scope, assumptions, false);
+    let out = value.fold_with(db, &mut normalizer);
+    (out, normalizer.observations)
 }
 
 /// Apply the associated equalities carried by a single trait predicate, as
@@ -117,7 +163,27 @@ pub fn normalize_with_trait_evidence<'db, T>(
 where
     T: TyFoldable<'db>,
 {
-    normalize_from_assumptions(db, value, scope, PredicateListId::new(db, vec![evidence]))
+    normalize_with_trait_evidence_with_observations(db, value, scope, evidence).0
+}
+
+pub(crate) fn normalize_with_trait_evidence_with_observations<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    value: T,
+    scope: ScopeId<'db>,
+    evidence: TraitInstId<'db>,
+) -> (
+    T,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+)
+where
+    T: TyFoldable<'db>,
+{
+    normalize_from_assumptions_with_observations(
+        db,
+        value,
+        scope,
+        PredicateListId::new(db, vec![evidence]),
+    )
 }
 
 /// How many projections may be resolved inside each other, and how deeply the
@@ -145,6 +211,7 @@ struct TypeNormalizer<'db> {
     /// [`normalize_projection`]. When `None`, each projection encountered
     /// calls [`normalize_projection`] as a Salsa query with a fresh budget.
     state: Option<ProjectionState<'db>>,
+    observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +266,7 @@ impl<'db> TypeNormalizer<'db> {
             mark_divergent: true,
             folded: FxHashMap::default(),
             state: None,
+            observations: crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
         }
     }
 }
@@ -251,7 +319,10 @@ struct ProjectionQuery<'db> {
 fn normalize_projection<'db>(
     db: &'db dyn HirAnalysisDb,
     query: ProjectionQuery<'db>,
-) -> NormalizedProjection<'db> {
+) -> (
+    NormalizedProjection<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let mut normalizer = TypeNormalizer {
         db,
         scope: query.scope(db),
@@ -268,8 +339,10 @@ fn normalize_projection<'db>(
             depth_used: 0,
             cache: FxHashMap::default(),
         }),
+        observations: crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
     };
-    normalizer.fold_projection_inner(db, query.ty(db))
+    let res = normalizer.fold_projection_inner(db, query.ty(db));
+    (res, normalizer.observations)
 }
 
 /// Resolving a projection can lower an impl's associated type, which can ask
@@ -279,27 +352,45 @@ fn normalize_projection_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     query: ProjectionQuery<'db>,
-) -> NormalizedProjection<'db> {
-    NormalizedProjection::Ty(query.ty(db))
+) -> (
+    NormalizedProjection<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        NormalizedProjection::Ty(query.ty(db)),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
 fn normalize_projection_cycle_fn<'db>(
     db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &NormalizedProjection<'db>,
-    value: NormalizedProjection<'db>,
+    last: &(
+        NormalizedProjection<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        NormalizedProjection<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
     query: ProjectionQuery<'db>,
-) -> NormalizedProjection<'db> {
-    if matches!(last, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
-        return *last;
+) -> (
+    NormalizedProjection<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let obs = last.1.union(db, value.1);
+    if matches!(last.0, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        return (last.0, obs);
     }
-    if matches!(value, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+    if matches!(value.0, NormalizedProjection::Ty(ty) if ty.has_pending(db)) {
+        value.1 = obs;
         return value;
     }
     let unresolved = NormalizedProjection::Ty(query.ty(db));
-    if cycle.iteration() >= 8 && *last == unresolved {
-        unresolved
+    if cycle.iteration() >= 8 && last.0 == unresolved {
+        (unresolved, obs)
     } else {
+        value.1 = obs;
         value
     }
 }
@@ -487,7 +578,7 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
         arg: TyId<'db>,
     ) -> TyId<'db> {
         if self.resolve_impls {
-            TyId::app(db, abs, arg)
+            TyId::app_with_observations(db, abs, arg, &mut self.observations)
         } else {
             TyId::app_structural(db, abs, arg)
         }
@@ -620,8 +711,16 @@ impl<'db> TypeNormalizer<'db> {
                 };
                 let folded_eval = TypeEvalId::new(db, data, kind, eval.profile(db));
                 if self.resolve_impls
-                    && let Some(reduced) =
-                        eval_type_eval(db, folded_eval, self.scope, self.assumptions)
+                    && let Some(reduced) = {
+                        let (reduced, obs) = eval_type_eval_with_evidence(
+                            db,
+                            folded_eval,
+                            self.scope,
+                            self.assumptions,
+                        );
+                        self.observations = self.observations.union(db, obs);
+                        reduced
+                    }
                 {
                     if let Some(state) = &mut self.state {
                         state.work += 1;
@@ -682,7 +781,9 @@ impl<'db> TypeNormalizer<'db> {
                 self.resolve_impls,
                 self.mark_divergent,
             );
-            normalize_projection(db, query)
+            let (outcome, obs) = normalize_projection(db, query);
+            self.observations = self.observations.union(db, obs);
+            outcome
         };
         match outcome {
             NormalizedProjection::Ty(ty) | NormalizedProjection::SelfDefined(ty) => ty,
@@ -787,13 +888,15 @@ impl<'db> TypeNormalizer<'db> {
                         }
                         let solve_cx =
                             TraitSolveCx::new(db, self.scope).with_assumptions(self.assumptions);
-                        match normalize_projection_step(
+                        let (step, obs) = normalize_projection_step_with_observations(
                             db,
                             solve_cx,
                             &folded_assoc,
                             self.scope,
                             self.resolve_impls,
-                        ) {
+                        );
+                        self.observations = self.observations.union(db, obs);
+                        match step {
                             ProjectionStep::Limit => None,
                             ProjectionStep::Unresolved => Some(folded_ty),
                             ProjectionStep::Resolved {
@@ -902,8 +1005,14 @@ impl<'db> TypeNormalizer<'db> {
                         let use_ = use_.with_env(self.scope, self.assumptions);
                         let unresolved =
                             abstract_const_ty_from_assoc_const_use(db, use_, *expected_ty);
-                        const_ty_or_abstract_from_assoc_const_use(db, use_, *expected_ty)
-                            .filter(|&resolved| resolved != unresolved)
+                        let (resolved, obs) =
+                            super::const_ty::const_ty_or_abstract_from_assoc_const_use_with_observations(
+                                db,
+                                use_,
+                                *expected_ty,
+                            );
+                        self.observations = self.observations.union(db, obs);
+                        resolved.filter(|&resolved| resolved != unresolved)
                     } else {
                         None
                     };
@@ -1010,13 +1119,29 @@ fn blocks_type_eval<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
 /// Evaluates a stuck `TyData::TypeEval` node under `EvalProfile::PureType`
 /// once its control-flow inputs are concrete. Returns `None` if evaluation is
 /// still blocked on generic parameters or inference variables.
-#[salsa::tracked(returns(copy), cycle_initial = eval_type_eval_cycle_initial)]
 pub(crate) fn eval_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     eval: super::ty_def::TypeEvalId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
+    eval_type_eval_with_evidence(db, eval, scope, assumptions).0
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = eval_type_eval_cycle_initial,
+    cycle_fn = eval_type_eval_cycle_fn
+)]
+pub(crate) fn eval_type_eval_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    eval: super::ty_def::TypeEvalId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    Option<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     use super::const_ty::{
         ConstCaptureEnv, UnevaluatedConstPolicy, invalid_cause_from_eval_failure,
     };
@@ -1025,11 +1150,12 @@ pub(crate) fn eval_type_eval<'db>(
     use crate::analysis::semantic::{
         ConstComputationId, ConstDesc, ConstEntry, ConstRepr, CtfeConfig, EffectProviderSubst,
         EvalOutcome, GenericSubst, ImplEnv, SemConstValue, SemOrigin, SemanticInstanceKey,
-        VerifiedConstValueId, describe_const_computation, type_const,
+        VerifiedConstValueId, ctfe::describe_const_computation_with_observations, type_const,
     };
     use crate::analysis::ty::evidence::EvidenceList;
     use crate::hir_def::{CallableDef, Partial};
 
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     let profile = eval.profile(db);
     match eval.data(db) {
         TypeEvalData::Call {
@@ -1039,43 +1165,50 @@ pub(crate) fn eval_type_eval<'db>(
         } => {
             for &arg in generic_args {
                 if arg.has_invalid(db) {
-                    return Some(arg);
+                    return (Some(arg), obs);
                 }
                 if blocks_type_eval(db, arg) {
-                    return None;
+                    return (None, obs);
                 }
             }
             let CallableDef::Func(func) = *callee else {
-                return None;
+                return (None, obs);
             };
             let mut inputs = Vec::with_capacity(args.len());
             for arg in args {
                 match arg {
                     TypeEvalArg::Type(arg_ty) => {
                         if arg_ty.has_invalid(db) {
-                            return Some(*arg_ty);
+                            return (Some(*arg_ty), obs);
                         }
                         if blocks_type_eval(db, *arg_ty)
                             || (profile.is_inspecting() && arg_ty.has_var(db))
                         {
-                            return None;
+                            return (None, obs);
                         }
                         let sem_val = type_const(db, *arg_ty);
-                        let verified =
-                            VerifiedConstValueId::from_complete_execution(db, sem_val).ok()?;
+                        let Ok(verified) =
+                            VerifiedConstValueId::from_complete_execution(db, sem_val)
+                        else {
+                            return (None, obs);
+                        };
                         inputs.push(ConstDesc::value(db, verified, func.scope()));
                     }
                     TypeEvalArg::Const(const_ty) => {
                         if TyId::const_ty(db, *const_ty).has_var(db) {
-                            return None;
+                            return (None, obs);
                         }
-                        let evaluated = const_ty.evaluate(db, None);
+                        let (evaluated, _, eval_obs) =
+                            super::const_ty::evaluate_const_ty_in_context_with_observations(
+                                db, *const_ty, None, None,
+                            );
+                        obs = obs.union(db, eval_obs);
                         match evaluated.data(db) {
                             ConstTyData::Value(verified) => {
                                 inputs.push(ConstDesc::value(db, *verified, func.scope()));
                             }
-                            ConstTyData::Invalid(invalid_ty) => return Some(*invalid_ty),
-                            _ => return None,
+                            ConstTyData::Invalid(invalid_ty) => return (Some(*invalid_ty), obs),
+                            _ => return (None, obs),
                         }
                     }
                 }
@@ -1103,7 +1236,10 @@ pub(crate) fn eval_type_eval<'db>(
                 profile,
                 ..CtfeConfig::default()
             };
-            match describe_const_computation(db, request, config) {
+            let (described, desc_obs) =
+                describe_const_computation_with_observations(db, request, config);
+            obs = obs.union(db, desc_obs);
+            let res = match described {
                 EvalOutcome::Ready(desc) => match desc.repr() {
                     ConstRepr::Value(verified) => match verified.value().value(db) {
                         SemConstValue::Type(result_ty) => Some(result_ty.represented),
@@ -1116,7 +1252,8 @@ pub(crate) fn eval_type_eval<'db>(
                     db,
                     invalid_cause_from_eval_failure(db, owner, failure),
                 )),
-            }
+            };
+            (res, obs)
         }
         TypeEvalData::Expr { body, capture } => {
             let expected = TyId::type_of_kind(db, eval.kind(db).clone());
@@ -1130,7 +1267,7 @@ pub(crate) fn eval_type_eval<'db>(
             if let ConstCaptureEnv::Bound(subst) = capture
                 && subst.values().iter().any(|&arg| blocks_type_eval(db, arg))
             {
-                return neutral_call();
+                return (neutral_call(), obs);
             }
             let const_ty = ConstTyId::unevaluated(
                 db,
@@ -1140,21 +1277,23 @@ pub(crate) fn eval_type_eval<'db>(
                 capture.clone(),
                 UnevaluatedConstPolicy::Evaluate,
             );
-            let evaluated = super::const_ty::evaluate_const_ty_in_context(
-                db,
-                const_ty,
-                Some(expected),
-                Some((scope, assumptions)),
-            )
-            .0;
-            match evaluated.data(db) {
+            let (evaluated, _, eval_obs) =
+                super::const_ty::evaluate_const_ty_in_context_with_observations(
+                    db,
+                    const_ty,
+                    Some(expected),
+                    Some((scope, assumptions)),
+                );
+            obs = obs.union(db, eval_obs);
+            let res = match evaluated.data(db) {
                 ConstTyData::Value(verified) => match verified.value().value(db) {
                     SemConstValue::Type(result_ty) => Some(result_ty.represented),
                     _ => None,
                 },
                 ConstTyData::Invalid(invalid_ty) => Some(*invalid_ty),
                 _ => neutral_call(),
-            }
+            };
+            (res, obs)
         }
     }
 }
@@ -1165,8 +1304,36 @@ fn eval_type_eval_cycle_initial<'db>(
     _: super::ty_def::TypeEvalId<'db>,
     _: ScopeId<'db>,
     _: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
+) -> (
+    Option<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle)),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+fn eval_type_eval_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        Option<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _: super::ty_def::TypeEvalId<'db>,
+    _: ScopeId<'db>,
+    _: PredicateListId<'db>,
+) -> (
+    Option<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
 }
 
 #[cfg(test)]

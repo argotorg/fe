@@ -14,14 +14,17 @@ use common::{
     ingot::{Ingot, Stage},
 };
 use rustc_hash::FxHashSet;
-use salsa::{Accumulator, SalsaValue};
+use salsa::SalsaValue;
 use std::sync::Arc;
 use url::Url;
 
 use crate::{
     analysis::HirAnalysisDb,
     core::{
-        meta::{CodeKind, HookEvalError, resolve_derive_provider, resolve_module_provider},
+        meta::{
+            CodeKind, HookEvalError, resolve_derive_provider_with_observations,
+            resolve_module_provider_with_observations,
+        },
         meta_pending::validate_generated_module_locality,
     },
     hir_def::{Body, ExprId, IdentId, ImplTrait, IngotView, ItemKind, Mod},
@@ -295,61 +298,149 @@ fn merge_contributors(
 }
 
 /// Evaluates `Generate::generate` for a single module generation request at `Stage::InterfaceInput`.
-#[salsa::tracked]
 pub fn eval_module_request<'db>(
     db: &'db dyn HirAnalysisDb,
-    _ingot: Ingot<'db>,
+    ingot: Ingot<'db>,
+    slot: RequestSlot,
+) -> &'db RequestEvalOutcome<'db, FrozenModulePlan> {
+    eval_module_request_plan(db, ingot, slot)
+}
+
+#[salsa::tracked]
+fn eval_module_request_plan<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
     slot: RequestSlot,
 ) -> RequestEvalOutcome<'db, FrozenModulePlan> {
-    eval_module_at(db, slot, Stage::InterfaceInput)
+    tracked_eval::eval_module_request(db, ingot, slot).0.clone()
+}
+
+mod tracked_eval {
+    use super::*;
+
+    #[salsa::tracked]
+    pub(super) fn eval_module_request<'db>(
+        db: &'db dyn HirAnalysisDb,
+        _ingot: Ingot<'db>,
+        slot: RequestSlot,
+    ) -> (
+        RequestEvalOutcome<'db, FrozenModulePlan>,
+        MethodFallbackEvidence<'db>,
+    ) {
+        eval_module_at(db, slot, Stage::InterfaceInput)
+    }
+
+    #[salsa::tracked]
+    pub(super) fn eval_derive_interface<'db>(
+        db: &'db dyn HirAnalysisDb,
+        _ingot: Ingot<'db>,
+        slot: RequestSlot,
+    ) -> (
+        RequestEvalOutcome<'db, FrozenDerivePlan>,
+        MethodFallbackEvidence<'db>,
+    ) {
+        eval_derive_at(db, slot, Stage::InterfaceInput)
+    }
+
+    #[salsa::tracked]
+    pub(super) fn eval_derive_body<'db>(
+        db: &'db dyn HirAnalysisDb,
+        _ingot: Ingot<'db>,
+        slot: RequestSlot,
+    ) -> (
+        RequestEvalOutcome<'db, crate::core::meta::EvaluatedHook>,
+        MethodFallbackEvidence<'db>,
+    ) {
+        eval_derive_body_at(db, slot, Stage::InterfaceInput)
+    }
 }
 
 fn eval_module_at<'db>(
     db: &'db dyn HirAnalysisDb,
     slot: RequestSlot,
     stage: Stage,
-) -> RequestEvalOutcome<'db, FrozenModulePlan> {
+) -> (
+    RequestEvalOutcome<'db, FrozenModulePlan>,
+    MethodFallbackEvidence<'db>,
+) {
     let Some((key, mod_)) = resolve_module_slot(db, slot, stage) else {
-        return Err(stale_slot_diag(db, slot).into());
+        return (
+            Err(stale_slot_diag(db, slot).into()),
+            MethodFallbackEvidence::EMPTY,
+        );
     };
     crate::analysis::semantic::ctfe::maybe_trace_request(&key, "module");
-    let provider = resolve_module_provider(db, mod_).map_err(|error| hook_issue(&key, error))?;
-    let eval = provider
-        .eval_generate(db)
-        .map_err(|error| hook_issue(&key, error))?;
+    let (provider_res, mut fallbacks) = resolve_module_provider_with_observations(db, mod_);
+    let provider = match provider_res {
+        Ok(provider) => provider,
+        Err(error) => return (Err(hook_issue(&key, error)), fallbacks),
+    };
+    let (eval_res, eval_fallbacks) = provider.eval_generate_with_observations(db);
+    fallbacks = fallbacks.union(db, eval_fallbacks);
+    let eval = match eval_res {
+        Ok(eval) => eval,
+        Err(error) => return (Err(hook_issue(&key, error)), fallbacks),
+    };
     let mut contributors = Vec::new();
     eval.code.collect_contributors(&mut contributors);
-    Ok(FrozenModulePlan {
-        items: eval.code,
-        contributors,
-        reflected_ingots: eval.reflected_ingots,
-    })
+    (
+        Ok(FrozenModulePlan {
+            items: eval.code,
+            contributors,
+            reflected_ingots: eval.reflected_ingots,
+        }),
+        fallbacks,
+    )
 }
 
 /// Evaluates `Derive::{requires, interface}` for a single derive request at `Stage::InterfaceInput`.
-#[salsa::tracked]
 pub fn eval_derive_interface<'db>(
     db: &'db dyn HirAnalysisDb,
-    _ingot: Ingot<'db>,
+    ingot: Ingot<'db>,
+    slot: RequestSlot,
+) -> &'db RequestEvalOutcome<'db, FrozenDerivePlan> {
+    eval_derive_interface_plan(db, ingot, slot)
+}
+
+#[salsa::tracked]
+fn eval_derive_interface_plan<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
     slot: RequestSlot,
 ) -> RequestEvalOutcome<'db, FrozenDerivePlan> {
-    eval_derive_at(db, slot, Stage::InterfaceInput)
+    tracked_eval::eval_derive_interface(db, ingot, slot)
+        .0
+        .clone()
 }
 
 fn eval_derive_at<'db>(
     db: &'db dyn HirAnalysisDb,
     slot: RequestSlot,
     stage: Stage,
-) -> RequestEvalOutcome<'db, FrozenDerivePlan> {
+) -> (
+    RequestEvalOutcome<'db, FrozenDerivePlan>,
+    MethodFallbackEvidence<'db>,
+) {
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, stage) else {
-        return Err(stale_slot_diag(db, slot).into());
+        return (
+            Err(stale_slot_diag(db, slot).into()),
+            MethodFallbackEvidence::EMPTY,
+        );
     };
     crate::analysis::semantic::ctfe::maybe_trace_request(&key, "derive_interface");
-    let provider =
-        resolve_derive_provider(db, impl_trait).map_err(|error| hook_issue(&key, error))?;
-    let req_res = provider.eval_hook(db, "requires", CodeKind::Where);
-    let iface_res = provider.eval_hook(db, "interface", CodeKind::Item);
-    match (req_res, iface_res) {
+    let (provider_res, mut fallbacks) = resolve_derive_provider_with_observations(db, impl_trait);
+    let provider = match provider_res {
+        Ok(provider) => provider,
+        Err(error) => return (Err(hook_issue(&key, error)), fallbacks),
+    };
+    let (req_res, req_fallbacks) =
+        provider.eval_hook_with_observations(db, "requires", CodeKind::Where);
+    let (iface_res, iface_fallbacks) =
+        provider.eval_hook_with_observations(db, "interface", CodeKind::Item);
+    fallbacks = fallbacks
+        .union(db, req_fallbacks)
+        .union(db, iface_fallbacks);
+    let outcome = match (req_res, iface_res) {
         (Ok(req_eval), Ok(iface_eval)) => {
             let requires = (!req_eval.code.is_empty()).then_some(req_eval.code);
             let interface_items = (!iface_eval.code.is_empty()).then_some(iface_eval.code);
@@ -366,33 +457,52 @@ fn eval_derive_at<'db>(
             })
         }
         (Err(error), _) | (_, Err(error)) => Err(hook_issue(&key, error)),
-    }
+    };
+    (outcome, fallbacks)
 }
 
 /// Evaluates `Derive::derive` for a single derive request at `Stage::InterfaceInput`.
-#[salsa::tracked]
 pub fn eval_derive_body<'db>(
     db: &'db dyn HirAnalysisDb,
-    _ingot: Ingot<'db>,
+    ingot: Ingot<'db>,
+    slot: RequestSlot,
+) -> &'db RequestEvalOutcome<'db, crate::core::meta::EvaluatedHook> {
+    eval_derive_body_plan(db, ingot, slot)
+}
+
+#[salsa::tracked]
+fn eval_derive_body_plan<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
     slot: RequestSlot,
 ) -> RequestEvalOutcome<'db, crate::core::meta::EvaluatedHook> {
-    eval_derive_body_at(db, slot, Stage::InterfaceInput)
+    tracked_eval::eval_derive_body(db, ingot, slot).0.clone()
 }
 
 fn eval_derive_body_at<'db>(
     db: &'db dyn HirAnalysisDb,
     slot: RequestSlot,
     stage: Stage,
-) -> RequestEvalOutcome<'db, crate::core::meta::EvaluatedHook> {
+) -> (
+    RequestEvalOutcome<'db, crate::core::meta::EvaluatedHook>,
+    MethodFallbackEvidence<'db>,
+) {
     let Some((key, impl_trait)) = resolve_derive_slot(db, slot, stage) else {
-        return Err(stale_slot_diag(db, slot).into());
+        return (
+            Err(stale_slot_diag(db, slot).into()),
+            MethodFallbackEvidence::EMPTY,
+        );
     };
     crate::analysis::semantic::ctfe::maybe_trace_request(&key, "derive_body");
-    let provider =
-        resolve_derive_provider(db, impl_trait).map_err(|error| hook_issue(&key, error))?;
-    provider
-        .eval_hook(db, "derive", CodeKind::Item)
-        .map_err(|error| hook_issue(&key, error))
+    let (provider_res, mut fallbacks) = resolve_derive_provider_with_observations(db, impl_trait);
+    let provider = match provider_res {
+        Ok(provider) => provider,
+        Err(error) => return (Err(hook_issue(&key, error)), fallbacks),
+    };
+    let (eval_res, eval_fallbacks) =
+        provider.eval_hook_with_observations(db, "derive", CodeKind::Item);
+    fallbacks = fallbacks.union(db, eval_fallbacks);
+    (eval_res.map_err(|error| hook_issue(&key, error)), fallbacks)
 }
 
 fn interface_issue<'db>(
@@ -423,49 +533,118 @@ pub fn ingot_interface_ok<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) ->
 
 /// A type-qualified method path also observes the absence of a higher
 /// priority constant. Keep that observation through cached calls and constants.
-#[salsa::accumulator]
-#[derive(Clone, Debug)]
-struct MethodFallback {
-    stage: Stage,
-    site: (File, parser::TextRange),
-    name: String,
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct MethodFallback {
+    pub(crate) stage: Stage,
+    pub(crate) site: (File, parser::TextRange),
+    pub(crate) name: String,
 }
 
-#[salsa::tracked(returns(copy))]
-pub(crate) fn record_method_fallback<'db>(
+fn stage_sort_rank(stage: Stage) -> u8 {
+    match stage {
+        Stage::InterfaceInput => 0,
+        Stage::ClosedInterface => 1,
+        Stage::Prepared => 2,
+    }
+}
+
+fn sort_and_dedup_fallbacks(entries: &mut Vec<MethodFallback>) {
+    entries.sort_by(|a, b| {
+        (
+            stage_sort_rank(a.stage),
+            a.site.0,
+            a.site.1.start(),
+            a.site.1.end(),
+            a.name.as_str(),
+        )
+            .cmp(&(
+                stage_sort_rank(b.stage),
+                b.site.0,
+                b.site.1.start(),
+                b.site.1.end(),
+                b.name.as_str(),
+            ))
+    });
+    entries.dedup();
+}
+
+#[salsa::interned]
+#[derive(Debug)]
+struct MethodFallbackSet<'db> {
+    #[returns(ref)]
+    entries: Vec<MethodFallback>,
+}
+
+/// Copyable handle to the method-fallback observations collected during a query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct MethodFallbackEvidence<'db>(Option<MethodFallbackSet<'db>>);
+
+impl<'db> MethodFallbackEvidence<'db> {
+    pub(crate) const EMPTY: Self = Self(None);
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn as_slice(self, db: &'db dyn HirAnalysisDb) -> &'db [MethodFallback] {
+        self.0.map_or(&[], |set| set.entries(db).as_slice())
+    }
+
+    pub(crate) fn single(db: &'db dyn HirAnalysisDb, entry: MethodFallback) -> Self {
+        Self(Some(MethodFallbackSet::new(db, vec![entry])))
+    }
+
+    pub(crate) fn union(self, db: &'db dyn HirAnalysisDb, other: Self) -> Self {
+        match (self.0, other.0) {
+            (None, _) => other,
+            (_, None) => self,
+            (Some(a), Some(b)) if a == b => self,
+            (Some(a), Some(b)) => {
+                let mut merged = a.entries(db).clone();
+                merged.extend(b.entries(db).iter().cloned());
+                sort_and_dedup_fallbacks(&mut merged);
+                Self(Some(MethodFallbackSet::new(db, merged)))
+            }
+        }
+    }
+}
+
+pub(crate) fn method_fallback_entry<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expr: ExprId,
     name: IdentId<'db>,
-) {
+) -> Option<MethodFallback> {
     let stage = body.top_mod(db).stage(db);
     if stage == Stage::Prepared {
-        return;
+        return None;
     }
     let range = match body.source_map(db).expr_map.node_to_source(expr) {
         HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range(),
         HirOrigin::Expanded(ptr) => ptr.text_range(),
-        _ => return,
+        _ => return None,
     };
-    MethodFallback {
+    Some(MethodFallback {
         stage,
         site: (body.top_mod(db).file(db), range),
         name: name.data(db).to_string(),
-    }
-    .accumulate(db);
+    })
 }
 
 // Only the interface-input queries above return plans. The closed pass
 // observes how the same lookups resolve, discarding every generated item.
 #[salsa::tracked(returns(copy))]
-fn observe_closed_request<'db>(db: &'db dyn HirAnalysisDb, _ingot: Ingot<'db>, slot: RequestSlot) {
+fn observe_closed_request<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _ingot: Ingot<'db>,
+    slot: RequestSlot,
+) -> MethodFallbackEvidence<'db> {
     match slot.kind {
-        RequestKind::Module => {
-            let _ = eval_module_at(db, slot, Stage::ClosedInterface);
-        }
+        RequestKind::Module => eval_module_at(db, slot, Stage::ClosedInterface).1,
         RequestKind::Derive => {
-            let _ = eval_derive_at(db, slot, Stage::ClosedInterface);
-            let _ = eval_derive_body_at(db, slot, Stage::ClosedInterface);
+            let iface = eval_derive_at(db, slot, Stage::ClosedInterface).1;
+            let body = eval_derive_body_at(db, slot, Stage::ClosedInterface).1;
+            iface.union(db, body)
         }
     }
 }
@@ -478,17 +657,14 @@ fn changed_method_fallback<'db>(
     constants: &FxHashSet<String>,
 ) -> Option<FrozenGenerationDiag> {
     let observed = match slot.kind {
-        RequestKind::Module => eval_module_request::accumulated::<MethodFallback>(db, ingot, slot),
-        RequestKind::Derive => {
-            let mut reads = eval_derive_interface::accumulated::<MethodFallback>(db, ingot, slot);
-            reads.extend(eval_derive_body::accumulated::<MethodFallback>(
-                db, ingot, slot,
-            ));
-            reads
-        }
+        RequestKind::Module => tracked_eval::eval_module_request(db, ingot, slot).1,
+        RequestKind::Derive => tracked_eval::eval_derive_interface(db, ingot, slot)
+            .1
+            .union(db, tracked_eval::eval_derive_body(db, ingot, slot).1),
     };
     let mut sites = observed
-        .into_iter()
+        .as_slice(db)
+        .iter()
         .filter(|obs| {
             obs.stage == Stage::InterfaceInput
                 && constants.contains(&obs.name)
@@ -499,7 +675,7 @@ fn changed_method_fallback<'db>(
     if sites.is_empty() {
         return None;
     }
-    for obs in observe_closed_request::accumulated::<MethodFallback>(db, ingot, slot) {
+    for obs in observe_closed_request(db, ingot, slot).as_slice(db) {
         if obs.stage == Stage::ClosedInterface {
             sites.remove(&obs.site);
         }
@@ -726,6 +902,12 @@ pub(crate) fn module_contributors<'db>(
 }
 
 /// Compare the two expanded method headers after their shared scope exists.
+///
+/// Runs only at `Stage::Prepared` inside `ingot_generation_diagnostics` (after
+/// `InterfaceInput` / `ClosedInterface` method-fallback validation has passed
+/// and while generated bodies/defaults undergo ordinary HIR/MIR trust checks),
+/// so `same_const_body` discarding structural-comparison observations here is
+/// intentional.
 fn matches_derived_interface<'db>(
     db: &'db dyn HirAnalysisDb,
     func: crate::hir_def::Func<'db>,

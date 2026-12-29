@@ -486,6 +486,7 @@ impl<'db> ArgumentKinds<'_, 'db> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_argument_with_kind_unifier<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
@@ -494,11 +495,12 @@ fn check_argument_with_kind_unifier<'db>(
     kind_unifier: &mut ArgumentKinds<'_, 'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
     if let Some(cause) = arg.invalid_cause(db) {
         return Err(ArgumentFailure::Forwarded(cause));
     }
-    let arg = arg.check_argument_const(db, expected, evaluate)?;
+    let arg = arg.check_argument_const_with_observations(db, expected, evaluate, observations)?;
     // Only a formal declared directly as `shape` enables tuple-to-shape
     // conversion; inferring `K = shape` through another argument must not.
     let arg = tuple_as_shape(db, declared_kind, arg);
@@ -568,6 +570,25 @@ impl<'db> GenericParamTypeSet<'db> {
             provided,
             application,
             ArgumentKinds::Written(Default::default()),
+            None,
+        )
+    }
+
+    pub(crate) fn complete_args_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        implicit: &[TyId<'db>],
+        provided: &[TyId<'db>],
+        application: DefaultApplication<'_, 'db>,
+        observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) -> Result<Vec<TyId<'db>>, GenericArgError<'db>> {
+        self.complete_with_kinds(
+            db,
+            implicit,
+            provided,
+            application,
+            ArgumentKinds::Written(Default::default()),
+            Some(observations),
         )
     }
 
@@ -587,6 +608,7 @@ impl<'db> GenericParamTypeSet<'db> {
             provided,
             application,
             ArgumentKinds::Call(kinds),
+            None,
         );
         if result.is_err() {
             kinds.rollback_to(snapshot);
@@ -601,6 +623,7 @@ impl<'db> GenericParamTypeSet<'db> {
         provided: &[TyId<'db>],
         application: DefaultApplication<'_, 'db>,
         mut kind_unifier: ArgumentKinds<'_, 'db>,
+        observations: Option<&mut crate::analysis::semantic::access::trust::EvalObservations<'db>>,
     ) -> Result<Vec<TyId<'db>>, GenericArgError<'db>> {
         let offset = self.offset_to_explicit_params_position(db);
         let params = self.params(db);
@@ -660,6 +683,7 @@ impl<'db> GenericParamTypeSet<'db> {
             }
         }
         let mut args = implicit.to_vec();
+        let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
         let completion: Result<(), GenericArgError<'db>> = (|| {
             for (source_param_idx, &formal) in params.iter().skip(offset).enumerate() {
                 let index = SourceParamIndex(source_param_idx);
@@ -730,6 +754,7 @@ impl<'db> GenericParamTypeSet<'db> {
                     &mut kind_unifier,
                     expected,
                     evaluate,
+                    &mut obs,
                 )
                 .map_err(|failure| GenericArgError {
                     index: source_param_idx,
@@ -790,6 +815,12 @@ impl<'db> GenericParamTypeSet<'db> {
             }
             Ok(())
         })();
+        if let Some(lowering_cx) = application.lowering_cx() {
+            lowering_cx.record_observations(db, obs);
+        }
+        if let Some(out) = observations {
+            *out = out.union(db, obs);
+        }
         // The value of a default uses the ordered prefix. A separate operand
         // erased by the default can depend on a later argument through a
         // projection, so substitute those operands after values are collected.
@@ -1364,21 +1395,26 @@ pub(crate) fn complete_closed_family_defaults<'db>(
     let initial_len = args.len();
     let params = set.params(db);
     let mut completed_prefix = Vec::with_capacity(total_explicit);
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
 
     for (param_idx, &arg) in args.iter().enumerate() {
         let Some(&formal) = params.get(offset + param_idx) else {
+            lowering_cx.record_observations(db, obs);
             return;
         };
         let index = SourceParamIndex(param_idx);
         let Some(domain) = schema.explicit_default_dependencies(db, index) else {
+            lowering_cx.record_observations(db, obs);
             return;
         };
         let Ok(subst) = CompleteSubst::new(domain, db, completed_prefix.clone()) else {
+            lowering_cx.record_observations(db, obs);
             return;
         };
         let Ok(expected) =
             const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
         else {
+            lowering_cx.record_observations(db, obs);
             return;
         };
         let evaluate = !arg.preserves_const_arg_metadata(db);
@@ -1390,7 +1426,9 @@ pub(crate) fn complete_closed_family_defaults<'db>(
             &mut unifier,
             expected,
             evaluate,
+            &mut obs,
         ) else {
+            lowering_cx.record_observations(db, obs);
             return;
         };
         completed_prefix.push(checked);
@@ -1428,12 +1466,14 @@ pub(crate) fn complete_closed_family_defaults<'db>(
             &mut unifier,
             expected,
             false,
+            &mut obs,
         ) else {
             break;
         };
         completed_prefix.push(checked);
         args.push(checked);
     }
+    lowering_cx.record_observations(db, obs);
 
     if args.len() > initial_len {
         lowering_cx.record_formed_types(|terms| {

@@ -5,7 +5,7 @@ use super::{
     const_expr::ConstExpr,
     const_ty::{ConstCaptureEnv, ConstTyData, ConstTyId},
     fold::TyFoldable,
-    normalize::{normalize_from_assumptions, normalize_ty},
+    normalize::normalize_from_assumptions_with_observations,
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
     trait_lower::TraitArgError,
     ty_def::{
@@ -18,7 +18,7 @@ use crate::analysis::{
     semantic::{ConstRepr, SemConstId, SemConstValue, sem_const_ty},
     ty::{
         trait_resolution::{
-            constraint::ty_constraints,
+            constraint::{collect_constraints_with_observations, ty_constraints_with_observations},
             table_solver::{
                 TargetSolutionMatch, TargetSolutionStatus, has_solution, solve, solve_normalize,
             },
@@ -39,7 +39,7 @@ pub(crate) mod constraint;
 mod table_solver;
 pub(crate) use table_solver::header_ty_may_unify;
 
-pub(crate) use table_solver::answering_assumption;
+pub(crate) use table_solver::answering_assumption_with_observations;
 
 pub(crate) const TRAIT_SOLVER_ROOT_ANSWER_LIMIT: usize = 2;
 
@@ -157,13 +157,28 @@ impl<'db> CanonicalGoalQuery<'db> {
         goal: TraitInstId<'db>,
         assumptions: PredicateListId<'db>,
     ) -> Self {
-        Self::from_query(
-            db,
-            TraitSolverQuery {
-                goal,
-                assumptions: assumptions.extend_all_bounds(db),
-                require_impl: false,
-            },
+        Self::new_with_observations(db, goal, assumptions).0
+    }
+
+    pub(crate) fn new_with_observations(
+        db: &'db dyn HirAnalysisDb,
+        goal: TraitInstId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> (
+        Self,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (extended, obs) = assumptions.extend_all_bounds_with_observations(db);
+        (
+            Self::from_query(
+                db,
+                TraitSolverQuery {
+                    goal,
+                    assumptions: extended,
+                    require_impl: false,
+                },
+            ),
+            obs,
         )
     }
 
@@ -280,35 +295,60 @@ impl<'db> TraitSolveCx<'db> {
         db: &'db dyn HirAnalysisDb,
         inst: TraitInstId<'db>,
     ) -> DetailedSelection<ImplementorId<'db>> {
+        self.select_impl_detailed_with_observations(db, inst).0
+    }
+
+    pub(crate) fn select_impl_detailed_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        inst: TraitInstId<'db>,
+    ) -> (
+        DetailedSelection<ImplementorId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let scope = self.normalization_scope_for_trait_inst(db, inst);
-        let inst = normalize_trait_inst_preserving_validity(db, inst, scope, self.assumptions);
+        let (inst, norm_obs) = normalize_trait_inst_preserving_validity_with_observations(
+            db,
+            inst,
+            scope,
+            self.assumptions,
+        );
         // An assumption proves a bound; it is not a second implementation.
         // Keep inference goals on the ordinary proof query: an assumption may
         // select a different substitution from the implementations in scope.
-        let result = if inst.args(db).iter().any(|ty| ty.has_var(db))
+        let (result, obs) = if inst.args(db).iter().any(|ty| ty.has_var(db))
             || inst
                 .assoc_type_bindings(db)
                 .values()
                 .any(|ty| ty.has_var(db))
         {
-            is_goal_satisfiable(db, self, inst)
+            is_goal_satisfiable_with_evidence(db, self, inst)
         } else {
+            let (extended, ext_obs) = self.assumptions.extend_all_bounds_with_observations(db);
             let query = CanonicalGoalQuery::from_query(
                 db,
                 TraitSolverQuery {
                     goal: inst,
-                    assumptions: self.assumptions.extend_all_bounds(db),
+                    assumptions: extended,
                     require_impl: true,
                 },
             );
-            match is_goal_query_satisfiable(db, self, &query) {
+            let (first, first_obs) = is_goal_query_satisfiable_with_evidence(db, self, &query);
+            let first_obs = ext_obs.union(db, first_obs);
+            match first {
                 // A bound with no provable implementation can still be supplied
                 // by the caller. Incomplete searches cannot establish this.
-                GoalSatisfiability::UnSat(_) => is_goal_satisfiable(db, self, inst),
-                result => result,
+                GoalSatisfiability::UnSat(_) => {
+                    let (second, second_obs) = is_goal_satisfiable_with_evidence(db, self, inst);
+                    (second, first_obs.union(db, second_obs))
+                }
+                result => (result, first_obs),
             }
         };
-        selection_from_satisfiability(result)
+        (
+            selection_from_satisfiability(result),
+            norm_obs.union(db, obs),
+        )
     }
 
     pub(crate) fn search_ingots_for_trait_inst(
@@ -414,7 +454,19 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> TraitInstId<'db> {
-    let normalized = inst.normalize(db, scope, assumptions);
+    normalize_trait_inst_preserving_validity_with_observations(db, inst, scope, assumptions).0
+}
+
+pub(crate) fn normalize_trait_inst_preserving_validity_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    TraitInstId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (normalized, obs) = inst.normalize_with_observations(db, scope, assumptions);
     let original_has_invalid = inst.args(db).iter().copied().any(|ty| ty.has_invalid(db))
         || inst
             .assoc_type_bindings(db)
@@ -431,32 +483,51 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
             .values()
             .copied()
             .any(|ty| ty.has_invalid(db));
-    if !original_has_invalid
+    let result = if !original_has_invalid
         && normalized_has_invalid
         && !collect_flags(db, normalized).contains(TyFlags::HAS_PENDING)
     {
         inst
     } else {
         normalized
-    }
+    };
+    (result, obs)
+}
+
+fn is_query_satisfiable<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin_view: crate::hir_def::IngotView<'db>,
+    query: Canonical<TraitSolverQuery<'db>>,
+) -> &'db GoalSatisfiability<'db> {
+    &is_query_satisfiable_with_evidence(db, origin_view, query).0
 }
 
 #[salsa::tracked(
     cycle_initial = is_query_satisfiable_cycle_initial,
     cycle_fn = is_query_satisfiable_cycle_fn
 )]
-fn is_query_satisfiable<'db>(
+fn is_query_satisfiable_with_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
+) -> (
+    GoalSatisfiability<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if query.flags(db).contains(TyFlags::HAS_PENDING) {
-        return GoalSatisfiability::PendingDependency(
-            super::visitor::pending_reason(db, query.value().goal).unwrap_or(PendingReason::Input),
+        return (
+            GoalSatisfiability::PendingDependency(
+                super::visitor::pending_reason(db, query.value().goal)
+                    .unwrap_or(PendingReason::Input),
+            ),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
         );
     }
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
-        return GoalSatisfiability::ContainsInvalid;
+        return (
+            GoalSatisfiability::ContainsInvalid,
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     };
 
     solve(db, origin_view, query)
@@ -467,35 +538,52 @@ fn is_query_satisfiable_cycle_initial<'db>(
     _: salsa::Id,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
+) -> (
+    GoalSatisfiability<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     // A cycle can arise while collecting an impl whose constraints contain an associated-type
     // projection: resolving the projection needs the trait environment that is currently being
     // assembled for the outer goal. Treat the incomplete pass as ambiguous so callers keep the
     // candidate alive; the next fixpoint iteration can decide it once impl collection converges.
-    GoalSatisfiability::NeedsConfirmation {
-        solutions: IndexSet::default(),
-        completion: TraitSolveCompletion::Cycle,
-    }
+    (
+        GoalSatisfiability::NeedsConfirmation {
+            solutions: IndexSet::default(),
+            completion: TraitSolveCompletion::Cycle,
+        },
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
 fn is_query_satisfiable_cycle_fn<'db>(
-    _db: &'db dyn HirAnalysisDb,
+    db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &GoalSatisfiability<'db>,
-    value: GoalSatisfiability<'db>,
+    last: &(
+        GoalSatisfiability<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        GoalSatisfiability<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
-) -> GoalSatisfiability<'db> {
-    if matches!(last, GoalSatisfiability::PendingDependency(_))
-        || (!matches!(value, GoalSatisfiability::PendingDependency(_))
+) -> (
+    GoalSatisfiability<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let observations = last.1.union(db, value.1);
+    if matches!(last.0, GoalSatisfiability::PendingDependency(_))
+        || (!matches!(value.0, GoalSatisfiability::PendingDependency(_))
             && cycle.iteration() >= 8
             && matches!(
-                last,
+                last.0,
                 GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
             ))
     {
-        last.clone()
+        (last.0.clone(), observations)
     } else {
+        value.1 = observations;
         value
     }
 }
@@ -509,24 +597,33 @@ fn normalize_projection_step_query<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_view: crate::hir_def::IngotView<'db>,
     query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<'db, ProjectionStep<'db>> {
+) -> (
+    Solution<'db, ProjectionStep<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if let Some(reason) = super::visitor::pending_reason(db, query.value().trait_ref) {
-        return Solution {
-            refinements: None,
-            value: ProjectionStep::Resolved {
-                ty: TyId::invalid(
-                    db,
-                    super::ty_def::InvalidCause::PendingDependency(reason, None),
-                ),
-                origin: None,
+        return (
+            Solution {
+                refinements: None,
+                value: ProjectionStep::Resolved {
+                    ty: TyId::invalid(
+                        db,
+                        super::ty_def::InvalidCause::PendingDependency(reason, None),
+                    ),
+                    origin: None,
+                },
             },
-        };
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     }
     if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
-        return Solution {
-            refinements: None,
-            value: ProjectionStep::Unresolved,
-        };
+        return (
+            Solution {
+                refinements: None,
+                value: ProjectionStep::Unresolved,
+            },
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     }
 
     solve_normalize(db, origin_view, query)
@@ -537,48 +634,77 @@ fn normalize_projection_step_cycle_initial<'db>(
     _: salsa::Id,
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<'db, ProjectionStep<'db>> {
-    Solution {
-        refinements: None,
-        value: ProjectionStep::Unresolved,
-    }
+) -> (
+    Solution<'db, ProjectionStep<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        Solution {
+            refinements: None,
+            value: ProjectionStep::Unresolved,
+        },
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
 fn normalize_projection_step_cycle_fn<'db>(
     db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &Solution<'db, ProjectionStep<'db>>,
-    value: Solution<'db, ProjectionStep<'db>>,
+    last: &(
+        Solution<'db, ProjectionStep<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        Solution<'db, ProjectionStep<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<NormalizeQuery<'db>>,
-) -> Solution<'db, ProjectionStep<'db>> {
-    if matches!(last.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
-        return *last;
+) -> (
+    Solution<'db, ProjectionStep<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let obs = last.1.union(db, value.1);
+    if matches!(last.0.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+        return (last.0, obs);
     }
-    if matches!(value.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+    if matches!(value.0.value, ProjectionStep::Resolved { ty, .. } if ty.has_pending(db)) {
+        value.1 = obs;
         return value;
     }
-    if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
-        Solution {
-            refinements: None,
-            value: ProjectionStep::Unresolved,
-        }
+    if cycle.iteration() >= 8 && matches!(last.0.value, ProjectionStep::Unresolved) {
+        (
+            Solution {
+                refinements: None,
+                value: ProjectionStep::Unresolved,
+            },
+            obs,
+        )
     } else {
+        value.1 = obs;
         value
     }
 }
 
-pub(crate) fn normalize_projection_step<'db>(
+pub(crate) fn normalize_projection_step_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     assoc: &AssocTy<'db>,
     scope: ScopeId<'db>,
     resolve_impls: bool,
-) -> ProjectionStep<'db> {
-    let assumptions = if resolve_impls {
-        solve_cx.assumptions().extend_all_bounds(db)
+) -> (
+    ProjectionStep<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (assumptions, ext_obs) = if resolve_impls {
+        solve_cx
+            .assumptions()
+            .extend_all_bounds_with_observations(db)
     } else {
-        solve_cx.assumptions()
+        (
+            solve_cx.assumptions(),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        )
     };
     let query = NormalizeQuery {
         trait_ref: assoc.trait_,
@@ -589,10 +715,13 @@ pub(crate) fn normalize_projection_step<'db>(
         resolve_impls,
     };
     let canonicalized = Canonicalized::new(db, query);
-    let sol =
+    let (sol, obs) =
         normalize_projection_step_query(db, solve_cx.origin_view(), canonicalized.canonical());
     let mut table = UnificationTable::new(db);
-    canonicalized.preview_solution(&mut table, sol)
+    (
+        canonicalized.preview_solution(&mut table, sol),
+        ext_obs.union(db, obs),
+    )
 }
 
 #[salsa::tracked(
@@ -606,12 +735,21 @@ fn query_has_solution<'db>(
     query: Canonical<TraitSolverQuery<'db>>,
     target: Canonical<TraitInstId<'db>>,
     relation: TargetSolutionMatch<'db>,
-) -> TargetSolutionStatus {
+) -> (
+    TargetSolutionStatus,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     if query.flags(db).contains(TyFlags::HAS_PENDING) {
-        return TargetSolutionStatus::Incomplete;
+        return (
+            TargetSolutionStatus::Incomplete,
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     }
     if query.flags(db).contains(TyFlags::HAS_INVALID) {
-        return TargetSolutionStatus::NotFound;
+        return (
+            TargetSolutionStatus::NotFound,
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     }
     has_solution(db, origin_view, query, target, relation)
 }
@@ -623,47 +761,75 @@ fn query_has_solution_cycle_initial<'db>(
     _query: Canonical<TraitSolverQuery<'db>>,
     _target: Canonical<TraitInstId<'db>>,
     _relation: TargetSolutionMatch<'db>,
-) -> TargetSolutionStatus {
-    TargetSolutionStatus::Incomplete
+) -> (
+    TargetSolutionStatus,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        TargetSolutionStatus::Incomplete,
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn query_has_solution_cycle_fn<'db>(
-    _db: &'db dyn HirAnalysisDb,
+    db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &TargetSolutionStatus,
-    value: TargetSolutionStatus,
+    last: &(
+        TargetSolutionStatus,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    value: (
+        TargetSolutionStatus,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
     _origin_view: crate::hir_def::IngotView<'db>,
     _query: Canonical<TraitSolverQuery<'db>>,
     _target: Canonical<TraitInstId<'db>>,
     _relation: TargetSolutionMatch<'db>,
-) -> TargetSolutionStatus {
-    if cycle.iteration() >= 8 && *last != value {
+) -> (
+    TargetSolutionStatus,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let obs = last.1.union(db, value.1);
+    let status = if cycle.iteration() >= 8 && last.0 != value.0 {
         TargetSolutionStatus::Incomplete
     } else {
-        value
-    }
+        value.0
+    };
+    (status, obs)
 }
 
+#[cfg(test)]
 pub(crate) fn goal_query_has_solution<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
     target: Canonical<TraitInstId<'db>>,
 ) -> bool {
-    matches!(
-        query_has_solution(
-            db,
-            solve_cx.origin_view(),
-            query.canonical(),
-            target,
-            TargetSolutionMatch::Equal,
-        ),
-        TargetSolutionStatus::Found
-    )
+    goal_query_has_solution_with_observations(db, solve_cx, query, target).0
 }
 
-pub(crate) fn goal_query_has_no_distinct_solution<'db>(
+pub(crate) fn goal_query_has_solution_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    query: &CanonicalGoalQuery<'db>,
+    target: Canonical<TraitInstId<'db>>,
+) -> (
+    bool,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (status, obs) = query_has_solution(
+        db,
+        solve_cx.origin_view(),
+        query.canonical(),
+        target,
+        TargetSolutionMatch::Equal,
+    );
+    (matches!(status, TargetSolutionStatus::Found), obs)
+}
+
+pub(crate) fn goal_query_has_no_distinct_solution_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
@@ -671,17 +837,18 @@ pub(crate) fn goal_query_has_no_distinct_solution<'db>(
         Canonical<TraitInstId<'db>>,
         Option<super::canonical::KindRefinements<'db>>,
     ),
-) -> bool {
-    matches!(
-        query_has_solution(
-            db,
-            solve_cx.origin_view(),
-            query.canonical(),
-            target.0,
-            TargetSolutionMatch::NotEqual(target.1),
-        ),
-        TargetSolutionStatus::NotFound
-    )
+) -> (
+    bool,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (status, obs) = query_has_solution(
+        db,
+        solve_cx.origin_view(),
+        query.canonical(),
+        target.0,
+        TargetSolutionMatch::NotEqual(target.1),
+    );
+    (matches!(status, TargetSolutionStatus::NotFound), obs)
 }
 
 pub fn is_goal_query_satisfiable<'db>(
@@ -692,6 +859,19 @@ pub fn is_goal_query_satisfiable<'db>(
     is_query_satisfiable(db, solve_cx.origin_view(), query.canonical()).clone()
 }
 
+pub(crate) fn is_goal_query_satisfiable_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    query: &CanonicalGoalQuery<'db>,
+) -> (
+    GoalSatisfiability<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (res, obs) =
+        is_query_satisfiable_with_evidence(db, solve_cx.origin_view(), query.canonical());
+    (res.clone(), *obs)
+}
+
 pub fn is_goal_satisfiable<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
@@ -699,6 +879,20 @@ pub fn is_goal_satisfiable<'db>(
 ) -> GoalSatisfiability<'db> {
     let query = CanonicalGoalQuery::new(db, goal, solve_cx.assumptions());
     is_goal_query_satisfiable(db, solve_cx, &query)
+}
+
+pub(crate) fn is_goal_satisfiable_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+) -> (
+    GoalSatisfiability<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (query, query_obs) =
+        CanonicalGoalQuery::new_with_observations(db, goal, solve_cx.assumptions());
+    let (res, obs) = is_goal_query_satisfiable_with_evidence(db, solve_cx, &query);
+    (res, query_obs.union(db, obs))
 }
 
 /// Whether `goal` holds. Answers to a goal without inference variables are
@@ -739,21 +933,34 @@ impl<'db> GoalSatisfiability<'db> {
 /// through [`check_ty_wf_structural`], never through this function: the
 /// completed default of a trait may write its own family at a larger subject,
 /// and checking it as written would not end.
-#[salsa::tracked(
-    returns(copy),
-    cycle_initial = check_ty_wf_cycle_initial,
-    cycle_fn = check_ty_wf_cycle_fn
-)]
 pub(crate) fn check_ty_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
-    let wf = check_ty_wf_structural(db, solve_cx, ty);
+    check_ty_wf_with_observations(db, solve_cx, ty).0
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = check_ty_wf_cycle_initial,
+    cycle_fn = check_ty_wf_cycle_fn
+)]
+pub(crate) fn check_ty_wf_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: TyId<'db>,
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (wf, mut obs) = check_ty_wf_structural(db, solve_cx, ty);
     if !wf.is_wf() || !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
-        return wf;
+        return (wf, obs);
     }
-    written_goal_wf(db, solve_cx, std::iter::once(ty))
+    let (goal_wf, goal_obs) = written_goal_wf(db, solve_cx, std::iter::once(ty));
+    obs = obs.union(db, goal_obs);
+    (goal_wf, obs)
 }
 
 /// Checks the types that a use formed, including the part the result erased.
@@ -767,10 +974,28 @@ pub(crate) fn check_written_type_wf<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> WellFormedness<'db> {
+    check_written_type_wf_with_observations(db, solve_cx, ty, formed_types, scope, assumptions).0
+}
+
+fn check_written_type_wf_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: Option<TyId<'db>>,
+    formed_types: &[TyId<'db>],
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let types = ty.into_iter().chain(formed_types.iter().copied());
-    match check_type_structures(db, solve_cx, scope, assumptions, types) {
-        Ok(terms) => written_goal_wf(db, solve_cx, terms.into_iter()),
-        Err(wf) => wf,
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    match check_type_structures(db, solve_cx, scope, assumptions, types, &mut obs) {
+        Ok(terms) => {
+            let (wf, goal_obs) = written_goal_wf(db, solve_cx, terms.into_iter());
+            (wf, obs.union(db, goal_obs))
+        }
+        Err(wf) => (wf, obs),
     }
 }
 
@@ -780,20 +1005,30 @@ fn check_type_structures<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     types: impl Iterator<Item = TyId<'db>>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Result<IndexSet<TyId<'db>>, WellFormedness<'db>> {
     let mut terms = IndexSet::new();
     for ty in types {
         if !terms.insert(ty) {
             continue;
         }
-        let wf = check_ty_wf_structural(db, solve_cx, ty);
+        let (wf, obs) = check_ty_wf_structural(db, solve_cx, ty);
+        *observations = observations.union(db, obs);
         if !wf.is_wf() {
             return Err(wf);
         }
         if ty.has_projection(db) {
-            let normalized = normalize_ty(db, ty, scope, assumptions);
+            let (normalized, norm_obs) =
+                crate::analysis::ty::normalize::normalize_ty_with_observations(
+                    db,
+                    ty,
+                    scope,
+                    assumptions,
+                );
+            *observations = observations.union(db, norm_obs);
             if terms.insert(normalized) {
-                let wf = check_ty_wf_structural(db, solve_cx, normalized);
+                let (wf, obs) = check_ty_wf_structural(db, solve_cx, normalized);
+                *observations = observations.union(db, obs);
                 if !wf.is_wf() {
                     return Err(wf);
                 }
@@ -812,7 +1047,10 @@ fn written_goal_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     roots: impl Iterator<Item = TyId<'db>>,
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     struct Applications<'db> {
         db: &'db dyn HirAnalysisDb,
         seen: FxHashSet<TyId<'db>>,
@@ -845,31 +1083,36 @@ fn written_goal_wf<'db>(
     for ty in roots {
         applications.visit_ty(ty);
     }
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     for (applied, explicit_args) in applications.found {
         match family_goal(db, applied) {
             Some(Ok(goal)) => {
-                let wf = trait_inst_wf(
+                let (wf, goal_obs) = trait_inst_wf(
                     db,
                     solve_cx,
                     *goal,
                     TraitInstWfMode::AllStructural { explicit_args },
                 );
+                obs = obs.union(db, goal_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
             }
             // An argument that failed to lower reports its own error.
             Some(Err(TraitArgError::Ignored)) | None => {}
             Some(Err(error)) => {
-                return WellFormedness::UnformableGoal(FamilyGoalError::new(
-                    db,
-                    applied,
-                    error.clone(),
-                ));
+                return (
+                    WellFormedness::UnformableGoal(FamilyGoalError::new(
+                        db,
+                        applied,
+                        error.clone(),
+                    )),
+                    obs,
+                );
             }
         }
     }
-    WellFormedness::WellFormed
+    (WellFormedness::WellFormed, obs)
 }
 
 /// The structural tier of [`check_ty_wf`]: the children of each application
@@ -885,39 +1128,49 @@ fn check_ty_wf_structural<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     // Check the arguments and the structural content of the application base
     // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        let wf = check_ty_wf_structural(db, solve_cx, arg);
+        let (wf, arg_obs) = check_ty_wf_structural(db, solve_cx, arg);
+        obs = obs.union(db, arg_obs);
         if !wf.is_wf() {
-            return wf;
+            return (wf, obs);
         }
     }
     match base.data(db) {
         TyData::AssocTy(assoc) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, assoc.trait_.as_predicate(db));
+            let (wf, use_obs) =
+                check_projected_trait_use_wf(db, solve_cx, assoc.trait_.as_predicate(db));
+            obs = obs.union(db, use_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
         TyData::QualifiedTy(inst) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, *inst);
+            let (wf, use_obs) = check_projected_trait_use_wf(db, solve_cx, *inst);
+            obs = obs.union(db, use_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
         TyData::TyBase(TyBase::TraitFamily(family)) => {
-            let wf = family_wf(db, solve_cx, *family, args);
+            let (wf, fam_obs) = family_wf(db, solve_cx, *family, args);
+            obs = obs.union(db, fam_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
         TyData::ConstTy(const_ty) => {
-            let wf = check_const_ty_wf(db, solve_cx, *const_ty);
+            let (wf, c_obs) = check_const_ty_wf(db, solve_cx, *const_ty);
+            obs = obs.union(db, c_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
         TyData::TyApp(..)
@@ -930,17 +1183,27 @@ fn check_ty_wf_structural<'db>(
     }
 
     if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_) | TyData::TypeEval(_)) {
-        let normalized = normalize_ty(
+        let (extended, ext_obs) = solve_cx
+            .assumptions()
+            .extend_all_bounds_with_observations(db);
+        obs = obs.union(db, ext_obs);
+        let (normalized, norm_obs) = crate::analysis::ty::normalize::normalize_ty_with_observations(
             db,
             ty,
             solve_cx.origin_scope(db),
-            solve_cx.assumptions().extend_all_bounds(db),
+            extended,
         );
-        return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
+        obs = obs.union(db, norm_obs);
+        let (constraints, c_obs) = ty_constraints_with_observations(db, normalized);
+        obs = obs.union(db, c_obs);
+        let (wf, goal_obs) = check_goals_wf_with_observations(db, solve_cx, constraints.list(db));
+        return (wf, obs.union(db, goal_obs));
     }
 
-    let constraints = ty_constraints(db, ty).list(db);
-    if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
+    let (ty_preds, c_obs) = ty_constraints_with_observations(db, ty);
+    obs = obs.union(db, c_obs);
+    let constraints = ty_preds.list(db);
+    let (wf, goal_obs) = if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
         // `ty_constraints` fills missing parameters of a partial application
         // with inference variables; skip goals mentioning an inference var
         // and check the concrete goals for the supplied arguments.
@@ -949,10 +1212,11 @@ fn check_ty_wf_structural<'db>(
             .copied()
             .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
             .collect();
-        check_goals_wf(db, solve_cx, &goals)
+        check_goals_wf_with_observations(db, solve_cx, &goals)
     } else {
-        check_goals_wf(db, solve_cx, constraints)
-    }
+        check_goals_wf_with_observations(db, solve_cx, constraints)
+    };
+    (wf, obs.union(db, goal_obs))
 }
 
 /// A well-formedness check that re-enters itself (for example through an
@@ -963,34 +1227,61 @@ fn check_ty_wf_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _ty: TyId<'db>,
-) -> WellFormedness<'db> {
-    WellFormedness::WellFormed
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        WellFormedness::WellFormed,
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
 /// Keeps an oscillating ill-formed cycle from toggling back to `WellFormed`
 /// past the bounded fixpoint window, while leaving normal multi-round
 /// convergence (such as impl-env assembly) unconstrained on early iterations.
 fn wf_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &WellFormedness<'db>,
-    value: WellFormedness<'db>,
-) -> WellFormedness<'db> {
-    if cycle.iteration() >= 8 && !last.is_wf() {
-        *last
+    last: &(
+        WellFormedness<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    value: (
+        WellFormedness<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let obs = last.1.union(db, value.1);
+    let wf = if cycle.iteration() >= 8 && !last.0.is_wf() {
+        last.0
     } else {
-        value
-    }
+        value.0
+    };
+    (wf, obs)
 }
 
 fn check_ty_wf_cycle_fn<'db>(
-    _db: &'db dyn HirAnalysisDb,
+    db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &WellFormedness<'db>,
-    value: WellFormedness<'db>,
+    last: &(
+        WellFormedness<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    value: (
+        WellFormedness<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
     _solve_cx: TraitSolveCx<'db>,
     _ty: TyId<'db>,
-) -> WellFormedness<'db> {
-    wf_cycle_fn(cycle, last, value)
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    wf_cycle_fn(db, cycle, last, value)
 }
 
 /// Whether `goals`, the bounds that a use of a declaration instantiates, hold
@@ -1001,17 +1292,30 @@ pub(crate) fn check_goals_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     goals: &[TraitInstId<'db>],
 ) -> WellFormedness<'db> {
+    check_goals_wf_with_observations(db, solve_cx, goals).0
+}
+
+pub(crate) fn check_goals_wf_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goals: &[TraitInstId<'db>],
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let scope = solve_cx.origin_scope(db);
-    goals
-        .iter()
-        .find_map(|&goal| {
-            unsatisfied_goal(
-                db,
-                solve_cx,
-                goal.normalize(db, scope, solve_cx.assumptions()),
-            )
-        })
-        .unwrap_or(WellFormedness::WellFormed)
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    for &goal in goals {
+        let (norm_goal, norm_obs) =
+            goal.normalize_with_observations(db, scope, solve_cx.assumptions());
+        obs = obs.union(db, norm_obs);
+        let (unsat, goal_obs) = unsatisfied_goal(db, solve_cx, norm_goal);
+        obs = obs.union(db, goal_obs);
+        if let Some(wf) = unsat {
+            return (wf, obs);
+        }
+    }
+    (WellFormedness::WellFormed, obs)
 }
 
 /// Not inlined: `check_ty_wf_structural` recurses once for every level of a
@@ -1022,28 +1326,48 @@ fn check_const_ty_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     const_ty: super::const_ty::ConstTyId<'db>,
-) -> WellFormedness<'db> {
-    let wf = check_ty_wf_structural(db, solve_cx, const_ty.ty(db));
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let (wf, mut obs) = check_ty_wf_structural(db, solve_cx, const_ty.ty(db));
     if !wf.is_wf() {
-        return wf;
+        return (wf, obs);
     }
 
     match const_ty.data(db) {
         ConstTyData::Computation { description, .. } => {
-            let evaluated = const_ty.evaluate(db, Some(description.ty()));
+            let (evaluated, _, eval_obs) =
+                super::const_ty::evaluate_const_ty_in_context_with_observations(
+                    db,
+                    const_ty,
+                    Some(description.ty()),
+                    None,
+                );
+            obs = obs.union(db, eval_obs);
             if evaluated != const_ty {
-                return check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, evaluated));
+                let (wf, sub_obs) =
+                    check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, evaluated));
+                return (wf, obs.union(db, sub_obs));
             }
             if let ConstRepr::Term(term) = description.repr() {
-                return check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term));
+                let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term));
+                return (wf, obs.union(db, sub_obs));
             }
         }
-        ConstTyData::Value(value) => return check_sem_const_wf(db, solve_cx, value.value()),
-        ConstTyData::Description(value) => return check_sem_const_wf(db, solve_cx, *value),
+        ConstTyData::Value(value) => {
+            let (wf, sub_obs) = check_sem_const_wf(db, solve_cx, value.value());
+            return (wf, obs.union(db, sub_obs));
+        }
+        ConstTyData::Description(value) => {
+            let (wf, sub_obs) = check_sem_const_wf(db, solve_cx, *value);
+            return (wf, obs.union(db, sub_obs));
+        }
         ConstTyData::Abstract(expr, _) => {
-            let wf = check_const_expr_wf(db, solve_cx, *expr);
+            let (wf, sub_obs) = check_const_expr_wf(db, solve_cx, *expr);
+            obs = obs.union(db, sub_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
         ConstTyData::TyVar(..)
@@ -1052,47 +1376,55 @@ fn check_const_ty_wf<'db>(
         | ConstTyData::UnEvaluated { .. } => {}
     }
 
-    WellFormedness::WellFormed
+    (WellFormedness::WellFormed, obs)
 }
 
 fn check_sem_const_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     value: SemConstId<'db>,
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     match value.value(db) {
         SemConstValue::Description(term) => {
             check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term))
         }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => {
             for child in elems.iter().copied() {
-                let wf = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
+                let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
-                let wf = check_sem_const_wf(db, solve_cx, child);
+                let (wf, sub_obs) = check_sem_const_wf(db, solve_cx, child);
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
             }
-            WellFormedness::WellFormed
+            (WellFormedness::WellFormed, obs)
         }
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => {
             for child in fields.iter().copied() {
-                let wf = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
+                let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
-                let wf = check_sem_const_wf(db, solve_cx, child);
+                let (wf, sub_obs) = check_sem_const_wf(db, solve_cx, child);
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
             }
-            WellFormedness::WellFormed
+            (WellFormedness::WellFormed, obs)
         }
         SemConstValue::Type(ty) => check_ty_wf_structural(db, solve_cx, ty.represented),
         SemConstValue::Meta { ty, .. } => check_ty_wf_structural(db, solve_cx, *ty),
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => WellFormedness::WellFormed,
+        SemConstValue::Unit | SemConstValue::Scalar { .. } => (WellFormedness::WellFormed, obs),
     }
 }
 
@@ -1100,7 +1432,10 @@ fn check_const_expr_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     expr: super::const_expr::ConstExprId<'db>,
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     struct TyCollector<'db> {
         db: &'db dyn HirAnalysisDb,
         tys: Vec<TyId<'db>>,
@@ -1116,6 +1451,7 @@ fn check_const_expr_wf<'db>(
         }
     }
 
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     match expr.data(db) {
         ConstExpr::Invocation(invocation) => {
             let mut collector = TyCollector {
@@ -1125,9 +1461,10 @@ fn check_const_expr_wf<'db>(
             invocation.key.visit_with(&mut collector);
             invocation.args.visit_with(&mut collector);
             for ty in collector.tys {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
+                let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, ty);
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
             }
         }
@@ -1142,9 +1479,10 @@ fn check_const_expr_wf<'db>(
             index: rhs,
         } => {
             for ty in [*lhs, *rhs] {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
+                let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, ty);
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
             }
         }
@@ -1154,78 +1492,99 @@ fn check_const_expr_wf<'db>(
             otherwise,
         } => {
             for ty in [*cond, *then, *otherwise] {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
+                let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, ty);
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
             }
         }
         ConstExpr::UnOp { expr, .. } | ConstExpr::Field { value: expr, .. } => {
-            let wf = check_ty_wf_structural(db, solve_cx, *expr);
+            let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, *expr);
+            obs = obs.union(db, sub_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
         ConstExpr::Cast { expr, to } => {
             for ty in [*expr, *to] {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
+                let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, ty);
+                obs = obs.union(db, sub_obs);
                 if !wf.is_wf() {
-                    return wf;
+                    return (wf, obs);
                 }
             }
         }
         ConstExpr::TraitConst(assoc) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, assoc.inst());
+            let (wf, sub_obs) = check_projected_trait_use_wf(db, solve_cx, assoc.inst());
+            obs = obs.union(db, sub_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
         ConstExpr::InherentConst(use_) => {
-            let wf = check_ty_wf_structural(db, solve_cx, use_.receiver_ty());
+            let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, use_.receiver_ty());
+            obs = obs.union(db, sub_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
     }
 
-    WellFormedness::WellFormed
+    (WellFormedness::WellFormed, obs)
 }
 
 fn check_projected_trait_use_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     for &arg in inst.args(db) {
-        let wf = check_ty_wf_structural(db, solve_cx, arg);
+        let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, arg);
+        obs = obs.union(db, sub_obs);
         if !wf.is_wf() {
-            return wf;
+            return (wf, obs);
         }
     }
     for &ty in inst.assoc_type_bindings(db).values() {
-        let wf = check_ty_wf_structural(db, solve_cx, ty);
+        let (wf, sub_obs) = check_ty_wf_structural(db, solve_cx, ty);
+        obs = obs.union(db, sub_obs);
         if !wf.is_wf() {
-            return wf;
+            return (wf, obs);
         }
     }
 
-    unsatisfied_goal(db, solve_cx, inst).unwrap_or(WellFormedness::WellFormed)
+    let (unsat, goal_obs) = unsatisfied_goal(db, solve_cx, inst);
+    (
+        unsat.unwrap_or(WellFormedness::WellFormed),
+        obs.union(db, goal_obs),
+    )
 }
 
 fn unsatisfied_goal<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
-) -> Option<WellFormedness<'db>> {
+) -> (
+    Option<WellFormedness<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let assumptions = solve_cx.assumptions();
     let mut table = UnificationTable::new(db);
     let query = CanonicalGoalQuery::new(db, goal, assumptions);
-    if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query) {
+    let (sat, mut obs) = is_goal_query_satisfiable_with_evidence(db, solve_cx, &query);
+    let res = if let GoalSatisfiability::UnSat(subgoal) = sat {
         let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
+        obs = obs.union(db, table.take_observations());
         Some(WellFormedness::IllFormed { goal, subgoal })
     } else {
         None
-    }
+    };
+    (res, obs)
 }
 
 /// The failure that prevented an applied trait family from forming its goal.
@@ -1355,7 +1714,7 @@ pub(crate) fn check_trait_inst_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
-    trait_inst_wf(db, solve_cx, trait_inst, TraitInstWfMode::All)
+    trait_inst_wf(db, solve_cx, trait_inst, TraitInstWfMode::All).0
 }
 
 /// What a written bound's trait requires of its arguments. An explicitly
@@ -1375,6 +1734,7 @@ pub(crate) fn check_trait_requirements<'db>(
         trait_inst,
         TraitInstWfMode::Requirements { explicit_args },
     )
+    .0
 }
 
 /// [`check_trait_requirements`] for a bound whose `Self` stands for a type not
@@ -1393,6 +1753,7 @@ pub(crate) fn check_trait_requirements_without_self<'db>(
         trait_inst,
         TraitInstWfMode::RequirementsWithoutSelf { explicit_args },
     )
+    .0
 }
 
 /// A trait-instance well-formedness check that re-enters itself is
@@ -1404,20 +1765,35 @@ fn trait_inst_wf_cycle_initial<'db>(
     _solve_cx: TraitSolveCx<'db>,
     _trait_inst: TraitInstId<'db>,
     _mode: TraitInstWfMode,
-) -> WellFormedness<'db> {
-    WellFormedness::WellFormed
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        WellFormedness::WellFormed,
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
 fn trait_inst_wf_cycle_fn<'db>(
-    _db: &'db dyn HirAnalysisDb,
+    db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
-    last: &WellFormedness<'db>,
-    value: WellFormedness<'db>,
+    last: &(
+        WellFormedness<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    value: (
+        WellFormedness<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
     _solve_cx: TraitSolveCx<'db>,
     _trait_inst: TraitInstId<'db>,
     _mode: TraitInstWfMode,
-) -> WellFormedness<'db> {
-    wf_cycle_fn(cycle, last, value)
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    wf_cycle_fn(db, cycle, last, value)
 }
 
 #[salsa::tracked(
@@ -1430,7 +1806,11 @@ fn trait_inst_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
     mode: TraitInstWfMode,
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     let self_ty = trait_inst.self_ty(db);
     let check_arg = |idx: usize, ty: TyId<'db>| match mode {
         TraitInstWfMode::All | TraitInstWfMode::AllStructural { .. } => true,
@@ -1453,9 +1833,16 @@ fn trait_inst_wf<'db>(
             return check_ty_wf_structural(db, solve_cx, ty);
         }
         if !ty.has_projection(db) {
-            return check_ty_wf(db, solve_cx, ty);
+            return check_ty_wf_with_observations(db, solve_cx, ty);
         }
-        check_written_type_wf(db, solve_cx, Some(ty), &[], scope, solve_cx.assumptions())
+        check_written_type_wf_with_observations(
+            db,
+            solve_cx,
+            Some(ty),
+            &[],
+            scope,
+            solve_cx.assumptions(),
+        )
     };
     for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
         if check_arg(idx, ty) {
@@ -1470,18 +1857,28 @@ fn trait_inst_wf<'db>(
             } else {
                 Vec::new()
             };
-            let wf = if mode.structural()
+            let (wf, arg_obs) = if mode.structural()
                 && defaulted
                 && (ty.has_projection(db) || !formed_types.is_empty())
             {
+                let mut struct_obs =
+                    crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
                 let types = std::iter::once(ty).chain(formed_types);
-                check_type_structures(db, solve_cx, scope, solve_cx.assumptions(), types)
-                    .err()
-                    .unwrap_or(WellFormedness::WellFormed)
+                let wf = check_type_structures(
+                    db,
+                    solve_cx,
+                    scope,
+                    solve_cx.assumptions(),
+                    types,
+                    &mut struct_obs,
+                )
+                .err()
+                .unwrap_or(WellFormedness::WellFormed);
+                (wf, struct_obs)
             } else if formed_types.is_empty() {
                 check_ty(ty)
             } else {
-                check_written_type_wf(
+                check_written_type_wf_with_observations(
                     db,
                     solve_cx,
                     Some(ty),
@@ -1490,8 +1887,9 @@ fn trait_inst_wf<'db>(
                     solve_cx.assumptions(),
                 )
             };
+            obs = obs.union(db, arg_obs);
             if !wf.is_wf() {
-                return wf;
+                return (wf, obs);
             }
         }
     }
@@ -1500,21 +1898,25 @@ fn trait_inst_wf<'db>(
         .values()
         .filter(|ty| mode.with_args() || ty.is_const_ty(db))
     {
-        let wf = check_ty(ty);
+        let (wf, ty_obs) = check_ty(ty);
+        obs = obs.union(db, ty_obs);
         if !wf.is_wf() {
-            return wf;
+            return (wf, obs);
         }
     }
 
-    let constraints =
-        collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
+    let (decl_constraints, c_obs) =
+        collect_constraints_with_observations(db, trait_inst.def(db).into());
+    obs = obs.union(db, c_obs);
+    let constraints = decl_constraints.instantiate(db, trait_inst.args(db));
     let goals: Vec<_> = constraints
         .list(db)
         .iter()
         .copied()
         .filter(|&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
         .collect();
-    first_unsatisfied_requirement(db, solve_cx, scope, goals)
+    let (wf, req_obs) = first_unsatisfied_requirement(db, solve_cx, scope, goals);
+    (wf, obs.union(db, req_obs))
 }
 
 /// Whether the instantiated requirements `goals` of a trait hold under the
@@ -1525,27 +1927,37 @@ fn first_unsatisfied_requirement<'db>(
     solve_cx: TraitSolveCx<'db>,
     scope: ScopeId<'db>,
     goals: Vec<TraitInstId<'db>>,
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let assumptions = solve_cx.assumptions();
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     let normalized_constraints = PredicateListId::new(
         db,
         goals
             .into_iter()
-            .map(|goal| goal.normalize(db, scope, assumptions))
+            .map(|goal| {
+                let (norm, norm_obs) = goal.normalize_with_observations(db, scope, assumptions);
+                obs = obs.union(db, norm_obs);
+                norm
+            })
             .collect::<Vec<_>>(),
     );
 
     for &goal in normalized_constraints.list(db) {
         let mut table = UnificationTable::new(db);
         let query = CanonicalGoalQuery::new(db, goal, assumptions);
-        if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query)
-        {
+        let (sat, query_obs) = is_goal_query_satisfiable_with_evidence(db, solve_cx, &query);
+        obs = obs.union(db, query_obs);
+        if let GoalSatisfiability::UnSat(subgoal) = sat {
             let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
-            return WellFormedness::IllFormed { goal, subgoal };
+            obs = obs.union(db, table.take_observations());
+            return (WellFormedness::IllFormed { goal, subgoal }, obs);
         }
     }
 
-    WellFormedness::WellFormed
+    (WellFormedness::WellFormed, obs)
 }
 
 /// The well-formedness of a trait family head applied to `args`, the arguments
@@ -1568,7 +1980,10 @@ fn family_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     family: FamilyCon<'db>,
     args: &[TyId<'db>],
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let without_subject = &args[..args.len().min(family.subject_slot(db))];
     unapplied_family_wf(db, solve_cx, family, without_subject)
 }
@@ -1582,13 +1997,19 @@ fn unapplied_family_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     family: FamilyCon<'db>,
     args: &[TyId<'db>],
-) -> WellFormedness<'db> {
+) -> (
+    WellFormedness<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let def = family.trait_(db);
     let formals = def.params(db);
     let written = usize::from(family.written(db));
     let given = args.len().min(written);
     let Some(rest) = formals.get(1 + given..) else {
-        return WellFormedness::WellFormed;
+        return (
+            WellFormedness::WellFormed,
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     };
     let open: Vec<_> = std::iter::once(formals[0])
         .chain(rest.iter().copied())
@@ -1867,27 +2288,53 @@ impl<'db> PredicateListId<'db> {
     /// - Super trait bounds
     /// - Associated type bounds from trait definitions
     pub fn extend_all_bounds(self, db: &'db dyn HirAnalysisDb) -> Self {
-        extend_all_bounds_query(db, self)
+        self.extend_all_bounds_with_observations(db).0
     }
 
-    pub(crate) fn extend_supertraits_only(self, db: &'db dyn HirAnalysisDb) -> Self {
-        extend_supertraits_only_query(db, self)
+    pub(crate) fn extend_all_bounds_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Self,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        extend_all_bounds_with_observations_query(db, self)
     }
 
-    fn extend_supertraits_only_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
+    pub(crate) fn extend_supertraits_only_with_observations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Self,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        extend_supertraits_only_with_observations_query(db, self)
+    }
+
+    fn extend_supertraits_only_with_observations_uncached(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Self,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let mut work = PredicateWorklist::new(self.list(db));
+        let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
 
         while let Some(idx) = work.pop(Expansion::SupertraitsOnly) {
             let pred = work.predicates[idx];
             let hir_trait = pred.def(db);
             let evidence = PredicateListId::new(db, vec![pred]);
-            for super_trait in hir_trait.super_traits(db) {
-                let inst = normalize_from_assumptions(
+            let (super_traits, super_obs) = hir_trait.super_traits_with_observations(db);
+            obs = obs.union(db, super_obs);
+            for super_trait in super_traits {
+                let (inst, norm_obs) = normalize_from_assumptions_with_observations(
                     db,
                     super_trait.instantiate(db, pred.args(db)),
                     hir_trait.scope(),
                     evidence,
                 );
+                obs = obs.union(db, norm_obs);
                 // Member lookup follows only supertraits. The worklist bounds cycles
                 // while preserving finite repeated projections in arguments.
                 if work.allows_edge(db, idx, inst) {
@@ -1896,7 +2343,10 @@ impl<'db> PredicateListId<'db> {
             }
         }
 
-        Self::new(db, work.predicates.into_iter().collect::<Vec<_>>())
+        (
+            Self::new(db, work.predicates.into_iter().collect::<Vec<_>>()),
+            obs,
+        )
     }
 
     // Pure projection bounds still affect visibility after evidence expansion
@@ -1927,12 +2377,13 @@ impl<'db> PredicateListId<'db> {
             defs.insert(owner);
             let evidence = PredicateListId::new(db, vec![pred]);
             for edge in trait_direct_expansion_edges(db, owner) {
-                let bound = normalize_from_assumptions(
+                let bound = normalize_from_assumptions_with_observations(
                     db,
                     Binder::bind(owner.into(), edge).instantiate(db, pred.args(db)),
                     owner.scope(),
                     evidence,
-                );
+                )
+                .0;
                 if !predicate_is_concrete(db, bound) {
                     pending.push(bound);
                 }
@@ -1941,8 +2392,15 @@ impl<'db> PredicateListId<'db> {
         defs
     }
 
-    fn extend_all_bounds_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
+    fn extend_all_bounds_with_observations_uncached(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        Self,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let mut work = PredicateWorklist::new(self.list(db));
+        let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
 
         let mut seen_self_independent_traits = FxHashSet::default();
         let mut self_dependencies = FxHashMap::default();
@@ -1960,7 +2418,9 @@ impl<'db> PredicateListId<'db> {
             }
 
             // 1. Collect super traits
-            for super_trait in hir_trait.super_traits(db) {
+            let (super_traits, super_obs) = hir_trait.super_traits_with_observations(db);
+            obs = obs.union(db, super_obs);
+            for super_trait in super_traits {
                 let inst = super_trait.instantiate(db, pred.args(db));
                 if exit_only
                     && inst.assoc_type_bindings(db).is_empty()
@@ -1968,7 +2428,13 @@ impl<'db> PredicateListId<'db> {
                 {
                     continue;
                 }
-                let inst = normalize_from_assumptions(db, inst, hir_trait.scope(), evidence);
+                let (inst, norm_obs) = normalize_from_assumptions_with_observations(
+                    db,
+                    inst,
+                    hir_trait.scope(),
+                    evidence,
+                );
+                obs = obs.union(db, norm_obs);
                 let Some(inst) = filter_recursive_projections(db, pred, inst) else {
                     continue;
                 };
@@ -1996,7 +2462,7 @@ impl<'db> PredicateListId<'db> {
                     .entry(hir_trait)
                     .or_insert_with(|| trait_equality_depends_on_self(db, hir_trait))
             {
-                expand_independent_equalities(
+                let eq_obs = expand_independent_equalities_with_observations(
                     db,
                     pred,
                     &mut seen_self_independent_traits,
@@ -2004,6 +2470,7 @@ impl<'db> PredicateListId<'db> {
                         work.derive(db, idx, bound, None);
                     },
                 );
+                obs = obs.union(db, eq_obs);
                 continue;
             }
             let formal_trait =
@@ -2027,7 +2494,10 @@ impl<'db> PredicateListId<'db> {
                 // formal, including non-Self trait parameters, is instantiated.
                 let assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_ty_name);
 
-                for bound in assoc_ty.assoc_type_bounds(db, trait_type) {
+                let (assoc_bounds, assoc_obs) =
+                    assoc_ty.assoc_type_bounds_with_observations(db, trait_type);
+                obs = obs.union(db, assoc_obs);
+                for bound in assoc_bounds {
                     if !work.allows_edge(db, idx, bound) {
                         continue;
                     }
@@ -2044,12 +2514,13 @@ impl<'db> PredicateListId<'db> {
                             continue;
                         }
                     }
-                    let trait_inst = normalize_from_assumptions(
+                    let (trait_inst, norm_obs) = normalize_from_assumptions_with_observations(
                         db,
                         Binder::bind(hir_trait.into(), bound).instantiate(db, pred.args(db)),
                         hir_trait.scope(),
                         evidence,
                     );
+                    obs = obs.union(db, norm_obs);
                     // An equality can make the bound a concrete one,
                     // `[u256; 3]: Collection` from `H: Holds<Base = [u256; 3]>`.
                     // An implementation proves that, so it is not assumed: as
@@ -2069,7 +2540,10 @@ impl<'db> PredicateListId<'db> {
             }
         }
 
-        Self::new(db, work.predicates.into_iter().collect::<Vec<_>>())
+        (
+            Self::new(db, work.predicates.into_iter().collect::<Vec<_>>()),
+            obs,
+        )
     }
 }
 
@@ -2341,46 +2815,106 @@ fn ty_embeds<'db>(
 
 // Normalizing implied bounds can resolve traits under assumptions that lead
 // back here. Iterate from the unextended list; extension only adds bounds.
-#[salsa::tracked(returns(copy), cycle_initial = extend_all_bounds_cycle_initial)]
-fn extend_all_bounds_query<'db>(
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = extend_all_bounds_cycle_initial,
+    cycle_fn = extend_all_bounds_cycle_fn
+)]
+fn extend_all_bounds_with_observations_query<'db>(
     db: &'db dyn HirAnalysisDb,
     predicates: PredicateListId<'db>,
-) -> PredicateListId<'db> {
-    predicates.extend_all_bounds_uncached(db)
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    predicates.extend_all_bounds_with_observations_uncached(db)
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = extend_all_bounds_cycle_initial)]
-fn extend_supertraits_only_query<'db>(
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = extend_all_bounds_cycle_initial,
+    cycle_fn = extend_all_bounds_cycle_fn
+)]
+fn extend_supertraits_only_with_observations_query<'db>(
     db: &'db dyn HirAnalysisDb,
     predicates: PredicateListId<'db>,
-) -> PredicateListId<'db> {
-    predicates.extend_supertraits_only_uncached(db)
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    predicates.extend_supertraits_only_with_observations_uncached(db)
 }
 
 fn extend_all_bounds_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     predicates: PredicateListId<'db>,
-) -> PredicateListId<'db> {
-    predicates
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        predicates,
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = assoc_type_implied_supertrait_bounds_cycle_initial)]
+fn extend_all_bounds_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        PredicateListId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        PredicateListId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _predicates: PredicateListId<'db>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
+}
+
 pub(crate) fn assoc_type_implied_supertrait_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     owner_trait: crate::hir_def::Trait<'db>,
     assoc_name: IdentId<'db>,
 ) -> PredicateListId<'db> {
+    assoc_type_implied_supertrait_bounds_with_observations(db, owner_trait, assoc_name).0
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = assoc_type_implied_supertrait_bounds_cycle_initial,
+    cycle_fn = assoc_type_implied_supertrait_bounds_cycle_fn
+)]
+pub(crate) fn assoc_type_implied_supertrait_bounds_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner_trait: crate::hir_def::Trait<'db>,
+    assoc_name: IdentId<'db>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let Some(trait_type) = owner_trait
         .assoc_types(db)
         .find(|trait_type| trait_type.name(db) == Some(assoc_name))
     else {
-        return PredicateListId::empty_list(db);
+        return (
+            PredicateListId::empty_list(db),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     };
     let formal_trait = TraitInstId::new_simple(db, owner_trait, owner_trait.params(db).to_vec());
     let formal_assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_name);
-    let bounds: Vec<_> = formal_assoc_ty.assoc_type_bounds(db, trait_type).collect();
-    PredicateListId::new(db, bounds).extend_supertraits_only(db)
+    let (bounds, obs) = formal_assoc_ty.assoc_type_bounds_with_observations(db, trait_type);
+    let (extended, ext_obs) =
+        PredicateListId::new(db, bounds).extend_supertraits_only_with_observations(db);
+    (extended, obs.union(db, ext_obs))
 }
 
 fn assoc_type_implied_supertrait_bounds_cycle_initial<'db>(
@@ -2388,8 +2922,35 @@ fn assoc_type_implied_supertrait_bounds_cycle_initial<'db>(
     _: salsa::Id,
     _owner_trait: crate::hir_def::Trait<'db>,
     _assoc_name: IdentId<'db>,
-) -> PredicateListId<'db> {
-    PredicateListId::empty_list(db)
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        PredicateListId::empty_list(db),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+fn assoc_type_implied_supertrait_bounds_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        PredicateListId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        PredicateListId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _owner_trait: crate::hir_def::Trait<'db>,
+    _assoc_name: IdentId<'db>,
+) -> (
+    PredicateListId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
 }
 
 type AssocKey<'db> = (crate::hir_def::Trait<'db>, crate::hir_def::IdentId<'db>);
@@ -2398,9 +2959,20 @@ fn trait_direct_expansion_edges<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: crate::hir_def::Trait<'db>,
 ) -> Vec<TraitInstId<'db>> {
+    trait_direct_expansion_edges_with_observations(db, trait_).0
+}
+
+fn trait_direct_expansion_edges_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: crate::hir_def::Trait<'db>,
+) -> (
+    Vec<TraitInstId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let params = trait_.params(db);
     let mut edges = Vec::new();
-    for super_trait in trait_.super_traits(db) {
+    let (super_traits, mut obs) = trait_.super_traits_with_observations(db);
+    for super_trait in super_traits {
         edges.push(super_trait.instantiate(db, params));
     }
     let formal_trait = TraitInstId::new_simple(db, trait_, params.to_vec());
@@ -2409,9 +2981,12 @@ fn trait_direct_expansion_edges<'db>(
             continue;
         };
         let assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_ty_name);
-        edges.extend(assoc_ty.assoc_type_bounds(db, trait_type));
+        let (assoc_bounds, assoc_obs) =
+            assoc_ty.assoc_type_bounds_with_observations(db, trait_type);
+        obs = obs.union(db, assoc_obs);
+        edges.extend(assoc_bounds);
     }
-    edges
+    (edges, obs)
 }
 
 fn predicate_is_concrete<'db>(db: &'db dyn HirAnalysisDb, pred: TraitInstId<'db>) -> bool {
@@ -2490,12 +3065,13 @@ struct ActiveFrame<'db> {
     scc_start: usize,
 }
 
-fn expand_independent_equalities<'db>(
+fn expand_independent_equalities_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     root: TraitInstId<'db>,
     seen_self_independent_traits: &mut FxHashSet<EqualityNode<'db>>,
     mut emit: impl FnMut(TraitInstId<'db>),
-) {
+) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     let mut permutations = Permutations::default();
     let mut active_stack: Vec<ActiveFrame<'db>> = Vec::new();
     let mut active_index: FxHashMap<EqualityNode<'db>, usize> = FxHashMap::default();
@@ -2619,14 +3195,19 @@ fn expand_independent_equalities<'db>(
             scc_start: scc_stack.len(),
         });
         pending.push(None);
-        for edge in trait_direct_expansion_edges(db, trait_) {
+        let (edges, edge_obs) = trait_direct_expansion_edges_with_observations(db, trait_);
+        obs = obs.union(db, edge_obs);
+        for edge in edges {
             let reaches_binding = trait_reaches_assoc_type_binding(db, edge.def(db));
             if edge.assoc_type_bindings(db).is_empty() && !reaches_binding {
                 continue;
             }
             let inst = Binder::bind(trait_.into(), edge).instantiate(db, &formal_args);
             if !inst.assoc_type_bindings(db).is_empty() {
-                emit_binding_consequences(db, inst, formal_self, &mut emit);
+                obs = obs.union(
+                    db,
+                    emit_binding_consequences_with_observations(db, inst, formal_self, &mut emit),
+                );
             }
             // A cutoff node still contributes its direct bindings above.
             if at_limit || !reaches_binding {
@@ -2656,6 +3237,7 @@ fn expand_independent_equalities<'db>(
             )));
         }
     }
+    obs
 }
 
 fn is_binding_consequence<'db>(
@@ -2674,27 +3256,31 @@ fn is_binding_consequence<'db>(
 
 // Keep projections of the synthetic receiver local until normalization
 // exposes a bound on an actual argument.
-fn emit_binding_consequences<'db>(
+fn emit_binding_consequences_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     binding: TraitInstId<'db>,
     formal_self: TyId<'db>,
     emit: &mut impl FnMut(TraitInstId<'db>),
-) {
+) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     let mut work = PredicateWorklist::new(&[binding]);
     while let Some(idx) = work.pop(Expansion::AllBounds) {
         let inst = work.predicates[idx];
         let owner = inst.def(db);
         let evidence = PredicateListId::new(db, vec![inst]);
-        for edge in trait_direct_expansion_edges(db, owner) {
+        let (edges, edge_obs) = trait_direct_expansion_edges_with_observations(db, owner);
+        obs = obs.union(db, edge_obs);
+        for edge in edges {
             if !work.allows_edge(db, idx, edge) || !is_binding_consequence(db, inst, edge) {
                 continue;
             }
-            let bound = normalize_from_assumptions(
+            let (bound, norm_obs) = normalize_from_assumptions_with_observations(
                 db,
                 Binder::bind(owner.into(), edge).instantiate(db, inst.args(db)),
                 owner.scope(),
                 evidence,
             );
+            obs = obs.union(db, norm_obs);
             let Some(bound) = filter_recursive_projections(db, inst, bound) else {
                 continue;
             };
@@ -2708,6 +3294,7 @@ fn emit_binding_consequences<'db>(
             }
         }
     }
+    obs
 }
 
 // The receiver of each edge changes with Self. Only uses outside that
@@ -3004,7 +3591,8 @@ mod tests {
     use super::{
         CanonicalGoalQuery, DetailedSelection, GoalSatisfiability, ImplementorId, Selection,
         Solution, TraitGoalSolution, TraitInstId, TraitSolveCompletion, TraitSolveCx,
-        goal_query_has_solution, is_goal_query_satisfiable, is_goal_satisfiable,
+        goal_query_has_no_distinct_solution_with_observations, goal_query_has_solution,
+        is_goal_query_satisfiable, is_goal_query_satisfiable_with_evidence, is_goal_satisfiable,
         selection_from_satisfiability,
     };
     use crate::{
@@ -3514,6 +4102,87 @@ impl Foo for Third {}
             .expect("the two-answer cutoff must omit one implementation");
 
         assert!(goal_query_has_solution(&db, solve_cx, &query, target));
+    }
+
+    #[test]
+    fn distinct_solution_fallback_preserves_observations_beyond_cutoff() {
+        use common::{
+            InputDb,
+            stdlib::{HasBuiltinCore, HasBuiltinStd},
+        };
+        use url::Url;
+
+        let mut db = HirAnalysisTestDb::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        db.workspace().touch(
+            &mut db,
+            Url::parse("file:///app/fe.toml").unwrap(),
+            Some("[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n".to_string()),
+        );
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse("file:///app/src/lib.fe").unwrap(),
+            Some(
+                r#"
+unsafe const fn raw() -> usize { 1 }
+pub const fn peek() -> usize { unsafe { raw() } }
+trait Never {}
+trait Foo {}
+struct First {}
+struct Second {}
+impl Foo for First {}
+impl Foo for First {}
+impl Foo for Second where [u8; peek()]: Never {}
+"#
+                .to_string(),
+            ),
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let foo = named_trait(&db, top_mod, "Foo");
+        let assumptions = PredicateListId::empty_list(&db);
+        let solve_cx = TraitSolveCx::new(&db, top_mod.scope()).with_assumptions(assumptions);
+        let mut table = UnificationTable::new(&db);
+        let self_ty = table.new_var(TyVarSort::General, &Kind::Star);
+        let goal = TraitInstId::new(
+            &db,
+            foo,
+            vec![self_ty],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let query = CanonicalGoalQuery::new(&db, goal, assumptions);
+        let (sat, initial_obs) = is_goal_query_satisfiable_with_evidence(&db, solve_cx, &query);
+        let GoalSatisfiability::NeedsConfirmation {
+            solutions,
+            completion: TraitSolveCompletion::RootAnswerLimit { limit: 2 },
+        } = sat
+        else {
+            panic!("the unconstrained goal must reach the configured answer cutoff");
+        };
+        assert_eq!(solutions.len(), 2);
+        assert!(
+            initial_obs.is_empty(),
+            "cutoff search must not have visited Second yet: {initial_obs:?}"
+        );
+        let first_projected = (
+            Canonical::new(&db, solutions[0].value.inst),
+            solutions[0].refinements,
+        );
+        let (no_distinct, fallback_obs) = goal_query_has_no_distinct_solution_with_observations(
+            &db,
+            solve_cx,
+            &query,
+            first_projected,
+        );
+        assert!(
+            no_distinct,
+            "Second's unsatisfiable bound proves no distinct solution"
+        );
+        assert!(
+            !fallback_obs.unsafe_consts.is_empty(),
+            "distinct-solution fallback must preserve unsafe const observation"
+        );
     }
     #[test]
     fn implementation_selection_uses_assumptions_for_obligations() {

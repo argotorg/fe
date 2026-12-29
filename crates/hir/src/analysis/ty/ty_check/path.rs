@@ -11,7 +11,7 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{PathRes, ResolvedVariant, diagnostics::PathResDiag, is_scope_visible_from},
     ty::{
-        adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
+        adt_def::{AdtDef, AdtRef},
         diagnostics::{BodyDiag, FuncBodyDiag},
         ty_def::{InvalidCause, TyData, TyId},
     },
@@ -100,7 +100,10 @@ impl<'tc, 'db, 'a> RecordInitChecker<'tc, 'db, 'a> {
             return Err(diag.into());
         };
 
-        let Some(ty) = self.data.record_field_ty(self.tc.db, label) else {
+        let Some((ty, ty_obs)) = self
+            .data
+            .record_field_ty_with_observations(self.tc.db, label)
+        else {
             let diag = BodyDiag::RecordFieldNotFound {
                 span: field_span,
                 label,
@@ -109,6 +112,7 @@ impl<'tc, 'db, 'a> RecordInitChecker<'tc, 'db, 'a> {
             self.invalid_field_given = true;
             return Err(diag.into());
         };
+        self.tc.env.record_observations(ty_obs);
 
         let field_scope = self.data.record_field_scope(self.tc.db, label).unwrap();
         if is_scope_visible_from(self.tc.db, field_scope, self.tc.env.scope()) {
@@ -175,6 +179,18 @@ impl<'db> RecordLike<'db> {
         db: &'db dyn HirAnalysisDb,
         name: IdentId<'db>,
     ) -> Option<TyId<'db>> {
+        self.record_field_ty_with_observations(db, name)
+            .map(|(ty, _)| ty)
+    }
+
+    pub(crate) fn record_field_ty_with_observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        name: IdentId<'db>,
+    ) -> Option<(
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    )> {
         match self {
             RecordLike::Type(ty) => {
                 let adt_def = ty.adt_def(db)?;
@@ -185,13 +201,17 @@ impl<'db> RecordLike<'db> {
                     _ => return None,
                 };
                 let args = ty.generic_args(db);
-                let field_ty = instantiate_adt_field_shape(db, adt_def, 0, field_idx, args);
+                let (field_ty, obs) =
+                    crate::analysis::ty::adt_def::instantiate_adt_field_shape_with_observations(
+                        db, adt_def, 0, field_idx, args,
+                    );
 
-                if field_ty.is_star_kind(db) {
-                    Some(field_ty)
+                let ty = if field_ty.is_star_kind(db) {
+                    field_ty
                 } else {
-                    Some(TyId::invalid(db, InvalidCause::Other))
-                }
+                    TyId::invalid(db, InvalidCause::Other)
+                };
+                Some((ty, obs))
             }
             RecordLike::EnumVariant(variant) => {
                 let adt_def = variant.ty.adt_def(db)?;
@@ -202,19 +222,21 @@ impl<'db> RecordLike<'db> {
                     _ => return None,
                 };
                 let args = variant.ty.generic_args(db);
-                let field_ty = instantiate_adt_field_shape(
-                    db,
-                    adt_def,
-                    variant.variant.idx as usize,
-                    field_idx,
-                    args,
-                );
+                let (field_ty, obs) =
+                    crate::analysis::ty::adt_def::instantiate_adt_field_shape_with_observations(
+                        db,
+                        adt_def,
+                        variant.variant.idx as usize,
+                        field_idx,
+                        args,
+                    );
 
-                if field_ty.is_star_kind(db) {
-                    Some(field_ty)
+                let ty = if field_ty.is_star_kind(db) {
+                    field_ty
                 } else {
-                    Some(TyId::invalid(db, InvalidCause::Other))
-                }
+                    TyId::invalid(db, InvalidCause::Other)
+                };
+                Some((ty, obs))
             }
         }
     }

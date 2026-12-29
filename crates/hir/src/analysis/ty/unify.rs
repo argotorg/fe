@@ -19,7 +19,10 @@ use super::{
 };
 use crate::analysis::{
     HirAnalysisDb,
-    ty::const_ty::{ConstCaptureEnv, ConstTyData, ConstTyId, normalize_const_tys_for_comparison},
+    ty::const_ty::{
+        ConstCaptureEnv, ConstTyData, ConstTyId,
+        normalize_const_tys_for_comparison_with_observations,
+    },
 };
 use crate::core::semantic::EffectRequirementKey;
 
@@ -114,6 +117,9 @@ where
     pub db: &'db dyn HirAnalysisDb,
     table: ena::unify::UnificationTable<U>,
     kind_unifier: super::ty_def::KindUnifier<'db>,
+    // Intentionally excluded from `Snapshot<U>` so observations from failed or
+    // rolled-back speculative probes survive rollback.
+    observations: std::cell::Cell<crate::analysis::semantic::access::trust::EvalObservations<'db>>,
 }
 
 impl<'db, U> UnificationTableBase<'db, U>
@@ -125,7 +131,27 @@ where
             db,
             table: ena::unify::UnificationTable::new(),
             kind_unifier: super::ty_def::KindUnifier::default(),
+            observations: std::cell::Cell::new(
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            ),
         }
+    }
+
+    pub(crate) fn record_observations(
+        &self,
+        observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        if !observations.is_empty() {
+            self.observations
+                .set(self.observations.get().union(self.db, observations));
+        }
+    }
+
+    pub(crate) fn take_observations(
+        &self,
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+        self.observations
+            .replace(crate::analysis::semantic::access::trust::EvalObservations::EMPTY)
     }
 
     /// Returns the number of the created keys.
@@ -335,24 +361,24 @@ where
                 if const_ty1 == const_ty2 {
                     return Ok(());
                 }
-                let const_ty1 = match normalize_const_tys_for_comparison(
+                let (norm1, obs1) = normalize_const_tys_for_comparison_with_observations(
                     self.db,
                     TyId::const_ty(self.db, *const_ty1),
-                )
-                .data(self.db)
-                {
+                );
+                self.record_observations(obs1);
+                let const_ty1 = match norm1.data(self.db) {
                     TyData::ConstTy(const_ty) => *const_ty,
                     TyData::Invalid(
                         crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
                     ) => return Err(UnificationError::PendingDependency),
                     _ => *const_ty1,
                 };
-                let const_ty2 = match normalize_const_tys_for_comparison(
+                let (norm2, obs2) = normalize_const_tys_for_comparison_with_observations(
                     self.db,
                     TyId::const_ty(self.db, *const_ty2),
-                )
-                .data(self.db)
-                {
+                );
+                self.record_observations(obs2);
+                let const_ty2 = match norm2.data(self.db) {
                     TyData::ConstTy(const_ty) => *const_ty,
                     TyData::Invalid(
                         crate::analysis::ty::ty_def::InvalidCause::PendingDependency(..),
@@ -467,14 +493,18 @@ where
                             captures: (cap1, cap2),
                             locals: Vec::new(),
                             constraints: Vec::new(),
+                            observations:
+                                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
                         };
-                        if !expr_bodies_structurally_equal(
+                        let equal = expr_bodies_structurally_equal(
                             self.db,
                             *b1,
                             *b2,
                             TyId::type_of_kind(self.db, e1.kind(self.db).clone()),
                             &mut bindings,
-                        ) {
+                        );
+                        self.record_observations(bindings.observations);
+                        if !equal {
                             return Err(UnificationError::TypeMismatch);
                         }
                         bindings
@@ -895,9 +925,12 @@ where
             return true;
         }
         // Compare the length as const unification does: evaluated if it can be.
-        let len = match normalize_const_tys_for_comparison(self.db, TyId::const_ty(self.db, len))
-            .data(self.db)
-        {
+        let (norm, obs) = normalize_const_tys_for_comparison_with_observations(
+            self.db,
+            TyId::const_ty(self.db, len),
+        );
+        self.record_observations(obs);
+        let len = match norm.data(self.db) {
             TyData::ConstTy(len) => *len,
             _ => len,
         };
@@ -1296,11 +1329,18 @@ struct Bindings<'a, 'db> {
         super::ty_check::LocalBinding<'db>,
     )>,
     constraints: Vec<(TyId<'db>, TyId<'db>)>,
+    observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 /// Compare independently lowered constants in the same method binder.
 /// Its parameters are already shared, so every type constraint collected
 /// during structural comparison must hold without further substitutions.
+///
+/// Only called by `Stage::Prepared` derived-interface header verification in
+/// `core::generation::matches_derived_interface`, after `InterfaceInput` /
+/// `ClosedInterface` method-fallback validation has completed and while
+/// generated bodies/defaults undergo normal HIR/MIR trust checking, so
+/// discarding structural-comparison observations here is intentional.
 pub(crate) fn same_const_body<'db>(
     db: &'db dyn HirAnalysisDb,
     left: crate::hir_def::Body<'db>,
@@ -1311,6 +1351,7 @@ pub(crate) fn same_const_body<'db>(
         captures: (&ConstCaptureEnv::Empty, &ConstCaptureEnv::Empty),
         locals: Vec::new(),
         constraints: Vec::new(),
+        observations: crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
     };
     expr_bodies_structurally_equal(db, left, right, expected, &mut bindings)
         && bindings
@@ -1334,6 +1375,10 @@ fn expr_bodies_structurally_equal<'db>(
 
     let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
     let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
+    bindings.observations = bindings
+        .observations
+        .union(db, typed1.observations())
+        .union(db, typed2.observations());
 
     // Compare references in the caller's environment, including nested generic arguments.
     let typed1 = bindings.captures.0.specialize(db, typed1.clone());

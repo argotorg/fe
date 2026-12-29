@@ -48,27 +48,56 @@ use crate::analysis::{
 };
 
 /// Lowers the given HirTy to `TyId`.
-#[salsa::tracked(returns(copy), cycle_initial=lower_hir_ty_cycle_initial)]
 pub fn lower_hir_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> TyId<'db> {
-    let lowering_cx = LoweringContext::new();
-    lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx)
+    lower_hir_ty_with_evidence(db, ty, scope, assumptions).0
 }
 
-#[salsa::tracked(returns(ref), cycle_initial=lower_const_body_type_cycle_initial)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = lower_hir_ty_with_evidence_cycle_initial,
+    cycle_fn = lower_hir_ty_with_evidence_cycle_fn
+)]
+pub(crate) fn lower_hir_ty_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let lowering_cx = LoweringContext::new();
+    let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
+    (ty, lowering_cx.observations())
+}
+
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = lower_const_body_type_cycle_initial,
+    cycle_fn = lower_const_body_type_cycle_fn
+)]
 pub(super) fn lower_const_body_type<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> (TyId<'db>, Vec<TyId<'db>>) {
+) -> (
+    TyId<'db>,
+    Vec<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let lowering_cx = LoweringContext::new().recording_const_dependencies();
     let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
-    (ty, lowering_cx.take_const_dependencies())
+    (
+        ty,
+        lowering_cx.take_const_dependencies(),
+        lowering_cx.observations(),
+    )
 }
 
 fn lower_const_body_type_cycle_initial<'db>(
@@ -77,11 +106,41 @@ fn lower_const_body_type_cycle_initial<'db>(
     _ty: HirTyId<'db>,
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
-) -> (TyId<'db>, Vec<TyId<'db>>) {
+) -> (
+    TyId<'db>,
+    Vec<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     (
         TyId::invalid(db, InvalidCause::TypeLoweringCycle),
         Vec::new(),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
     )
+}
+
+fn lower_const_body_type_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        TyId<'db>,
+        Vec<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        TyId<'db>,
+        Vec<TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _ty: HirTyId<'db>,
+    _scope: ScopeId<'db>,
+    _assumptions: PredicateListId<'db>,
+) -> (
+    TyId<'db>,
+    Vec<TyId<'db>>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.2 = last.2.union(db, value.2);
+    value
 }
 
 fn lower_hir_ty_impl<'db>(
@@ -143,12 +202,16 @@ fn lower_hir_ty_impl<'db>(
                     expected.map_or(len_ty, |ty| len_ty.with_ty(db, ty)),
                 ));
             });
-            TyId::app(db, array, TyId::const_ty(db, len_ty))
+            let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+            let ty = TyId::app_with_observations(db, array, TyId::const_ty(db, len_ty), &mut obs);
+            lowering_cx.record_observations(db, obs);
+            ty
         }
 
         HirTyKind::Expr(body, generic_args) => {
-            let base = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
-            if generic_args.data(db).is_empty() {
+            let (base, mut obs) =
+                lower_type_expr_body_with_evidence(db, *body, lowering_cx.const_bodies());
+            let result = if generic_args.data(db).is_empty() {
                 base
             } else {
                 let args = lower_generic_arg_list(
@@ -170,8 +233,10 @@ fn lower_hir_ty_impl<'db>(
                 } else {
                     base
                 };
-                TyId::foldl(db, base, &args)
-            }
+                TyId::foldl_with_observations(db, base, &args, &mut obs)
+            };
+            lowering_cx.record_observations(db, obs);
+            result
         }
 
         HirTyKind::Never => TyId::never(db),
@@ -189,6 +254,7 @@ pub(crate) struct LoweredTypePaths<'db> {
     pub(crate) ty: TyId<'db>,
     pub(crate) resolutions: Vec<(PathId<'db>, PathRes<'db>)>,
     pub(crate) formed_types: Vec<TyId<'db>>,
+    pub(crate) observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 impl<'db> LoweredTypePaths<'db> {
@@ -232,10 +298,12 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
         }
     };
     let formed_types = lowering_cx.take_formed_types();
+    let observations = lowering_cx.observations();
     LoweredTypePaths {
         ty: lowered,
         resolutions: lowering_cx.into_resolutions(),
         formed_types,
+        observations,
     }
 }
 
@@ -260,8 +328,21 @@ pub(crate) fn lower_hir_ty_deferred<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> TyId<'db> {
+    lower_hir_ty_deferred_with_evidence(db, ty, scope, assumptions).0
+}
+
+pub(crate) fn lower_hir_ty_deferred_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let lowering_cx = LoweringContext::deferred();
-    lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx)
+    let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
+    (ty, lowering_cx.observations())
 }
 
 pub(crate) fn lower_hir_ty_in_mode<'db>(
@@ -402,16 +483,21 @@ pub(crate) fn lower_opt_const_body<'db>(
         .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = lower_type_expr_body_cycle_initial)]
-pub(crate) fn lower_type_expr_body<'db>(
+pub(crate) fn lower_type_expr_body_with_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Partial<Body<'db>>,
     mode: ConstBodyLowering,
-) -> TyId<'db> {
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     let Some(body) = body.to_opt() else {
-        return TyId::invalid(db, InvalidCause::ParseError);
+        return (
+            TyId::invalid(db, InvalidCause::ParseError),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+        );
     };
-    lower_type_expr_body_with_capture(
+    lower_type_expr_body_with_capture_with_evidence(
         db,
         Partial::Present(body),
         ConstCaptureEnv::identity_for_body(db, body),
@@ -421,16 +507,21 @@ pub(crate) fn lower_type_expr_body<'db>(
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = lower_type_expr_body_with_capture_cycle_initial
+    cycle_initial = lower_type_expr_body_with_capture_cycle_initial,
+    cycle_fn = lower_type_expr_body_with_capture_cycle_fn
 )]
-pub(crate) fn lower_type_expr_body_with_capture<'db>(
+pub(crate) fn lower_type_expr_body_with_capture_with_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Partial<Body<'db>>,
     capture: ConstCaptureEnv<'db>,
     mode: ConstBodyLowering,
-) -> TyId<'db> {
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
     let Some(body) = body.to_opt() else {
-        return TyId::invalid(db, InvalidCause::ParseError);
+        return (TyId::invalid(db, InvalidCause::ParseError), obs);
     };
     if mode == ConstBodyLowering::Deferred {
         // Structural scans treat a neutral expression as holding every parameter.
@@ -443,10 +534,13 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         } else {
             Kind::Star
         };
-        return TyId::type_eval(
-            db,
-            super::ty_def::TypeEvalData::Expr { body, capture },
-            kind,
+        return (
+            TyId::type_eval(
+                db,
+                super::ty_def::TypeEvalData::Expr { body, capture },
+                kind,
+            ),
+            obs,
         );
     }
     let expected = infer_type_expr_expected_ty(db, body);
@@ -458,8 +552,14 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         capture.clone(),
         super::const_ty::UnevaluatedConstPolicy::Evaluate,
     );
-    let evaluated = const_ty.evaluate(db, Some(expected));
-    match evaluated.data(db) {
+    let (evaluated, _, eval_obs) = super::const_ty::evaluate_const_ty_in_context_with_observations(
+        db,
+        const_ty,
+        Some(expected),
+        None,
+    );
+    obs = obs.union(db, eval_obs);
+    let ty = match evaluated.data(db) {
         ConstTyData::Value(value) => match value.value().value(db) {
             crate::analysis::semantic::SemConstValue::Type(ty) => ty.represented,
             _ => TyId::invalid(
@@ -474,7 +574,8 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         // position check to report inference failures suppressed by lowering.
         ConstTyData::Invalid(ty) if matches!(ty.invalid_cause(db), Some(InvalidCause::Other)) => {
             use super::ty_check::{BodyOwner, diags_allow_evaluation, infer_body};
-            let (diags, _) = infer_body(db, BodyOwner::AnonConstBody { body, expected });
+            let (diags, inferred) = infer_body(db, BodyOwner::AnonConstBody { body, expected });
+            obs = obs.union(db, inferred.observations());
             if diags_allow_evaluation(db, diags) {
                 *ty
             } else {
@@ -489,7 +590,8 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         }
         ConstTyData::Invalid(ty) => *ty,
         _ => build_stuck_type_eval(db, body, expected, capture),
-    }
+    };
+    (ty, obs)
 }
 
 fn lower_type_expr_body_with_capture_cycle_initial<'db>(
@@ -498,8 +600,36 @@ fn lower_type_expr_body_with_capture_cycle_initial<'db>(
     _: Partial<Body<'db>>,
     _: ConstCaptureEnv<'db>,
     _: ConstBodyLowering,
-) -> TyId<'db> {
-    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        TyId::invalid(db, InvalidCause::TypeLoweringCycle),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+fn lower_type_expr_body_with_capture_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _: Partial<Body<'db>>,
+    _: ConstCaptureEnv<'db>,
+    _: ConstBodyLowering,
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
 }
 
 pub(super) fn infer_type_expr_expected_ty<'db>(
@@ -752,15 +882,6 @@ pub(super) fn build_stuck_type_eval<'db>(
     )
 }
 
-fn lower_type_expr_body_cycle_initial<'db>(
-    db: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
-    _: Partial<Body<'db>>,
-    _: ConstBodyLowering,
-) -> TyId<'db> {
-    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
-}
-
 /// How an anonymous constant that is a lone path lowers: to the constant,
 /// trait constant, const type or unit variant it names. `None` when the body
 /// is not such a path, and lowering checks it as a body of its own.
@@ -960,7 +1081,10 @@ fn lower_trait_family<'db>(
         }
     }
     args.extend(bindings.into_iter().map(|(_, value)| value));
-    TyId::foldl(db, head, &args)
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    let ty = TyId::foldl_with_observations(db, head, &args, &mut obs);
+    lowering_cx.record_observations(db, obs);
+    ty
 }
 
 /// A super trait of `trait_`, directly or through others, that declares the
@@ -1012,7 +1136,7 @@ pub(crate) fn lower_type_position_path<'db>(
     )?;
     Ok(match res {
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
-        res => lower_non_type_path_resolution(db, res, scope, assumptions, position),
+        res => lower_non_type_path_resolution(db, res, scope, assumptions, position, lowering_cx),
     })
 }
 
@@ -1025,6 +1149,7 @@ fn lower_non_type_path_resolution<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
+    lowering_cx: &LoweringContext<'db>,
 ) -> TyId<'db> {
     match res {
         PathRes::Const(const_def, ty) => {
@@ -1055,11 +1180,14 @@ fn lower_non_type_path_resolution<'db>(
                 .map(|b| b.instantiate(db, inst.args(db)))
             {
                 let assoc = AssocConstUse::new(scope, assumptions, inst, name);
-                if let Some(const_ty) = super::const_ty::const_ty_or_abstract_from_assoc_const_use(
-                    db,
-                    assoc,
-                    expected_ty,
-                ) {
+                let (const_ty, obs) =
+                    super::const_ty::const_ty_or_abstract_from_assoc_const_use_with_observations(
+                        db,
+                        assoc,
+                        expected_ty,
+                    );
+                lowering_cx.record_observations(db, obs);
+                if let Some(const_ty) = const_ty {
                     TyId::const_ty(db, const_ty)
                 } else {
                     TyId::invalid(db, InvalidCause::Other)
@@ -1073,13 +1201,14 @@ fn lower_non_type_path_resolution<'db>(
                 super::const_ty::inherent_const_expected_ty(db, impl_, recv_ty, name)
             {
                 let use_ = InherentConstUse::new(scope, assumptions, impl_, recv_ty, name);
-                if let Some(const_ty) =
-                    super::const_ty::const_ty_or_abstract_from_inherent_const_use(
+                let (const_ty, obs) =
+                    super::const_ty::const_ty_or_abstract_from_inherent_const_use_with_observations(
                         db,
                         use_,
                         expected_ty,
-                    )
-                {
+                    );
+                lowering_cx.record_observations(db, obs);
+                if let Some(const_ty) = const_ty {
                     TyId::const_ty(db, const_ty)
                 } else {
                     TyId::invalid(db, InvalidCause::Other)
@@ -1106,19 +1235,47 @@ fn lower_non_type_path_resolution<'db>(
     }
 }
 
-fn lower_hir_ty_cycle_initial<'db>(
+fn lower_hir_ty_with_evidence_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _ty: HirTyId<'db>,
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
-) -> TyId<'db> {
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
     // On cycles during type lowering, treat the type as invalid. The cause
     // renders a diagnostic at the use site: cyclic shapes are normally
     // rejected by dedicated checks first (alias cycles, recursive types,
     // cyclic trait bounds), so any cycle that converges to this value is a
     // shape those checks missed and must not be silently invalid.
-    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+    (
+        TyId::invalid(db, InvalidCause::TypeLoweringCycle),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+fn lower_hir_ty_with_evidence_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    mut value: (
+        TyId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _ty: HirTyId<'db>,
+    _scope: ScopeId<'db>,
+    _assumptions: PredicateListId<'db>,
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    value.1 = last.1.union(db, value.1);
+    value
 }
 
 fn lower_const_ty_ty<'db>(
@@ -1276,7 +1433,10 @@ pub(crate) fn func_implicit_param_plan<'db>(
 }
 
 /// Lowers the given type alias to [`TyAlias`].
-#[salsa::tracked(cycle_initial=lower_type_alias_cycle_initial)]
+#[salsa::tracked(
+    cycle_initial = lower_type_alias_cycle_initial,
+    cycle_fn = lower_type_alias_cycle_fn
+)]
 pub(crate) fn lower_type_alias<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: HirTypeAlias<'db>,
@@ -1284,7 +1444,10 @@ pub(crate) fn lower_type_alias<'db>(
     crate::core::semantic::lower_type_alias_body(db, alias)
 }
 
-#[salsa::tracked(cycle_initial=lower_type_alias_cycle_initial)]
+#[salsa::tracked(
+    cycle_initial = lower_type_alias_cycle_initial,
+    cycle_fn = lower_type_alias_cycle_fn
+)]
 pub(crate) fn lower_type_alias_deferred<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: HirTypeAlias<'db>,
@@ -1371,6 +1534,7 @@ fn lower_type_alias_from_hir_in_mode<'db>(
                 db,
                 TyId::invalid(db, InvalidCause::ParseError),
                 Vec::new(),
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
             ),
             param_set,
         };
@@ -1414,10 +1578,11 @@ fn lower_type_alias_from_hir_in_mode<'db>(
     } else {
         alias_to
     };
+    let observations = lowered.observations;
     let formed_types = lowered.into_template_types(db);
     TyAlias {
         alias,
-        template: TyAliasTemplate::new(db, alias_to, formed_types),
+        template: TyAliasTemplate::new(db, alias_to, formed_types, observations),
         param_set,
     }
 }
@@ -1433,9 +1598,29 @@ fn lower_type_alias_cycle_initial<'db>(
             db,
             TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias])),
             Vec::new(),
+            crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
         ),
         param_set: GenericParamTypeSet::empty(db, alias.scope()),
     }
+}
+
+fn lower_type_alias_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &TyAlias<'db>,
+    mut value: TyAlias<'db>,
+    _alias: HirTypeAlias<'db>,
+) -> TyAlias<'db> {
+    let obs = last.observations(db).union(db, value.observations(db));
+    if obs != value.observations(db) {
+        value.template = TyAliasTemplate::new(
+            db,
+            value.template.rhs(db),
+            value.template.formed_types(db).clone(),
+            obs,
+        );
+    }
+    value
 }
 
 #[doc(hidden)]
@@ -1490,6 +1675,8 @@ struct TyAliasTemplate<'db> {
     #[returns(copy)]
     rhs: TyId<'db>,
     formed_types: Vec<TyId<'db>>,
+    #[returns(copy)]
+    observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 impl<'db> TyAlias<'db> {
@@ -1499,6 +1686,13 @@ impl<'db> TyAlias<'db> {
 
     pub fn alias_to(&self, db: &'db dyn HirAnalysisDb) -> Binder<'db, TyId<'db>> {
         Binder::bind(self.alias.into(), self.template.rhs(db))
+    }
+
+    pub(crate) fn observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+        self.template.observations(db)
     }
 
     pub(crate) fn formed_types(&self, db: &'db dyn HirAnalysisDb) -> &'db [TyId<'db>] {

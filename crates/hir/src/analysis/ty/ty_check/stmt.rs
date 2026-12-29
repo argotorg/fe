@@ -3,7 +3,9 @@ use salsa::SalsaValue;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::method_selection::{MethodCandidate, select_method_candidate},
+    name_resolution::method_selection::{
+        MethodCandidate, select_method_candidate_with_observations,
+    },
 };
 use crate::core::hir_def::{
     BindingMarker, CondId, Expr, ExprId, FuncParamName, IdentId, ModeMarker, Partial, Pat, PatId,
@@ -25,7 +27,7 @@ use crate::analysis::ty::{
     fold::{TyFoldable, TyFolder},
     shape::Shape,
     trait_def::{AssocBinding, TraitInstId},
-    trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
+    trait_resolution::{GoalSatisfiability, TraitSolveCx},
     ty_def::{BorrowKind, InvalidCause, Kind, TyId, TyVarSort},
     visitor::TyVisitable,
 };
@@ -649,7 +651,12 @@ impl<'db> TyChecker<'db> {
                 IndexMap::new(),
                 ModeMarker::None,
             );
-            match is_goal_satisfiable(self.db, solve_cx, inst) {
+            let (res, obs) =
+                crate::analysis::ty::trait_resolution::is_goal_satisfiable_with_evidence(
+                    self.db, solve_cx, inst,
+                );
+            self.env.record_observations(obs);
+            match res {
                 GoalSatisfiability::Satisfied(_) => inst.project_assoc_ty(self.db, base),
                 GoalSatisfiability::PendingDependency(reason) => {
                     self.env.defer_for(reason);
@@ -688,7 +695,12 @@ impl<'db> TyChecker<'db> {
                     IndexMap::from_iter([(base, receiver_ty)]),
                     ModeMarker::None,
                 );
-                match is_goal_satisfiable(self.db, solve_cx, goal) {
+                let (res, obs) =
+                    crate::analysis::ty::trait_resolution::is_goal_satisfiable_with_evidence(
+                        self.db, solve_cx, goal,
+                    );
+                self.env.record_observations(obs);
+                match res {
                     GoalSatisfiability::PendingDependency(reason) => {
                         self.env.defer_for(reason);
                         false
@@ -762,6 +774,8 @@ impl<'db> TyChecker<'db> {
                 .get(&IdentId::new(this.db, name.to_string()))?;
             let func_ty = this.instantiate_trait_method_to_term(method, receiver_ty, inst);
             let mut callable = Callable::new(this.db, func_ty, span.clone(), Some(inst)).ok()?;
+            this.env
+                .record_observations(callable.signature_observations(this.db));
             if mutates && method.is_maybe_mut(this.db) {
                 callable.set_mode(Some(BorrowKind::Mut));
             }
@@ -824,14 +838,16 @@ impl<'db> TyChecker<'db> {
             receiver_ty
         };
         let canonical = Canonicalized::new(self.db, receiver_ty);
-        let (cand, confirm) = match select_method_candidate(
+        let (selected, obs) = select_method_candidate_with_observations(
             self.db,
             &canonical,
             IdentId::new(self.db, method.to_string()),
             self.env.scope(),
             self.env.assumptions(),
             Some(trait_def),
-        ) {
+        );
+        self.env.record_observations(obs);
+        let (cand, confirm) = match selected {
             Ok(MethodCandidate::TraitMethod(cand)) => (cand, false),
             Ok(MethodCandidate::NeedsConfirmation(cand)) => (cand, true),
             _ => return None,

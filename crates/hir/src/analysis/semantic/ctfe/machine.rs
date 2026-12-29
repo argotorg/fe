@@ -44,7 +44,6 @@ use crate::{
                 concrete_usize, ctfe_extern_intrinsic_kind,
             },
             evidence::EvidenceList,
-            normalize::normalize_ty,
             provider::AddressSpace,
             trait_resolution::PredicateListId,
             ty_check::{
@@ -65,7 +64,7 @@ use super::{
         BlockedFrame, EvalEvidence, EvalReport, EvalResult, EvalStop, FoldAttempt, FoldMissReason,
     },
     request::VerifiedConstValueId,
-    service::force_const_term_value_with_steps,
+    service::force_const_term_value_with_steps_and_observations,
 };
 
 #[salsa::tracked(returns(ref))]
@@ -261,7 +260,11 @@ enum EvmModularArithmetic {
 // initial value; the machine's ref site keeps that error shape stable across
 // iterations (see `SExpr::Const(SConst::Ref(..))` in `eval_expr`), so the
 // cycle converges to a recursion error instead of panicking.
-#[salsa::tracked(returns(clone), cycle_initial=eval_const_instance_with_evidence_cycle_initial)]
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = eval_const_instance_with_evidence_cycle_initial,
+    cycle_fn = eval_const_instance_with_evidence_cycle_fn
+)]
 pub fn eval_const_instance_with_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -283,8 +286,24 @@ pub fn eval_const_instance_with_evidence<'db>(
         outcome,
         evidence: EvalEvidence {
             reflected_ingots: machine.reflected_ingots,
+            observations: machine.observations.get(),
         },
     }
+}
+
+fn eval_const_instance_with_evidence_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &EvalReport<'db, SemConstId<'db>>,
+    mut value: EvalReport<'db, SemConstId<'db>>,
+    _instance: SemanticInstance<'db>,
+    _profile: EvalProfile,
+) -> EvalReport<'db, SemConstId<'db>> {
+    value.evidence.observations = last
+        .evidence
+        .observations
+        .union(db, value.evidence.observations);
+    value
 }
 
 fn eval_const_instance_with_evidence_cycle_initial<'db>(
@@ -317,34 +336,69 @@ pub fn eval_const_instance<'db>(
     eval_const_instance_with_profile(db, instance, profile)
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=eval_const_ref_cycle_initial)]
 pub fn eval_const_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     cref: SemanticConstRef<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
+    eval_const_ref_with_evidence(db, cref).outcome
+}
+
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = eval_const_ref_with_evidence_cycle_initial,
+    cycle_fn = eval_const_ref_with_evidence_cycle_fn
+)]
+pub(crate) fn eval_const_ref_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cref: SemanticConstRef<'db>,
+) -> EvalReport<'db, SemConstId<'db>> {
     let profile = requested_eval_profile_for_owner(db, cref.instance(db).owner(db));
     let config = CtfeConfig {
         profile,
         ..CtfeConfig::default()
     };
     let mut machine = CtfeMachine::new(db, config);
-    machine
+    let outcome = machine
         .eval_root(
             SemanticInstance::new(db, cref.instance(db)),
             Vec::new(),
             cref.origin(db),
         )
-        .into()
+        .into();
+    EvalReport {
+        outcome,
+        evidence: EvalEvidence {
+            reflected_ingots: machine.reflected_ingots,
+            observations: machine.observations.get(),
+        },
+    }
 }
 
-fn eval_const_ref_cycle_initial<'db>(
+fn eval_const_ref_with_evidence_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     cref: SemanticConstRef<'db>,
-) -> EvalOutcome<'db, SemConstId<'db>> {
-    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
-        origin: cref.origin(db),
-    }))
+) -> EvalReport<'db, SemConstId<'db>> {
+    EvalReport {
+        outcome: EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
+            origin: cref.origin(db),
+        })),
+        evidence: EvalEvidence::default(),
+    }
+}
+
+fn eval_const_ref_with_evidence_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &EvalReport<'db, SemConstId<'db>>,
+    mut value: EvalReport<'db, SemConstId<'db>>,
+    _cref: SemanticConstRef<'db>,
+) -> EvalReport<'db, SemConstId<'db>> {
+    value.evidence.observations = last
+        .evidence
+        .observations
+        .union(db, value.evidence.observations);
+    value
 }
 
 pub fn eval_body_owner_const_with_evidence<'db>(
@@ -382,13 +436,26 @@ pub fn eval_body_owner_const<'db>(
     eval_body_owner_const_with_profile(db, owner, subst, profile)
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=eval_body_owner_const_with_args_cycle_initial)]
 pub fn eval_body_owner_const_with_args<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
     args: Vec<SemConstId<'db>>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
+    eval_body_owner_const_with_args_with_evidence(db, owner, subst, args).outcome
+}
+
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = eval_body_owner_const_with_args_cycle_initial,
+    cycle_fn = eval_body_owner_const_with_args_cycle_fn
+)]
+pub(crate) fn eval_body_owner_const_with_args_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+    args: Vec<SemConstId<'db>>,
+) -> EvalReport<'db, SemConstId<'db>> {
     let key = SemanticInstanceKey::of(
         db,
         owner,
@@ -397,7 +464,23 @@ pub fn eval_body_owner_const_with_args<'db>(
         ImplEnv::empty(db, owner.scope()),
         EvidenceList::none(db),
     );
-    execute_resolved_const_computation(db, key, args, CtfeConfig::default(), SemOrigin::Body(owner))
+    let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    let outcome = execute_resolved_const_computation_with_steps_and_observations(
+        db,
+        key,
+        args,
+        CtfeConfig::default(),
+        SemOrigin::Body(owner),
+        &mut 0,
+        &mut observations,
+    );
+    EvalReport {
+        outcome,
+        evidence: EvalEvidence {
+            reflected_ingots: Vec::new(),
+            observations,
+        },
+    }
 }
 
 /// Evaluates a `core::derive::Derive` hook (`requires`, `interface`, or
@@ -528,10 +611,12 @@ fn eval_meta_hook<'db>(
         outcome,
         evidence: EvalEvidence {
             reflected_ingots: machine.reflected_ingots,
+            observations: machine.observations.get(),
         },
     }
 }
 
+#[cfg(test)]
 pub(super) fn execute_resolved_const_computation<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
@@ -539,16 +624,26 @@ pub(super) fn execute_resolved_const_computation<'db>(
     config: CtfeConfig,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
-    execute_resolved_const_computation_with_steps(db, key, args, config, origin, &mut 0)
+    let mut observations = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    execute_resolved_const_computation_with_steps_and_observations(
+        db,
+        key,
+        args,
+        config,
+        origin,
+        &mut 0,
+        &mut observations,
+    )
 }
 
-pub(super) fn execute_resolved_const_computation_with_steps<'db>(
+pub(super) fn execute_resolved_const_computation_with_steps_and_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
     args: Vec<SemConstId<'db>>,
     config: CtfeConfig,
     origin: SemOrigin<'db>,
     steps: &mut usize,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
     let mut machine = CtfeMachine::new(db, config);
     machine.steps = *steps;
@@ -563,6 +658,7 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
         Err(stop) => EvalOutcome::from(Err(stop)),
     };
     *steps = machine.steps;
+    *observations = observations.union(db, machine.observations.get());
     outcome
 }
 
@@ -572,10 +668,29 @@ fn eval_body_owner_const_with_args_cycle_initial<'db>(
     owner: BodyOwner<'db>,
     _subst: GenericSubst<'db>,
     _args: Vec<SemConstId<'db>>,
-) -> EvalOutcome<'db, SemConstId<'db>> {
-    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
-        origin: SemOrigin::Body(owner),
-    }))
+) -> EvalReport<'db, SemConstId<'db>> {
+    EvalReport {
+        outcome: EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
+            origin: SemOrigin::Body(owner),
+        })),
+        evidence: EvalEvidence::default(),
+    }
+}
+
+fn eval_body_owner_const_with_args_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &EvalReport<'db, SemConstId<'db>>,
+    mut value: EvalReport<'db, SemConstId<'db>>,
+    _owner: BodyOwner<'db>,
+    _subst: GenericSubst<'db>,
+    _args: Vec<SemConstId<'db>>,
+) -> EvalReport<'db, SemConstId<'db>> {
+    value.evidence.observations = last
+        .evidence
+        .observations
+        .union(db, value.evidence.observations);
+    value
 }
 
 pub(super) struct OptionalFoldBudget<'db> {
@@ -764,6 +879,9 @@ struct CtfeMachine<'db, 'body> {
     reflected_evidence_memo: rustc_hash::FxHashSet<TyId<'db>>,
     /// Per-evaluation cache of visible field declaration indices.
     visible_field_indices: FxHashMap<VisibleFieldIndexKey<'db>, VisibleFieldIndex>,
+    /// Non-accumulated trust and method-fallback observations gathered during
+    /// this evaluation.
+    observations: std::cell::Cell<crate::analysis::semantic::access::trust::EvalObservations<'db>>,
     /// Monotonic counter for lexically closed compile-time bindings and pattern scopes.
     next_scope_id: u64,
     /// Active cross-package `Derive` subject visibility delegation:
@@ -1465,6 +1583,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             reflected_ingots: Vec::new(),
             reflected_evidence_memo: rustc_hash::FxHashSet::default(),
             visible_field_indices: FxHashMap::default(),
+            observations: std::cell::Cell::new(
+                crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+            ),
             next_scope_id: 1,
             derive_subject_delegation: None,
             trust_root: None,
@@ -1522,6 +1643,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let value = if let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db)
             && func.is_extern(self.db)
         {
+            // Direct embedded-builtin extern evaluations (forced via
+            // `service.rs::ForceContext::execute_body`) intentionally leave
+            // `trust_root` unset and propagate `self.observations` to their
+            // enclosing `CtfeMachine::force_term` / `LoweringContext` consumer,
+            // which enforces the requesting package's trust root.
+            let owner_ingot = func.scope().ingot(self.db);
+            if self.trust_root.is_none()
+                && !common::stdlib::is_embedded_builtin(owner_ingot.base(self.db))
+            {
+                self.trust_root = Some(owner_ingot);
+            }
             self.admit_extern_call(func, mode, origin)?;
             let body = instance
                 .admitted_body(self.db)
@@ -1559,6 +1691,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 message: "CTFE completed with a symbolic machine value".into(),
             }));
         }
+        self.check_observed_trust(self.observations.get(), origin)?;
         Ok(value)
     }
 
@@ -1638,6 +1771,76 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(CtfeValue::concrete(self.db, value))
     }
 
+    fn record_observations(
+        &self,
+        observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        if !observations.is_empty() {
+            self.observations
+                .set(self.observations.get().union(self.db, observations));
+        }
+    }
+
+    fn check_observed_trust(
+        &self,
+        observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        if let Some(root) = self.trust_root
+            && let Err(message) =
+                crate::analysis::semantic::access::trust::check_observed_unsafe_trust(
+                    self.db,
+                    root,
+                    observations,
+                )
+        {
+            return Err(CtfeError::InvalidOperation { origin, message });
+        }
+        Ok(())
+    }
+
+    fn record_observations_checked(
+        &self,
+        observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        self.record_observations(observations);
+        self.check_observed_trust(observations, origin)
+    }
+
+    fn normalize_ty_recording(
+        &self,
+        ty: TyId<'db>,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+    ) -> TyId<'db> {
+        let (ty, obs) = crate::analysis::ty::normalize::normalize_ty_with_observations(
+            self.db,
+            ty,
+            scope,
+            assumptions,
+        );
+        self.record_observations(obs);
+        ty
+    }
+
+    fn normalize_ty_checked(
+        &self,
+        ty: TyId<'db>,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<TyId<'db>, CtfeError<'db>> {
+        let (ty, obs) = crate::analysis::ty::normalize::normalize_ty_with_observations(
+            self.db,
+            ty,
+            scope,
+            assumptions,
+        );
+        self.record_observations_checked(obs, origin)?;
+        Ok(ty)
+    }
+
     fn force_term(
         &mut self,
         term: ConstTyId<'db>,
@@ -1651,15 +1854,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .saturating_sub(self.frames.len().saturating_sub(self.const_stack.len())),
             ..self.config
         };
-        force_const_term_value_with_steps(self.db, term, config, origin, &mut self.steps)
-            .into_result()
-            .map_err(|stop| match stop {
-                EvalStop::Blocked(mut info) => {
-                    info.demand = demand;
-                    EvalStop::Blocked(info)
-                }
-                stop => stop,
-            })
+        let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+        let res = force_const_term_value_with_steps_and_observations(
+            self.db,
+            term,
+            config,
+            origin,
+            &mut self.steps,
+            &mut obs,
+        );
+        self.record_observations_checked(obs, origin)?;
+        res.into_result().map_err(|stop| match stop {
+            EvalStop::Blocked(mut info) => {
+                info.demand = demand;
+                EvalStop::Blocked(info)
+            }
+            stop => stop,
+        })
     }
 
     fn eval_expr_with_locals(
@@ -1760,6 +1971,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
         let owner = instance.key(self.db).owner(self.db);
+        if let Some(url) =
+            crate::analysis::semantic::access::trust::direct_unsafe_const_package(self.db, owner)
+        {
+            self.observations
+                .set(self.observations.get().with_unsafe_const(self.db, url));
+        }
         if let Err(message) = crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
             self.db,
             *self
@@ -1767,16 +1984,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .get_or_insert_with(|| owner.scope().ingot(self.db)),
             owner,
         ) {
-            return Err(CtfeError::InvalidOperation { origin, message }.into());
+            return Err(CtfeError::InvalidOperation {
+                origin: SemOrigin::Body(owner),
+                message,
+            }
+            .into());
         }
         let body = self.const_evaluable_body(instance, origin)?;
         if let Some(root) = self.trust_root
-            && root != owner.scope().ingot(self.db)
             && let Err(message) = crate::analysis::semantic::access::trust::check_inference_trust(
                 self.db, root, owner,
             )
         {
-            return Err(CtfeError::InvalidOperation { origin, message }.into());
+            return Err(CtfeError::InvalidOperation {
+                origin: SemOrigin::Body(owner),
+                message,
+            }
+            .into());
         }
         // Const-item frames are exempt from the limit: the const stack's
         // cycle check already bounds them (each const is evaluated at most
@@ -2113,7 +2337,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn const_evaluable_body(
-        &self,
+        &mut self,
         instance: SemanticInstance<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, &'body SemanticBody<'db>> {
@@ -2140,6 +2364,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     self.admit_instance_effects(instance.key(self.db), origin)?;
                 }
                 let inferred = infer_body(self.db, owner);
+                self.record_observations(inferred.1.observations());
                 if let Some(message) = inferred.1.pending_dependency() {
                     return Err(CtfeError::PendingDependency {
                         origin,
@@ -3237,15 +3462,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .generic_args(self.db)
             .first()
             .ok_or(CtfeError::NotConstEvaluable { origin })?;
-        let ty = normalize_ty(
-            self.db,
+        let ty = self.normalize_ty_checked(
             ty,
             instance.key(self.db).owner(self.db).scope(),
             instance
                 .key(self.db)
                 .instantiate_typed_body(self.db)
                 .assumptions(),
-        );
+            origin,
+        )?;
         let size = runtime_size_bytes(self.db, ty)
             .map_err(|error| match error {
                 RuntimeSizeError::Overflow => CtfeError::ArithmeticOverflow { origin },
@@ -3558,6 +3783,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             steps: &'a mut usize,
             step_limit: usize,
             origin: SemOrigin<'db>,
+            observations: &'a std::cell::Cell<
+                crate::analysis::semantic::access::trust::EvalObservations<'db>,
+            >,
             step_error: Option<CtfeError<'db>>,
         }
         impl IngotCollector<'_, '_> {
@@ -3616,12 +3844,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             if !self.check_nesting(inst) {
                                 break;
                             }
-                            let inst = normalize_ty(
-                                self.db,
-                                inst,
-                                adt.scope(self.db),
-                                PredicateListId::empty_list(self.db),
-                            );
+                            let (inst, obs) =
+                                crate::analysis::ty::normalize::normalize_ty_with_observations(
+                                    self.db,
+                                    inst,
+                                    adt.scope(self.db),
+                                    PredicateListId::empty_list(self.db),
+                                );
+                            if !obs.is_empty() {
+                                self.observations
+                                    .set(self.observations.get().union(self.db, obs));
+                            }
                             let projected = field.skip_binder().has_projection(self.db);
                             self.work
                                 .push(EnterTy(inst, epoch + usize::from(projected)));
@@ -3778,10 +4011,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             steps: &mut self.steps,
             step_limit: self.config.step_limit,
             origin,
+            observations: &self.observations,
             step_error: None,
         };
         collector.run();
-        if let Some(error) = collector.step_error {
+        let step_error = collector.step_error;
+        self.check_observed_trust(self.observations.get(), origin)?;
+        if let Some(error) = step_error {
             return Err(error.into());
         }
         for ingot in discovered {
@@ -3969,15 +4205,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ty: TyId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, TyId<'db>> {
-        let ty = normalize_ty(
-            self.db,
+        let ty = self.normalize_ty_checked(
             ty,
             instance.key(self.db).owner(self.db).scope(),
             instance
                 .key(self.db)
                 .instantiate_typed_body(self.db)
                 .assumptions(),
-        );
+            origin,
+        )?;
         CtfeError::check_pending(self.db, origin, ty)?;
         if ty.has_invalid(self.db) {
             if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
@@ -6489,12 +6725,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 return Err(CtfeError::OutOfBounds { origin });
             }
             let args = unwrapped.generic_args(self.db);
-            return Ok(normalize_ty(
-                self.db,
+            return self.normalize_ty_checked(
                 instantiate_adt_field_shape(self.db, adt_def, 0, written_index, args),
                 adt_def.scope(self.db),
                 PredicateListId::empty_list(self.db),
-            ));
+                origin,
+            );
         }
         if unwrapped.is_tuple(self.db) {
             let (_, elems) = unwrapped.decompose_ty_app(self.db);
@@ -6575,12 +6811,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let scope = adt.scope(self.db);
                 let empty =
                     crate::analysis::ty::trait_resolution::PredicateListId::empty_list(self.db);
-                Ok(normalize_ty(
-                    self.db,
-                    field_ty.instantiate(self.db, args),
-                    scope,
-                    empty,
-                ))
+                self.normalize_ty_checked(field_ty.instantiate(self.db, args), scope, empty, origin)
             }
         }
     }
@@ -7013,12 +7244,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .generic_args(self.db)
             .first()
             .ok_or(CtfeError::NotConstEvaluable { origin })?;
-        let ty = normalize_ty(
-            self.db,
+        let ty = self.normalize_ty_checked(
             ty,
             key.owner(self.db).scope(),
             key.instantiate_typed_body(self.db).assumptions(),
-        );
+            origin,
+        )?;
         let slots = storage_slot_span(self.db, ty)
             .map_err(|_| CtfeError::InvalidOperation {
                 origin,
@@ -7041,8 +7272,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let n = *key.subst(self.db).generic_args(self.db).first()?;
         concrete_usize(
             self.db,
-            normalize_ty(
-                self.db,
+            self.normalize_ty_recording(
                 n,
                 key.owner(self.db).scope(),
                 key.instantiate_typed_body(self.db).assumptions(),
@@ -7759,7 +7989,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let ty = match op {
             TypeConstructOp::Apply { base } => {
                 use crate::analysis::ty::ty_check::{
-                    TypeConstructor, instantiate_constructed_alias,
+                    TypeConstructor, instantiate_constructed_alias_with_observations,
                 };
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
@@ -7802,18 +8032,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         let (adt_base, prefix_args) = ty.decompose_ty_app(self.db);
                         operands.splice(..0, prefix_args.iter().copied());
                         if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db) {
-                            operands = adt
-                                .param_set(self.db)
-                                .complete_args(
-                                    self.db,
-                                    &[],
-                                    &operands,
-                                    DefaultApplication::StructuralMetadata(&lowering),
-                                )
-                                .map_err(|_| CtfeError::InvalidOperation {
-                                    origin,
-                                    message: "invalid compile-time ADT arguments".into(),
-                                })?;
+                            let completed = adt.param_set(self.db).complete_args(
+                                self.db,
+                                &[],
+                                &operands,
+                                DefaultApplication::StructuralMetadata(&lowering),
+                            );
+                            self.record_observations_checked(lowering.observations(), origin)?;
+                            operands = completed.map_err(|_| CtfeError::InvalidOperation {
+                                origin,
+                                message: "invalid compile-time ADT arguments".into(),
+                            })?;
                         }
                         let mut forms = lowering.take_formed_types();
                         forms.extend_from_slice(&operands);
@@ -7824,15 +8053,22 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             forms,
                         ))
                     }
-                    TypeConstructor::Alias(alias) => instantiate_constructed_alias(
-                        self.db,
-                        &alias,
-                        key.subst(self.db).mapping(self.db).as_ref(),
-                        &operands,
-                        scope,
-                        premise_scope,
-                        assumptions,
-                    ),
+                    TypeConstructor::Alias(alias) => {
+                        let mut obs =
+                            crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+                        let res = instantiate_constructed_alias_with_observations(
+                            self.db,
+                            &alias,
+                            key.subst(self.db).mapping(self.db).as_ref(),
+                            &operands,
+                            scope,
+                            premise_scope,
+                            assumptions,
+                            &mut obs,
+                        );
+                        self.record_observations_checked(obs, origin)?;
+                        res
+                    }
                 };
                 if let Some((ty, _)) = &application {
                     CtfeError::check_pending(self.db, origin, *ty)?;
@@ -7848,7 +8084,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     use crate::analysis::ty::ty_error::{
                         demanded_ground_const_cause, first_invalid_ty_cause,
                     };
-                    let form = normalize_ty(self.db, form, scope, assumptions);
+                    let form = self.normalize_ty_checked(form, scope, assumptions, origin)?;
                     CtfeError::check_pending(self.db, origin, form)?;
                     if let Some(cause) = first_invalid_ty_cause(self.db, form)
                         .or_else(|| demanded_ground_const_cause(self.db, form))
@@ -7859,13 +8095,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 for form in forms {
                     let form = normalize_checked(form)?;
-                    if !crate::analysis::ty::ty_check::constructed_type_is_valid(
-                        self.db,
-                        form,
-                        scope,
-                        premise_scope,
-                        assumptions,
-                    ) {
+                    let mut valid_obs =
+                        crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+                    let valid =
+                        crate::analysis::ty::ty_check::constructed_type_is_valid_with_observations(
+                            self.db,
+                            form,
+                            scope,
+                            premise_scope,
+                            assumptions,
+                            &mut valid_obs,
+                        );
+                    self.record_observations_checked(valid_obs, origin)?;
+                    if !valid {
                         return Err(CtfeError::InvalidOperation {
                             origin,
                             message: "invalid type formed during compile-time type application"
@@ -7887,13 +8129,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: "incomplete compile-time type application".into(),
                     });
                 }
-                if !crate::analysis::ty::ty_check::constructed_type_is_valid(
-                    self.db,
-                    acc,
-                    scope,
-                    premise_scope,
-                    assumptions,
-                ) {
+                let mut valid_obs =
+                    crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+                let valid =
+                    crate::analysis::ty::ty_check::constructed_type_is_valid_with_observations(
+                        self.db,
+                        acc,
+                        scope,
+                        premise_scope,
+                        assumptions,
+                        &mut valid_obs,
+                    );
+                self.record_observations_checked(valid_obs, origin)?;
+                if !valid {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "compile-time type application does not satisfy its declaration requirements".into(),

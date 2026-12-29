@@ -13,7 +13,8 @@ use crate::analysis::name_resolution::{
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::family_fault::{first_non_plain_const_param, refused_family_params};
 use crate::analysis::ty::trait_resolution::{
-    check_written_type_wf, constraint::collect_constraints,
+    check_goals_wf_with_observations, check_ty_wf_with_observations, check_written_type_wf,
+    constraint::collect_constraints,
 };
 use crate::analysis::ty::{
     const_ty::{ConstBodyLowering, ConstTyData, LoweringContext},
@@ -489,6 +490,7 @@ pub(super) struct PredicateFormation<'db> {
     /// The predicate's own diagnostics, reported at its declaration.
     pub(super) diags: Vec<FuncBodyDiag<'db>>,
     pub(super) status: FormationStatus<'db>,
+    pub(super) observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 impl<'db> PredicateFormation<'db> {
@@ -507,9 +509,18 @@ impl<'db> PredicateFormation<'db> {
 pub(super) struct RequirementCheck<'db> {
     pub(super) diags: Vec<FuncBodyDiag<'db>>,
     pub(super) recursive: bool,
+    pub(super) observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 impl<'db> RequirementCheck<'db> {
+    fn record_observations(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        self.observations = self.observations.union(db, observations);
+    }
+
     fn unmet(
         &mut self,
         primary: DynLazySpan<'db>,
@@ -545,8 +556,9 @@ impl<'db> RequirementCheck<'db> {
         self.unmet(primary, unmet.predicate, unmet.failure);
     }
 
-    fn extend(&mut self, other: Self) {
+    fn extend(&mut self, db: &'db dyn HirAnalysisDb, other: Self) {
         self.recursive |= other.recursive;
+        self.observations = self.observations.union(db, other.observations);
         self.diags.extend(other.diags);
     }
 }
@@ -566,7 +578,7 @@ fn unmet_requirement_diag<'db>(
     .into()
 }
 
-#[salsa::tracked(cycle_initial=formation_cycle_initial)]
+#[salsa::tracked(cycle_initial=formation_cycle_initial, cycle_fn=formation_cycle_fn)]
 pub(super) fn check_predicate_formation<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
@@ -575,9 +587,11 @@ pub(super) fn check_predicate_formation<'db>(
     // A condition the parser could not read has no expression to check or
     // evaluate. The parser reported it, at its position.
     if matches!(body.expr(db).data(db, body), Partial::Absent) {
+        let inferred = infer_body(db, owner);
         return PredicateFormation {
-            diags: infer_body(db, owner).0.clone(),
+            diags: inferred.0.clone(),
             status: FormationStatus::IllFormed,
+            observations: inferred.1.observations(),
         };
     }
     // The condition is checked as every body is (`checked_body`).
@@ -585,6 +599,7 @@ pub(super) fn check_predicate_formation<'db>(
         mut diags,
         typed,
         recursive,
+        observations,
     } = checked_body(db, owner);
     // A recursive failure is absorbing, and is reported once, at this predicate.
     let status = if recursive {
@@ -595,7 +610,11 @@ pub(super) fn check_predicate_formation<'db>(
     } else {
         FormationStatus::IllFormed
     };
-    PredicateFormation { diags, status }
+    PredicateFormation {
+        diags,
+        status,
+        observations,
+    }
 }
 
 /// Whether uses of a declaration check `predicate`. A ground predicate, one
@@ -813,7 +832,7 @@ pub(super) fn check_body_requirements<'db>(
     }
     let mut check = checker.check_inferred_types(&entered);
     for (nested, expected) in expression_const_bodies(db, owner, body, typed) {
-        check.extend(anon_const_position_check(db, nested, expected));
+        check.extend(db, anon_const_position_check(db, nested, expected));
     }
     check
 }
@@ -908,9 +927,13 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             if !reported_paths.insert((site, *application)) {
                 continue;
             }
-            if let Some(unmet) =
-                check_path_application(self.db, *application, self.scope, &self.written)
-            {
+            if let Some(unmet) = check_path_application(
+                self.db,
+                *application,
+                self.scope,
+                &self.written,
+                &mut self.check.observations,
+            ) {
                 self.check
                     .unmet_type(site.clone(), unmet, &mut self.entered);
             }
@@ -926,7 +949,13 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         let ty = self.typed.expr_ty(self.db, expr);
         let mut failed = false;
         if !is_function_ty(self.db, ty)
-            && let Some(unmet) = check_type_requirements(self.db, ty, self.scope, &self.written)
+            && let Some(unmet) = check_type_requirements_with_observations(
+                self.db,
+                ty,
+                self.scope,
+                &self.written,
+                &mut self.check.observations,
+            )
         {
             failed = true;
             self.unmet_type_at(expr, unmet);
@@ -939,6 +968,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 headers,
                 self.scope,
                 &self.written,
+                &mut self.check.observations,
             )
         {
             self.unmet_type_at(expr, unmet);
@@ -1001,11 +1031,12 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
     ) {
         if matches!(data.borrowed().to_opt(), Some(Expr::Path(..)))
             && !self.direct_callees.contains(&expr)
-            && let Some(unmet) = check_type_requirements(
+            && let Some(unmet) = check_type_requirements_with_observations(
                 self.db,
                 definition.ret_ty(self.db).instantiate(self.db, args),
                 self.scope,
                 &self.written,
+                &mut self.check.observations,
             )
         {
             self.unmet_type_at(expr, unmet);
@@ -1023,6 +1054,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                     headers,
                     self.scope,
                     &self.written,
+                    &mut self.check.observations,
                 ) {
                     self.unmet_type_at(expr, unmet);
                 }
@@ -1071,13 +1103,15 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             .iter()
             .filter(|&&predicate| checked_at_uses(db, predicate))
         {
-            if let Discharge::Fails(failure) = discharge_requirement(
+            let (discharge, obs) = discharge_requirement(
                 db,
                 WhereClauseOwner::Func(func),
                 predicate,
                 args.to_vec(),
                 premise_owner,
-            ) {
+            );
+            self.check.record_observations(db, obs);
+            if let Discharge::Fails(failure) = discharge {
                 self.check
                     .unmet(expr.span(self.body).into(), predicate, failure);
             }
@@ -1133,7 +1167,13 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 .into_iter()
                 .chain(callable_args.iter().map(|&ty| (ty, true)));
             for (ty, inferred) in types {
-                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported) {
+                while let Some(unmet) = check_type_requirements_with_observations(
+                    db,
+                    ty,
+                    scope,
+                    &reported,
+                    &mut check.observations,
+                ) {
                     reported.insert(unmet.ty);
                     if inferred {
                         check.unmet_inferred(expr.span(body).into(), &unmet);
@@ -1165,6 +1205,7 @@ fn anon_const_position_check<'db>(
         // Evaluation defaults an integer literal's open type, but a copied
         // mutable access is an error all the same.
         let mut check = check_body_requirements(db, owner, typed);
+        check.record_observations(db, typed.observations());
         check.diags.extend(
             diags
                 .iter()
@@ -1184,14 +1225,21 @@ fn anon_const_position_check<'db>(
     // left unevaluated for its uses to check, and nothing has validated the
     // body: then they are all the position's.
     let position = body.scope().parent(db).unwrap_or(body.scope());
-    let lowered = lower_opt_const_body(
+    let lowering_cx = LoweringContext::new();
+    let lowered_const = lower_opt_const_body(
         db,
         Partial::Present(body),
         position,
         typed.assumptions(),
-        &LoweringContext::new(),
-    )
-    .evaluate(db, Some(expected));
+        &lowering_cx,
+    );
+    let (lowered, _, eval_obs) =
+        crate::analysis::ty::const_ty::evaluate_const_ty_in_context_with_observations(
+            db,
+            lowered_const,
+            Some(expected),
+            None,
+        );
     let const_mismatch = lowered
         .ty(db)
         .invalid_cause(db)
@@ -1236,6 +1284,10 @@ fn anon_const_position_check<'db>(
         .collect();
     RequirementCheck {
         diags,
+        observations: typed
+            .observations()
+            .union(db, lowering_cx.observations())
+            .union(db, eval_obs),
         ..RequirementCheck::default()
     }
 }
@@ -1430,6 +1482,7 @@ fn check_path_application<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let declaration = adt_declaration(db, ty)?;
     let arity = collect_generic_params(db, declaration.into())
@@ -1438,7 +1491,7 @@ fn check_path_application<'db>(
     if ty.decompose_ty_app(db).1.len() != arity {
         return None;
     }
-    check_type_requirements(db, ty, scope, reported)
+    check_type_requirements_with_observations(db, ty, scope, reported, observations)
 }
 
 /// The anonymous constants a body writes in expression and pattern
@@ -1713,6 +1766,7 @@ fn check_entered_header<'db>(
     headers: Vec<TyId<'db>>,
     scope: ScopeId<'db>,
     written: &FxHashSet<TyId<'db>>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let body = typed.body()?;
     let mut carried = vec![expr];
@@ -1740,7 +1794,9 @@ fn check_entered_header<'db>(
     headers
         .into_iter()
         .filter(|&header| !carried.iter().any(|&ty| ty_mentions(db, ty, header)))
-        .find_map(|header| check_type_requirements(db, header, scope, written))
+        .find_map(|header| {
+            check_type_requirements_with_observations(db, header, scope, written, observations)
+        })
 }
 
 /// Whether `needle` occurs in `ty`.
@@ -1761,6 +1817,7 @@ pub(super) struct TypeRequirementFailure<'db> {
     failure: RequirementFailure<'db>,
 }
 
+#[cfg(test)]
 pub(crate) fn instantiate_constructed_alias<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
@@ -1770,6 +1827,30 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    instantiate_constructed_alias_with_observations(
+        db,
+        alias,
+        enclosing,
+        args,
+        scope,
+        premise_scope,
+        assumptions,
+        &mut obs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn instantiate_constructed_alias_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
+    enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
+    args: &[TyId<'db>],
+    scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
     if args.len() > alias.param_set.explicit_param_count(db) {
         return None;
     }
@@ -1778,7 +1859,12 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     let owner = alias.alias.into();
     let mut ty = alias.alias_to(db).instantiate_identity();
     let mut forms = alias.formed_types(db).to_vec();
-    let mut bounds = collect_constraints(db, owner).instantiate_identity();
+    let (decl_bounds, decl_obs) =
+        crate::analysis::ty::trait_resolution::constraint::collect_constraints_with_observations(
+            db, owner,
+        );
+    *observations = observations.union(db, decl_obs);
+    let mut bounds = decl_bounds.instantiate_identity();
     // Like the RHS, erased default operands must see the enclosing
     // substitution before the alias arguments are inserted.
     use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
@@ -1800,29 +1886,48 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     } else {
         DefaultApplication::StructuralMetadata(&lowering)
     };
-    let args = alias
-        .param_set
-        .complete_args(db, &[], args, application)
-        .ok()?;
+    let args =
+        alias
+            .param_set
+            .complete_args_with_observations(db, &[], args, application, observations);
+    *observations = observations.union(db, lowering.observations());
+    let args = args.ok()?;
     let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
     let ty = substitute_complete(db, ty, &subst).ok()?;
     let forms = substitute_complete(db, forms, &subst).ok()?;
     let bounds = substitute_complete(db, bounds, &subst).ok()?;
     let args = subst.values();
     let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    (check_goals_wf(db, cx, bounds.list(db)).is_wf()
+    let (bounds_wf, bounds_obs) = check_goals_wf_with_observations(db, cx, bounds.list(db));
+    *observations = observations.union(db, bounds_obs);
+    (bounds_wf.is_wf()
         // A computed default can itself fault even if the RHS erases it
         // and none of its nested forms have requirements.
         && args.iter().all(|&arg| {
             use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
-            let arg = normalize_ty(db, arg, scope, assumptions);
+            let (arg, obs) =
+                crate::analysis::ty::normalize::normalize_ty_with_observations(
+                    db,
+                    arg,
+                    scope,
+                    assumptions,
+                );
+            *observations = observations.union(db, obs);
             first_invalid_ty_cause(db, arg).is_none()
                 && demanded_ground_const_cause(db, arg).is_none()
-                && constructed_type_is_valid(db, arg, scope, premise_scope, assumptions)
+                && constructed_type_is_valid_with_observations(
+                    db,
+                    arg,
+                    scope,
+                    premise_scope,
+                    assumptions,
+                    observations,
+                )
         }))
     .then_some((ty, forms))
 }
 
+#[cfg(test)]
 pub(crate) fn constructed_type_is_valid<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
@@ -1830,21 +1935,52 @@ pub(crate) fn constructed_type_is_valid<'db>(
     premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> bool {
+    let mut obs = crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
+    constructed_type_is_valid_with_observations(db, ty, scope, premise_scope, assumptions, &mut obs)
+}
+
+pub(crate) fn constructed_type_is_valid_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) -> bool {
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    check_ty_wf(db, solve_cx, ty).is_wf()
-        && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
+    let (wf, wf_obs) = check_ty_wf_with_observations(db, solve_cx, ty);
+    *observations = observations.union(db, wf_obs);
+    if !wf.is_wf() {
+        return false;
+    }
+    check_type_requirements_with_observations(
+        db,
+        ty,
+        premise_scope,
+        &FxHashSet::default(),
+        observations,
+    )
+    .is_none()
 }
 
 /// Returns the first unmet requirement in `ty`. Failures of the
 /// applications in `reported` were already reported where those types
 /// entered, so the search continues past them.
-fn check_type_requirements<'db>(
+fn check_type_requirements_with_observations<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
-    check_type_requirements_inner(db, ty, scope, reported, &mut FxHashSet::default())
+    check_type_requirements_inner(
+        db,
+        ty,
+        scope,
+        reported,
+        &mut FxHashSet::default(),
+        observations,
+    )
 }
 
 fn check_type_requirements_inner<'db>(
@@ -1853,13 +1989,16 @@ fn check_type_requirements_inner<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
     seen: &mut FxHashSet<TyId<'db>>,
+    observations: &mut crate::analysis::semantic::access::trust::EvalObservations<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     if !seen.insert(ty) {
         return None;
     }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements_inner(db, arg, scope, reported, seen) {
+        if let Some(failure) =
+            check_type_requirements_inner(db, arg, scope, reported, seen, observations)
+        {
             return Some(failure);
         }
     }
@@ -1901,7 +2040,10 @@ fn check_type_requirements_inner<'db>(
         .iter()
         .filter(|&&predicate| checked_at_uses(db, predicate))
         .find_map(|&predicate| {
-            match discharge_requirement(db, declaration, predicate, args.to_vec(), caller) {
+            let (discharge, obs) =
+                discharge_requirement(db, declaration, predicate, args.to_vec(), caller);
+            *observations = observations.union(db, obs);
+            match discharge {
                 Discharge::Holds => None,
                 Discharge::Fails(failure) => Some(TypeRequirementFailure {
                     ty,
@@ -1912,20 +2054,31 @@ fn check_type_requirements_inner<'db>(
         })
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=requirement_cycle_initial)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial=requirement_cycle_initial,
+    cycle_fn=requirement_cycle_fn
+)]
 fn discharge_requirement<'db>(
     db: &'db dyn HirAnalysisDb,
     declaration: WhereClauseOwner<'db>,
     predicate: Body<'db>,
     args: Vec<TyId<'db>>,
     caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
-    let typed = match &check_predicate_formation(db, predicate).status {
+) -> (
+    Discharge<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    let formation = check_predicate_formation(db, predicate);
+    let mut obs = formation.observations;
+    let typed = match &formation.status {
         FormationStatus::WellFormed(typed) => typed,
         FormationStatus::IllFormed => {
-            return Discharge::Fails(RequirementFailure::NotEstablished);
+            return (Discharge::Fails(RequirementFailure::NotEstablished), obs);
         }
-        FormationStatus::Recursive => return Discharge::Fails(RequirementFailure::Recursive),
+        FormationStatus::Recursive => {
+            return (Discharge::Fails(RequirementFailure::Recursive), obs);
+        }
     };
     let not_instantiable = Discharge::Fails(RequirementFailure::NotInstantiable);
     // The use's arguments name the caller's parameters as its body and
@@ -1935,19 +2088,19 @@ fn discharge_requirement<'db>(
     let args = match caller {
         Some(caller) => match caller_args(db, caller, args) {
             Ok(args) => args,
-            Err(_) => return not_instantiable,
+            Err(_) => return (not_instantiable, obs),
         },
         None => args,
     };
     let Ok(subst) = requirement_subst(db, declaration, &args) else {
-        return not_instantiable;
+        return (not_instantiable, obs);
     };
     // The use leaves the predicate generic when an argument for one of the
     // parameters it mentions still mentions a parameter.
     let mut symbolic = false;
     for &param in predicate_params(db, predicate) {
         let Ok(arg) = substitute_complete(db, param, &subst) else {
-            return not_instantiable;
+            return (not_instantiable, obs);
         };
         symbolic |= arg.has_param(db);
     }
@@ -1965,12 +2118,20 @@ fn discharge_requirement<'db>(
                 Vec::new(),
             );
             let subst = GenericSubst::for_body_owner(db, owner, use_args);
-            match condition_outcome_in(db, owner, subst, impl_env) {
-                ConditionOutcome::True => return Discharge::Holds,
-                ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
+            let (outcome, eval_obs) =
+                condition_outcome_in_with_observations(db, owner, subst, impl_env);
+            obs = obs.union(db, eval_obs);
+            match outcome {
+                ConditionOutcome::True => return (Discharge::Holds, obs),
+                ConditionOutcome::False => {
+                    return (Discharge::Fails(RequirementFailure::False), obs);
+                }
                 // A body that fails its analysis fails whatever the arguments.
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
-                    return Discharge::Fails(RequirementFailure::from_evaluation(&cause));
+                    return (
+                        Discharge::Fails(RequirementFailure::from_evaluation(&cause)),
+                        obs,
+                    );
                 }
                 ConditionOutcome::NotBool
                 | ConditionOutcome::Blocked(_)
@@ -1978,7 +2139,7 @@ fn discharge_requirement<'db>(
             }
         }
         let Ok(key) = predicate_key(db, predicate, typed, &subst) else {
-            return not_instantiable;
+            return (not_instantiable, obs);
         };
         if let Some(key) = &key {
             let size_goal = key.size_equality(db);
@@ -1986,24 +2147,25 @@ fn discharge_requirement<'db>(
                 && a == b
                 && matches!(a, SizePath::Param(_))
             {
-                return Discharge::Holds;
+                return (Discharge::Holds, obs);
             }
             if let Some(caller) = caller {
                 let Ok(premises) = caller_premises(db, caller) else {
-                    return not_instantiable;
+                    return (not_instantiable, obs);
                 };
                 let mut edges = FxHashMap::<_, Vec<_>>::default();
                 for (premise, premise_subst) in premises {
-                    let Some(premise_typed) = check_predicate_formation(db, premise).well_formed()
-                    else {
+                    let formation = check_predicate_formation(db, premise);
+                    obs = obs.union(db, formation.observations);
+                    let Some(premise_typed) = formation.well_formed() else {
                         continue;
                     };
                     let Ok(premise_key) = predicate_key(db, premise, premise_typed, &premise_subst)
                     else {
-                        return not_instantiable;
+                        return (not_instantiable, obs);
                     };
                     if premise_key.as_ref() == Some(key) {
-                        return Discharge::Holds;
+                        return (Discharge::Holds, obs);
                     }
                     if size_goal.is_some()
                         && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
@@ -2015,18 +2177,27 @@ fn discharge_requirement<'db>(
                 if let Some((a, b)) = size_goal
                     && sizes_connected(&edges, a, b)
                 {
-                    return Discharge::Holds;
+                    return (Discharge::Holds, obs);
                 }
             }
         }
-        return Discharge::Fails(if key.is_some() {
-            RequirementFailure::NoMatchingPremise
-        } else {
-            RequirementFailure::NotForwardable
-        });
+        return (
+            Discharge::Fails(if key.is_some() {
+                RequirementFailure::NoMatchingPremise
+            } else {
+                RequirementFailure::NotForwardable
+            }),
+            obs,
+        );
     }
     let owner = BodyOwner::const_predicate(db, predicate);
-    match condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args)) {
+    let (outcome, eval_obs) = condition_outcome_with_observations(
+        db,
+        owner,
+        GenericSubst::for_body_owner(db, owner, args),
+    );
+    obs = obs.union(db, eval_obs);
+    let discharge = match outcome {
         ConditionOutcome::True => Discharge::Holds,
         ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
         ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
@@ -2035,7 +2206,8 @@ fn discharge_requirement<'db>(
         ConditionOutcome::Failed(cause) => {
             Discharge::Fails(RequirementFailure::from_evaluation(&cause))
         }
-    }
+    };
+    (discharge, obs)
 }
 
 // A requirement reached again while it is being discharged depends on itself.
@@ -2046,8 +2218,37 @@ fn requirement_cycle_initial<'db>(
     _predicate: Body<'db>,
     _args: Vec<TyId<'db>>,
     _caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
-    Discharge::Fails(RequirementFailure::Recursive)
+) -> (
+    Discharge<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (
+        Discharge::Fails(RequirementFailure::Recursive),
+        crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn requirement_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &(
+        Discharge<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    value: (
+        Discharge<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ),
+    _declaration: WhereClauseOwner<'db>,
+    _predicate: Body<'db>,
+    _args: Vec<TyId<'db>>,
+    _caller: Option<GenericParamOwner<'db>>,
+) -> (
+    Discharge<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    (value.0, last.1.union(db, value.1))
 }
 
 // A predicate reached again while its formation is checked depends on
@@ -2060,7 +2261,19 @@ fn formation_cycle_initial<'db>(
     PredicateFormation {
         diags: vec![BodyDiag::RecursiveConstRequirement(body.span().into()).into()],
         status: FormationStatus::Recursive,
+        observations: crate::analysis::semantic::access::trust::EvalObservations::EMPTY,
     }
+}
+
+fn formation_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _cycle: &salsa::Cycle,
+    last: &PredicateFormation<'db>,
+    mut value: PredicateFormation<'db>,
+    _body: Body<'db>,
+) -> PredicateFormation<'db> {
+    value.observations = last.observations.union(db, value.observations);
+    value
 }
 /// The assumptions a type written at `scope` is lowered with.
 fn assumptions_at<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> PredicateListId<'db> {
@@ -2695,16 +2908,32 @@ fn written_type_check_query<'db>(
                         .flatten()
                         .copied()
                         .collect();
+                    let mut ignored_obs =
+                        crate::analysis::semantic::access::trust::EvalObservations::EMPTY;
                     let unmet = written
                         .valid_lowered(db)
-                        .and_then(|ty| check_type_requirements(db, ty, written.scope, &nested))
+                        .and_then(|ty| {
+                            check_type_requirements_with_observations(
+                                db,
+                                ty,
+                                written.scope,
+                                &nested,
+                                &mut ignored_obs,
+                            )
+                        })
                         .or_else(|| {
                             written
                                 .requirements
                                 .applications
                                 .iter()
                                 .find_map(|&application| {
-                                    check_path_application(db, application, written.scope, &nested)
+                                    check_path_application(
+                                        db,
+                                        application,
+                                        written.scope,
+                                        &nested,
+                                        &mut ignored_obs,
+                                    )
                                 })
                         });
                     unmet.map(|unmet| {

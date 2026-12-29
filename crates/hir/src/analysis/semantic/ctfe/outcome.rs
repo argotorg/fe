@@ -39,6 +39,7 @@ pub enum ConstDemandKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
 pub struct EvalEvidence<'db> {
     pub reflected_ingots: Vec<Ingot<'db>>,
+    pub(crate) observations: crate::analysis::semantic::access::trust::EvalObservations<'db>,
 }
 
 /// Compile-time evaluation outcome paired with recorded package evidence.

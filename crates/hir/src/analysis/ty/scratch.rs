@@ -8,7 +8,7 @@ use super::{
     const_ty::{ConstTyData, ConstTyId},
     fold::{TyFoldable, TyFolder},
     trait_def::{ImplementorId, TraitInstId},
-    trait_lower::{TraitRefLowerError, lower_trait_ref},
+    trait_lower::{TraitRefLowerError, lower_trait_ref_with_observations},
     trait_resolution::PredicateListId,
     ty_def::{Kind, TyData, TyId},
     unify::{Snapshot, Unifiable, UnificationResult, UnificationStore, UnificationTable},
@@ -190,15 +190,16 @@ where
         assumptions: PredicateListId<'db>,
         owner_self: Option<ScratchTy<'q, 'db>>,
     ) -> Result<ScratchTraitInst<'q, 'db>, TraitRefLowerError<'db>> {
-        lower_trait_ref(
+        let (inst, obs) = lower_trait_ref_with_observations(
             self.db,
             self_ty.raw,
             trait_ref,
             scope,
             assumptions,
             owner_self.map(|owner| owner.raw),
-        )
-        .map(ScratchTraitInst::new)
+        );
+        self.table.record_observations(obs);
+        inst.map(ScratchTraitInst::new)
     }
 
     pub(crate) fn with_impl_assoc_ty<R>(
@@ -242,6 +243,17 @@ where
         db: &'db dyn HirAnalysisDb,
         f: impl for<'q> FnOnce(&mut MaterializedCx<'q, 'db, Q>) -> R,
     ) -> R {
+        self.with_materialized_with_observations(db, f).0
+    }
+
+    pub(crate) fn with_materialized_with_observations<R>(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        f: impl for<'q> FnOnce(&mut MaterializedCx<'q, 'db, Q>) -> R,
+    ) -> (
+        R,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
         let mut table = UnificationTable::new(db);
         let mut materializer = ScratchMaterializer::new(&mut table, FxHashMap::default());
         let query_raw = self.canonical().value().fold_with(db, &mut materializer);
@@ -264,7 +276,8 @@ where
             canonical_to_original: self.subst().clone(),
             _brand: PhantomData,
         };
-        f(&mut cx)
+        let result = f(&mut cx);
+        (result, cx.table.take_observations())
     }
 }
 

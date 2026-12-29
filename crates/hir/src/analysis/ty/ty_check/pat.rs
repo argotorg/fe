@@ -21,7 +21,7 @@ use crate::analysis::{
         PathResError, QueryDirective, ResolvedVariant,
     },
     semantic::{
-        EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, eval_const_ref,
+        EvalOutcome, SemConstScalar, SemConstValue, SemOrigin,
         instance::resolve_semantic_const_ref, normalize_int_to_shape,
     },
     ty::adt_def::instantiate_adt_field_shape,
@@ -34,7 +34,7 @@ use crate::analysis::{
             BindingRef, ConstructorKind, PatternAnalysisStatus, ValidatedPat, ValidatedPatKind,
         },
         trait_def::TraitInstId,
-        trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
+        trait_resolution::{GoalSatisfiability, TraitSolveCx},
         ty_def::{BorrowKind, InvalidCause, Kind, TyFlags, TyId, TyVarSort},
         visitor::collect_flags,
     },
@@ -263,7 +263,10 @@ impl<'db> TyChecker<'db> {
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
                 let owner = cref.instance(self.db).owner(self.db);
-                (owner, eval_const_ref(self.db, cref))
+                let report =
+                    crate::analysis::semantic::ctfe::eval_const_ref_with_evidence(self.db, cref);
+                self.env.record_observations(report.evidence.observations);
+                (owner, report.outcome)
             }) {
             Some((_, EvalOutcome::Ready(value))) => match value.value(self.db) {
                 SemConstValue::Scalar {
@@ -418,12 +421,13 @@ impl<'db> TyChecker<'db> {
             unreachable!()
         };
         let expected = if let Some(ty) = self.body().quote_info(self.db).tuple_patterns.get(&pat) {
-            let ty = crate::analysis::ty::ty_lower::lower_hir_ty(
+            let (ty, obs) = crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
                 self.db,
                 *ty,
                 self.env.scope(),
                 self.env.assumptions(),
             );
+            self.env.record_observations(obs);
             self.equate_ty(ty, expected, pat.span(self.body()).into())
         } else {
             expected
@@ -652,12 +656,17 @@ impl<'db> TyChecker<'db> {
 
                 let trait_ = inst.def(self.db);
                 if !super::trait_const_goal_has_foreign_params(self.db, inst, self.env.scope())
-                    && let GoalSatisfiability::UnSat(_) = is_goal_satisfiable(
-                        self.db,
-                        TraitSolveCx::new(self.db, self.env.scope())
-                            .with_assumptions(self.env.assumptions()),
-                        inst,
-                    )
+                    && let GoalSatisfiability::UnSat(_) = {
+                        let (res, obs) =
+                            crate::analysis::ty::trait_resolution::is_goal_satisfiable_with_evidence(
+                                self.db,
+                                TraitSolveCx::new(self.db, self.env.scope())
+                                    .with_assumptions(self.env.assumptions()),
+                                inst,
+                            );
+                        self.env.record_observations(obs);
+                        res
+                    }
                 {
                     self.push_diag(TyDiagCollection::from(
                         TraitConstraintDiag::TraitBoundNotSat {
@@ -868,7 +877,8 @@ impl<'db> TyChecker<'db> {
                 let (semantic_ty, struct_ty) =
                     self.equate_nominal_pat_ty(struct_ty, expected, pat_span);
                 let ctor = self.type_constructor_kind(struct_ty, semantic_ty);
-                let elem_tys = ctor.field_types(self.db);
+                let (elem_tys, elem_obs) = ctor.field_types_with_observations(self.db);
+                self.env.record_observations(elem_obs);
                 self.check_tuple_like_pat_fields(
                     pat,
                     elems,
@@ -1216,7 +1226,13 @@ impl<'db> TyChecker<'db> {
             Partial::Present(Pat::Path(..)) if expected.has_invalid(self.db) => {
                 (invalid, PatternAnalysisStatus::Invalid)
             }
-            Partial::Present(Pat::Path(..)) if expected.field_types(self.db).is_empty() => {
+            Partial::Present(Pat::Path(..))
+                if {
+                    let (tys, obs) = expected.field_types_with_observations(self.db);
+                    self.env.record_observations(obs);
+                    tys.is_empty()
+                } =>
+            {
                 let ctor = ConstructorKind::Type(expected);
                 (expected, self.ready_constructor(expected, ctor, Vec::new()))
             }
@@ -1352,7 +1368,8 @@ impl<'db> TyChecker<'db> {
                 ConstructorKind::Variant(variant.variant, variant.ty)
             }
         };
-        let field_tys = ctor.field_types(self.db);
+        let (field_tys, field_obs) = ctor.field_types_with_observations(self.db);
+        self.env.record_observations(field_obs);
         let mut canonical_fields = Vec::with_capacity(field_tys.len());
         for (field_idx, field_ty) in field_tys.into_iter().enumerate() {
             match field_status_by_idx.remove(&field_idx) {

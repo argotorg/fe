@@ -15,14 +15,9 @@ use super::{
     normalize::normalize_ty,
     provider::{AddressSpace, is_state_pin, pinned_space},
     trait_def::{ImplementorOrigin, impls_for_trait_def},
-    trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
-        is_goal_satisfiable,
-    },
+    trait_resolution::{GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable},
     ty_def::{InvalidCause, PrimTy, TyBase, TyData, TyId},
-    ty_lower::{
-        CompleteSubst, GenericParamTypeSet, ParamDomainId, ParamSchemaId, lower_hir_ty_in_mode,
-    },
+    ty_lower::{CompleteSubst, GenericParamTypeSet, ParamDomainId, ParamSchemaId},
     unify::UnificationTable,
 };
 use crate::analysis::HirAnalysisDb;
@@ -726,20 +721,55 @@ pub struct AdtField<'db> {
     scope: ScopeId<'db>,
 }
 impl<'db> AdtField<'db> {
-    fn assumptions(&self, db: &'db dyn HirAnalysisDb) -> PredicateListId<'db> {
+    fn assumptions_with_observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (
+        PredicateListId<'db>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        use crate::analysis::semantic::access::trust::EvalObservations;
+        use crate::analysis::ty::trait_resolution::constraint::collect_constraints_with_observations;
+
         match self.scope {
             ScopeId::Item(ItemKind::Struct(struct_)) => {
-                collect_constraints(db, GenericParamOwner::Struct(struct_)).instantiate_identity()
+                let (preds, obs) =
+                    collect_constraints_with_observations(db, GenericParamOwner::Struct(struct_));
+                (preds.instantiate_identity(), obs)
             }
             ScopeId::Item(ItemKind::Enum(enum_)) => {
-                collect_constraints(db, GenericParamOwner::Enum(enum_)).instantiate_identity()
+                let (preds, obs) =
+                    collect_constraints_with_observations(db, GenericParamOwner::Enum(enum_));
+                (preds.instantiate_identity(), obs)
             }
-            _ => PredicateListId::empty_list(db),
+            _ => (PredicateListId::empty_list(db), EvalObservations::EMPTY),
         }
     }
 
     pub fn ty(&self, db: &'db dyn HirAnalysisDb, i: usize) -> Binder<'db, TyId<'db>> {
         self.ty_in_mode(db, i, ConstBodyLowering::Eager)
+    }
+
+    pub(crate) fn ty_with_observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        i: usize,
+    ) -> (
+        Binder<'db, TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        self.ty_in_mode_with_observations(db, i, ConstBodyLowering::Eager)
+    }
+
+    pub(crate) fn observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> crate::analysis::semantic::access::trust::EvalObservations<'db> {
+        let mut obs = self.assumptions_with_observations(db).1;
+        for i in 0..self.num_types() {
+            obs = obs.union(db, self.ty_with_observations(db, i).1);
+        }
+        obs
     }
 
     /// Deferred const bodies keep anonymous bodies and their captures for
@@ -750,16 +780,49 @@ impl<'db> AdtField<'db> {
         i: usize,
         const_bodies: ConstBodyLowering,
     ) -> Binder<'db, TyId<'db>> {
+        self.ty_in_mode_with_observations(db, i, const_bodies).0
+    }
+
+    fn ty_in_mode_with_observations(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        i: usize,
+        const_bodies: ConstBodyLowering,
+    ) -> (
+        Binder<'db, TyId<'db>>,
+        crate::analysis::semantic::access::trust::EvalObservations<'db>,
+    ) {
+        let (assumptions, mut obs) = self.assumptions_with_observations(db);
         let ty = if let Some(hir_ty) = self.tys[i].to_opt() {
-            lower_hir_ty_in_mode(db, hir_ty, self.scope, self.assumptions(db), const_bodies)
+            let (ty, ty_obs) = match const_bodies {
+                ConstBodyLowering::Eager => {
+                    crate::analysis::ty::ty_lower::lower_hir_ty_with_evidence(
+                        db,
+                        hir_ty,
+                        self.scope,
+                        assumptions,
+                    )
+                }
+                ConstBodyLowering::Deferred => {
+                    crate::analysis::ty::ty_lower::lower_hir_ty_deferred_with_evidence(
+                        db,
+                        hir_ty,
+                        self.scope,
+                        assumptions,
+                    )
+                }
+            };
+            obs = obs.union(db, ty_obs);
+            ty
         } else {
             TyId::invalid(db, InvalidCause::ParseError)
         };
 
-        match GenericParamOwner::from_item_opt(self.scope.item()) {
+        let binder = match GenericParamOwner::from_item_opt(self.scope.item()) {
             Some(owner) => Binder::bind(owner, ty),
             None => Binder::closed(ty),
-        }
+        };
+        (binder, obs)
     }
 
     /// Iterates all field types of this variant.
@@ -873,7 +936,20 @@ pub fn instantiate_adt_field_shape<'db>(
     field_idx: usize,
     explicit_args: &[TyId<'db>],
 ) -> TyId<'db> {
-    instantiate_adt_field_shape_in_mode(
+    instantiate_adt_field_shape_with_observations(db, adt, variant_idx, field_idx, explicit_args).0
+}
+
+pub(crate) fn instantiate_adt_field_shape_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+    variant_idx: usize,
+    field_idx: usize,
+    explicit_args: &[TyId<'db>],
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    instantiate_adt_field_shape_in_mode_with_observations(
         db,
         adt,
         variant_idx,
@@ -953,19 +1029,50 @@ fn instantiate_adt_field_shape_in_mode<'db>(
     explicit_args: &[TyId<'db>],
     const_bodies: ConstBodyLowering,
 ) -> TyId<'db> {
+    instantiate_adt_field_shape_in_mode_with_observations(
+        db,
+        adt,
+        variant_idx,
+        field_idx,
+        explicit_args,
+        const_bodies,
+    )
+    .0
+}
+
+fn instantiate_adt_field_shape_in_mode_with_observations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+    variant_idx: usize,
+    field_idx: usize,
+    explicit_args: &[TyId<'db>],
+    const_bodies: ConstBodyLowering,
+) -> (
+    TyId<'db>,
+    crate::analysis::semantic::access::trust::EvalObservations<'db>,
+) {
+    use crate::analysis::semantic::access::trust::EvalObservations;
+
     let domain = ParamDomainId::full(db, ParamSchemaId::full(db, adt.as_generic_param_owner(db)));
     adt.fields(db)
         .get(variant_idx)
         .filter(|variant| field_idx < variant.num_types() && explicit_args.len() <= domain.len(db))
         .map_or_else(
-            || TyId::invalid(db, InvalidCause::Other),
+            || {
+                (
+                    TyId::invalid(db, InvalidCause::Other),
+                    EvalObservations::EMPTY,
+                )
+            },
             |variant| {
                 // Omitted trailing arguments keep their declaration formals.
                 let subst = CompleteSubst::with_prefix(db, domain, explicit_args);
-                variant
-                    .ty_in_mode(db, field_idx, const_bodies)
+                let (binder, obs) =
+                    variant.ty_in_mode_with_observations(db, field_idx, const_bodies);
+                let ty = binder
                     .instantiate_subst(db, &subst)
-                    .expect("ADT field uses its declaration domain")
+                    .expect("ADT field uses its declaration domain");
+                (ty, obs)
             },
         )
 }

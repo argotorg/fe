@@ -5822,3 +5822,223 @@ pub mod generated with (BigOwner)
         "secondary label must point at owner quote:\n{formatted}"
     );
 }
+
+#[test]
+fn derive_calling_inherent_fn_beside_unused_effectful_closure_does_not_panic() {
+    let source = r#"
+use core::derive::Derive
+use core::functional::Fn
+use core::meta::{Code, Item}
+use core::reflect::Reflect
+
+fn noop() -> usize uses (Reflect) { 0 }
+fn apply<F: Fn() -> usize>(_ f: F) -> usize uses (F::E) { f() }
+fn unused() -> usize uses (Reflect) { apply(|| noop()) }
+
+trait Mark {}
+struct Provider {}
+impl Provider { fn select() -> usize { 1 } }
+impl Derive<trait Mark> for Provider {
+    fn derive(_ ty: Type) -> Code<Item> uses (Reflect) {
+        let _ = Provider::select()
+        core::meta::empty<Item>()
+    }
+}
+struct Target {}
+impl Mark for Target with (Provider)
+"#;
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///intake_004_union_policy_cycle.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected generation diagnostics:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let hir_diags = db.run_on_top_mod(db.top_mod(file));
+    assert!(
+        hir_diags.is_empty(),
+        "unexpected HIR diagnostics:\n{}",
+        hir_diags.format_diags(&db)
+    );
+}
+
+#[test]
+fn two_provider_derive_cycle_retains_both_method_fallback_observations_across_warm_edits() {
+    let source = |generated_output: &str| {
+        format!(
+            r#"
+use core::derive::Derive
+use core::functional::Fn
+use core::meta::{{Code, Generate, Item}}
+use core::reflect::Reflect
+
+fn noop() -> usize uses (Reflect) {{ 0 }}
+fn apply<F: Fn() -> usize>(_ f: F) -> usize uses (F::E) {{ f() }}
+fn unused() -> usize uses (Reflect) {{ apply(|| noop()) }}
+
+pub struct Pick {{}}
+impl Fn<()> for Pick {{
+    uses E = ()
+    type Out = bool
+    fn call(self) -> bool {{ true }}
+}}
+
+pub struct TargetA {{}}
+impl TargetA {{ pub const fn ready_a() -> bool {{ false }} }}
+pub struct TargetB {{}}
+impl TargetB {{ pub const fn ready_b() -> bool {{ false }} }}
+pub struct Other {{}}
+
+trait MarkA {{}}
+trait MarkB {{}}
+struct ProviderA {{}}
+impl Derive<trait MarkA> for ProviderA {{
+    fn derive(_ ty: Type) -> Code<Item> uses (Reflect) {{
+        core::assert(!TargetA::ready_a())
+        core::meta::empty<Item>()
+    }}
+}}
+struct ProviderB {{}}
+impl Derive<trait MarkB> for ProviderB {{
+    fn derive(_ ty: Type) -> Code<Item> uses (Reflect) {{
+        core::assert(!TargetB::ready_b())
+        core::meta::empty<Item>()
+    }}
+}}
+
+struct Subject {{}}
+impl MarkA for Subject with (ProviderA)
+impl MarkB for Subject with (ProviderB)
+
+pub struct Factory {{}}
+impl Generate for Factory {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        quote {{ {generated_output} }}
+    }}
+}}
+pub mod generated with (Factory)
+"#
+        )
+    };
+
+    let url = Url::parse("file:///two_provider_cycle_fallback.fe").unwrap();
+    let mut db = DriverDataBase::default();
+    let cases = [
+        ("baseline", "pub const NONE: bool = true", false),
+        (
+            "shadow_a",
+            "pub trait ValuesA { const ready_a: ingot::Pick = ingot::Pick {} }\nimpl ValuesA for ingot::TargetA {}",
+            true,
+        ),
+        (
+            "shadow_b",
+            "pub trait ValuesB { const ready_b: ingot::Pick = ingot::Pick {} }\nimpl ValuesB for ingot::TargetB {}",
+            true,
+        ),
+        (
+            "shadow_other",
+            "pub trait ValuesA { const ready_a: ingot::Pick = ingot::Pick {} }\nimpl ValuesA for ingot::Other {}",
+            false,
+        ),
+    ];
+    for (label, output, expect_wait) in cases {
+        let src = source(output);
+        let file = db.workspace().update(&mut db, url.clone(), src);
+        let gen_diags = file_gen_diags(&db, file);
+        let formatted = db.format_complete_diagnostics(&gen_diags);
+        if expect_wait {
+            assert!(
+                formatted.contains(
+                    "generation depends on a method lookup changed by a generated associated constant"
+                ),
+                "{label}: expected method fallback wait diagnostic, got:\n{formatted}"
+            );
+        } else {
+            assert!(
+                gen_diags.is_empty(),
+                "{label}: unexpected generation diagnostics:\n{formatted}"
+            );
+            let hir_diags = db.run_on_top_mod(db.top_mod(file));
+            assert!(
+                hir_diags.is_empty(),
+                "{label}: unexpected HIR diagnostics:\n{}",
+                hir_diags.format_diags(&db)
+            );
+        }
+    }
+}
+
+#[test]
+fn untaken_helper_const_and_field_signatures_wait_for_changed_method_lookup() {
+    let cases = [
+        (
+            "untaken_helper_return",
+            "const fn helper() -> [u8; { Target::ready() }] { core::panic() }",
+            "if false { let _bytes = helper() }",
+        ),
+        (
+            "untaken_helper_param",
+            "const fn helper(_ input: [u8; { Target::ready() }]) -> usize { 0 }",
+            "if false { let _ = helper(core::panic()) }",
+        ),
+        (
+            "untaken_const_type",
+            "const ARR: [u8; { Target::ready() }] = []",
+            "if false { let _ = ARR }",
+        ),
+        (
+            "untaken_struct_field_type",
+            "pub struct Holder { pub bytes: [u8; { Target::ready() }] }",
+            "if false { let h: Holder = core::panic(); let _ = h.bytes }",
+        ),
+    ];
+    for (label, decl, body_stmt) in cases {
+        let source = format!(
+            r#"
+use core::meta::{{Code, Generate, Item}}
+use core::reflect::Reflect
+
+pub struct Target {{}}
+impl Target {{ pub const fn ready() -> usize {{ 0 }} }}
+
+pub struct Pick {{}}
+impl core::functional::Fn<()> for Pick {{
+    uses E = ()
+    type Out = usize
+    fn call(self) -> usize {{ 1 }}
+}}
+
+{decl}
+
+pub struct Factory {{}}
+impl Generate for Factory {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        {body_stmt}
+        quote {{
+            pub trait Values {{ const ready: ingot::Pick = ingot::Pick {{}} }}
+            impl Values for ingot::Target {{}}
+        }}
+    }}
+}}
+pub mod generated with (Factory)
+"#
+        );
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse(&format!("file:///{label}.fe")).unwrap(),
+            Some(source),
+        );
+        let gen_diags = file_gen_diags(&db, file);
+        let formatted = db.format_complete_diagnostics(&gen_diags);
+        assert!(
+            formatted.contains("19-0000")
+                && formatted.contains(
+                    "generation depends on a method lookup changed by a generated associated constant"
+                ),
+            "{label}: expected 19-0000 changed-method-lookup diagnostic, got:\n{formatted}"
+        );
+    }
+}
