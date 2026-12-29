@@ -1,7 +1,7 @@
 use core::{AsBytes, keccak}
 use core::codec::{
     ArraySink, BoundedSink, ByteCursor, ByteSink, CodecError, CountingSink, HeadScan, align_up,
-    write_be_u256, write_zeros,
+    u256_to_be_bytes, write_be_u256, write_zeros,
 }
 use core::marker::Copy
 use core::ops::Eq
@@ -120,6 +120,53 @@ fn test_core_codec_additions_align_zeros_skip_headscan() {
             scope: 160,
         },
     )
+}
+
+fn accept_integer<T: SolDecode + Eq + Copy>(_ word: u256, _ expected: T) {
+    let bytes = u256_to_be_bytes(word)
+    assert_ok_eq(decode_sol_canonical<T, [u8; 32]>(bytes), expected)
+    assert_ok_eq(decode_sol_permissive<T, [u8; 32]>(bytes), expected)
+}
+
+fn reject_integer<T: SolDecode>(_ word: u256) {
+    let bytes = u256_to_be_bytes(word)
+    let error = SolError::NonCanonical { word }
+    assert_err_eq(decode_sol_canonical<T, [u8; 32]>(bytes), error)
+    assert_err_eq(decode_sol_permissive<T, [u8; 32]>(bytes), error)
+}
+
+// Construct the wire words independently of the scalar encoders.
+fn check_integer_width<U: SolDecode + Eq + Copy, I: SolDecode + Eq + Copy>(
+    _ bits: u256,
+    _ unsigned_max: U,
+    _ signed_min: I,
+    _ signed_max: I,
+) {
+    let sign = (1 as u256) << (bits - 1)
+    let negative = u256::max() - (sign - 1)
+    accept_integer(2 * sign - 1, unsigned_max)
+    reject_integer<U>(2 * sign)
+    accept_integer(sign - 1, signed_max)
+    reject_integer<I>(sign)
+    accept_integer(negative, signed_min)
+    reject_integer<I>(negative - 1)
+}
+
+#[test]
+fn test_integer_small_widths() {
+    check_integer_width(8, u8::max(), i8::min(), i8::max())
+    check_integer_width(16, u16::max(), i16::min(), i16::max())
+    check_integer_width(32, u32::max(), i32::min(), i32::max())
+}
+
+#[test]
+fn test_integer_large_widths() {
+    check_integer_width(64, u64::max(), i64::min(), i64::max())
+    check_integer_width(128, u128::max(), i128::min(), i128::max())
+    let sign = (1 as u256) << 255
+    accept_integer(sign, i256::min())
+    accept_integer(sign - 1, i256::max())
+    accept_integer(u256::max(), u256::max())
 }
 
 #[test]

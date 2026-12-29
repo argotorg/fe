@@ -1,7 +1,7 @@
 use core::{AsBytes, ByteWriter}
 use core::codec::{ByteCursor, ByteSeq, ByteSink, HeadScan, write_be_u256}
 use core::marker::Copy
-use core::num::IntDowncast
+use core::num::{IntDowncast, IntWord}
 use core::option::Option
 use core::result::Result
 use ingot::error::SolError
@@ -55,27 +55,28 @@ fn read_word<S: ByteSeq + Copy>(
     Result::Ok(word)
 }
 
-fn check_canonical_unsigned(_ word: u256, _ bits: u256) -> Result<SolError, u256> {
-    if word >> bits != 0 {
-        return Result::Err(SolError::NonCanonical { word })
+// Both modes require an integer to fit the destination. Interpret the
+// sign at the full wire width before checking a signed destination.
+fn read_integer<T: IntWord, S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ canonical: bool,
+) -> Result<SolError, T> {
+    let word = match read_word(cursor, canonical) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
     }
-    Result::Ok(word)
-}
-
-fn check_canonical_signed(_ word: u256, _ bits: u256) -> Result<SolError, u256> {
-    let sign_bit: u256 = (word >> (bits - 1)) & 1
-    let upper = word >> bits
-    if sign_bit == 0 {
-        if upper != 0 {
-            return Result::Err(SolError::NonCanonical { word })
-        }
+    let value: Option<T> = if T::IS_SIGNED {
+        let signed: i256 = word.downcast_unchecked()
+        signed.downcast()
     } else {
-        let all_ones: u256 = (1 << (256 - bits)) - 1
-        if upper != all_ones {
-            return Result::Err(SolError::NonCanonical { word })
-        }
+        word.downcast()
     }
-    Result::Ok(word)
+    match value {
+        Option::Some(v) => Result::Ok(v),
+        Option::None => Result::Err(SolError::NonCanonical { word }),
+    }
 }
 
 fn write_word<K: ByteSink>(_ sink: own K, _ word: u256) -> Result<SolError, K> {
@@ -210,24 +211,10 @@ impl SolEncode for u8 {
 }
 impl SolDecode for u8 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 8) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 8) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for u8 {
@@ -249,24 +236,10 @@ impl SolEncode for u16 {
 }
 impl SolDecode for u16 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 16) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 16) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for u16 {
@@ -288,24 +261,10 @@ impl SolEncode for u32 {
 }
 impl SolDecode for u32 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 32) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 32) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for u32 {
@@ -327,24 +286,10 @@ impl SolEncode for u64 {
 }
 impl SolDecode for u64 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 64) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 64) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for u64 {
@@ -366,24 +311,10 @@ impl SolEncode for u128 {
 }
 impl SolDecode for u128 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 128) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_unsigned(w, 128) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for u128 {
@@ -430,24 +361,10 @@ impl SolEncode for usize {
 }
 impl SolDecode for usize {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        if w > (usize::max() as u256) {
-            return Result::Err(SolError::NonCanonical { word: w })
-        }
-        Result::Ok(w.downcast_truncate())
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        if w > (usize::max() as u256) {
-            return Result::Err(SolError::NonCanonical { word: w })
-        }
-        Result::Ok(w.downcast_truncate())
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for usize {
@@ -471,24 +388,10 @@ impl SolEncode for i8 {
 }
 impl SolDecode for i8 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 8) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 8) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for i8 {
@@ -510,24 +413,10 @@ impl SolEncode for i16 {
 }
 impl SolDecode for i16 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 16) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 16) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for i16 {
@@ -549,24 +438,10 @@ impl SolEncode for i32 {
 }
 impl SolDecode for i32 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 32) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 32) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for i32 {
@@ -588,24 +463,10 @@ impl SolEncode for i64 {
 }
 impl SolDecode for i64 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 64) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 64) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for i64 {
@@ -627,24 +488,10 @@ impl SolEncode for i128 {
 }
 impl SolDecode for i128 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 128) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        match check_canonical_signed(w, 128) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for i128 {
@@ -666,16 +513,10 @@ impl SolEncode for i256 {
 }
 impl SolDecode for i256 {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        match read_word(cursor, false) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        match read_word(cursor, true) {
-            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
-            Result::Err(e) => Result::Err(e),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for i256 {
@@ -697,26 +538,10 @@ impl SolEncode for isize {
 }
 impl SolDecode for isize {
     fn decode_permissive<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, false) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        let signed: i256 = w.downcast_unchecked()
-        match signed.downcast() {
-            Option::Some(v) => Result::Ok(v),
-            Option::None => Result::Err(SolError::NonCanonical { word: w }),
-        }
+        read_integer<Self, S>(cursor, false)
     }
     fn decode_canonical<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SolError, Self> {
-        let w = match read_word(cursor, true) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        }
-        let signed: i256 = w.downcast_unchecked()
-        match signed.downcast() {
-            Option::Some(v) => Result::Ok(v),
-            Option::None => Result::Err(SolError::NonCanonical { word: w }),
-        }
+        read_integer<Self, S>(cursor, true)
     }
 }
 impl SolCompat for isize {
