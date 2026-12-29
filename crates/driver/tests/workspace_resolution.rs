@@ -5,8 +5,10 @@ use camino::Utf8PathBuf;
 use common::InputDb;
 use common::cache::remote_git_cache_dir;
 use common::file::IngotFileKind;
-use common::ingot::IngotBaseUrl;
-use common::stdlib::{BUILTIN_STD_BASE_URL, BuiltinLibrary, is_authorized_builtin_library};
+use common::ingot::{IngotBaseUrl, IngotKind};
+use common::stdlib::{
+    BUILTIN_CORE_BASE_URL, BUILTIN_STD_BASE_URL, BuiltinLibrary, is_authorized_builtin_library,
+};
 use fe_driver::{DriverDataBase, init_ingot, init_workspace};
 use resolver::git::{GitDescription, GitResolver};
 use tempfile::TempDir;
@@ -3047,4 +3049,425 @@ fn workspace_config_parse_error_clears_stale_membership_and_same_workspace_trust
             .trusted_ingots_for(&db, &app)
             .contains(&sib)
     );
+}
+
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn workspace_member_derive_and_generate_resolve_workspace_source_core() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let core_dst = root.join("ingots/core");
+    let std_dst = root.join("ingots/std");
+    let member_dst = root.join("ingots/workspace_derive_control");
+    copy_dir_all(&repo_root.join("ingots/core"), core_dst.as_std_path());
+    copy_dir_all(&repo_root.join("ingots/std"), std_dst.as_std_path());
+
+    write_file(
+        &root.join("fe.toml"),
+        r#"
+[workspace]
+name = "derive-member-ws"
+version = "0.1.0"
+members = [
+  "ingots/core",
+  "ingots/std",
+  "ingots/workspace_derive_control",
+]
+"#,
+    );
+    write_file(
+        &member_dst.join("fe.toml"),
+        r#"
+[ingot]
+name = "workspace_derive_control"
+version = "0.1.0"
+"#,
+    );
+    write_file(
+        &member_dst.join("src/lib.fe"),
+        r#"
+use core::derive::Derive
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub trait Score {
+    fn score(self) -> u32
+}
+pub struct One {}
+impl Derive<trait Score> for One {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote { fn score(self) -> u32 { 1 } }
+    }
+}
+pub struct ItemToScore {}
+impl Score for ItemToScore with (One)
+
+pub struct Gen {}
+impl Generate for Gen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const VALUE: u32 = 1 }
+    }
+}
+pub mod generated with (Gen)
+
+pub fn check() -> u32 {
+    (ItemToScore {}).score() + generated::VALUE
+}
+"#,
+    );
+
+    let ws_url = Url::from_directory_path(root.as_std_path()).unwrap();
+    let core_url = Url::from_directory_path(core_dst.as_std_path()).unwrap();
+    let member_url = Url::from_directory_path(member_dst.as_std_path()).unwrap();
+
+    // Direct member path initialization.
+    {
+        let mut db = DriverDataBase::default();
+        assert!(!init_ingot(&mut db, &member_url));
+        let member = member_url.ingot(&db).expect("member ingot");
+        let core_dep = member
+            .dependencies(&db)
+            .iter()
+            .find(|(alias, _)| alias == "core")
+            .map(|(_, url)| url)
+            .expect("core dependency");
+        assert_eq!(core_dep, &core_url);
+        let diags = db.run_on_ingot(member);
+        assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    }
+
+    // Workspace selection initialization.
+    {
+        let mut db = DriverDataBase::default();
+        assert!(!init_workspace(&mut db, &ws_url));
+        let member = member_url.ingot(&db).expect("member ingot");
+        let core_dep = member
+            .dependencies(&db)
+            .iter()
+            .find(|(alias, _)| alias == "core")
+            .map(|(_, url)| url)
+            .expect("core dependency");
+        assert_eq!(core_dep, &core_url);
+        let diags = db.run_on_ingot(member);
+        assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    }
+}
+
+#[test]
+fn derive_and_generate_ignore_untrusted_core_named_dependencies() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let evil_dir = root.join("evil_core");
+    write_file(
+        &evil_dir.join("fe.toml"),
+        r#"
+[ingot]
+name = "core"
+version = "0.1.0"
+"#,
+    );
+    write_file(
+        &evil_dir.join("src/lib.fe"),
+        r#"
+pub use derive
+pub use meta
+"#,
+    );
+    write_file(
+        &evil_dir.join("src/derive.fe"),
+        r#"
+pub trait Derive<kind K, P: K -> Constraint> {
+    fn derive(_ subject: Type) -> u32
+}
+
+impl<kind K, P: K -> Constraint, Provider> Derive<P> for Provider {
+    fn derive(_ subject: Type) -> u32 {
+        999
+    }
+}
+"#,
+    );
+    write_file(
+        &evil_dir.join("src/meta.fe"),
+        r#"
+pub trait Generate {
+    fn generate() -> u32
+}
+
+impl<Provider> Generate for Provider {
+    fn generate() -> u32 {
+        999
+    }
+}
+"#,
+    );
+    let evil_url = Url::from_directory_path(evil_dir.as_std_path()).unwrap();
+    let builtin_core_url = Url::parse(BUILTIN_CORE_BASE_URL).unwrap();
+
+    // Non-vacuity: the untrusted `name = "core"` package itself checks cleanly.
+    {
+        let mut db = DriverDataBase::default();
+        assert!(!init_ingot(&mut db, &evil_url));
+        let evil_ingot = evil_url.ingot(&db).expect("evil ingot");
+        assert_eq!(evil_ingot.kind(&db), IngotKind::Core);
+        assert!(!is_authorized_builtin_library(
+            &db,
+            evil_ingot,
+            BuiltinLibrary::Core
+        ));
+        let diags = db.run_on_ingot(evil_ingot);
+        assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    }
+
+    let missing_providers_src = r#"
+use core::derive::Derive
+use core::meta::Generate
+
+pub trait Score {
+    fn score(self) -> u32
+}
+pub struct NotADerive {}
+pub struct ItemToScore {}
+impl Score for ItemToScore with (NotADerive)
+
+pub struct NotAGen {}
+pub mod generated with (NotAGen)
+"#;
+
+    let real_providers_src = r#"
+use core::derive::Derive
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub trait Score {
+    fn real_score(self) -> u32
+}
+pub struct One {}
+impl Derive<trait Score> for One {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote { fn real_score(self) -> u32 { 1 } }
+    }
+}
+pub struct ItemToScore {}
+impl Score for ItemToScore with (One)
+
+pub struct Gen {}
+impl Generate for Gen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const REAL_VALUE: u32 = 1 }
+    }
+}
+pub mod generated with (Gen)
+
+pub fn check() -> u32 {
+    (ItemToScore {}).real_score() + generated::REAL_VALUE
+}
+"#;
+
+    // 1a. Unrelated alias `evil = { path = "../evil_core" }` with unimplemented providers.
+    {
+        let app_dir = root.join("app_evil_alias_missing");
+        write_file(
+            &app_dir.join("fe.toml"),
+            r#"
+[ingot]
+name = "app_evil_alias_missing"
+version = "0.1.0"
+
+[dependencies]
+evil = { path = "../evil_core" }
+"#,
+        );
+        write_file(&app_dir.join("src/lib.fe"), missing_providers_src);
+        let app_url = Url::from_directory_path(app_dir.as_std_path()).unwrap();
+
+        let mut db = DriverDataBase::default();
+        assert!(!init_ingot(&mut db, &app_url));
+        let evil_ingot = evil_url.ingot(&db).expect("evil ingot");
+        assert_eq!(evil_ingot.kind(&db), IngotKind::Core);
+        assert!(!is_authorized_builtin_library(
+            &db,
+            evil_ingot,
+            BuiltinLibrary::Core
+        ));
+        let app = app_url.ingot(&db).expect("app ingot");
+        let deps = app.dependencies(&db);
+        assert!(
+            deps.iter()
+                .any(|(alias, url)| alias == "evil" && url == &evil_url)
+        );
+        assert!(
+            deps.iter()
+                .any(|(alias, url)| alias == "core" && url == &builtin_core_url)
+        );
+        let diags = db.run_on_ingot(app);
+        assert!(diags.has_errors(&db));
+        let formatted = diags.format_diags(&db);
+        assert!(
+            formatted.contains("does not implement `Derive<trait Score>`"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("does not implement `Generate`"),
+            "{formatted}"
+        );
+        assert!(
+            !formatted.contains("not found") && !formatted.contains("unresolved"),
+            "{formatted}"
+        );
+    }
+
+    // 1b. Unrelated alias `evil = { path = "../evil_core" }` with real providers.
+    {
+        let app_dir = root.join("app_evil_alias_real");
+        write_file(
+            &app_dir.join("fe.toml"),
+            r#"
+[ingot]
+name = "app_evil_alias_real"
+version = "0.1.0"
+
+[dependencies]
+evil = { path = "../evil_core" }
+"#,
+        );
+        write_file(&app_dir.join("src/lib.fe"), real_providers_src);
+        let app_url = Url::from_directory_path(app_dir.as_std_path()).unwrap();
+
+        let mut db = DriverDataBase::default();
+        assert!(!init_ingot(&mut db, &app_url));
+        let app = app_url.ingot(&db).expect("app ingot");
+        let diags = db.run_on_ingot(app);
+        assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    }
+
+    // 2. Explicit unauthorized `core = { path = "../evil_core" }` override.
+    {
+        let app_dir = root.join("app_evil_core_override");
+        write_file(
+            &app_dir.join("fe.toml"),
+            r#"
+[ingot]
+name = "app_evil_core_override"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../evil_core" }
+"#,
+        );
+        write_file(&app_dir.join("src/lib.fe"), missing_providers_src);
+        let app_url = Url::from_directory_path(app_dir.as_std_path()).unwrap();
+
+        let mut db = DriverDataBase::default();
+        assert!(!init_ingot(&mut db, &app_url));
+        let evil_ingot = evil_url.ingot(&db).expect("evil ingot");
+        assert_eq!(evil_ingot.kind(&db), IngotKind::Core);
+        assert!(!is_authorized_builtin_library(
+            &db,
+            evil_ingot,
+            BuiltinLibrary::Core
+        ));
+        let app = app_url.ingot(&db).expect("app ingot");
+        let core_dep = app
+            .dependencies(&db)
+            .iter()
+            .find(|(alias, _)| alias == "core")
+            .map(|(_, url)| url)
+            .expect("core dependency");
+        assert_eq!(core_dep, &evil_url);
+        let diags = db.run_on_ingot(app);
+        assert!(diags.has_errors(&db));
+        let formatted = diags.format_diags(&db);
+        assert!(
+            formatted.contains("does not implement `Derive<trait Score>`"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("does not implement `Generate`"),
+            "{formatted}"
+        );
+        assert!(
+            !formatted.contains("not found") && !formatted.contains("unresolved"),
+            "{formatted}"
+        );
+    }
+
+    // 3. Checked workspace with authorized source `core` and extra untrusted `evil`.
+    {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ws_dir = root.join("auth_ws");
+        let core_dst = ws_dir.join("ingots/core");
+        let std_dst = ws_dir.join("ingots/std");
+        let member_dst = ws_dir.join("ingots/member_with_evil");
+        copy_dir_all(&repo_root.join("ingots/core"), core_dst.as_std_path());
+        copy_dir_all(&repo_root.join("ingots/std"), std_dst.as_std_path());
+
+        write_file(
+            &ws_dir.join("fe.toml"),
+            r#"
+[workspace]
+name = "auth-core-ws"
+version = "0.1.0"
+members = [
+  "ingots/core",
+  "ingots/std",
+  "ingots/member_with_evil",
+]
+"#,
+        );
+        write_file(
+            &member_dst.join("fe.toml"),
+            r#"
+[ingot]
+name = "member_with_evil"
+version = "0.1.0"
+
+[dependencies]
+evil = { path = "../../../evil_core" }
+"#,
+        );
+        write_file(&member_dst.join("src/lib.fe"), real_providers_src);
+
+        let ws_url = Url::from_directory_path(ws_dir.as_std_path()).unwrap();
+        let core_url = Url::from_directory_path(core_dst.as_std_path()).unwrap();
+        let member_url = Url::from_directory_path(member_dst.as_std_path()).unwrap();
+
+        let mut db = DriverDataBase::default();
+        assert!(!init_workspace(&mut db, &ws_url));
+        let core_ingot = core_url.ingot(&db).expect("workspace core ingot");
+        let evil_ingot = evil_url.ingot(&db).expect("evil ingot");
+        assert!(is_authorized_builtin_library(
+            &db,
+            core_ingot,
+            BuiltinLibrary::Core
+        ));
+        assert!(!is_authorized_builtin_library(
+            &db,
+            evil_ingot,
+            BuiltinLibrary::Core
+        ));
+        let member = member_url.ingot(&db).expect("member ingot");
+        let core_dep = member
+            .dependencies(&db)
+            .iter()
+            .find(|(alias, _)| alias == "core")
+            .map(|(_, url)| url)
+            .expect("core dependency");
+        assert_eq!(core_dep, &core_url);
+        let diags = db.run_on_ingot(member);
+        assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    }
 }
