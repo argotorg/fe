@@ -1,0 +1,54 @@
+use core::Functor
+use structure::{ByRepr, LScan, Monoid, Zip}
+struct Duo<A> { a: A, b: A }
+impl Functor for Duo with (ByRepr)
+impl Zip for Duo with (ByRepr)
+impl LScan for Duo with (ByRepr)
+struct Token { value: u32 }
+struct Tag { value: u32 }
+
+fn tag(_ token: own Token) -> Tag {
+    Tag { value: token.value + 10 }
+}
+
+struct Stamp { value: u32 }
+
+fn combine(_ pair: own (Token, Stamp)) -> u32 {
+    let (token, stamp) = pair
+    token.value * 100 + stamp.value
+}
+
+// Function composition makes a reversed scan distinguishable from a forward scan.
+struct Affine { scale: u32, offset: u32 }
+impl Copy for Affine {}
+
+struct Compose {}
+impl Monoid<Affine> for Compose {
+    fn empty() -> Affine { Affine { scale: 1, offset: 0 } }
+    fn op(_ f: own Affine, _ g: own Affine) -> Affine {
+        Affine { scale: f.scale * g.scale, offset: f.scale * g.offset + f.offset }
+    }
+}
+
+#[unsafe(export)]
+pub fn map_pair(_ a: u32, _ b: u32) -> u32 {
+    let xs = Duo { a: Token { value: a }, b: Token { value: b } }
+    let ys: Duo<Tag> = Duo::map(xs, tag)
+    ys.a.value * 3 + ys.b.value
+}
+
+#[unsafe(export)]
+pub fn zip_pair(_ a: u32, _ b: u32) -> u32 {
+    let xs = Duo { a: Token { value: a }, b: Token { value: b } }
+    let ys = Duo { a: Stamp { value: b * 2 + 1 }, b: Stamp { value: a * 3 + 2 } }
+    let pairs: Duo<(Token, Stamp)> = Duo::zip(xs, ys)
+    let zs: Duo<u32> = Duo::map(pairs, combine)
+    zs.a * 7 + zs.b
+}
+
+#[unsafe(export)]
+pub fn scan_pair(_ a: u32, _ b: u32) -> u32 {
+    let xs = Duo { a: Affine { scale: 2, offset: a }, b: Affine { scale: 3, offset: b } }
+    let (p, t) = Duo::lscan<Compose, Affine>(xs)
+    t.scale + t.offset * 5 + p.b.offset * 7 + p.b.scale * 11 + p.a.scale * 17 + p.a.offset
+}

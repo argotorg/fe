@@ -1,0 +1,6 @@
+[ingot]
+name = "duo_compare"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../../.." }
