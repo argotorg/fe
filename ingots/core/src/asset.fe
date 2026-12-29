@@ -20,6 +20,16 @@ pub struct Asset {
 
 impl Copy for Asset {}
 
+impl super::codec::ByteSeq for Asset {
+    fn byte_len(self) -> usize {
+        __asset_len(self)
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        __asset_byte_at(self, index)
+    }
+}
+
 /// Sealed compile-time asset-opening capability trait.
 pub trait Assets: CtfeCapabilitySeal {
     fn open<const N: usize>(self, _ path: [u8; N]) -> Asset
