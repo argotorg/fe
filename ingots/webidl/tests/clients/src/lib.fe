@@ -1,0 +1,152 @@
+use web_events::{
+    Event,
+    EventHost,
+    EventTarget,
+    EventTargetHost,
+    HTMLElement,
+    HTMLElementHost,
+    adopt_event,
+    adopt_event_target,
+    adopt_html_element,
+    wasm_add_event_listener,
+    wasm_focus,
+    wasm_prevent_default,
+    wasm_release_event,
+    wasm_release_event_target,
+    wasm_release_html_element,
+    wasm_remove_event_listener,
+    wire_and_focus,
+}
+use webgpu_queue::{
+    GPUBuffer,
+    GPUBufferHost,
+    GPUCommandBuffer,
+    GPUCommandBufferHost,
+    GPUQueue,
+    GPUQueueHost,
+    Pending,
+    adopt_buffer,
+    adopt_command_buffer,
+    adopt_queue,
+    issue_and_finish,
+    wasm_buffer_map_async,
+    wasm_buffer_release,
+    wasm_buffer_unmap,
+    wasm_command_buffer_release,
+    wasm_queue_release,
+    wasm_queue_submit,
+}
+
+pub struct WasmGpuHost {}
+
+impl GPUQueueHost for WasmGpuHost {
+    fn submit(mut self, _ target: ref GPUQueue, _ command_buffer: ref GPUCommandBuffer) {
+        wasm_queue_submit(target, command_buffer)
+    }
+
+    fn release(mut self, _ target: own GPUQueue) {
+        wasm_queue_release(target)
+    }
+}
+
+impl GPUCommandBufferHost for WasmGpuHost {
+    fn release(mut self, _ target: own GPUCommandBuffer) {
+        wasm_command_buffer_release(target)
+    }
+}
+
+impl GPUBufferHost for WasmGpuHost {
+    fn map_async(
+        mut self,
+        _ target: ref GPUBuffer,
+        _ mode: u32,
+        _ offset: u64,
+        _ size: u64,
+    ) -> Pending<()> {
+        wasm_buffer_map_async(target, mode, offset, size)
+    }
+
+    fn unmap(mut self, _ target: ref GPUBuffer) {
+        wasm_buffer_unmap(target)
+    }
+
+    fn release(mut self, _ target: own GPUBuffer) {
+        wasm_buffer_release(target)
+    }
+}
+
+pub struct WasmEventHost {}
+
+impl EventTargetHost for WasmEventHost {
+    fn add_event_listener(mut self, _ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+        wasm_add_event_listener(target, kind, handler)
+    }
+
+    fn remove_event_listener(mut self, _ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+        wasm_remove_event_listener(target, kind, handler)
+    }
+
+    fn release(mut self, _ target: own EventTarget) {
+        wasm_release_event_target(target)
+    }
+}
+
+impl EventHost for WasmEventHost {
+    fn prevent_default(mut self, _ target: ref Event) {
+        wasm_prevent_default(target)
+    }
+
+    fn release(mut self, _ target: own Event) {
+        wasm_release_event(target)
+    }
+}
+
+impl HTMLElementHost for WasmEventHost {
+    fn focus(mut self, _ target: ref HTMLElement, _ prevent_scroll: bool) {
+        wasm_focus(target, prevent_scroll)
+    }
+
+    fn release(mut self, _ target: own HTMLElement) {
+        wasm_release_html_element(target)
+    }
+}
+
+#[unsafe(export)]
+pub fn run_gpu(_ ready: u32, _ bytes: u64) -> u32 {
+    var q_host = WasmGpuHost {}
+    var c_host = WasmGpuHost {}
+    var b_host = WasmGpuHost {}
+    let q = unsafe {
+        adopt_queue(1)
+    }
+    let c = unsafe {
+        adopt_command_buffer(3)
+    }
+    let b = unsafe {
+        adopt_buffer(2)
+    }
+    let next = with (GPUQueueHost = q_host, GPUCommandBufferHost = c_host, GPUBufferHost = b_host) {
+        issue_and_finish(ref q, c, b, ready, bytes)
+    }
+    q_host.release(q)
+    next
+}
+
+#[unsafe(export)]
+pub fn run_events() -> u32 {
+    var t_host = WasmEventHost {}
+    var e_host = WasmEventHost {}
+    var h_host = WasmEventHost {}
+    let t = unsafe {
+        adopt_event_target(10)
+    }
+    let e = unsafe {
+        adopt_event(20)
+    }
+    let h = unsafe {
+        adopt_html_element(30)
+    }
+    with (EventTargetHost = t_host, EventHost = e_host, HTMLElementHost = h_host) {
+        wire_and_focus(t, e, h)
+    }
+}

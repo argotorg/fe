@@ -1,0 +1,190 @@
+use web_events::{
+    Event,
+    EventHost,
+    EventTarget,
+    EventTargetHost,
+    HTMLElement,
+    HTMLElementHost,
+    adopt_event,
+    adopt_event_target,
+    adopt_html_element,
+    take_event_slot,
+    take_event_target_slot,
+    take_html_element_slot,
+    wire_and_focus,
+}
+use webgpu_queue::{
+    GPUBuffer,
+    GPUBufferHost,
+    GPUCommandBuffer,
+    GPUCommandBufferHost,
+    GPUQueue,
+    GPUQueueHost,
+    Pending,
+    adopt_buffer,
+    adopt_command_buffer,
+    adopt_pending,
+    adopt_queue,
+    issue_and_finish,
+    take_buffer_slot,
+    take_command_buffer_slot,
+    take_queue_slot,
+}
+
+struct MockHost { count: usize, log: [u32; 8] }
+
+impl MockHost {
+    fn new() -> Self {
+        Self { count: 0, log: [0; 8] }
+    }
+
+    fn push(mut self, _ code: u32) {
+        self.log[self.count] = code
+        self.count += 1
+    }
+}
+
+impl GPUQueueHost for MockHost {
+    fn submit(mut self, _ target: ref GPUQueue, _ command_buffer: ref GPUCommandBuffer) {
+        self.push(101)
+    }
+
+    fn release(mut self, _ target: own GPUQueue) {
+        let _ = unsafe {
+            take_queue_slot(target)
+        }
+        self.push(105)
+    }
+}
+
+impl GPUCommandBufferHost for MockHost {
+    fn release(mut self, _ target: own GPUCommandBuffer) {
+        let _ = unsafe {
+            take_command_buffer_slot(target)
+        }
+        self.push(104)
+    }
+}
+
+impl GPUBufferHost for MockHost {
+    fn map_async(
+        mut self,
+        _ target: ref GPUBuffer,
+        _ mode: u32,
+        _ offset: u64,
+        _ size: u64,
+    ) -> Pending<()> {
+        self.push(102)
+        unsafe {
+            adopt_pending(1)
+        }
+    }
+
+    fn unmap(mut self, _ target: ref GPUBuffer) {
+        self.push(103)
+    }
+
+    fn release(mut self, _ target: own GPUBuffer) {
+        let _ = unsafe {
+            take_buffer_slot(target)
+        }
+        self.push(106)
+    }
+}
+
+impl EventTargetHost for MockHost {
+    fn add_event_listener(mut self, _ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+        self.push(201)
+    }
+
+    fn remove_event_listener(mut self, _ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+        self.push(204)
+    }
+
+    fn release(mut self, _ target: own EventTarget) {
+        let _ = unsafe {
+            take_event_target_slot(target)
+        }
+        self.push(205)
+    }
+}
+
+impl EventHost for MockHost {
+    fn prevent_default(mut self, _ target: ref Event) {
+        self.push(202)
+    }
+
+    fn release(mut self, _ target: own Event) {
+        let _ = unsafe {
+            take_event_slot(target)
+        }
+        self.push(206)
+    }
+}
+
+impl HTMLElementHost for MockHost {
+    fn focus(mut self, _ target: ref HTMLElement, _ prevent_scroll: bool) {
+        self.push(203)
+    }
+
+    fn release(mut self, _ target: own HTMLElement) {
+        let _ = unsafe {
+            take_html_element_slot(target)
+        }
+        self.push(207)
+    }
+}
+
+#[test]
+fn pure_fe_mock_hosts_match_expected_lifecycle_trace() {
+    var q_host = MockHost::new()
+    var c_host = MockHost::new()
+    var b_host = MockHost::new()
+    let q = unsafe {
+        adopt_queue(1)
+    }
+    let c = unsafe {
+        adopt_command_buffer(3)
+    }
+    let b = unsafe {
+        adopt_buffer(2)
+    }
+    let next = with (GPUQueueHost = q_host, GPUCommandBufferHost = c_host, GPUBufferHost = b_host) {
+        issue_and_finish(ref q, c, b, 2, 64)
+    }
+    q_host.release(q)
+    assert(next == 4)
+    assert(
+        q_host.count == 2 && q_host.log[0] == 101 && q_host.log[1] == 105,
+    )
+    assert(c_host.count == 1 && c_host.log[0] == 104)
+    assert(
+        b_host.count == 3 && b_host.log[0] == 102 && b_host.log[1] == 103 && b_host.log[2] == 106,
+    )
+
+    var t_host = MockHost::new()
+    var e_host = MockHost::new()
+    var h_host = MockHost::new()
+    let t = unsafe {
+        adopt_event_target(10)
+    }
+    let e = unsafe {
+        adopt_event(20)
+    }
+    let h = unsafe {
+        adopt_html_element(30)
+    }
+    let res = with (EventTargetHost = t_host, EventHost = e_host, HTMLElementHost = h_host) {
+        wire_and_focus(t, e, h)
+    }
+    assert(res == 1)
+    assert(
+        t_host.count == 3 && t_host.log[0] == 201 && t_host.log[1] == 204 && t_host.log[2] == 205,
+    )
+    assert(
+        e_host.count == 2 && e_host.log[0] == 202 && e_host.log[1] == 206,
+    )
+    assert(
+        h_host.count == 2 && h_host.log[0] == 203 && h_host.log[1] == 207,
+    )
+}

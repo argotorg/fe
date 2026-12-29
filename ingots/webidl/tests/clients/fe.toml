@@ -1,0 +1,8 @@
+[ingot]
+name = "webidl_clients"
+version = "0.1.0"
+target = "wasm"
+
+[dependencies]
+webgpu_queue = { path = "../../../webgpu_queue", allow_unsafe = true }
+web_events = { path = "../../../web_events", allow_unsafe = true }

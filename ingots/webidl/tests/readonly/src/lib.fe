@@ -1,0 +1,46 @@
+use meters::api::{DirectMeter, DirectMeterHost, LinkedMeter, LinkedMeterHost}
+use meters::{open_meters, release_direct, release_linked}
+
+struct Direct { value: u32 }
+impl DirectMeterHost for Direct {
+    fn ticks(ref self, _ target: ref DirectMeter) -> u32 {
+        self.value
+    }
+
+    fn set_value(mut self, _ target: ref DirectMeter, _ value: u32) {
+        self.value = value
+    }
+
+    fn release(mut self, _ target: own DirectMeter) {
+        self.value = release_direct(target)
+    }
+}
+
+struct Linked { value: u32 }
+impl LinkedMeterHost for Linked {
+    fn ticks(ref self, _ target: ref LinkedMeter) -> u32 {
+        self.value
+    }
+
+    fn set_value(mut self, _ target: ref LinkedMeter, _ value: u32) {
+        self.value = value
+    }
+
+    fn release(mut self, _ target: own LinkedMeter) {
+        self.value = release_linked(target)
+    }
+}
+
+#[test]
+fn readonly_getters_preserve_handles_with_and_without_extensions() {
+    let (a, b) = open_meters()
+    var direct = Direct { value: 1 }
+    var linked = Linked { value: 2 }
+    assert!(direct.ticks(a) == 1 && linked.ticks(b) == 2)
+    direct.set_value(a, 3)
+    linked.set_value(b, 4)
+    assert!(direct.ticks(a) == 3 && linked.ticks(b) == 4)
+    direct.release(a)
+    linked.release(b)
+    assert!(direct.value == 11 && linked.value == 22)
+}

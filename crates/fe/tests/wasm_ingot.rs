@@ -223,6 +223,43 @@ fn an_export_calls_into_a_path_dependency() {
 }
 
 #[test]
+fn webidl_clients_call_the_host_and_release_their_handles() {
+    let clients = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/webidl/tests");
+    let mocks = clients.join("mock_clients");
+    let result = fe(&["test", mocks.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed; 0 failed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let caller = clients.join("clients");
+    let temp = tempdir().unwrap();
+    build(&[
+        "--out-dir",
+        temp.path().to_str().unwrap(),
+        caller.to_str().unwrap(),
+    ]);
+    let built = Built {
+        dir: temp.path().to_path_buf(),
+        stem: "webidl_clients".to_string(),
+    };
+    assert_matches_the_engine(&built);
+    let run = std::process::Command::new("node")
+        .arg(caller.join("host.mjs"))
+        .arg(built.wasm())
+        .arg(built.manifest_path())
+        .output()
+        .expect("run the Web IDL host in Node.js");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
 fn a_workspace_builds_the_member_that_ingot_names() {
     let temp = tempdir().unwrap();
     let root = temp.path();

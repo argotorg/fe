@@ -1,0 +1,26 @@
+use core::asset::{Assets, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use webidl::bind_all_pure
+
+struct Bindings {}
+impl Generate for Bindings {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        bind_all_pure(open("meters.webidl"))
+    }
+}
+
+pub mod api with (Bindings)
+
+pub fn open_meters() -> (api::DirectMeter, api::LinkedMeter) {
+    (api::DirectMeter::from_raw(11), api::LinkedMeter::from_raw(22))
+}
+
+pub fn release_direct(_ meter: own api::DirectMeter) -> u32 {
+    meter.into_raw()
+}
+
+pub fn release_linked(_ meter: own api::LinkedMeter) -> u32 {
+    meter.into_raw()
+}

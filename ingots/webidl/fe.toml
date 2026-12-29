@@ -1,0 +1,6 @@
+[ingot]
+name = "webidl"
+version = "0.1.0"
+
+[dependencies]
+byte_source = { path = "../byte_source" }

@@ -1,0 +1,7 @@
+[ingot]
+name = "meters"
+version = "0.1.0"
+assets = ["meters.webidl"]
+
+[dependencies]
+webidl = { path = "../../.." }

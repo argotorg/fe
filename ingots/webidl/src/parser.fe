@@ -1,0 +1,672 @@
+//! Streaming Web IDL lexer and syntax/type validator over [`IdlSource`].
+//!
+//! Operates directly on immutable byte spans without allocating fixed-capacity
+//! AST arrays, reporting located `(line, col)` diagnostics via `fail_at`.
+
+use core::marker::Copy
+use core::option::Option
+
+use ingot::source::{
+    CH_BACKSLASH, CH_COLON, CH_COMMA, CH_DQUOTE, CH_EQ, CH_GT, CH_LBRACE, CH_LBRACKET, CH_LF,
+    CH_LPAREN, CH_LT, CH_MINUS, CH_PLUS, CH_QUESTION, CH_RBRACE, CH_RPAREN, CH_SEMI, CH_SLASH,
+    CH_STAR, IdlSource, Span, fail_at, is_ascii_digit, is_ident_cont, is_ident_start,
+}
+
+/// Top-level Web IDL declaration classification.
+pub enum DeclKind {
+    Interface,
+    PartialInterface,
+    Mixin,
+    Includes,
+}
+
+impl Copy for DeclKind {}
+
+/// Lightweight header for one top-level declaration, referencing its body
+/// slice `[body_start, body_end)` directly in the source without copying.
+pub struct DeclHeader {
+    pub kind: DeclKind,
+    pub name: Span,
+    pub mixin_name: Span,
+    pub body_start: usize,
+    pub body_end: usize,
+    pub next_pos: usize,
+}
+
+impl Copy for DeclHeader {}
+
+/// Supported Web IDL type categories.
+pub enum IdlTypeKind {
+    Undefined,
+    Boolean,
+    Byte,
+    Octet,
+    Short,
+    UnsignedShort,
+    Long,
+    UnsignedLong,
+    LongLong,
+    UnsignedLongLong,
+    Named,
+    Promise,
+}
+
+impl Copy for IdlTypeKind {}
+
+/// Parsed Web IDL type (either simple or `Promise<Inner>`).
+pub struct IdlType {
+    pub kind: IdlTypeKind,
+    pub span: Span,
+    pub inner_kind: IdlTypeKind,
+    pub inner_span: Span,
+}
+
+impl Copy for IdlType {}
+
+/// Parsed interface member header (either `readonly attribute` or operation).
+pub struct MemberHeader {
+    pub is_attr: bool,
+    pub ret_ty: IdlType,
+    pub name: Span,
+    pub params_start: usize,
+    pub params_end: usize,
+    pub next_pos: usize,
+}
+
+impl Copy for MemberHeader {}
+
+/// Parsed single operation parameter.
+pub struct ParamHeader {
+    pub ty: IdlType,
+    pub name: Span,
+    pub is_optional: bool,
+    pub next_pos: usize,
+}
+
+impl Copy for ParamHeader {}
+
+/// Skips ASCII whitespace and `//` or `/* ... */` comments starting at `pos`.
+pub fn skip_trivia<S: IdlSource>(_ src: S, _ start: usize, _ end: usize) -> usize {
+    var pos = src.skip_ws(start, end)
+    if pos + 1 >= end || src.byte_at(pos) != CH_SLASH {
+        return pos
+    }
+    while pos + 1 < end {
+        if src.byte_at(pos) == CH_SLASH {
+            let next = src.byte_at(pos + 1)
+            if next == CH_SLASH {
+                let nl = src.find_byte(pos + 2, end, CH_LF)
+                pos = if nl < end { src.skip_ws(nl + 1, end) } else { end }
+            } else if next == CH_STAR {
+                var p = pos + 2
+                var closed = false
+                while p + 1 < end && !closed {
+                    let star = src.find_byte(p, end, CH_STAR)
+                    if star + 1 < end {
+                        if src.byte_at(star + 1) == CH_SLASH {
+                            pos = src.skip_ws(star + 2, end)
+                            closed = true
+                        } else {
+                            p = star + 1
+                        }
+                    } else {
+                        fail_at(src, pos, "unterminated block comment")
+                    }
+                }
+                if !closed {
+                    fail_at(src, pos, "unterminated block comment")
+                }
+            } else {
+                return pos
+            }
+        } else {
+            return pos
+        }
+    }
+    pos
+}
+
+/// Scans an identifier starting directly at `pos` (caller already skipped trivia).
+fn scan_ident_at<S: IdlSource>(_ src: S, _ pos: usize, _ end: usize) -> Span {
+    if pos >= end {
+        fail_at(src, pos, "expected identifier")
+    }
+    let first_b = src.byte_at(pos)
+    if !((first_b >= 97 && first_b <= 122) || (first_b >= 65 && first_b <= 90) || first_b == 95) {
+        fail_at(src, pos, "expected identifier")
+    }
+    let p = src.scan_ident_end(pos + 1, end)
+    if p < end && src.byte_at(p) == CH_MINUS {
+        fail_at(src, p, "hyphens are not permitted in Web IDL identifiers")
+    }
+    Span::new(pos, p)
+}
+
+/// Scans an identifier starting at `pos` (after trivia). Fails if not an ident.
+pub fn scan_ident<S: IdlSource>(_ src: S, _ start: usize, _ end: usize) -> Span {
+    let pos = skip_trivia(src, start, end)
+    scan_ident_at(src, pos, end)
+}
+
+pub fn expect_byte<S: IdlSource, const M: usize>(
+    _ src: S,
+    _ start: usize,
+    _ end: usize,
+    _ expected: u8,
+    _ text: [u8; M],
+) -> usize {
+    if start < end && src.byte_at(start) == expected {
+        return start + 1
+    }
+    let pos = skip_trivia(src, start, end)
+    if pos >= end || src.byte_at(pos) != expected {
+        fail_at(src, pos, text)
+    }
+    pos + 1
+}
+
+/// Checks for unsupported Web IDL type keywords and fails closed.
+fn reject_unsupported_type_kw<S: IdlSource>(_ src: S, _ sp: Span) {
+    if src.eq_bytes(sp.start, sp.end, "double")
+        || src.eq_bytes(sp.start, sp.end, "float")
+        || src.eq_bytes(sp.start, sp.end, "unrestricted")
+        || src.eq_bytes(sp.start, sp.end, "object")
+        || src.eq_bytes(sp.start, sp.end, "symbol")
+        || src.eq_bytes(sp.start, sp.end, "bigint")
+        || src.eq_bytes(sp.start, sp.end, "void")
+        || src.eq_bytes(sp.start, sp.end, "any")
+        || src.eq_bytes(sp.start, sp.end, "sequence")
+        || src.eq_bytes(sp.start, sp.end, "record")
+        || src.eq_bytes(sp.start, sp.end, "FrozenArray")
+        || src.eq_bytes(sp.start, sp.end, "ObservableArray")
+    {
+        fail_at(src, sp.start, "unsupported Web IDL type")
+    }
+}
+
+/// Matches keyword `kw` at `pos` (caller already skipped trivia), verifying the
+/// following byte is not an identifier continuation character or `-`.
+fn match_kw<S: IdlSource, const N: usize>(
+    _ src: S,
+    _ pos: usize,
+    _ end: usize,
+    _ kw: [u8; N],
+) -> bool {
+    if pos + N > end || !src.eq_bytes(pos, pos + N, kw) {
+        return false
+    }
+    if pos + N == end {
+        return true
+    }
+    let next = src.byte_at(pos + N)
+    if next < 48 {
+        return next != CH_MINUS
+    }
+    !((next >= 97 && next <= 122)
+        || (next >= 65 && next <= 90)
+        || (next >= 48 && next <= 57)
+        || next == 95)
+}
+
+fn parse_simple_type_at<S: IdlSource>(
+    _ src: S,
+    _ pos: usize,
+    _ end: usize,
+    _ is_result: bool,
+) -> (IdlTypeKind, Span, usize) {
+    if pos >= end {
+        fail_at(src, pos, "expected Web IDL type")
+    }
+    let lead = src.byte_at(pos)
+    if lead == 117 {
+        // 'u': `unsigned` or `undefined`
+        if match_kw(src, pos, end, "unsigned") {
+            let p2 = skip_trivia(src, pos + 8, end)
+            if match_kw(src, p2, end, "long") {
+                let p3 = skip_trivia(src, p2 + 4, end)
+                if p3 < end && src.byte_at(p3) == 108 && match_kw(src, p3, end, "long") {
+                    return (
+                        IdlTypeKind::UnsignedLongLong,
+                        Span::new(pos, p3 + 4),
+                        p3 + 4,
+                    )
+                }
+                return (IdlTypeKind::UnsignedLong, Span::new(pos, p2 + 4), p3)
+            }
+            if match_kw(src, p2, end, "short") {
+                return (IdlTypeKind::UnsignedShort, Span::new(pos, p2 + 5), p2 + 5)
+            }
+            fail_at(src, p2, "expected `short` or `long` after `unsigned`")
+        }
+        if match_kw(src, pos, end, "undefined") {
+            if !is_result {
+                fail_at(src, pos, "`undefined` is only valid as a return type")
+            }
+            return (IdlTypeKind::Undefined, Span::new(pos, pos + 9), pos + 9)
+        }
+    } else if lead == 108 {
+        // 'l': `long` or `long long`
+        if match_kw(src, pos, end, "long") {
+            let p2 = skip_trivia(src, pos + 4, end)
+            if p2 < end && src.byte_at(p2) == 108 && match_kw(src, p2, end, "long") {
+                return (IdlTypeKind::LongLong, Span::new(pos, p2 + 4), p2 + 4)
+            }
+            return (IdlTypeKind::Long, Span::new(pos, pos + 4), p2)
+        }
+    } else if lead == 98 {
+        // 'b': `boolean` or `byte`
+        if match_kw(src, pos, end, "boolean") {
+            return (IdlTypeKind::Boolean, Span::new(pos, pos + 7), pos + 7)
+        }
+        if match_kw(src, pos, end, "byte") {
+            return (IdlTypeKind::Byte, Span::new(pos, pos + 4), pos + 4)
+        }
+    } else if lead == 115 {
+        // 's': `short`
+        if match_kw(src, pos, end, "short") {
+            return (IdlTypeKind::Short, Span::new(pos, pos + 5), pos + 5)
+        }
+    } else if lead == 111 {
+        // 'o': `octet`
+        if match_kw(src, pos, end, "octet") {
+            return (IdlTypeKind::Octet, Span::new(pos, pos + 5), pos + 5)
+        }
+    } else if lead == 80 {
+        // 'P': reject nested `Promise`
+        if match_kw(src, pos, end, "Promise") {
+            fail_at(src, pos, "nested `Promise` type is not supported")
+        }
+    }
+
+    let first = scan_ident_at(src, pos, end)
+    reject_unsupported_type_kw(src, first)
+    (IdlTypeKind::Named, first, first.end)
+}
+
+/// Parses a Web IDL type starting directly at `pos` (caller already skipped trivia).
+fn parse_type_at<S: IdlSource>(
+    _ src: S,
+    _ pos: usize,
+    _ end: usize,
+    _ is_result: bool,
+) -> (IdlType, usize) {
+    if pos < end && src.byte_at(pos) == CH_LBRACKET {
+        fail_at(src, pos, "extended attributes are not supported")
+    }
+    if pos < end && src.byte_at(pos) == 80 && match_kw(src, pos, end, "Promise") {
+        if !is_result {
+            fail_at(src, pos, "`Promise` is only valid as an operation return type")
+        }
+        let after_lt = expect_byte(src, pos + 7, end, CH_LT, "expected `<` after `Promise`")
+        let inner_pos = skip_trivia(src, after_lt, end)
+        let (inner_kind, inner_span, after_inner) =
+            parse_simple_type_at(src, inner_pos, end, true)
+        let qpos = skip_trivia(src, after_inner, end)
+        if qpos < end && src.byte_at(qpos) == CH_QUESTION {
+            fail_at(src, qpos, "nullable types inside `Promise` are not supported")
+        }
+        let after_gt = expect_byte(src, qpos, end, CH_GT, "expected `>` closing `Promise`")
+        let trailing_q = skip_trivia(src, after_gt, end)
+        if trailing_q < end && src.byte_at(trailing_q) == CH_QUESTION {
+            fail_at(src, trailing_q, "nullable `Promise` type is not supported")
+        }
+        return (
+            IdlType {
+                kind: IdlTypeKind::Promise,
+                span: Span::new(pos, after_gt),
+                inner_kind,
+                inner_span,
+            },
+            trailing_q,
+        )
+    }
+
+    let (kind, span, after) = parse_simple_type_at(src, pos, end, is_result)
+    let qpos = skip_trivia(src, after, end)
+    if qpos < end && src.byte_at(qpos) == CH_QUESTION {
+        fail_at(src, qpos, "nullable Web IDL types are not supported")
+    }
+    (
+        IdlType {
+            kind,
+            span,
+            inner_kind: IdlTypeKind::Undefined,
+            inner_span: Span::empty(),
+        },
+        qpos,
+    )
+}
+
+/// Parses a Web IDL type (including `Promise<Inner>` in return positions).
+pub fn parse_type<S: IdlSource>(
+    _ src: S,
+    _ start: usize,
+    _ end: usize,
+    _ is_result: bool,
+) -> (IdlType, usize) {
+    let pos = skip_trivia(src, start, end)
+    parse_type_at(src, pos, end, is_result)
+}
+
+/// Validates and skips a default value literal after `=` in an optional parameter.
+fn skip_default_value<S: IdlSource>(_ src: S, _ start: usize, _ end: usize) -> usize {
+    let pos = skip_trivia(src, start, end)
+    if pos >= end {
+        fail_at(src, pos, "expected default value after `=`")
+    }
+    let b = src.byte_at(pos)
+    if b == CH_LBRACE {
+        return expect_byte(src, pos + 1, end, CH_RBRACE, "expected `}` in default `{}`")
+    }
+    if b == CH_DQUOTE {
+        var p = pos + 1
+        while p < end {
+            let c = src.byte_at(p)
+            if c == CH_BACKSLASH {
+                p += 2
+            } else if c == CH_DQUOTE {
+                return p + 1
+            } else {
+                p += 1
+            }
+        }
+        fail_at(src, pos, "unterminated string literal in default value")
+    }
+    if b == CH_MINUS || b == CH_PLUS || is_ascii_digit(b) {
+        var p = if b == CH_MINUS || b == CH_PLUS { pos + 1 } else { pos }
+        if p >= end || !is_ascii_digit(src.byte_at(p)) {
+            fail_at(src, pos, "malformed numeric default value")
+        }
+        while p < end && is_ascii_digit(src.byte_at(p)) {
+            p += 1
+        }
+        return p
+    }
+    if is_ident_start(b) {
+        let id = scan_ident(src, pos, end)
+        return id.end
+    }
+    fail_at(src, pos, "malformed default value after `=`")
+}
+
+/// Parses the next parameter inside `[pos, end)`. Returns `Option::None` at end.
+pub fn parse_next_param<S: IdlSource>(
+    _ src: S,
+    _ start: usize,
+    _ end: usize,
+    _ seen_optional: bool,
+) -> Option<ParamHeader> {
+    let pos = skip_trivia(src, start, end)
+    if pos >= end {
+        return Option::None
+    }
+    if src.byte_at(pos) == CH_LBRACKET {
+        fail_at(src, pos, "extended attributes on parameters are not supported")
+    }
+    var is_opt = false
+    let (ty, after_ty) = if src.byte_at(pos) == 111 && match_kw(src, pos, end, "optional") {
+        is_opt = true
+        parse_type(src, pos + 8, end, false)
+    } else {
+        if seen_optional {
+            fail_at(src, pos, "required parameter cannot follow an `optional` parameter")
+        }
+        parse_type_at(src, pos, end, false)
+    }
+    let name = scan_ident_at(src, after_ty, end)
+    var after = skip_trivia(src, name.end, end)
+    if after < end && src.byte_at(after) == CH_EQ {
+        if !is_opt {
+            fail_at(src, after, "default value is only allowed on `optional` parameters")
+        }
+        after = skip_default_value(src, after + 1, end)
+        after = skip_trivia(src, after, end)
+    }
+    if after < end {
+        if src.byte_at(after) != CH_COMMA {
+            fail_at(src, after, "expected `,` between parameters")
+        }
+        let after_comma = skip_trivia(src, after + 1, end)
+        if after_comma >= end {
+            fail_at(src, after, "trailing comma is not allowed in parameter list")
+        }
+        after = after_comma
+    }
+    Option::Some(ParamHeader {
+        ty,
+        name,
+        is_optional: is_opt,
+        next_pos: after,
+    })
+}
+
+/// Parses the next interface member inside `[pos, body_end)`. Returns `None` at end.
+pub fn parse_next_member<S: IdlSource>(
+    _ src: S,
+    _ start: usize,
+    _ body_end: usize,
+) -> Option<MemberHeader> {
+    let pos = skip_trivia(src, start, body_end)
+    if pos >= body_end {
+        return Option::None
+    }
+    if src.byte_at(pos) == CH_LBRACKET {
+        fail_at(src, pos, "extended attributes on members are not supported")
+    }
+    let lead = src.byte_at(pos)
+    if lead == 97 && match_kw(src, pos, body_end, "attribute") {
+        fail_at(src, pos, "writable attributes are not supported; use `readonly attribute`")
+    }
+    if lead == 114 && match_kw(src, pos, body_end, "readonly") {
+        let kw_pos = skip_trivia(src, pos + 8, body_end)
+        if !match_kw(src, kw_pos, body_end, "attribute") {
+            fail_at(src, kw_pos, "expected `attribute` after `readonly`")
+        }
+        let (attr_ty, after_ty) = parse_type(src, kw_pos + 9, body_end, false)
+        let name = scan_ident_at(src, after_ty, body_end)
+        let next_pos = expect_byte(src, name.end, body_end, CH_SEMI, "expected `;` after attribute")
+        return Option::Some(MemberHeader {
+            is_attr: true,
+            ret_ty: attr_ty,
+            name,
+            params_start: 0,
+            params_end: 0,
+            next_pos,
+        })
+    }
+
+    let (ret_ty, after_ty) = parse_type_at(src, pos, body_end, true)
+    let name = scan_ident_at(src, after_ty, body_end)
+    let lparen_after = expect_byte(src, name.end, body_end, CH_LPAREN, "expected `(` in operation")
+    let rparen = find_param_list_close(src, lparen_after, body_end)
+    let next_pos = expect_byte(src, rparen + 1, body_end, CH_SEMI, "expected `;` after operation")
+    Option::Some(MemberHeader {
+        is_attr: false,
+        ret_ty,
+        name,
+        params_start: lparen_after,
+        params_end: rparen,
+        next_pos,
+    })
+}
+
+/// Finds the closing `)` of an operation parameter list starting after `(`,
+/// skipping `//`, `/* ... */` comments and string literal default values.
+fn find_param_list_close<S: IdlSource>(_ src: S, _ start: usize, _ end: usize) -> usize {
+    var pos = start
+    while pos < end {
+        let next_rp = src.find_byte(pos, end, CH_RPAREN)
+        if next_rp >= end {
+            fail_at(src, start, "unterminated parameter list")
+        }
+        let next_q = src.find_byte(pos, next_rp, CH_DQUOTE)
+        let next_s = src.find_byte(pos, next_rp, CH_SLASH)
+        var earliest = next_rp
+        if next_q < earliest {
+            earliest = next_q
+        }
+        if next_s < earliest {
+            earliest = next_s
+        }
+        if earliest == next_rp {
+            return next_rp
+        } else if earliest == next_s {
+            let after_trivia = skip_trivia(src, next_s, end)
+            pos = if after_trivia > next_s { after_trivia } else { next_s + 1 }
+        } else {
+            pos = next_q + 1
+            while pos < end {
+                let c = src.byte_at(pos)
+                if c == CH_BACKSLASH {
+                    pos += 2
+                } else if c == CH_DQUOTE {
+                    pos += 1
+                    break
+                } else {
+                    pos += 1
+                }
+            }
+        }
+    }
+    fail_at(src, start, "unterminated parameter list")
+}
+
+/// Finds the closing `}` of an interface body starting after `{`, respecting
+/// comments and string literals (and `{}` default values in parameter lists).
+fn find_body_close<S: IdlSource>(_ src: S, _ start: usize, _ end: usize) -> usize {
+    var pos = start
+    var depth: usize = 1
+    while pos < end {
+        let next_r = src.find_byte(pos, end, CH_RBRACE)
+        if next_r >= end {
+            fail_at(src, start, "unterminated interface body; expected `}`")
+        }
+        let next_l = src.find_byte(pos, next_r, CH_LBRACE)
+        let next_q = src.find_byte(pos, next_r, CH_DQUOTE)
+        let next_s = src.find_byte(pos, next_r, CH_SLASH)
+        var earliest = next_r
+        if next_l < earliest {
+            earliest = next_l
+        }
+        if next_q < earliest {
+            earliest = next_q
+        }
+        if next_s < earliest {
+            earliest = next_s
+        }
+        if earliest == next_r {
+            depth -= 1
+            if depth == 0 {
+                return next_r
+            }
+            pos = next_r + 1
+        } else if earliest == next_l {
+            depth += 1
+            pos = next_l + 1
+        } else if earliest == next_s {
+            let after_trivia = skip_trivia(src, next_s, end)
+            pos = if after_trivia > next_s { after_trivia } else { next_s + 1 }
+        } else {
+            pos = next_q + 1
+            while pos < end {
+                let c = src.byte_at(pos)
+                if c == CH_BACKSLASH {
+                    pos += 2
+                } else if c == CH_DQUOTE {
+                    pos += 1
+                    break
+                } else {
+                    pos += 1
+                }
+            }
+        }
+    }
+    fail_at(src, start, "unterminated interface body; expected `}`")
+}
+
+/// Parses the next top-level declaration in `[start, end)`. Returns `None` at EOF.
+pub fn parse_next_decl<S: IdlSource>(_ src: S, _ start: usize, _ end: usize) -> Option<DeclHeader> {
+    let pos = skip_trivia(src, start, end)
+    if pos >= end {
+        return Option::None
+    }
+    if src.byte_at(pos) == CH_LBRACKET {
+        fail_at(src, pos, "extended attributes on declarations are not supported")
+    }
+    if src.byte_at(pos) == 105 && match_kw(src, pos, end, "interface") {
+        let after_kw = skip_trivia(src, pos + 9, end)
+        if after_kw < end && src.byte_at(after_kw) == 109 && match_kw(src, after_kw, end, "mixin") {
+            let name = scan_ident(src, after_kw + 5, end)
+            let after_name = skip_trivia(src, name.end, end)
+            if after_name < end && src.byte_at(after_name) == CH_COLON {
+                fail_at(src, after_name, "inheritance is not allowed on `interface mixin`")
+            }
+            let body_start = expect_byte(src, after_name, end, CH_LBRACE, "expected `{` after mixin name")
+            let body_end = find_body_close(src, body_start, end)
+            let next_pos = expect_byte(src, body_end + 1, end, CH_SEMI, "expected `;` after mixin body")
+            return Option::Some(DeclHeader {
+                kind: DeclKind::Mixin,
+                name,
+                mixin_name: Span::empty(),
+                body_start,
+                body_end,
+                next_pos,
+            })
+        }
+        let name = scan_ident_at(src, after_kw, end)
+        let after_name = skip_trivia(src, name.end, end)
+        if after_name < end && src.byte_at(after_name) == CH_COLON {
+            fail_at(src, after_name, "interface inheritance is not supported")
+        }
+        let body_start = expect_byte(src, after_name, end, CH_LBRACE, "expected `{` after interface name")
+        let body_end = find_body_close(src, body_start, end)
+        let next_pos = expect_byte(src, body_end + 1, end, CH_SEMI, "expected `;` after interface body")
+        return Option::Some(DeclHeader {
+            kind: DeclKind::Interface,
+            name,
+            mixin_name: Span::empty(),
+            body_start,
+            body_end,
+            next_pos,
+        })
+    }
+    if src.byte_at(pos) == 112 && match_kw(src, pos, end, "partial") {
+        let kw_pos = skip_trivia(src, pos + 7, end)
+        if !match_kw(src, kw_pos, end, "interface") {
+            fail_at(src, kw_pos, "expected `interface` after `partial`")
+        }
+        let name = scan_ident(src, kw_pos + 9, end)
+        let after_name = skip_trivia(src, name.end, end)
+        if after_name < end && src.byte_at(after_name) == CH_COLON {
+            fail_at(src, after_name, "inheritance is not allowed on `partial interface`")
+        }
+        let body_start = expect_byte(src, after_name, end, CH_LBRACE, "expected `{` after interface name")
+        let body_end = find_body_close(src, body_start, end)
+        let next_pos = expect_byte(src, body_end + 1, end, CH_SEMI, "expected `;` after interface body")
+        return Option::Some(DeclHeader {
+            kind: DeclKind::PartialInterface,
+            name,
+            mixin_name: Span::empty(),
+            body_start,
+            body_end,
+            next_pos,
+        })
+    }
+    let first = scan_ident_at(src, pos, end)
+
+    // `Target includes Mixin;`
+    let kw = scan_ident(src, first.end, end)
+    if !src.eq_bytes(kw.start, kw.end, "includes") {
+        fail_at(src, first.start, "expected `interface`, `partial interface`, or `includes`")
+    }
+    let mixin_name = scan_ident(src, kw.end, end)
+    let next_pos = expect_byte(src, mixin_name.end, end, CH_SEMI, "expected `;` after `includes`")
+    Option::Some(DeclHeader {
+        kind: DeclKind::Includes,
+        name: first,
+        mixin_name,
+        body_start: 0,
+        body_end: 0,
+        next_pos,
+    })
+}
