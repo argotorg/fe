@@ -1,0 +1,157 @@
+//! Shared immutable byte-source and span operations for compile-time parsers.
+
+use core::asset::{Asset, eq_bytes, eq_range, find_byte, ident_from, skip_ascii_ws, string_lit_from}
+use core::codec::ByteSeq
+use core::marker::Copy
+use core::meta::{Code, Expr, Ident, ident, string_literal}
+
+const CH_LF: u8 = 10
+
+/// Half-open byte span `[start, end)` into a [`ByteSource`].
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Copy for Span {}
+
+impl Span {
+    pub fn empty() -> Self {
+        Self { start: 0, end: 0 }
+    }
+
+    pub fn new(_ start: usize, _ end: usize) -> Self {
+        Self { start, end }
+    }
+
+    pub fn len(self) -> usize {
+        if self.end >= self.start {
+            self.end - self.start
+        } else {
+            0
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+}
+
+/// Read-only byte sequence with slice-accelerated operations for compile-time parsers.
+/// Implemented natively for manifest-declared [`Asset`] handles and generically for byte arrays.
+pub trait ByteSource: ByteSeq + Copy {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident
+    fn string_lit_from(self, _ start: usize, _ end: usize) -> Code<Expr>
+}
+
+impl ByteSource for Asset {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize {
+        skip_ascii_ws(self, start, end)
+    }
+
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize {
+        find_byte(self, start, end, needle)
+    }
+
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool {
+        eq_bytes(self, start, end, lit)
+    }
+
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool {
+        eq_range(self, a_start, a_end, self, b_start, b_end)
+    }
+
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident {
+        ident_from(self, start, end)
+    }
+
+    fn string_lit_from(self, _ start: usize, _ end: usize) -> Code<Expr> {
+        string_lit_from(self, start, end)
+    }
+}
+
+impl<const L: usize> ByteSource for [u8; L] {
+    fn skip_ws(self, _ start: usize, _ end: usize) -> usize {
+        var i = start
+        while i < end {
+            let b = self[i]
+            if b != 32 && b != 9 && b != 10 && b != 13 {
+                return i
+            }
+            i += 1
+        }
+        end
+    }
+
+    fn find_byte(self, _ start: usize, _ end: usize, _ needle: u8) -> usize {
+        var i = start
+        while i < end {
+            if self[i] == needle {
+                return i
+            }
+            i += 1
+        }
+        end
+    }
+
+    fn eq_bytes<const N: usize>(self, _ start: usize, _ end: usize, _ lit: [u8; N]) -> bool {
+        if end < start || end - start != N {
+            return false
+        }
+        var i: usize = 0
+        while i < N {
+            if self[start + i] != lit[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn eq_range(self, _ a_start: usize, _ a_end: usize, _ b_start: usize, _ b_end: usize) -> bool {
+        if a_end < a_start || b_end < b_start || a_end - a_start != b_end - b_start {
+            return false
+        }
+        let n = a_end - a_start
+        var i: usize = 0
+        while i < n {
+            if self[a_start + i] != self[b_start + i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn ident_from(self, _ start: usize, _ end: usize) -> Ident {
+        ident(self, start, end)
+    }
+
+    fn string_lit_from(self, _ start: usize, _ end: usize) -> Code<Expr> {
+        string_literal(self, start, end)
+    }
+}
+
+/// Computes 1-based `(line, col)` for `offset`, clamping it to the source length.
+pub fn line_col<S: ByteSource>(_ src: S, _ offset: usize) -> (usize, usize) {
+    let total = src.byte_len()
+    let limit = if offset <= total { offset } else { total }
+    var line: usize = 1
+    var line_start: usize = 0
+    var pos: usize = 0
+    while pos < limit {
+        let nl = src.find_byte(pos, limit, CH_LF)
+        if nl < limit {
+            line += 1
+            line_start = nl + 1
+            pos = nl + 1
+        } else {
+            pos = limit
+        }
+    }
+    (line, (limit - line_start) + 1)
+}
