@@ -1,0 +1,320 @@
+use core::codec::{
+    ArraySink, ByteCursor, ByteSeq, ByteSink, decode_le_u256, u64_to_le_bytes, write_le_u16,
+    write_le_u32, write_le_u64, write_le_u128, write_le_u256,
+}
+use core::marker::Copy
+use core::num::IntDowncast
+use core::result::Result
+use ingot::error::SszError
+
+/// SSZ two-pass head/tail layout metadata.
+pub trait SszLayout {
+    const IS_FIXED: bool
+    const FIXED_SIZE: usize
+    const HEAD_SIZE: usize
+}
+
+/// Hash-independent SSZ encoder writing into any `core::codec::ByteSink`.
+pub trait SszEncode: SszLayout {
+    fn encoded_len(self) -> usize
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K>
+}
+
+/// Hash-independent canonical SSZ decoder from a bounded `core::codec::ByteCursor<S>`.
+pub trait SszDecode: SszLayout {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self>
+}
+
+/// Marker trait for SSZ basic types (`bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `u256`)
+/// that pack whole elements into chunks rather than hashing each element separately.
+pub trait SszBasic: SszEncode + SszDecode {}
+
+/// Shared exact-width decoder enforcing `remaining() == W` and consuming `finish()`.
+pub fn decode_exact_bytes<const W: usize, S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+) -> Result<SszError, [u8; W]> {
+    let rem = cursor.remaining()
+    if rem != W {
+        cursor.abort()
+        return Result::Err(SszError::Scope {
+            expected: W,
+            actual: rem,
+        })
+    }
+    let (bytes, next) = match cursor.read_exact<W>() {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+    }
+    match next.finish() {
+        Result::Ok(()) => Result::Ok(bytes),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+fn decode_le_int<const W: usize, S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+) -> Result<SszError, u256> {
+    match decode_exact_bytes<W, S>(cursor) {
+        Result::Ok(bytes) => Result::Ok(decode_le_u256<W>(bytes)),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// --- bool ---
+
+impl SszLayout for bool {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 1
+    const HEAD_SIZE: usize = 1
+}
+
+impl SszEncode for bool {
+    fn encoded_len(self) -> usize {
+        1
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        let b: u8 = if self { 1 } else { 0 }
+        match sink.write_byte(b) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszDecode for bool {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        let bytes = match decode_exact_bytes<1, S>(cursor) {
+            Result::Ok(b) => b,
+            Result::Err(e) => return Result::Err(e),
+        }
+        let b = bytes[0]
+        if b == 0 {
+            Result::Ok(false)
+        } else if b == 1 {
+            Result::Ok(true)
+        } else {
+            Result::Err(SszError::NotABit { value: b })
+        }
+    }
+}
+
+impl SszBasic for bool {}
+
+// --- u8 ---
+
+impl SszLayout for u8 {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 1
+    const HEAD_SIZE: usize = 1
+}
+
+impl SszEncode for u8 {
+    fn encoded_len(self) -> usize {
+        1
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        match sink.write_byte(self) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszDecode for u8 {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_exact_bytes<1, S>(cursor) {
+            Result::Ok(b) => Result::Ok(b[0]),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl SszBasic for u8 {}
+
+// --- u16 ---
+
+impl SszLayout for u16 {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 2
+    const HEAD_SIZE: usize = 2
+}
+
+impl SszEncode for u16 {
+    fn encoded_len(self) -> usize {
+        2
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        match write_le_u16(sink, self) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszDecode for u16 {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_le_int<2, S>(cursor) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl SszBasic for u16 {}
+
+// --- u32 ---
+
+impl SszLayout for u32 {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 4
+    const HEAD_SIZE: usize = 4
+}
+
+impl SszEncode for u32 {
+    fn encoded_len(self) -> usize {
+        4
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        match write_le_u32(sink, self) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszDecode for u32 {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_le_int<4, S>(cursor) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl SszBasic for u32 {}
+
+// --- u64 ---
+
+impl SszLayout for u64 {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 8
+    const HEAD_SIZE: usize = 8
+}
+
+impl SszEncode for u64 {
+    fn encoded_len(self) -> usize {
+        8
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        match write_le_u64(sink, self) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszDecode for u64 {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_le_int<8, S>(cursor) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl SszBasic for u64 {}
+
+// --- u128 ---
+
+impl SszLayout for u128 {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 16
+    const HEAD_SIZE: usize = 16
+}
+
+impl SszEncode for u128 {
+    fn encoded_len(self) -> usize {
+        16
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        match write_le_u128(sink, self) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszDecode for u128 {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_le_int<16, S>(cursor) {
+            Result::Ok(v) => Result::Ok(v.downcast_truncate()),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl SszBasic for u128 {}
+
+// --- u256 ---
+
+impl SszLayout for u256 {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = 32
+    const HEAD_SIZE: usize = 32
+}
+
+impl SszEncode for u256 {
+    fn encoded_len(self) -> usize {
+        32
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        match write_le_u256(sink, self) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl SszDecode for u256 {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        decode_le_int<32, S>(cursor)
+    }
+}
+
+impl SszBasic for u256 {}
+
+// --- Pure zero-unsafe convenience & formal-verification export entrypoints ---
+
+/// Encodes any fixed-size `SszEncode` value into `[u8; N]`.
+pub fn encode_fixed<T: SszEncode, const N: usize>(_ value: T) -> Result<SszError, [u8; N]> {
+    let sink = match value.encode_to(ArraySink<N>::new()) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err(e),
+    }
+    match sink.finish() {
+        Result::Ok(bytes) => Result::Ok(bytes),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+/// Decodes any `SszDecode` value from an exact `ByteSeq`.
+pub fn decode_from<T: SszDecode, S: ByteSeq + Copy>(_ src: own S) -> Result<SszError, T> {
+    T::ssz_decode(ByteCursor<S>::new(src))
+}
+
+/// Pure zero-unsafe `u64` SSZ encoder (direct Lean/EthLib formal-verification target).
+pub fn encode_u64(_ value: u64) -> [u8; 8] {
+    u64_to_le_bytes(value)
+}
+
+/// Pure zero-unsafe `u64` SSZ decoder from an exact byte sequence.
+pub fn decode_u64<S: ByteSeq + Copy>(_ src: own S) -> Result<SszError, u64> {
+    u64::ssz_decode(ByteCursor<S>::new(src))
+}

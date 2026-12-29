@@ -1,0 +1,639 @@
+use core::codec::{
+    ByteSink, u16_to_le_bytes, u32_to_le_bytes, u64_to_le_bytes, u128_to_le_bytes,
+    u256_to_le_bytes,
+}
+use core::marker::Copy
+use core::num::IntDowncast
+use core::option::Option
+use core::result::Result
+use ingot::basic::SszBasic
+use ingot::collections::{
+    Bitlist, Bitvector, ByteList, ByteVector, List, ProgressiveBitlist, ProgressiveByteList,
+    ProgressiveList, Vector, ceil_div,
+}
+use ingot::error::{MAX_SSZ_OFFSET, SszError}
+use ingot::gindex::{chunks_for_basic, chunks_for_bits, chunks_for_bytes, depth_for}
+use ingot::hasher::{Chunk, SszHash, SszHasher}
+
+/// Lazy single-pass stream of chunks feeding `merkleize_stream`.
+pub trait ChunkStream<H: SszHasher> {
+    fn next(own self) -> (Option<Chunk<H>>, Self)
+}
+
+/// Tree shape policy for Merkleization.
+pub enum TreeShape {
+    /// Classical balanced binary tree padded on the right with zero leaves to
+    /// `next_pow2(max(chunk_limit, 1))`.
+    Bounded { pub chunk_limit: usize },
+    /// EIP-7495 / EIP-7916 progressive spine:
+    /// subtree sizes `4^0 = 1, 4^1 = 4, 4^2 = 16, 4^3 = 64, ...`, depth `2 * k`.
+    Progressive,
+}
+
+impl Copy for TreeShape {}
+
+/// Optional word mixed into the root as `H::hash_pair(tree_root, word)`.
+pub enum Mixin<H: SszHasher> {
+    None,
+    Word(Chunk<H>),
+}
+
+impl<H: SszHasher> Copy for Mixin<H> {}
+
+/// Maximum supported bounded tree depth (2^64 leaves).
+const MAX_BOUNDED_DEPTH: usize = 64
+/// Maximum supported progressive spine levels (sum_{k=0}^{31} 4^k > 10^19 chunks).
+const MAX_PROGRESSIVE_LEVELS: usize = 32
+
+fn length_mixin<H: SszHasher>(_ len: usize) -> Mixin<H> {
+    Mixin<H>::Word(Chunk<H>::from_le_u64(len.downcast_truncate()))
+}
+
+/// Folds up to `limit` chunks from `stream` into a balanced binary tree of depth `depth`,
+/// substituting running zero hashes for any missing right subtrees in `O(depth)` hashes.
+fn fold_bounded_subtree<H: SszHasher, S: ChunkStream<H>>(
+    _ stream: own S,
+    _ depth: usize,
+    _ limit: usize,
+    _ compute_empty_zero: bool,
+) -> Result<SszError, (Chunk<H>, S, usize)> {
+    if depth > MAX_BOUNDED_DEPTH {
+        return Result::Err(SszError::MerkleLimit)
+    }
+    var cur = stream
+    var count: usize = 0
+    if depth == 0 {
+        if limit == 0 {
+            return Result::Ok((Chunk<H>::zero(), cur, 0))
+        }
+        let (first, next_s) = cur.next()
+        cur = next_s
+        return match first {
+            Option::None => Result::Ok((Chunk<H>::zero(), cur, 0)),
+            Option::Some(c) => Result::Ok((c, cur, 1)),
+        }
+    }
+
+    var stack: [Chunk<H>; MAX_BOUNDED_DEPTH] = [Chunk<H>::zero(); MAX_BOUNDED_DEPTH]
+    var has_left: [bool; MAX_BOUNDED_DEPTH] = [false; MAX_BOUNDED_DEPTH]
+
+    while count < limit {
+        let (opt, next_s) = cur.next()
+        cur = next_s
+        let leaf = match opt {
+            Option::Some(c) => c,
+            Option::None => break,
+        }
+        count += 1
+        var node = leaf
+        var lvl: usize = 0
+        while lvl < depth && has_left[lvl] {
+            node = Chunk<H>::hash_pair(stack[lvl], node)
+            has_left[lvl] = false
+            lvl += 1
+        }
+        if lvl < depth {
+            stack[lvl] = node
+            has_left[lvl] = true
+        } else {
+            return Result::Ok((node, cur, count))
+        }
+    }
+
+    if count == 0 {
+        let empty_root = if compute_empty_zero {
+            Chunk<H>::zero_root(depth)
+        } else {
+            Chunk<H>::zero()
+        }
+        return Result::Ok((empty_root, cur, 0))
+    }
+
+    // Flush pending left siblings using cached `zero_root(lvl)` (0 extra hashes for depth <= 64).
+    var acc = Chunk<H>::zero()
+    var started = false
+    var lvl: usize = 0
+    while lvl < depth {
+        if has_left[lvl] {
+            if !started {
+                acc = Chunk<H>::hash_pair(stack[lvl], Chunk<H>::zero_root(lvl))
+                started = true
+            } else {
+                acc = Chunk<H>::hash_pair(stack[lvl], acc)
+            }
+        } else if started {
+            acc = Chunk<H>::hash_pair(acc, Chunk<H>::zero_root(lvl))
+        }
+        lvl += 1
+    }
+    Result::Ok((acc, cur, count))
+}
+
+/// Unified streaming Merkleization engine for both classical (`TreeShape::Bounded`)
+/// and progressive (`TreeShape::Progressive`) layouts plus optional `Mixin<H>`.
+pub fn merkleize_stream<H: SszHasher, S: ChunkStream<H>>(
+    _ shape: TreeShape,
+    _ stream: own S,
+    _ mixin: Mixin<H>,
+) -> Result<SszError, Chunk<H>> {
+    let tree_root = match shape {
+        TreeShape::Bounded { chunk_limit } => {
+            let depth = depth_for(chunk_limit)
+            let (root, rest, _count) =
+                match fold_bounded_subtree<H, S>(stream, depth, chunk_limit, true) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                }
+            let (extra, _done) = rest.next()
+            match extra {
+                Option::Some(_) => return Result::Err(SszError::MerkleLimit),
+                Option::None => root,
+            }
+        }
+        TreeShape::Progressive => {
+            var level_roots: [Chunk<H>; MAX_PROGRESSIVE_LEVELS] =
+                [Chunk<H>::zero(); MAX_PROGRESSIVE_LEVELS]
+            var num_levels: usize = 0
+            var cur = stream
+            var k: usize = 0
+            var width: usize = 1
+            var check_overflow = false
+            while k < MAX_PROGRESSIVE_LEVELS {
+                let depth = 2 * k
+                let (sub_root, next_s, consumed) =
+                    match fold_bounded_subtree<H, S>(cur, depth, width, false) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(e),
+                    }
+                cur = next_s
+                if consumed == 0 {
+                    break
+                }
+                level_roots[num_levels] = sub_root
+                num_levels += 1
+                if consumed < width {
+                    break
+                }
+                k += 1
+                if k < MAX_PROGRESSIVE_LEVELS {
+                    if width > MAX_SSZ_OFFSET / 4 {
+                        check_overflow = true
+                        break
+                    }
+                    width = width * 4
+                }
+            }
+            if k == MAX_PROGRESSIVE_LEVELS || check_overflow {
+                let (extra, _done) = cur.next()
+                match extra {
+                    Option::Some(_) => return Result::Err(SszError::MerkleLimit),
+                    Option::None => {}
+                }
+            }
+            var spine = Chunk<H>::zero()
+            var idx = num_levels
+            while idx > 0 {
+                idx -= 1
+                spine = Chunk<H>::hash_pair(level_roots[idx], spine)
+            }
+            spine
+        }
+    }
+
+    match mixin {
+        Mixin::None => Result::Ok(tree_root),
+        Mixin::Word(w) => Result::Ok(Chunk<H>::hash_pair(tree_root, w)),
+    }
+}
+
+fn merkleize_or_panic<H: SszHasher, S: ChunkStream<H>>(
+    _ shape: TreeShape,
+    _ stream: own S,
+    _ mixin: Mixin<H>,
+) -> Chunk<H> {
+    match merkleize_stream<H, S>(shape, stream, mixin) {
+        Result::Ok(r) => r,
+        Result::Err(_) => panic(),
+    }
+}
+
+/// Chunk stream over a fixed-capacity chunk array `[Chunk<H>; CAP]` of length `len`.
+pub struct ArrayChunkStream<H: SszHasher, const CAP: usize> {
+    chunks: [Chunk<H>; CAP],
+    pos: usize,
+    len: usize,
+}
+
+impl<H: SszHasher, const CAP: usize> ArrayChunkStream<H, CAP> {
+    pub fn new(_ chunks: [Chunk<H>; CAP], _ len: usize) -> Self {
+        assert!(len <= CAP)
+        Self {
+            chunks,
+            pos: 0,
+            len,
+        }
+    }
+}
+
+impl<H: SszHasher, const CAP: usize> ChunkStream<H> for ArrayChunkStream<H, CAP> {
+    fn next(own self) -> (Option<Chunk<H>>, Self) {
+        if self.pos >= self.len {
+            return (Option::None, self)
+        }
+        let c = self.chunks[self.pos]
+        (
+            Option::Some(c),
+            Self {
+                chunks: self.chunks,
+                pos: self.pos + 1,
+                len: self.len,
+            },
+        )
+    }
+}
+
+/// Chunk stream that packs raw bytes `[u8; CAP]` (active length `byte_len`) directly
+/// into `H::CHUNK_BYTES`-wide right-zero-padded chunks with zero intermediate array.
+pub struct BytesChunkStream<H: SszHasher, const CAP: usize> {
+    bytes: [u8; CAP],
+    pos: usize,
+    byte_len: usize,
+}
+
+impl<H: SszHasher, const CAP: usize> BytesChunkStream<H, CAP> {
+    pub fn new(_ bytes: [u8; CAP], _ byte_len: usize) -> Self {
+        assert!(byte_len <= CAP)
+        Self {
+            bytes,
+            pos: 0,
+            byte_len,
+        }
+    }
+}
+
+impl<H: SszHasher, const CAP: usize> ChunkStream<H> for BytesChunkStream<H, CAP> {
+    fn next(own self) -> (Option<Chunk<H>>, Self) {
+        if self.pos >= self.byte_len {
+            return (Option::None, self)
+        }
+        var out: [u8; H::CHUNK_BYTES] = [0; H::CHUNK_BYTES]
+        var i: usize = 0
+        while i < H::CHUNK_BYTES && self.pos + i < self.byte_len {
+            out[i] = self.bytes[self.pos + i]
+            i += 1
+        }
+        let next_pos = self.pos + i
+        (
+            Option::Some(Chunk<H>::from_bytes(out)),
+            Self {
+                bytes: self.bytes,
+                pos: next_pos,
+                byte_len: self.byte_len,
+            },
+        )
+    }
+}
+
+/// Convenience helper: merkleizes `len` chunks from a fixed-capacity array.
+pub fn merkleize_chunks<H: SszHasher, const CAP: usize>(
+    _ shape: TreeShape,
+    _ chunks: [Chunk<H>; CAP],
+    _ len: usize,
+    _ mixin: Mixin<H>,
+) -> Result<SszError, Chunk<H>> {
+    merkleize_stream<H, ArrayChunkStream<H, CAP>>(
+        shape,
+        ArrayChunkStream<H, CAP>::new(chunks, len),
+        mixin,
+    )
+}
+
+// ============================================================================
+// SszHash<H> implementations for basic types, byte/bit collections, sequences
+// ============================================================================
+
+impl<H: SszHasher> SszHash<H> for bool {
+    fn hash_tree_root(self) -> Chunk<H> {
+        let b: u8 = if self { 1 } else { 0 }
+        Chunk<H>::from_padded([b])
+    }
+}
+
+impl<H: SszHasher> SszHash<H> for u8 {
+    fn hash_tree_root(self) -> Chunk<H> {
+        Chunk<H>::from_padded([self])
+    }
+}
+
+impl<H: SszHasher> SszHash<H> for u16 {
+    fn hash_tree_root(self) -> Chunk<H> {
+        Chunk<H>::from_padded(u16_to_le_bytes(self))
+    }
+}
+
+impl<H: SszHasher> SszHash<H> for u32 {
+    fn hash_tree_root(self) -> Chunk<H> {
+        Chunk<H>::from_padded(u32_to_le_bytes(self))
+    }
+}
+
+impl<H: SszHasher> SszHash<H> for u64 {
+    fn hash_tree_root(self) -> Chunk<H> {
+        Chunk<H>::from_le_u64(self)
+    }
+}
+
+impl<H: SszHasher> SszHash<H> for u128 {
+    fn hash_tree_root(self) -> Chunk<H> {
+        Chunk<H>::from_le_u128(self)
+    }
+}
+
+impl<H: SszHasher> SszHash<H> for u256 {
+    fn hash_tree_root(self) -> Chunk<H> {
+        Chunk<H>::from_le_u256(self)
+    }
+}
+
+impl<H: SszHasher, const N: usize> SszHash<H> for ByteVector<N> {
+    fn hash_tree_root(self) -> Chunk<H> {
+        let limit = chunks_for_bytes<H::CHUNK_BYTES>(N)
+        merkleize_or_panic<H, BytesChunkStream<H, N>>(
+            TreeShape::Bounded { chunk_limit: limit },
+            BytesChunkStream<H, N>::new(self.as_bytes(), N),
+            Mixin<H>::None,
+        )
+    }
+}
+
+impl<H: SszHasher, const L: usize> SszHash<H> for ByteList<L> {
+    fn hash_tree_root(self) -> Chunk<H> {
+        let limit = chunks_for_bytes<H::CHUNK_BYTES>(L)
+        merkleize_or_panic<H, BytesChunkStream<H, L>>(
+            TreeShape::Bounded { chunk_limit: limit },
+            BytesChunkStream<H, L>::new(self.as_bytes(), self.len()),
+            length_mixin<H>(self.len()),
+        )
+    }
+}
+
+impl<H: SszHasher, const N: usize> SszHash<H> for Bitvector<N> {
+    fn hash_tree_root(self) -> Chunk<H> {
+        let limit = chunks_for_bits<H::CHUNK_BYTES>(N)
+        let byte_len = ceil_div(N, 8)
+        merkleize_or_panic<H, BytesChunkStream<H, ceil_div(N, 8)>>(
+            TreeShape::Bounded { chunk_limit: limit },
+            BytesChunkStream<H, ceil_div(N, 8)>::new(self.as_bytes(), byte_len),
+            Mixin<H>::None,
+        )
+    }
+}
+
+impl<H: SszHasher, const L: usize> SszHash<H> for Bitlist<L> {
+    fn hash_tree_root(self) -> Chunk<H> {
+        let limit = chunks_for_bits<H::CHUNK_BYTES>(L)
+        let byte_len = ceil_div(self.len(), 8)
+        merkleize_or_panic<H, BytesChunkStream<H, ceil_div(L, 8)>>(
+            TreeShape::Bounded { chunk_limit: limit },
+            BytesChunkStream<H, ceil_div(L, 8)>::new(self.as_bytes(), byte_len),
+            length_mixin<H>(self.len()),
+        )
+    }
+}
+
+impl<H: SszHasher, const CAP: usize> SszHash<H> for ProgressiveBitlist<CAP> {
+    fn hash_tree_root(self) -> Chunk<H> {
+        let byte_len = ceil_div(self.len(), 8)
+        merkleize_or_panic<H, BytesChunkStream<H, ceil_div(CAP, 8)>>(
+            TreeShape::Progressive,
+            BytesChunkStream<H, ceil_div(CAP, 8)>::new(self.as_bytes(), byte_len),
+            length_mixin<H>(self.len()),
+        )
+    }
+}
+
+/// Whole-element packing chunk stream for basic element arrays (`EIP-8526` compliant:
+/// packs `H::CHUNK_BYTES / T::FIXED_SIZE` whole items per chunk, right-zero-padding any remainder).
+pub struct BasicPackStream<T: SszBasic + Copy, H: SszHasher, const CAP: usize> {
+    items: [T; CAP],
+    pos: usize,
+    len: usize,
+}
+
+impl<T: SszBasic + Copy, H: SszHasher, const CAP: usize> BasicPackStream<T, H, CAP> {
+    pub fn new(_ items: [T; CAP], _ len: usize) -> Self {
+        assert!(len <= CAP)
+        assert!(T::FIXED_SIZE > 0 && T::FIXED_SIZE <= H::CHUNK_BYTES)
+        Self {
+            items,
+            pos: 0,
+            len,
+        }
+    }
+}
+
+impl<T: SszBasic + Copy, H: SszHasher, const CAP: usize> ChunkStream<H>
+    for BasicPackStream<T, H, CAP>
+{
+    fn next(own self) -> (Option<Chunk<H>>, Self) {
+        if self.pos >= self.len {
+            return (Option::None, self)
+        }
+        assert!(T::FIXED_SIZE > 0 && T::FIXED_SIZE <= H::CHUNK_BYTES)
+        let per_chunk = H::CHUNK_BYTES / T::FIXED_SIZE
+        var sink = core::codec::BoundedSink<H::CHUNK_BYTES>::new()
+        var taken: usize = 0
+        while taken < per_chunk && self.pos + taken < self.len {
+            sink = match self.items[self.pos + taken].encode_to(sink) {
+                Result::Ok(s) => s,
+                Result::Err(_) => panic(),
+            }
+            taken += 1
+        }
+        let (buf, _written) = match sink.finish() {
+            Result::Ok(v) => v,
+            Result::Err(_) => panic(),
+        }
+        (
+            Option::Some(Chunk<H>::from_bytes(buf)),
+            Self {
+                items: self.items,
+                pos: self.pos + taken,
+                len: self.len,
+            },
+        )
+    }
+}
+
+/// Composite element chunk stream yielding `T::hash_tree_root` for each element.
+pub struct CompositeChunkStream<T: SszHash<H> + Copy, H: SszHasher, const CAP: usize> {
+    items: [T; CAP],
+    pos: usize,
+    len: usize,
+}
+
+impl<T: SszHash<H> + Copy, H: SszHasher, const CAP: usize> CompositeChunkStream<T, H, CAP> {
+    pub fn new(_ items: [T; CAP], _ len: usize) -> Self {
+        assert!(len <= CAP)
+        Self {
+            items,
+            pos: 0,
+            len,
+        }
+    }
+}
+
+impl<T: SszHash<H> + Copy, H: SszHasher, const CAP: usize> ChunkStream<H>
+    for CompositeChunkStream<T, H, CAP>
+{
+    fn next(own self) -> (Option<Chunk<H>>, Self) {
+        if self.pos >= self.len {
+            return (Option::None, self)
+        }
+        let root = self.items[self.pos].hash_tree_root()
+        (
+            Option::Some(root),
+            Self {
+                items: self.items,
+                pos: self.pos + 1,
+                len: self.len,
+            },
+        )
+    }
+}
+
+/// Merkleizes a `Vector<T, N>` of basic elements using whole-element chunk packing.
+pub fn hash_basic_vector<T: SszBasic + Copy, H: SszHasher, const N: usize>(
+    _ vec: Vector<T, N>,
+) -> Chunk<H>
+    where N > 0
+{
+    let limit = chunks_for_basic<H::CHUNK_BYTES>(N, T::FIXED_SIZE)
+    merkleize_or_panic<H, BasicPackStream<T, H, N>>(
+        TreeShape::Bounded { chunk_limit: limit },
+        BasicPackStream<T, H, N>::new(vec.as_items(), N),
+        Mixin<H>::None,
+    )
+}
+
+/// Merkleizes a `List<T, L>` of basic elements using whole-element chunk packing + length mixin.
+pub fn hash_basic_list<T: SszBasic + Copy, H: SszHasher, const L: usize>(
+    _ list: List<T, L>,
+) -> Chunk<H> {
+    let limit = chunks_for_basic<H::CHUNK_BYTES>(L, T::FIXED_SIZE)
+    merkleize_or_panic<H, BasicPackStream<T, H, L>>(
+        TreeShape::Bounded { chunk_limit: limit },
+        BasicPackStream<T, H, L>::new(list.as_items(), list.len()),
+        length_mixin<H>(list.len()),
+    )
+}
+
+/// Merkleizes a `ProgressiveList<T, CAP>` of basic elements using whole-element packing
+/// on the EIP-7916 progressive spine + length mixin.
+pub fn hash_basic_progressive_list<T: SszBasic + Copy, H: SszHasher, const CAP: usize>(
+    _ list: ProgressiveList<T, CAP>,
+) -> Chunk<H> {
+    merkleize_or_panic<H, BasicPackStream<T, H, CAP>>(
+        TreeShape::Progressive,
+        BasicPackStream<T, H, CAP>::new(list.as_items(), list.len()),
+        length_mixin<H>(list.len()),
+    )
+}
+
+/// Merkleizes a `Vector<T, N>` of composite elements (`T::hash_tree_root` per element).
+pub fn hash_composite_vector<T: SszHash<H> + Copy, H: SszHasher, const N: usize>(
+    _ vec: Vector<T, N>,
+) -> Chunk<H>
+    where N > 0
+{
+    merkleize_or_panic<H, CompositeChunkStream<T, H, N>>(
+        TreeShape::Bounded { chunk_limit: N },
+        CompositeChunkStream<T, H, N>::new(vec.as_items(), N),
+        Mixin<H>::None,
+    )
+}
+
+/// Merkleizes a `List<T, L>` of composite elements (`T::hash_tree_root` per element + length mixin).
+pub fn hash_composite_list<T: SszHash<H> + Copy, H: SszHasher, const L: usize>(
+    _ list: List<T, L>,
+) -> Chunk<H> {
+    merkleize_or_panic<H, CompositeChunkStream<T, H, L>>(
+        TreeShape::Bounded { chunk_limit: L },
+        CompositeChunkStream<T, H, L>::new(list.as_items(), list.len()),
+        length_mixin<H>(list.len()),
+    )
+}
+
+/// Merkleizes a `ProgressiveList<T, CAP>` of composite elements on the EIP-7916 progressive spine.
+pub fn hash_composite_progressive_list<T: SszHash<H> + Copy, H: SszHasher, const CAP: usize>(
+    _ list: ProgressiveList<T, CAP>,
+) -> Chunk<H> {
+    merkleize_or_panic<H, CompositeChunkStream<T, H, CAP>>(
+        TreeShape::Progressive,
+        CompositeChunkStream<T, H, CAP>::new(list.as_items(), list.len()),
+        length_mixin<H>(list.len()),
+    )
+}
+
+impl<H: SszHasher, const CAP: usize> SszHash<H> for ProgressiveByteList<CAP> {
+    fn hash_tree_root(self) -> Chunk<H> {
+        merkleize_or_panic<H, BytesChunkStream<H, CAP>>(
+            TreeShape::Progressive,
+            BytesChunkStream<H, CAP>::new(self.as_bytes(), self.len()),
+            length_mixin<H>(self.len()),
+        )
+    }
+}
+
+/// Merkleizes a `ProgressiveByteList` (`EIP-7916`) of `len` bytes from a `CAP`-byte buffer.
+pub fn hash_progressive_bytes<H: SszHasher, const CAP: usize>(
+    _ bytes: [u8; CAP],
+    _ len: usize,
+) -> Chunk<H> {
+    merkleize_or_panic<H, BytesChunkStream<H, CAP>>(
+        TreeShape::Progressive,
+        BytesChunkStream<H, CAP>::new(bytes, len),
+        length_mixin<H>(len),
+    )
+}
+
+/// Merkleizes an `EIP-7495` `ProgressiveContainer` from its field-slot chunk array
+/// and `active_fields` bitmask. Validates non-empty `active_fields`, no trailing zero
+/// gap (`bit N-1 == 1`), width <= 256, and masks inactive slots to `Chunk::zero()`.
+pub fn hash_progressive_container<H: SszHasher, const N: usize>(
+    _ field_chunks: [Chunk<H>; N],
+    _ active_fields: u256,
+) -> Result<SszError, Chunk<H>> {
+    if N == 0 || active_fields == 0 {
+        return Result::Err(SszError::ContainerEmpty)
+    }
+    if N > 256 {
+        return Result::Err(SszError::LayoutTooWide { width: N })
+    }
+    if N < 256 && (active_fields >> (N as u256)) != 0 {
+        return Result::Err(SszError::LayoutWidth)
+    }
+    if ((active_fields >> ((N - 1) as u256)) & 1) == 0 {
+        return Result::Err(SszError::LayoutTrailingGap)
+    }
+    var masked: [Chunk<H>; N] = [Chunk<H>::zero(); N]
+    var i: usize = 0
+    while i < N {
+        if ((active_fields >> (i as u256)) & 1) != 0 {
+            masked[i] = field_chunks[i]
+        }
+        i += 1
+    }
+    merkleize_stream<H, ArrayChunkStream<H, N>>(
+        TreeShape::Progressive,
+        ArrayChunkStream<H, N>::new(masked, N),
+        Mixin<H>::Word(Chunk<H>::from_le_u256(active_fields)),
+    )
+}
+
+/// Merkleizes an SSZ `Union` or `EIP-8016` `CompatibleUnion` by mixing in the selector byte.
+/// Classical `Union[None, T]` permits selector `0` (e.g., EIP-8526 Case `K`); callers enforcing
+/// `EIP-8016` `CompatibleUnion` rules must separately restrict selectors to `1..=127`.
+pub fn hash_union<H: SszHasher>(_ value_root: Chunk<H>, _ selector: u8) -> Chunk<H> {
+    Chunk<H>::hash_pair(value_root, Chunk<H>::from_padded([selector]))
+}

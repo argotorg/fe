@@ -1,0 +1,435 @@
+use core::codec::{u64_to_le_bytes, u128_to_le_bytes, u256_to_le_bytes}
+use core::marker::Copy
+use core::num::IntDowncast
+use core::ops::Eq
+use ingot::zero_hashes::{MAX_CACHED_ZERO_DEPTH, SHA256_ZERO_HASHES, SHAKE256_320_ZERO_HASHES}
+
+/// A hash algorithm and chunk-width policy for SSZ Merkleization.
+///
+/// Laws:
+/// - `CHUNK_BYTES >= 32` (fits `uint256`, `active_fields`, length, and selector words).
+/// - `hash_pair(left, right)` hashes `left || right` (`2 * CHUNK_BYTES` bytes) into `CHUNK_BYTES` bytes.
+/// - `zero_root(d)` equals `Z_d` where `Z_0 = [0; CHUNK_BYTES]` and `Z_{d+1} = hash_pair(Z_d, Z_d)`.
+/// - Deterministic and side-effect-free across EVM, Native, Wasm, and CTFE.
+pub trait SszHasher {
+    const CHUNK_BYTES: usize
+
+    fn hash_pair(
+        _ left: [u8; Self::CHUNK_BYTES],
+        _ right: [u8; Self::CHUNK_BYTES],
+    ) -> [u8; Self::CHUNK_BYTES]
+
+    fn zero_root(_ depth: usize) -> [u8; Self::CHUNK_BYTES] {
+        var acc: [u8; Self::CHUNK_BYTES] = [0; Self::CHUNK_BYTES]
+        var i: usize = 0
+        while i < depth {
+            acc = Self::hash_pair(acc, acc)
+            i += 1
+        }
+        acc
+    }
+}
+
+/// Phantom-tagged chunk bound to its originating hasher `H`.
+/// Prevents mixing digests from different hashers or chunk widths at compile time.
+pub struct Chunk<H: SszHasher> {
+    pub bytes: [u8; H::CHUNK_BYTES],
+}
+
+impl<H: SszHasher> Copy for Chunk<H> {}
+
+impl<H: SszHasher> Eq for Chunk<H> {
+    fn eq(self, _ other: Self) -> bool {
+        var i: usize = 0
+        while i < H::CHUNK_BYTES {
+            if self.bytes[i] != other.bytes[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<H: SszHasher> Chunk<H> {
+    pub fn zero() -> Self {
+        Self {
+            bytes: [0; H::CHUNK_BYTES],
+        }
+    }
+
+    pub fn from_bytes(_ bytes: [u8; H::CHUNK_BYTES]) -> Self {
+        Self { bytes }
+    }
+
+    /// Left-aligns `src` (length `N <= H::CHUNK_BYTES`) and right-zero-pads to `H::CHUNK_BYTES`.
+    pub fn from_padded<const N: usize>(_ src: [u8; N]) -> Self {
+        assert!(N <= H::CHUNK_BYTES)
+        var out: [u8; H::CHUNK_BYTES] = [0; H::CHUNK_BYTES]
+        var i: usize = 0
+        while i < N {
+            out[i] = src[i]
+            i += 1
+        }
+        Self { bytes: out }
+    }
+
+    pub fn from_le_u64(_ v: u64) -> Self {
+        Self::from_padded(u64_to_le_bytes(v))
+    }
+
+    pub fn from_le_u128(_ v: u128) -> Self {
+        Self::from_padded(u128_to_le_bytes(v))
+    }
+
+    pub fn from_le_u256(_ v: u256) -> Self {
+        Self::from_padded(u256_to_le_bytes(v))
+    }
+
+    pub fn hash_pair(_ left: Self, _ right: Self) -> Self {
+        Self {
+            bytes: H::hash_pair(left.bytes, right.bytes),
+        }
+    }
+
+    pub fn zero_root(_ depth: usize) -> Self {
+        Self {
+            bytes: H::zero_root(depth),
+        }
+    }
+}
+
+/// One-way cryptographic Merkle commitment (never a bidirectional codec).
+pub trait SszHash<H: SszHasher> {
+    fn hash_tree_root(self) -> Chunk<H>
+}
+
+/// Pure zero-unsafe convenience entrypoint for computing a value's SSZ `hash_tree_root`.
+pub fn hash_tree_root<T: SszHash<H>, H: SszHasher>(_ value: T) -> Chunk<H> {
+    value.hash_tree_root()
+}
+
+// ============================================================================
+// Pure-Fe FIPS 180-4 SHA-256 (`Sha256Soft`, CHUNK_BYTES = 32, zero unsafe)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+const fn rotr32(_ x: u32, _ n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+const fn add32(_ a: u32, _ b: u32) -> u32 {
+    (((a as u64) + (b as u64)) & 0xffffffff).downcast_truncate()
+}
+
+const fn sha256_compress(_ state: [u32; 8], _ block: [u8; 64]) -> [u32; 8] {
+    var w: [u32; 64] = [0; 64]
+    var i: usize = 0
+    while i < 16 {
+        let off = i * 4
+        w[i] = ((block[off] as u32) << 24)
+            | ((block[off + 1] as u32) << 16)
+            | ((block[off + 2] as u32) << 8)
+            | (block[off + 3] as u32)
+        i += 1
+    }
+    while i < 64 {
+        let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+        let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+        w[i] = add32(add32(add32(w[i - 16], s0), w[i - 7]), s1)
+        i += 1
+    }
+
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    var f = state[5]
+    var g = state[6]
+    var h = state[7]
+
+    var r: usize = 0
+    while r < 64 {
+        let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ ((!e) & g)
+        let temp1 = add32(add32(add32(add32(h, s1), ch), SHA256_K[r]), w[r])
+        let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = add32(s0, maj)
+
+        h = g
+        g = f
+        f = e
+        e = add32(d, temp1)
+        d = c
+        c = b
+        b = a
+        a = add32(temp1, temp2)
+        r += 1
+    }
+
+    [
+        add32(state[0], a),
+        add32(state[1], b),
+        add32(state[2], c),
+        add32(state[3], d),
+        add32(state[4], e),
+        add32(state[5], f),
+        add32(state[6], g),
+        add32(state[7], h),
+    ]
+}
+
+/// Pure-Fe SHA-256 of a 64-byte pair (`left[32] || right[32]`).
+pub const fn sha256_64(_ left: [u8; 32], _ right: [u8; 32]) -> [u8; 32] {
+    var block0: [u8; 64] = [0; 64]
+    var i: usize = 0
+    while i < 32 {
+        block0[i] = left[i]
+        block0[32 + i] = right[i]
+        i += 1
+    }
+    // Second block: 0x80 padding + 64-bit big-endian bit length = 512 (0x0200).
+    var block1: [u8; 64] = [0; 64]
+    block1[0] = 0x80
+    block1[62] = 0x02
+    block1[63] = 0x00
+
+    let iv: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]
+    let st = sha256_compress(sha256_compress(iv, block0), block1)
+
+    var out: [u8; 32] = [0; 32]
+    var j: usize = 0
+    while j < 8 {
+        let word = st[j]
+        out[j * 4] = (word >> 24).downcast_truncate()
+        out[j * 4 + 1] = (word >> 16).downcast_truncate()
+        out[j * 4 + 2] = (word >> 8).downcast_truncate()
+        out[j * 4 + 3] = word.downcast_truncate()
+        j += 1
+    }
+    out
+}
+
+/// Pure-Fe FIPS 180-4 SHA-256 SSZ hasher (`CHUNK_BYTES = 32`, zero `unsafe`).
+pub struct Sha256Soft {}
+impl Copy for Sha256Soft {}
+
+impl SszHasher for Sha256Soft {
+    const CHUNK_BYTES: usize = 32
+
+    fn hash_pair(_ left: [u8; 32], _ right: [u8; 32]) -> [u8; 32] {
+        sha256_64(left, right)
+    }
+
+    fn zero_root(_ depth: usize) -> [u8; 32] {
+        if depth <= MAX_CACHED_ZERO_DEPTH {
+            return SHA256_ZERO_HASHES[depth]
+        }
+        var acc = SHA256_ZERO_HASHES[MAX_CACHED_ZERO_DEPTH]
+        var i = MAX_CACHED_ZERO_DEPTH
+        while i < depth {
+            acc = sha256_64(acc, acc)
+            i += 1
+        }
+        acc
+    }
+}
+
+// ============================================================================
+// Pure-Fe FIPS 202 SHAKE256/320 (`Shake256_320`, CHUNK_BYTES = 40, EIP-8526)
+// ============================================================================
+
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+]
+
+const KECCAK_ROT: [u64; 25] = [
+    0, 1, 62, 28, 27,
+    36, 44, 6, 55, 20,
+    3, 10, 43, 25, 39,
+    41, 45, 15, 21, 8,
+    18, 2, 61, 56, 14,
+]
+
+const KECCAK_PI: [usize; 25] = [
+    0, 10, 20, 5, 15,
+    16, 1, 11, 21, 6,
+    7, 17, 2, 12, 22,
+    23, 8, 18, 3, 13,
+    14, 24, 9, 19, 4,
+]
+
+const fn rotl64(_ x: u64, _ n: u64) -> u64 {
+    if n == 0 {
+        x
+    } else {
+        (x << n) | (x >> (64 - n))
+    }
+}
+
+const fn keccak_f1600(_ state: [u64; 25]) -> [u64; 25] {
+    var a = state
+    var round: usize = 0
+    while round < 24 {
+        // Theta
+        var c: [u64; 5] = [0; 5]
+        var x: usize = 0
+        while x < 5 {
+            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]
+            x += 1
+        }
+        var d: [u64; 5] = [0; 5]
+        x = 0
+        while x < 5 {
+            d[x] = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1)
+            x += 1
+        }
+        var i: usize = 0
+        while i < 25 {
+            a[i] = a[i] ^ d[i % 5]
+            i += 1
+        }
+        // Rho and Pi
+        var b: [u64; 25] = [0; 25]
+        i = 0
+        while i < 25 {
+            b[KECCAK_PI[i]] = rotl64(a[i], KECCAK_ROT[i])
+            i += 1
+        }
+        // Chi
+        var y: usize = 0
+        while y < 5 {
+            let row = y * 5
+            x = 0
+            while x < 5 {
+                a[row + x] = b[row + x] ^ ((!b[row + ((x + 1) % 5)]) & b[row + ((x + 2) % 5)])
+                x += 1
+            }
+            y += 1
+        }
+        // Iota
+        a[0] = a[0] ^ KECCAK_RC[round]
+        round += 1
+    }
+    a
+}
+
+const fn absorb_block(_ state: [u64; 25], _ block: [u8; 136]) -> [u64; 25] {
+    var s = state
+    var lane: usize = 0
+    while lane < 17 {
+        let base = lane * 8
+        var w: u64 = 0
+        var b: usize = 0
+        while b < 8 {
+            let shift: u64 = (b * 8).downcast_truncate()
+            w = w | ((block[base + b] as u64) << shift)
+            b += 1
+        }
+        s[lane] = s[lane] ^ w
+        lane += 1
+    }
+    keccak_f1600(s)
+}
+
+/// Pure-Fe FIPS 202 SHAKE256 of an arbitrary fixed-length byte array,
+/// squeezed to 40 bytes (320 bits) per EIP-8526 / EIP-8141.
+pub const fn shake256_to_40<const N: usize>(_ input: [u8; N]) -> [u8; 40] {
+    var state: [u64; 25] = [0; 25]
+    var offset: usize = 0
+    while offset + 136 <= N {
+        var block: [u8; 136] = [0; 136]
+        var i: usize = 0
+        while i < 136 {
+            block[i] = input[offset + i]
+            i += 1
+        }
+        state = absorb_block(state, block)
+        offset += 136
+    }
+    var block: [u8; 136] = [0; 136]
+    let rem = N - offset
+    var i: usize = 0
+    while i < rem {
+        block[i] = input[offset + i]
+        i += 1
+    }
+    block[rem] = block[rem] ^ 0x1F
+    block[135] = block[135] ^ 0x80
+    let out_state = absorb_block(state, block)
+    var out: [u8; 40] = [0; 40]
+    var k: usize = 0
+    while k < 5 {
+        let w = out_state[k]
+        let lane_bytes = u64_to_le_bytes(w)
+        var b: usize = 0
+        while b < 8 {
+            out[k * 8 + b] = lane_bytes[b]
+            b += 1
+        }
+        k += 1
+    }
+    out
+}
+
+/// Pure-Fe FIPS 202 SHAKE256 of an 80-byte pair (`left[40] || right[40]`),
+/// squeezed to 40 bytes (320 bits) per EIP-8526.
+pub const fn shake256_80_to_40(_ left: [u8; 40], _ right: [u8; 40]) -> [u8; 40] {
+    var pair: [u8; 80] = [0; 80]
+    var i: usize = 0
+    while i < 40 {
+        pair[i] = left[i]
+        pair[40 + i] = right[i]
+        i += 1
+    }
+    shake256_to_40<80>(pair)
+}
+
+/// Pure-Fe FIPS 202 SHAKE256/320 SSZ hasher (`CHUNK_BYTES = 40`, EIP-8526, zero `unsafe`).
+pub struct Shake256_320 {}
+impl Copy for Shake256_320 {}
+
+impl SszHasher for Shake256_320 {
+    const CHUNK_BYTES: usize = 40
+
+    fn hash_pair(_ left: [u8; 40], _ right: [u8; 40]) -> [u8; 40] {
+        shake256_80_to_40(left, right)
+    }
+
+    fn zero_root(_ depth: usize) -> [u8; 40] {
+        if depth <= MAX_CACHED_ZERO_DEPTH {
+            return SHAKE256_320_ZERO_HASHES[depth]
+        }
+        var acc = SHAKE256_320_ZERO_HASHES[MAX_CACHED_ZERO_DEPTH]
+        var i = MAX_CACHED_ZERO_DEPTH
+        while i < depth {
+            acc = shake256_80_to_40(acc, acc)
+            i += 1
+        }
+        acc
+    }
+}

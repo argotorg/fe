@@ -1,0 +1,1434 @@
+use core::codec::{
+    ByteCursor, ByteSeq, ByteSink, validate_offset_step,
+    validate_offset_table, write_le_u32,
+}
+use core::default::Default
+use core::marker::Copy
+use core::num::IntDowncast
+use core::ops::Eq
+use core::result::Result
+use ingot::basic::{SszDecode, SszEncode, SszLayout, decode_exact_bytes}
+use ingot::error::{BYTES_PER_OFFSET, MAX_SSZ_OFFSET, SszError}
+
+/// Overflow-safe ceiling division for `d > 0`.
+pub const fn ceil_div(_ n: usize, _ d: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        (n - 1) / d + 1
+    }
+}
+
+const fn bytes_eq<const N: usize>(_ a: [u8; N], _ b: [u8; N], _ len: usize) -> bool {
+    var i: usize = 0
+    while i < len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn slice_eq<T: Eq + Copy, const N: usize>(_ a: [T; N], _ b: [T; N], _ len: usize) -> bool {
+    var i: usize = 0
+    while i < len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+const fn mask_bit_padding<const MAX_BYTES: usize>(
+    _ bytes: [u8; MAX_BYTES],
+    _ bit_len: usize,
+) -> [u8; MAX_BYTES] {
+    var out: [u8; MAX_BYTES] = [0; MAX_BYTES]
+    let active_bytes = ceil_div(bit_len, 8)
+    var i: usize = 0
+    while i < active_bytes {
+        out[i] = bytes[i]
+        i += 1
+    }
+    let rem_bits = bit_len % 8
+    if rem_bits != 0 && active_bytes > 0 {
+        let mask: u8 = (((1 as u16) << rem_bits.downcast_truncate()) - 1).downcast_truncate()
+        out[active_bytes - 1] = out[active_bytes - 1] & mask
+    }
+    out
+}
+
+const fn bit_at<const MAX_BYTES: usize>(_ bytes: [u8; MAX_BYTES], _ index: usize) -> bool {
+    let byte_idx = index / 8
+    let bit_idx: u8 = (index % 8).downcast_truncate()
+    ((bytes[byte_idx] >> bit_idx) & 1) != 0
+}
+
+// ============================================================================
+// ByteVector<N>
+// ============================================================================
+
+/// Fixed-length SSZ `ByteVector[N]` (`N > 0`, `IS_FIXED = true`).
+pub struct ByteVector<const N: usize>
+    where N > 0
+{
+    data: [u8; N],
+}
+
+impl<const N: usize> Copy for ByteVector<N> {}
+
+impl<const N: usize> Default for ByteVector<N> {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl<const N: usize> ByteVector<N> {
+    pub const fn new(_ data: [u8; N]) -> Self {
+        Self { data }
+    }
+
+    pub const fn zero() -> Self {
+        Self { data: [0; N] }
+    }
+
+    pub const fn len(self) -> usize {
+        N
+    }
+
+    pub const fn as_bytes(self) -> [u8; N] {
+        self.data
+    }
+
+    pub const fn get(self, _ index: usize) -> u8 {
+        assert!(index < N)
+        self.data[index]
+    }
+}
+
+impl<const N: usize> Eq for ByteVector<N> {
+    const fn eq(self, _ other: Self) -> bool {
+        bytes_eq<N>(self.data, other.data, N)
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const N: usize> SszLayout for ByteVector<N> {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = N
+    const HEAD_SIZE: usize = N
+}
+
+impl<const N: usize> SszEncode for ByteVector<N> {
+    fn encoded_len(self) -> usize {
+        N
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        if N > MAX_SSZ_OFFSET {
+            sink.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        match sink.write_bytes(self.data) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl<const N: usize> SszDecode for ByteVector<N> {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        if N > MAX_SSZ_OFFSET {
+            cursor.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        match decode_exact_bytes<N, S>(cursor) {
+            Result::Ok(data) => Result::Ok(Self { data }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+// ============================================================================
+// ByteList<L> & ProgressiveByteList<CAP>
+// ============================================================================
+
+/// Bounded variable-length SSZ `ByteList[L]` (`<= L` raw bytes, `IS_FIXED = false`).
+pub struct ByteList<const L: usize> {
+    data: [u8; L],
+    len: usize,
+}
+
+impl<const L: usize> Copy for ByteList<L> {}
+
+impl<const L: usize> Default for ByteList<L> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const L: usize> ByteList<L> {
+    pub const fn empty() -> Self {
+        Self {
+            data: [0; L],
+            len: 0,
+        }
+    }
+
+    pub const fn from_parts(_ data: [u8; L], _ len: usize) -> Result<SszError, Self> {
+        if len > L {
+            return Result::Err(SszError::OverLimit {
+                limit: L,
+                actual: len,
+            })
+        }
+        var clean: [u8; L] = [0; L]
+        var i: usize = 0
+        while i < len {
+            clean[i] = data[i]
+            i += 1
+        }
+        Result::Ok(Self { data: clean, len })
+    }
+
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    pub const fn as_bytes(self) -> [u8; L] {
+        self.data
+    }
+
+    pub const fn get(self, _ index: usize) -> u8 {
+        assert!(index < self.len)
+        self.data[index]
+    }
+}
+
+impl<const L: usize> Eq for ByteList<L> {
+    const fn eq(self, _ other: Self) -> bool {
+        self.len == other.len && bytes_eq<L>(self.data, other.data, self.len)
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const L: usize> SszLayout for ByteList<L> {
+    const IS_FIXED: bool = false
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = BYTES_PER_OFFSET
+}
+
+impl<const L: usize> SszEncode for ByteList<L> {
+    fn encoded_len(self) -> usize {
+        self.len
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        if self.len > L {
+            sink.abort()
+            return Result::Err(SszError::OverLimit {
+                limit: L,
+                actual: self.len,
+            })
+        }
+        if self.len > MAX_SSZ_OFFSET {
+            sink.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        var s = sink
+        var i: usize = 0
+        while i < self.len {
+            s = match s.write_byte(self.data[i]) {
+                Result::Ok(next) => next,
+                Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+            }
+            i += 1
+        }
+        Result::Ok(s)
+    }
+}
+
+impl<const L: usize> SszDecode for ByteList<L> {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        let rem = cursor.remaining()
+        if rem > MAX_SSZ_OFFSET {
+            cursor.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        if rem > L {
+            cursor.abort()
+            return Result::Err(SszError::OverLimit {
+                limit: L,
+                actual: rem,
+            })
+        }
+        var data: [u8; L] = [0; L]
+        var cur = cursor
+        var i: usize = 0
+        while i < rem {
+            let (b, next) = match cur.read_u8() {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+            }
+            data[i] = b
+            cur = next
+            i += 1
+        }
+        match cur.finish() {
+            Result::Ok(()) => Result::Ok(Self { data, len: rem }),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+/// EIP-7916 `ProgressiveByteList` backed by a `CAP`-byte buffer (`TreeShape::Progressive`).
+pub struct ProgressiveByteList<const CAP: usize> {
+    inner: ByteList<CAP>,
+}
+
+impl<const CAP: usize> Copy for ProgressiveByteList<CAP> {}
+
+impl<const CAP: usize> Default for ProgressiveByteList<CAP> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const CAP: usize> ProgressiveByteList<CAP> {
+    pub const fn empty() -> Self {
+        Self {
+            inner: ByteList<CAP>::empty(),
+        }
+    }
+
+    pub const fn from_parts(_ data: [u8; CAP], _ len: usize) -> Result<SszError, Self> {
+        match ByteList<CAP>::from_parts(data, len) {
+            Result::Ok(inner) => Result::Ok(Self { inner }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub const fn len(self) -> usize {
+        self.inner.len()
+    }
+
+    pub const fn as_bytes(self) -> [u8; CAP] {
+        self.inner.as_bytes()
+    }
+
+    pub const fn get(self, _ index: usize) -> u8 {
+        self.inner.get(index)
+    }
+}
+
+impl<const CAP: usize> Eq for ProgressiveByteList<CAP> {
+    const fn eq(self, _ other: Self) -> bool {
+        self.inner == other.inner
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const CAP: usize> SszLayout for ProgressiveByteList<CAP> {
+    const IS_FIXED: bool = false
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = BYTES_PER_OFFSET
+}
+
+impl<const CAP: usize> SszEncode for ProgressiveByteList<CAP> {
+    fn encoded_len(self) -> usize {
+        self.inner.encoded_len()
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        self.inner.encode_to(sink)
+    }
+}
+
+impl<const CAP: usize> SszDecode for ProgressiveByteList<CAP> {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match ByteList<CAP>::ssz_decode(cursor) {
+            Result::Ok(inner) => Result::Ok(Self { inner }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+// ============================================================================
+// Bitvector<N>
+// ============================================================================
+
+/// Fixed-length SSZ `Bitvector[N]` (`N > 0`, `ceil(N / 8)` bytes LE; padding bits >= N must be 0).
+pub struct Bitvector<const N: usize>
+    where N > 0
+{
+    bytes: [u8; ceil_div(N, 8)],
+}
+
+impl<const N: usize> Copy for Bitvector<N> {}
+
+impl<const N: usize> Default for Bitvector<N> {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl<const N: usize> Bitvector<N> {
+    pub const fn zero() -> Self {
+        Self {
+            bytes: [0; ceil_div(N, 8)],
+        }
+    }
+
+    pub const fn from_bytes(_ bytes: [u8; ceil_div(N, 8)]) -> Result<SszError, Self> {
+        let extra = N % 8
+        if extra != 0 {
+            let mask: u8 = (((1 as u16) << extra.downcast_truncate()) - 1).downcast_truncate()
+            let last = bytes[ceil_div(N, 8) - 1]
+            if (last & !mask) != 0 {
+                return Result::Err(SszError::PaddingBits)
+            }
+        }
+        Result::Ok(Self { bytes })
+    }
+
+    pub const fn len(self) -> usize {
+        N
+    }
+
+    pub const fn as_bytes(self) -> [u8; ceil_div(N, 8)] {
+        self.bytes
+    }
+
+    pub const fn bit(self, _ index: usize) -> bool {
+        assert!(index < N)
+        bit_at<ceil_div(N, 8)>(self.bytes, index)
+    }
+}
+
+impl<const N: usize> Eq for Bitvector<N> {
+    const fn eq(self, _ other: Self) -> bool {
+        bytes_eq<ceil_div(N, 8)>(self.bytes, other.bytes, ceil_div(N, 8))
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const N: usize> SszLayout for Bitvector<N> {
+    const IS_FIXED: bool = true
+    const FIXED_SIZE: usize = ceil_div(N, 8)
+    const HEAD_SIZE: usize = ceil_div(N, 8)
+}
+
+impl<const N: usize> SszEncode for Bitvector<N> {
+    fn encoded_len(self) -> usize {
+        ceil_div(N, 8)
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        if ceil_div(N, 8) > MAX_SSZ_OFFSET {
+            sink.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        match sink.write_bytes(self.bytes) {
+            Result::Ok(s) => Result::Ok(s),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+}
+
+impl<const N: usize> SszDecode for Bitvector<N> {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        if ceil_div(N, 8) > MAX_SSZ_OFFSET {
+            cursor.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        match decode_exact_bytes<ceil_div(N, 8), S>(cursor) {
+            Result::Ok(bytes) => Self::from_bytes(bytes),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+// ============================================================================
+// Shared BitBuf<CAP> carrier backing Bitlist<L> and ProgressiveBitlist<CAP>
+// ============================================================================
+
+/// Decodes a delimiter-framed bitlist byte sequence into `(stripped_bytes, bit_len)`.
+pub fn decode_bitlist_bytes<const MAX_BYTES: usize, S: ByteSeq + Copy>(
+    _ cursor: own ByteCursor<S>,
+    _ bit_limit: usize,
+) -> Result<SszError, ([u8; MAX_BYTES], usize)> {
+    let rem = cursor.remaining()
+    if rem == 0 {
+        cursor.abort()
+        return Result::Err(SszError::EmptyEncoding)
+    }
+    if rem > MAX_SSZ_OFFSET {
+        cursor.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    let last_byte = match cursor.peek_at(rem - 1) {
+        Result::Ok(b) => b,
+        Result::Err(e) => {
+            cursor.abort()
+            return Result::Err(SszError::from_codec(e))
+        }
+    }
+    if last_byte == 0 {
+        var any_nonzero = false
+        var i: usize = 0
+        while i < rem {
+            match cursor.peek_at(i) {
+                Result::Ok(b) => {
+                    if b != 0 {
+                        any_nonzero = true
+                    }
+                }
+                Result::Err(_) => {}
+            }
+            i += 1
+        }
+        cursor.abort()
+        if !any_nonzero {
+            return Result::Err(SszError::NoDelimiter)
+        }
+        return Result::Err(SszError::TrailingZeros)
+    }
+
+    var msb: usize = 7
+    while msb > 0 {
+        let shift: u8 = msb.downcast_truncate()
+        if ((last_byte >> shift) & 1) != 0 {
+            break
+        }
+        msb -= 1
+    }
+    // Guard against 32-bit Wasm overflow in `(rem - 1) * 8 + msb`.
+    if rem - 1 > (MAX_SSZ_OFFSET - msb) / 8 {
+        cursor.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    let bit_len = (rem - 1) * 8 + msb
+    if bit_len > bit_limit {
+        cursor.abort()
+        return Result::Err(SszError::OverLimit {
+            limit: bit_limit,
+            actual: bit_len,
+        })
+    }
+
+    let payload_bytes = ceil_div(bit_len, 8)
+    if payload_bytes > MAX_BYTES {
+        cursor.abort()
+        return Result::Err(SszError::BufferOverflow)
+    }
+
+    var out: [u8; MAX_BYTES] = [0; MAX_BYTES]
+    var cur = cursor
+    var idx: usize = 0
+    while idx < rem {
+        let (b, next) = match cur.read_u8() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+        }
+        if idx < payload_bytes {
+            if idx == rem - 1 {
+                let delim_mask: u8 = ((1 as u16) << msb.downcast_truncate()).downcast_truncate()
+                out[idx] = b & !delim_mask
+            } else {
+                out[idx] = b
+            }
+        }
+        cur = next
+        idx += 1
+    }
+    match cur.finish() {
+        Result::Ok(()) => Result::Ok((out, bit_len)),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+/// Encodes `(stripped_bytes, bit_len)` with the canonical closing delimiter `1`-bit.
+pub fn encode_bitlist_bytes<const MAX_BYTES: usize, K: ByteSink>(
+    _ bytes: [u8; MAX_BYTES],
+    _ bit_len: usize,
+    _ sink: own K,
+) -> Result<SszError, K> {
+    if ceil_div(bit_len, 8) > MAX_BYTES {
+        sink.abort()
+        return Result::Err(SszError::BufferOverflow)
+    }
+    let full_bytes = bit_len / 8
+    let rem_bits = bit_len % 8
+    if full_bytes >= MAX_SSZ_OFFSET {
+        sink.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    var s = sink
+    var i: usize = 0
+    while i < full_bytes {
+        s = match s.write_byte(bytes[i]) {
+            Result::Ok(next) => next,
+            Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+        }
+        i += 1
+    }
+    let delim: u8 = ((1 as u16) << rem_bits.downcast_truncate()).downcast_truncate()
+    let last_byte: u8 = if rem_bits == 0 {
+        delim
+    } else {
+        let mask: u8 = delim - 1
+        (bytes[full_bytes] & mask) | delim
+    }
+    match s.write_byte(last_byte) {
+        Result::Ok(next) => Result::Ok(next),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+struct BitBuf<const CAP: usize> {
+    bytes: [u8; ceil_div(CAP, 8)],
+    bit_len: usize,
+}
+
+impl<const CAP: usize> Copy for BitBuf<CAP> {}
+
+impl<const CAP: usize> BitBuf<CAP> {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; ceil_div(CAP, 8)],
+            bit_len: 0,
+        }
+    }
+
+    const fn from_parts(_ bytes: [u8; ceil_div(CAP, 8)], _ bit_len: usize) -> Result<SszError, Self> {
+        if bit_len > CAP {
+            return Result::Err(SszError::OverLimit {
+                limit: CAP,
+                actual: bit_len,
+            })
+        }
+        Result::Ok(Self {
+            bytes: mask_bit_padding<ceil_div(CAP, 8)>(bytes, bit_len),
+            bit_len,
+        })
+    }
+
+    const fn bit(self, _ index: usize) -> bool {
+        assert!(index < self.bit_len)
+        bit_at<ceil_div(CAP, 8)>(self.bytes, index)
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        if self.bit_len > CAP {
+            sink.abort()
+            return Result::Err(SszError::OverLimit {
+                limit: CAP,
+                actual: self.bit_len,
+            })
+        }
+        encode_bitlist_bytes<ceil_div(CAP, 8), K>(self.bytes, self.bit_len, sink)
+    }
+
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_bitlist_bytes<ceil_div(CAP, 8), S>(cursor, CAP) {
+            Result::Ok((bytes, bit_len)) => Result::Ok(Self { bytes, bit_len }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl<const CAP: usize> Eq for BitBuf<CAP> {
+    const fn eq(self, _ other: Self) -> bool {
+        self.bit_len == other.bit_len
+            && bytes_eq<ceil_div(CAP, 8)>(self.bytes, other.bytes, ceil_div(self.bit_len, 8))
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Bounded SSZ `Bitlist[L]` (wire codec shared with `ProgressiveBitlist`; `TreeShape::Bounded`).
+pub struct Bitlist<const L: usize> {
+    buf: BitBuf<L>,
+}
+
+impl<const L: usize> Copy for Bitlist<L> {}
+
+impl<const L: usize> Default for Bitlist<L> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const L: usize> Bitlist<L> {
+    pub const fn empty() -> Self {
+        Self {
+            buf: BitBuf<L>::empty(),
+        }
+    }
+
+    pub const fn from_parts(_ bytes: [u8; ceil_div(L, 8)], _ bit_len: usize) -> Result<SszError, Self> {
+        match BitBuf<L>::from_parts(bytes, bit_len) {
+            Result::Ok(buf) => Result::Ok(Self { buf }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub const fn len(self) -> usize {
+        self.buf.bit_len
+    }
+
+    pub const fn as_bytes(self) -> [u8; ceil_div(L, 8)] {
+        self.buf.bytes
+    }
+
+    pub const fn bit(self, _ index: usize) -> bool {
+        self.buf.bit(index)
+    }
+}
+
+impl<const L: usize> Eq for Bitlist<L> {
+    const fn eq(self, _ other: Self) -> bool {
+        self.buf == other.buf
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const L: usize> SszLayout for Bitlist<L> {
+    const IS_FIXED: bool = false
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = BYTES_PER_OFFSET
+}
+
+impl<const L: usize> SszEncode for Bitlist<L> {
+    fn encoded_len(self) -> usize {
+        self.buf.bit_len / 8 + 1
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        self.buf.encode_to(sink)
+    }
+}
+
+impl<const L: usize> SszDecode for Bitlist<L> {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match BitBuf<L>::ssz_decode(cursor) {
+            Result::Ok(buf) => Result::Ok(Self { buf }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+/// EIP-7916 `ProgressiveBitlist` backed by a `CAP`-bit buffer (`TreeShape::Progressive`).
+pub struct ProgressiveBitlist<const CAP: usize> {
+    buf: BitBuf<CAP>,
+}
+
+impl<const CAP: usize> Copy for ProgressiveBitlist<CAP> {}
+
+impl<const CAP: usize> Default for ProgressiveBitlist<CAP> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const CAP: usize> ProgressiveBitlist<CAP> {
+    pub const fn empty() -> Self {
+        Self {
+            buf: BitBuf<CAP>::empty(),
+        }
+    }
+
+    pub const fn from_parts(
+        _ bytes: [u8; ceil_div(CAP, 8)],
+        _ bit_len: usize,
+    ) -> Result<SszError, Self> {
+        match BitBuf<CAP>::from_parts(bytes, bit_len) {
+            Result::Ok(buf) => Result::Ok(Self { buf }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub const fn len(self) -> usize {
+        self.buf.bit_len
+    }
+
+    pub const fn as_bytes(self) -> [u8; ceil_div(CAP, 8)] {
+        self.buf.bytes
+    }
+
+    pub const fn bit(self, _ index: usize) -> bool {
+        self.buf.bit(index)
+    }
+}
+
+impl<const CAP: usize> Eq for ProgressiveBitlist<CAP> {
+    const fn eq(self, _ other: Self) -> bool {
+        self.buf == other.buf
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const CAP: usize> SszLayout for ProgressiveBitlist<CAP> {
+    const IS_FIXED: bool = false
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = BYTES_PER_OFFSET
+}
+
+impl<const CAP: usize> SszEncode for ProgressiveBitlist<CAP> {
+    fn encoded_len(self) -> usize {
+        self.buf.bit_len / 8 + 1
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        self.buf.encode_to(sink)
+    }
+}
+
+impl<const CAP: usize> SszDecode for ProgressiveBitlist<CAP> {
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match BitBuf<CAP>::ssz_decode(cursor) {
+            Result::Ok(buf) => Result::Ok(Self { buf }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+// ============================================================================
+// Shared sequence codecs + SeqBuf<T, CAP> backing List & ProgressiveList
+// ============================================================================
+
+fn list_encoded_len<T: SszEncode + Copy, const CAP: usize>(
+    _ items: [T; CAP],
+    _ len: usize,
+) -> usize {
+    if T::IS_FIXED {
+        return len * T::FIXED_SIZE
+    }
+    var total: usize = len * BYTES_PER_OFFSET
+    var i: usize = 0
+    while i < len {
+        total += items[i].encoded_len()
+        i += 1
+    }
+    total
+}
+
+/// Shared sequence encoder for `Vector<T, N>`, `List<T, L>`, and `ProgressiveList<T, CAP>`.
+pub fn encode_list_items<
+    T: SszEncode + Copy,
+    const CAP: usize,
+    K: ByteSink,
+>(
+    _ items: [T; CAP],
+    _ len: usize,
+    _ sink: own K,
+) -> Result<SszError, K> {
+    if len > CAP {
+        sink.abort()
+        return Result::Err(SszError::OverLimit {
+            limit: CAP,
+            actual: len,
+        })
+    }
+    var s = sink
+    if T::IS_FIXED {
+        let w = T::FIXED_SIZE
+        if w > 0 && len > MAX_SSZ_OFFSET / w {
+            s.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        var i: usize = 0
+        while i < len {
+            s = match items[i].encode_to(s) {
+                Result::Ok(next) => next,
+                Result::Err(e) => return Result::Err(e),
+            }
+            i += 1
+        }
+        return Result::Ok(s)
+    }
+    if len > MAX_SSZ_OFFSET / BYTES_PER_OFFSET {
+        s.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    var cur_offset: usize = len * BYTES_PER_OFFSET
+    var i: usize = 0
+    while i < len {
+        let off_u32: u32 = cur_offset.downcast_truncate()
+        s = match write_le_u32(s, off_u32) {
+            Result::Ok(next) => next,
+            Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+        }
+        let item_len = items[i].encoded_len()
+        if item_len > MAX_SSZ_OFFSET - cur_offset {
+            s.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        cur_offset += item_len
+        i += 1
+    }
+    var j: usize = 0
+    while j < len {
+        s = match items[j].encode_to(s) {
+            Result::Ok(next) => next,
+            Result::Err(e) => return Result::Err(e),
+        }
+        j += 1
+    }
+    Result::Ok(s)
+}
+
+fn decode_fixed_items<
+    T: SszDecode + Default + Copy,
+    const CAP: usize,
+    S: ByteSeq + Copy,
+>(
+    _ cursor: own ByteCursor<S>,
+    _ count: usize,
+) -> Result<SszError, [T; CAP]> {
+    var items: [T; CAP] = [T::default(); CAP]
+    var cur = cursor
+    var i: usize = 0
+    while i < count {
+        let (slice, next) = match cur.take_slice(T::FIXED_SIZE) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+        }
+        items[i] = match T::ssz_decode(slice) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                next.abort()
+                return Result::Err(e)
+            }
+        }
+        cur = next
+        i += 1
+    }
+    match cur.finish() {
+        Result::Ok(()) => Result::Ok(items),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+fn decode_variable_bodies<
+    T: SszDecode + Default + Copy,
+    const CAP: usize,
+    S: ByteSeq + Copy,
+>(
+    _ cursor: own ByteCursor<S>,
+    _ offsets: [usize; CAP],
+    _ count: usize,
+    _ scope: usize,
+) -> Result<SszError, [T; CAP]> {
+    var items: [T; CAP] = [T::default(); CAP]
+    var cur = cursor
+    var j: usize = 0
+    while j < count {
+        let end_off = if j + 1 < count { offsets[j + 1] } else { scope }
+        let elem_len = end_off - offsets[j]
+        let (slice, next) = match cur.take_slice(elem_len) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+        }
+        items[j] = match T::ssz_decode(slice) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                next.abort()
+                return Result::Err(e)
+            }
+        }
+        cur = next
+        j += 1
+    }
+    match cur.finish() {
+        Result::Ok(()) => Result::Ok(items),
+        Result::Err(e) => Result::Err(SszError::from_codec(e)),
+    }
+}
+
+/// Shared list decoder for `List<T, L>` and `ProgressiveList<T, CAP>`.
+pub fn decode_list_items<
+    T: SszDecode + Default + Copy,
+    const CAP: usize,
+    S: ByteSeq + Copy,
+>(
+    _ cursor: own ByteCursor<S>,
+) -> Result<SszError, ([T; CAP], usize)> {
+    let scope = cursor.remaining()
+    if scope > MAX_SSZ_OFFSET {
+        cursor.abort()
+        return Result::Err(SszError::OffsetOverflow)
+    }
+    if T::IS_FIXED && T::FIXED_SIZE == 0 {
+        cursor.abort()
+        return Result::Err(SszError::ScopeWidthless)
+    }
+    if scope == 0 {
+        return match cursor.finish() {
+            Result::Ok(()) => Result::Ok(([T::default(); CAP], 0)),
+            Result::Err(e) => Result::Err(SszError::from_codec(e)),
+        }
+    }
+    if T::IS_FIXED {
+        let w = T::FIXED_SIZE
+        if scope % w != 0 {
+            cursor.abort()
+            return Result::Err(SszError::ScopeUndivided { scope, width: w })
+        }
+        let count = scope / w
+        if count > CAP {
+            cursor.abort()
+            return Result::Err(SszError::OverLimit {
+                limit: CAP,
+                actual: count,
+            })
+        }
+        return match decode_fixed_items<T, CAP, S>(cursor, count) {
+            Result::Ok(items) => Result::Ok((items, count)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    if scope < BYTES_PER_OFFSET {
+        cursor.abort()
+        return Result::Err(SszError::ScopeTooSmall {
+            expected: BYTES_PER_OFFSET,
+            actual: scope,
+        })
+    }
+    let (first_u32, var cur) = match cursor.read_le_u32() {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+    }
+    let first = first_u32 as usize
+    if first < BYTES_PER_OFFSET {
+        cur.abort()
+        return Result::Err(SszError::OffsetBelowTable {
+            offset: first,
+            table: BYTES_PER_OFFSET,
+        })
+    }
+    if first % BYTES_PER_OFFSET != 0 {
+        cur.abort()
+        return Result::Err(SszError::OffsetUnaligned { offset: first })
+    }
+    if first > scope {
+        cur.abort()
+        return Result::Err(SszError::OffsetPastScope {
+            offset: first,
+            scope,
+        })
+    }
+    let count = first / BYTES_PER_OFFSET
+    if count > CAP {
+        cur.abort()
+        return Result::Err(SszError::OverLimit {
+            limit: CAP,
+            actual: count,
+        })
+    }
+    var offsets: [usize; CAP] = [0; CAP]
+    offsets[0] = first
+    var i: usize = 1
+    while i < count {
+        let (off_u32, next) = match cur.read_le_u32() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+        }
+        let off = off_u32 as usize
+        match validate_offset_step(offsets[i - 1], off, scope) {
+            Result::Ok(()) => {}
+            Result::Err(e) => {
+                next.abort()
+                return Result::Err(SszError::from_codec(e))
+            }
+        }
+        offsets[i] = off
+        cur = next
+        i += 1
+    }
+    match decode_variable_bodies<T, CAP, S>(cur, offsets, count, scope) {
+        Result::Ok(items) => Result::Ok((items, count)),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// ============================================================================
+// Vector<T, N>
+// ============================================================================
+
+/// Fixed-length SSZ `Vector[T, N]` (`N > 0`; fixed iff `T::IS_FIXED`).
+pub struct Vector<T, const N: usize>
+    where N > 0
+{
+    items: [T; N],
+}
+
+impl<T: Copy, const N: usize> Copy for Vector<T, N> {}
+
+impl<T: Default + Copy, const N: usize> Default for Vector<T, N> {
+    fn default() -> Self {
+        Self {
+            items: [T::default(); N],
+        }
+    }
+}
+
+impl<T, const N: usize> Vector<T, N> {
+    pub fn new(_ items: own [T; N]) -> Self {
+        Self { items }
+    }
+
+    pub const fn len(self) -> usize {
+        N
+    }
+}
+
+impl<T: Copy, const N: usize> Vector<T, N> {
+    pub const fn as_items(self) -> [T; N] {
+        self.items
+    }
+
+    pub const fn get(self, _ index: usize) -> T {
+        assert!(index < N)
+        self.items[index]
+    }
+}
+
+impl<T: Eq + Copy, const N: usize> Eq for Vector<T, N> {
+    fn eq(self, _ other: Self) -> bool {
+        slice_eq<T, N>(self.items, other.items, N)
+    }
+
+    fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<T: SszLayout, const N: usize> SszLayout for Vector<T, N> {
+    const IS_FIXED: bool = T::IS_FIXED
+    const FIXED_SIZE: usize = if T::IS_FIXED { N * T::FIXED_SIZE } else { 0 }
+    const HEAD_SIZE: usize = if T::IS_FIXED { N * T::FIXED_SIZE } else { BYTES_PER_OFFSET }
+}
+
+impl<T: SszEncode + Copy, const N: usize> SszEncode
+    for Vector<T, N>
+{
+    fn encoded_len(self) -> usize {
+        list_encoded_len<T, N>(self.items, N)
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        encode_list_items<T, N, K>(self.items, N, sink)
+    }
+}
+
+impl<T: SszDecode + Default + Copy, const N: usize>
+    SszDecode for Vector<T, N>
+{
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        let scope = cursor.remaining()
+        if scope > MAX_SSZ_OFFSET {
+            cursor.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        if T::IS_FIXED {
+            let w = T::FIXED_SIZE
+            if w == 0 {
+                cursor.abort()
+                return Result::Err(SszError::ScopeWidthless)
+            }
+            if N > MAX_SSZ_OFFSET / w {
+                cursor.abort()
+                return Result::Err(SszError::OffsetOverflow)
+            }
+            let expected = N * w
+            if scope != expected {
+                cursor.abort()
+                return Result::Err(SszError::Scope {
+                    expected,
+                    actual: scope,
+                })
+            }
+            return match decode_fixed_items<T, N, S>(cursor, N) {
+                Result::Ok(items) => Result::Ok(Self { items }),
+                Result::Err(e) => Result::Err(e),
+            }
+        }
+        if N > MAX_SSZ_OFFSET / BYTES_PER_OFFSET {
+            cursor.abort()
+            return Result::Err(SszError::OffsetOverflow)
+        }
+        let head_size = N * BYTES_PER_OFFSET
+        if scope < head_size {
+            cursor.abort()
+            return Result::Err(SszError::ScopeTooSmall {
+                expected: head_size,
+                actual: scope,
+            })
+        }
+        var offsets: [usize; N] = [0; N]
+        var cur = cursor
+        var i: usize = 0
+        while i < N {
+            let (off_u32, next) = match cur.read_le_u32() {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(SszError::from_codec(e)),
+            }
+            offsets[i] = off_u32 as usize
+            cur = next
+            i += 1
+        }
+        match validate_offset_table<N>(offsets, head_size, scope) {
+            Result::Ok(()) => {}
+            Result::Err(e) => {
+                cur.abort()
+                return Result::Err(SszError::from_codec(e))
+            }
+        }
+        match decode_variable_bodies<T, N, S>(cur, offsets, N, scope) {
+            Result::Ok(items) => Result::Ok(Self { items }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+// ============================================================================
+// SeqBuf<T, CAP> carrier backing List<T, L> and ProgressiveList<T, CAP>
+// ============================================================================
+
+struct SeqBuf<T, const CAP: usize> {
+    items: [T; CAP],
+    len: usize,
+}
+
+impl<T: Copy, const CAP: usize> Copy for SeqBuf<T, CAP> {}
+
+impl<T: Default + Copy, const CAP: usize> SeqBuf<T, CAP> {
+    fn empty() -> Self {
+        Self {
+            items: [T::default(); CAP],
+            len: 0,
+        }
+    }
+
+    fn from_parts(_ items: [T; CAP], _ len: usize) -> Result<SszError, Self> {
+        if len > CAP {
+            return Result::Err(SszError::OverLimit {
+                limit: CAP,
+                actual: len,
+            })
+        }
+        var clean: [T; CAP] = [T::default(); CAP]
+        var i: usize = 0
+        while i < len {
+            clean[i] = items[i]
+            i += 1
+        }
+        Result::Ok(Self { items: clean, len })
+    }
+}
+
+impl<T: Copy, const CAP: usize> SeqBuf<T, CAP> {
+    const fn get(self, _ index: usize) -> T {
+        assert!(index < self.len)
+        self.items[index]
+    }
+}
+
+impl<T: Eq + Copy, const CAP: usize> Eq for SeqBuf<T, CAP> {
+    fn eq(self, _ other: Self) -> bool {
+        self.len == other.len && slice_eq<T, CAP>(self.items, other.items, self.len)
+    }
+
+    fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Bounded SSZ `List[T, L]` (`IS_FIXED = false`, `TreeShape::Bounded`).
+pub struct List<T, const L: usize> {
+    buf: SeqBuf<T, L>,
+}
+
+impl<T: Copy, const L: usize> Copy for List<T, L> {}
+
+impl<T: Default + Copy, const L: usize> Default for List<T, L> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T: Default + Copy, const L: usize> List<T, L> {
+    pub fn empty() -> Self {
+        Self {
+            buf: SeqBuf<T, L>::empty(),
+        }
+    }
+
+    pub fn from_parts(_ items: [T; L], _ len: usize) -> Result<SszError, Self> {
+        match SeqBuf<T, L>::from_parts(items, len) {
+            Result::Ok(buf) => Result::Ok(Self { buf }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl<T: Copy, const L: usize> List<T, L> {
+    pub const fn len(self) -> usize {
+        self.buf.len
+    }
+
+    pub const fn as_items(self) -> [T; L] {
+        self.buf.items
+    }
+
+    pub const fn get(self, _ index: usize) -> T {
+        self.buf.get(index)
+    }
+}
+
+impl<T: Eq + Copy, const L: usize> Eq for List<T, L> {
+    fn eq(self, _ other: Self) -> bool {
+        self.buf == other.buf
+    }
+
+    fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<T, const L: usize> SszLayout for List<T, L> {
+    const IS_FIXED: bool = false
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = BYTES_PER_OFFSET
+}
+
+impl<T: SszEncode + Copy, const L: usize> SszEncode
+    for List<T, L>
+{
+    fn encoded_len(self) -> usize {
+        list_encoded_len<T, L>(self.buf.items, self.buf.len)
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        encode_list_items<T, L, K>(self.buf.items, self.buf.len, sink)
+    }
+}
+
+impl<T: SszDecode + Default + Copy, const L: usize>
+    SszDecode for List<T, L>
+{
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_list_items<T, L, S>(cursor) {
+            Result::Ok((items, len)) => Result::Ok(Self {
+                buf: SeqBuf { items, len },
+            }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+/// EIP-7916 `ProgressiveList[T]` backed by a `CAP`-element buffer (`TreeShape::Progressive`).
+pub struct ProgressiveList<T, const CAP: usize> {
+    buf: SeqBuf<T, CAP>,
+}
+
+impl<T: Copy, const CAP: usize> Copy for ProgressiveList<T, CAP> {}
+
+impl<T: Default + Copy, const CAP: usize> Default for ProgressiveList<T, CAP> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T: Default + Copy, const CAP: usize> ProgressiveList<T, CAP> {
+    pub fn empty() -> Self {
+        Self {
+            buf: SeqBuf<T, CAP>::empty(),
+        }
+    }
+
+    pub fn from_parts(_ items: [T; CAP], _ len: usize) -> Result<SszError, Self> {
+        match SeqBuf<T, CAP>::from_parts(items, len) {
+            Result::Ok(buf) => Result::Ok(Self { buf }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+impl<T: Copy, const CAP: usize> ProgressiveList<T, CAP> {
+    pub const fn len(self) -> usize {
+        self.buf.len
+    }
+
+    pub const fn as_items(self) -> [T; CAP] {
+        self.buf.items
+    }
+
+    pub const fn get(self, _ index: usize) -> T {
+        self.buf.get(index)
+    }
+}
+
+impl<T: Eq + Copy, const CAP: usize> Eq for ProgressiveList<T, CAP> {
+    fn eq(self, _ other: Self) -> bool {
+        self.buf == other.buf
+    }
+
+    fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<T, const CAP: usize> SszLayout for ProgressiveList<T, CAP> {
+    const IS_FIXED: bool = false
+    const FIXED_SIZE: usize = 0
+    const HEAD_SIZE: usize = BYTES_PER_OFFSET
+}
+
+impl<T: SszEncode + Copy, const CAP: usize> SszEncode
+    for ProgressiveList<T, CAP>
+{
+    fn encoded_len(self) -> usize {
+        list_encoded_len<T, CAP>(self.buf.items, self.buf.len)
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SszError, K> {
+        encode_list_items<T, CAP, K>(self.buf.items, self.buf.len, sink)
+    }
+}
+
+impl<T: SszDecode + Default + Copy, const CAP: usize>
+    SszDecode for ProgressiveList<T, CAP>
+{
+    fn ssz_decode<S: ByteSeq + Copy>(_ cursor: own ByteCursor<S>) -> Result<SszError, Self> {
+        match decode_list_items<T, CAP, S>(cursor) {
+            Result::Ok((items, len)) => Result::Ok(Self {
+                buf: SeqBuf { items, len },
+            }),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
