@@ -1,6 +1,6 @@
 //! Web IDL edits affect both the generated methods and their callers.
 
-use common::InputDb;
+use common::{InputDb, compilation::Target, ingot::IngotBaseUrl};
 use fe_driver::DriverDataBase;
 use std::{fs, path::Path, sync::Arc};
 use url::Url;
@@ -13,16 +13,15 @@ fn load(ingot: &str) -> (DriverDataBase, Url) {
         .unwrap();
     let root = Url::from_directory_path(path).unwrap();
     let mut db = DriverDataBase::default();
+    // These clients refer to imports generated only for the WebAssembly host.
+    fe_driver::project_target::set_target(&mut db, Target::Wasm);
     assert!(!fe_driver::init_ingot(&mut db, &root));
     (db, root)
 }
 
 fn check(db: &DriverDataBase, root: &Url, expected: Option<&str>) {
-    let file = db
-        .workspace()
-        .get(db, &root.join("src/lib.fe").unwrap())
-        .unwrap();
-    let diags = db.run_on_top_mod(db.top_mod(file));
+    // An edit can invalidate both the Fe method in lib.fe and the import in wasm.fe.
+    let diags = db.run_on_ingot(root.ingot(db).unwrap());
     if let Some(message) = expected {
         let output = diags.format_diags(db);
         assert!(
