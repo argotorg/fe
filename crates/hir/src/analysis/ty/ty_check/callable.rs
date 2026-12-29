@@ -585,6 +585,12 @@ impl<'db> Callable<'db> {
             .and_then(|inst| prove_reporting(db, solve_cx, inst, pending));
     }
 
+    /// Installs an already-constructed proof for the call's trait goal without
+    /// repeating top-level trait selection.
+    pub(crate) fn set_evidence(&mut self, evidence: Option<EvidenceId<'db>>) {
+        self.evidence = evidence;
+    }
+
     /// The checker's proof of the call's trait goal.
     pub fn evidence(&self) -> Option<EvidenceId<'db>> {
         self.evidence

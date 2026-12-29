@@ -8,8 +8,8 @@ pub use const_ref::{
     trait_method_callee_key,
 };
 pub(crate) use const_ref::{
-    provisional_semantic_callee_key, resolve_semantic_const_ref,
-    semantic_callee_key_with_effect_providers,
+    SelectedHookCallError, provisional_semantic_callee_key, resolve_semantic_const_ref,
+    selected_impl_method_callee_key, semantic_callee_key_with_effect_providers,
 };
 pub use semantic::{
     CallEffectArg, CallSiteLowering, ForLoopCallSites, InstantiatedEffectEnv,

@@ -405,16 +405,14 @@ pub fn eval_body_owner_const_with_args<'db>(
 /// visibility delegation, returning both the outcome and reflection evidence.
 pub(crate) fn eval_derive_hook<'db>(
     db: &'db dyn HirAnalysisDb,
-    owner: BodyOwner<'db>,
-    subst: GenericSubst<'db>,
+    key: SemanticInstanceKey<'db>,
     grants: crate::core::meta::HookEffects<'db>,
     subject_ty: TyId<'db>,
     request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
     eval_meta_hook(
         db,
-        owner,
-        subst,
+        key,
         grants,
         request_scope.ingot(db),
         Some((subject_ty, request_scope)),
@@ -426,26 +424,21 @@ pub(crate) fn eval_derive_hook<'db>(
 /// reflection evidence.
 pub(crate) fn eval_generate_hook<'db>(
     db: &'db dyn HirAnalysisDb,
-    owner: BodyOwner<'db>,
-    subst: GenericSubst<'db>,
+    key: SemanticInstanceKey<'db>,
     grants: crate::core::meta::HookEffects<'db>,
     root: common::ingot::Ingot<'db>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    eval_meta_hook(db, owner, subst, grants, root, None)
+    eval_meta_hook(db, key, grants, root, None)
 }
 
 fn eval_meta_hook<'db>(
     db: &'db dyn HirAnalysisDb,
-    owner: BodyOwner<'db>,
-    subst: GenericSubst<'db>,
+    key: SemanticInstanceKey<'db>,
     grants: crate::core::meta::HookEffects<'db>,
     root: common::ingot::Ingot<'db>,
     subject_delegation: Option<(TyId<'db>, crate::hir_def::scope_graph::ScopeId<'db>)>,
 ) -> EvalReport<'db, SemConstId<'db>> {
-    use crate::analysis::ty::ty_check::EffectParamSite;
-    use crate::analysis::ty::{AddressSpace, ProviderKind, ProviderSemantics};
-    use crate::core::semantic::{ProviderBinding, ProviderSource};
-
+    let owner = key.owner(db);
     if let Err(message) =
         crate::analysis::ty::core_contract::validate_core_reflect_meta_contract(db, owner.scope())
     {
@@ -458,11 +451,8 @@ fn eval_meta_hook<'db>(
         };
     }
 
-    let mut providers = Vec::new();
     let mut effects = Vec::new();
-    if let BodyOwner::Func(func, mode) = owner
-        && let Some(compile_time_ty) = grants.root
-    {
+    if let Some(compile_time_ty) = grants.root {
         let fields = compile_time_ty
             .field_types(db)
             .into_iter()
@@ -475,40 +465,11 @@ fn eval_meta_hook<'db>(
             })
             .collect();
         let root_val = CtfeValue::Value(CtfeConstValue::struct_(compile_time_ty, fields));
-        for (idx, _) in func.effects(db).data(db).iter().enumerate() {
-            let idx = idx as u32;
-            providers.push(ProviderBinding {
-                provider_idx: idx,
-                provider_ty: compile_time_ty,
-                is_mut: false,
-                source: ProviderSource::UsesParam {
-                    site: EffectParamSite::Func(func, mode),
-                    requirement_idx: idx,
-                },
-                semantics: ProviderSemantics {
-                    provider_ty: compile_time_ty,
-                    kind: ProviderKind::Place,
-                    address_space: AddressSpace::Memory,
-                    target_ty: Some(compile_time_ty),
-                },
-            });
-            effects.push((idx, root_val.clone()));
+        for binding in key.effect_providers(db).providers(db) {
+            effects.push((binding.provider_idx, root_val.clone()));
         }
     }
 
-    let effect_subst = if providers.is_empty() {
-        crate::analysis::semantic::EffectProviderSubst::empty(db)
-    } else {
-        crate::analysis::semantic::EffectProviderSubst::new(db, providers, Vec::new())
-    };
-    let key = SemanticInstanceKey::of(
-        db,
-        owner,
-        subst,
-        effect_subst,
-        ImplEnv::empty(db, owner.scope()),
-        EvidenceList::none(db),
-    );
     let config = CtfeConfig {
         profile: EvalProfile::from_caps(grants.caps),
         ..CtfeConfig::default()

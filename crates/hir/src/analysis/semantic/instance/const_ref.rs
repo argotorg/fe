@@ -20,13 +20,18 @@ use crate::{
                 place_effect_provider_param_index_map,
                 rows::{RowExpansion, RowKey, RowPath, expand_rows},
             },
-            evidence::{Evidence, EvidenceList, impl_method_bound_evidence},
+            evidence::{
+                Evidence, EvidenceList, impl_method_bound_evidence, prove_resolved_reporting,
+            },
             fold::{TyFoldable, TyFolder},
             method_cmp::{normalize_compare_assoc_consts, normalize_predicate_for_comparison},
             normalize::normalize_ty,
             provider::registered_root_providers,
             shape::Shape,
-            trait_def::{ImplementorOrigin, MethodArgMapError, ResolvedImplInstance, TraitInstId},
+            trait_def::{
+                ImplementorOrigin, MethodArgMapError, ResolvedImplInstance, ResolvedMethodInstance,
+                TraitInstId,
+            },
             trait_resolution::{
                 GoalSatisfiability, PredicateListId, TraitSolveCx,
                 constraint::collect_func_decl_constraints, is_goal_satisfiable,
@@ -34,7 +39,7 @@ use crate::{
             ty_check::{
                 BodyOwner, Callable, ConstRef, EffectParamSite, EffectProviderSpecialization,
             },
-            ty_def::{BorrowKind, TyFlags, TyId},
+            ty_def::{BorrowKind, TyData, TyFlags, TyId},
             ty_lower::{ParamKey, ParamSchemaId},
             visitor::{TyVisitable, TyVisitor, collect_flags},
         },
@@ -277,16 +282,22 @@ fn signatures_match<'db>(
     nominal: &InstantiatedMethodSignature<'db>,
     body: &InstantiatedMethodSignature<'db>,
     effect_pairs: &[(usize, usize)],
+    allow_omitted_effects: bool,
 ) -> bool {
+    let valid_effect_count = if allow_omitted_effects {
+        body.effects.len() <= nominal.effects.len()
+    } else {
+        nominal.effects.len() == body.effects.len()
+    };
     if nominal.inputs.len() != body.inputs.len()
-        || nominal.effects.len() != body.effects.len()
-        || effect_pairs.len() != nominal.effects.len()
+        || !valid_effect_count
+        || effect_pairs.len() != body.effects.len()
         || effect_pairs
             .iter()
             .map(|&(nominal, _)| nominal)
             .collect::<IndexSet<_>>()
             .len()
-            != nominal.effects.len()
+            != effect_pairs.len()
         || effect_pairs
             .iter()
             .map(|&(_, body)| body)
@@ -297,8 +308,24 @@ fn signatures_match<'db>(
         return false;
     }
 
+    let paired_nominal = nominal
+        .effects
+        .iter()
+        .filter(|&&(nominal_idx, ..)| {
+            effect_pairs
+                .iter()
+                .any(|&(index, _)| index == nominal_idx as usize)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if paired_nominal.len() != effect_pairs.len() {
+        return false;
+    }
+
+    let mut expected = nominal.clone();
+    expected.effects = paired_nominal;
     let mut body = body.clone();
-    let ordered_effects = nominal
+    let ordered_effects = expected
         .effects
         .iter()
         .map(|&(nominal_idx, ..)| {
@@ -319,7 +346,7 @@ fn signatures_match<'db>(
     };
     body.effects = ordered_effects;
 
-    *nominal == body
+    expected == body
 }
 
 pub(crate) struct SemanticCallCallee<'db> {
@@ -483,6 +510,142 @@ pub fn generated_callee_key<'db>(
     .expect("function callee");
     if !callee.concrete_dispatch {
         return Err(MethodArgMapError::MissingBody);
+    }
+    Ok(callee.key)
+}
+
+/// Distinct failure outcomes when finalizing a call to an already-selected
+/// trait implementation hook (`Derive` or `Generate`).
+#[derive(Clone, Debug)]
+pub(crate) enum SelectedHookCallError<'db> {
+    MissingMethod,
+    MissingBody,
+    Unsupported(String),
+    Blocked(String),
+    Pending(String),
+    MapError(Box<MethodArgMapError<'db>>),
+}
+
+/// Finalizes a CTFE hook call against an already-selected
+/// [`ResolvedImplInstance`] using the shared ordinary call-construction path
+/// without performing a second independent trait selection.
+///
+/// The caller supplies the full `own_args` (empty for `Derive` and `Generate`
+/// hooks), an optional explicit compile-time root provider type, and the
+/// validated effect provider bindings for the selected body.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn selected_impl_method_callee_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    instance: ResolvedImplInstance<'db>,
+    method_name: IdentId<'db>,
+    own_args: &[TyId<'db>],
+    root_provider_ty: Option<TyId<'db>>,
+    body_effect_providers: &[ProviderBinding<'db>],
+) -> Result<SemanticInstanceKey<'db>, SelectedHookCallError<'db>> {
+    match instance.selected().origin(db) {
+        ImplementorOrigin::Hir(_) => {}
+        ImplementorOrigin::Assumption => {
+            return Err(SelectedHookCallError::Unsupported(
+                "cannot execute a hook selected only from an assumption".into(),
+            ));
+        }
+        ImplementorOrigin::VirtualContract(_)
+        | ImplementorOrigin::Callable
+        | ImplementorOrigin::Structural => {
+            return Err(SelectedHookCallError::Unsupported(
+                "cannot execute a hook with a non-HIR provider origin".into(),
+            ));
+        }
+    }
+    let method = instance
+        .method(db, method_name, None)
+        .ok_or(SelectedHookCallError::MissingMethod)?;
+    let _body_func = method.body().ok_or(SelectedHookCallError::MissingBody)?;
+    let trait_inst = instance.trait_inst();
+    let nominal_func = trait_inst
+        .def(db)
+        .method_defs(db)
+        .get(&method_name)
+        .copied()
+        .ok_or(SelectedHookCallError::MissingMethod)?;
+
+    let keys = ParamSchemaId::full(db, nominal_func.into()).keys(db);
+    let inherited = trait_inst.args(db);
+    let inherited_len = GenericParamOwner::Func(nominal_func)
+        .parent(db)
+        .map_or(0, |parent| ParamSchemaId::full(db, parent).keys(db).len());
+    if inherited.len() != inherited_len || inherited_len + own_args.len() > keys.len() {
+        return Err(SelectedHookCallError::MapError(Box::new(
+            MethodArgMapError::NominalArity {
+                expected: keys.len(),
+                given: inherited.len() + own_args.len(),
+            },
+        )));
+    }
+    let mut nominal_args = Vec::with_capacity(keys.len());
+    nominal_args.extend_from_slice(inherited);
+    nominal_args.extend_from_slice(own_args);
+    for &key in &keys[inherited_len + own_args.len()..] {
+        match key {
+            ParamKey::EffectProvider { func, .. } if func == nominal_func => {
+                let root_ty = root_provider_ty.ok_or_else(|| {
+                    SelectedHookCallError::Unsupported(
+                        "missing explicit compile-time root provider for hook effect slot".into(),
+                    )
+                })?;
+                nominal_args.push(root_ty);
+            }
+            _ => {
+                return Err(SelectedHookCallError::Unsupported(
+                    "hook declaration has unsupported extra generic parameters".into(),
+                ));
+            }
+        }
+    }
+
+    let mut callable = Callable::from_item(
+        db,
+        CallableDef::Func(nominal_func),
+        nominal_args,
+        Some(trait_inst),
+    );
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let mut pending = None;
+    let proof = prove_resolved_reporting(db, solve_cx, trait_inst, instance, &mut pending);
+    if let Some(reason) = pending {
+        return Err(SelectedHookCallError::Pending(reason.message().into()));
+    }
+    let Some(proof) = proof else {
+        let message = if collect_flags(db, trait_inst).contains(TyFlags::HAS_INVALID)
+            || collect_flags(db, instance).contains(TyFlags::HAS_INVALID)
+        {
+            "hook provider goal contains invalid types"
+        } else {
+            "hook provider implementation conditions could not be proved in request context"
+        };
+        return Err(SelectedHookCallError::Blocked(message.into()));
+    };
+    callable.set_evidence(Some(proof));
+    callable.record_bound_evidence(db, solve_cx);
+    let callee = semantic_callee_key_with_selected_method(
+        db,
+        None,
+        ImplEnv::new(db, scope, assumptions, Vec::new()),
+        &callable,
+        &[],
+        &[],
+        assumptions,
+        ProviderResolutionMode::Final,
+        Some(method),
+        root_provider_ty,
+        Some(body_effect_providers),
+    )
+    .map_err(|err| SelectedHookCallError::MapError(Box::new(err)))?
+    .expect("function callee");
+    if !callee.concrete_dispatch {
+        return Err(SelectedHookCallError::MissingBody);
     }
     Ok(callee.key)
 }
@@ -705,6 +868,35 @@ fn semantic_callee_key_with_assumptions<'db>(
     effect_providers: &[EffectProviderSpecialization<'db>],
     assumptions: PredicateListId<'db>,
     provider_resolution_mode: ProviderResolutionMode,
+) -> Result<Option<SemanticCallCallee<'db>>, MethodArgMapError<'db>> {
+    semantic_callee_key_with_selected_method(
+        db,
+        caller,
+        impl_env,
+        callable,
+        effect_args,
+        effect_providers,
+        assumptions,
+        provider_resolution_mode,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn semantic_callee_key_with_selected_method<'db>(
+    db: &'db dyn HirAnalysisDb,
+    caller: Option<SemanticInstance<'db>>,
+    impl_env: ImplEnv<'db>,
+    callable: &Callable<'db>,
+    effect_args: &[CallEffectArg<'db>],
+    effect_providers: &[EffectProviderSpecialization<'db>],
+    assumptions: PredicateListId<'db>,
+    provider_resolution_mode: ProviderResolutionMode,
+    selected_method_override: Option<ResolvedMethodInstance<'db>>,
+    ctfe_root_provider: Option<TyId<'db>>,
+    ctfe_body_effect_providers: Option<&[ProviderBinding<'db>]>,
 ) -> Result<Option<SemanticCallCallee<'db>>, MethodArgMapError<'db>> {
     let CallableDef::Func(nominal_func) = callable.callable_def() else {
         return Ok(None);
@@ -937,10 +1129,13 @@ fn semantic_callee_key_with_assumptions<'db>(
     let mut provider_pairs = Vec::new();
     let mut subst_args = callable.generic_args().to_vec();
     let body_func = if let Some(inst) = callable.trait_inst()
-        && let Some(method) = callable.selected_method(
-            db,
-            TraitSolveCx::new(db, impl_env.normalization_scope(db)).with_assumptions(assumptions),
-        )
+        && let Some(method) = selected_method_override.or_else(|| {
+            callable.selected_method(
+                db,
+                TraitSolveCx::new(db, impl_env.normalization_scope(db))
+                    .with_assumptions(assumptions),
+            )
+        })
         && let Some(impl_func) = method.body()
     {
         let scope = impl_env.normalization_scope(db);
@@ -1013,6 +1208,21 @@ fn semantic_callee_key_with_assumptions<'db>(
         };
 
         subst_args = method.complete_body_args(db, &subst_args)?.into_values();
+        if let Some(root_ty) = ctfe_root_provider {
+            let body_keys = ParamSchemaId::full(db, impl_func.into()).keys(db);
+            for (slot, &key) in body_keys.iter().enumerate() {
+                if matches!(
+                    key,
+                    ParamKey::EffectProvider { func, effect_idx }
+                        if func == impl_func && func.effect_from_row(db, effect_idx)
+                ) && matches!(
+                    subst_args[slot].data(db),
+                    TyData::TyParam(param) if param.is_effect_provider()
+                ) {
+                    subst_args[slot] = root_ty;
+                }
+            }
+        }
         let impl_mode = BodyOwner::func_at(db, impl_func, callable.mode()).mode();
         let (_, body_rows) = instantiated_effects(
             db,
@@ -1068,29 +1278,71 @@ fn semantic_callee_key_with_assumptions<'db>(
             ImplementorOrigin::Assumption
         )
     });
-    let effect_providers = effect_providers
-        .iter()
-        .cloned()
-        .map(|mut provider| {
-            if selected_trait_method.is_some() {
-                let nominal = provider.provider.provider_idx;
-                let Some((_, body)) = provider_pairs.iter().find(|(index, _)| *index == nominal)
-                else {
-                    return Err(MethodArgMapError::MissingProviderRole(nominal));
-                };
-                provider.provider.provider_idx = *body;
+    let (resolved_effect_providers, resolved_effect_provider_flags): (
+        Vec<ProviderBinding<'db>>,
+        TyFlags,
+    ) = if let Some(body_providers) = ctfe_body_effect_providers {
+        let resolution_by_req =
+            effect_resolutions_for_site(db, EffectParamSite::Func(body_func, owner.mode()))
+                .iter()
+                .map(|resolution| (resolution.requirement_idx as usize, resolution.provider_idx))
+                .collect::<FxHashMap<_, _>>();
+        let provider_by_idx = body_providers
+            .iter()
+            .map(|provider| (provider.provider_idx, provider))
+            .collect::<FxHashMap<_, _>>();
+        for (effect_idx, param_idx) in place_effect_provider_param_index_map(db, body_func)
+            .iter()
+            .enumerate()
+            .filter_map(|(effect_idx, param_idx)| {
+                param_idx.map(|param_idx| (effect_idx, param_idx))
+            })
+        {
+            let Some(provider_idx) = resolution_by_req.get(&effect_idx).copied() else {
+                continue;
+            };
+            let Some(provider) = provider_by_idx.get(&provider_idx) else {
+                continue;
+            };
+            if let Some(slot) = subst_args.get_mut(param_idx) {
+                *slot = provider.provider_ty;
             }
-            Ok(provider)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let effect_providers = resolve_callable_effect_providers(
-        db,
-        caller,
-        (body_func, owner.mode()),
-        &mut subst_args,
-        &effect_providers,
-        provider_resolution_mode,
-    );
+        }
+        (body_providers.to_vec(), collect_flags(db, body_providers))
+    } else {
+        let effect_providers = effect_providers
+            .iter()
+            .cloned()
+            .map(|mut provider| {
+                if selected_trait_method.is_some() {
+                    let nominal = provider.provider.provider_idx;
+                    let Some((_, body)) =
+                        provider_pairs.iter().find(|(index, _)| *index == nominal)
+                    else {
+                        return Err(MethodArgMapError::MissingProviderRole(nominal));
+                    };
+                    provider.provider.provider_idx = *body;
+                }
+                Ok(provider)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let specializations = resolve_callable_effect_providers(
+            db,
+            caller,
+            (body_func, owner.mode()),
+            &mut subst_args,
+            &effect_providers,
+            provider_resolution_mode,
+        );
+        let flags = collect_flags(db, specializations.as_slice());
+        (
+            specializations
+                .into_iter()
+                .map(|specialization| specialization.provider)
+                .collect(),
+            flags,
+        )
+    };
     // Checked call arguments can contain structural default templates. Resolve
     // ground nested consts before they become part of the callee's identity.
     let canon_env = ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None);
@@ -1108,7 +1360,7 @@ fn semantic_callee_key_with_assumptions<'db>(
     {
         let body_ground = is_ground(
             collect_flags(db, subst_args.as_slice())
-                | collect_flags(db, effect_providers.as_slice())
+                | resolved_effect_provider_flags
                 | collect_flags(db, effect_args)
                 | collect_flags(db, resolved.trait_inst()),
         );
@@ -1125,7 +1377,7 @@ fn semantic_callee_key_with_assumptions<'db>(
                 .is_empty()
             && body_func.effect_requirements(db, owner.mode()).is_empty()
             && effect_args.is_empty()
-            && effect_providers.is_empty()
+            && resolved_effect_providers.is_empty()
             && [nominal_func, body_func].into_iter().all(|func| {
                 collect_func_decl_constraints(db, CallableDef::Func(func), false)
                     .instantiate_identity()
@@ -1178,9 +1430,7 @@ fn semantic_callee_key_with_assumptions<'db>(
         && callable.trait_inst().is_none()
         && !collect_flags(db, subst_args.as_slice())
             .intersects(TyFlags::HAS_INVALID | TyFlags::HAS_VAR | TyFlags::HAS_PROJECTION)
-        && is_ground(
-            collect_flags(db, effect_providers.as_slice()) | collect_flags(db, effect_args),
-        )
+        && is_ground(resolved_effect_provider_flags | collect_flags(db, effect_args))
     {
         // A free or inherent function sheds caller context when its
         // arguments, signature and effect keys normalize the same without the
@@ -1295,7 +1545,12 @@ fn semantic_callee_key_with_assumptions<'db>(
         if !(collect_flags(db, nominal_signature.clone())
             | collect_flags(db, body_signature.clone()))
         .contains(TyFlags::HAS_INVALID)
-            && !signatures_match(&nominal_signature, &body_signature, &effect_pairs)
+            && !signatures_match(
+                &nominal_signature,
+                &body_signature,
+                &effect_pairs,
+                ctfe_body_effect_providers.is_some(),
+            )
         {
             return Err(MethodArgMapError::SignatureMismatch {
                 nominal: nominal_func,
@@ -1337,14 +1592,7 @@ fn semantic_callee_key_with_assumptions<'db>(
             db,
             owner,
             subst,
-            EffectProviderSubst::new(
-                db,
-                effect_providers
-                    .into_iter()
-                    .map(|specialization| specialization.provider)
-                    .collect::<Vec<_>>(),
-                Vec::new(),
-            ),
+            EffectProviderSubst::new(db, resolved_effect_providers, Vec::new()),
             impl_env,
             evidence,
         ),
@@ -1545,11 +1793,119 @@ mod tests {
             &nominal,
             &signature(TyId::u256(&db)),
             &[(0, 0)],
+            false,
         ));
         assert!(!signatures_match(
             &nominal,
             &signature(TyId::bool(&db)),
             &[(0, 0)],
+            false,
+        ));
+    }
+
+    #[test]
+    fn hook_signature_comparison_allows_omitted_effects_while_validating_retained() {
+        let db = HirAnalysisTestDb::default();
+        let u256_key = EffectRequirementKey::Type(TyId::u256(&db));
+        let bool_key = EffectRequirementKey::Type(TyId::bool(&db));
+        let single_nominal = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: vec![(0, false, u256_key.clone(), Some(TyId::u256(&db)))],
+        };
+        let empty_body = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: Vec::new(),
+        };
+        assert!(!signatures_match(&single_nominal, &empty_body, &[], false));
+        assert!(signatures_match(&single_nominal, &empty_body, &[], true));
+
+        let two_nominal = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: vec![
+                (0, false, u256_key.clone(), Some(TyId::u256(&db))),
+                (1, true, bool_key.clone(), Some(TyId::bool(&db))),
+            ],
+        };
+        let retained_match = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: vec![(0, true, bool_key.clone(), Some(TyId::bool(&db)))],
+        };
+        assert!(!signatures_match(
+            &two_nominal,
+            &retained_match,
+            &[(1, 0)],
+            false,
+        ));
+        assert!(signatures_match(
+            &two_nominal,
+            &retained_match,
+            &[(1, 0)],
+            true,
+        ));
+        let bad_provider = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: vec![(0, true, bool_key.clone(), Some(TyId::u256(&db)))],
+        };
+        assert!(!signatures_match(
+            &two_nominal,
+            &bad_provider,
+            &[(1, 0)],
+            true,
+        ));
+        let bad_key = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: vec![(0, true, u256_key.clone(), Some(TyId::bool(&db)))],
+        };
+        assert!(!signatures_match(&two_nominal, &bad_key, &[(1, 0)], true));
+        let bad_mut = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: vec![(0, false, bool_key.clone(), Some(TyId::bool(&db)))],
+        };
+        assert!(!signatures_match(&two_nominal, &bad_mut, &[(1, 0)], true));
+
+        let bad_result = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::bool(&db),
+            effects: Vec::new(),
+        };
+        assert!(!signatures_match(&single_nominal, &bad_result, &[], true));
+        let bad_input = InstantiatedMethodSignature {
+            inputs: vec![crate::analysis::ty::shape::Shape::Owned(TyId::u256(&db))],
+            result: TyId::unit(&db),
+            effects: Vec::new(),
+        };
+        assert!(!signatures_match(&single_nominal, &bad_input, &[], true));
+
+        let extra_body = InstantiatedMethodSignature {
+            inputs: Vec::new(),
+            result: TyId::unit(&db),
+            effects: vec![
+                (0, false, u256_key.clone(), Some(TyId::u256(&db))),
+                (1, false, bool_key, Some(TyId::bool(&db))),
+            ],
+        };
+        assert!(!signatures_match(
+            &single_nominal,
+            &extra_body,
+            &[(0, 0)],
+            true,
+        ));
+        assert!(!signatures_match(
+            &single_nominal,
+            &InstantiatedMethodSignature {
+                inputs: Vec::new(),
+                result: TyId::unit(&db),
+                effects: vec![(0, false, u256_key, Some(TyId::u256(&db)))],
+            },
+            &[(99, 0)],
+            true,
         ));
     }
 }

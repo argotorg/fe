@@ -379,6 +379,28 @@ fn prove_in<'db>(
     pending.map_or(Ok(proof), Err)
 }
 
+/// Builds evidence directly from an already-selected implementation without
+/// re-entering top-level trait selection.
+pub(crate) fn prove_resolved_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    resolved: ResolvedImplInstance<'db>,
+    pending: &mut Option<PendingReason>,
+) -> Option<EvidenceId<'db>> {
+    // Every body shares a closed goal's proof.
+    let solve_cx = if is_closed_goal(db, goal) {
+        solve_cx.with_assumptions(PredicateListId::empty_list(db))
+    } else {
+        solve_cx
+    };
+    let settled = |flags: TyFlags| !flags.intersects(TyFlags::HAS_VAR | TyFlags::HAS_INVALID);
+    if !settled(collect_flags(db, goal)) || !settled(collect_flags(db, resolved)) {
+        return None;
+    }
+    resolved_evidence(db, solve_cx, goal, resolved, pending)
+}
+
 fn resolved_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
