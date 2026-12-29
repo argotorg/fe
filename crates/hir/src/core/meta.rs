@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use common::ingot::IngotKind;
+use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
 use parser::{
     SyntaxKind,
     ast::{self, prelude::AstNode},
@@ -15,7 +16,8 @@ use crate::{
         HirAnalysisDb,
         semantic::{SemConstId, SemConstValue},
         ty::{
-            corelib::resolve_lib_type_path,
+            core_contract::{CODE_CATEGORY_SPECS, CODE_SPEC},
+            provider::resolve_registered_item_ty,
             ty_def::{TyBase, TyData, TyId},
         },
     },
@@ -48,24 +50,7 @@ pub enum CodeKind {
 
 impl CodeKind {
     pub const fn core_marker_name(self) -> &'static str {
-        match self {
-            Self::Item => "Item",
-            Self::Expr => "Expr",
-            Self::Pat => "Pat",
-            Self::Arm => "Arm",
-            Self::Where => "Where",
-            Self::Init => "Init",
-            Self::Ty => "Ty",
-            Self::TyList => "TyList",
-            Self::Params => "Params",
-            Self::Fields => "Fields",
-            Self::PatFields => "PatFields",
-            Self::Variants => "Variants",
-            Self::MsgVariants => "MsgVariants",
-            Self::RecvArms => "RecvArms",
-            Self::Uses => "Uses",
-            Self::Stmts => "Stmts",
-        }
+        crate::analysis::ty::core_contract::marker_name_for_code_kind(self)
     }
 
     pub const fn to_frozen(self) -> common::generation::FrozenCodeKind {
@@ -117,10 +102,10 @@ pub fn code_kind_from_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Opti
     let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
         return None;
     };
-    if !base
-        .ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
-    {
+    if !base.ingot(db).is_some_and(|ingot| {
+        ingot.kind(db) == IngotKind::Core
+            && is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core)
+    }) {
         return None;
     }
     let adt_ref = adt.adt_ref(db);
@@ -142,10 +127,10 @@ pub fn code_kind_from_marker_ty<'db>(
     let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
         return None;
     };
-    if !base
-        .ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
-    {
+    if !base.ingot(db).is_some_and(|ingot| {
+        ingot.kind(db) == IngotKind::Core
+            && is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core)
+    }) {
         return None;
     }
     let adt_ref = adt.adt_ref(db);
@@ -153,25 +138,15 @@ pub fn code_kind_from_marker_ty<'db>(
         return None;
     }
     let name = adt_ref.name(db)?;
-    match name.data(db).as_str() {
-        "Item" => Some(CodeKind::Item),
-        "Expr" => Some(CodeKind::Expr),
-        "Pat" => Some(CodeKind::Pat),
-        "Arm" => Some(CodeKind::Arm),
-        "Where" => Some(CodeKind::Where),
-        "Init" => Some(CodeKind::Init),
-        "Ty" => Some(CodeKind::Ty),
-        "TyList" => Some(CodeKind::TyList),
-        "Params" => Some(CodeKind::Params),
-        "Fields" => Some(CodeKind::Fields),
-        "PatFields" => Some(CodeKind::PatFields),
-        "Variants" => Some(CodeKind::Variants),
-        "MsgVariants" => Some(CodeKind::MsgVariants),
-        "RecvArms" => Some(CodeKind::RecvArms),
-        "Uses" => Some(CodeKind::Uses),
-        "Stmts" => Some(CodeKind::Stmts),
-        _ => None,
-    }
+    let kind =
+        crate::analysis::ty::core_contract::code_kind_for_marker_name(name.data(db).as_str())?;
+    let expected = crate::analysis::ty::core_contract::resolve_canonical_marker_struct(
+        db,
+        adt_ref.scope(),
+        kind,
+    )?;
+    matches!(adt_ref, crate::analysis::ty::adt_def::AdtRef::Struct(actual) if actual == expected)
+        .then_some(kind)
 }
 
 /// Constructs `core::meta::Code<K>` for `kind` from `scope`.
@@ -180,9 +155,12 @@ pub fn code_ty_for_kind<'db>(
     scope: ScopeId<'db>,
     kind: CodeKind,
 ) -> Option<TyId<'db>> {
-    let code_base = resolve_lib_type_path(db, scope, "core::meta::Code")?;
-    let marker_path = format!("core::meta::{}", kind.core_marker_name());
-    let marker_ty = resolve_lib_type_path(db, scope, &marker_path)?;
+    let code_base = resolve_registered_item_ty(db, scope, CODE_SPEC)?;
+    let marker_spec = CODE_CATEGORY_SPECS
+        .iter()
+        .find(|spec| spec.kind == kind)?
+        .item;
+    let marker_ty = resolve_registered_item_ty(db, scope, marker_spec)?;
     Some(TyId::app(db, code_base, marker_ty))
 }
 
@@ -193,9 +171,10 @@ pub fn is_core_ident_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
     let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
         return false;
     };
-    base.ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
-        && adt.adt_ref(db).scope().top_mod(db).name(db).data(db) == "meta"
+    base.ingot(db).is_some_and(|ingot| {
+        ingot.kind(db) == IngotKind::Core
+            && is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core)
+    }) && adt.adt_ref(db).scope().top_mod(db).name(db).data(db) == "meta"
         && adt
             .adt_ref(db)
             .name(db)
@@ -209,9 +188,10 @@ pub fn is_core_field_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
     let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
         return false;
     };
-    base.ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
-        && adt.adt_ref(db).scope().top_mod(db).name(db).data(db) == "reflect"
+    base.ingot(db).is_some_and(|ingot| {
+        ingot.kind(db) == IngotKind::Core
+            && is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core)
+    }) && adt.adt_ref(db).scope().top_mod(db).name(db).data(db) == "reflect"
         && adt
             .adt_ref(db)
             .name(db)

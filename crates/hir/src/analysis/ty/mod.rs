@@ -38,6 +38,7 @@ pub(crate) mod closure;
 pub(crate) mod const_check;
 pub mod const_expr;
 pub mod const_ty;
+pub(crate) mod core_contract;
 pub mod corelib;
 pub mod effects;
 pub mod evidence;
