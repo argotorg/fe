@@ -1,0 +1,12 @@
+[ingot]
+name = "json_abi_positive"
+version = "0.1.0"
+assets = [
+    "abi/plain.json",
+    "abi/escaped_type_key.json",
+    "abi/escaped_function_value.json",
+    "abi/escaped_name.json",
+]
+
+[dependencies]
+json = { path = "../../.." }

@@ -1,0 +1,16 @@
+use core::asset::{Assets, len, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use json::generate_abi_summary
+
+const INPUT_LEN: usize uses (Assets) = len(open("abi/input.json"))
+
+pub struct AbiGen {}
+impl Generate for AbiGen {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        generate_abi_summary<INPUT_LEN, _>(open("abi/input.json"))
+    }
+}
+
+pub mod generated with (AbiGen)

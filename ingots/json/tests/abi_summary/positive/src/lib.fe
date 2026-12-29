@@ -1,0 +1,63 @@
+use core::asset::{Assets, len, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use json::generate_abi_summary
+
+const PLAIN_LEN: usize uses (Assets) = len(open("abi/plain.json"))
+const ESCAPED_TYPE_KEY_LEN: usize uses (Assets) = len(open("abi/escaped_type_key.json"))
+const ESCAPED_FUNCTION_VALUE_LEN: usize uses (Assets) = len(open("abi/escaped_function_value.json"))
+const ESCAPED_NAME_LEN: usize uses (Assets) = len(open("abi/escaped_name.json"))
+
+pub struct PlainAbi {}
+impl Generate for PlainAbi {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        generate_abi_summary<PLAIN_LEN, _>(open("abi/plain.json"))
+    }
+}
+
+pub struct EscapedTypeKeyAbi {}
+impl Generate for EscapedTypeKeyAbi {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        generate_abi_summary<ESCAPED_TYPE_KEY_LEN, _>(open("abi/escaped_type_key.json"))
+    }
+}
+
+pub struct EscapedFunctionValueAbi {}
+impl Generate for EscapedFunctionValueAbi {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        generate_abi_summary<ESCAPED_FUNCTION_VALUE_LEN, _>(open("abi/escaped_function_value.json"))
+    }
+}
+
+pub struct EscapedNameAbi {}
+impl Generate for EscapedNameAbi {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        generate_abi_summary<ESCAPED_NAME_LEN, _>(open("abi/escaped_name.json"))
+    }
+}
+
+pub mod plain with (PlainAbi)
+pub mod escaped_type_key with (EscapedTypeKeyAbi)
+pub mod escaped_function_value with (EscapedFunctionValueAbi)
+pub mod escaped_name with (EscapedNameAbi)
+
+#[test]
+fn abi_summary_decodes_escaped_fields() {
+    assert(plain::ABI_FUNCTION_COUNT == 1)
+    assert(escaped_type_key::ABI_FUNCTION_COUNT == 1)
+    assert(escaped_function_value::ABI_FUNCTION_COUNT == 1)
+    assert(escaped_name::ABI_FUNCTION_COUNT == 1)
+
+    let (plain_inputs, plain_outputs) = plain::f()
+    let (key_inputs, key_outputs) = escaped_type_key::f()
+    let (value_inputs, value_outputs) = escaped_function_value::f()
+    let (name_inputs, name_outputs) = escaped_name::f()
+    assert(plain_inputs == 0 && plain_outputs == 0)
+    assert(key_inputs == plain_inputs && key_outputs == plain_outputs)
+    assert(value_inputs == plain_inputs && value_outputs == plain_outputs)
+    assert(name_inputs == plain_inputs && name_outputs == plain_outputs)
+}

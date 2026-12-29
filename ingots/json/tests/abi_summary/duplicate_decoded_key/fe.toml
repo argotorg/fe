@@ -1,0 +1,7 @@
+[ingot]
+name = "json_abi_duplicate_decoded_key"
+version = "0.1.0"
+assets = ["abi/input.json"]
+
+[dependencies]
+json = { path = "../../.." }
