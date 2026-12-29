@@ -1,0 +1,60 @@
+#![cfg(target = "wasm")]
+// The host imports use the WebAssembly calling convention. Other
+// targets supply the same traits through their own host objects.
+use core::asset::{Assets, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use webidl::bind_all_wasm_externs
+use super::{GPUBuffer, GPUCommandBuffer, GPUQueue, Pending}
+
+struct Imports {}
+impl Generate for Imports {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        bind_all_wasm_externs(open("idl/webgpu.webidl"))
+    }
+}
+
+pub mod webgpu_wasm with (Imports)
+
+pub fn wasm_queue_submit(_ target: ref GPUQueue, _ command_buffer: ref GPUCommandBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_queue__submit(target.raw_slot(), command_buffer.raw_slot())
+    }
+}
+
+pub fn wasm_queue_release(_ target: own GPUQueue) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_queue__release(target.into_raw())
+    }
+}
+
+pub fn wasm_command_buffer_release(_ target: own GPUCommandBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_command_buffer__release(target.into_raw())
+    }
+}
+
+pub fn wasm_buffer_map_async(
+    _ target: ref GPUBuffer,
+    _ mode: u32,
+    _ offset: u64,
+    _ size: u64,
+) -> Pending<()> {
+    let ticket = unsafe {
+        webgpu_wasm::webidl__gpu_buffer__map_async(target.raw_slot(), mode, offset, size)
+    }
+    Pending<()>::from_raw(ticket)
+}
+
+pub fn wasm_buffer_unmap(_ target: ref GPUBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_buffer__unmap(target.raw_slot())
+    }
+}
+
+pub fn wasm_buffer_release(_ target: own GPUBuffer) {
+    unsafe {
+        webgpu_wasm::webidl__gpu_buffer__release(target.into_raw())
+    }
+}

@@ -4,67 +4,22 @@
 use core::asset::{Assets, open}
 use core::meta::{Code, Generate, Item}
 use core::reflect::Reflect
-use webidl::bind_all
+use webidl::bind_all_pure
 
 pub struct DomEventsBindings {}
 impl Generate for DomEventsBindings {
     uses E = (Assets)
     fn generate() -> Code<Item> uses (Reflect, E) {
-        let (pure, wasm) = bind_all(open("idl/dom_events.webidl"))
-        quote {
-            pub mod dom { ${..pure} }
-            pub mod dom_wasm { ${..wasm} }
-        }
+        bind_all_pure(open("idl/dom_events.webidl"))
     }
 }
 
-mod generated_webidl with (DomEventsBindings)
-pub use generated_webidl::{dom, dom_wasm}
+pub mod dom with (DomEventsBindings)
+
+#[cfg(target = "wasm")]
+pub use wasm::*
 
 pub use dom::{Event, EventHost, EventTarget, EventTargetHost, HTMLElement, HTMLElementHost}
-
-/// Host-boundary Wasm adapter bridges with ingot-private handle custody.
-pub fn wasm_add_event_listener(_ target: ref EventTarget, _ kind: u32, _ handler: u32) {
-    unsafe {
-        dom_wasm::webidl__event_target__add_event_listener(target.raw_slot(), kind, handler)
-    }
-}
-
-pub fn wasm_remove_event_listener(_ target: ref EventTarget, _ kind: u32, _ handler: u32) {
-    unsafe {
-        dom_wasm::webidl__event_target__remove_event_listener(target.raw_slot(), kind, handler)
-    }
-}
-
-pub fn wasm_release_event_target(_ target: own EventTarget) {
-    unsafe {
-        dom_wasm::webidl__event_target__release(target.into_raw())
-    }
-}
-
-pub fn wasm_prevent_default(_ target: ref Event) {
-    unsafe {
-        dom_wasm::webidl__event__prevent_default(target.raw_slot())
-    }
-}
-
-pub fn wasm_release_event(_ target: own Event) {
-    unsafe {
-        dom_wasm::webidl__event__release(target.into_raw())
-    }
-}
-
-pub fn wasm_focus(_ target: ref HTMLElement, _ prevent_scroll: bool) {
-    unsafe {
-        dom_wasm::webidl__html_element__focus(target.raw_slot(), prevent_scroll)
-    }
-}
-
-pub fn wasm_release_html_element(_ target: own HTMLElement) {
-    unsafe {
-        dom_wasm::webidl__html_element__release(target.into_raw())
-    }
-}
 
 /// Unsafe host-boundary handle adoption and slot inspection helpers.
 pub unsafe fn adopt_event_target(_ slot: u32) -> EventTarget {
@@ -104,11 +59,9 @@ pub unsafe fn take_html_element_slot(_ target: own HTMLElement) -> u32 {
 }
 
 /// Target-neutral DOM workflow executing identically on Wasm and pure-Fe mock hosts.
-pub fn wire_and_focus(
-    _ target: own EventTarget,
-    _ ev: own Event,
-    _ elem: own HTMLElement,
-) -> u32 uses (t: mut EventTargetHost, e: mut EventHost, h: mut HTMLElementHost) {
+pub fn wire_and_focus(_ target: own EventTarget, _ ev: own Event, _ elem: own HTMLElement) -> u32
+uses (t: mut EventTargetHost, e: mut EventHost, h: mut HTMLElementHost)
+{
     t.add_event_listener(ref target, 1, 99)
     e.prevent_default(ref ev)
     h.focus(ref elem, true)

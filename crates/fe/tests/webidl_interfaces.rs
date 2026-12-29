@@ -112,6 +112,27 @@ fn readonly_getters_work_with_and_without_a_partial_interface() {
     );
 }
 
+// The same Web IDL declares focus(boolean). The native client supplies a Fe
+// host, so it must never present the WebAssembly import to the C ABI checker.
+#[cfg(all(feature = "cranelift", feature = "wasm"))]
+#[test]
+fn host_imports_match_the_selected_backend() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/webidl/tests");
+    for (backend, client) in [("native", "mock_clients"), ("wasm", "clients")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fe"))
+            .args(["--color", "never", "check", "--backend", backend])
+            .arg(tests.join(client))
+            .output()
+            .expect("check a Web IDL client");
+        assert!(
+            output.status.success(),
+            "{client} on {backend}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn operation_parameters_can_be_named_target() {
     let declarations = "interface Panel { undefined reset(boolean target); };\n\

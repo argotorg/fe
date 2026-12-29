@@ -1,0 +1,60 @@
+#![cfg(target = "wasm")]
+// The host imports use the WebAssembly calling convention. Other
+// targets supply the same traits through their own host objects.
+use core::asset::{Assets, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use webidl::bind_all_wasm_externs
+use super::{Event, EventTarget, HTMLElement}
+
+struct Imports {}
+impl Generate for Imports {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        bind_all_wasm_externs(open("idl/dom_events.webidl"))
+    }
+}
+
+pub mod dom_wasm with (Imports)
+
+pub fn wasm_add_event_listener(_ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+    unsafe {
+        dom_wasm::webidl__event_target__add_event_listener(target.raw_slot(), kind, handler)
+    }
+}
+
+pub fn wasm_remove_event_listener(_ target: ref EventTarget, _ kind: u32, _ handler: u32) {
+    unsafe {
+        dom_wasm::webidl__event_target__remove_event_listener(target.raw_slot(), kind, handler)
+    }
+}
+
+pub fn wasm_release_event_target(_ target: own EventTarget) {
+    unsafe {
+        dom_wasm::webidl__event_target__release(target.into_raw())
+    }
+}
+
+pub fn wasm_prevent_default(_ target: ref Event) {
+    unsafe {
+        dom_wasm::webidl__event__prevent_default(target.raw_slot())
+    }
+}
+
+pub fn wasm_release_event(_ target: own Event) {
+    unsafe {
+        dom_wasm::webidl__event__release(target.into_raw())
+    }
+}
+
+pub fn wasm_focus(_ target: ref HTMLElement, _ prevent_scroll: bool) {
+    unsafe {
+        dom_wasm::webidl__html_element__focus(target.raw_slot(), prevent_scroll)
+    }
+}
+
+pub fn wasm_release_html_element(_ target: own HTMLElement) {
+    unsafe {
+        dom_wasm::webidl__html_element__release(target.into_raw())
+    }
+}
