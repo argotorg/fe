@@ -1,0 +1,4 @@
+[ingot]
+name = "argument_flow"
+version = "0.1.0"
+assets = ["program.sona", "sites.bin"]

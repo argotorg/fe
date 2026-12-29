@@ -1,0 +1,831 @@
+// Recognizes a restricted fragment of compiler-emitted Sonatina at -O 0.
+// Inputs are complete, well-formed programs with unique function definitions.
+// An offset is only a suggestion. Each link is checked against the actual call.
+use core::codec::ByteSeq
+
+struct Span { first: usize, end: usize }
+impl Copy for Span {}
+
+// A pure tuple map takes output i from input source[i]. This represents
+// copies and omissions too. Reads, state and control flow stay outside it.
+struct Projection<const N: usize> { source: [usize; N] }
+impl<const N: usize> Copy for Projection<N> {}
+
+impl<const N: usize> Projection<N> {
+    fn identity() -> Self {
+        var source: [usize; N] = [0; N]
+        var i: usize = 0
+        while i < N {
+            source[i] = i
+            i += 1
+        }
+        Projection { source }
+    }
+
+    fn followed_by(self, _ next: Self) -> Self {
+        var source: [usize; N] = [0; N]
+        var i: usize = 0
+        while i < N {
+            source[i] = self.source[next.source[i]]
+            i += 1
+        }
+        Projection { source }
+    }
+
+    // Equality at every position gives equality for every input. Conversely,
+    // a single 1 at a displaced position distinguishes the two tuples.
+    fn is_identity(self) -> bool {
+        var i: usize = 0
+        while i < N {
+            if self.source[i] != i {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+}
+
+struct Reader<S: ByteSeq + Copy> { src: S, pos: usize, end: usize, ok: bool }
+
+impl<S: ByteSeq + Copy> Copy for Reader<S> {}
+
+fn word_char(_ b: u8) -> bool {
+    b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+impl<S: ByteSeq + Copy> Reader<S> {
+    fn peek(self) -> u8 {
+        if self.pos < self.end {
+            self.src.byte_at(self.pos)
+        } else {
+            0
+        }
+    }
+
+    fn space(mut self) {
+        while self.pos < self.end {
+            let b = self.peek()
+            if b != 32 && b != 10 && b != 9 && b != 13 {
+                return
+            }
+            self.pos += 1
+        }
+    }
+
+    fn text<const N: usize>(mut self, _ expected: [u8; N]) {
+        self.space()
+        var i: usize = 0
+        while i < N {
+            if self.pos >= self.end || self.peek() != expected[i] {
+                self.ok = false
+                return
+            }
+            i += 1
+            self.pos += 1
+        }
+    }
+
+    fn number(mut self) -> usize {
+        let start = self.pos
+        // A selector can fill a 32-bit host index. Check each digit
+        // before doing the multiplication, even on wider hosts.
+        var n: usize = 0
+        while self.pos < self.end {
+            let b = self.peek()
+            if b < 48 || b > 57 { break }
+            let digit = (b - 48) as usize
+            if self.pos - start >= 10 || n > (0xffffffff - digit) / 10 {
+                self.ok = false
+                return 0
+            }
+            n = 10 * n + digit
+            self.pos += 1
+        }
+        // A selector suffix is part of a symbol. Reject alternate spellings.
+        if start == self.pos || (self.pos - start > 1 && self.src.byte_at(start) == 48) {
+            self.ok = false
+        }
+        n
+    }
+
+    fn name(mut self) -> Span {
+        let first = self.pos
+        while self.pos < self.end && word_char(self.peek()) {
+            self.pos += 1
+        }
+        if first == self.pos {
+            self.ok = false
+        }
+        Span { first, end: self.pos }
+    }
+
+    fn equal(self, _ a: Span, _ b: Span) -> bool {
+        if a.end - a.first != b.end - b.first {
+            return false
+        }
+        var i: usize = 0
+        while i < a.end - a.first {
+            if self.src.byte_at(a.first + i) != self.src.byte_at(b.first + i) {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn value(mut self) -> usize {
+        self.text("v")
+        self.number()
+    }
+
+    fn expect_value(mut self, _ expected: usize) {
+        if self.value() != expected {
+            self.ok = false
+        }
+    }
+
+    fn layout(mut self) -> usize {
+        self.text("@layout_")
+        self.number()
+    }
+
+    fn function(mut self, _ at: usize, _ inlined: bool) {
+        if at >= self.end || (at > 0 && self.src.byte_at(at - 1) != 10) {
+            self.ok = false
+            self.pos = self.end
+            return
+        }
+        self.pos = at
+        if self.peek() != 102 {
+            self.ok = false
+        }
+        if inlined {
+            self.text("func inline(always) private %")
+        } else {
+            self.text("func private %")
+        }
+    }
+
+    fn follow(mut self, _ at: usize, _ target: Span) {
+        self.function(at, false)
+        let actual = self.name()
+        if !self.equal(actual, target) {
+            self.ok = false
+        }
+    }
+
+    fn start(mut self) {
+        self.text("{")
+        self.text("block0:")
+        self.text("jump block1;")
+        self.text("block1:")
+    }
+
+    fn returned(mut self, _ result: usize) {
+        self.text(";")
+        self.text("return ")
+        self.expect_value(result)
+        self.text(";")
+        self.text("}")
+    }
+
+    fn unpack<const N: usize>(mut self, _ record: usize) -> ([usize; N], Projection<N>) {
+        var values: [usize; N] = [0; N]
+        var source: [usize; N] = [0; N]
+        var i: usize = 0
+        while i < N {
+            values[i] = self.value()
+            self.text(".i32 = extract_value ")
+            self.expect_value(record)
+            self.space()
+            let field = self.number()
+            if field < N {
+                source[i] = field
+            } else {
+                self.ok = false
+            }
+            self.text(".i256;")
+            i += 1
+        }
+        (values, Projection { source })
+    }
+
+    // Resolve each use to the position of the scalar that defined it.
+    // No foreign value (including the storage argument) is a projection.
+    fn arguments<const N: usize>(mut self, _ values: [usize; N]) -> Projection<N> {
+        var source: [usize; N] = [0; N]
+        var i: usize = 0
+        while i < N {
+            let arg = self.value()
+            var j: usize = 0
+            while j < N && values[j] != arg {
+                j += 1
+            }
+            if j < N {
+                source[i] = j
+            } else {
+                self.ok = false
+            }
+            i += 1
+        }
+        Projection { source }
+    }
+}
+
+// Trace each wrapper from a single decoded record to the receiver's
+// arguments, followed by storage slot zero. Compare the decoders separately.
+impl<S: ByteSeq + Copy> Reader<S> {
+    fn wrapper<const N: usize>(mut self, _ at: usize, _ selector: usize, _ named: bool) -> (
+        Span,
+        usize,
+        Span,
+        Projection<N>,
+    ) {
+        self.function(at, false)
+        if named {
+            self.text("contract_recv_abi_NamedCounter_")
+        } else {
+            self.text("contract_recv_abi_OrdinaryCounter_")
+        }
+        if self.number() != selector {
+            self.ok = false
+        }
+        self.text("()")
+        self.start()
+        let input = self.value()
+        self.text(".objref<")
+        let ty = self.layout()
+        self.text("> = obj.alloc ")
+        if self.layout() != ty {
+            self.ok = false
+        }
+        self.text(";")
+        var record: usize = 0
+        var layout: usize = 0
+        if N != 0 {
+            record = self.value()
+            self.text(".")
+            layout = self.layout()
+            self.text("=")
+        }
+        self.text("call %")
+        let decoder = self.name()
+        self.expect_value(input)
+        self.text(";")
+        let (args, extract) = self.unpack<N>(record)
+        let result = self.value()
+        self.text(".i32 = call %")
+        let dest = self.name()
+        let forward = self.arguments<N>(args)
+        self.text("0.i256;")
+        self.text("call %return_value ")
+        self.expect_value(result)
+        self.text(";")
+        self.text("unreachable;")
+        self.text("}")
+        (dest, layout, decoder, extract.followed_by(forward))
+    }
+
+    // The control calls the helper directly. The named receiver constructs
+    // one aggregate from its scalar arguments, then sends it with the state.
+    fn receiver<const N: usize>(mut self, _ at: usize, _ target: Span, _ named: bool) -> (
+        Span,
+        usize,
+        Projection<N>,
+    ) {
+        self.follow(at, target)
+        self.text("(")
+        var args: [usize; N] = [0; N]
+        var i: usize = 0
+        while i < N {
+            args[i] = self.value()
+            self.text(".i32,")
+            i += 1
+        }
+        let state = self.value()
+        self.text(".i256) -> i32")
+        self.start()
+        var message: usize = 0
+        var layout: usize = 0
+        var pack = Projection<N>::identity()
+        if named && N != 0 {
+            message = self.value()
+            self.text(".")
+            layout = self.layout()
+            self.text("= agg.make ")
+            if self.layout() != layout {
+                self.ok = false
+            }
+            pack = self.arguments<N>(args)
+            self.text(";")
+        }
+        let result = self.value()
+        self.text(".i32 = call %")
+        let dest = self.name()
+        if named {
+            if N != 0 {
+                self.expect_value(message)
+            }
+        } else {
+            pack = self.arguments<N>(args)
+        }
+        self.expect_value(state)
+        self.returned(result)
+        (dest, layout, pack)
+    }
+
+    // The sender forwards the exact record. The handler projects its fields
+    // for a call to a helper with the same body as the control.
+    fn relay<const N: usize>(
+        mut self,
+        _ at: usize,
+        _ target: Span,
+        _ layout: usize,
+        _ handler: bool,
+    ) -> (Span, Projection<N>) {
+        self.follow(at, target)
+        self.text("(")
+        var message: usize = 0
+        if N != 0 {
+            message = self.value()
+            self.text(".")
+            if self.layout() != layout {
+                self.ok = false
+            }
+            self.text(",")
+        }
+        let state = self.value()
+        self.text(".i256) -> i32")
+        self.start()
+        let (values, extract) = if handler {
+            self.unpack<N>(message)
+        } else {
+            ([0; N], Projection<N>::identity())
+        }
+        let reply = self.value()
+        self.text(".i32 = call %")
+        let dest = self.name()
+        var forward = Projection<N>::identity()
+        if handler {
+            forward = self.arguments<N>(values)
+        } else if N != 0 {
+            self.expect_value(message)
+        }
+        self.expect_value(state)
+        self.returned(reply)
+        (dest, extract.followed_by(forward))
+    }
+
+    // Include the signature in the comparison, up to the closing brace
+    // in column zero. The symbol itself was checked at the call site.
+    fn body(mut self, _ at: usize, _ target: Span, _ inlined: bool) -> Span {
+        self.function(at, inlined)
+        let actual = self.name()
+        if !self.equal(actual, target) {
+            self.ok = false
+        }
+        let first = self.pos
+        self.text("(")
+        while self.pos < self.end {
+            if self.peek() == 125 && self.pos > first && self.src.byte_at(self.pos - 1) == 10 {
+                return Span { first, end: self.pos + 1 }
+            }
+            self.pos += 1
+        }
+        self.ok = false
+        Span { first, end: first }
+    }
+}
+
+// Compare two definitions up to a single changed direct call operand.
+// Check its definitions next. Equal names already refer to one shared
+// definition in this program.
+impl<S: ByteSeq + Copy> Reader<S> {
+    fn decoder_edge(mut self, _ a: Span, _ b: Span) -> (Span, Span) {
+        let none = Span { first: 0, end: 0 }
+        var x = none
+        var y = none
+        var i = a.first
+        var j = b.first
+        while i < a.end && j < b.end {
+            let ch = self.src.byte_at(i)
+            if ch != self.src.byte_at(j) {
+                self.ok = false
+                break
+            }
+            if ch == 37 && i >= a.first + 5 && j >= b.first + 5 {
+                // Both prefixes were matched byte for byte. Only the name
+                // after an actual 'call %' can be replaced.
+                self.pos = i - 5
+                self.text("call %")
+                self.pos = j - 5
+                self.text("call %")
+                let rhs = self.name()
+                self.pos = i + 1
+                let lhs = self.name()
+                if !self.equal(lhs, rhs) {
+                    if x.end != 0 {
+                        self.ok = false
+                    }
+                    x = lhs
+                    y = rhs
+                }
+                i = lhs.end
+                j = rhs.end
+            } else {
+                i += 1
+                j += 1
+            }
+        }
+        if i != a.end || j != b.end || x.end == 0 {
+            self.ok = false
+        }
+        (x, y)
+    }
+
+    fn decoders(mut self, _ left: Span, _ right: Span, _ sites: [usize; 14]) {
+        var x = left
+        var y = right
+        var i: usize = 0
+        while i < 3 {
+            let a = self.body(sites[8 + i], x, true)
+            let b = self.body(sites[11 + i], y, true)
+            if !self.ok { return }
+            if i == 2 {
+                if !self.equal(a, b) {
+                    self.ok = false
+                }
+            } else {
+                let (next_x, next_y) = self.decoder_edge(a, b)
+                x = next_x
+                y = next_y
+            }
+            i += 1
+        }
+    }
+}
+
+// Select the actual object and runtime, including the value guard, default
+// rejection, method labels and the selector attached to every outgoing call.
+impl<S: ByteSeq + Copy> Reader<S> {
+    fn object_root<const W: usize>(
+        mut self,
+        _ object_at: usize,
+        _ root_at: usize,
+        _ contract_name: [u8; W],
+    ) {
+        if object_at >= self.end || (object_at > 0 && self.src.byte_at(object_at - 1) != 10) {
+            self.ok = false
+            return
+        }
+        self.pos = object_at
+        if self.peek() != 111 {
+            self.ok = false
+        }
+        self.text("object @")
+        self.text(contract_name)
+        self.text("{")
+        self.text("section init {")
+        self.text("entry %contract_init_root_")
+        self.text(contract_name)
+        self.text(";")
+        self.text("embed .runtime as &")
+        self.text(contract_name)
+        self.text("_runtime;")
+        self.text("}")
+        self.text("section runtime {")
+        self.text("entry %contract_runtime_root_")
+        self.text(contract_name)
+        self.text(";")
+        self.text("}")
+        self.text("}")
+
+        self.function(root_at, false)
+        self.text("contract_runtime_root_")
+        self.text(contract_name)
+        self.text("()")
+        self.start()
+    }
+
+    fn reject_payment(mut self) {
+        let amount = self.value()
+        self.text(".i256 = evm_call_value;")
+        let zero = self.value()
+        self.text(".i1 = eq ")
+        self.expect_value(amount)
+        self.text("0.i256;")
+        let paid = self.value()
+        self.text(".i1 = is_zero ")
+        self.expect_value(zero)
+        self.text(";")
+        self.text("br ")
+        self.expect_value(paid)
+        self.text("block2 block3;")
+        self.text("block2:")
+        self.text("evm_revert 0.i256 0.i256;")
+        self.text("block3:")
+    }
+
+    fn selector_load(mut self) {
+        let word = self.value()
+        self.text(".i256 = evm_calldata_load 0.i256;")
+        let prefix = self.value()
+        self.text(".i256 = shr 224.i256 ")
+        self.expect_value(word)
+        self.text(";")
+        let tag = self.value()
+        self.text(".i32 = trunc ")
+        self.expect_value(prefix)
+        self.text("i32;")
+        self.text("br_table ")
+        self.expect_value(tag)
+    }
+
+    fn key(mut self) -> usize {
+        self.text("(")
+        let negative = self.peek() == 45
+        if negative { self.pos += 1 }
+        let magnitude = self.number()
+        if negative && magnitude == 0 {
+            self.ok = false
+            return 0
+        }
+        self.text(".i32 block")
+        if negative {
+            0xffffffff - magnitude + 1
+        } else {
+            magnitude
+        }
+    }
+
+    fn runtime<const W: usize, const N: usize>(
+        mut self,
+        _ object_at: usize,
+        _ root_at: usize,
+        _ contract_name: [u8; W],
+        _ required: [usize; N],
+    ) {
+        self.object_root(object_at, root_at, contract_name)
+        self.reject_payment()
+        self.selector_load()
+        self.text("block4")
+        var keys: [usize; N] = [0; N]
+        var labels: [usize; N] = [0; N]
+        var i: usize = 0
+        while i < N {
+            let key = self.key()
+            // A short input is zero-padded. This form has no length guard,
+            // so it is admissible only when no accepted key ends in zero.
+            if key % 256 == 0 {
+                self.ok = false
+            }
+            keys[i] = key
+            labels[i] = self.number()
+            self.text(")")
+            i += 1
+        }
+        self.text(";")
+        self.text("block4:")
+        self.text("evm_revert 0.i256 0.i256;")
+        i = 0
+        while i < N {
+            self.text("block")
+            if self.number() != labels[i] {
+                self.ok = false
+            }
+            self.text(":")
+            self.text("call %contract_recv_abi_")
+            self.text(contract_name)
+            self.text("_")
+            if self.number() != keys[i] {
+                self.ok = false
+            }
+            self.text(";")
+            self.text("unreachable;")
+            var j: usize = 0
+            var count: usize = 0
+            while j < N {
+                if keys[j] == required[i] {
+                    count += 1
+                }
+                if i != j && (required[i] == required[j] || labels[i] == labels[j]) {
+                    self.ok = false
+                }
+                j += 1
+            }
+            if count != 1 {
+                self.ok = false
+            }
+            i += 1
+        }
+        self.text("}")
+    }
+}
+
+pub(ingot) enum Verdict {
+    Accepted,
+    Index,
+    Entry,
+    Reference,
+    Wrapper,
+    Layout,
+    Decoder,
+    Receiver,
+    Sender,
+    Handler,
+    Helper,
+    Fallback,
+    Dispatch,
+    Fields,
+    ActorHandler,
+    Word,
+    Restored,
+}
+impl Copy for Verdict {}
+
+fn compare<S: ByteSeq + Copy, const N: usize>(
+    _ src: S,
+    _ selector: usize,
+    _ sites: [usize; 14],
+) -> Verdict {
+    var r = Reader { src, pos: 0, end: src.byte_len(), ok: true }
+    let (ordinary, control_layout, decoder, inputs) = r.wrapper<N>(sites[0], selector, false)
+    let (control_fn, _, args) = r.receiver<N>(sites[1], ordinary, false)
+    let reference = r.body(sites[2], control_fn, false)
+    if !r.ok || !inputs.is_identity() || !args.is_identity() {
+        return Verdict::Reference
+    }
+    let (named, client_layout, generated_decoder, unpack) = r.wrapper<N>(sites[3], selector, true)
+    if !r.ok {
+        return Verdict::Wrapper
+    }
+    if control_layout != client_layout {
+        return Verdict::Layout
+    }
+    r.decoders(decoder, generated_decoder, sites)
+    if !r.ok {
+        return Verdict::Decoder
+    }
+    let (send, record_layout, pack) = r.receiver<N>(sites[4], named, true)
+    if !r.ok {
+        return Verdict::Receiver
+    }
+    if record_layout != client_layout {
+        return Verdict::Layout
+    }
+    let (handle, _) = r.relay<N>(sites[5], send, record_layout, false)
+    if !r.ok {
+        return Verdict::Sender
+    }
+    let (generated_fn, apply) = r.relay<N>(sites[6], handle, record_layout, true)
+    if !r.ok {
+        return Verdict::Handler
+    }
+    let request = unpack.followed_by(pack)
+    if !request.followed_by(apply).is_identity() {
+        if !request.is_identity() {
+            return Verdict::Receiver
+        }
+        return Verdict::Handler
+    }
+    let implementation = r.body(sites[7], generated_fn, false)
+    if !r.ok || !r.equal(reference, implementation) {
+        return Verdict::Helper
+    }
+    if !request.is_identity() {
+        return Verdict::Restored
+    }
+    Verdict::Accepted
+}
+
+fn hints<S: ByteSeq + Copy, const N: usize>(_ src: S, _ start: usize) -> [usize; N] {
+    var sites: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        var offset: usize = 0
+        var j: usize = 0
+        while j < 4 {
+            offset = offset * 256 + (src.byte_at((start + i) * 4 + j) as usize)
+            j += 1
+        }
+        sites[i] = offset
+        i += 1
+    }
+    sites
+}
+
+const ROW_WORDS: usize = 18
+const HEADER_WORDS: usize = 15
+
+// A selector and its argument count are requirements supplied independently
+// of the program. Only the checker can construct the results for the two routes.
+pub(ingot) struct Spec<const N: usize> { pub row: usize, pub selector: usize }
+impl<const N: usize> Copy for Spec<N> {}
+
+pub(ingot) struct Named<const N: usize> { row: usize, selector: usize, verdict: Verdict }
+impl<const N: usize> Copy for Named<N> {}
+
+pub(ingot) struct Method { row: usize, selector: usize, verdict: Verdict, dispatch: Span }
+impl Copy for Method {}
+
+pub(ingot) fn named<S: ByteSeq + Copy, const N: usize>(
+    _ program: S,
+    _ offsets: S,
+    _ method: Spec<N>,
+) -> Named<N> {
+    let Spec { row, selector } = method
+    if offsets.byte_len() < 4 * (HEADER_WORDS + (row + 1) * ROW_WORDS) {
+        return Named { row, selector, verdict: Verdict::Index }
+    }
+    let sites = hints<_, 14>(offsets, HEADER_WORDS + row * ROW_WORDS)
+    let verdict = compare<_, N>(program, selector, sites)
+    Named { row, selector, verdict }
+}
+
+pub(ingot) fn attach_actor<S: ByteSeq + Copy, const N: usize>(
+    _ program: S,
+    _ offsets: S,
+    _ method: Named<N>,
+) -> Method {
+    let Named { row, selector, verdict } = method
+    // Report a restored order only if every other obligation also holds.
+    match verdict {
+        Verdict::Accepted => (),
+        Verdict::Restored => (),
+        other => {
+            return Method { row, selector, dispatch: Span { first: 0, end: 0 }, verdict: other }
+        },
+    }
+    let start = HEADER_WORDS + row * ROW_WORDS
+    let sites = hints<_, 4>(offsets, start + 14)
+    let control = hints<_, 1>(offsets, start + 2)
+    let (dispatch, result) = raw::compare_actor<_, N>(program, control[0], sites)
+    let combined = match result {
+        Verdict::Accepted => verdict,
+        other => other,
+    }
+    Method { row, selector, dispatch, verdict: combined }
+}
+
+pub(ingot) struct Words { ok: bool }
+impl Copy for Words {}
+
+pub(ingot) fn words<S: ByteSeq + Copy>(_ program: S, _ offsets: S) -> Words {
+    if offsets.byte_len() < 4 * HEADER_WORDS {
+        return Words { ok: false }
+    }
+    let sites = hints<_, 6>(offsets, 9)
+    Words { ok: raw::words(program, sites) }
+}
+
+pub(ingot) fn assess<S: ByteSeq + Copy, const N: usize>(
+    _ program: S,
+    _ offsets: S,
+    _ methods: [Method; N],
+    _ reader: Words,
+) -> Verdict {
+    if offsets.byte_len() != 4 * (HEADER_WORDS + N * ROW_WORDS) {
+        return Verdict::Index
+    }
+    var keys: [usize; N] = [0; N]
+    var conclusion = Verdict::Accepted
+    var i: usize = 0
+    while i < N {
+        let m = methods[i]
+        if m.row != i {
+            return Verdict::Index
+        }
+        match m.verdict {
+            Verdict::Accepted => (),
+            Verdict::Restored => conclusion = Verdict::Restored,
+            other => {
+                return other
+            },
+        }
+        keys[i] = m.selector
+        i += 1
+    }
+    let entries = hints<_, HEADER_WORDS>(offsets, 0)
+    var roots = Reader { src: program, pos: 0, end: program.byte_len(), ok: true }
+    roots.runtime(entries[0], entries[1], "OrdinaryCounter", keys)
+    roots.runtime(entries[2], entries[3], "NamedCounter", keys)
+    if !roots.ok {
+        return Verdict::Entry
+    }
+    roots.actor_entry(
+            entries[4],
+            entries[5],
+            entries[6],
+            entries[7],
+            entries[8],
+            methods,
+        )
+    if !roots.ok {
+        return Verdict::Fallback
+    }
+    if !reader.ok {
+        return Verdict::Word
+    }
+    conclusion
+}

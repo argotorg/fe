@@ -1,0 +1,80 @@
+// Runtime entry for the same Fe rules. Only the host boundary knows that
+// the program arrives in two chunks and that the index occupies a third.
+use core::codec::ByteSeq
+use core::option::Option
+use core::ptr::MemSpan
+use std::wasm::HostText
+use ingot::flow::{self, Method, Spec, Verdict}
+use ingot::methods::{ADD, GET, MIX}
+
+struct Input { first: HostText, rest: Option<HostText> }
+
+impl Copy for Input {}
+
+fn read(_ part: HostText, _ index: usize) -> u8 {
+    // The host lends the entire byte range for this call. The slice is
+    // consumed here and its bounds-checked read returns only a byte.
+    unsafe {
+        let span = MemSpan::from_raw_parts(
+            ptr: (part.addr() as usize) as *u8,
+            len: part.len() as usize,
+        )
+        span.byte_at(index)
+    }
+}
+
+impl ByteSeq for Input {
+    fn byte_len(self) -> usize {
+        let first = self.first.len() as usize
+        match self.rest {
+            Option::None => first,
+            Option::Some(part) => first + (part.len() as usize),
+        }
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        let len = self.first.len() as usize
+        if index < len {
+            return read(self.first, index)
+        }
+        match self.rest {
+            Option::Some(part) => read(part, index - len),
+            Option::None => {
+                assert!(false)
+                0
+            },
+        }
+    }
+}
+
+fn both<const N: usize>(_ program: Input, _ index: Input, _ spec: Spec<N>) -> Method {
+    let named = flow::named(program, index, spec)
+    flow::attach_actor(program, index, named)
+}
+
+#[unsafe(export)]
+pub fn verify(_ prefix: HostText, _ suffix: HostText, _ sites: HostText) -> u32 {
+    let program = Input { first: prefix, rest: Option::Some(suffix) }
+    let index = Input { first: sites, rest: Option::None }
+    let methods = [both(program, index, ADD), both(program, index, MIX), both(program, index, GET)]
+    let reader = flow::words(program, index)
+    match flow::assess(program, index, methods, reader) {
+        Verdict::Accepted => 0,
+        Verdict::Index => 1,
+        Verdict::Entry => 2,
+        Verdict::Reference => 3,
+        Verdict::Wrapper => 4,
+        Verdict::Layout => 5,
+        Verdict::Decoder => 6,
+        Verdict::Receiver => 7,
+        Verdict::Sender => 8,
+        Verdict::Handler => 9,
+        Verdict::Helper => 10,
+        Verdict::Fallback => 11,
+        Verdict::Dispatch => 12,
+        Verdict::Fields => 13,
+        Verdict::ActorHandler => 14,
+        Verdict::Word => 15,
+        Verdict::Restored => 16,
+    }
+}

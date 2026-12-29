@@ -1,6 +1,6 @@
 # EVM input comparisons
 
-These examples compare array ownership, direct calldata decoding and counter dispatch. The callers require Node.js 20 or later and a local `anvil` executable. They start and stop a fresh Cancun chain on the loopback interface. They do not use a public endpoint.
+These examples compare array ownership, direct calldata decoding and generated and handwritten counters. The callers require Node.js 20 or later and a local `anvil` executable. They start and stop a fresh Cancun chain on the loopback interface. They do not use a public endpoint.
 
 Run the commands from the Fe repository root. Build the CLI with `cargo build --release -p fe --features wasm,cranelift` and set `FE` to the absolute path of `target/release/fe`. The examples use the matching Fe core library. The EVM comparisons were checked with Anvil 1.5.1. The following optional wrapper limits resources on Linux with a systemd user session. On other systems, run the same commands without the `run_bounded` prefix.
 
@@ -83,7 +83,44 @@ run_bounded env FE="$FE" node "$examples/agreement.mjs"
 
 For each declared correspondence, the checker compares the public message, actor request and generated client message. It checks the selector, reply type, fixed head size, and the name and type at each input position. Names stand for argument identity in this example. They do not contribute to a Solidity selector. Every declared selector must map to a distinct request and the mapping must cover the flat protocol.
 
-The script builds temporary variants. Reordering methods is valid. Reordering fields, widening an argument or changing either selector fails checking. Reversing the values passed to the constructor leaves the declarations unchanged. The script deploys that version and checks that `mix(2, 7, 1)` returns 182 on the affected path where the two controls return 281. This last check exercises the body. The declaration check alone cannot establish handler behavior.
+The script builds private variants. It accepts reordered methods and rejects reordered fields, wider arguments and changed selectors. Two other edits preserve every declaration. One reverses constructor arguments on the named route. The other reverses input word offsets in a private copy of the actor decoder generator. The second check rejects each broken program before deployment. The script then runs both variants on a local EVM. Starting at 10, `mix(2, 7, 1)` returns 182 on the changed route and 281 on the two controls.
+
+### Follow the arguments through the compiled receiver
+
+The script checks the unoptimized Sonatina text from the same build as the EVM images. It runs the same Fe comparisons at compile time and in a standalone WebAssembly module. The expected selectors and input counts are declared in `flow/src/methods.fe`. The script `sites.mjs` proposes byte offsets for the objects, functions and calls. Every link is checked in the original text.
+
+1. The checker follows the named and handwritten objects to their runtime entries. It checks the payment guard, default rejection and selector map. This dispatcher shape reads a zero-padded selector without checking the input length. Every accepted selector must therefore end in a nonzero byte.
+2. For each method it compares the two decoder bodies, following differences in the names of called functions to the actual definitions. It traces the decoded fields through record construction, send and handler. It checks the storage argument and return value separately. Both paths must reach helpers with identical signatures and bodies.
+3. The actor route has a separate decoder. The checker follows the fallback to the selector table, checks that the cursor advances past the selector, and matches each case to its decoder and handler. The decoder must read words at offsets `0, 32, ...` from that cursor, construct a record in the same order and pass it to a handler that reaches the same helper as the reference. A shared check follows each offset through slicing to the integer reader.
+4. Each check uses the same program and index. The final check requires every row. A missing row, a false function hint and swaps in the receiver, actor decoder or handler must fail. The verifier accepts reordered methods.
+
+The named receiver can put `(b, c, a)` in the request and a private handler can read `(c, a, b)` from it. From 10, the pair returns 281 for `mix(2, 7, 1)`. Reusing the ordinary handler with that receiver gives 722. Both versions have the expected types and selectors. The checker rejects both. Verdict 16 distinguishes the first case, where the handler restores the original order but the request breaks the protocol.
+
+For each output field, the Fe checker records its input position. When the request uses positions `p` and the handler uses `q`, argument `i` reaches the helper from `p[q[i]]`. The request must preserve every position and the composition must do so too. This calculation applies only to pure field selection. The script checks all 729 pairs of three-field selections, including repeated fields, in WebAssembly. It separately compiles the rotated receiver with and without the inverse handler and exercises all six input orders on the EVM.
+
+This experiment assumes well-formed compiler output with unique definitions in the `-O 0` format. It recognizes the current specialization names, block shapes and some exact local variable numbers. A different valid lowering can be refused. The comparison covers argument flow and routing. It assumes the semantics of shared operations, including selector and integer reads, cursor primitives and return encoding. Initialization, optimization and bytecode emission are outside the comparison. The EVM checks exercise concrete examples at those boundaries.
+
+### Replay the argument check without the compiler
+
+The full regression builds a WebAssembly checker from the same Fe sources and requires both modes to give the expected verdict on each program. It also tries every replacement of one index entry by another. To keep the module and check another compiler output, build it once from the repository root.
+
+```sh
+src="$out/checker-source"
+mkdir -p "$src/src/flow"
+printf '%s\n' '[ingot]' 'name = "check_entries"' 'version = "0.1.0"' > "$src/fe.toml"
+cp "$examples/flow/src/flow.fe" "$examples/flow/src/methods.fe" "$src/src/"
+cp "$examples/flow/src/flow/raw.fe" "$src/src/flow/"
+cp "$examples/flow/wasm.fe" "$src/src/lib.fe"
+run_bounded "$FE" build --backend wasm --emit wasm --out-dir "$out/checker" "$src"
+run_bounded "$FE" build --backend sonatina -O 0 --emit ir --out-dir "$out/program" "$examples/protocol"
+program="$out/program/both_counters.sona"
+run_bounded node "$examples/sites.mjs" "$program" "$out/sites.bin" 3420692594 3747580168 1833756220
+run_bounded node "$examples/flow/host.mjs" "$out/checker" "$program" "$out/sites.bin"
+```
+
+Only the last command is needed to replay saved inputs. It uses Node.js and the repository's WebAssembly host. Keep the generated manifest beside the module. The original program prints `accepted`. A failed check prints a numeric verdict from `flow/wasm.fe` and exits with status 1. A build error, missing input, unsupported shape or host failure yields no evidence of agreement.
+
+The host limits each input buffer to 65,536 bytes. This adapter takes two buffers for the program and one for the index. The checker accepts no host import except the Fe failure hook. The host supplies bytes and manages memory. The verdict comes from the Fe code in the module. This separates replay from the compiler's evaluator and asset reader. The compiler still produces the module, and shared primitive semantics remain assumptions.
 
 ## Explicit deployment and runtime functions
 

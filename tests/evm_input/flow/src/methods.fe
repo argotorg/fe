@@ -1,0 +1,7 @@
+// The checks at compile time and at runtime use the same independent
+// requirements. N in Spec<N> is the number of unsigned 32-bit arguments.
+use ingot::flow::Spec
+
+pub(ingot) const ADD: Spec<1> = Spec { row: 0, selector: 0xcbe3a072 }
+pub(ingot) const MIX: Spec<3> = Spec { row: 1, selector: 0xdf5f8908 }
+pub(ingot) const GET: Spec<0> = Spec { row: 2, selector: 0x6d4ce63c }

@@ -1,0 +1,577 @@
+// The raw actor receives a cursor after the selector. Each case decodes
+// that cursor and sends the resulting record to a specialized handler.
+use core::codec::ByteSeq
+use super::{Method, Reader, Span, Verdict}
+
+impl<S: ByteSeq + Copy> Reader<S> {
+    // A space matches nonempty whitespace. An @ consumes a layout name
+    // in the well-typed program. The decoder result and the handler also
+    // have to agree on the specific record layout.
+    fn shape<const N: usize>(mut self, _ pattern: [u8; N]) {
+        self.space()
+        var i: usize = 0
+        while self.ok && i < N {
+            let b = pattern[i]
+            if b == 64 {
+                let _ = self.layout()
+            } else if b == 32 {
+                let start = self.pos
+                self.space()
+                if self.pos == start {
+                    self.ok = false
+                }
+            } else if self.peek() == b {
+                self.pos += 1
+            } else {
+                self.ok = false
+            }
+            i += 1
+        }
+    }
+
+    fn literal(mut self, _ n: usize) {
+        self.space()
+        if self.number() != n {
+            self.ok = false
+        }
+    }
+
+    fn block(mut self, _ n: usize) {
+        self.text("block")
+        self.literal(n)
+        self.text(":")
+    }
+
+    // A successful case and its error case occupy adjacent blocks.
+    fn split(mut self, _ result: usize, _ yes: usize) {
+        let tag = self.value()
+        self.shape(".enumtag(@) = enum.tag")
+        self.expect_value(result)
+        self.shape("; br_table")
+        self.expect_value(tag)
+        self.shape("(0.enumtag(@) block")
+        self.literal(yes)
+        self.shape(") (1.enumtag(@) block")
+        self.literal(yes + 1)
+        self.text(");")
+    }
+
+    fn extract(mut self, _ result: usize, _ success: bool, _ scalar: bool) -> (usize, usize) {
+        self.text("enum.assert_variant")
+        self.expect_value(result)
+        if success {
+            self.text("#variant_0;")
+        } else {
+            self.text("#variant_1;")
+        }
+        let value = self.value()
+        self.text(".")
+        var layout: usize = 0
+        if scalar {
+            self.text("i32")
+        } else {
+            layout = self.layout()
+        }
+        self.text("= enum.extract")
+        self.expect_value(result)
+        if success {
+            self.text("#variant_0 0.i256;")
+        } else {
+            self.text("#variant_1 0.i256;")
+        }
+        (value, layout)
+    }
+
+    fn inject(mut self, _ payload: usize, _ case_id: usize) -> usize {
+        let result = self.value()
+        self.shape(".@ = enum.make @ #variant_")
+        self.literal(case_id)
+        self.expect_value(payload)
+        self.text(";")
+        result
+    }
+
+    fn return_case(mut self, _ payload: usize, _ case_id: usize) {
+        let result = self.inject(payload, case_id)
+        self.text("return")
+        self.expect_value(result)
+        self.text(";")
+    }
+
+    // The initial split and each field split put the continuation before
+    // the block that binds its payload. Remember actual uses until all
+    // definitions have been read. Every read uses the same cursor.
+    fn product<const N: usize>(mut self, _ at: usize, _ target: Span, _ record: usize) {
+        self.follow(at, target)
+        self.shape("(v0.@) -> @")
+        self.start()
+        if N == 0 {
+            self.shape("call %abort__g82c9 v0; v3.@ = agg.make @;")
+            self.return_case(3, 0)
+            self.text("}")
+            return
+        }
+
+        self.shape("v3.@ = call %sol_decode_perm_init v0")
+        self.literal(32 * N)
+        self.text(".i256;")
+        self.split(3, 3)
+        self.block(2)
+        self.shape(
+            "v9.@ = extract_value v17 0.i256; v11.i256 = extract_value v17 1.i256;",
+        )
+        var previous: usize = 3
+        var fields: [usize; N] = [0; N]
+        var args: [usize; N] = [0; N]
+        var i: usize = 0
+        while i <= N && self.ok {
+            let cont = 2 + 3 * i
+            if i != 0 { self.block(cont) }
+            var current: usize = 0
+            if i < N {
+                current = self.value()
+                self.shape(".@ = call %sol_decode_perm_field v9 v11")
+                self.literal(32 * i)
+                self.text(".i256;")
+                self.split(current, cont + 4)
+            } else {
+                let aggregate = self.value()
+                self.text(".")
+                if self.layout() != record {
+                    self.ok = false
+                }
+                self.text("= agg.make")
+                if self.layout() != record {
+                    self.ok = false
+                }
+                var j: usize = 0
+                while j < N {
+                    args[j] = self.value()
+                    j += 1
+                }
+                self.shape("; call %abort__g82c9 v9;")
+                self.return_case(aggregate, 0)
+            }
+
+            self.block(cont + 1)
+            let (value, _) = self.extract(previous, true, i != 0)
+            if i == 0 {
+                if value != 17 {
+                    self.ok = false
+                }
+            } else {
+                fields[i - 1] = value
+            }
+            self.text("jump block")
+            self.literal(cont)
+            self.text(";")
+            self.block(cont + 2)
+            let (error, _) = self.extract(previous, false, false)
+            if i != 0 {
+                self.text("call %abort__g82c9 v9;")
+            }
+            self.return_case(error, 1)
+            previous = current
+            i += 1
+        }
+        self.text("}")
+        i = 0
+        while i < N {
+            if fields[i] != args[i] {
+                self.ok = false
+            }
+            i += 1
+        }
+    }
+
+    // Only the success block reaches the handler. Its record comes directly
+    // from decoding v0. The output sink and state stay in their original slots.
+    fn dispatch<const N: usize>(mut self, _ at: usize) -> (Span, Span, Span, usize) {
+        self.function(at, false)
+        let dispatch = self.name()
+        self.shape("(v0.@, v1.@, v2.i256) -> @")
+        self.start()
+        self.shape("v4.@ = call %")
+        let decoder = self.name()
+        self.text("v0;")
+        self.split(4, 3)
+        self.block(2)
+        let reply = self.value()
+        self.text(".i32 = call %")
+        let handler = self.name()
+        var message: usize = 0
+        if N != 0 {
+            message = self.value()
+        }
+        self.text("v2;")
+        let encoded = self.value()
+        self.shape(".@ = call %encode_sol_to")
+        self.expect_value(reply)
+        self.text("v1;")
+        self.split(encoded, 6)
+        self.block(3)
+        let (payload, layout) = self.extract(4, true, false)
+        if N != 0 && payload != message {
+            self.ok = false
+        }
+        self.text("jump block2;")
+        self.block(4)
+        let (error, _) = self.extract(4, false, false)
+        self.text("call %abort__gbb94 v1;")
+        let bad_input = self.inject(error, 1)
+        self.return_case(bad_input, 1)
+
+        self.block(5)
+        let out = self.value()
+        self.shape(".@ = phi (")
+        let ok = self.value()
+        self.text("block6) (")
+        let bad = self.value()
+        self.text("block7);")
+        self.text("return")
+        self.expect_value(out)
+        self.text(";")
+        self.block(6)
+        self.text("enum.assert_variant")
+        self.expect_value(encoded)
+        self.text("#variant_0;")
+        let word = self.value()
+        self.text(".i256 = enum.extract")
+        self.expect_value(encoded)
+        self.text("#variant_0 0.i256;")
+        if self.inject(word, 0) != ok {
+            self.ok = false
+        }
+        self.text("jump block5;")
+        self.block(7)
+        let (failure, _) = self.extract(encoded, false, false)
+        let bad_reply = self.inject(failure, 2)
+        if self.inject(bad_reply, 1) != bad {
+            self.ok = false
+        }
+        self.shape("jump block5; }")
+        (dispatch, decoder, handler, layout)
+    }
+}
+
+pub(ingot) fn compare_actor<S: ByteSeq + Copy, const N: usize>(
+    _ program: S,
+    _ control: usize,
+    _ sites: [usize; 4],
+) -> (Span, Verdict) {
+    var r = Reader { src: program, pos: 0, end: program.byte_len(), ok: true }
+    let (dispatch, decoder, handler, layout) = r.dispatch<N>(sites[0])
+    if !r.ok {
+        return (dispatch, Verdict::Dispatch)
+    }
+    r.product<N>(sites[1], decoder, layout)
+    if !r.ok {
+        return (dispatch, Verdict::Fields)
+    }
+    let (leaf, order) = r.relay<N>(sites[2], handler, layout, true)
+    let body = r.body(sites[3], leaf, false)
+    // The named check bound this offset to the handwritten wrapper and
+    // receiver in the very same row of the same program.
+    r.function(control, false)
+    let name = r.name()
+    let reference = r.body(control, name, false)
+    if !r.ok || !order.is_identity() || !r.equal(body, reference) {
+        return (dispatch, Verdict::ActorHandler)
+    }
+    (dispatch, Verdict::Accepted)
+}
+
+impl<S: ByteSeq + Copy> Reader<S> {
+    // The runtime dispatches everything to one nonpayable fallback. It
+    // constructs a sink and supplies storage slot zero for every case.
+    pub(ingot) fn actor_entry<const N: usize>(
+        mut self,
+        _ object: usize,
+        _ root: usize,
+        _ abi: usize,
+        _ receive: usize,
+        _ enter: usize,
+        _ methods: [Method; N],
+    ) {
+        self.object_root(object, root, "GeneratedCounter")
+        self.selector_load()
+        self.shape(
+            "block2; block2: call %contract_recv_abi_GeneratedCounter_fallback; unreachable; }",
+        )
+
+        self.function(abi, false)
+        self.text("contract_recv_abi_GeneratedCounter_fallback()")
+        self.start()
+        self.reject_payment()
+        self.shape(
+            "call %__GeneratedCounter_recv_0_0 0.i256; evm_return 0.i256 0.i256; }",
+        )
+        self.function(receive, false)
+        self.shape("__GeneratedCounter_recv_0_0(v0.i256) { block0:")
+        self.shape(
+            "v1.objref<@> = obj.alloc @; v2.objref<@> = obj.alloc @; v3.objref<@> = obj.alloc @;",
+        )
+        self.shape(
+            "jump block1; block1: v4.constref<@> = const.ref $const_region_0;",
+        )
+        self.shape("v5.@ = const.load v4; v7.@ = call %enter v5")
+        var i: usize = 0
+        while i < N {
+            self.expect_value(0)
+            i += 1
+        }
+        self.text(";")
+        self.split(7, 2)
+        self.shape(
+            "block2: enum.assert_variant v7 #variant_0; v13.i256 = enum.extract v7 #variant_0 0.i256;",
+        )
+        self.shape(
+            "v15.@ = call %impl_MemBuffer__new 32.i256; obj.store v1 v15; call %write_be v1 0.i256 v13;",
+        )
+        self.shape(
+            "jump block5; block3: v17.@ = call %impl_MemBuffer__new 0.i256; jump block9;",
+        )
+        self.shape("block4: call %return_data v2; unreachable; block5:")
+        self.shape(
+            "v20.objref<i256> = obj.proj v1 0.i256; v21.i256 = obj.load v20;",
+        )
+        self.shape(
+            "v23.objref<i256> = obj.proj v1 1.i256; v24.i256 = obj.load v23;",
+        )
+        self.shape(
+            "jump block7; block6: jump block4; block7: v28.@ = agg.make @ v21 v24;",
+        )
+        self.shape(
+            "obj.store v2 v28; jump block6; block8: call %revert v3; unreachable; block9:",
+        )
+        self.shape(
+            "v31.i256 = extract_value v17 0.i256; v32.i256 = extract_value v17 1.i256;",
+        )
+        self.shape(
+            "jump block11; block10: jump block8; block11: v36.@ = agg.make @ v31 v32;",
+        )
+        self.shape("obj.store v3 v36; jump block10; }")
+        if self.ok {
+            self.table(enter, methods)
+        }
+    }
+
+    fn table<const N: usize>(mut self, _ enter: usize, _ methods: [Method; N]) {
+        self.function(enter, false)
+        self.shape("enter(v0.@")
+        var i: usize = 0
+        while i < N {
+            self.text(",")
+            self.expect_value(i + 1)
+            self.text(".i256")
+            i += 1
+        }
+        self.shape(") -> @")
+        self.start()
+        let cursor = self.value()
+        self.shape(".@ = call %new__g82c9;")
+        let input = self.value()
+        self.shape(".@ = call %read_be_u32")
+        self.expect_value(cursor)
+        self.text(";")
+        self.split(input, 3)
+        self.block(2)
+        let tag = self.value()
+        self.text(".i32 = extract_value")
+        let pair = self.value()
+        self.text("0.i256;")
+        let tail = self.value()
+        self.shape(".@ = extract_value")
+        self.expect_value(pair)
+        self.text("1.i256;")
+        self.text("br_table")
+        self.expect_value(tag)
+        self.text("block")
+        self.literal(6 + N)
+
+        // Only compare by selector. The requirements can be in any order.
+        var targets: [Span; N] = [Span { first: 0, end: 0 }; N]
+        var used: [bool; N] = [false; N]
+        i = 0
+        while i < N {
+            let key = self.key()
+            self.literal(6 + i)
+            self.text(")")
+            var j: usize = 0
+            while j < N && methods[j].selector != key {
+                j += 1
+            }
+            if j == N || used[j] {
+                self.ok = false
+                return
+            }
+            used[j] = true
+            targets[i] = methods[j].dispatch
+            i += 1
+        }
+        self.text(";")
+        self.block(3)
+        let (actual, _) = self.extract(input, true, false)
+        if actual != pair {
+            self.ok = false
+        }
+        self.shape("jump block2; block4: call %abort__gbb94 v0;")
+        let _ = self.empty_error()
+        let short = self.empty_error()
+        self.return_case(short, 1)
+
+        self.block(5)
+        let merged = self.value()
+        self.shape(".@ = phi")
+        var results: [usize; N] = [0; N]
+        i = 0
+        while i < N {
+            results[i] = self.edge(6 + i)
+            i += 1
+        }
+        let miss = self.edge(6 + N)
+        self.shape("; return")
+        self.expect_value(merged)
+        self.text(";")
+
+        i = 0
+        while i < N {
+            self.block(6 + i)
+            self.expect_value(results[i])
+            self.shape(".@ = call %")
+            let name = self.name()
+            if !self.equal(name, targets[i]) {
+                self.ok = false
+            }
+            self.expect_value(tail)
+            self.expect_value(0)
+            let state = self.value()
+            if state == 0 || state > N {
+                self.ok = false
+            }
+            self.shape("; jump block5;")
+            i += 1
+        }
+
+        self.block(6 + N)
+        self.text("call %abort__g82c9")
+        self.expect_value(tail)
+        self.shape("; call %abort__gbb94 v0;")
+        let _ = self.empty_error()
+        let unused = self.empty_error()
+        let _ = self.inject(unused, 1)
+        let unknown = self.empty_error()
+        if self.inject(unknown, 1) != miss {
+            self.ok = false
+        }
+        self.shape("jump block5; }")
+    }
+
+    fn empty_error(mut self) -> usize {
+        let value = self.value()
+        self.shape(".@ = enum.make @ #variant_0;")
+        value
+    }
+
+    fn edge(mut self, _ label: usize) -> usize {
+        self.text("(")
+        let value = self.value()
+        self.text("block")
+        self.literal(label)
+        self.text(")")
+        value
+    }
+}
+
+// Bind field offsets to skip/take_slice and the actual permissive integer
+// reader. Those operations and the input cursor remain library assumptions.
+pub(ingot) fn words<S: ByteSeq + Copy>(_ program: S, _ sites: [usize; 6]) -> bool {
+    var r = Reader { src: program, pos: 0, end: program.byte_len(), ok: true }
+    r.function(sites[0], false)
+    r.shape("sol_decode_perm_init(v0.@, v1.i256) -> @")
+    r.start()
+    r.shape(
+        "v3.i256 = call %remaining v0; v5.i1 = lt v3 v1; br v5 block2 block3;",
+    )
+    r.shape(
+        "block2: call %abort__g82c9 v0; v8.@ = enum.make @ #variant_0;",
+    )
+    r.shape(
+        "v9.@ = enum.make @ #variant_0; v10.@ = enum.make @ #variant_0 v9;",
+    )
+    r.shape(
+        "v11.@ = enum.make @ #variant_0; v12.@ = enum.make @ #variant_0 v11;",
+    )
+    r.shape(
+        "v13.@ = enum.make @ #variant_1 v12; return v13; block3: jump block4;",
+    )
+    r.shape(
+        "block4: v16.@ = agg.make @ v0 v3; v17.@ = enum.make @ #variant_0 v16; return v17; }",
+    )
+
+    // Here the branch condition is the literal true. Both reachable exits
+    // return, so no property is needed of the remaining dynamic-field blocks.
+    r.function(sites[1], false)
+    r.shape("sol_decode_perm_field(v0.@, v1.i256, v2.i256) -> @")
+    r.start()
+    r.shape(
+        "br 1.i1 block2 block3; block2: v7.@ = call %sol_cursor_slice v0 v2 32.i256;",
+    )
+    r.split(7, 6)
+    r.shape(
+        "block3: jump block4; block4: v13.@ = call %sol_cursor_slice v0 v2 32.i256;",
+    )
+    r.split(13, 9)
+    r.shape(
+        "block5: v16.@ = call %impl_trait_u32__decode_permissive__g82c9 v19; return v16;",
+    )
+    r.shape(
+        "block6: enum.assert_variant v7 #variant_0; v19.@ = enum.extract v7 #variant_0 0.i256;",
+    )
+    r.shape("jump block5; block7: enum.assert_variant v7 #variant_1;")
+    r.shape(
+        "v21.@ = enum.extract v7 #variant_1 0.i256; v22.@ = enum.make @ #variant_1 v21; return v22;",
+    )
+
+    r.function(sites[2], false)
+    r.shape("sol_cursor_slice(v0.@, v1.i256, v2.i256) -> @")
+    r.start()
+    r.shape("v5.@ = call %skip v0 v1;")
+    r.split(5, 3)
+    r.shape("block2: v11.@ = call %take_slice v17 v2;")
+    r.split(11, 6)
+    r.shape(
+        "block3: enum.assert_variant v5 #variant_0; v17.@ = enum.extract v5 #variant_0 0.i256;",
+    )
+    r.shape("jump block2; block4: enum.assert_variant v5 #variant_1;")
+    r.shape(
+        "v19.@ = enum.extract v5 #variant_1 0.i256; v20.@ = call %from_codec v19;",
+    )
+    r.shape("v21.@ = enum.make @ #variant_1 v20; return v21; block5:")
+    r.shape(
+        "v23.@ = extract_value v28 0.i256; v25.@ = extract_value v28 1.i256;",
+    )
+    r.shape("v26.@ = enum.make @ #variant_0 v23; return v26;")
+    r.shape(
+        "block6: enum.assert_variant v11 #variant_0; v28.@ = enum.extract v11 #variant_0 0.i256;",
+    )
+    r.shape("jump block5; block7: enum.assert_variant v11 #variant_1;")
+    r.shape(
+        "v30.@ = enum.extract v11 #variant_1 0.i256; v31.@ = call %from_codec v30;",
+    )
+    r.shape("v32.@ = enum.make @ #variant_1 v31; return v32; }")
+
+    r.function(sites[3], false)
+    r.shape("impl_trait_u32__decode_permissive__g82c9(v0.@) -> @")
+    r.start()
+    r.shape("v3.@ = call %read_integer v0 0.i1; return v3; }")
+    r.function(sites[4], false)
+    r.shape("abort__g82c9(v0.@)")
+    r.start()
+    r.shape("return; }")
+    r.function(sites[5], false)
+    r.shape("abort__gbb94(v0.@)")
+    r.start()
+    r.shape("return; }")
+    r.ok
+}

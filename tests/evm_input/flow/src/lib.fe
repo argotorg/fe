@@ -1,0 +1,73 @@
+use core::asset::{Assets, open}
+use core::meta::{Code, DiagSite, Generate, Item, empty, fail}
+use core::reflect::Reflect
+use ingot::flow::{self, Method, Named, Spec, Verdict, Words}
+use ingot::methods::{ADD, GET, MIX}
+
+// Every step reads the same immutable pair of assets. Separate constants
+// keep individual checks within the default compile-time step allowance.
+const fn named<const N: usize>(_ method: Spec<N>) -> Named<N> uses (Assets) {
+    flow::named(open("program.sona"), open("sites.bin"), method)
+}
+
+const fn attach_actor<const N: usize>(_ method: Named<N>) -> Method
+uses (Assets)
+{
+    flow::attach_actor(open("program.sona"), open("sites.bin"), method)
+}
+
+const fn words() -> Words uses (Assets) {
+    flow::words(open("program.sona"), open("sites.bin"))
+}
+
+const ADD_NAMED: Named<1> uses (Assets) = named(ADD)
+const MIX_NAMED: Named<3> uses (Assets) = named(MIX)
+const GET_NAMED: Named<0> uses (Assets) = named(GET)
+
+const ADD_BOTH: Method uses (Assets) = attach_actor(ADD_NAMED)
+const MIX_BOTH: Method uses (Assets) = attach_actor(MIX_NAMED)
+const GET_BOTH: Method uses (Assets) = attach_actor(GET_NAMED)
+const WORDS: Words uses (Assets) = words()
+
+// Generating the empty module succeeds only after every comparison succeeds.
+fn validate<const N: usize>(_ methods: [Method; N], _ reader: Words)
+uses (Assets)
+{
+    let at = DiagSite::Call
+    match flow::assess(open("program.sona"), open("sites.bin"), methods, reader) {
+        Verdict::Accepted => (),
+        Verdict::Restored => fail(
+            at,
+            "handler restores argument order but the request fields changed",
+        ),
+        Verdict::Word => fail(at, "cannot verify actor word reads"),
+        Verdict::Index => fail(at, "missing, extra or misplaced verification rows"),
+        Verdict::Entry => fail(at, "unsupported runtime selector map or payment guard"),
+        Verdict::Reference => fail(
+            at,
+            "unrecognized handwritten route or incorrect function hint",
+        ),
+        Verdict::Wrapper => fail(at, "unrecognized forwarding of decoded fields"),
+        Verdict::Layout => fail(at, "decoded record layout differs"),
+        Verdict::Decoder => fail(at, "decoders differ or a decoder hint is invalid"),
+        Verdict::Receiver => fail(at, "cannot verify receiver argument order"),
+        Verdict::Sender => fail(at, "cannot verify forwarding of request and state"),
+        Verdict::Handler => fail(at, "cannot verify handler argument order"),
+        Verdict::Helper => fail(at, "cannot verify identical helper bodies"),
+        Verdict::Fallback => fail(at, "cannot verify fallback routing to the actor"),
+        Verdict::Dispatch => fail(at, "cannot verify actor decode and dispatch"),
+        Verdict::Fields => fail(at, "cannot verify actor word offsets or field order"),
+        Verdict::ActorHandler => fail(at, "cannot verify actor handler and helper"),
+    }
+}
+
+struct CheckEntries {}
+impl Generate for CheckEntries {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        validate([ADD_BOTH, MIX_BOTH, GET_BOTH], WORDS)
+        empty<Item>()
+    }
+}
+
+mod checked with (CheckEntries)
