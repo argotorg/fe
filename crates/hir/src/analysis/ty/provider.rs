@@ -24,7 +24,7 @@ use crate::{
         },
     },
     core::{
-        hir_def::{HirIngot, ItemKind},
+        hir_def::{IngotView, ItemKind},
         semantic::param_env,
     },
     hir_def::{Const, Contract, Func, IdentId, ImplTrait, PathId, Trait, scope_graph::ScopeId},
@@ -204,6 +204,35 @@ pub const TARGET_GATED_PRIM_SPECS: &[TargetGatedPrimSpec] = &[TargetGatedPrimSpe
     capability: U64_ROOT_CAPABILITY_SPEC,
 }];
 
+/// Resolves the authorized built-in `core` or `std` ingot view visible in
+/// `scope` through its canonical dependency alias (`"core"` or `"std"`),
+/// preserving the caller's stage when `scope` belongs to that built-in ingot
+/// and using the resolved dependency view (`Stage::Prepared`) otherwise.
+pub(crate) fn authorized_builtin_ingot_view_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    library: BuiltinLibrary,
+) -> Option<IngotView<'db>> {
+    let (kind, alias_name) = match library {
+        BuiltinLibrary::Core => (IngotKind::Core, "core"),
+        BuiltinLibrary::Std => (IngotKind::Std, "std"),
+    };
+    let current = scope.ingot_view(db);
+    let current_ingot = current.ingot(db);
+    if current_ingot.kind(db) == kind && is_authorized_builtin_library(db, current_ingot, library) {
+        return Some(current);
+    }
+    current
+        .resolved_external_ingots_at(db)
+        .iter()
+        .find(|(alias, _)| alias.data(db) == alias_name)
+        .map(|(_, ext)| *ext)
+        .filter(|ext| {
+            let ingot = ext.ingot(db);
+            ingot.kind(db) == kind && is_authorized_builtin_library(db, ingot, library)
+        })
+}
+
 /// Resolves the authorized built-in `core` or `std` ingot bound in `scope`
 /// through its canonical dependency alias (`"core"` or `"std"`), verifying
 /// built-in library authority rather than matching arbitrary dependencies
@@ -213,20 +242,7 @@ pub(crate) fn authorized_builtin_ingot_in_scope<'db>(
     scope: ScopeId<'db>,
     library: BuiltinLibrary,
 ) -> Option<Ingot<'db>> {
-    let (kind, alias_name) = match library {
-        BuiltinLibrary::Core => (IngotKind::Core, "core"),
-        BuiltinLibrary::Std => (IngotKind::Std, "std"),
-    };
-    let current_ingot = scope.ingot(db);
-    if current_ingot.kind(db) == kind && is_authorized_builtin_library(db, current_ingot, library) {
-        return Some(current_ingot);
-    }
-    current_ingot
-        .resolved_external_ingots(db)
-        .iter()
-        .find(|(alias, _)| alias.data(db) == alias_name)
-        .map(|(_, ext)| *ext)
-        .filter(|&ext| ext.kind(db) == kind && is_authorized_builtin_library(db, ext, library))
+    authorized_builtin_ingot_view_in_scope(db, scope, library).map(|view| view.ingot(db))
 }
 
 /// Returns the canonical root module scope of built-in ingot `kind`, immune to
@@ -241,7 +257,8 @@ pub(crate) fn builtin_ingot_root_scope<'db>(
         IngotKind::Std => BuiltinLibrary::Std,
         _ => return None,
     };
-    authorized_builtin_ingot_in_scope(db, scope, library).map(|ingot| ingot.root_mod(db).scope())
+    authorized_builtin_ingot_view_in_scope(db, scope, library)
+        .map(|view| view.root_mod_at(db).scope())
 }
 
 /// Resolves a registered built-in item directly from its canonical ingot root
