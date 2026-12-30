@@ -33,8 +33,8 @@ use crate::{
     },
     core::meta::CodeKind,
     hir_def::{
-        CallableDef, Const, Enum, FieldParent, Func, GenericParamOwner, HirIngot, IdentId,
-        ItemKind, PathId, Struct, TopLevelMod, Trait, VariantKind, scope_graph::ScopeId,
+        CallableDef, Const, Enum, FieldParent, Func, GenericParamOwner, IdentId, ItemKind, PathId,
+        Struct, TopLevelMod, Trait, VariantKind, scope_graph::ScopeId,
     },
 };
 
@@ -957,7 +957,7 @@ pub(crate) fn verify_authorized_core_intrinsic<'db>(
             func_name.data(db)
         )));
     }
-    let root_scope = declaring_ingot.root_mod(db).scope();
+    let root_scope = func.scope().ingot_view(db).root_mod_at(db).scope();
     validate_core_reflect_meta_contract(db, root_scope)?;
     let Some(spec) = CORE_INTRINSIC_SPECS
         .iter()

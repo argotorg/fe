@@ -2943,12 +2943,12 @@ fn hook_failure<'db>(
 
 fn find_core_trait_in_ingot<'db>(
     db: &'db dyn HirAnalysisDb,
-    core_ingot: common::ingot::Ingot<'db>,
+    core_view: crate::hir_def::IngotView<'db>,
     module_name: &str,
     trait_name: &str,
 ) -> Option<crate::hir_def::Trait<'db>> {
-    use crate::hir_def::{IngotView, ItemKind};
-    let tree = IngotView::prepared(db, core_ingot).module_tree_at(db);
+    use crate::hir_def::ItemKind;
+    let tree = core_view.module_tree_at(db);
     let root = tree.root_data()?;
     for top_mod in tree.children(root.top_mod) {
         if top_mod.name(db).data(db) != module_name {
@@ -2968,25 +2968,28 @@ fn find_core_trait_in_ingot<'db>(
     None
 }
 
-/// Resolves the authorized `core` ingot visible in `scope`, falling back to
-/// the embedded `builtin-core:/` package when `scope` has no authorized `core`
-/// binding (including when an unauthorized explicit `core` override is
+/// Resolves the authorized `core` ingot view visible in `scope`, preserving
+/// the caller's stage when `scope` is inside `core` and falling back to the
+/// prepared embedded `builtin-core:/` package when `scope` has no authorized
+/// `core` binding (including when an unauthorized explicit `core` override is
 /// declared). This preserves embedded protocol lookup, intentionally differing
 /// from `Ingot::dependencies` (which injects implicit `core` only when the
 /// `"core"` alias is absent) and from `provider.rs` registered-item lookup
 /// (which has no fallback).
-fn core_ingot_in_scope<'db>(
+fn core_ingot_view_in_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: crate::hir_def::scope_graph::ScopeId<'db>,
-) -> Option<common::ingot::Ingot<'db>> {
-    use crate::analysis::ty::provider::authorized_builtin_ingot_in_scope;
+) -> Option<crate::hir_def::IngotView<'db>> {
+    use crate::analysis::ty::provider::authorized_builtin_ingot_view_in_scope;
     use common::stdlib::{BUILTIN_CORE_BASE_URL, BuiltinLibrary};
 
-    if let Some(core_ingot) = authorized_builtin_ingot_in_scope(db, scope, BuiltinLibrary::Core) {
-        return Some(core_ingot);
+    if let Some(core_view) = authorized_builtin_ingot_view_in_scope(db, scope, BuiltinLibrary::Core)
+    {
+        return Some(core_view);
     }
     let core_url = url::Url::parse(BUILTIN_CORE_BASE_URL).ok()?;
-    db.workspace().containing_ingot(db, core_url)
+    let core_ingot = db.workspace().containing_ingot(db, core_url)?;
+    Some(crate::hir_def::IngotView::prepared(db, core_ingot))
 }
 
 fn find_core_trait_in_scope<'db>(
@@ -2995,8 +2998,8 @@ fn find_core_trait_in_scope<'db>(
     module_name: &str,
     trait_name: &str,
 ) -> Option<crate::hir_def::Trait<'db>> {
-    let core_ingot = core_ingot_in_scope(db, scope)?;
-    find_core_trait_in_ingot(db, core_ingot, module_name, trait_name)
+    let core_view = core_ingot_view_in_scope(db, scope)?;
+    find_core_trait_in_ingot(db, core_view, module_name, trait_name)
 }
 
 /// Resolves `core::derive::Derive` from the authorized `core` ingot bound in
@@ -3377,7 +3380,12 @@ pub fn find_core_generate_trait<'db>(
 ) -> Option<crate::hir_def::Trait<'db>> {
     let core_url = url::Url::parse(common::stdlib::BUILTIN_CORE_BASE_URL).ok()?;
     let core_ingot = db.workspace().containing_ingot(db, core_url)?;
-    find_core_trait_in_ingot(db, core_ingot, "meta", "Generate")
+    find_core_trait_in_ingot(
+        db,
+        crate::hir_def::IngotView::prepared(db, core_ingot),
+        "meta",
+        "Generate",
+    )
 }
 
 /// Resolves the `core::meta::Generate` provider for an authored
