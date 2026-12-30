@@ -6013,3 +6013,412 @@ pub mod generated with (BigOwner)
         "secondary label must point at owner quote:\n{formatted}"
     );
 }
+
+#[test]
+fn invalid_record_init_in_generate_provider_reports_diagnostic_without_panic() {
+    let cases = [
+        (
+            "missing_first",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair { a: u32, b: u32 }
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair { b: 7 }
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "8-0011",
+        ),
+        (
+            "missing_trailing",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair { a: u32, b: u32 }
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair { a: 7 }
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "8-0011",
+        ),
+        (
+            "duplicate_field",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair { a: u32, b: u32 }
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair { a: 1, a: 2 }
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "8-0008",
+        ),
+        (
+            "unknown_field",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair { a: u32, b: u32 }
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair { c: 1, b: 2 }
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "8-0009",
+        ),
+        (
+            "unlabeled_field",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair { a: u32, b: u32 }
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair { 1, b: 2 }
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "8-0010",
+        ),
+        (
+            "enum_variant_missing_first",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+enum Choice { Pair { a: u32, b: u32 } }
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Choice::Pair { b: 7 }
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+            "8-0011",
+        ),
+        (
+            "generic_struct_missing_first",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair<T> { a: T, b: u32 }
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair<u32> { b: 7 }
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+            "8-0011",
+        ),
+        (
+            "nested_record_missing_first",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair { a: u32, b: u32 }
+struct Outer { inner: Pair }
+impl Generate for Outer {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Outer { inner: Pair { b: 7 } }
+        empty<Item>()
+    }
+}
+mod generated with (Outer)
+"#,
+            "8-0011",
+        ),
+        (
+            "duplicate_declared_struct_field",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair { a: u32, a: u32, b: u32 }
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair { a: 1, b: 2 }
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "3-0017",
+        ),
+        (
+            "duplicate_declared_variant_field",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+enum Choice { Pair { a: u32, a: u32, b: u32 } }
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Choice::Pair { a: 1, b: 2 }
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+            "3-0017",
+        ),
+        (
+            "invalid_instantiated_record_field_type",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct BadArr<const N: usize> { a: [u8; N - 1], b: u32 }
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = BadArr<0> { a: [0], b: 2 }
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+            "8-0163",
+        ),
+        (
+            "invalid_instantiated_tuple_field_type",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct BadTuple<const N: usize>(pub [u8; N - 1], pub u32)
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = BadTuple<0>([0], 2)
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+            "8-0096",
+        ),
+        (
+            "tuple_struct_too_few_args",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair(pub u32, pub u32)
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair()
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "8-0023",
+        ),
+        (
+            "tuple_struct_too_many_args",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Pair(pub u32, pub u32)
+impl Generate for Pair {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Pair(1, 2, 3)
+        empty<Item>()
+    }
+}
+mod generated with (Pair)
+"#,
+            "8-0023",
+        ),
+        (
+            "tuple_variant_too_few_args",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+enum Choice { Pair(u32, u32) }
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Choice::Pair()
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+            "8-0023",
+        ),
+        (
+            "tuple_variant_too_many_args",
+            r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+enum Choice { Pair(u32, u32) }
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Choice::Pair(1, 2, 3)
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+            "8-0023",
+        ),
+    ];
+
+    for (name, source, expected_code) in cases {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse(&format!("file:///invalid_record_init_{name}.fe")).unwrap(),
+            Some(source.to_string()),
+        );
+        let hir_diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+        let gen_diags = file_gen_diags(&db, file);
+        let hir_formatted = db.format_complete_diagnostics(&hir_diags);
+        let all_diags: Vec<_> = hir_diags.iter().chain(&gen_diags).cloned().collect();
+        let formatted = db.format_complete_diagnostics(&all_diags);
+        assert!(
+            hir_diags
+                .iter()
+                .any(|diag| diag.error_code.to_string() == expected_code),
+            "case `{name}` expected HIR diagnostic {expected_code}, got HIR:\n{hir_formatted}\nall:\n{formatted}"
+        );
+        if name == "invalid_instantiated_tuple_field_type" {
+            let param_faults: Vec<_> = hir_diags
+                .iter()
+                .filter(|diag| diag.error_code.to_string() == "8-0096")
+                .cloned()
+                .collect();
+            assert_eq!(
+                param_faults.len(),
+                1,
+                "case `{name}` expected exactly one 8-0096 diagnostic, got:\n{hir_formatted}"
+            );
+            let fault_formatted = db.format_complete_diagnostics(&param_faults);
+            assert!(
+                fault_formatted.contains("in a parameter type of this call"),
+                "case `{name}` expected parameter-type fault attribution, got:\n{fault_formatted}"
+            );
+        }
+        assert!(
+            all_diags
+                .iter()
+                .any(|diag| diag.error_code.to_string() == "8-0090"),
+            "case `{name}` expected failed generation diagnostic 8-0090, got:\n{formatted}"
+        );
+    }
+
+    // Invisible field across a module boundary.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/secret.fe"),
+        "pub struct Secret { a: u32, pub b: u32 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+use ingot::secret::Secret
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Secret { a: 1, b: 2 }
+        empty<Item>()
+    }
+}
+mod generated with (Make)
+"#,
+    )
+    .unwrap();
+    let url = Url::from_directory_path(root).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut db, &url));
+    let lib = db
+        .workspace()
+        .get(&db, &url.join("src/lib.fe").unwrap())
+        .unwrap();
+    let hir_diags = db.run_on_top_mod(db.top_mod(lib)).finalize(&db);
+    let gen_diags = file_gen_diags(&db, lib);
+    let hir_formatted = db.format_complete_diagnostics(&hir_diags);
+    let all_diags: Vec<_> = hir_diags.iter().chain(&gen_diags).cloned().collect();
+    let formatted = db.format_complete_diagnostics(&all_diags);
+    assert!(
+        hir_diags
+            .iter()
+            .any(|diag| diag.error_code.to_string() == "2-0003"),
+        "case `invisible_field` expected HIR diagnostic 2-0003, got HIR:\n{hir_formatted}\nall:\n{formatted}"
+    );
+    assert!(
+        all_diags
+            .iter()
+            .any(|diag| diag.error_code.to_string() == "8-0090"),
+        "case `invisible_field` expected failed generation diagnostic 8-0090, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn valid_record_and_positional_constructors_in_generate_provider() {
+    let source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct Empty {}
+struct Pair { a: u32, b: u32 }
+struct TuplePair(pub u32, pub u32)
+enum Choice {
+    Rec { a: u32, b: u32 },
+    Tup(u32, u32),
+}
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _ = Empty {}
+        let _ = Pair { b: 2, a: 1 }
+        let _ = Choice::Rec { b: 4, a: 3 }
+        let _ = TuplePair(5, 6)
+        let _ = Choice::Tup(7, 8)
+        quote { pub fn generated_ok() -> u32 { 1 } }
+    }
+}
+pub mod generated with (Make)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///valid_record_and_positional_ctors.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for valid constructors in generate provider, got:\n{formatted}"
+    );
+}

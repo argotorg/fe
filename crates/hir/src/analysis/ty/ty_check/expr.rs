@@ -2444,7 +2444,7 @@ impl<'db> TyChecker<'db> {
             return result;
         }
 
-        callable.check_args(self, args, call_span.clone().args(), None, false);
+        callable.check_args(self, expr, args, call_span.clone().args(), None, false);
 
         // The callee's bounds infer what its rows need, such as the
         // arguments of a function item passed for an `F: Fn(..)`.
@@ -2548,6 +2548,7 @@ impl<'db> TyChecker<'db> {
         self.env.record_value_call(expr);
         callable.check_args(
             self,
+            expr,
             args,
             call_span.clone().args(),
             Some((callee, callee_prop)),
@@ -3256,6 +3257,7 @@ impl<'db> TyChecker<'db> {
         let arg_expr = args[0].expr;
         callable.check_args(
             self,
+            expr,
             args,
             expr.span(self.body()).into_call_expr().args(),
             receiver,
@@ -5181,6 +5183,7 @@ impl<'db> TyChecker<'db> {
         let literal_ty = receiver_prop.ty;
         callable.check_args(
             self,
+            expr,
             args,
             call_span.clone().args(),
             Some((*receiver, receiver_prop)),
@@ -6251,7 +6254,10 @@ impl<'db> TyChecker<'db> {
         };
         let span = expr.span(self.body()).into_record_init_expr().fields();
 
+        let declared_field_count = record_like.record_field_count(hir_db);
+        let mut seen_slots = declared_field_count.map(|count| vec![false; count]);
         let mut rec_checker = RecordInitChecker::new(self, record_like);
+        let mut rejected = declared_field_count != Some(fields.len());
 
         for (i, field) in fields.iter().enumerate() {
             let label = field.label_eagerly(rec_checker.tc.db, rec_checker.tc.body());
@@ -6261,9 +6267,22 @@ impl<'db> TyChecker<'db> {
                 Ok(ty) => {
                     let ty = rec_checker.tc.normalize_ty(ty);
                     rec_checker.tc.report_field_const_fault(ty, field_span);
+                    if ty.has_invalid(hir_db) {
+                        rejected = true;
+                    }
+                    if let (Some(slots), Some(label)) = (seen_slots.as_mut(), label)
+                        && let Some(idx) = record_like.record_field_idx(hir_db, label)
+                        && let Some(slot) = slots.get_mut(idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                    } else {
+                        rejected = true;
+                    }
                     ty
                 }
                 Err(diag) => {
+                    rejected = true;
                     rec_checker.tc.push_diag(diag);
                     TyId::invalid(rec_checker.tc.db, InvalidCause::Other)
                 }
@@ -6273,7 +6292,14 @@ impl<'db> TyChecker<'db> {
         }
 
         if let Err(diag) = rec_checker.finalize(span.into(), false) {
+            rejected = true;
             self.push_diag(diag);
+        }
+        if seen_slots.is_none_or(|slots| slots.into_iter().any(|filled| !filled)) {
+            rejected = true;
+        }
+        if rejected {
+            self.env.reject_expr_for_lowering(expr);
         }
     }
 

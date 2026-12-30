@@ -3556,6 +3556,7 @@ impl<'db> TyChecker<'db> {
 
         callable.check_args(
             self,
+            expr,
             call_args,
             args_span,
             Some((receiver, receiver_prop)),

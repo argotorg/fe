@@ -274,6 +274,21 @@ impl<'db> RecordLike<'db> {
         }
     }
 
+    pub fn record_field_count(&self, db: &'db dyn HirAnalysisDb) -> Option<usize> {
+        match self {
+            RecordLike::Type(ty) => {
+                let AdtRef::Struct(s) = ty.adt_ref(db)? else {
+                    return None;
+                };
+                (!s.is_tuple(db)).then(|| FieldParent::Struct(s).fields(db).count())
+            }
+            RecordLike::EnumVariant(variant) => {
+                matches!(variant.kind(db), HirVariantKind::Record(_))
+                    .then(|| FieldParent::Variant(variant.variant).fields(db).count())
+            }
+        }
+    }
+
     pub fn record_labels(&self, db: &'db dyn HirAnalysisDb) -> Vec<IdentId<'db>> {
         match self {
             RecordLike::Type(ty) => {
