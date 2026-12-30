@@ -4610,6 +4610,43 @@ fn assert_generation_waits(source: String) -> String {
 }
 
 #[test]
+fn generation_waits_for_unavailable_body_in_either_operand() {
+    let items = r#"
+use core::reflect::field_type
+struct Known { value: u256 }
+impl core::ops::Drop for Known { fn drop(own self) {} }
+fn release() -> usize {
+    let _single = Known { value: 1 }
+    1
+}
+extern {
+    fn forbidden() -> usize
+}
+fn bad_extern() -> usize {
+    unsafe { forbidden() }
+}
+const fn unavailable() -> usize { generated::N }
+fn width(_ first: bool) -> usize {
+    if first { 1 } else { ADDITION }
+}
+pub struct Container { pub data: [u8; width(true)] }
+"#;
+    let read = "let _ = field_type(Container, 0)";
+    let output = "pub const N: usize = 1";
+    for addition in [
+        "unavailable() + release()",
+        "release() + unavailable()",
+        "unavailable() + bad_extern()",
+        "bad_extern() + unavailable()",
+    ] {
+        let pending = items.replace("ADDITION", addition);
+        let settled = pending.replace("generated::N", "1");
+        check_reflection_request(&generated_source(read, &settled, output), None);
+        assert_generation_waits(generated_source(read, &pending, output));
+    }
+}
+
+#[test]
 fn only_visible_competitors_can_delay_a_visible_inherent_method() {
     let items = r#"
 pub struct Target {}
