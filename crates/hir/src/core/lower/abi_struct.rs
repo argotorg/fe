@@ -49,13 +49,12 @@ pub(super) fn is_abi_struct(ast: &ast::Struct) -> bool {
 
 /// Reports `#[abi]` on a struct that `#[event]` or `#[error]` already encodes.
 pub(super) fn report_abi_attr_conflict<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: &ast::Struct) {
-    let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
     for attr in named_attr_specs(ast.attr_list(), "abi") {
+        let (file, primary_range) = ctxt.source_location(attr.range);
         ctxt.report(AbiStructDiagnostic {
             kind: AbiStructDiagnosticKind::AttrConflict,
             file,
-            primary_range: attr.range,
+            primary_range,
         });
     }
 }
@@ -78,7 +77,6 @@ pub(super) fn lower_abi_struct<'db>(
     ast: ast::Struct,
 ) -> Struct<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
     let desugared = AbiStructDesugared {
         expansion: ctxt.generated_origin,
         abi_struct: parser::ast::AstPtr::new(&ast),
@@ -96,13 +94,15 @@ pub(super) fn lower_abi_struct<'db>(
     let struct_ = builder.struct_item(name, attributes, vis, generic_params, where_clause, fields);
 
     if generic_params.has_declared_params(db) {
-        ctxt.report(AbiStructDiagnostic {
-            kind: AbiStructDiagnosticKind::GenericStruct,
-            file,
-            primary_range: ast
-                .generic_params()
+        let (file, primary_range) = builder.ctxt().source_location(
+            ast.generic_params()
                 .map(|g| g.syntax().text_range())
                 .unwrap_or_else(|| ast.syntax().text_range()),
+        );
+        builder.ctxt().report(AbiStructDiagnostic {
+            kind: AbiStructDiagnosticKind::GenericStruct,
+            file,
+            primary_range,
         });
         return struct_;
     }
