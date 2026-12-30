@@ -2568,6 +2568,7 @@ pub struct ResolvedDeriveProvider<'db> {
     pub header_params: Vec<TyId<'db>>,
     pub subject_ty: TyId<'db>,
     pub request_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    pub request_assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
     pub target_ingot: common::ingot::Ingot<'db>,
 }
 
@@ -2615,22 +2616,29 @@ pub(crate) struct HookEffects<'db> {
     pub(crate) caps: crate::analysis::ty::const_check::EvalCaps,
 }
 
-fn collect_hook_generic_args<'db>(
+fn collect_hook_effects<'db>(
     db: &'db dyn HirAnalysisDb,
     hook_fn: crate::hir_def::Func<'db>,
-    provider_args: &[TyId<'db>],
     protocol_label: &str,
-) -> Result<(Vec<TyId<'db>>, HookEffects<'db>), String> {
+) -> Result<
+    (
+        HookEffects<'db>,
+        Vec<crate::core::semantic::ProviderBinding<'db>>,
+    ),
+    String,
+> {
     use crate::analysis::ty::{
+        AddressSpace, ProviderKind, ProviderSemantics,
         const_check::{EvalCaps, root_effect_caps},
         trait_resolution::PredicateListId,
         ty_check::EffectParamSite,
     };
-    use crate::semantic::EffectEnvView;
+    use crate::core::semantic::{EffectEnvView, ProviderBinding, ProviderSource};
     let mut grants = HookEffects {
         root: None,
         caps: EvalCaps::REFLECT,
     };
+    let mut providers = Vec::new();
     let effects = hook_fn.effects(db).data(db);
     if !effects.is_empty() {
         let root = crate::analysis::ty::resolve_const_root_effect_ty(
@@ -2660,25 +2668,93 @@ fn collect_hook_generic_args<'db>(
             let grant =
                 root_effect_caps(db, hook_fn.scope(), root, req.key).ok_or_else(rejected)?;
             grants.caps = grants.caps.merge(grant);
+            let idx = idx as u32;
+            providers.push(ProviderBinding {
+                provider_idx: idx,
+                provider_ty: root,
+                is_mut: false,
+                source: ProviderSource::UsesParam {
+                    site: EffectParamSite::Func(hook_fn, None),
+                    requirement_idx: idx,
+                },
+                semantics: ProviderSemantics {
+                    provider_ty: root,
+                    kind: ProviderKind::Place,
+                    address_space: AddressSpace::Memory,
+                    target_ty: Some(root),
+                },
+            });
         }
     }
-    let mut args = provider_args.to_vec();
-    let param_owner = crate::hir_def::GenericParamOwner::Func(hook_fn);
-    let full_params =
-        crate::analysis::ty::ty_lower::collect_generic_params(db, param_owner).params(db);
-    for &param in full_params.iter().skip(args.len()) {
-        if !matches!(param.data(db), TyData::TyParam(p) if p.is_effect_provider()) {
-            return Err(format!(
-                "`{protocol_label}` cannot declare extra generic parameters"
-            ));
+    Ok((grants, providers))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_selected_hook_call<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: crate::analysis::ty::trait_def::ResolvedImplInstance<'db>,
+    hook_name: &str,
+    request_scope: ScopeId<'db>,
+    request_assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+    target_ingot: common::ingot::Ingot<'db>,
+    protocol_label: &str,
+) -> Result<
+    (
+        crate::analysis::semantic::SemanticInstanceKey<'db>,
+        HookEffects<'db>,
+    ),
+    HookEvalError<'db>,
+> {
+    use crate::analysis::semantic::instance::{
+        SelectedHookCallError, selected_impl_method_callee_key,
+    };
+
+    let method_ident = crate::hir_def::IdentId::new(db, hook_name.to_string());
+    let method = instance
+        .method(db, method_ident, None)
+        .ok_or_else(|| HookEvalError::Message(format!("`{protocol_label}` hook is missing")))?;
+    let hook_fn = method
+        .body()
+        .ok_or_else(|| HookEvalError::Message(format!("`{protocol_label}` hook has no body")))?;
+    let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
+    crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, target_ingot, owner)?;
+    let (grants, providers) = collect_hook_effects(db, hook_fn, protocol_label)?;
+    // A provider override may declare fewer effects than the nominal trait hook
+    // (for example omitting `uses (Reflect)`). Supply the compile-time root
+    // for the nominal signature slot without granting the override body any
+    // extra effect provider or capability.
+    let nominal_root_ty = grants.root.or_else(|| {
+        crate::analysis::ty::resolve_const_root_effect_ty(db, request_scope, request_assumptions)
+    });
+    let key = selected_impl_method_callee_key(
+        db,
+        request_scope,
+        request_assumptions,
+        instance,
+        method_ident,
+        &[],
+        nominal_root_ty,
+        &providers,
+    )
+    .map_err(|err| match err {
+        SelectedHookCallError::MissingMethod => {
+            HookEvalError::Message(format!("`{protocol_label}` hook is missing"))
         }
-        args.push(
-            grants
-                .root
-                .ok_or_else(|| format!("`{protocol_label}` is missing a root provider"))?,
-        );
-    }
-    Ok((args, grants))
+        SelectedHookCallError::MissingBody => {
+            HookEvalError::Message(format!("`{protocol_label}` hook has no body"))
+        }
+        SelectedHookCallError::Unsupported(msg) => {
+            HookEvalError::Message(format!("`{protocol_label}` is unsupported: {msg}"))
+        }
+        SelectedHookCallError::Blocked(msg) => HookEvalError::Message(format!(
+            "`{protocol_label}` call construction blocked: {msg}"
+        )),
+        SelectedHookCallError::Pending(msg) => HookEvalError::PendingDependency(msg),
+        SelectedHookCallError::MapError(err) => HookEvalError::Message(format!(
+            "`{protocol_label}` argument mapping failed: {err:?}"
+        )),
+    })?;
+    Ok((key, grants))
 }
 
 fn finish_evaluated_hook<'db>(
@@ -2750,34 +2826,19 @@ impl<'db> ResolvedDeriveProvider<'db> {
         hook_name: &str,
         expected_kind: CodeKind,
     ) -> Result<EvaluatedHook, HookEvalError<'db>> {
-        // Only evaluate hooks overridden by the provider impl; the default
-        // methods on `core::derive::Derive` all return `empty<K>()`.
-        let Some(hook_fn) = self
-            .provider_impl
-            .methods(db)
-            .find(|f| f.name(db).to_opt().is_some_and(|n| n.data(db) == hook_name))
-        else {
-            return Ok(EvaluatedHook {
-                code: common::generation::FrozenCode::Empty {
-                    kind: expected_kind.to_frozen(),
-                },
-                reflected_ingots: Vec::new(),
-            });
-        };
-        let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
-            db,
-            self.target_ingot,
-            owner,
-        )?;
         let label = format!("Derive::{hook_name}");
-        let (args, grants) =
-            collect_hook_generic_args(db, hook_fn, self.provider_instance.impl_args(db), &label)?;
-        let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
+        let (key, grants) = prepare_selected_hook_call(
+            db,
+            self.provider_instance,
+            hook_name,
+            self.request_scope,
+            self.request_assumptions,
+            self.target_ingot,
+            &label,
+        )?;
         let report = crate::analysis::semantic::ctfe::eval_derive_hook(
             db,
-            owner,
-            subst,
+            key,
             grants,
             self.subject_ty,
             self.request_scope,
@@ -2803,35 +2864,17 @@ impl<'db> ResolvedModuleProvider<'db> {
         &self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<EvaluatedHook, HookEvalError<'db>> {
-        let Some(hook_fn) = self.provider_impl.methods(db).find(|f| {
-            f.name(db)
-                .to_opt()
-                .is_some_and(|n| n.data(db) == "generate")
-        }) else {
-            return Err(HookEvalError::Message(
-                "`Generate` provider is missing `fn generate()`".into(),
-            ));
-        };
-        let owner = crate::analysis::ty::ty_check::BodyOwner::Func(hook_fn, None);
-        crate::analysis::semantic::access::trust::check_ctfe_owner_trust(
+        let (key, grants) = prepare_selected_hook_call(
             db,
+            self.provider_instance,
+            "generate",
+            self.request_scope,
+            crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
             self.target_ingot,
-            owner,
-        )?;
-        let (args, grants) = collect_hook_generic_args(
-            db,
-            hook_fn,
-            self.provider_instance.impl_args(db),
             "Generate::generate",
         )?;
-        let subst = crate::analysis::semantic::GenericSubst::for_body_owner(db, owner, args);
-        let report = crate::analysis::semantic::ctfe::eval_generate_hook(
-            db,
-            owner,
-            subst,
-            grants,
-            self.target_ingot,
-        );
+        let report =
+            crate::analysis::semantic::ctfe::eval_generate_hook(db, key, grants, self.target_ingot);
         finish_evaluated_hook(db, report, CodeKind::Item, &[], "Generate::generate")
     }
 }
@@ -3323,6 +3366,7 @@ pub fn resolve_derive_provider<'db>(
         header_params,
         subject_ty,
         request_scope: scope,
+        request_assumptions: assumptions,
         target_ingot: impl_trait.top_mod(db).ingot(db),
     })
 }
@@ -3652,5 +3696,628 @@ mod tests {
         f1.hash(&mut h1);
         f2.hash(&mut h2);
         assert_eq!(h1.finish(), h2.finish());
+    }
+
+    fn mutate_core_file(
+        db: &mut crate::test_db::HirAnalysisTestDb,
+        suffix: &str,
+        from: &str,
+        to: &str,
+    ) -> String {
+        use common::stdlib::HasBuiltinCore;
+        use salsa::Setter;
+
+        let (_, file) = db
+            .builtin_core()
+            .files(db)
+            .iter()
+            .find(|(url, _)| url.path().ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing core file {suffix}"));
+        let original = file.text(db).to_string();
+        let newline = if original.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let needle = from.replace("\r\n", "\n").replace('\n', newline);
+        let replacement = to.replace("\r\n", "\n").replace('\n', newline);
+        assert!(
+            original.contains(&needle),
+            "pattern not found in {suffix}: {from:?}"
+        );
+        let replaced = original.replacen(&needle, &replacement, 1);
+        file.set_text(db).to(replaced);
+        original
+    }
+
+    fn restore_core_file(
+        db: &mut crate::test_db::HirAnalysisTestDb,
+        suffix: &str,
+        original: String,
+    ) {
+        use common::stdlib::HasBuiltinCore;
+        use salsa::Setter;
+
+        let (_, file) = db
+            .builtin_core()
+            .files(db)
+            .iter()
+            .find(|(url, _)| url.path().ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing core file {suffix}"));
+        file.set_text(db).to(original);
+    }
+
+    fn find_impl_trait<'db>(
+        db: &'db crate::test_db::HirAnalysisTestDb,
+        module: crate::hir_def::TopLevelMod<'db>,
+        predicate: impl Fn(crate::hir_def::ImplTrait<'db>) -> bool,
+    ) -> crate::hir_def::ImplTrait<'db> {
+        module
+            .children_non_nested(db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::ImplTrait(impl_trait) if predicate(impl_trait) => {
+                    Some(impl_trait)
+                }
+                _ => None,
+            })
+            .expect("expected matching impl trait")
+    }
+
+    fn find_mod<'db>(
+        db: &'db crate::test_db::HirAnalysisTestDb,
+        module: crate::hir_def::TopLevelMod<'db>,
+        name: &str,
+    ) -> crate::hir_def::Mod<'db> {
+        module
+            .children_non_nested(db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Mod(m)
+                    if m.name(db).to_opt().is_some_and(|n| n.data(db) == name) =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .expect("expected matching module")
+    }
+
+    #[test]
+    fn shared_hook_call_runs_real_core_default_and_matches_explicit_override() {
+        let mut db = crate::test_db::HirAnalysisTestDb::default();
+        let original = mutate_core_file(
+            &mut db,
+            "src/derive.fe",
+            "    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {\n        empty<Where>()\n    }",
+            "    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {\n        quote { where ${subject}: core::marker::Copy }\n    }",
+        );
+        let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Where, empty}
+use core::reflect::Reflect
+pub trait Target {}
+pub struct InheritedProvider {}
+pub struct ExplicitProvider {}
+pub struct EffectlessProvider {}
+pub struct SubjectA {}
+pub struct SubjectB {}
+pub struct SubjectC {}
+impl Derive<trait Target> for InheritedProvider {}
+impl Derive<trait Target> for ExplicitProvider {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        quote { where ${subject}: core::marker::Copy }
+    }
+}
+impl Derive<trait Target> for EffectlessProvider {
+    fn requires(_ subject: Type) -> Code<Where> {
+        empty<Where>()
+    }
+}
+impl Target for SubjectA with (InheritedProvider)
+impl Target for SubjectB with (ExplicitProvider)
+impl Target for SubjectC with (EffectlessProvider)
+"#;
+        let file = db.new_stand_alone("hook_default_parity.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+
+        let inherited_impl = find_impl_trait(&db, module, |imp| {
+            imp.derive_provider(&db).is_some()
+                && imp
+                    .ty(&db)
+                    .adt_ref(&db)
+                    .and_then(|adt| adt.name(&db))
+                    .is_some_and(|n| n.data(&db) == "SubjectA")
+        });
+        let explicit_impl = find_impl_trait(&db, module, |imp| {
+            imp.derive_provider(&db).is_some()
+                && imp
+                    .ty(&db)
+                    .adt_ref(&db)
+                    .and_then(|adt| adt.name(&db))
+                    .is_some_and(|n| n.data(&db) == "SubjectB")
+        });
+        let effectless_impl = find_impl_trait(&db, module, |imp| {
+            imp.derive_provider(&db).is_some()
+                && imp
+                    .ty(&db)
+                    .adt_ref(&db)
+                    .and_then(|adt| adt.name(&db))
+                    .is_some_and(|n| n.data(&db) == "SubjectC")
+        });
+
+        let inherited = resolve_derive_provider(&db, inherited_impl)
+            .expect("resolve inherited provider")
+            .eval_hook(&db, "requires", CodeKind::Where)
+            .expect("evaluate inherited core default");
+        let explicit = resolve_derive_provider(&db, explicit_impl)
+            .expect("resolve explicit provider")
+            .eval_hook(&db, "requires", CodeKind::Where)
+            .expect("evaluate explicit override");
+        let effectless_resolved =
+            resolve_derive_provider(&db, effectless_impl).expect("resolve effectless provider");
+        let (effectless_key, effectless_grants) = prepare_selected_hook_call(
+            &db,
+            effectless_resolved.provider_instance,
+            "requires",
+            effectless_resolved.request_scope,
+            effectless_resolved.request_assumptions,
+            effectless_resolved.target_ingot,
+            "Derive::requires",
+        )
+        .expect("prepare effectless override");
+        assert!(
+            effectless_key
+                .effect_providers(&db)
+                .providers(&db)
+                .is_empty(),
+            "effectless override must have zero body effect providers, got {:?}",
+            effectless_key.effect_providers(&db).providers(&db)
+        );
+        assert!(effectless_grants.caps.reflect && !effectless_grants.caps.assets);
+        let effectless_eval = effectless_resolved
+            .eval_hook(&db, "requires", CodeKind::Where)
+            .expect("evaluate effectless override");
+        assert!(matches!(
+            effectless_eval.code,
+            common::generation::FrozenCode::Empty {
+                kind: common::generation::FrozenCodeKind::Where
+            }
+        ));
+
+        use common::InputDb;
+        let extract_template =
+            |db: &crate::test_db::HirAnalysisTestDb, code: &common::generation::FrozenCode| {
+                match code {
+                    common::generation::FrozenCode::Template {
+                        kind,
+                        quote_file,
+                        quote_range,
+                        holes,
+                        captures,
+                        ..
+                    } => {
+                        let text = db
+                            .workspace()
+                            .get(db, quote_file)
+                            .expect("quote file in workspace")
+                            .text(db);
+                        let start: usize = quote_range.start().into();
+                        let end: usize = quote_range.end().into();
+                        (
+                            *kind,
+                            text[start..end].to_string(),
+                            holes.clone(),
+                            captures.clone(),
+                        )
+                    }
+                    other => panic!("expected Template output, got {other:?}"),
+                }
+            };
+        let hole_decl_text = |hole: &common::generation::FrozenHoleValue| match hole {
+            common::generation::FrozenHoleValue::Type(common::generation::FrozenTy::Declared {
+                decl: common::generation::FrozenDeclRef::Authored { file, range },
+                ..
+            }) => {
+                let text = db
+                    .workspace()
+                    .get(&db, file)
+                    .expect("decl file in workspace")
+                    .text(&db);
+                let start: usize = range.start().into();
+                let end: usize = range.end().into();
+                text[start..end].to_string()
+            }
+            other => panic!("expected authored declared type hole, got {other:?}"),
+        };
+
+        let (inh_kind, inh_src, inh_holes, inh_caps) = extract_template(&db, &inherited.code);
+        let (exp_kind, exp_src, exp_holes, exp_caps) = extract_template(&db, &explicit.code);
+        assert_eq!(inh_kind, common::generation::FrozenCodeKind::Where);
+        assert_eq!(exp_kind, common::generation::FrozenCodeKind::Where);
+        assert_eq!(
+            inh_src.replace("\r\n", "\n"),
+            exp_src.replace("\r\n", "\n"),
+            "inherited and explicit quote templates must match"
+        );
+        assert_eq!(inh_caps, exp_caps);
+        assert_eq!(inh_holes.len(), 1);
+        assert_eq!(exp_holes.len(), 1);
+        assert!(hole_decl_text(&inh_holes[0]).contains("SubjectA"));
+        assert!(hole_decl_text(&exp_holes[0]).contains("SubjectB"));
+
+        // Edit/restore cache consistency: restore core default to `empty<Where>()`.
+        restore_core_file(&mut db, "src/derive.fe", original.clone());
+        let (module, _) = db.top_mod(file);
+        let inherited_impl = find_impl_trait(&db, module, |imp| {
+            imp.derive_provider(&db).is_some()
+                && imp
+                    .ty(&db)
+                    .adt_ref(&db)
+                    .and_then(|adt| adt.name(&db))
+                    .is_some_and(|n| n.data(&db) == "SubjectA")
+        });
+        let restored = resolve_derive_provider(&db, inherited_impl)
+            .expect("resolve restored provider")
+            .eval_hook(&db, "requires", CodeKind::Where)
+            .expect("evaluate restored core default");
+        assert!(
+            matches!(
+                restored.code,
+                common::generation::FrozenCode::Empty {
+                    kind: common::generation::FrozenCodeKind::Where
+                }
+            ),
+            "expected Empty after restore, got {:?}",
+            restored.code
+        );
+
+        // CRLF checkout round-trip: `mutate_core_file` matches LF patterns against CRLF text
+        // and preserves the exact prior bytes for restoration.
+        let crlf_original = original.replace("\r\n", "\n").replace('\n', "\r\n");
+        restore_core_file(&mut db, "src/derive.fe", crlf_original.clone());
+        let crlf_saved = mutate_core_file(
+            &mut db,
+            "src/derive.fe",
+            "    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {\n        empty<Where>()\n    }",
+            "    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {\n        quote { where ${subject}: core::marker::Copy }\n    }",
+        );
+        assert_eq!(crlf_saved, crlf_original);
+        let (module, _) = db.top_mod(file);
+        let inherited_impl = find_impl_trait(&db, module, |imp| {
+            imp.derive_provider(&db).is_some()
+                && imp
+                    .ty(&db)
+                    .adt_ref(&db)
+                    .and_then(|adt| adt.name(&db))
+                    .is_some_and(|n| n.data(&db) == "SubjectA")
+        });
+        let crlf_inherited = resolve_derive_provider(&db, inherited_impl)
+            .expect("resolve CRLF inherited provider")
+            .eval_hook(&db, "requires", CodeKind::Where)
+            .expect("evaluate CRLF core default");
+        let (crlf_kind, crlf_src, _, _) = extract_template(&db, &crlf_inherited.code);
+        assert_eq!(crlf_kind, common::generation::FrozenCodeKind::Where);
+        assert_eq!(
+            crlf_src.replace("\r\n", "\n"),
+            exp_src.replace("\r\n", "\n")
+        );
+        restore_core_file(&mut db, "src/derive.fe", original);
+    }
+
+    #[test]
+    fn shared_hook_call_handles_effect_row_expansion_and_default_capability_denial() {
+        use common::InputDb;
+        use common::dependencies::{DependencyAlias, DependencyArguments};
+        use common::file::AssetFile;
+        use common::stdlib::{HasBuiltinCore, HasBuiltinStd};
+
+        let mut db = crate::test_db::HirAnalysisTestDb::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        let core_url = db.builtin_core().base(&db).clone();
+        let pkg_url = url::Url::parse("file:///workspace/row_pkg/").unwrap();
+        db.workspace().touch(
+            &mut db,
+            pkg_url.join("fe.toml").unwrap(),
+            Some(
+                "[ingot]\nname = \"row_pkg\"\nversion = \"0.1.0\"\nassets = [\"msg.txt\"]\n".into(),
+            ),
+        );
+        let source = r#"use core::asset::{Asset, Assets, len, open}
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+pub struct RowGen {}
+impl Generate for RowGen {
+    uses E = (Assets)
+    fn generate() -> Code<Item> uses (Reflect, E) {
+        let a: Asset = open("msg.txt")
+        let n: usize = len(a)
+        quote { pub const OK: usize = ${n} }
+    }
+}
+pub mod generated with (RowGen)
+"#;
+        let file = db.workspace().touch(
+            &mut db,
+            pkg_url.join("src/lib.fe").unwrap(),
+            Some(source.into()),
+        );
+        let asset = AssetFile::builder(std::sync::Arc::from(b"hello".as_slice())).new(&db);
+        db.workspace()
+            .set_asset(&mut db, pkg_url.join("msg.txt").unwrap(), asset)
+            .expect("register asset");
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &pkg_url,
+            &core_url,
+            DependencyAlias::new("core"),
+            DependencyArguments::default(),
+        );
+        let (module, _) = db.top_mod(file);
+        let gen_mod = find_mod(&db, module, "generated");
+        let resolved = resolve_module_provider(&db, gen_mod).expect("resolve RowGen");
+        let (key, grants) = prepare_selected_hook_call(
+            &db,
+            resolved.provider_instance,
+            "generate",
+            resolved.request_scope,
+            crate::analysis::ty::trait_resolution::PredicateListId::empty_list(&db),
+            resolved.target_ingot,
+            "Generate::generate",
+        )
+        .expect("prepare RowGen::generate");
+        assert!(grants.caps.reflect && grants.caps.assets);
+        let providers = key.effect_providers(&db).providers(&db);
+        let indices: Vec<u32> = providers.iter().map(|p| p.provider_idx).collect();
+        assert_eq!(
+            indices,
+            vec![0, 1],
+            "expected exact effect row provider indices [0, 1], got {providers:?}"
+        );
+        let evaluated = resolved
+            .eval_generate(&db)
+            .expect("evaluate RowGen::generate");
+        match evaluated.code {
+            common::generation::FrozenCode::Template { holes, .. } => {
+                assert_eq!(holes.len(), 1);
+                assert!(
+                    matches!(
+                        &holes[0],
+                        common::generation::FrozenHoleValue::Scalar(
+                            common::generation::FrozenScalar::Int {
+                                negative: false,
+                                bytes,
+                                ..
+                            }
+                        ) if bytes.as_slice() == [5]
+                    ),
+                    "expected opened asset length 5 in generated hole, got {:?}",
+                    holes[0]
+                );
+            }
+            other => panic!("expected Template output, got {other:?}"),
+        }
+
+        // Denied capability on a default hook: a core default attempting `__asset_open`
+        // without an admitted `Assets` grant fails with a capability-denial diagnostic
+        // rather than acquiring new authority.
+        let mut denied_db = crate::test_db::HirAnalysisTestDb::default();
+        mutate_core_file(
+            &mut denied_db,
+            "src/asset.fe",
+            "    const fn __asset_open<const N: usize>(_ path: [u8; N]) -> Asset",
+            "    pub const fn __asset_open<const N: usize>(_ path: [u8; N]) -> Asset",
+        );
+        mutate_core_file(
+            &mut denied_db,
+            "src/derive.fe",
+            "    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {\n        empty<Where>()\n    }",
+            "    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {\n        let _ = ingot::asset::__asset_open(\"secret.txt\")\n        empty<Where>()\n    }",
+        );
+        let denied_file = denied_db.new_stand_alone(
+            "denied_default.fe".into(),
+            "use core::derive::Derive\n\
+             pub trait Target {}\n\
+             pub struct P {}\n\
+             pub struct S {}\n\
+             impl Derive<trait Target> for P {}\n\
+             impl Target for S with (P)\n",
+        );
+        let (denied_mod, _) = denied_db.top_mod(denied_file);
+        let denied_impl = find_impl_trait(&denied_db, denied_mod, |imp| {
+            imp.derive_provider(&denied_db).is_some()
+        });
+        let err = resolve_derive_provider(&denied_db, denied_impl)
+            .expect("resolve denied provider")
+            .eval_hook(&denied_db, "requires", CodeKind::Where)
+            .expect_err("default hook must not acquire Assets capability");
+        match err {
+            HookEvalError::Message(msg) => assert!(
+                msg.contains("capability denied"),
+                "expected capability-denial diagnostic, got {msg:?}"
+            ),
+            other => panic!("expected capability-denial message error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_hook_call_builds_evidence_from_selected_generic_provider_assumptions() {
+        let mut db = crate::test_db::HirAnalysisTestDb::default();
+        let source = r#"use core::derive::Derive
+use core::meta::{Code, Where}
+use core::reflect::Reflect
+pub trait Helper {}
+pub trait Target {}
+pub struct GenericP<T> {}
+pub struct Wrap<T> {}
+impl<T: Helper> Derive<trait Target> for GenericP<T> {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        quote { where ${subject}: core::marker::Copy }
+    }
+}
+impl<T: Helper> Target for Wrap<T> with (GenericP<T>)
+"#;
+        let file = db.new_stand_alone("generic_provider_evidence.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let target_impl = find_impl_trait(&db, module, |imp| imp.derive_provider(&db).is_some());
+        let resolved = resolve_derive_provider(&db, target_impl).expect("resolve generic provider");
+        let solve_cx =
+            crate::analysis::ty::trait_resolution::TraitSolveCx::new(&db, resolved.request_scope)
+                .with_assumptions(resolved.request_assumptions);
+        let mut pending = None;
+        let proof = crate::analysis::ty::evidence::prove_resolved_reporting(
+            &db,
+            solve_cx,
+            resolved.provider_instance.trait_inst(),
+            resolved.provider_instance,
+            &mut pending,
+        )
+        .expect("prove selected generic provider under request assumptions");
+        assert!(pending.is_none());
+        match proof.data(&db) {
+            crate::analysis::ty::evidence::Evidence::Impl { conds, .. } => {
+                assert_eq!(conds.len(), 1);
+                assert!(
+                    matches!(
+                        conds[0].data(&db),
+                        crate::analysis::ty::evidence::Evidence::Assumption(_)
+                    ),
+                    "expected assumption evidence for T: Helper, got {:?}",
+                    conds[0].data(&db)
+                );
+            }
+            other => panic!("expected Impl evidence, got {other:?}"),
+        }
+
+        prepare_selected_hook_call(
+            &db,
+            resolved.provider_instance,
+            "requires",
+            resolved.request_scope,
+            resolved.request_assumptions,
+            resolved.target_ingot,
+            "Derive::requires",
+        )
+        .expect("prepare generic provider with request assumptions");
+
+        let err = match prepare_selected_hook_call(
+            &db,
+            resolved.provider_instance,
+            "requires",
+            resolved.request_scope,
+            crate::analysis::ty::trait_resolution::PredicateListId::empty_list(&db),
+            resolved.target_ingot,
+            "Derive::requires",
+        ) {
+            Ok(_) => panic!("generic provider must fail without required request assumptions"),
+            Err(err) => err,
+        };
+        match err {
+            HookEvalError::Message(msg) => assert!(
+                msg.contains("implementation conditions could not be proved"),
+                "expected missing-condition diagnostic, got {msg:?}"
+            ),
+            other => panic!("expected blocked message error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_hook_call_preserves_cross_package_origin() {
+        use common::InputDb;
+        use common::dependencies::{DependencyAlias, DependencyArguments};
+        use common::stdlib::{HasBuiltinCore, HasBuiltinStd};
+
+        let mut db = crate::test_db::HirAnalysisTestDb::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        let core_url = db.builtin_core().base(&db).clone();
+        let provider_url = url::Url::parse("file:///workspace/provider_pkg/").unwrap();
+        let consumer_url = url::Url::parse("file:///workspace/consumer_pkg/").unwrap();
+        db.workspace().touch(
+            &mut db,
+            provider_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"provider_pkg\"\nversion = \"0.1.0\"\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            provider_url.join("src/lib.fe").unwrap(),
+            Some(
+                "use core::derive::Derive\n\
+                 pub trait CrossTarget {}\n\
+                 pub struct ExtProvider {}\n\
+                 impl Derive<trait CrossTarget> for ExtProvider {}\n"
+                    .into(),
+            ),
+        );
+        db.workspace().touch(
+            &mut db,
+            consumer_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"consumer_pkg\"\nversion = \"0.1.0\"\n".into()),
+        );
+        let consumer_lib = db.workspace().touch(
+            &mut db,
+            consumer_url.join("src/lib.fe").unwrap(),
+            Some(
+                "use provider_pkg::{CrossTarget, ExtProvider}\n\
+                 pub struct ConsumerSubject {}\n\
+                 impl CrossTarget for ConsumerSubject with (ExtProvider)\n"
+                    .into(),
+            ),
+        );
+        let graph = db.dependency_graph();
+        graph.add_dependency(
+            &mut db,
+            &provider_url,
+            &core_url,
+            DependencyAlias::new("core"),
+            DependencyArguments::default(),
+        );
+        graph.add_dependency(
+            &mut db,
+            &consumer_url,
+            &core_url,
+            DependencyAlias::new("core"),
+            DependencyArguments::default(),
+        );
+        graph.add_dependency(
+            &mut db,
+            &consumer_url,
+            &provider_url,
+            DependencyAlias::new("provider_pkg"),
+            DependencyArguments::default(),
+        );
+        let consumer_ingot = db
+            .workspace()
+            .containing_ingot(&db, consumer_url)
+            .expect("consumer ingot");
+        let (consumer_mod, _) = db.top_mod(consumer_lib);
+        let target_impl =
+            find_impl_trait(&db, consumer_mod, |imp| imp.derive_provider(&db).is_some());
+        let resolved =
+            resolve_derive_provider(&db, target_impl).expect("resolve cross-package provider");
+        let (key, grants) = prepare_selected_hook_call(
+            &db,
+            resolved.provider_instance,
+            "requires",
+            resolved.request_scope,
+            resolved.request_assumptions,
+            resolved.target_ingot,
+            "Derive::requires",
+        )
+        .expect("prepare cross-package core default");
+        assert_eq!(
+            key.owner(&db).scope().ingot(&db).kind(&db),
+            IngotKind::Core,
+            "default hook body must originate from core"
+        );
+        assert_eq!(resolved.target_ingot, consumer_ingot);
+        assert!(grants.caps.reflect && !grants.caps.assets);
+        let evaluated = resolved
+            .eval_hook(&db, "requires", CodeKind::Where)
+            .expect("evaluate cross-package default");
+        assert!(matches!(
+            evaluated.code,
+            common::generation::FrozenCode::Empty {
+                kind: common::generation::FrozenCodeKind::Where
+            }
+        ));
     }
 }
