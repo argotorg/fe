@@ -446,6 +446,18 @@ fn eval_meta_hook<'db>(
     use crate::analysis::ty::{AddressSpace, ProviderKind, ProviderSemantics};
     use crate::core::semantic::{ProviderBinding, ProviderSource};
 
+    if let Err(message) =
+        crate::analysis::ty::core_contract::validate_core_reflect_meta_contract(db, owner.scope())
+    {
+        return EvalReport {
+            outcome: EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::InvalidOperation {
+                origin: SemOrigin::Body(owner),
+                message,
+            })),
+            evidence: EvalEvidence::default(),
+        };
+    }
+
     let mut providers = Vec::new();
     let mut effects = Vec::new();
     if let BodyOwner::Func(func, mode) = owner
@@ -672,10 +684,16 @@ thread_local! {
 
 macro_rules! reflected_kinds {
     ($($name:ident),+) => {
-        #[repr(u16)]
+        #[derive(Clone, Copy)]
         enum ReflectedKind { $($name),+ }
         impl ReflectedKind {
+            #[cfg(test)]
             const NAMES: &'static [&'static str] = &[$(stringify!($name)),+];
+            const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$name => stringify!($name)),+
+                }
+            }
         }
     };
 }
@@ -1491,6 +1509,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         self.eval_root_with_effects(instance, args, Vec::new(), origin)
     }
 
+    fn ensure_core_contract(
+        &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        crate::analysis::ty::core_contract::validate_core_reflect_meta_contract(self.db, scope)
+            .map_err(|message| CtfeError::InvalidOperation { origin, message })
+    }
+
+    fn ensure_core_intrinsic_contract(
+        &self,
+        func: crate::hir_def::Func<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        crate::analysis::ty::core_contract::verify_authorized_core_intrinsic(self.db, func)
+            .map_err(|message| CtfeError::InvalidOperation { origin, message })
+    }
+
     fn eval_root_with_effects(
         &mut self,
         instance: SemanticInstance<'db>,
@@ -1498,6 +1534,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         effects: Vec<(u32, CtfeValue<'db>)>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, SemConstId<'db>> {
+        if self.config.profile.allows_reflection() || self.config.profile.allows_assets() {
+            self.ensure_core_contract(instance.key(self.db).owner(self.db).scope(), origin)?;
+        }
         for arg in &args {
             match arg {
                 CtfeValue::Value(value) => {
@@ -1720,28 +1759,37 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         });
         let saved_profile = self.config.profile;
         self.config.profile = requested_eval_profile_for_owner(self.db, key.owner(self.db));
-        let result = self
-            .eval_instance(
-                SemanticInstance::new(self.db, key),
-                Vec::new(),
-                Vec::new(),
-                origin,
-            )
-            .and_then(|value| match value {
-                CtfeValue::Value(value) => {
-                    Self::reject_asset_escape(&value, origin)?;
-                    let value = value.materialize(self.db);
-                    if sem_const_dependency(self.db, value).is_some() {
-                        Err(EvalStop::Failed(EvalFailure::Invariant {
-                            origin,
-                            message: "nested CTFE completed with a symbolic value".into(),
-                        }))
-                    } else {
-                        Ok(value)
+        let contract_check =
+            if self.config.profile.allows_reflection() || self.config.profile.allows_assets() {
+                self.ensure_core_contract(key.owner(self.db).scope(), origin)
+            } else {
+                Ok(())
+            };
+        let result = match contract_check {
+            Err(err) => Err(err.into()),
+            Ok(()) => self
+                .eval_instance(
+                    SemanticInstance::new(self.db, key),
+                    Vec::new(),
+                    Vec::new(),
+                    origin,
+                )
+                .and_then(|value| match value {
+                    CtfeValue::Value(value) => {
+                        Self::reject_asset_escape(&value, origin)?;
+                        let value = value.materialize(self.db);
+                        if sem_const_dependency(self.db, value).is_some() {
+                            Err(EvalStop::Failed(EvalFailure::Invariant {
+                                origin,
+                                message: "nested CTFE completed with a symbolic value".into(),
+                            }))
+                        } else {
+                            Ok(value)
+                        }
                     }
-                }
-                CtfeValue::Ref(_) => Err(CtfeError::InvalidBorrow { origin }.into()),
-            });
+                    CtfeValue::Ref(_) => Err(CtfeError::InvalidBorrow { origin }.into()),
+                }),
+        };
         if let Some((saved_steps, saved_limit)) = saved_budget {
             self.steps = saved_steps;
             self.config.step_limit = saved_limit;
@@ -2866,12 +2914,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 self.eval_numeric_extern_intrinsic(kind, result_ty, args, origin)
             }
             Some(CtfeExternIntrinsic::Reflect(kind)) => {
+                self.ensure_core_intrinsic_contract(func, origin)?;
                 return self.eval_reflect_intrinsic(kind, instance, result_ty, args, origin);
             }
             Some(CtfeExternIntrinsic::Asset(kind)) => {
-                return self.eval_asset_intrinsic(kind, result_ty, args, origin);
+                self.ensure_core_intrinsic_contract(func, origin)?;
+                return self.eval_asset_intrinsic(
+                    kind,
+                    instance.key(self.db).owner(self.db).scope(),
+                    result_ty,
+                    args,
+                    origin,
+                );
             }
             Some(CtfeExternIntrinsic::Meta(kind)) => {
+                self.ensure_core_intrinsic_contract(func, origin)?;
                 return self.eval_meta_extern_intrinsic(kind, instance, result_ty, args, origin);
             }
             None => Err(CtfeError::NotConstEvaluable { origin }),
@@ -4147,6 +4204,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             .into());
         }
+        self.ensure_core_contract(instance.key(self.db).owner(self.db).scope(), origin)?;
         match kind {
             ReflectIntrinsic::TypeEq => {
                 let [lhs, rhs] = args else {
@@ -4190,13 +4248,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let ty = self.reflect_shape_arg(instance, arg, origin)?;
-                self.validate_type_kind(result_ty, origin)?;
-                let tag = self.classify_type_kind(ty);
-                Ok(CtfeConstValue::enum_(
+                let kind_contract = self.resolve_type_kind_contract(
+                    instance.key(self.db).owner(self.db).scope(),
                     result_ty,
-                    VariantIndex(tag),
-                    Vec::new(),
-                ))
+                    origin,
+                )?;
+                let kind = self.classify_type_kind(ty);
+                let variant = self.contract_variant_index(&kind_contract, kind.name(), origin)?;
+                Ok(CtfeConstValue::enum_(result_ty, variant, Vec::new()))
             }
             ReflectIntrinsic::Describe => {
                 let [arg] = args else {
@@ -4484,12 +4543,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let attr = self.normal_attr_operand(attr_arg, origin)?;
-                let tag = Self::classify_attr_value(attr.has_value, attr.value.as_ref());
-                Ok(CtfeConstValue::enum_(
+                let attr_kind_contract = self.resolve_attr_value_kind_contract(
+                    instance.key(self.db).owner(self.db).scope(),
                     result_ty,
-                    VariantIndex(tag),
-                    Vec::new(),
-                ))
+                    origin,
+                )?;
+                let kind_name = Self::classify_attr_value(attr.has_value, attr.value.as_ref());
+                let variant =
+                    self.contract_variant_index(&attr_kind_contract, kind_name, origin)?;
+                Ok(CtfeConstValue::enum_(result_ty, variant, Vec::new()))
             }
             ReflectIntrinsic::AttrArgCount => {
                 let [attr_arg] = args else {
@@ -4852,11 +4914,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     fn eval_asset_intrinsic(
         &mut self,
         kind: AssetIntrinsic,
+        owner_scope: crate::hir_def::scope_graph::ScopeId<'db>,
         result_ty: TyId<'db>,
         args: &[CtfeConstValue<'db>],
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         use crate::core::meta::{CodeData, CodeKind, IdentHandle, ItemCode, MetaValue};
+
+        self.ensure_core_contract(owner_scope, origin)?;
 
         match kind {
             AssetIntrinsic::Open => {
@@ -5084,6 +5149,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             CodeData, CodeKind, FieldOwner, IdentHandle, ItemCode, MetaValue, ScopedBindingKind,
             code_kind_from_ty, merge_open_scopes, remove_open_scope,
         };
+        self.ensure_core_contract(instance.key(self.db).owner(self.db).scope(), origin)?;
 
         match kind {
             MetaExternIntrinsic::Ident | MetaExternIntrinsic::IdentOf => {
@@ -5146,7 +5212,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     })?
                     .to_string();
                 let call_site = self.resolve_user_call_site(origin);
-                let site = self.resolve_diag_site(site_arg, call_site.clone(), origin)?;
+                let site = self.resolve_diag_site(
+                    instance.key(self.db).owner(self.db).scope(),
+                    site_arg,
+                    call_site.clone(),
+                    origin,
+                )?;
                 Err(CtfeError::UserFail {
                     origin,
                     report: std::sync::Arc::new(crate::analysis::diagnostics::UserReport {
@@ -5571,7 +5642,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     [head, arg, last] => (head, Some(arg), last),
                     _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
                 };
-                let bind_mode = self.expect_bind_mode(mode_arg, origin)?;
+                let bind_mode = self.expect_bind_mode(
+                    instance.key(self.db).owner(self.db).scope(),
+                    mode_arg,
+                    origin,
+                )?;
                 let CheckedMetaOwner {
                     ty,
                     fields: _,
@@ -5612,7 +5687,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let variant = self.expect_variant_handle(var_arg, origin)?;
                 let caller_scope = self.reflection_caller_scope(instance);
                 self.require_all_variant_fields_visible(&variant, caller_scope, origin)?;
-                let bind_mode = self.expect_bind_mode(mode_arg, origin)?;
+                let bind_mode = self.expect_bind_mode(
+                    instance.key(self.db).owner(self.db).scope(),
+                    mode_arg,
+                    origin,
+                )?;
                 let id = self.next_scope_id;
                 self.next_scope_id = self.next_scope_id.saturating_add(1);
                 Ok(CtfeConstValue::meta(
@@ -5928,12 +6007,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn resolve_diag_site(
         &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
         site_arg: &CtfeConstValue<'db>,
         call_site: Option<crate::span::DynLazySpan<'db>>,
         origin: SemOrigin<'db>,
     ) -> Result<Option<crate::span::DynLazySpan<'db>>, CtfeError<'db>> {
-        use crate::analysis::ty::adt_def::AdtRef;
-
         let materialized = site_arg.materialize(self.db);
         let SemConstValue::Enum {
             ty,
@@ -5946,23 +6024,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 message: "expected `core::meta::DiagSite` value".into(),
             });
         };
+        let name = crate::analysis::ty::core_contract::decode_core_enum_variant_name(
+            self.db,
+            scope,
+            &crate::analysis::ty::core_contract::DIAG_SITE_ENUM_SPEC,
+            *ty,
+            *variant,
+            fields.len(),
+        )
+        .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
         let invalid = || CtfeError::InvalidOperation {
             origin,
             message: "invalid `core::meta::DiagSite` variant or payload".into(),
         };
-        let Some(AdtRef::Enum(site_enum)) = ty.adt_ref(self.db) else {
-            return Err(invalid());
-        };
-        if !site_enum.is_core_diag_site(self.db) {
-            return Err(invalid());
-        }
-        let name = site_enum
-            .variants(self.db)
-            .nth(usize::from(variant.0))
-            .and_then(|view| view.name(self.db))
-            .ok_or_else(invalid)?
-            .data(self.db)
-            .as_str();
         let payload = match fields.as_ref() {
             [] if name == "Call" => return Ok(call_site),
             [payload] => payload.value(self.db),
@@ -6034,18 +6108,55 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     fn classify_attr_value(
         has_value: bool,
         value: Option<&crate::hir_def::AttrArgValue<'db>>,
-    ) -> u16 {
+    ) -> &'static str {
         use crate::hir_def::{AttrArgValue, LitKind};
 
-        // The tags follow the `AttrValueKind` declaration order in reflect.fe.
         match value {
-            None if !has_value => 0,
-            Some(AttrArgValue::Ident(_)) => 1,
-            Some(AttrArgValue::Lit(LitKind::Int(_))) => 2,
-            Some(AttrArgValue::Lit(LitKind::Bool(_))) => 3,
-            Some(AttrArgValue::Lit(LitKind::String(_))) => 4,
-            Some(AttrArgValue::Expr(_)) | Some(AttrArgValue::Lit(LitKind::Byte(_))) | None => 5,
+            None if !has_value => "None",
+            Some(AttrArgValue::Ident(_)) => "Ident",
+            Some(AttrArgValue::Lit(LitKind::Int(_))) => "Int",
+            Some(AttrArgValue::Lit(LitKind::Bool(_))) => "Bool",
+            Some(AttrArgValue::Lit(LitKind::String(_))) => "Str",
+            Some(AttrArgValue::Expr(_)) | Some(AttrArgValue::Lit(LitKind::Byte(_))) | None => {
+                "Opaque"
+            }
         }
+    }
+
+    fn resolve_attr_value_kind_contract(
+        &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::analysis::ty::core_contract::ValidatedEnumContract<'db>, CtfeError<'db>>
+    {
+        let contract = crate::analysis::ty::core_contract::resolve_and_validate_enum(
+            self.db,
+            scope,
+            &crate::analysis::ty::core_contract::ATTR_VALUE_KIND_ENUM_SPEC,
+        )
+        .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+        if ty.as_enum(self.db) != Some(contract.enum_def) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "core library contract mismatch: expected canonical `core::reflect::AttrValueKind`".into(),
+            });
+        }
+        Ok(contract)
+    }
+
+    fn contract_variant_index(
+        &self,
+        contract: &crate::analysis::ty::core_contract::ValidatedEnumContract<'db>,
+        name: &'static str,
+        origin: SemOrigin<'db>,
+    ) -> Result<VariantIndex, CtfeError<'db>> {
+        contract
+            .variant_index(name)
+            .ok_or_else(|| CtfeError::InvalidOperation {
+                origin,
+                message: format!("core library contract mismatch: missing variant `{name}`"),
+            })
     }
 
     fn expect_variant_handle(
@@ -6647,15 +6758,39 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn expect_bind_mode(
         &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
         value: &CtfeConstValue<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<crate::core::meta::PatBindMode, CtfeError<'db>> {
-        match self.load_enum_variant(value, origin)? {
-            VariantIndex(0) => Ok(crate::core::meta::PatBindMode::Ref),
-            VariantIndex(1) => Ok(crate::core::meta::PatBindMode::Own),
-            _ => Err(CtfeError::InvalidOperation {
+        let materialized = value.materialize(self.db);
+        let SemConstValue::Enum {
+            ty,
+            variant,
+            fields,
+        } = materialized.value(self.db)
+        else {
+            return Err(CtfeError::InvalidOperation {
                 origin,
                 message: "expected `core::meta::BindMode` value".into(),
+            });
+        };
+        let name = crate::analysis::ty::core_contract::decode_core_enum_variant_name(
+            self.db,
+            scope,
+            &crate::analysis::ty::core_contract::BIND_MODE_ENUM_SPEC,
+            *ty,
+            *variant,
+            fields.len(),
+        )
+        .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+        match name {
+            "Ref" => Ok(crate::core::meta::PatBindMode::Ref),
+            "Own" => Ok(crate::core::meta::PatBindMode::Own),
+            other => Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!(
+                    "core library contract mismatch: unexpected `core::meta::BindMode` variant `{other}`"
+                ),
             }),
         }
     }
@@ -6737,6 +6872,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use crate::analysis::ty::adt_def::AdtRef;
 
         let caller_scope = self.reflection_caller_scope(instance);
+        let owner_scope = instance.key(self.db).owner(self.db).scope();
+        let expect_desc = |ty: TyId<'db>, spec, label: &str| {
+            let expected = crate::analysis::ty::core_contract::resolve_canonical_struct(
+                self.db,
+                owner_scope,
+                spec,
+            );
+            matches!(ty.adt_ref(self.db), Some(AdtRef::Struct(actual)) if Some(actual) == expected)
+                .then_some(())
+                .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: format!("core library contract mismatch: unexpected `{label}` layout"),
+                })
+        };
+        expect_desc(
+            result_ty,
+            crate::analysis::ty::core_contract::TYPE_DESC_SPEC,
+            "TypeDesc",
+        )?;
         let desc_field_tys = result_ty.field_types(self.db);
         let [
             name_ty,
@@ -6785,6 +6939,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .into());
         };
 
+        expect_desc(
+            field_desc_ty,
+            crate::analysis::ty::core_contract::FIELD_DESC_SPEC,
+            "FieldDesc",
+        )?;
+        expect_desc(
+            variant_desc_ty,
+            crate::analysis::ty::core_contract::VARIANT_DESC_SPEC,
+            "VariantDesc",
+        )?;
         let field_types = field_desc_ty.field_types(self.db);
         let variant_types = variant_desc_ty.field_types(self.db);
         if field_types.first() != Some(name_ty)
@@ -6797,7 +6961,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             .into());
         }
-        self.validate_type_kind(*kind_ty, origin)?;
+        let kind_contract = self.resolve_type_kind_contract(
+            instance.key(self.db).owner(self.db).scope(),
+            *kind_ty,
+            origin,
+        )?;
         let type_name = if let Some(name) = ty.adt_ref(self.db).and_then(|adt| adt.name(self.db)) {
             name.data(self.db).to_string()
         } else {
@@ -6817,7 +6985,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             out
         };
-        let kind_tag = self.classify_type_kind(ty);
+        let kind_variant = self.contract_variant_index(
+            &kind_contract,
+            self.classify_type_kind(ty).name(),
+            origin,
+        )?;
         let size = self.reflect_type_size_bytes(ty, origin)?;
 
         let unwrapped = self.reflection_owner(ty);
@@ -6849,14 +7021,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .is_some_and(|f| f.vis(self.db) == crate::hir_def::Visibility::Public)
                 });
                 let field_size = self.reflect_type_size_bytes(field_ty, origin)?;
-                let field_kind = self.classify_type_kind(field_ty);
+                let field_kind = self.contract_variant_index(
+                    &kind_contract,
+                    self.classify_type_kind(field_ty).name(),
+                    origin,
+                )?;
                 field_elems.push(CtfeConstValue::struct_(
                     field_desc_ty,
                     vec![
                         self.fixed_string_const(*name_ty, &field_name, origin)?,
                         CtfeConstValue::int(self.db, *usize_ty, BigInt::from(visible_idx)),
                         CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_size)),
-                        CtfeConstValue::enum_(*kind_ty, VariantIndex(field_kind), Vec::new()),
+                        CtfeConstValue::enum_(*kind_ty, field_kind, Vec::new()),
                         CtfeConstValue::bool(is_public),
                     ],
                 ));
@@ -6865,17 +7041,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         } else {
             0
         };
+        let unit_kind =
+            self.contract_variant_index(&kind_contract, ReflectedKind::Unit.name(), origin)?;
         let empty_field_desc = CtfeConstValue::struct_(
             field_desc_ty,
             vec![
                 self.fixed_string_const(*name_ty, "", origin)?,
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
-                CtfeConstValue::enum_(
-                    *kind_ty,
-                    VariantIndex(ReflectedKind::Unit as u16),
-                    Vec::new(),
-                ),
+                CtfeConstValue::enum_(*kind_ty, unit_kind, Vec::new()),
                 CtfeConstValue::bool(false),
             ],
         );
@@ -6930,7 +7104,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             result_ty,
             vec![
                 self.fixed_string_const(*name_ty, &type_name, origin)?,
-                CtfeConstValue::enum_(*kind_ty, VariantIndex(kind_tag), Vec::new()),
+                CtfeConstValue::enum_(*kind_ty, kind_variant, Vec::new()),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::from(size)),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_count)),
                 CtfeConstValue::array(*fields_arr_ty, field_elems),
@@ -6940,60 +7114,65 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ))
     }
 
-    fn validate_type_kind(
+    fn resolve_type_kind_contract(
         &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
         ty: TyId<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<(), CtfeError<'db>> {
-        if let Some(def) = ty.as_enum(self.db)
-            && def
-                .variants(self.db)
-                .map(|v| v.name(self.db).map(|n| n.data(self.db).as_str()))
-                .eq(ReflectedKind::NAMES.iter().copied().map(Some))
-        {
-            return Ok(());
+    ) -> Result<crate::analysis::ty::core_contract::ValidatedEnumContract<'db>, CtfeError<'db>>
+    {
+        let contract = crate::analysis::ty::core_contract::resolve_and_validate_enum(
+            self.db,
+            scope,
+            &crate::analysis::ty::core_contract::TYPE_KIND_ENUM_SPEC,
+        )
+        .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+        if ty.as_enum(self.db) != Some(contract.enum_def) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message:
+                    "core library contract mismatch: expected canonical `core::reflect::TypeKind`"
+                        .into(),
+            });
         }
-        Err(CtfeError::InvalidOperation {
-            origin,
-            message: "unexpected core::reflect::TypeKind variants".into(),
-        })
+        Ok(contract)
     }
 
-    fn classify_type_kind(&self, ty: TyId<'db>) -> u16 {
+    fn classify_type_kind(&self, ty: TyId<'db>) -> ReflectedKind {
         let ty = self.reflection_owner(ty);
         if ty.kind(self.db) != &crate::analysis::ty::ty_def::Kind::Star {
-            return ReflectedKind::Other as u16;
+            return ReflectedKind::Other;
         }
         if ty == TyId::unit(self.db) {
-            ReflectedKind::Unit as u16
+            ReflectedKind::Unit
         } else if ty.is_bool(self.db) {
-            ReflectedKind::Bool as u16
+            ReflectedKind::Bool
         } else if int_ty_shape(self.db, ty).is_some() {
-            ReflectedKind::Int as u16
+            ReflectedKind::Int
         } else if ty.is_string(self.db) {
-            ReflectedKind::String as u16
+            ReflectedKind::String
         } else if ty.is_tuple(self.db) {
-            ReflectedKind::Tuple as u16
+            ReflectedKind::Tuple
         } else if ty.is_array(self.db) {
-            ReflectedKind::Array as u16
+            ReflectedKind::Array
         } else if ty.is_struct(self.db) {
-            ReflectedKind::Struct as u16
+            ReflectedKind::Struct
         } else if ty.as_enum(self.db).is_some() {
-            ReflectedKind::Enum as u16
+            ReflectedKind::Enum
         } else if matches!(
             ty.base_ty(self.db).data(self.db),
             TyData::TyBase(TyBase::Contract(_))
         ) {
-            ReflectedKind::Contract as u16
+            ReflectedKind::Contract
         } else if matches!(
             ty.base_ty(self.db).data(self.db),
             TyData::TyBase(TyBase::Func(_) | TyBase::Closure(_))
         ) {
-            ReflectedKind::Func as u16
+            ReflectedKind::Func
         } else if matches!(ty.data(self.db), TyData::Never) {
-            ReflectedKind::Never as u16
+            ReflectedKind::Never
         } else {
-            ReflectedKind::Other as u16
+            ReflectedKind::Other
         }
     }
 
@@ -8236,8 +8415,10 @@ mod tests {
 
     #[test]
     fn asset_eq_bytes_charges_mismatched_needle() {
-        let db = HirAnalysisTestDb::default();
+        let mut db = HirAnalysisTestDb::default();
         let file = common::file::AssetFile::builder(std::sync::Arc::from([])).new(&db);
+        let dummy = db.new_stand_alone("eq_bytes.fe".into(), "const C: u8 = 0\n");
+        let (dummy_mod, _) = db.top_mod(dummy);
         let mut machine = CtfeMachine::new(&db, CtfeConfig::default());
         let zero = CtfeConstValue::int(&db, TyId::usize(&db), 0.into());
         let byte = CtfeConstValue::int(&db, TyId::u8(&db), 1.into());
@@ -8250,6 +8431,7 @@ mod tests {
         ];
         let result = machine.eval_asset_intrinsic(
             AssetIntrinsic::EqBytes,
+            dummy_mod.scope(),
             TyId::bool(&db),
             &args,
             SemOrigin::Synthetic,
@@ -8640,13 +8822,17 @@ mod tests {
     #[test]
     fn reflect_core_descriptor_contract() {
         let mut source = String::from(
-            r#"use core::reflect::{Reflect, TypeKind, FieldDesc, VariantDesc, describe, MAX_FIELDS, MAX_VARIANTS, MAX_NAME_LEN}
+            r#"use core::reflect::{Reflect, TypeKind, AttrValueKind, FieldDesc, VariantDesc, describe, MAX_FIELDS, MAX_VARIANTS, MAX_NAME_LEN}
+use core::meta::{BindMode, DiagSite}
 struct Example { pub value: u8 }
 const CHECK: bool uses (Reflect) = {
     let d = describe(Example)
     let fields: [FieldDesc; MAX_FIELDS] = d.fields
     let variants: [VariantDesc; MAX_VARIANTS] = d.variants
     let name: String<MAX_NAME_LEN> = d.name
+    let _ref_mode: BindMode = BindMode::Ref
+    let _own_mode: BindMode = BindMode::Own
+    let _site: DiagSite = DiagSite::Call
     core::assert(d.kind == TypeKind::Struct)
     core::assert(fields[0].kind == TypeKind::Int)
 "#,
@@ -8656,11 +8842,1086 @@ const CHECK: bool uses (Reflect) = {
                 "    core::assert(TypeKind::{name}.tag() == {index})\n"
             ));
         }
+        let attr_names = ["None", "Ident", "Int", "Bool", "Str", "Opaque"];
+        for (index, name) in attr_names.iter().enumerate() {
+            source.push_str(&format!(
+                "    core::assert(AttrValueKind::{name}.tag() == {index})\n"
+            ));
+        }
         source.push_str("    true\n}\n");
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone("descriptor_contract.fe".into(), &source);
         let (module, _) = db.top_mod(file);
         db.assert_no_diags(module);
+        assert_eq!(
+            crate::analysis::ty::core_contract::validate_core_reflect_meta_contract(
+                &db,
+                module.scope()
+            ),
+            Ok(())
+        );
+        let type_kind_spec_names: Vec<_> = crate::analysis::ty::core_contract::TYPE_KIND_ENUM_SPEC
+            .variants
+            .iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(type_kind_spec_names.as_slice(), ReflectedKind::NAMES);
+    }
+
+    #[test]
+    fn reflect_core_contract_mutated_core_cases() {
+        use crate::analysis::ty::core_contract::{
+            ATTR_VALUE_KIND_ENUM_SPEC, BIND_MODE_ENUM_SPEC, TYPE_KIND_ENUM_SPEC,
+            resolve_and_validate_enum, validate_core_reflect_meta_contract,
+        };
+        use common::stdlib::HasBuiltinCore;
+        use salsa::Setter;
+
+        fn mutate_core(db: &mut HirAnalysisTestDb, suffix: &str, from: &str, to: &str) {
+            let (_, file) = db
+                .builtin_core()
+                .files(db)
+                .iter()
+                .find(|(url, _)| url.path().ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing core file {suffix}"));
+            let text = file.text(db).to_string();
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let needle = from.replace("\r\n", "\n").replace('\n', newline);
+            let replacement = to.replace("\r\n", "\n").replace('\n', newline);
+            assert!(
+                text.contains(&needle),
+                "pattern not found in {suffix}: {from:?}"
+            );
+            let replaced = text.replacen(&needle, &replacement, 1);
+            file.set_text(db).to(replaced);
+        }
+
+        fn first_const<'a>(
+            db: &'a HirAnalysisTestDb,
+            file: common::file::File,
+        ) -> (crate::hir_def::TopLevelMod<'a>, crate::hir_def::Const<'a>) {
+            let (module, _) = db.top_mod(file);
+            let const_ = module
+                .children_non_nested(db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Const(c) => Some(c),
+                    _ => None,
+                })
+                .expect("expected const item");
+            (module, const_)
+        }
+
+        // 1. Reordering BindMode, AttrValueKind, and TypeKind preserves named behavior.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            mutate_core(
+                &mut db,
+                "src/meta.fe",
+                "pub enum BindMode {\n    Ref,\n    Own,\n}",
+                "pub enum BindMode {\n    Own,\n    Ref,\n}",
+            );
+            mutate_core(
+                &mut db,
+                "src/reflect.fe",
+                "pub enum AttrValueKind {\n    None,\n    Ident,\n    Int,\n    Bool,\n    Str,\n    Opaque,\n}",
+                "pub enum AttrValueKind {\n    Opaque,\n    Ident,\n    Int,\n    Bool,\n    Str,\n    None,\n}",
+            );
+            mutate_core(
+                &mut db,
+                "src/reflect.fe",
+                "pub enum TypeKind {\n    Unit,\n    Bool,\n    Int,\n    String,\n    Tuple,\n    Array,\n    Struct,",
+                "pub enum TypeKind {\n    Struct,\n    Bool,\n    Int,\n    String,\n    Tuple,\n    Array,\n    Unit,",
+            );
+            let file = db.new_stand_alone(
+                "contract_mut.fe".into(),
+                "use core::reflect::{Reflect, TypeKind, kind_of}\n\
+                 struct Example { pub x: u8 }\n\
+                 const CHECK: bool uses (Reflect) = kind_of(Example) == TypeKind::Struct\n",
+            );
+            let (module, check_const) = first_const(&db, file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module.scope()),
+                Ok(())
+            );
+            let bind_contract =
+                resolve_and_validate_enum(&db, module.scope(), &BIND_MODE_ENUM_SPEC).unwrap();
+            assert_eq!(bind_contract.variant_index("Own"), Some(VariantIndex(0)));
+            assert_eq!(bind_contract.variant_index("Ref"), Some(VariantIndex(1)));
+            let machine = CtfeMachine::new(&db, CtfeConfig::default());
+            let own_val = CtfeConstValue::enum_(
+                bind_contract.ty,
+                bind_contract.variant_index("Own").unwrap(),
+                Vec::new(),
+            );
+            let ref_val = CtfeConstValue::enum_(
+                bind_contract.ty,
+                bind_contract.variant_index("Ref").unwrap(),
+                Vec::new(),
+            );
+            assert_eq!(
+                machine
+                    .expect_bind_mode(module.scope(), &own_val, SemOrigin::Synthetic)
+                    .unwrap(),
+                crate::core::meta::PatBindMode::Own
+            );
+            assert_eq!(
+                machine
+                    .expect_bind_mode(module.scope(), &ref_val, SemOrigin::Synthetic)
+                    .unwrap(),
+                crate::core::meta::PatBindMode::Ref
+            );
+            let attr_contract =
+                resolve_and_validate_enum(&db, module.scope(), &ATTR_VALUE_KIND_ENUM_SPEC).unwrap();
+            assert_eq!(attr_contract.variant_index("Opaque"), Some(VariantIndex(0)));
+            assert_eq!(attr_contract.variant_index("None"), Some(VariantIndex(5)));
+            let type_contract =
+                resolve_and_validate_enum(&db, module.scope(), &TYPE_KIND_ENUM_SPEC).unwrap();
+            assert_eq!(type_contract.variant_index("Struct"), Some(VariantIndex(0)));
+            assert_eq!(type_contract.variant_index("Unit"), Some(VariantIndex(6)));
+            let outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(check_const),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    EvalOutcome::Ready(val)
+                        if matches!(
+                            val.value(&db),
+                            SemConstValue::Scalar {
+                                value: SemConstScalar::Bool(true),
+                                ..
+                            }
+                        )
+                ),
+                "{outcome:?}"
+            );
+        }
+
+        // 2. Adding a variant yields a deterministic library-mismatch diagnostic before evaluation.
+        for (file, from, to, needle) in [
+            (
+                "src/meta.fe",
+                "pub enum BindMode {\n    Ref,\n    Own,\n}",
+                "pub enum BindMode {\n    Ref,\n    Own,\n    Extra,\n}",
+                "core::meta::BindMode` has unexpected variant `Extra`",
+            ),
+            (
+                "src/reflect.fe",
+                "pub enum AttrValueKind {\n    None,\n    Ident,\n    Int,\n    Bool,\n    Str,\n    Opaque,\n}",
+                "pub enum AttrValueKind {\n    None,\n    Ident,\n    Int,\n    Bool,\n    Str,\n    Opaque,\n    Extra,\n}",
+                "core::reflect::AttrValueKind` has unexpected variant `Extra`",
+            ),
+            (
+                "src/reflect.fe",
+                "    Other,\n}",
+                "    Other,\n    Extra,\n}",
+                "core::reflect::TypeKind` has unexpected variant `Extra`",
+            ),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            mutate_core(&mut db, file, from, to);
+            let file = db.new_stand_alone(
+                "contract_mut.fe".into(),
+                "use core::reflect::Reflect\nconst CHECK: usize uses (Reflect) = 1\n",
+            );
+            let (module, check_const) = first_const(&db, file);
+            let err = validate_core_reflect_meta_contract(&db, module.scope()).unwrap_err();
+            assert!(err.starts_with("core library contract mismatch:"), "{err}");
+            assert!(err.contains(needle), "{err}");
+            let outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(check_const),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::InvalidOperation {
+                        ref message,
+                        ..
+                    })) if message.contains(needle)
+                ),
+                "{outcome:?}"
+            );
+        }
+
+        // 3. Changing a variant payload yields a deterministic mismatch diagnostic before evaluation.
+        for (from, to, needle) in [
+            (
+                "pub enum BindMode {\n    Ref,\n    Own,\n}",
+                "pub enum BindMode {\n    Ref(u8),\n    Own,\n}",
+                "core::meta::BindMode::Ref` payload mismatch: expected unit variant",
+            ),
+            (
+                "    Type(Type),",
+                "    Type(u8),",
+                "core::meta::DiagSite::Type` payload mismatch: expected `Type`",
+            ),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            mutate_core(&mut db, "src/meta.fe", from, to);
+            let file = db.new_stand_alone(
+                "contract_mut.fe".into(),
+                "use core::reflect::Reflect\nconst CHECK: usize uses (Reflect) = 1\n",
+            );
+            let (module, check_const) = first_const(&db, file);
+            let err = validate_core_reflect_meta_contract(&db, module.scope()).unwrap_err();
+            assert!(err.starts_with("core library contract mismatch:"), "{err}");
+            assert!(err.contains(needle), "{err}");
+            let outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(check_const),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::InvalidOperation {
+                        ref message,
+                        ..
+                    })) if message.contains(needle)
+                ),
+                "{outcome:?}"
+            );
+        }
+
+        // 4. Shadowing `mod core` does not affect canonical resolution, and shadowed enum values are rejected.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone(
+                "shadow_core.fe".into(),
+                "mod core {\n\
+                     pub mod meta {\n\
+                         pub enum BindMode { Own, Ref }\n\
+                     }\n\
+                     pub mod reflect {\n\
+                         pub enum TypeKind { Other }\n\
+                     }\n\
+                 }\n\
+                 const C: u8 = 0\n",
+            );
+            let (module, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module.scope()),
+                Ok(())
+            );
+            let shadow_core = module
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Mod(m) => Some(m),
+                    _ => None,
+                })
+                .expect("expected shadowed core module");
+            let shadow_meta = shadow_core
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Mod(m)
+                        if m.name(&db).to_opt().is_some_and(|n| n.data(&db) == "meta") =>
+                    {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .expect("expected shadowed meta module");
+            let shadow_bind_enum = shadow_meta
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Enum(e) => Some(e),
+                    _ => None,
+                })
+                .expect("expected shadowed BindMode");
+            let shadow_bind_ty = TyId::adt(
+                &db,
+                crate::analysis::ty::adt_def::AdtRef::Enum(shadow_bind_enum).as_adt(&db),
+            );
+            let shadow_val = CtfeConstValue::enum_(shadow_bind_ty, VariantIndex(0), Vec::new());
+            let machine = CtfeMachine::new(&db, CtfeConfig::default());
+            let err = machine
+                .expect_bind_mode(module.scope(), &shadow_val, SemOrigin::Synthetic)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CtfeError::InvalidOperation { ref message, .. }
+                        if message.contains("expected canonical `core::meta::BindMode`")
+                ),
+                "{err:?}"
+            );
+        }
+
+        // CRLF checkout regression: LF multi-line pattern must match CRLF core text.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("crlf_bind_mode.fe".into(), "const C: u8 = 0\n");
+            let (_, meta_file) = db
+                .builtin_core()
+                .files(&db)
+                .iter()
+                .find(|(url, _)| url.path().ends_with("src/meta.fe"))
+                .expect("missing core file src/meta.fe");
+            let original = meta_file.text(&db).to_string();
+            let crlf = original.replace("\r\n", "\n").replace('\n', "\r\n");
+            meta_file.set_text(&mut db).to(crlf);
+            mutate_core(
+                &mut db,
+                "src/meta.fe",
+                "pub enum BindMode {\n    Ref,\n    Own,\n}",
+                "pub enum BindMode {\n    Ref,\n    Own,\n    Extra,\n}",
+            );
+            let (module, _) = db.top_mod(file);
+            assert!(
+                validate_core_reflect_meta_contract(&db, module.scope())
+                    .unwrap_err()
+                    .contains("BindMode")
+            );
+            meta_file.set_text(&mut db).to(original.clone());
+            assert_eq!(meta_file.text(&db), &original);
+            let (module_restored, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module_restored.scope()),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn reflect_core_contract_enforces_intrinsics_hooks_markers_descriptors_and_assets() {
+        use crate::analysis::ty::core_contract::{
+            CODE_CATEGORY_SPECS, DIAG_SITE_ENUM_SPEC, code_kind_for_marker_name,
+            resolve_and_validate_enum, validate_core_reflect_meta_contract,
+        };
+        use common::stdlib::HasBuiltinCore;
+        use salsa::Setter;
+
+        fn mutate_core(db: &mut HirAnalysisTestDb, suffix: &str, from: &str, to: &str) -> String {
+            let (_, file) = db
+                .builtin_core()
+                .files(db)
+                .iter()
+                .find(|(url, _)| url.path().ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing core file {suffix}"));
+            let original = file.text(db).to_string();
+            let newline = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let needle = from.replace("\r\n", "\n").replace('\n', newline);
+            let replacement = to.replace("\r\n", "\n").replace('\n', newline);
+            assert!(
+                original.contains(&needle),
+                "pattern not found in {suffix}: {from:?}"
+            );
+            let replaced = original.replacen(&needle, &replacement, 1);
+            file.set_text(db).to(replaced);
+            original
+        }
+
+        fn restore_core(db: &mut HirAnalysisTestDb, suffix: &str, original: String) {
+            let (_, file) = db
+                .builtin_core()
+                .files(db)
+                .iter()
+                .find(|(url, _)| url.path().ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing core file {suffix}"));
+            file.set_text(db).to(original);
+        }
+
+        fn check_mismatch(suffix: &str, from: &str, to: &str, needle: &str) {
+            let mut db = HirAnalysisTestDb::default();
+            mutate_core(&mut db, suffix, from, to);
+            let file = db.new_stand_alone("contract_sig.fe".into(), "const C: u8 = 0\n");
+            let (module, _) = db.top_mod(file);
+            let err = validate_core_reflect_meta_contract(&db, module.scope())
+                .expect_err(&format!("expected mismatch for {needle}"));
+            assert!(err.starts_with("core library contract mismatch:"), "{err}");
+            assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        }
+
+        // F1: intrinsic signatures (return type, param type, constness, generic kind).
+        check_mismatch(
+            "src/reflect.fe",
+            "const fn __reflect_size_of(_ t: Type) -> usize",
+            "const fn __reflect_size_of(_ t: Type) -> bool",
+            "__reflect_size_of` return type",
+        );
+        check_mismatch(
+            "src/reflect.fe",
+            "const fn __reflect_size_of(_ t: Type) -> usize",
+            "const fn __reflect_size_of(_ t: u8) -> usize",
+            "__reflect_size_of` parameter 0",
+        );
+        check_mismatch(
+            "src/reflect.fe",
+            "const fn __reflect_size_of(_ t: Type) -> usize",
+            "fn __reflect_size_of(_ t: Type) -> usize",
+            "__reflect_size_of` must be `const fn`",
+        );
+        check_mismatch(
+            "src/meta.fe",
+            "const fn __meta_ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident",
+            "const fn __meta_ident_of<N>(_ bytes: [u8; 1]) -> Ident",
+            "__meta_ident_of` generic parameter 0 must be `const usize`",
+        );
+
+        // F2: hook signatures, associated effect `E`, and capability trait shape.
+        check_mismatch(
+            "src/derive.fe",
+            "fn requires(_ subject: Type) -> Code<Where> uses (Reflect)",
+            "fn requires(_ subject: Type) -> Code<Item> uses (Reflect)",
+            "Derive::requires` return type",
+        );
+        check_mismatch(
+            "src/derive.fe",
+            "fn derive(_ subject: Type) -> Code<Item> uses (Reflect)",
+            "fn derive(_ subject: u8) -> Code<Item> uses (Reflect)",
+            "Derive::derive` parameter 0",
+        );
+        check_mismatch(
+            "src/meta.fe",
+            "fn generate() -> Code<Item> uses (Reflect, E)",
+            "fn generate() -> Code<Item> uses (Reflect)",
+            "Generate::generate` effect count mismatch",
+        );
+        check_mismatch(
+            "src/asset.fe",
+            "fn open<const N: usize>(self, _ path: [u8; N]) -> Asset",
+            "fn open<const N: usize>(self, _ path: [u8; N]) -> usize",
+            "Assets::open` must return `core::asset::Asset`",
+        );
+
+        // F4: marker alias and generic marker rejection, plus round-trip identity.
+        check_mismatch(
+            "src/meta.fe",
+            "pub struct Expr {}",
+            "pub type Expr = Item",
+            "code category marker `core::meta::Expr` must be a nominal struct declaration",
+        );
+        check_mismatch(
+            "src/meta.fe",
+            "pub struct Expr {}",
+            "pub struct Expr<T> {}",
+            "code category marker `core::meta::Expr` must not declare generic parameters",
+        );
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("marker_rt.fe".into(), "const C: u8 = 0\n");
+            let (module, _) = db.top_mod(file);
+            for spec in CODE_CATEGORY_SPECS {
+                assert_eq!(spec.kind.core_marker_name(), spec.item.item_name);
+                assert_eq!(
+                    code_kind_for_marker_name(spec.kind.core_marker_name()),
+                    Some(spec.kind)
+                );
+                let code_ty =
+                    crate::core::meta::code_ty_for_kind(&db, module.scope(), spec.kind).unwrap();
+                assert_eq!(
+                    crate::core::meta::code_kind_from_ty(&db, code_ty),
+                    Some(spec.kind)
+                );
+            }
+        }
+
+        // F5: descriptor field reordering and capacity constant mismatch.
+        check_mismatch(
+            "src/reflect.fe",
+            "    pub index: usize,\n    pub size: usize,",
+            "    pub size: usize,\n    pub index: usize,",
+            "FieldDesc` field 1 name mismatch",
+        );
+        check_mismatch(
+            "src/reflect.fe",
+            "    pub size: usize,\n    pub field_count: usize,",
+            "    pub field_count: usize,\n    pub size: usize,",
+            "TypeDesc` field 2 name mismatch",
+        );
+        check_mismatch(
+            "src/reflect.fe",
+            "    pub index: usize,\n    /// Number of payload fields visible to the caller describing the enum.\n    pub field_count: usize,",
+            "    pub field_count: usize,\n    /// Number of payload fields visible to the caller describing the enum.\n    pub index: usize,",
+            "VariantDesc` field 1 name mismatch",
+        );
+        check_mismatch(
+            "src/reflect.fe",
+            "pub const MAX_FIELDS: usize = 16",
+            "pub const MAX_FIELDS: usize = 8",
+            "TypeDesc.fields` type mismatch",
+        );
+
+        // F3: asset-only root and nested asset const ref both enforce contract before execution.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            mutate_core(
+                &mut db,
+                "src/asset.fe",
+                "const fn __asset_len(_ asset: Asset) -> usize",
+                "const fn __asset_len(_ asset: Asset) -> bool",
+            );
+            let file = db.new_stand_alone(
+                "asset_contract.fe".into(),
+                "use core::asset::Assets\n\
+                 const ASSET_ONLY: usize uses (Assets) = 1\n\
+                 const OUTER_PURE: usize = ASSET_ONLY\n",
+            );
+            let (module, _) = db.top_mod(file);
+            let consts: Vec<_> = module
+                .children_non_nested(&db)
+                .filter_map(|item| match item {
+                    crate::hir_def::ItemKind::Const(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            let [asset_only, outer_pure] = consts.as_slice() else {
+                panic!("expected two const items");
+            };
+            let asset_outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(*asset_only),
+                GenericSubst::none(&db),
+                EvalProfile::Assets,
+            );
+            assert!(
+                matches!(
+                    asset_outcome,
+                    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::InvalidOperation {
+                        ref message,
+                        ..
+                    })) if message.contains("__asset_len` return type")
+                ),
+                "{asset_outcome:?}"
+            );
+            let nested_outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(*outer_pure),
+                GenericSubst::none(&db),
+                EvalProfile::PureType,
+            );
+            let EvalOutcome::Failed(EvalFailure::Ctfe(mut nested_err)) = nested_outcome else {
+                panic!("expected mismatch for nested asset const ref, got {nested_outcome:?}");
+            };
+            while let CtfeError::CalleeError { source, .. } = nested_err {
+                nested_err = *source;
+            }
+            assert!(
+                matches!(
+                    nested_err,
+                    CtfeError::InvalidOperation { ref message, .. }
+                        if message.contains("__asset_len` return type")
+                ),
+                "{nested_err:?}"
+            );
+        }
+
+        // End-to-end reordered AttrValueKind and DiagSite.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            mutate_core(
+                &mut db,
+                "src/reflect.fe",
+                "pub enum AttrValueKind {\n    None,\n    Ident,\n    Int,\n    Bool,\n    Str,\n    Opaque,\n}",
+                "pub enum AttrValueKind {\n    Opaque,\n    Str,\n    Bool,\n    Int,\n    Ident,\n    None,\n}",
+            );
+            mutate_core(
+                &mut db,
+                "src/meta.fe",
+                "pub enum DiagSite {\n    Call,\n    Type(Type),\n    Field(Field),\n    Variant(Variant),\n    Attr(Attr),\n}",
+                "pub enum DiagSite {\n    Attr(Attr),\n    Variant(Variant),\n    Field(Field),\n    Type(Type),\n    Call,\n}",
+            );
+            let file = db.new_stand_alone(
+                "reordered_e2e.fe".into(),
+                "use core::reflect::{Reflect, AttrValueKind, attr_value_kind, type_attr}\n\
+                 #[tag = 7]\n\
+                 struct Tagged {}\n\
+                 const CHECK: bool uses (Reflect) = attr_value_kind(type_attr(Tagged, 0)) == AttrValueKind::Int\n",
+            );
+            let (module, _) = db.top_mod(file);
+            let check_const = module
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Const(c) => Some(c),
+                    _ => None,
+                })
+                .expect("expected CHECK");
+            let outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(check_const),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    EvalOutcome::Ready(val)
+                        if matches!(
+                            val.value(&db),
+                            SemConstValue::Scalar {
+                                value: SemConstScalar::Bool(true),
+                                ..
+                            }
+                        )
+                ),
+                "{outcome:?}"
+            );
+            let diag_contract =
+                resolve_and_validate_enum(&db, module.scope(), &DIAG_SITE_ENUM_SPEC).unwrap();
+            assert_eq!(diag_contract.variant_index("Call"), Some(VariantIndex(4)));
+            assert_eq!(diag_contract.variant_index("Type"), Some(VariantIndex(3)));
+            let machine = CtfeMachine::new(&db, CtfeConfig::default());
+            let call_val = CtfeConstValue::enum_(
+                diag_contract.ty,
+                diag_contract.variant_index("Call").unwrap(),
+                Vec::new(),
+            );
+            let sentinel_span = crate::span::DynLazySpan::from(check_const.span());
+            assert_eq!(
+                machine
+                    .resolve_diag_site(
+                        module.scope(),
+                        &call_val,
+                        Some(sentinel_span.clone()),
+                        SemOrigin::Synthetic,
+                    )
+                    .unwrap(),
+                Some(sentinel_span)
+            );
+            let tagged_struct = module
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Struct(s) => Some(s),
+                    _ => None,
+                })
+                .expect("expected Tagged");
+            let tagged_ty = TyId::adt(
+                &db,
+                crate::analysis::ty::adt_def::AdtRef::Struct(tagged_struct).as_adt(&db),
+            );
+            let type_val = CtfeConstValue::enum_(
+                diag_contract.ty,
+                diag_contract.variant_index("Type").unwrap(),
+                vec![CtfeConstValue {
+                    kind: CtfeConstKind::Type(SemTypeValue::precise(tagged_ty)),
+                }],
+            );
+            assert!(
+                machine
+                    .resolve_diag_site(module.scope(), &type_val, None, SemOrigin::Synthetic)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // F9: same-DB validation -> mutate -> failure -> restore -> success.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("same_db.fe".into(), "const C: u8 = 0\n");
+            let (module, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module.scope()),
+                Ok(())
+            );
+            let orig_meta = mutate_core(&mut db, "src/meta.fe", "    Type(Type),", "    Type(u8),");
+            let (module_after_edit, _) = db.top_mod(file);
+            assert!(
+                validate_core_reflect_meta_contract(&db, module_after_edit.scope())
+                    .unwrap_err()
+                    .contains("DiagSite::Type` payload mismatch")
+            );
+            restore_core(&mut db, "src/meta.fe", orig_meta);
+            let (module_restored, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module_restored.scope()),
+                Ok(())
+            );
+        }
+
+        // F6 (registry/marker portion): workspace-source core resolves identically across
+        // validate_core_reflect_meta_contract, resolve_and_validate_enum, and code_ty_for_kind.
+        {
+            use common::InputDb;
+            use common::dependencies::{DependencyAlias, DependencyArguments};
+
+            let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let core_dir = repo_root.join("ingots/core");
+            let mut db = HirAnalysisTestDb::default();
+            let core_url = url::Url::parse("file:///workspace/source_core/").unwrap();
+            let app_url = url::Url::parse("file:///workspace/source_app/").unwrap();
+            fn load_dir(
+                db: &mut HirAnalysisTestDb,
+                base_dir: &std::path::Path,
+                base_url: &url::Url,
+                cur_dir: &std::path::Path,
+            ) {
+                for entry in std::fs::read_dir(cur_dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if path.is_dir() {
+                        load_dir(db, base_dir, base_url, &path);
+                    } else if matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("fe") | Some("toml")
+                    ) {
+                        let rel = path.strip_prefix(base_dir).unwrap().to_string_lossy();
+                        let url = base_url.join(&rel.replace('\\', "/")).unwrap();
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        db.workspace().touch(db, url, Some(text));
+                    }
+                }
+            }
+            load_dir(&mut db, &core_dir, &core_url, &core_dir);
+            db.workspace().touch(
+                &mut db,
+                app_url.join("fe.toml").unwrap(),
+                Some("[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n".into()),
+            );
+            let app_lib = db.workspace().touch(
+                &mut db,
+                app_url.join("src/lib.fe").unwrap(),
+                Some("pub const X: u8 = 0\n".into()),
+            );
+            db.dependency_graph().add_dependency(
+                &mut db,
+                &app_url,
+                &core_url,
+                DependencyAlias::new("core"),
+                DependencyArguments::default(),
+            );
+            {
+                let (app_mod, _) = db.top_mod(app_lib);
+                // Unauthorized source_core must not satisfy core contract lookup
+                // even when added under dependency alias `core`.
+                assert!(
+                    validate_core_reflect_meta_contract(&db, app_mod.scope()).is_err()
+                        || resolve_and_validate_enum(&db, app_mod.scope(), &DIAG_SITE_ENUM_SPEC)
+                            .is_ok_and(|c| c.ty.ingot(&db).unwrap().base(&db) != &core_url)
+                );
+                assert!(
+                    crate::core::meta::code_ty_for_kind(
+                        &db,
+                        app_mod.scope(),
+                        crate::core::meta::CodeKind::Item,
+                    )
+                    .is_none_or(|ty| ty.ingot(&db).unwrap().base(&db) != &core_url)
+                );
+            }
+
+            // Once registered as the unique `core` member of a checked workspace,
+            // source_core is authorized and resolves identically across all entry points.
+            let ws_url = url::Url::parse("file:///workspace/").unwrap();
+            let graph = db.dependency_graph();
+            graph.register_root_ingot(&mut db, &ws_url);
+            graph.register_workspace_member(
+                &mut db,
+                &ws_url,
+                common::dependencies::WorkspaceMemberRecord {
+                    name: "core".into(),
+                    version: None,
+                    path: "source_core".into(),
+                    url: core_url.clone(),
+                },
+            );
+            graph.register_workspace_member(
+                &mut db,
+                &ws_url,
+                common::dependencies::WorkspaceMemberRecord {
+                    name: "app".into(),
+                    version: None,
+                    path: "source_app".into(),
+                    url: app_url.clone(),
+                },
+            );
+            let (app_mod, _) = db.top_mod(app_lib);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, app_mod.scope()),
+                Ok(())
+            );
+            let diag_contract =
+                resolve_and_validate_enum(&db, app_mod.scope(), &DIAG_SITE_ENUM_SPEC).unwrap();
+            assert_eq!(diag_contract.ty.ingot(&db).unwrap().base(&db), &core_url);
+            let code_ty = crate::core::meta::code_ty_for_kind(
+                &db,
+                app_mod.scope(),
+                crate::core::meta::CodeKind::Item,
+            )
+            .unwrap();
+            assert_eq!(code_ty.ingot(&db).unwrap().base(&db), &core_url);
+        }
+
+        // R1: Assets::open rejects wrong receiver, extra generic parameter, and unexpected effect.
+        for (from, to, expected) in [
+            (
+                "fn open<const N: usize>(self, _ path: [u8; N]) -> Asset",
+                "fn open<const N: usize>(_ r: u256, _ path: [u8; N]) -> Asset",
+                "receiver parameter must be `self`",
+            ),
+            (
+                "fn open<const N: usize>(self, _ path: [u8; N]) -> Asset",
+                "fn open<const N: usize>(_ r: Self, _ path: [u8; N]) -> Asset",
+                "receiver parameter must be `self`",
+            ),
+            (
+                "fn open<const N: usize>(self, _ path: [u8; N]) -> Asset",
+                "fn open<const N: usize, T>(self, _ path: [u8; N]) -> Asset",
+                "generic parameter count mismatch",
+            ),
+            (
+                "fn open<const N: usize>(self, _ path: [u8; N]) -> Asset",
+                "fn open<const N: usize>(self, _ path: [u8; N]) -> Asset uses (core::reflect::Reflect)",
+                "must not declare effects",
+            ),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("r1_assets_open.fe".into(), "const C: u8 = 0\n");
+            mutate_core(&mut db, "src/asset.fe", from, to);
+            let (module, _) = db.top_mod(file);
+            let err = validate_core_reflect_meta_contract(&db, module.scope()).unwrap_err();
+            assert!(err.contains(expected), "expected {expected:?}, got {err}");
+        }
+
+        // R2: Reject extra intrinsic generic bound and extra hook method-level generic param.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("r2_intrinsic_bound.fe".into(), "const C: u8 = 0\n");
+            mutate_core(
+                &mut db,
+                "src/meta.fe",
+                "const fn __meta_close_pat_scope<K>(",
+                "const fn __meta_close_pat_scope<K: Seed>(",
+            );
+            let (module, _) = db.top_mod(file);
+            let err = validate_core_reflect_meta_contract(&db, module.scope()).unwrap_err();
+            assert!(
+                err.contains("unexpected generic bound"),
+                "expected unexpected generic bound error, got {err}"
+            );
+        }
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("r2_hook_generic.fe".into(), "const C: u8 = 0\n");
+            mutate_core(
+                &mut db,
+                "src/meta.fe",
+                "fn generate() -> Code<Item> uses (Reflect, E)",
+                "fn generate<T>() -> Code<Item> uses (Reflect, E)",
+            );
+            let (module, _) = db.top_mod(file);
+            let err = validate_core_reflect_meta_contract(&db, module.scope()).unwrap_err();
+            assert!(
+                err.contains("must not declare method-level generic parameters"),
+                "expected hook generic error, got {err}"
+            );
+        }
+
+        // R3: Marker validation rejects renamed imported struct declarations.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("r3_renamed_marker.fe".into(), "const C: u8 = 0\n");
+            mutate_core(
+                &mut db,
+                "src/meta.fe",
+                "pub struct Expr {}",
+                "pub struct OtherMarker {}\npub use OtherMarker as Expr",
+            );
+            let (module, _) = db.top_mod(file);
+            let err = validate_core_reflect_meta_contract(&db, module.scope()).unwrap_err();
+            assert!(
+                err.contains("must be a nominal struct declaration"),
+                "expected renamed marker rejection, got {err}"
+            );
+        }
+
+        // R4: verify_authorized_core_intrinsic rejects an unauthorized `core`-named ingot's
+        // intrinsic declaration even when it depends on the real embedded `core`.
+        {
+            use crate::analysis::ty::core_contract::verify_authorized_core_intrinsic;
+            use common::InputDb;
+            use common::dependencies::{DependencyAlias, DependencyArguments};
+
+            let mut db = HirAnalysisTestDb::default();
+            let fake_core_url = url::Url::parse("file:///workspace/fake_core/").unwrap();
+            db.workspace().touch(
+                &mut db,
+                fake_core_url.join("fe.toml").unwrap(),
+                Some("[ingot]\nname = \"core\"\nversion = \"0.1.0\"\n".into()),
+            );
+            let _fake_lib = db.workspace().touch(
+                &mut db,
+                fake_core_url.join("src/lib.fe").unwrap(),
+                Some("pub use reflect\n".into()),
+            );
+            let fake_reflect = db.workspace().touch(
+                &mut db,
+                fake_core_url.join("src/reflect.fe").unwrap(),
+                Some(
+                    "extern {\n    const fn __reflect_size_of(_ t: Type) -> usize\n}\n\
+                     pub const fn probe() -> usize { __reflect_size_of(u8) }\n\
+                     pub const PROBE: usize = probe()\n"
+                        .into(),
+                ),
+            );
+            let builtin_core_url = db.builtin_core().base(&db).clone();
+            db.dependency_graph().add_dependency(
+                &mut db,
+                &fake_core_url,
+                &builtin_core_url,
+                DependencyAlias::new("core"),
+                DependencyArguments::default(),
+            );
+            let (fake_mod, _) = db.top_mod(fake_reflect);
+            let fake_fn = fake_mod
+                .all_funcs(&db)
+                .iter()
+                .copied()
+                .find(|f| {
+                    f.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "__reflect_size_of")
+                })
+                .expect("expected fake __reflect_size_of");
+            let err = verify_authorized_core_intrinsic(&db, fake_fn).unwrap_err();
+            assert!(
+                err.contains("authorized `core` ingot"),
+                "expected unauthorized core rejection, got {err}"
+            );
+
+            let real_reflect = db
+                .builtin_core()
+                .files(&db)
+                .iter()
+                .find(|(url, _)| url.path().ends_with("src/reflect.fe"))
+                .map(|(_, f)| f)
+                .expect("expected core reflect.fe");
+            let (reflect_mod, _) = db.top_mod(real_reflect);
+            let real_fn = reflect_mod
+                .all_funcs(&db)
+                .iter()
+                .copied()
+                .find(|f| {
+                    f.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "__reflect_size_of")
+                })
+                .expect("expected real __reflect_size_of");
+            assert_eq!(verify_authorized_core_intrinsic(&db, real_fn), Ok(()));
+
+            let probe_const = fake_mod
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Const(c)
+                        if c.name(&db).to_opt().is_some_and(|n| n.data(&db) == "PROBE") =>
+                    {
+                        Some(c)
+                    }
+                    _ => None,
+                })
+                .expect("expected PROBE const item");
+            let report = eval_body_owner_const_with_evidence(
+                &db,
+                BodyOwner::Const(probe_const),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = report.outcome else {
+                panic!(
+                    "expected unauthorized intrinsic dispatch failure, got {:?}",
+                    report.outcome
+                );
+            };
+            while let CtfeError::CalleeError { source, .. } = error {
+                error = *source;
+            }
+            assert!(
+                matches!(
+                    error,
+                    CtfeError::InvalidOperation { ref message, .. }
+                        if message.contains("authorized `core` ingot")
+                ),
+                "expected unauthorized core intrinsic dispatch error, got {error:?}"
+            );
+        }
+
+        // R6: Same-DB recursive capacity constant and hook-effect mutation/restoration.
+        {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("r6_cycle_and_effect.fe".into(), "const C: u8 = 0\n");
+            let (module, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module.scope()),
+                Ok(())
+            );
+            let orig_reflect = mutate_core(
+                &mut db,
+                "src/reflect.fe",
+                "pub const MAX_NAME_LEN: usize = 31",
+                "pub const MAX_NAME_LEN: usize = MAX_NAME_LEN + 1",
+            );
+            let (module_cycle, _) = db.top_mod(file);
+            assert!(
+                validate_core_reflect_meta_contract(&db, module_cycle.scope()).is_err(),
+                "recursive MAX_NAME_LEN must fail cleanly without panicking"
+            );
+            restore_core(&mut db, "src/reflect.fe", orig_reflect);
+            let (module_restored, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module_restored.scope()),
+                Ok(())
+            );
+
+            let orig_meta = mutate_core(
+                &mut db,
+                "src/meta.fe",
+                "fn generate() -> Code<Item> uses (Reflect, E)",
+                "fn generate() -> Code<Item> uses (Reflect)",
+            );
+            let (module_effect, _) = db.top_mod(file);
+            assert!(
+                validate_core_reflect_meta_contract(&db, module_effect.scope())
+                    .unwrap_err()
+                    .contains("effect count mismatch")
+            );
+            restore_core(&mut db, "src/meta.fe", orig_meta);
+            let (module_restored_effect, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module_restored_effect.scope()),
+                Ok(())
+            );
+
+            // CRLF checkout regression: LF multi-line descriptor pattern must match CRLF
+            // core text and restore the exact prior bytes.
+            let (_, reflect_file) = db
+                .builtin_core()
+                .files(&db)
+                .iter()
+                .find(|(url, _)| url.path().ends_with("src/reflect.fe"))
+                .expect("missing core file src/reflect.fe");
+            let original_reflect = reflect_file.text(&db).to_string();
+            let crlf_reflect = original_reflect.replace("\r\n", "\n").replace('\n', "\r\n");
+            reflect_file.set_text(&mut db).to(crlf_reflect.clone());
+            let saved = mutate_core(
+                &mut db,
+                "src/reflect.fe",
+                "    pub index: usize,\n    pub size: usize,",
+                "    pub size: usize,\n    pub index: usize,",
+            );
+            assert_eq!(saved, crlf_reflect);
+            let (module_crlf, _) = db.top_mod(file);
+            assert!(
+                validate_core_reflect_meta_contract(&db, module_crlf.scope())
+                    .unwrap_err()
+                    .contains("FieldDesc")
+            );
+            restore_core(&mut db, "src/reflect.fe", original_reflect.clone());
+            assert_eq!(reflect_file.text(&db), &original_reflect);
+            let (module_restored_crlf, _) = db.top_mod(file);
+            assert_eq!(
+                validate_core_reflect_meta_contract(&db, module_restored_crlf.scope()),
+                Ok(())
+            );
+        }
     }
 
     #[test]
@@ -9306,8 +10567,15 @@ const DESC: TypeDesc uses (Reflect) = describe(tuple_tree(u8, DEPTH))
         let EvalOutcome::Ready(val) = report.outcome else {
             panic!("expected Ready outcome, got {:?}", report.outcome);
         };
+        let type_kind_contract = crate::analysis::ty::core_contract::resolve_and_validate_enum(
+            &db,
+            module.scope(),
+            &crate::analysis::ty::core_contract::TYPE_KIND_ENUM_SPEC,
+        )
+        .unwrap();
+        let struct_variant = type_kind_contract.variant_index("Struct").unwrap();
         assert!(
-            matches!(val.value(&db), SemConstValue::Enum {variant, ..} if variant.0 == ReflectedKind::Struct as u16)
+            matches!(val.value(&db), SemConstValue::Enum {variant, ..} if *variant == struct_variant)
         );
         let visits = REFLECTION_VISITS.get();
         assert!((1..=1 + 6 * depth).contains(&visits), "{visits} visits");

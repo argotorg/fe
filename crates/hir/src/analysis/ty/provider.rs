@@ -231,7 +231,7 @@ pub(crate) fn authorized_builtin_ingot_in_scope<'db>(
 
 /// Returns the canonical root module scope of built-in ingot `kind`, immune to
 /// local `mod core` / `mod std` shadowing in `scope`.
-fn builtin_ingot_root_scope<'db>(
+pub(crate) fn builtin_ingot_root_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     kind: IngotKind,

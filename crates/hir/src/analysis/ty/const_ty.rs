@@ -3490,7 +3490,7 @@ impl<'db> ConstTyId<'db> {
         evaluate_const_ty(db, self, expected_ty).0
     }
 
-    pub(super) fn from_body(
+    pub(crate) fn from_body(
         db: &'db dyn HirAnalysisDb,
         body: Body<'db>,
         ty: Option<TyId<'db>>,
