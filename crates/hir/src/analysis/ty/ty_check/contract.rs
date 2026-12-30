@@ -14,7 +14,7 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         name_resolution::{
-            ExpectedPathKind, PathRes, PathResError, diagnostics::PathResDiag, resolve_path,
+            ExpectedPathKind, PathRes, PathResError, diagnostics::PathResDiag,
             resolve_path_with_observer_and_minter, segment_visibility_error,
         },
         semantic::{
@@ -25,7 +25,7 @@ use crate::{
             adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{LoweringContext, invalid_cause_from_eval_failure},
-            corelib::resolve_core_trait,
+            corelib::{resolve_core_trait, resolve_sol_abi_ty},
             diagnostics::{
                 BodyDiag, FuncBodyDiag, TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
             },
@@ -52,7 +52,6 @@ use crate::{
     semantic::FieldView,
     span::{DynLazySpan, pat::LazyPatSpan, path::LazyPathSpan},
 };
-use common::ingot::IngotKind;
 
 /// Returns true if a struct implements the core MsgVariant trait.
 fn implements_msg_variant<'db>(db: &'db dyn HirAnalysisDb, struct_: Struct<'db>) -> bool {
@@ -70,28 +69,6 @@ fn implements_msg_variant<'db>(db: &'db dyn HirAnalysisDb, struct_: Struct<'db>)
     impls_for_ty(db, view, canonical_ty)
         .iter()
         .any(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
-}
-
-fn resolve_sol_abi_ty<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    let ingot = scope.ingot(db);
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let sol_path = PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "abi".to_string()))
-        .push_ident(db, IdentId::new(db, "Sol".to_string()));
-
-    match resolve_path(db, sol_path, scope, assumptions, false).ok()? {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
-        _ => None,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

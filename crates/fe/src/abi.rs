@@ -1,25 +1,23 @@
 use std::collections::HashSet;
 
-use common::ingot::IngotKind;
 use driver::DriverDataBase;
 use hir::{
-    analysis::{
-        name_resolution::{PathRes, resolve_path},
-        ty::{
-            abi_ty::{self, AbiComponent, AbiTypeDesc, ParsedFunctionSignature},
-            adt_def::AdtRef,
-            binder::Binder,
-            corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
-            normalize::normalize_from_assumptions,
-            trait_def::TraitInstId,
-            trait_resolution::{PredicateListId, TraitSolveCx},
-            ty_check::{BodyOwner, check_body},
-            ty_def::{BorrowKind, TyBase, TyData, TyId},
+    analysis::ty::{
+        abi_ty::{self, AbiComponent, AbiTypeDesc, ParsedFunctionSignature},
+        adt_def::AdtRef,
+        binder::Binder,
+        corelib::{
+            RuntimeBuiltinFuncKind, resolve_lib_trait_path, resolve_sol_abi_ty,
+            runtime_builtin_func_kind,
         },
+        normalize::normalize_from_assumptions,
+        trait_def::TraitInstId,
+        trait_resolution::{PredicateListId, TraitSolveCx},
+        ty_check::{BodyOwner, check_body},
+        ty_def::{BorrowKind, TyBase, TyData, TyId},
     },
     hir_def::{
-        Contract, FieldDefListId, Func, GenericParamOwner, IdentId, PathId, Struct, Trait,
-        scope_graph::ScopeId,
+        Contract, FieldDefListId, Func, GenericParamOwner, Struct, Trait, scope_graph::ScopeId,
     },
 };
 use serde::Serialize;
@@ -123,7 +121,8 @@ pub fn generate_contract_abi(
         });
     }
 
-    let sol_ty = resolve_sol_abi_ty(db, contract.scope())?;
+    let sol_ty = resolve_sol_abi_ty(db, contract.scope(), PredicateListId::empty_list(db))
+        .ok_or_else(|| "failed to resolve `std::abi::Sol`".to_string())?;
     for recv in contract.recv_views(db) {
         for arm_view in recv.arms(db) {
             match recv_arm_to_abi_entry(db, arm_view, sol_ty) {
@@ -572,34 +571,6 @@ fn variant_has_canonical_json_abi_shape(db: &DriverDataBase, struct_: Struct<'_>
     )
 }
 
-fn resolve_lib_trait_path<'db>(
-    db: &'db DriverDataBase,
-    scope: ScopeId<'db>,
-    path: &str,
-) -> Option<Trait<'db>> {
-    let mut segments = path.split("::");
-    let root = segments.next()?;
-
-    let ingot = scope.ingot(db);
-    let mut path = if (ingot.kind(db) == IngotKind::Std && root == "std")
-        || (ingot.kind(db) == IngotKind::Core && root == "core")
-    {
-        PathId::from_ident(db, IdentId::make_ingot(db))
-    } else {
-        PathId::from_str(db, root)
-    };
-
-    for segment in segments {
-        path = path.push_str(db, segment);
-    }
-
-    let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
-        PathRes::Trait(inst) => Some(inst.def(db)),
-        _ => None,
-    }
-}
-
 fn init_params_to_abi_params(
     db: &DriverDataBase,
     contract: hir::hir_def::Contract<'_>,
@@ -766,31 +737,6 @@ fn selector_for_signature(signature: &str) -> u32 {
     hasher.update(signature.as_bytes());
     hasher.finalize(&mut output);
     u32::from_be_bytes([output[0], output[1], output[2], output[3]])
-}
-
-fn resolve_sol_abi_ty<'db>(
-    db: &'db DriverDataBase,
-    scope: ScopeId<'db>,
-) -> Result<TyId<'db>, String> {
-    let ingot = scope.ingot(db);
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let sol_path = PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "abi".to_string()))
-        .push_ident(db, IdentId::new(db, "Sol".to_string()));
-
-    let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, sol_path, scope, assumptions, false) {
-        Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => Ok(ty),
-        Ok(other) => Err(format!(
-            "expected `std::abi::Sol` to resolve to a type, got `{other:?}`"
-        )),
-        Err(err) => Err(format!("failed to resolve `std::abi::Sol`: {err:?}")),
-    }
 }
 
 /// Derive ABI state mutability from the effective recv-arm effect requirement set.
@@ -2130,5 +2076,99 @@ pub contract EncodeMsgAbiProbe {
             "EncodeMsgAbiProbe",
         );
         assert!(entries.iter().any(|e| e["name"] == "probe"));
+    }
+
+    #[test]
+    fn abi_export_ignores_local_std_shadowing() {
+        let fake_std = r#"
+mod std {
+    pub mod evm {
+        pub trait Contract {}
+    }
+    pub mod abi {
+        pub struct Sol {}
+    }
+}
+"#;
+        for (label, shadow) in [("empty", "mod std {}\n"), ("imitation", fake_std)] {
+            let temp = tempfile::tempdir().expect("create temp dir");
+            let app = temp.path().join("app");
+            std::fs::create_dir_all(app.join("src")).unwrap();
+            std::fs::write(
+                app.join("fe.toml"),
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                app.join("src/defs.fe"),
+                r#"
+use std::abi::sol
+pub use std::evm::effects::Log as RealLog
+
+#[event]
+pub struct Pinged {
+    pub amount: u256,
+}
+
+pub msg Requests {
+    #[selector = sol("ping(uint256)")]
+    Ping { amount: u256 },
+}
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                app.join("src/lib.fe"),
+                format!(
+                    r#"
+use defs::{{Pinged, RealLog, Requests}}
+{shadow}
+pub contract Vault {{
+    recv Requests {{
+        Ping {{ amount }} uses (log: mut RealLog) {{
+            log.emit(Pinged {{ amount }})
+        }}
+    }}
+}}
+"#
+                ),
+            )
+            .unwrap();
+
+            let app_url = url::Url::from_directory_path(&app).unwrap();
+            let mut db = DriverDataBase::default();
+            assert!(
+                !driver::init_ingot(&mut db, &app_url),
+                "{label}: init failed"
+            );
+            let ingot = db.workspace().containing_ingot(&db, app_url).unwrap();
+            let hir_diags = db.run_on_ingot(ingot);
+            assert!(
+                !hir_diags.has_errors(&db),
+                "{label}: HIR errors:\n{}",
+                hir_diags.format_diags(&db)
+            );
+            let contract = hir::hir_def::HirIngot::root_mod(ingot, &db)
+                .all_contracts(&db)
+                .iter()
+                .copied()
+                .find(|c| c.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Vault"))
+                .expect("Vault contract");
+            let abi = generate_contract_abi(&db, contract)
+                .unwrap_or_else(|err| panic!("{label}: ABI generation failed: {err}"));
+            let entries: Vec<Value> = serde_json::from_str(&abi.json).expect("parse abi json");
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e["type"] == "function" && e["name"] == "ping"),
+                "{label}: missing ping function in {entries:?}"
+            );
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e["type"] == "event" && e["name"] == "Pinged"),
+                "{label}: missing Pinged event in {entries:?}"
+            );
+        }
     }
 }

@@ -219,22 +219,15 @@ fn std_evm_contract_trait_def<'db>(
     view: crate::hir_def::IngotView<'db>,
 ) -> Option<Trait<'db>> {
     use crate::analysis::name_resolution::resolve_path;
-    use common::ingot::IngotKind;
 
-    let scope = view.root_mod_at(db).scope();
+    let std_scope = super::corelib::lib_root_scope_for_view(db, view, "std")?;
     let assumptions = PredicateListId::empty_list(db);
 
-    let std_root = if view.ingot(db).kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let path = crate::hir_def::PathId::from_ident(db, std_root)
+    let path = crate::hir_def::PathId::from_ident(db, IdentId::make_ingot(db))
         .push_ident(db, IdentId::new(db, "evm".to_string()))
         .push_ident(db, IdentId::new(db, "Contract".to_string()));
 
-    match resolve_path(db, path, scope, assumptions, false).ok()? {
+    match resolve_path(db, path, std_scope, assumptions, false).ok()? {
         crate::analysis::name_resolution::PathRes::Trait(inst) => Some(inst.def(db)),
         _ => None,
     }

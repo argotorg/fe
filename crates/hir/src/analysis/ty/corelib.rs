@@ -33,14 +33,16 @@ pub fn resolve_core_trait<'db>(
     segments: &[&str],
 ) -> Option<Trait<'db>> {
     let (module_segments, [trait_name]) = segments.split_last_chunk::<1>()?;
-    let mut module_path = lib_root_path(db, scope, "core");
+    let root_scope = lib_root_scope(db, scope, "core")?;
+    let mut module_path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in module_segments {
         module_path = module_path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    let Ok(PathRes::Mod(module_scope)) = resolve_path(db, module_path, scope, assumptions, false)
+    let Ok(PathRes::Mod(module_scope)) =
+        resolve_path(db, module_path, root_scope, assumptions, false)
     else {
         return None;
     };
@@ -967,14 +969,15 @@ fn resolve_lib_path<'db>(
     path: LibPath<'db>,
 ) -> Option<TyId<'db>> {
     let mut segments = path.string(db).split("::");
-    let mut path = lib_root_path(db, scope, segments.next()?);
+    let root_scope = lib_root_scope(db, scope, segments.next()?)?;
+    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in segments {
         path = path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
+    match resolve_path(db, path, root_scope, assumptions, true).ok()? {
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
         _ => None,
     }
@@ -987,14 +990,15 @@ fn resolve_lib_func<'db>(
     path: LibPath<'db>,
 ) -> Option<Func<'db>> {
     let mut segments = path.string(db).split("::");
-    let mut path = lib_root_path(db, scope, segments.next()?);
+    let root_scope = lib_root_scope(db, scope, segments.next()?)?;
+    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in segments {
         path = path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
+    match resolve_path(db, path, root_scope, assumptions, true).ok()? {
         PathRes::Func(ty) => {
             let TyData::TyBase(TyBase::Func(CallableDef::Func(func))) = ty.data(db) else {
                 return None;
@@ -1017,14 +1021,15 @@ fn resolve_lib_trait<'db>(
     path: LibPath<'db>,
 ) -> Option<Trait<'db>> {
     let mut segments = path.string(db).split("::");
-    let mut path = lib_root_path(db, scope, segments.next()?);
+    let root_scope = lib_root_scope(db, scope, segments.next()?)?;
+    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in segments {
         path = path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
+    match resolve_path(db, path, root_scope, assumptions, true).ok()? {
         PathRes::Trait(trait_) => Some(trait_.def(db)),
         _ => None,
     }
@@ -1037,16 +1042,56 @@ fn is_lib_root(kind: IngotKind, root: &str) -> bool {
     )
 }
 
-pub(crate) fn lib_root_path<'db>(
+/// Resolves the canonical root module scope for built-in library `root`
+/// (`"core"` or `"std"`) visible from `current`, immune to local lexical
+/// modules or imports shadowing that name. Preserves the caller's stage
+/// when `current` is inside that library and uses the package's resolved
+/// dependency (including a dependency workspace's selected library)
+/// otherwise.
+pub(crate) fn lib_root_scope_for_view<'db>(
+    db: &'db dyn HirAnalysisDb,
+    current: crate::hir_def::IngotView<'db>,
+    root: &str,
+) -> Option<ScopeId<'db>> {
+    if !matches!(root, "core" | "std") {
+        return None;
+    }
+    let view = if is_lib_root(current.ingot(db).kind(db), root) {
+        current
+    } else {
+        current
+            .resolved_external_ingots_at(db)
+            .iter()
+            .find_map(|(alias, view)| (alias.data(db) == root).then_some(*view))?
+    };
+    Some(view.root_mod_at(db).scope())
+}
+
+/// Resolves the canonical root module scope for built-in library `root`
+/// (`"core"` or `"std"`) visible from `scope`, immune to local lexical
+/// modules or imports shadowing that name.
+pub(crate) fn lib_root_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     root: &str,
-) -> PathId<'db> {
-    let ingot_kind = scope.top_mod(db).ingot(db).kind(db);
-    if is_lib_root(ingot_kind, root) {
-        PathId::from_ident(db, IdentId::make_ingot(db))
-    } else {
-        PathId::from_str(db, root)
+) -> Option<ScopeId<'db>> {
+    lib_root_scope_for_view(db, scope.ingot_view(db), root)
+}
+
+/// Resolves `std::abi::Sol` from the package's selected `std` library root
+/// scope, immune to local `mod std` or import shadowing.
+pub fn resolve_sol_abi_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    let std_scope = lib_root_scope(db, scope, "std")?;
+    let sol_path = PathId::from_ident(db, IdentId::make_ingot(db))
+        .push_str(db, "abi")
+        .push_str(db, "Sol");
+    match resolve_path(db, sol_path, std_scope, assumptions, false).ok()? {
+        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
+        _ => None,
     }
 }
 

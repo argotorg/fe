@@ -35,6 +35,382 @@ fn trust_diagnostics(db: &DriverDataBase, ingot: common::ingot::Ingot<'_>) -> St
     db.format_complete_diagnostics(&mir_diags)
 }
 
+/// A module named core may be used in written paths. It cannot change
+/// which compiler-generated call runs when a value goes out of scope.
+#[test]
+fn implicit_drop_uses_the_library_declaration_in_both_packages() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let dep = root.join("dep");
+    let app = root.join("app");
+    write(
+        &dep.join("fe.toml"),
+        "[ingot]\nname = \"provider\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &app.join("fe.toml"),
+        "[ingot]\nname = \"client\"\nversion = \"0.1.0\"\n[dependencies]\nprovider = { path = \"../dep\" }\n",
+    );
+    let app_url = Url::from_directory_path(&app).unwrap();
+    let dep_url = Url::from_directory_path(&dep).unwrap();
+    let local = "mod core { pub mod ops { pub trait Drop { fn drop(own self) } } }";
+    let real = r#"
+use core::ops::Drop as Real
+pub mod inner {
+    use ingot::Real
+    SHADOW
+    pub struct Value {}
+    impl Real for Value { fn drop(own self) { unsafe {} } }
+}
+pub use inner::Value
+"#;
+    let ordinary = format!(
+        r#"
+{local}
+pub struct Value {{}}
+impl core::ops::Drop for Value {{ fn drop(own self) {{ unsafe {{}} }} }}
+pub fn ordinary(_ x: own Value) {{ <Value as core::ops::Drop>::drop(x) }}
+"#
+    );
+    for (provider, client, needs_permission) in [
+        (real.replace("SHADOW", local), "", true),
+        (real.replace("SHADOW", ""), local, true),
+        (real.replace("SHADOW", ""), "mod core {}", true),
+        (ordinary, "", false),
+    ] {
+        write(&dep.join("src/lib.fe"), &provider);
+        write(
+            &app.join("src/lib.fe"),
+            &format!("{client}\nfn release(_ x: own provider::Value) {{}}\n"),
+        );
+        let mut db = new_db();
+        assert!(!init_ingot(&mut db, &app_url));
+        let ingot = |url: &Url| db.workspace().containing_ingot(&db, url.clone()).unwrap();
+        let dep_diags = db.run_on_ingot(ingot(&dep_url)).format_diags(&db);
+        assert!(dep_diags.is_empty(), "{provider}: {dep_diags}");
+        let diags = trust_diagnostics(&db, ingot(&app_url));
+        assert_eq!(
+            diags.matches("error[").count(),
+            usize::from(needs_permission),
+            "{provider}\n{client}\n{diags}"
+        );
+        assert_eq!(
+            diags.contains("error[16-0015]: call reaches unsafe code in `provider`"),
+            needs_permission,
+            "{provider}\n{client}\n{diags}"
+        );
+    }
+}
+
+#[test]
+fn a_dependency_uses_its_own_drop_trait_before_its_workspace_is_checked() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("library");
+    let app = temp.path().join("app");
+    write(
+        &workspace.join("fe.toml"),
+        "[workspace]\nname = \"library\"\nversion = \"0.1.0\"\nmembers = [\"core\", \"dep\"]\n",
+    );
+    for name in ["core", "dep"] {
+        write(
+            &workspace.join(name).join("fe.toml"),
+            &format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        );
+    }
+    write(
+        &workspace.join("core/src/lib.fe"),
+        "pub mod prelude {}\npub mod ops { pub trait Drop { fn drop(own self) } }\n",
+    );
+    write(
+        &workspace.join("dep/src/lib.fe"),
+        r#"
+pub struct Token {}
+impl core::ops::Drop for Token { fn drop(own self) { unsafe {} } }
+pub fn release(_ token: own Token) {}
+"#,
+    );
+    write(
+        &app.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../library/dep\" }\n",
+    );
+    write(
+        &app.join("src/lib.fe"),
+        "pub fn run() { dep::release(dep::Token {}) }\n",
+    );
+
+    let app = Url::from_directory_path(&app).unwrap();
+    let core = Url::from_directory_path(workspace.join("core")).unwrap();
+    let workspace = Url::from_directory_path(&workspace).unwrap();
+    for check_workspace in [false, true] {
+        let mut db = new_db();
+        if check_workspace {
+            assert!(!init_workspace(&mut db, &workspace));
+        }
+        assert!(!init_ingot(&mut db, &app));
+        let ingot = |url: &Url| db.workspace().containing_ingot(&db, url.clone()).unwrap();
+        assert_eq!(
+            is_authorized_builtin_library(&db, ingot(&core), BuiltinLibrary::Core),
+            check_workspace
+        );
+        // Checking the dependency workspace changes its permission to
+        // provide builtins, but cannot change which destructor runs.
+        let diags = trust_diagnostics(&db, ingot(&app));
+        assert_eq!(diags.matches("error[").count(), 1, "{diags}");
+        assert!(
+            diags.contains("error[16-0015]: call reaches unsafe code in `dep`"),
+            "{diags}"
+        );
+    }
+}
+
+#[test]
+fn lib_helpers_ignore_local_core_and_std_shadowing() {
+    use common::ingot::IngotKind;
+    use hir::analysis::{
+        core_requirements::check_core_requirements,
+        ty::corelib::{
+            resolve_core_trait, resolve_lib_func_path, resolve_lib_trait_path,
+            resolve_lib_type_path,
+        },
+    };
+
+    let temp = TempDir::new().unwrap();
+    let shadowed_path = temp.path().join("shadowed.fe");
+    let aliased_path = temp.path().join("aliased.fe");
+    let clean_path = temp.path().join("clean.fe");
+    let shadowed_url = Url::from_file_path(&shadowed_path).unwrap();
+    let aliased_url = Url::from_file_path(&aliased_path).unwrap();
+    let clean_url = Url::from_file_path(&clean_path).unwrap();
+
+    let mut db = new_db();
+    let shadowed_file = db.workspace().touch(
+        &mut db,
+        shadowed_url,
+        Some(
+            r#"
+mod core {
+    pub mod ops {
+        pub trait Drop {}
+    }
+    pub mod option {
+        pub enum Option<T> { Fake }
+    }
+    pub fn assert(_ x: bool) {}
+}
+mod std {
+    pub mod evm {
+        pub trait Contract {}
+        pub mod effects {
+            pub struct Evm {}
+        }
+        pub mod ops {
+            pub fn msize() -> u256 { 0 }
+        }
+    }
+}
+"#
+            .to_string(),
+        ),
+    );
+    let aliased_file = db.workspace().touch(
+        &mut db,
+        aliased_url,
+        Some(
+            r#"
+mod fake_core {
+    pub mod ops {
+        pub trait Drop {}
+    }
+    pub mod option {
+        pub enum Option<T> { Fake }
+    }
+    pub fn assert(_ x: bool) {}
+}
+mod fake_std {
+    pub mod evm {
+        pub trait Contract {}
+        pub mod effects {
+            pub struct Evm {}
+        }
+        pub mod ops {
+            pub fn msize() -> u256 { 0 }
+        }
+    }
+}
+use fake_core as core
+use fake_std as std
+"#
+            .to_string(),
+        ),
+    );
+    let clean_file = db
+        .workspace()
+        .touch(&mut db, clean_url, Some("pub fn ok() {}\n".to_string()));
+
+    let shadowed_mod = db.top_mod(shadowed_file);
+    let aliased_mod = db.top_mod(aliased_file);
+    let clean_mod = db.top_mod(clean_file);
+    assert_eq!(shadowed_mod.ingot(&db).kind(&db), IngotKind::StandAlone);
+    assert_eq!(aliased_mod.ingot(&db).kind(&db), IngotKind::StandAlone);
+    assert_eq!(clean_mod.ingot(&db).kind(&db), IngotKind::StandAlone);
+
+    let c = clean_mod.scope();
+    for (label, s) in [
+        ("module", shadowed_mod.scope()),
+        ("alias", aliased_mod.scope()),
+    ] {
+        let drop_s = resolve_core_trait(&db, s, &["ops", "Drop"]);
+        let drop_c = resolve_core_trait(&db, c, &["ops", "Drop"]);
+        assert!(drop_s.is_some(), "{label}: missing Drop");
+        assert_eq!(drop_s, drop_c, "{label}: Drop mismatch");
+
+        for ty_path in ["core::option::Option", "std::evm::effects::Evm"] {
+            let got_s = resolve_lib_type_path(&db, s, ty_path);
+            let got_c = resolve_lib_type_path(&db, c, ty_path);
+            assert!(got_s.is_some(), "{label}: missing {ty_path}");
+            assert_eq!(got_s, got_c, "{label}: shadowed mismatch for {ty_path}");
+        }
+
+        for fn_path in ["core::assert", "std::evm::ops::msize"] {
+            let got_s = resolve_lib_func_path(&db, s, fn_path);
+            let got_c = resolve_lib_func_path(&db, c, fn_path);
+            assert!(got_s.is_some(), "{label}: missing {fn_path}");
+            assert_eq!(got_s, got_c, "{label}: shadowed mismatch for {fn_path}");
+        }
+
+        for trait_path in ["core::ops::Drop", "std::evm::Contract"] {
+            let got_s = resolve_lib_trait_path(&db, s, trait_path);
+            let got_c = resolve_lib_trait_path(&db, c, trait_path);
+            assert!(got_s.is_some(), "{label}: missing {trait_path}");
+            assert_eq!(got_s, got_c, "{label}: shadowed mismatch for {trait_path}");
+        }
+
+        assert!(
+            check_core_requirements(&db, s).is_empty(),
+            "{label}: {:?}",
+            check_core_requirements(&db, s)
+        );
+    }
+}
+
+#[test]
+fn contract_virtual_impl_and_recv_ignore_local_std_shadowing() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let app = root.join("app");
+    write(
+        &app.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    let app_url = Url::from_directory_path(&app).unwrap();
+    let fake_std = r#"
+mod std {
+    pub mod evm {
+        pub trait Contract {}
+    }
+    pub mod abi {
+        pub struct Sol {}
+    }
+}
+"#;
+    for (label, shadow) in [("empty", "mod std {}\n"), ("imitation", fake_std)] {
+        write(
+            &app.join("src/defs.fe"),
+            r#"
+pub use std::evm::Contract as RealContract
+pub msg Requests {
+    #[selector = 1]
+    Ping { amount: u256 },
+}
+"#,
+        );
+        let valid_src = format!(
+            r#"
+use defs::{{RealContract, Requests}}
+{shadow}
+pub contract Vault {{
+    init(initial: u256) {{ let _ = initial }}
+    recv Requests {{
+        Ping {{ amount }} {{ let _ = amount }}
+    }}
+}}
+fn require_contract<C: RealContract>() {{}}
+pub fn check() {{
+    require_contract<Vault>()
+}}
+"#
+        );
+        write(&app.join("src/lib.fe"), &valid_src);
+        let mut db = new_db();
+        assert!(!init_ingot(&mut db, &app_url));
+        let ingot = db
+            .workspace()
+            .containing_ingot(&db, app_url.clone())
+            .unwrap();
+        let mir_diags = trust_diagnostics(&db, ingot);
+        assert!(
+            mir_diags.is_empty(),
+            "{label} valid contract MIR diagnostics:\n{mir_diags}"
+        );
+
+        write(
+            &app.join("src/defs.fe"),
+            r#"
+pub struct Opaque {}
+pub msg BadRequests {
+    #[selector = 1]
+    Send { payload: Opaque },
+}
+"#,
+        );
+        let msg_only_src = format!(
+            r#"
+use defs::BadRequests
+{shadow}
+pub fn touch() {{}}
+"#
+        );
+        write(&app.join("src/lib.fe"), &msg_only_src);
+        let mut msg_only_db = new_db();
+        assert!(!init_ingot(&mut msg_only_db, &app_url));
+        let msg_only_ingot = msg_only_db
+            .workspace()
+            .containing_ingot(&msg_only_db, app_url.clone())
+            .unwrap();
+        let msg_only_diags = msg_only_db
+            .run_on_ingot(msg_only_ingot)
+            .format_diags(&msg_only_db);
+
+        let invalid_src = format!(
+            r#"
+use defs::BadRequests
+{shadow}
+pub contract Vault {{
+    recv BadRequests {{
+        Send {{ payload }} {{ let _ = payload }}
+    }}
+}}
+"#
+        );
+        write(&app.join("src/lib.fe"), &invalid_src);
+        let mut db = new_db();
+        assert!(!init_ingot(&mut db, &app_url));
+        let ingot = db
+            .workspace()
+            .containing_ingot(&db, app_url.clone())
+            .unwrap();
+        let diags = db.run_on_ingot(ingot).format_diags(&db);
+        assert!(
+            diags.matches("error[").count() > msg_only_diags.matches("error[").count(),
+            "{label} expected an additional receiver error beyond msg validation:\nmsg_only:\n{msg_only_diags}\nwith_recv:\n{diags}"
+        );
+        assert!(
+            diags.contains("src/lib.fe:") && diags.contains("Decode") && diags.contains("Send"),
+            "{label} expected receiver Decode diagnostic anchored at Send in src/lib.fe:\n{diags}"
+        );
+    }
+}
+
 #[test]
 fn inferred_roots_exclude_workspace_container_after_init_workspace() {
     let temp = TempDir::new().unwrap();
