@@ -447,11 +447,11 @@ pub(super) fn report_unsupported_field_mut<'db>(
     let Some(mut_kw) = field.mut_kw() else {
         return;
     };
-    let db = ctxt.db();
+    let (file, primary_range) = ctxt.source_location(mut_kw.text_range());
     ctxt.report(FieldModifierError {
         kind: FieldModifierErrorKind::UnsupportedMut,
-        file: ctxt.top_mod().file(db),
-        primary_range: mut_kw.text_range(),
+        file,
+        primary_range,
         field_kind,
         field_name: field.name().map(|name| name.text().to_string()),
     });

@@ -577,7 +577,6 @@ fn create_selector_const<'db>(
     use parser::ast::prelude::*;
 
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
     let selector_ty = TypeId::new(
         db,
@@ -593,10 +592,11 @@ fn create_selector_const<'db>(
 
     let body = if let Some(parsed) = parsed {
         if let Some(error_kind) = parsed.error {
+            let (file, primary_range) = ctxt.source_location(parsed.range);
             ctxt.report(MsgDiagnostic {
                 kind: error_kind,
                 file,
-                primary_range: parsed.range,
+                primary_range,
                 secondary_range: None,
                 variant_name: variant_name.to_string(),
             });
@@ -619,13 +619,15 @@ fn create_selector_const<'db>(
             )
         }
     } else {
-        let variant_range = variant
-            .name()
-            .map_or_else(|| variant.syntax().text_range(), |n| n.text_range());
+        let (file, primary_range) = ctxt.source_location(
+            variant
+                .name()
+                .map_or_else(|| variant.syntax().text_range(), |n| n.text_range()),
+        );
         ctxt.report(MsgDiagnostic {
             kind: MsgDiagnosticKind::Missing,
             file,
-            primary_range: variant_range,
+            primary_range,
             secondary_range: None,
             variant_name: variant_name.to_string(),
         });

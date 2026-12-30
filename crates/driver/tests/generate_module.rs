@@ -1462,6 +1462,197 @@ impl Generate for Reject {{
 }
 
 #[test]
+fn quoted_item_attribute_diagnostics_use_authored_spans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let lib_source = r#"
+use ingot::provider::Provider
+
+pub mod generated with (Provider)
+
+#[payable]
+pub struct Handwritten {}
+"#;
+    let helper_source = r#"
+use core::meta::{Code, Item}
+use core::reflect::Reflect
+
+pub const fn nested_item() -> Code<Item> uses (Reflect) {
+    quote {
+        #[payable]
+        pub struct Amount {}
+    }
+}
+"#;
+    let provider_source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use ingot::helper::nested_item
+
+pub struct Provider {}
+
+impl Generate for Provider {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let items: Code<Item> = nested_item()
+        quote {
+            #[unsafe(cold)]
+            pub fn read() -> u256 { 7 }
+            pub mod nested { ${..items} }
+        }
+    }
+}
+"#;
+    std::fs::write(root.join("src/lib.fe"), lib_source).unwrap();
+    std::fs::write(root.join("src/helper.fe"), helper_source).unwrap();
+    std::fs::write(root.join("src/provider.fe"), provider_source).unwrap();
+    let url = Url::from_directory_path(root).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut db, &url));
+    let file = |path: &str| db.workspace().get(&db, &url.join(path).unwrap()).unwrap();
+    let lib = file("src/lib.fe");
+    let helper = file("src/helper.fe");
+    let provider = file("src/provider.fe");
+    let diagnostics = db.run_on_top_mod(db.top_mod(lib)).finalize(&db);
+    let expected = [
+        (
+            "invalid `#[cold]` attribute form on item",
+            provider,
+            provider_source,
+            "#[unsafe(cold)]",
+        ),
+        (
+            "unsupported `#[payable]` attribute on struct `Amount`",
+            helper,
+            helper_source,
+            "#[payable]",
+        ),
+        (
+            "unsupported `#[payable]` attribute on struct `Handwritten`",
+            lib,
+            lib_source,
+            "#[payable]",
+        ),
+    ];
+    assert_eq!(diagnostics.len(), expected.len(), "{diagnostics:#?}");
+    for (message, file, source, attr) in expected {
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message == message)
+            .unwrap_or_else(|| panic!("missing {message:?}: {diagnostics:#?}"));
+        let span = diagnostic.primary_span().expect("located attribute");
+        let start = source.find(attr).unwrap();
+        assert_eq!(span.file, file, "{diagnostic:?}");
+        assert_eq!(
+            std::ops::Range::<usize>::from(span.range),
+            start..start + attr.len(),
+            "{diagnostic:?}"
+        );
+    }
+}
+
+#[test]
+fn quoted_lowering_sibling_diagnostics_use_authored_spans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let lib_source = r#"
+use ingot::provider::Provider
+
+pub mod generated with (Provider)
+"#;
+    let provider_source = r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub struct Provider {}
+
+impl Generate for Provider {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub struct HasMut { mut x: u256 }
+            #[abi]
+            pub struct GenAbi<T> { x: T }
+            #[event]
+            pub struct GenEvt<U> { x: U }
+            #[error]
+            pub struct GenErr<V> { x: V }
+            #[event]
+            #[error]
+            #[abi]
+            pub struct Conflict {}
+            msg Calls {
+                Ping {}
+                #[selector(1)]
+                Pong {}
+            }
+        }
+    }
+}
+"#;
+    std::fs::write(root.join("src/lib.fe"), lib_source).unwrap();
+    std::fs::write(root.join("src/provider.fe"), provider_source).unwrap();
+    let url = Url::from_directory_path(root).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut db, &url));
+    let file = |path: &str| db.workspace().get(&db, &url.join(path).unwrap()).unwrap();
+    let lib = file("src/lib.fe");
+    let provider = file("src/provider.fe");
+    let diagnostics = db.run_on_top_mod(db.top_mod(lib)).finalize(&db);
+    let expected = [
+        (
+            "unsupported `mut` modifier on struct field `x`",
+            "mut x",
+            "mut",
+        ),
+        ("`#[abi]` structs must be non-generic", "<T>", "<T>"),
+        ("`#[event]` structs must be non-generic", "<U>", "<U>"),
+        ("`#[error]` structs must be non-generic", "<V>", "<V>"),
+        (
+            "`#[error]` cannot be combined with `#[event]`",
+            "#[error]\n            #[abi]",
+            "#[error]",
+        ),
+        (
+            "`#[abi]` cannot be combined with `#[event]` or `#[error]`",
+            "#[abi]\n            pub struct Conflict",
+            "#[abi]",
+        ),
+        ("missing selector for msg variant `Ping`", "Ping", "Ping"),
+        (
+            "invalid selector attribute form for msg variant `Pong`",
+            "#[selector(1)]",
+            "#[selector(1)]",
+        ),
+    ];
+    assert_eq!(diagnostics.len(), expected.len(), "{diagnostics:#?}");
+    for (message, needle, slice) in expected {
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diag| diag.message == message)
+            .unwrap_or_else(|| panic!("missing {message:?}: {diagnostics:#?}"));
+        let span = diagnostic.primary_span().expect("located diagnostic");
+        let start = provider_source.find(needle).unwrap() + needle.find(slice).unwrap();
+        assert_eq!(span.file, provider, "{diagnostic:?}");
+        assert_eq!(
+            std::ops::Range::<usize>::from(span.range),
+            start..start + slice.len(),
+            "{diagnostic:?}"
+        );
+    }
+}
+
+#[test]
 fn generation_keeps_one_report_per_failed_request_in_source_order() {
     let source = r#"
 use core::derive::Derive

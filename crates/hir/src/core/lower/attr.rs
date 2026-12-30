@@ -424,15 +424,15 @@ pub(super) fn report_unsupported_attr<'db>(
 
 fn report_attr_misuse<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
-    primary_range: TextRange,
+    range: TextRange,
     attr_name: String,
     target: AttrTarget,
     kind: AttrMisuseErrorKind,
 ) {
-    let db = ctxt.db();
+    let (file, primary_range) = ctxt.source_location(range);
     ctxt.report(AttrMisuseError {
         kind,
-        file: ctxt.top_mod().file(db),
+        file,
         primary_range,
         attr_name,
         target: target.kind,

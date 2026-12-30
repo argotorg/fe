@@ -46,7 +46,6 @@ pub(super) fn lower_event_struct<'db>(
     ast: ast::Struct,
 ) -> Struct<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
 
     let event_desugared = EventDesugared {
         expansion: ctxt.generated_origin,
@@ -63,13 +62,14 @@ pub(super) fn lower_event_struct<'db>(
     let generic_params = GenericParamListId::lower_ast_opt(builder.ctxt(), ast.generic_params());
     let has_generic_params = generic_params.has_declared_params(db);
     if has_generic_params {
-        let range = ast
-            .generic_params()
-            .map_or_else(|| ast.syntax().text_range(), |g| g.syntax().text_range());
+        let (file, primary_range) = builder.ctxt().source_location(
+            ast.generic_params()
+                .map_or_else(|| ast.syntax().text_range(), |g| g.syntax().text_range()),
+        );
         builder.ctxt().report(EventError {
             kind: EventErrorKind::GenericEventStruct,
             file,
-            primary_range: range,
+            primary_range,
             struct_name: struct_name.clone(),
             field_name: None,
         });

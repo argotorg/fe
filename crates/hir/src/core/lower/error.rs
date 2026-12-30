@@ -39,15 +39,14 @@ pub(super) fn report_event_error_attr_conflict<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     ast: &ast::Struct,
 ) {
-    let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
     let struct_name = ast.name().map(|n| n.text().to_string());
 
     for attr in named_attr_specs(ast.attr_list(), "error") {
+        let (file, primary_range) = ctxt.source_location(attr.range);
         ctxt.report(ErrorDiagnostic {
             kind: ErrorDiagnosticKind::EventErrorAttrConflict,
             file,
-            primary_range: attr.range,
+            primary_range,
             struct_name: struct_name.clone(),
             field_name: None,
         });
@@ -59,7 +58,6 @@ pub(super) fn lower_error_struct<'db>(
     ast: ast::Struct,
 ) -> Struct<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
 
     let error_desugared = ErrorDesugared {
         expansion: ctxt.generated_origin,
@@ -77,13 +75,14 @@ pub(super) fn lower_error_struct<'db>(
     let generic_params = GenericParamListId::lower_ast_opt(builder.ctxt(), ast.generic_params());
     let has_generic_params = generic_params.has_declared_params(db);
     if has_generic_params {
-        let range = ast
-            .generic_params()
-            .map_or_else(|| ast.syntax().text_range(), |g| g.syntax().text_range());
+        let (file, primary_range) = builder.ctxt().source_location(
+            ast.generic_params()
+                .map_or_else(|| ast.syntax().text_range(), |g| g.syntax().text_range()),
+        );
         builder.ctxt().report(ErrorDiagnostic {
             kind: ErrorDiagnosticKind::GenericErrorStruct,
             file,
-            primary_range: range,
+            primary_range,
             struct_name: struct_name.clone(),
             field_name: None,
         });
