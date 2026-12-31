@@ -1,0 +1,48 @@
+use actor::{Handles, Request, Routes, Through}
+use counter::{Count, State}
+
+// The same description of a change can be executed or previewed.
+pub enum Change {
+    Add(Count::Add),
+    Get(Count::Get),
+}
+
+pub enum Mode {
+    Apply(Change),
+    Preview(Change),
+}
+
+pub enum Location {
+    Local(Mode),
+    Remote(Mode),
+}
+
+// Generate each set of cases independently. The ordinary type aliases
+// below choose paths without asking one generator to inspect another.
+pub mod change with (Routes<Change>)
+pub mod mode with (Routes<Mode>)
+pub mod location with (Routes<Location>)
+
+pub type Add = Through<change::Add, mode::Apply>
+pub type Get = Through<change::Get, mode::Apply>
+pub type RemoteAdd = Through<Add, location::Remote>
+pub type RemoteGet = Through<Get, location::Remote>
+pub type RemotePreview = Through<mode::Preview, location::Remote>
+
+// A preview interprets the whole change as one read-only request.
+impl Request for Change {
+    type Reply = u32
+}
+
+pub struct Forecast {}
+
+impl Handles<Change> for Forecast {
+    uses E = (state: State)
+
+    fn handle(mut self, _ request: own Change) -> u32 uses E {
+        match request {
+            Change::Add(add) => state.value + add.delta,
+            Change::Get(Count::Get {}) => state.value,
+        }
+    }
+}

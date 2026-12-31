@@ -1,0 +1,48 @@
+use actor::Send
+use ingot::{Count, Counter, State, service}
+
+#[test]
+fn a_local_client_can_use_the_entire_family() {
+    var client = service::connect(Counter {})
+    var state = State { value: 10, marker: 97 }
+    with (state) {
+        assert(client.send(Count::Get {}) == 10)
+        assert(client.send(Count::Mix { a: 2, b: 7, c: 1 }) == 281)
+        assert(client.send(Count::Add { delta: 3 }) == 284)
+        let () = client.send(Count::Forget { ignored: false })
+        let (n, marker) = client.send(Count::Zero {})
+        assert(n == 9 && marker == 97)
+        assert(client.send(Count::Overflow { delta: 1 }) == 100)
+    }
+    assert(state.value == 100 && state.marker == 97)
+}
+
+struct Evaluated { digits: u32 }
+struct Pair { left: State, right: State }
+
+fn mark(_ value: u32) -> u32 uses (trace: mut Evaluated) {
+    trace.digits = trace.digits * 10 + value
+    value
+}
+
+fn mix<C: Send<Count::Mix>>(_ client: mut C, _ a: u32, _ b: u32, _ c: u32) -> u32
+uses <C as Send<Count::Mix>>::E
+{
+    client.send(Count::Mix { a, b, c })
+}
+
+#[test]
+fn forwarding_preserves_argument_order_and_the_selected_state() {
+    var client = service::connect(Counter {})
+    var pair = Pair {
+        left: State { value: 80, marker: 96 },
+        right: State { value: 10, marker: 97 },
+    }
+    var trace = Evaluated { digits: 0 }
+    let result = with (trace, mut pair.right) {
+        mix(mut client, mark(2), mark(7), mark(1))
+    }
+    assert(trace.digits == 271 && result == 281)
+    assert(pair.left.value == 80 && pair.left.marker == 96)
+    assert(pair.right.value == 281 && pair.right.marker == 97)
+}

@@ -1,0 +1,97 @@
+use actor::Request
+use document::{Closed, Doc, Editor, Store, Text}
+use ingot::{Batch, Looper, Ticket, with_batch}
+
+fn one(_ byte: u8) -> Text {
+    Text { bytes: [byte, 0, 0, 0], len: 1 }
+}
+
+fn admitted<B, M: Request>(_ result: own Result<M, Ticket<B, M>>) -> Ticket<B, M> {
+    match result {
+        Result::Ok(ticket) => ticket,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+struct Saves {}
+
+impl Batch<()> for Saves {
+    uses E = ()
+
+    fn run<B>(own self, _ queue: own Looper<B>) {
+        var queue = queue
+        var editor = Editor { text: one(65), open: true }
+        var store = Store { last: one(88), writes: 0 }
+        let a = admitted(queue.post(Doc::Save {}))
+        let c = admitted(queue.post(Doc::Close {}))
+        let b = admitted(queue.post(Doc::Save {}))
+        match queue.post(Doc::Save {}) {
+            Result::Err(Doc::Save {}) => {},
+            Result::Ok(_) => core::panic(),
+        }
+        assert(editor.open && store.writes == 0)
+        var replies = with (store) {
+            queue.drain(mut editor)
+        }
+        // Read in a different order. A FIFO of answers would give B the wrong result.
+        assert(!replies.take(b).written)
+        let Closed {} = replies.take(c)
+        assert(replies.take(a).written)
+        assert(
+            !editor.open && store.writes == 1 && store.last.bytes[0] == 65,
+        )
+    }
+}
+
+#[test]
+fn queued_saves_reach_their_original_callers() {
+    with_batch(Saves {})
+}
+
+struct TwoEditors {}
+struct WithFirst<B> { first: Looper<B> }
+struct Editors { left: Editor, right: Editor }
+
+impl Batch<()> for TwoEditors {
+    uses E = ()
+
+    fn run<B>(own self, _ first: own Looper<B>) {
+        with_batch(WithFirst { first })
+    }
+}
+
+impl<B> Batch<()> for WithFirst<B> {
+    uses E = ()
+
+    fn run<C>(own self, _ second: own Looper<C>) {
+        var left = self.first
+        var right = second
+        let a = admitted(left.post(Doc::Save {}))
+        let close = admitted(left.post(Doc::Close {}))
+        let b = admitted(right.post(Doc::Save {}))
+        var editors = Editors {
+            left: Editor { text: one(65), open: true },
+            right: Editor { text: one(88), open: false },
+        }
+        var store = Store { last: one(66), writes: 0 }
+        var first = with (store) {
+            left.drain(mut editors.left)
+        }
+        assert(
+            !editors.left.open && store.writes == 1 && store.last.bytes[0] == 65,
+        )
+        assert(!editors.right.open && editors.right.text.bytes[0] == 88)
+        var second = with (store) {
+            right.drain(mut editors.right)
+        }
+        assert(first.take(a).written)
+        let Closed {} = first.take(close)
+        assert(!second.take(b).written)
+        assert(store.writes == 1 && store.last.bytes[0] == 65)
+    }
+}
+
+#[test]
+fn two_queues_have_distinct_tickets_even_at_slot_zero() {
+    with_batch(TwoEditors {})
+}

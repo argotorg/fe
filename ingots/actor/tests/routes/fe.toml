@@ -1,0 +1,7 @@
+[ingot]
+name = "routes"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../.." }
+counter = { path = "../counter" }

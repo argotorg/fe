@@ -1,0 +1,114 @@
+use actor::{Family, Handles, Send}
+
+// Four bytes make the insertion order visible without a string allocator.
+pub struct Text { pub bytes: [u8; 4], pub len: usize }
+impl Copy for Text {}
+
+pub struct Ack { pub accepted: bool }
+pub struct SaveResult { pub written: bool }
+pub struct Closed {}
+
+pub mod Doc {
+    use actor::Request
+    use ingot::{Ack, Closed, SaveResult, Text}
+
+    pub struct GetText {}
+    pub struct InsertText { pub position: usize, pub text: Text }
+    pub struct Save {}
+    pub struct Close {}
+
+    impl Request for GetText {
+        type Reply = Text
+    }
+    impl Request for InsertText {
+        type Reply = Ack
+    }
+    impl Request for Save {
+        type Reply = SaveResult
+    }
+    impl Request for Close {
+        type Reply = Closed
+    }
+
+    pub type Family = (GetText, InsertText, Save, Close)
+}
+
+// Connect an editor only if it can answer every request in the declaration.
+pub mod service with (Family<Doc::Family>)
+
+// A reader can use a snapshot or an editor. Only the latter can save.
+pub fn get_text<C: Send<Doc::GetText>>(_ client: mut C) -> Text
+uses <C as Send<Doc::GetText>>::E
+{
+    client.send(Doc::GetText {})
+}
+
+pub struct Snapshot { pub text: Text }
+impl Handles<Doc::GetText> for Snapshot {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Doc::GetText) -> Text {
+        let Doc::GetText {} = request
+        self.text
+    }
+}
+
+pub struct Editor { pub text: Text, pub open: bool }
+pub struct Store { pub last: Text, pub writes: u32 }
+
+impl Handles<Doc::GetText> for Editor {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Doc::GetText) -> Text {
+        let Doc::GetText {} = request
+        self.text
+    }
+}
+
+impl Handles<Doc::InsertText> for Editor {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Doc::InsertText) -> Ack {
+        let Doc::InsertText { position, text } = request
+        let len = self.text.len
+        if !self.open || position > len || len > 4 || text.len > 4 - len {
+            return Ack { accepted: false }
+        }
+        var bytes = self.text.bytes
+        var end = len
+        while end > position {
+            end -= 1
+            bytes[end + text.len] = bytes[end]
+        }
+        var i: usize = 0
+        while i < text.len {
+            bytes[position + i] = text.bytes[i]
+            i += 1
+        }
+        self.text = Text { bytes, len: len + text.len }
+        Ack { accepted: true }
+    }
+}
+
+impl Handles<Doc::Save> for Editor {
+    uses E = (store: mut Store)
+
+    fn handle(mut self, _ request: own Doc::Save) -> SaveResult uses E {
+        let Doc::Save {} = request
+        if self.open {
+            store.last = self.text
+            store.writes += 1
+        }
+        SaveResult { written: self.open }
+    }
+}
+
+impl Handles<Doc::Close> for Editor {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Doc::Close) -> Closed {
+        let Doc::Close {} = request
+        self.open = false
+        Closed {}
+    }
+}

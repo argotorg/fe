@@ -1,0 +1,122 @@
+use actor::{Handles, Request, Route, direct}
+use counter::{Count, Counter, State}
+use ingot::{Add, Change, Forecast, Location, Mode, RemoteAdd, RemoteGet, RemotePreview, mode}
+
+// A probe follows the destination through both successful and missed selections.
+// Only the final receiver consumes it.
+struct Expected { value: u32 }
+struct Packet<T> { body: T, destination: Expected }
+
+impl<T> Packet<T> {
+    fn select<R: Route<Whole = T>>(own self) -> Result<Self, Packet<R::Part>> {
+        let Packet { body, destination } = self
+        match R::select(body) {
+            Result::Ok(part) => Result::Ok(Packet { body: part, destination }),
+            Result::Err(other) => Result::Err(Packet { body: other, destination }),
+        }
+    }
+}
+
+impl<M: Request<Reply = u32>> Packet<M> {
+    fn deliver<A: Handles<M>>(own self, _ target: mut A) uses <A as Handles<M>>::E {
+        let Packet { body, destination } = self
+        let Expected { value } = destination
+        assert(direct(mut target, body) == value)
+    }
+}
+
+fn packet<T>(_ body: own T, _ value: u32) -> Packet<T> {
+    Packet { body, destination: Expected { value } }
+}
+
+#[test]
+fn a_miss_preserves_the_whole_request_and_its_destination() {
+    var state = State { value: 10, marker: 97 }
+    var live = Counter {}
+    var preview = Forecast {}
+    with (state) {
+        let add = packet(Add::inject(Count::Add { delta: 5 }), 15)
+        match add.select<Add>() {
+            Result::Ok(item) => item.deliver(mut live),
+            Result::Err(_) => core::panic(),
+        }
+        let plan = packet(Mode::Preview(Change::Add(Count::Add { delta: 9 })), 24)
+        match plan.select<Add>() {
+            Result::Err(original) => match original.select<mode::Preview>() {
+                Result::Ok(item) => item.deliver(mut preview),
+                Result::Err(_) => core::panic(),
+            },
+            Result::Ok(_) => core::panic(),
+        }
+        // The outer branch matches. An inner miss must restore Remote as well as Preview.
+        let remote = Location::Remote(Mode::Preview(Change::Add(Count::Add { delta: 2 })))
+        match packet(remote, 17).select<RemoteAdd>() {
+            Result::Err(original) => match original.select<RemotePreview>() {
+                Result::Ok(item) => item.deliver(mut preview),
+                Result::Err(_) => core::panic(),
+            },
+            Result::Ok(_) => core::panic(),
+        }
+        let read = packet(RemoteGet::inject(Count::Get {}), 15)
+        match read.select<RemoteGet>() {
+            Result::Ok(item) => item.deliver(mut live),
+            Result::Err(_) => core::panic(),
+        }
+    }
+    assert(state.value == 15 && state.marker == 97)
+}
+
+// Check the constructor and the selector independently. A round trip alone
+// would miss two selectors that consistently exchanged Apply and Preview.
+#[test]
+fn each_route_names_an_actual_case() {
+    match RemoteAdd::inject(Count::Add { delta: 5 }) {
+        Location::Remote(Mode::Apply(Change::Add(add))) => assert(add.delta == 5),
+        _ => core::panic(),
+    }
+    let remote = Location::Remote(Mode::Apply(Change::Add(Count::Add { delta: 7 })))
+    match RemoteAdd::select(remote) {
+        Result::Ok(add) => assert(add.delta == 7),
+        _ => core::panic(),
+    }
+    let local = Location::Local(Mode::Apply(Change::Add(Count::Add { delta: 11 })))
+    match RemoteAdd::select(local) {
+        Result::Err(Location::Local(Mode::Apply(Change::Add(add)))) => assert(add.delta == 11),
+        _ => core::panic(),
+    }
+}
+
+struct Record { value: u32 }
+impl Request for Record {
+    type Reply = u32
+}
+struct Inbox { total: u32 }
+impl Handles<Record> for Inbox {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Record) -> u32 {
+        self.total += request.value
+        self.total
+    }
+}
+
+#[test]
+fn a_reply_can_be_sent_to_another_receiver() {
+    var state = State { value: 10, marker: 97 }
+    var live = Counter {}
+    var preview = Forecast {}
+    var inbox = Inbox { total: 2 }
+    let value = with (state) {
+        direct(mut live, Count::Add { delta: 5 })
+    }
+    let total = direct(mut inbox, Record { value })
+    assert(value == 15 && state.value == 15)
+    assert(total == 17 && inbox.total == 17)
+    with (state) {
+        assert(direct(mut live, Count::Add { delta: 7 }) == 22)
+        let trial = Change::Add(Count::Add { delta: 9 })
+        assert(direct(mut preview, trial) == 31)
+        assert(direct(mut live, Count::Get {}) == 22)
+    }
+    assert(state.value == 22)
+}
