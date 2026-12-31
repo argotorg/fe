@@ -1,0 +1,125 @@
+use core::abi::{
+    Abi,
+    AbiFrame,
+    AbiSize,
+    Encode,
+    abi_payload_size,
+    abi_single_root_head_size,
+    abi_single_root_size,
+    encode_field,
+}
+use core::codec::{ByteSink, CodecError}
+use core::marker::Droppable
+use core::ptr::{self, MemBuffer, MemSpan}
+use core::result::Result
+
+// The buffer's length is the committed prefix. The promised reply length
+// stays fixed even when the allocation has spare space.
+pub carry struct ReplyBuffer { bytes: MemBuffer, limit: usize }
+
+impl ReplyBuffer {
+    pub fn new(_ limit: usize) -> Self {
+        Self { bytes: MemBuffer::with_capacity(limit), limit }
+    }
+
+    fn fits(self, _ n: usize) -> bool {
+        n <= self.limit - self.bytes.len()
+    }
+
+    /// A refused append leaves the caller's prefix intact.
+    pub fn try_append(mut self, _ source: MemSpan) -> bool {
+        if !self.fits(source.len()) {
+            return false
+        }
+        let at = self.bytes.len()
+        self.bytes.copy_from(dest_offset: at, source)
+        true
+    }
+}
+
+impl ByteSink for ReplyBuffer {
+    type Output = MemBuffer
+
+    fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self> {
+        if !self.fits(N) {
+            self.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var next = self
+        for byte in bytes {
+            next.bytes.push(byte)
+        }
+        Result::Ok(next)
+    }
+
+    fn write_be_u256(own self, _ word: u256) -> Result<CodecError, Self> {
+        if !self.fits(32) {
+            self.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var next = self
+        let at = next.bytes.len()
+        next.bytes.write_word(offset: at, value: word)
+        Result::Ok(next)
+    }
+
+    fn finish(own self) -> Result<CodecError, MemBuffer> {
+        let ReplyBuffer { bytes, limit } = self
+        let written = bytes.len()
+        if written != limit {
+            return Result::Err(CodecError::Underflow { written, expected: limit })
+        }
+        Result::Ok(bytes)
+    }
+
+    fn abort(own self) {
+        let ReplyBuffer { bytes: _, limit: _ } = self
+    }
+}
+
+// Finish the answer outside the receiver's effect row. Fixed answers remain
+// borrowed until the host exits. Encoding a dynamic answer consumes it.
+impl ReplyBuffer {
+    pub(ingot) fn fixed<A: Abi, T: Encode<A>>(_ value: T) -> Result<CodecError, MemBuffer> {
+        let size = ptr::allocation_len(T::HEAD_SIZE)
+        var bytes = if T::HEAD_SIZE <= 32 {
+            ptr::FixedMemBuffer<32>::alloc().into_buffer()
+        } else if T::HEAD_SIZE <= 64 {
+            ptr::FixedMemBuffer<64>::alloc().into_buffer()
+        } else {
+            MemBuffer::new(size)
+        }
+        bytes.truncate(size)
+        let writer = Self { bytes, limit: size }
+        writer.finish_payload<A, T>(value)
+    }
+
+    pub(ingot) fn dynamic<A: Abi, T>(_ value: own T) -> Result<CodecError, MemBuffer>
+    where T: Encode<A> + AbiSize + Droppable
+    {
+        let total = if T::IS_PARAM_LIST {
+            abi_payload_size(value)
+        } else {
+            abi_single_root_size(value)
+        }
+        let size = ptr::allocation_len(total)
+        let writer = Self { bytes: MemBuffer::new(size), limit: size }
+        writer.finish_payload<A, T>(value)
+    }
+
+    // Keep the frame visible to the caller so a fixed reply needs only its output allocation.
+    #[inline(always)]
+    fn finish_payload<A: Abi, T: Encode<A>>(own self, _ value: T) -> Result<CodecError, MemBuffer> {
+        // The fresh frame is initialized. Only this encoder can write to it.
+        let out = unsafe {
+            AbiFrame::from_raw_parts(ptr: self.bytes.ptr(), len: self.bytes.len() as u256)
+        }
+        if T::IS_DYNAMIC && !T::IS_PARAM_LIST {
+            let tails = out.tail(abi_single_root_head_size<T>())
+            let _ = encode_field<A, T>(value, out, head_pos: 0, tails)
+        } else {
+            value.encode(out)
+        }
+        self.finish()
+    }
+}

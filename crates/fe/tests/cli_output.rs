@@ -4465,6 +4465,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "reentrancy_mutex",
     "reentrancy_mutex_storage_map",
     "reentrancy_tstor_ptr",
+    "return_observations",
     "revert_helpers",
     "root_effect_projection_key",
     "runtime_handle_preservation",

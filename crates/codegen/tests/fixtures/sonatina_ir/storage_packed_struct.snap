@@ -11,23 +11,38 @@ type @layout_1 = {i256};
 type @layout_2 = {i64};
 type @layout_3 = {};
 type @layout_4 = {@layout_3};
-type @layout_6 = {i256, i256};
-type @layout_7 = {i256, i256, i256};
-type @layout_8 = {i128, i64, i32, i32};
+type @layout_6 = {i256, i256, i256};
+type @layout_9 = {i256, i256};
+type @layout_10 = {@layout_6, i256};
+type @layout_11 = {i128, i64, i32, i32};
 type @layout_5 = enum {
     #variant_0,
     #variant_1(i64),
 };
+type @layout_7 = enum {
+    #variant_0,
+    #variant_1(i256, i256),
+    #variant_2(i256, i256),
+    #variant_3,
+    #variant_4,
+    #variant_5(i256, i256),
+    #variant_6(i256, i256),
+    #variant_7(i256, i256),
+};
+type @layout_8 = enum {
+    #variant_0(@layout_6),
+    #variant_1(@layout_7),
+};
 
-global private const @layout_8 $const_region_0 = {2, 3, 4, 1};
+global private const @layout_11 $const_region_0 = {2, 3, 4, 1};
 
 func private %__Book_recv_0_0(v0.i256) {
     block0:
         jump block1;
 
     block1:
-        v5.constref<@layout_8> = const.ref $const_region_0;
-        v6.@layout_8 = const.load v5;
+        v5.constref<@layout_11> = const.ref $const_region_0;
+        v6.@layout_11 = const.load v5;
         v9.i128 = extract_value v6 0.i256;
         v10.i256 = zext v9 i256;
         v12.i256 = and v10 340282366920938463463374607431768211455.i256;
@@ -131,6 +146,14 @@ func private %abi_single_root_size(v0.i64) -> i256 {
     block1:
         v2.i256 = call %abi_field_size v0;
         return v2;
+}
+
+func private %abort() {
+    block0:
+        jump block1;
+
+    block1:
+        evm_revert 0.i256 0.i256;
 }
 
 func inline(always) private %alloc__g03ed() -> @layout_0 {
@@ -747,7 +770,31 @@ func private %downcast_truncate(v0.i256) -> i64 {
         return v12;
 }
 
-func inline(always) private %encode(v0.i64, v1.@layout_6) {
+func private %dynamic(v0.i64) -> @layout_8 {
+    block0:
+        jump block1;
+
+    block1:
+        br 0.i1 block2 block3;
+
+    block2:
+        v3.i256 = call %abi_payload_size v0;
+        jump block4;
+
+    block3:
+        v5.i256 = call %abi_single_root_size v0;
+        jump block4;
+
+    block4:
+        v6.i256 = phi (v3 block2) (v5 block3);
+        v7.i256 = call %allocation_len v6;
+        v8.@layout_6 = call %impl_MemBuffer__new v7;
+        v9.@layout_10 = agg.make @layout_10 v8 v7;
+        v11.@layout_8 = call %finish_payload v9 v0;
+        return v11;
+}
+
+func inline(always) private %encode(v0.i64, v1.@layout_9) {
     block0:
         jump block1;
 
@@ -757,21 +804,7 @@ func inline(always) private %encode(v0.i64, v1.@layout_6) {
         return;
 }
 
-func inline(always) private %encode_alloc(v0.i64) -> @layout_7 {
-    block0:
-        jump block1;
-
-    block1:
-        v2.i256 = call %abi_payload_size v0;
-        v3.i256 = call %allocation_len v2;
-        v4.@layout_7 = call %impl_MemBuffer__new v3;
-        v5.i256 = call %impl_MemBuffer__ptr v4;
-        v6.@layout_6 = call %from_raw_parts v5 v2;
-        call %encode v0 v6;
-        return v4;
-}
-
-func inline(always) private %encode_field(v0.i64, v1.@layout_6, v2.i256, v3.@layout_6) -> @layout_6 {
+func inline(always) private %encode_field(v0.i64, v1.@layout_9, v2.i256, v3.@layout_9) -> @layout_9 {
     block0:
         jump block1;
 
@@ -784,60 +817,123 @@ func inline(always) private %encode_field(v0.i64, v1.@layout_6, v2.i256, v3.@lay
         v10.i256 = call %impl_AbiFrame__len v3;
         v11.i256 = sub v8 v10;
         call %impl_AbiFrame__store_word v1 v2 v11;
-        v15.@layout_6 = call %slice v3 0.i256 v6;
+        v15.@layout_9 = call %slice v3 0.i256 v6;
         call %encode v0 v15;
-        v16.@layout_6 = call %tail v3 v6;
+        v16.@layout_9 = call %tail v3 v6;
         return v16;
 
     block3:
         jump block4;
 
     block4:
-        v20.@layout_6 = call %slice v1 v2 32.i256;
+        v20.@layout_9 = call %slice v1 v2 32.i256;
         call %encode v0 v20;
         return v3;
 }
 
-func inline(always) private %encode_return_alloc(v0.i64) -> @layout_7 {
+func private %finish(v0.@layout_10) -> @layout_8 {
     block0:
         jump block1;
 
     block1:
-        br 0.i1 block2 block3;
+        v3.@layout_6 = extract_value v0 0.i256;
+        v5.i256 = extract_value v0 1.i256;
+        v6.i256 = call %core__lib__ptr__impl_MemBuffer_2cdf__len_36e6 v3;
+        v7.i1 = eq v6 v5;
+        v8.i1 = is_zero v7;
+        br v8 block2 block3;
 
     block2:
-        v3.@layout_7 = call %encode_alloc v0;
-        return v3;
+        v11.@layout_7 = enum.make @layout_7 #variant_2 v6 v5;
+        v12.@layout_8 = enum.make @layout_8 #variant_1 v11;
+        return v12;
 
     block3:
         jump block4;
 
     block4:
-        v5.@layout_7 = call %encode_single_root_alloc v0;
-        return v5;
+        v14.@layout_8 = enum.make @layout_8 #variant_0 v3;
+        return v14;
 }
 
-func inline(always) private %encode_single_root_alloc(v0.i64) -> @layout_7 {
+func inline(always) private %finish_payload(v0.@layout_10, v1.i64) -> @layout_8 {
     block0:
+        v2.objref<@layout_10> = obj.alloc @layout_10;
+        obj.store v2 v0;
         jump block1;
 
     block1:
-        v2.i256 = call %abi_single_root_size v0;
-        v3.i256 = call %allocation_len v2;
-        v4.@layout_7 = call %impl_MemBuffer__new v3;
+        v4.objref<@layout_6> = obj.proj v2 0.i256;
         v5.i256 = call %impl_MemBuffer__ptr v4;
-        v6.@layout_6 = call %from_raw_parts v5 v2;
-        v9.@layout_6 = call %tail v6 32.i256;
-        v10.@layout_6 = call %encode_field v0 v6 0.i256 v9;
-        return v4;
+        v6.objref<@layout_6> = obj.proj v2 0.i256;
+        v7.i256 = call %core__lib__ptr__impl_MemBuffer_2cdf__len_e2fa v6;
+        v8.@layout_9 = call %from_raw_parts v5 v7;
+        br 0.i1 block5 block3;
+
+    block2:
+        v12.@layout_9 = call %tail v8 32.i256;
+        v14.@layout_9 = call %encode_field v1 v8 0.i256 v12;
+        jump block4;
+
+    block3:
+        call %encode v1 v8;
+        jump block4;
+
+    block4:
+        v18.@layout_10 = obj.load v2;
+        v19.@layout_8 = call %finish v18;
+        return v19;
+
+    block5:
+        br 1.i1 block2 block3;
 }
 
-func inline(always) private %from_raw_parts(v0.i256, v1.i256) -> @layout_6 {
+func private %fixed(v0.i64) -> @layout_8 {
+    block0:
+        v1.objref<@layout_6> = obj.alloc @layout_6;
+        jump block1;
+
+    block1:
+        v3.i256 = call %allocation_len 32.i256;
+        br 1.i1 block2 block3;
+
+    block2:
+        v5.@layout_0 = call %alloc__g1d2b;
+        v6.@layout_6 = call %into_buffer__g1d2b v5;
+        jump block4;
+
+    block3:
+        br 1.i1 block5 block6;
+
+    block4:
+        v8.@layout_6 = phi (v6 block2) (v19 block7);
+        obj.store v1 v8;
+        call %truncate v1 v3;
+        v11.@layout_6 = obj.load v1;
+        v12.@layout_10 = agg.make @layout_10 v11 v3;
+        v14.@layout_8 = call %finish_payload v12 v0;
+        return v14;
+
+    block5:
+        v15.@layout_0 = call %alloc__g03ed;
+        v16.@layout_6 = call %into_buffer__g03ed v15;
+        jump block7;
+
+    block6:
+        v18.@layout_6 = call %impl_MemBuffer__new v3;
+        jump block7;
+
+    block7:
+        v19.@layout_6 = phi (v16 block5) (v18 block6);
+        jump block4;
+}
+
+func inline(always) private %from_raw_parts(v0.i256, v1.i256) -> @layout_9 {
     block0:
         jump block1;
 
     block1:
-        v4.@layout_6 = agg.make @layout_6 v0 v1;
+        v4.@layout_9 = agg.make @layout_9 v0 v1;
         return v4;
 }
 
@@ -877,7 +973,27 @@ func private %input() -> @layout_1 {
         return v0;
 }
 
-func private %len__g79ff(noalias nocapture readonly v0.objref<@layout_6>) -> i256 {
+func private %into_buffer__g03ed(v0.@layout_0) -> @layout_6 {
+    block0:
+        jump block1;
+
+    block1:
+        v3.i256 = extract_value v0 0.i256;
+        v5.@layout_6 = agg.make @layout_6 v3 64.i256 64.i256;
+        return v5;
+}
+
+func private %into_buffer__g1d2b(v0.@layout_0) -> @layout_6 {
+    block0:
+        jump block1;
+
+    block1:
+        v3.i256 = extract_value v0 0.i256;
+        v5.@layout_6 = agg.make @layout_6 v3 32.i256 32.i256;
+        return v5;
+}
+
+func private %len__g79ff(noalias nocapture readonly v0.objref<@layout_9>) -> i256 {
     block0:
         jump block1;
 
@@ -885,6 +1001,15 @@ func private %len__g79ff(noalias nocapture readonly v0.objref<@layout_6>) -> i25
         v3.objref<i256> = obj.proj v0 1.i256;
         v4.i256 = obj.load v3;
         return v4;
+}
+
+func private %core__lib__ptr__impl_MemBuffer_2cdf__len_36e6(v0.@layout_6) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v3.i256 = extract_value v0 1.i256;
+        return v3;
 }
 
 func inline(always) private %len__g8f43(v0.@layout_1) -> i256 {
@@ -897,13 +1022,23 @@ func inline(always) private %len__g8f43(v0.@layout_1) -> i256 {
         return v3;
 }
 
-func inline(always) private %impl_AbiFrame__len(v0.@layout_6) -> i256 {
+func inline(always) private %impl_AbiFrame__len(v0.@layout_9) -> i256 {
     block0:
         jump block1;
 
     block1:
         v3.i256 = extract_value v0 1.i256;
         return v3;
+}
+
+func private %core__lib__ptr__impl_MemBuffer_2cdf__len_e2fa(noalias nocapture readonly v0.objref<@layout_6>) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v3.objref<i256> = obj.proj v0 1.i256;
+        v4.i256 = obj.load v3;
+        return v4;
 }
 
 func inline(always) private %impl_CallData__new() -> @layout_1 {
@@ -915,24 +1050,24 @@ func inline(always) private %impl_CallData__new() -> @layout_1 {
         return v1;
 }
 
-func private %impl_MemBuffer__new(v0.i256) -> @layout_7 {
+func private %impl_MemBuffer__new(v0.i256) -> @layout_6 {
     block0:
         jump block1;
 
     block1:
-        v2.@layout_7 = call %new_uninit v0;
+        v2.@layout_6 = call %new_uninit v0;
         v4.i256 = extract_value v2 0.i256;
         call %zero_bytes v4 v0;
         return v2;
 }
 
-func private %new_uninit(v0.i256) -> @layout_7 {
+func private %new_uninit(v0.i256) -> @layout_6 {
     block0:
         jump block1;
 
     block1:
         v2.i256 = call %alloc_bytes v0;
-        v3.@layout_7 = agg.make @layout_7 v2 v0 v0;
+        v3.@layout_6 = agg.make @layout_6 v2 v0 v0;
         return v3;
 }
 
@@ -944,25 +1079,7 @@ func private %payload_size(v0.i64) -> i256 {
         return 32.i256;
 }
 
-func inline(always) private %ptr__g03ed(v0.@layout_0) -> i256 {
-    block0:
-        jump block1;
-
-    block1:
-        v3.i256 = extract_value v0 0.i256;
-        return v3;
-}
-
-func inline(always) private %ptr__g1d2b(v0.@layout_0) -> i256 {
-    block0:
-        jump block1;
-
-    block1:
-        v3.i256 = extract_value v0 0.i256;
-        return v3;
-}
-
-func private %ptr__g79ff(noalias nocapture readonly v0.objref<@layout_6>) -> i256 {
+func private %impl_MemBuffer__ptr(noalias nocapture readonly v0.objref<@layout_6>) -> i256 {
     block0:
         jump block1;
 
@@ -972,13 +1089,14 @@ func private %ptr__g79ff(noalias nocapture readonly v0.objref<@layout_6>) -> i25
         return v4;
 }
 
-func private %impl_MemBuffer__ptr(v0.@layout_7) -> i256 {
+func private %ptr__g79ff(noalias nocapture readonly v0.objref<@layout_9>) -> i256 {
     block0:
         jump block1;
 
     block1:
-        v3.i256 = extract_value v0 0.i256;
-        return v3;
+        v3.objref<i256> = obj.proj v0 0.i256;
+        v4.i256 = obj.load v3;
+        return v4;
 }
 
 func inline(always) private %ptr_offset(v0.i256, v1.i256) -> i256 {
@@ -991,7 +1109,7 @@ func inline(always) private %ptr_offset(v0.i256, v1.i256) -> i256 {
         return v5;
 }
 
-func private %return_bytes(noalias nocapture readonly v0.objref<@layout_6>) {
+func private %return_bytes(noalias nocapture readonly v0.objref<@layout_9>) {
     block0:
         jump block1;
 
@@ -1000,7 +1118,7 @@ func private %return_bytes(noalias nocapture readonly v0.objref<@layout_6>) {
         unreachable;
 }
 
-func private %return_data(noalias nocapture readonly v0.objref<@layout_6>) {
+func private %return_data(noalias nocapture readonly v0.objref<@layout_9>) {
     block0:
         jump block1;
 
@@ -1012,99 +1130,50 @@ func private %return_data(noalias nocapture readonly v0.objref<@layout_6>) {
 
 func private %return_value(v0.i64) {
     block0:
-        v1.objref<@layout_6> = obj.alloc @layout_6;
-        v2.objref<@layout_6> = obj.alloc @layout_6;
-        v3.objref<@layout_6> = obj.alloc @layout_6;
-        v4.objref<@layout_6> = obj.alloc @layout_6;
+        v1.objref<@layout_9> = obj.alloc @layout_9;
         jump block1;
 
     block1:
-        br 1.i1 block2 block3;
+        br 0.i1 block2 block3;
 
     block2:
-        br 1.i1 block4 block5;
+        v4.@layout_8 = call %dynamic v0;
+        jump block4;
 
     block3:
-        v9.@layout_7 = call %encode_return_alloc v0;
-        jump block9;
+        v6.@layout_8 = call %fixed v0;
+        jump block4;
 
     block4:
-        v10.@layout_0 = call %alloc__g1d2b;
-        v11.i256 = call %ptr__g1d2b v10;
-        v12.@layout_6 = call %from_raw_parts v11 32.i256;
-        call %encode v0 v12;
-        v15.i256 = call %ptr__g1d2b v10;
-        jump block13;
+        v7.@layout_8 = phi (v4 block2) (v6 block3);
+        v8.enumtag(@layout_8) = enum.tag v7;
+        br_table v8 (0.enumtag(@layout_8) block5) (1.enumtag(@layout_8) block6);
 
     block5:
-        br 1.i1 block6 block7;
+        enum.assert_variant v7 #variant_0;
+        v13.@layout_6 = enum.extract v7 #variant_0 0.i256;
+        jump block8;
 
     block6:
-        v17.@layout_0 = call %alloc__g03ed;
-        v18.i256 = call %ptr__g03ed v17;
-        v19.@layout_6 = call %from_raw_parts v18 32.i256;
-        call %encode v0 v19;
-        v21.i256 = call %ptr__g03ed v17;
-        jump block15;
+        call %abort;
+        unreachable;
 
     block7:
-        v22.@layout_7 = call %impl_MemBuffer__new 32.i256;
-        v23.i256 = call %impl_MemBuffer__ptr v22;
-        v24.@layout_6 = call %from_raw_parts v23 32.i256;
-        call %encode v0 v24;
-        jump block17;
-
-    block8:
         call %return_bytes v1;
         unreachable;
 
-    block9:
-        v29.i256 = extract_value v9 0.i256;
-        v31.i256 = extract_value v9 1.i256;
-        jump block11;
-
-    block10:
-        jump block8;
-
-    block11:
-        v35.@layout_6 = agg.make @layout_6 v29 v31;
-        obj.store v1 v35;
+    block8:
+        v16.i256 = extract_value v13 0.i256;
+        v18.i256 = extract_value v13 1.i256;
         jump block10;
 
-    block12:
-        call %return_data v2;
-        unreachable;
+    block9:
+        jump block7;
 
-    block13:
-        v39.@layout_6 = agg.make @layout_6 v15 32.i256;
-        obj.store v2 v39;
-        jump block12;
-
-    block14:
-        call %return_data v3;
-        unreachable;
-
-    block15:
-        v43.@layout_6 = agg.make @layout_6 v21 32.i256;
-        obj.store v3 v43;
-        jump block14;
-
-    block16:
-        call %return_data v4;
-        unreachable;
-
-    block17:
-        v46.i256 = extract_value v22 0.i256;
-        v47.i256 = extract_value v22 1.i256;
-        jump block19;
-
-    block18:
-        jump block16;
-
-    block19:
-        v51.@layout_6 = agg.make @layout_6 v46 v47;
-        obj.store v4 v51;
-        jump block18;
+    block10:
+        v22.@layout_9 = agg.make @layout_9 v16 v18;
+        obj.store v1 v22;
+        jump block9;
 }
 
 func private %sign_extend(v0.i256, v1.i256, v2.i256) -> i256 {
@@ -1163,7 +1232,7 @@ func inline(always) private %size(v0.@layout_1) -> i64 {
         jump block4;
 }
 
-func inline(always) private %slice(v0.@layout_6, v1.i256, v2.i256) -> @layout_6 {
+func inline(always) private %slice(v0.@layout_9, v1.i256, v2.i256) -> @layout_9 {
     block0:
         jump block1;
 
@@ -1182,7 +1251,7 @@ func inline(always) private %slice(v0.@layout_6, v1.i256, v2.i256) -> @layout_6 
     block4:
         v10.i256 = extract_value v0 0.i256;
         v12.i256 = call %ptr_offset v10 v1;
-        v14.@layout_6 = agg.make @layout_6 v12 v2;
+        v14.@layout_9 = agg.make @layout_9 v12 v2;
         return v14;
 
     block5:
@@ -1192,12 +1261,12 @@ func inline(always) private %slice(v0.@layout_6, v1.i256, v2.i256) -> @layout_6 
         br v20 block2 block3;
 }
 
-func inline(always) private %impl_AbiFrame__store_word(v0.@layout_6, v1.i256, v2.i256) {
+func inline(always) private %impl_AbiFrame__store_word(v0.@layout_9, v1.i256, v2.i256) {
     block0:
         jump block1;
 
     block1:
-        v6.@layout_6 = call %slice v0 v1 32.i256;
+        v6.@layout_9 = call %slice v0 v1 32.i256;
         v8.i256 = extract_value v6 0.i256;
         call %lib__abi__store_word v8 v2;
         return;
@@ -1213,7 +1282,7 @@ func private %lib__abi__store_word(v0.i256, v1.i256) {
         return;
 }
 
-func inline(always) private %tail(v0.@layout_6, v1.i256) -> @layout_6 {
+func inline(always) private %tail(v0.@layout_9, v1.i256) -> @layout_9 {
     block0:
         jump block1;
 
@@ -1234,7 +1303,7 @@ func inline(always) private %tail(v0.@layout_6, v1.i256) -> @layout_6 {
         v11.i256 = call %ptr_offset v9 v1;
         v12.i256 = extract_value v0 1.i256;
         v13.i256 = sub v12 v1;
-        v14.@layout_6 = agg.make @layout_6 v11 v13;
+        v14.@layout_9 = agg.make @layout_9 v11 v13;
         return v14;
 }
 
@@ -1244,6 +1313,29 @@ func private %to_word(v0.i256) -> i256 {
 
     block1:
         return v0;
+}
+
+func private %truncate(noalias nocapture v0.objref<@layout_6>, v1.i256) {
+    block0:
+        jump block1;
+
+    block1:
+        v5.objref<i256> = obj.proj v0 1.i256;
+        v6.i256 = obj.load v5;
+        v7.i1 = gt v1 v6;
+        br v7 block2 block3;
+
+    block2:
+        call %index_out_of_bounds;
+        unreachable;
+
+    block3:
+        jump block4;
+
+    block4:
+        v10.objref<i256> = obj.proj v0 1.i256;
+        obj.store v10 v1;
+        return;
 }
 
 func inline(always) private %validate_runtime_head(v0.i256, v1.i256, v2.i256) {

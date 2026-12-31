@@ -12,7 +12,6 @@ use core::abi::{
     Encode,
     abi_payload_size,
     encode_alloc,
-    encode_return_alloc,
     encode_single_root_alloc,
 }
 use core::contracts::ContractHost
@@ -23,7 +22,7 @@ use ingot::evm::intrinsic::{
     code_region_len as intrinsic_code_region_len,
     code_region_offset as intrinsic_code_region_offset,
 }
-use ingot::abi::Sol
+use ingot::abi::{ReplyBuffer, Sol}
 use ingot::abi::sol::{decode_input_at, decode_output}
 use super::calldata::{CallData, CodeArgs}
 use super::contract_field_slot
@@ -1472,32 +1471,14 @@ impl ContractHost for Evm {
     fn return_value<A: Abi, T>(mut self, _ value: own T) -> !
         where T: Encode<A> + AbiSize + Droppable
     {
-        if !T::IS_DYNAMIC {
-            // Each fresh buffer is zeroed, and only the encoding writes it.
-            if T::HEAD_SIZE <= 32 {
-                let out = ptr::FixedMemBuffer<32>::alloc()
-                unsafe {
-                    value.encode(AbiFrame::from_raw_parts(ptr: out.ptr(), len: T::HEAD_SIZE))
-                    self.return_data(
-                        data: MemSpan::from_raw_parts(ptr: out.ptr(), len: T::HEAD_SIZE.downcast_unchecked()),
-                    )
-                }
-            } else if T::HEAD_SIZE <= 64 {
-                let out = ptr::FixedMemBuffer<64>::alloc()
-                unsafe {
-                    value.encode(AbiFrame::from_raw_parts(ptr: out.ptr(), len: T::HEAD_SIZE))
-                    self.return_data(
-                        data: MemSpan::from_raw_parts(ptr: out.ptr(), len: T::HEAD_SIZE.downcast_unchecked()),
-                    )
-                }
-            } else {
-                let out = MemBuffer::new(T::HEAD_SIZE.downcast_unchecked())
-                value.encode(unsafe { AbiFrame::from_raw_parts(ptr: out.ptr(), len: T::HEAD_SIZE) })
-                self.return_data(data: out.span())
-            }
+        let encoded = if T::IS_DYNAMIC {
+            ReplyBuffer::dynamic<A, T>(value)
         } else {
-            let out = encode_return_alloc<A, T>(value)
-            self.return_bytes(data: out.span())
+            ReplyBuffer::fixed<A, T>(value)
+        }
+        match encoded {
+            Result::Ok(out) => self.return_bytes(data: out.span()),
+            Result::Err(_) => self.abort(),
         }
     }
 }
