@@ -831,6 +831,7 @@ impl<'db> Callable<'db> {
     pub(super) fn check_args(
         &mut self,
         tc: &mut TyChecker<'db>,
+        expr: ExprId,
         call_args: &[HirCallArg<'db>],
         span: LazyCallArgListSpan<'db>,
         receiver: Option<(ExprId, ExprProp<'db>)>,
@@ -839,6 +840,7 @@ impl<'db> Callable<'db> {
         let db = tc.db;
 
         let Some(params) = tc.call_params(self, span.clone().into()) else {
+            tc.env.reject_expr_for_lowering(expr);
             return;
         };
         let expected_arity = params.len();
@@ -858,6 +860,7 @@ impl<'db> Callable<'db> {
                 expected: expected_arity,
             };
             tc.push_diag(diag);
+            tc.env.reject_expr_for_lowering(expr);
             return;
         }
 
@@ -987,13 +990,34 @@ impl<'db> Callable<'db> {
             let had_type_eval = param.shape.erased_ty(db).contains_type_eval(db);
             let shape = param.shape.map_tys(db, &mut |ty| tc.normalize_ty(ty));
             let expected = tc.normalize_ty(shape.erased_ty(db));
-            if expected.has_invalid(db) && had_type_eval {
-                let norm_ret = tc.normalize_ty(self.ret_ty(db));
-                tc.report_instantiated_param_const_fault(
-                    expected,
-                    norm_ret,
-                    given.expr_span.clone(),
+            if expected.has_invalid(db) {
+                let is_ctor = matches!(
+                    self.callable_def,
+                    CallableDef::StructCtor(_) | CallableDef::VariantCtor(_)
                 );
+                if had_type_eval || is_ctor {
+                    tc.env.reject_expr_for_lowering(expr);
+                    let declared_invalid = self
+                        .callable_def
+                        .param_shapes(db, self.mode)
+                        .0
+                        .into_iter()
+                        .nth(i)
+                        .is_some_and(|declared| {
+                            declared
+                                .instantiate_identity()
+                                .erased_ty(db)
+                                .has_invalid(db)
+                        });
+                    if had_type_eval || !declared_invalid {
+                        let norm_ret = tc.normalize_ty(self.ret_ty(db));
+                        tc.report_instantiated_param_const_fault(
+                            expected,
+                            norm_ret,
+                            given.expr_span.clone(),
+                        );
+                    }
+                }
             }
             let mut actual = given.expr_prop.ty;
 
