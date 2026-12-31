@@ -114,6 +114,19 @@ pub fn lib_func_matches<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>, path: 
         && resolve_lib_func_path(db, func.scope(), path) == Some(func)
 }
 
+/// Returns `true` if `trait_` is the library trait at the fully-qualified
+/// `core::...` or `std::...` path.
+///
+/// Check the defining ingot before resolving the path. A local module named
+/// `core` or `std` can otherwise make an ordinary trait resolve to itself.
+pub fn lib_trait_matches<'db>(db: &'db dyn HirAnalysisDb, trait_: Trait<'db>, path: &str) -> bool {
+    let Some((root, _)) = path.split_once("::") else {
+        return false;
+    };
+    is_lib_root(trait_.top_mod(db).ingot(db).kind(db), root)
+        && resolve_lib_trait_path(db, trait_.scope(), path) == Some(trait_)
+}
+
 #[derive(Clone, Copy)]
 pub enum ContractMetadataKind {
     InitCodeOffset,
@@ -127,7 +140,7 @@ pub fn contract_metadata_kind<'db>(
     func: Func<'db>,
 ) -> Option<ContractMetadataKind> {
     let trait_ = func.containing_trait(db)?;
-    if resolve_lib_trait_path(db, func.scope(), "std::evm::Contract") != Some(trait_) {
+    if !lib_trait_matches(db, trait_, "std::evm::Contract") {
         return None;
     }
     match func.name(db).to_opt()?.data(db).as_str() {

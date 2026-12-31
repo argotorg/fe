@@ -16,7 +16,7 @@ use hir::analysis::{
     },
     ty::{
         ProviderKind,
-        corelib::{ContractMetadataKind, runtime_builtin_func_kind},
+        corelib::{ContractMetadataKind, lib_trait_matches, runtime_builtin_func_kind},
         trait_resolution::PredicateListId,
         ty_check::{BodyOwner, LocalBinding, ParamSite},
         ty_def::{CapabilityKind, TyData, TyId},
@@ -2022,24 +2022,15 @@ fn explicit_root_provider_param_has_contract_host_bound<'db>(
     func: hir::hir_def::Func<'db>,
     param_ty: TyId<'db>,
 ) -> bool {
-    let param_ty = if let Some((_, inner)) = param_ty.as_capability(db) {
-        inner
-    } else if let Some((_, inner)) = param_ty.as_borrow(db) {
-        inner
-    } else {
-        param_ty
-    };
+    let param_ty = root_provider_param_target_ty(db, param_ty);
     matches!(param_ty.data(db), TyData::TyParam(_))
         && constraints_for(db, ItemKind::Func(func))
+            .extend_all_bounds(db)
             .list(db)
             .iter()
             .any(|inst| {
                 inst.args(db).first().is_some_and(|arg| *arg == param_ty)
-                    && inst
-                        .def(db)
-                        .scope()
-                        .pretty_path(db)
-                        .is_some_and(|path| path.ends_with("contracts::ContractHost"))
+                    && lib_trait_matches(db, inst.def(db), "core::contracts::ContractHost")
             })
 }
 
@@ -4077,5 +4068,156 @@ fn caller() -> u256 {
             ),
             "mut-returning method signatures must keep provider/storage transport, not degrade to object refs:\n{signature:#?}"
         );
+    }
+
+    #[test]
+    fn explicit_root_provider_param_checks_resolved_core_contract_host_identity() {
+        let mut db = DriverDataBase::default();
+        let file_url = Url::parse(
+            "file:///explicit_root_provider_param_checks_resolved_core_contract_host_identity.fe",
+        )
+        .unwrap();
+        db.workspace().touch(
+            &mut db,
+            file_url.clone(),
+            Some(
+                r#"
+use core::contracts::ContractHost
+use std::evm::Evm
+
+mod contracts {
+    pub trait ContractHost {}
+    impl ContractHost for u32 {}
+    pub trait Marker {}
+    impl Marker for u32 {}
+}
+
+mod mycontracts {
+    pub trait ContractHost {}
+    impl ContractHost for u32 {}
+}
+
+mod shadow_core {
+    mod core {
+        pub mod contracts {
+            pub trait ContractHost {}
+            impl ContractHost for u32 {}
+        }
+    }
+
+    pub fn echo_shadow_core<T: core::contracts::ContractHost>(_ value: own T) -> T {
+        value
+    }
+}
+
+mod host_alias {
+    pub use core::contracts::ContractHost as AliasedHost
+}
+
+trait SubHost: ContractHost {}
+impl SubHost for Evm {}
+
+fn echo_local<T: contracts::ContractHost>(_ value: own T) -> T {
+    value
+}
+
+fn echo_suffix<T: mycontracts::ContractHost>(_ value: own T) -> T {
+    value
+}
+
+fn echo_marker<T: contracts::Marker>(_ value: own T) -> T {
+    value
+}
+
+fn host_direct<H>(_ host: mut H) -> u256
+    where H: ContractHost
+{
+    host.input().len()
+}
+
+fn host_aliased<H>(_ host: mut H) -> u256
+    where H: host_alias::AliasedHost
+{
+    host.input().len()
+}
+
+fn host_subtrait<H>(_ host: mut H) -> u256
+    where H: SubHost
+{
+    host.input().len()
+}
+
+fn entry(_ evm: mut Evm) -> u256 {
+    let value: u32 = 17
+    let a = echo_local(value)
+    let b = echo_suffix(value)
+    let c = echo_marker(value)
+    let d = shadow_core::echo_shadow_core(value)
+    (a + b + c + d) as u256
+        + host_direct(mut evm)
+        + host_aliased(mut evm)
+        + host_subtrait(mut evm)
+}
+"#
+                .to_string(),
+            ),
+        );
+        let file = db
+            .workspace()
+            .get(&db, &file_url)
+            .expect("file should be loaded");
+        let top_mod = db.top_mod(file);
+        let instance = runtime_instance_for_semantic(
+            &db,
+            semantic_instance_for_named_func(&db, top_mod, "entry"),
+        );
+
+        let first_param_class = |callee_name: &str| {
+            instance
+                .calls(&db)
+                .iter()
+                .find_map(|call| {
+                    let semantic = call.callee.key(&db).semantic(&db)?;
+                    match semantic.key(&db).owner(&db) {
+                        BodyOwner::Func(func, _)
+                            if func
+                                .name(&db)
+                                .to_opt()
+                                .is_some_and(|name| name.data(&db) == callee_name) =>
+                        {
+                            Some(call.callee.key(&db).params(&db).first().cloned())
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| panic!("missing lowered call to `{callee_name}`"))
+        };
+
+        for name in [
+            "echo_local",
+            "echo_suffix",
+            "echo_marker",
+            "echo_shadow_core",
+        ] {
+            let class = first_param_class(name);
+            assert!(
+                matches!(class, Some(RuntimeClass::Scalar(_))),
+                "unrelated trait bound on `{name}` must keep scalar param class, got {class:#?}"
+            );
+        }
+
+        for name in ["host_direct", "host_aliased", "host_subtrait"] {
+            let class = first_param_class(name);
+            assert!(
+                matches!(
+                    class,
+                    Some(RuntimeClass::Ref {
+                        kind: RefKind::Provider { .. },
+                        ..
+                    })
+                ),
+                "real core::contracts::ContractHost bound on `{name}` must keep provider param class, got {class:#?}"
+            );
+        }
     }
 }
