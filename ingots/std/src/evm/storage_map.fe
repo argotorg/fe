@@ -3,7 +3,7 @@ use super::layout::mapping_slot
 use ingot::evm::ops::mstore
 use core::num::IntWord
 use core::ptr
-use core::marker::{Clearable, Pinned, Storage}
+use core::marker::{Clearable, Droppable, Pinned, Storage}
 use core::ops::{Location, StateIndex, clear_storage}
 
 /// Keys that can be written into the mapping preimage for keccak hashing.
@@ -203,13 +203,13 @@ impl StorageKey for bool {
 /// `map[key]` names that entry's place: `map[key].f += 1` reads and writes
 /// one field, and `let e = mut map[key]` binds the entry. Keys use the stable
 /// encoding `StorageKey` defines.
-pub struct StorageMap<K, V> {}
+pub struct StorageMap<K, V: Droppable> {}
 
-impl<K, V> Pinned for StorageMap<K, V> {
+impl<K, V: Droppable> Pinned for StorageMap<K, V> {
     type Space = Storage
 }
 
-unsafe impl<K: StorageKey + Copy, V> StateIndex for StorageMap<K, V> {
+unsafe impl<K: StorageKey + Copy, V: Droppable> StateIndex for StorageMap<K, V> {
     type Key = K
     type Entry = V
 
@@ -219,7 +219,7 @@ unsafe impl<K: StorageKey + Copy, V> StateIndex for StorageMap<K, V> {
     }
 }
 
-impl<K: StorageKey + Copy, V> StorageMap<K, V> {
+impl<K: StorageKey + Copy, V: Droppable> StorageMap<K, V> {
     /// The map whose slot is `slot`, such as a Solidity `mapping` at a known
     /// slot.
     ///

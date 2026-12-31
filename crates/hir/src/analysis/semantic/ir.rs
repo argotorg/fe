@@ -778,6 +778,11 @@ pub enum SStmtKind<'db> {
     End {
         access: SStmtId,
     },
+    /// Consumes the nominal responsibility of an owned constructor pattern.
+    /// The fields remain in the place until moved or destroyed.
+    OpenCarry {
+        place: SPlace<'db>,
+    },
     /// Destroys what `place` still owns: its owner's scope ends, or a store
     /// is about to overwrite it. Drop elaboration decides which of its parts
     /// are initialized.

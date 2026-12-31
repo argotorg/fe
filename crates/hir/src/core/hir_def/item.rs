@@ -958,6 +958,9 @@ pub struct Struct<'db> {
     /// are named `0`, `1`, ... by position.
     #[returns(copy)]
     pub is_tuple: bool,
+    /// Only a whole owning pattern in the declaring module can open a carried shell.
+    #[returns(copy)]
+    pub is_linear: bool,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 
@@ -1166,6 +1169,9 @@ pub struct Enum<'db> {
     pub(in crate::core) where_clause: WhereClauseId<'db>,
     #[returns(copy)]
     pub(in crate::core) variants_list: VariantDefListId<'db>,
+    /// Only a whole owning pattern in the declaring module can open a carried shell.
+    #[returns(copy)]
+    pub is_linear: bool,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 
@@ -1374,6 +1380,21 @@ pub struct TraitModifiers {
 }
 
 impl<'db> Trait<'db> {
+    /// The authorized library's disposal marker is an empty, authored
+    /// proposition. Do not ask the solver about the trait being bootstrapped.
+    pub(crate) fn is_ownership_marker(self, db: &'db dyn HirDb) -> bool {
+        matches!(self.origin(db), HirOrigin::Raw(_))
+            && self.vis(db) == Visibility::Public
+            && !self.is_unsafe(db)
+            && !self.generic_params(db).has_declared_params(db)
+            && self.super_traits_refs(db).is_empty()
+            && self.where_clause(db).predicates(db).is_empty()
+            && self.types(db).is_empty()
+            && self.consts(db).is_empty()
+            && self.rows(db).is_empty()
+            && self.children_non_nested(db).next().is_none()
+    }
+
     pub fn span(self) -> LazyTraitSpan<'db> {
         LazyTraitSpan::new(self)
     }

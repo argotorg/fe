@@ -33,7 +33,7 @@ fn zeroed_option() {
 }
 
 // Rejected: nothing says zero is a value of `T`.
-fn zeroed_generic<T>() {
+fn zeroed_generic<T: Droppable>() {
     let _ = MemArray<T>::new_zeroed(1)
 }
 
@@ -51,6 +51,6 @@ fn zeroed_pairs() -> MemArray<Pair> {
     MemArray<Pair>::new_zeroed(2)
 }
 
-fn zeroed_clearable<T: Clearable>() -> MemArray<T> {
+fn zeroed_clearable<T: Clearable + Droppable>() -> MemArray<T> {
     MemArray<T>::new_zeroed(2)
 }

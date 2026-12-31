@@ -35,7 +35,7 @@ impl<T: Reader> Reader for W<T> {
 fn g_read<T: Reader>(_ t: T) -> u256 uses (log: mut Log, T::E) { t.read() }
 fn g_both<T: Reader>(_ t: T) -> u256 uses (T::E, T::F) { t.both() }
 // `T::E` and `T::F` are forwarded; `W<T>::F` is expanded in this body.
-fn g_wrapped<T: Reader>(_ t: own T) -> u256 uses (T::E, extra: Extra, T::F, log: mut Log) {
+fn g_wrapped<T: Reader + Droppable>(_ t: own T) -> u256 uses (T::E, extra: Extra, T::F, log: mut Log) {
     g_both(W { t })
 }
 #[test]

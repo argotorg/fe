@@ -28,8 +28,8 @@ const fn holder_id(_ holder: own Holder) -> u256 {
     holder.token.id
 }
 
-// Rejected: a value of a type parameter may need its `drop`.
-const fn discard<T>(_ value: own T) {}
+// Rejected: `Droppable` permits discard but may require a `Drop` call.
+const fn discard<T: Droppable>(_ value: own T) {}
 
 // Accepted: a `Copy` value is never destroyed.
 const fn discard_copy<T: Copy>(_ value: own T) {}

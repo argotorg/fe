@@ -325,6 +325,7 @@ impl<'db, S: AssignmentSpace<'db>> SparseAnalysis for CarrierInferer<'_, '_, 'db
             NStatementKind::Store { .. }
             | NStatementKind::End { .. }
             | NStatementKind::Drop { .. }
+            | NStatementKind::OpenCarry { .. }
             | NStatementKind::CheckIndex { .. } => {
                 panic!(
                     "assignment facts point to non-assignment statement: block={} stmt={}",

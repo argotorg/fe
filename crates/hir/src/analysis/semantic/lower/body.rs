@@ -919,7 +919,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// slide, and every one before it returns.
     fn exit(&mut self, origin: SemOrigin<'db>, value: Option<SOperand>) {
         let Some(value) = value.filter(|_| self.instance.is_projection(self.db)) else {
-            self.destroy_scopes_from(0, value.map(|value| value.value));
+            self.destroy_scopes_from(0, value.map(|value| value.value), origin);
             self.set_terminator(self.current, origin, STerminatorKind::Return(value));
             return;
         };
@@ -934,7 +934,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             Some((slide, depth)) => (depth, STerminatorKind::Goto(slide)),
             None => (0, STerminatorKind::Return(None)),
         };
-        self.destroy_scopes_from(depth, None);
+        self.destroy_scopes_from(depth, None, origin);
         self.set_terminator(resume, origin, kind);
     }
 
@@ -999,7 +999,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         // has one owner: the tests read it and the bindings move its parts
         // out. A value has no `ref` or `mut` binding to borrow it.
         let ty = self.locals[value.index()].ty;
-        if self.needs_destroying(ty) {
+        if self.needs_destroying(ty) || self.may_be_linear(ty) {
             let local = self.alloc_temp(ty);
             self.push_stmt(
                 SemOrigin::Expr(expr),
@@ -3142,7 +3142,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 let scope = self.loop_stack.last_mut().expect("continue outside loop");
                 scope.has_reachable_continue |= is_reachable;
                 let (continue_bb, drop_depth) = (scope.continue_bb, scope.drop_depth);
-                self.destroy_scopes_from(drop_depth, None);
+                self.destroy_scopes_from(drop_depth, None, origin);
                 self.set_terminator(self.current, origin, STerminatorKind::Goto(continue_bb));
             }
             Stmt::Break => {
@@ -3150,7 +3150,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 let scope = self.loop_stack.last_mut().expect("break outside loop");
                 scope.has_reachable_break |= is_reachable;
                 let (break_bb, drop_depth) = (scope.break_bb, scope.drop_depth);
-                self.destroy_scopes_from(drop_depth, None);
+                self.destroy_scopes_from(drop_depth, None, origin);
                 self.set_terminator(self.current, origin, STerminatorKind::Goto(break_bb));
             }
             // A `return` ends the body wherever it is written: in a `yield`

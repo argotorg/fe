@@ -572,6 +572,9 @@ impl ModuleAnalysisPass for AttrMisusePass {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        if let Some(error) = super::ty::ownership::invalid_marker(db, top_mod) {
+            diags.push(Box::new(error) as Box<dyn DiagnosticVoucher>);
+        }
         diags.extend(lower_diagnostics(db, top_mod).filter_map(|d| match d {
             LowerDiagnostic::FieldModifier(d) => Some(Box::new(d.clone()) as _),
             _ => None,

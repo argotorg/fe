@@ -18,6 +18,7 @@
 use core::abi::{AbiFrame, AbiSize, Encode, store_word}
 use ingot::abi::DynArray
 use core::iter::{Bidirectional, Collection}
+use core::marker::Droppable
 use core::ops::{WrappingAdd, WrappingSub}
 use core::ptr
 use ingot::abi::{Sol, StaticAbiElement}
@@ -34,7 +35,7 @@ pub struct SolEnumerableSet<T> {
 }
 
 // A loop visits the elements in the set's internal order, like `get`.
-impl<T: SolPacked> Collection for SolEnumerableSet<T> {
+impl<T: SolPacked + Droppable> Collection for SolEnumerableSet<T> {
     type Cursor = u256
     type Item = T
 
@@ -57,7 +58,7 @@ impl<T: SolPacked> Collection for SolEnumerableSet<T> {
     }
 }
 
-impl<T: SolPacked> Bidirectional for SolEnumerableSet<T> {
+impl<T: SolPacked + Droppable> Bidirectional for SolEnumerableSet<T> {
     fn last(self) -> u256 {
         self.len().wrapping_sub(1)
     }
@@ -102,7 +103,7 @@ impl<T: SolPacked> SolEnumerableSet<T> {
     /// for view calls, as OZ warns; a state-changing function calling it can
     /// be made to run out of gas by growing the set.
     pub fn values(self) -> DynArray<T>
-        where T: StaticAbiElement + Encode<Sol> + AbiSize
+        where T: StaticAbiElement + Encode<Sol> + AbiSize + Droppable
     {
         let len = self.len()
         let size = 32 + len * 32

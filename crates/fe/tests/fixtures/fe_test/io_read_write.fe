@@ -28,7 +28,7 @@ fn ok<T>(_ result: own Result<Error, T>) -> T {
 }
 
 // Whether `result` failed with an error of the kind whose text is `kind`.
-fn failed_with<T>(_ result: own Result<Error, T>, _ kind: String<31>) -> bool {
+fn failed_with<T: Droppable>(_ result: own Result<Error, T>, _ kind: String<31>) -> bool {
     match result {
         Result::Err(error) => format!(error.kind()).span() == kind,
         Result::Ok(_) => false,

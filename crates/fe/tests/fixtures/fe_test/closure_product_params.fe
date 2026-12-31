@@ -20,7 +20,9 @@ fn apply<F: Fn((own u256, ref u256)) -> u256>(_ f: F, _ x: u256) -> u256 uses F:
     f((1, ref x))
 }
 
-fn update<F: FnMut((mut u256, mut u256)) -> _>(_ f: mut F, _ p: mut Pair) uses F::E {
+fn update<F: FnMut((mut u256, mut u256)) -> _>(_ f: mut F, _ p: mut Pair) uses F::E
+where F::Out: Droppable
+{
     f(p.both())
 }
 

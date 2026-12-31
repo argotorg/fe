@@ -64,6 +64,9 @@ error[6-0003]: trait bound is not satisfied
 error[6-0003]: trait bound is not satisfied
    ┌─ maybe_mut_traits.fe:99:17
    │
+93 │     type Item: mut Slot
+   │                    ---- required by this associated type bound
+   ·
 99 │     type Item = Fixed
    │                 ^^^^^ `Fixed` doesn't implement `mut Slot`
 

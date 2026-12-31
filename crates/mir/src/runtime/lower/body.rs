@@ -816,6 +816,7 @@ impl<'db> RmirEmitter<'db> {
                 self.lower_assign(bb, block, stmt_idx, stmt.source, *result, expr)
             }
             NStatementKind::Drop { target } => return self.lower_drop(bb, stmt.id, target),
+            NStatementKind::OpenCarry { .. } => {}
             NStatementKind::End { access } => {
                 self.end_lane_extent(bb, LaneExtent::Access(*access));
                 if let NValueDefinition::Statement { block, statement } =

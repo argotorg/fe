@@ -55,7 +55,7 @@ impl Vm {
     }
 }
 
-fn size_of_default<T = u8>(_ value: own T) -> usize {
+fn size_of_default<T: Droppable = u8>(_ value: own T) -> usize {
     core::size_of<T>()
 }
 
