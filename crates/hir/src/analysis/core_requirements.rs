@@ -4,7 +4,7 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         name_resolution::{NameDomain, PathRes, resolve_ident_to_bucket, resolve_path},
-        ty::{corelib::lib_root_path, trait_resolution::PredicateListId},
+        ty::{corelib::lib_root_scope, trait_resolution::PredicateListId},
     },
     hir_def::{IdentId, PathId, Trait, scope_graph::ScopeId},
 };
@@ -133,15 +133,17 @@ fn resolve_trait_in_scope<'db>(
     path: &str,
 ) -> Option<Trait<'db>> {
     let segments: Vec<_> = path.split("::").collect();
-    let (root, trait_name) = (segments.first()?, segments.last()?);
-    let mut module_path = lib_root_path(db, scope, root);
+    let (&root, rest) = segments.split_first()?;
+    let (&trait_name, module_segments) = rest.split_last()?;
+    let root_scope = lib_root_scope(db, scope, root)?;
+    let mut module_path = PathId::from_ident(db, IdentId::make_ingot(db));
 
-    for segment in &segments[1..segments.len() - 1] {
+    for segment in module_segments {
         module_path = module_path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    let Ok(PathRes::Mod(mod_scope)) = resolve_path(db, module_path, scope, assumptions, false)
+    let Ok(PathRes::Mod(mod_scope)) = resolve_path(db, module_path, root_scope, assumptions, false)
     else {
         return None;
     };

@@ -1845,7 +1845,7 @@ impl<'db> RecvArmView<'db> {
     ) -> Option<TyId<'db>> {
         let scope = self.contract(db).scope();
         let assumptions = PredicateListId::empty_list(db);
-        let abi = resolve_sol_abi_ty(db, scope, assumptions)?;
+        let abi = crate::analysis::ty::corelib::resolve_sol_abi_ty(db, scope, assumptions)?;
         let view = resolve_core_trait(db, scope, &["abi", "DecodeView"])?;
         let inst = TraitInstId::new_simple(db, view, vec![ty, abi, self.input_ty(db)?]);
         if !matches!(
@@ -1869,7 +1869,9 @@ impl<'db> RecvArmView<'db> {
         let recv = self.recv(db);
         let contract = recv.contract(db);
 
-        let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope(), assumptions) else {
+        let Some(sol_ty) =
+            crate::analysis::ty::corelib::resolve_sol_abi_ty(db, contract.scope(), assumptions)
+        else {
             return Vec::new();
         };
 
@@ -2974,30 +2976,6 @@ fn compute_arg_bindings<'db>(
     };
 
     Some(bindings)
-}
-
-fn resolve_sol_abi_ty<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    use crate::analysis::name_resolution::{PathRes, resolve_path};
-
-    let ingot = scope.ingot(db);
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let sol_path = PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "abi".to_string()))
-        .push_ident(db, IdentId::new(db, "Sol".to_string()));
-
-    match resolve_path(db, sol_path, scope, assumptions, false).ok()? {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
-        _ => None,
-    }
 }
 
 pub(crate) fn get_variant_selector_info<'db>(
