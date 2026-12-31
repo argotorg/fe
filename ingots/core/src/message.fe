@@ -8,3 +8,14 @@ pub trait MsgVariant<A: Abi>: Encode<A> + Decode<A> {
     const SELECTOR: A::Selector
     type Return: Decode<A>
 }
+
+/// A nominal operation fixes its reply independently of how it is delivered.
+pub trait Request {
+    type Reply
+}
+
+/// A receiver chooses the effects for each request it handles.
+pub trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ message: own M) -> M::Reply uses E
+}
