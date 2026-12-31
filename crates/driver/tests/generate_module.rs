@@ -6800,3 +6800,330 @@ static_assert(api::RIGHT_SEL == 0x404)
         );
     }
 }
+
+#[test]
+fn generated_contract_diagnostics_preserve_expanded_spans() {
+    use common::compilation::Target;
+    use common::diagnostics::{SpanKind, cmp_complete_diagnostics};
+    use salsa::Setter;
+
+    let check_expanded_spans = |name: &str,
+                                source: &str,
+                                target: Target,
+                                expected_code: &str,
+                                expected_final_count: usize,
+                                expected_contract_pass_count: Option<usize>,
+                                request_text: &str| {
+        use hir::analysis::analysis_pass::ModuleAnalysisPass;
+        let mut db = DriverDataBase::default();
+        db.compilation_settings().set_target(&mut db).to(target);
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse(&format!("file:///generated_diag_{name}.fe")).unwrap(),
+            Some(source.to_string()),
+        );
+        let top_mod = db.top_mod(file);
+        let req_start = source
+            .find(request_text)
+            .expect("request snippet in source");
+        let req_range = req_start..req_start + request_text.len();
+        let mut diags = db.run_on_top_mod(top_mod).finalize(&db);
+        diags.sort_by(cmp_complete_diagnostics);
+        let formatted = db.format_complete_diagnostics(&diags);
+        if let Some(expected_raw) = expected_contract_pass_count {
+            let raw_matching: Vec<_> = hir::analysis::ty::ContractAnalysisPass {}
+                .run_on_module(&db, top_mod)
+                .into_iter()
+                .map(|diag| diag.to_complete(&db))
+                .filter(|diag| diag.error_code.to_string() == expected_code)
+                .collect();
+            assert_eq!(
+                raw_matching.len(),
+                expected_raw,
+                "case `{name}` expected {expected_raw}x raw {expected_code}, got:\n{formatted}"
+            );
+            for diag in &raw_matching {
+                let span = diag
+                    .primary_span()
+                    .unwrap_or_else(|| panic!("case `{name}` lost raw primary span:\n{formatted}"));
+                assert_eq!(span.file, file, "case `{name}`:\n{formatted}");
+                assert_eq!(span.kind, SpanKind::Expanded, "case `{name}`:\n{formatted}");
+                assert_eq!(
+                    std::ops::Range::<usize>::from(span.range),
+                    req_range,
+                    "case `{name}` raw span must point at request site:\n{formatted}"
+                );
+            }
+        }
+        let matching: Vec<_> = diags
+            .iter()
+            .filter(|diag| diag.error_code.to_string() == expected_code)
+            .collect();
+        assert_eq!(
+            matching.len(),
+            expected_final_count,
+            "case `{name}` expected {expected_final_count}x final {expected_code}, got:\n{formatted}"
+        );
+        for diag in matching {
+            let span = diag
+                .primary_span()
+                .unwrap_or_else(|| panic!("case `{name}` lost primary span:\n{formatted}"));
+            assert_eq!(span.file, file, "case `{name}`:\n{formatted}");
+            assert_eq!(span.kind, SpanKind::Expanded, "case `{name}`:\n{formatted}");
+            assert_eq!(
+                std::ops::Range::<usize>::from(span.range),
+                req_range,
+                "case `{name}` span must point at request site:\n{formatted}"
+            );
+        }
+    };
+
+    check_expanded_spans(
+        "recv_one_missing_effect",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct Entry {}
+impl Generate for Entry {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub contract C {
+                recv {
+                    _ uses (missing) {}
+                }
+            }
+        }
+    }
+}
+pub mod api with (Entry)
+"#,
+        Target::Evm,
+        "8-0051",
+        1,
+        None,
+        "pub mod api with (Entry)",
+    );
+
+    check_expanded_spans(
+        "recv_two_missing_effects",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct Entry {}
+impl Generate for Entry {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub contract C {
+                recv {
+                    _ uses (missing, also_missing) {}
+                }
+            }
+        }
+    }
+}
+pub mod api with (Entry)
+"#,
+        Target::Evm,
+        "8-0051",
+        2,
+        None,
+        "pub mod api with (Entry)",
+    );
+
+    check_expanded_spans(
+        "init_two_missing_effects",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct Entry {}
+impl Generate for Entry {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub contract C {
+                init() uses (missing, also_missing) {}
+            }
+        }
+    }
+}
+pub mod api with (Entry)
+"#,
+        Target::Evm,
+        "8-0051",
+        2,
+        None,
+        "pub mod api with (Entry)",
+    );
+
+    check_expanded_spans(
+        "native_one_contract",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub contract First {} }
+    }
+}
+pub mod api with (Make)
+"#,
+        Target::Native,
+        "8-0170",
+        1,
+        Some(1),
+        "pub mod api with (Make)",
+    );
+
+    check_expanded_spans(
+        "native_two_contracts",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct Make {}
+impl Generate for Make {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub contract First {}
+            pub contract Second {}
+        }
+    }
+}
+pub mod api with (Make)
+"#,
+        Target::Native,
+        "8-0170",
+        1,
+        Some(2),
+        "pub mod api with (Make)",
+    );
+
+    check_expanded_spans(
+        "generated_uses",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct UseGen {}
+impl Generate for UseGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            use missing_one
+            use missing_two::{a, b}
+        }
+    }
+}
+pub mod api with (UseGen)
+"#,
+        Target::Evm,
+        "2-0002",
+        2,
+        None,
+        "pub mod api with (UseGen)",
+    );
+}
+
+#[test]
+fn generated_contract_and_use_spans_generalize() {
+    use common::diagnostics::{SpanKind, cmp_complete_diagnostics};
+
+    let check_cases = |name: &str, source: &str, expected: &[(&str, usize)], request_text: &str| {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse(&format!("file:///generated_diag_var_{name}.fe")).unwrap(),
+            Some(source.to_string()),
+        );
+        let top_mod = db.top_mod(file);
+        let req_start = source
+            .find(request_text)
+            .expect("request snippet in source");
+        let req_range = req_start..req_start + request_text.len();
+        let mut diags = db.run_on_top_mod(top_mod).finalize(&db);
+        diags.sort_by(cmp_complete_diagnostics);
+        let formatted = db.format_complete_diagnostics(&diags);
+        for &(expected_code, expected_count) in expected {
+            let matching: Vec<_> = diags
+                .iter()
+                .filter(|diag| diag.error_code.to_string() == expected_code)
+                .collect();
+            assert_eq!(
+                matching.len(),
+                expected_count,
+                "case `{name}` expected {expected_count}x {expected_code}, got:\n{formatted}"
+            );
+            for diag in matching {
+                let span = diag.primary_span().unwrap_or_else(|| {
+                    panic!("case `{name}` lost primary span for {expected_code}:\n{formatted}")
+                });
+                assert_eq!(span.file, file, "case `{name}`:\n{formatted}");
+                assert_eq!(span.kind, SpanKind::Expanded, "case `{name}`:\n{formatted}");
+                assert_eq!(
+                    std::ops::Range::<usize>::from(span.range),
+                    req_range,
+                    "case `{name}` span for {expected_code} must point at request site:\n{formatted}"
+                );
+            }
+        }
+    };
+
+    check_cases(
+        "generated_desugared_use_leaves",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+pub mod ok_mod {}
+struct UseLeafGen {}
+impl Generate for UseLeafGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            use super::ok_mod::{missing_a, missing_b}
+        }
+    }
+}
+pub mod api with (UseLeafGen)
+"#,
+        &[("2-0002", 2)],
+        "pub mod api with (UseLeafGen)",
+    );
+
+    check_cases(
+        "nested_mod_generated_contract_and_use",
+        r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+struct NestedGen {}
+impl Generate for NestedGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub mod inner {
+                pub contract C uses (missing_ctx) {}
+                use missing_nested::{a, b}
+            }
+        }
+    }
+}
+pub mod api with (NestedGen)
+"#,
+        &[("8-0051", 1), ("2-0002", 1)],
+        "pub mod api with (NestedGen)",
+    );
+
+    check_cases(
+        "derived_impl_generated_uses",
+        r#"use core::derive::Derive
+use core::meta::{Code, Item}
+use core::reflect::Reflect
+pub mod ok_mod {}
+trait Check {
+    fn check()
+}
+struct Target {}
+struct BadUseDerive {}
+impl Derive<trait Check> for BadUseDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        quote {
+            fn check() {
+                use missing_plain
+                use ingot::ok_mod::{missing_x, missing_y}
+            }
+        }
+    }
+}
+impl Check for Target with (BadUseDerive)
+"#,
+        &[("2-0002", 3)],
+        "impl Check for Target with (BadUseDerive)",
+    );
+}

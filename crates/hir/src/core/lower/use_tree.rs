@@ -17,7 +17,7 @@ impl<'db> Use<'db> {
             let path = Partial::Absent;
             let alias = None;
             let top_mod = ctxt.top_mod();
-            let origin = HirOrigin::raw(&ast);
+            let origin = ctxt.origin_for(&ast);
             let use_ = Self::new(ctxt.db(), id, attributes, path, alias, vis, top_mod, origin);
             ctxt.leave_item_scope(use_);
             return vec![use_];
@@ -32,7 +32,7 @@ impl<'db> Use<'db> {
                 .alias()
                 .map(|alias| UseAlias::lower_ast_partial(ctxt, alias));
             let top_mod = ctxt.top_mod();
-            let origin = HirOrigin::raw(&ast);
+            let origin = ctxt.origin_for(&ast);
             let use_ = Self::new(ctxt.db(), id, attributes, path, alias, vis, top_mod, origin);
             ctxt.leave_item_scope(use_);
             return vec![use_];
@@ -138,7 +138,7 @@ fn decompose_tree<'db>(
     Option<Partial<UseAlias<'db>>>,
     UseDesugared,
 )> {
-    let use_desugared = UseDesugared::new(&ast);
+    let use_desugared = UseDesugared::new(&ast, ctxt.generated_origin);
     decompose_subtree(ctxt, use_tree, (vec![], use_desugared))
         .into_iter()
         .map(|(ast_segs, alias, desugared)| {

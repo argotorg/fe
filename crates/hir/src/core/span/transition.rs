@@ -477,6 +477,7 @@ impl DesugaredOrigin {
                 path,
                 alias,
                 focus,
+                ..
             }) => match focus {
                 DesugaredUseFocus::Root => use_root.syntax_node_ptr().to_node(&root).text_range(),
                 DesugaredUseFocus::Path => {

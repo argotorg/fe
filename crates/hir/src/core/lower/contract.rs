@@ -131,7 +131,7 @@ impl<'db> Contract<'db> {
             ContractRecvListId::new(ctxt.db(), data)
         };
 
-        let origin = HirOrigin::raw(&ast);
+        let origin = ctxt.origin_for(&ast);
         let contract = Self::new(
             ctxt.db(),
             id,
@@ -262,7 +262,7 @@ fn lower_contract_init<'db>(
     if quoted {
         ctxt.pop_quote_capture_shadows();
     }
-    let origin = HirOrigin::raw(&init_ast);
+    let origin = ctxt.origin_for(&init_ast);
 
     ContractInit::new(
         db,
