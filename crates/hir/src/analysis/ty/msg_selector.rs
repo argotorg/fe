@@ -174,7 +174,14 @@ fn field_abi_failures<'db>(
                 db,
                 ConcreteTypeView::new(field_ty, source),
             ) {
-                Err(AbiTypeError::Recursive(_)) => FieldAbiFailure::ReportedElsewhere,
+                Err(AbiTypeError::Recursive {
+                    reported_at_definition: true,
+                    ..
+                }) => FieldAbiFailure::ReportedElsewhere,
+                Err(AbiTypeError::Recursive {
+                    message,
+                    reported_at_definition: false,
+                }) => FieldAbiFailure::Unsupported(message),
                 Err(AbiTypeError::InvalidConst { cause, message }) => {
                     FieldAbiFailure::InvalidConst { cause, message }
                 }
@@ -295,36 +302,53 @@ fn check_variant_return_abi_requirements<'db>(
         scope,
         assumptions,
     );
-    // Match JSON ABI emission: a top-level tuple return denotes multi-value outputs.
-    let output_views: Vec<_> = if ret_ty.is_tuple(db) {
-        let canonical_elems = ret_ty.field_types(db);
-        let source_elems = source_ret_ty.field_types(db);
-        if source_ret_ty.is_tuple(db) && source_elems.len() == canonical_elems.len() {
-            canonical_elems
-                .into_iter()
-                .zip(source_elems)
-                .map(|(canonical, source)| ConcreteTypeView::new(canonical, source))
-                .collect()
-        } else {
-            canonical_elems
-                .into_iter()
-                .map(ConcreteTypeView::identity)
-                .collect()
-        }
-    } else {
-        vec![ConcreteTypeView::new(ret_ty, source_ret_ty)]
-    };
-
     let primary_range = msg_variant_ret_ty(db, top_mod, struct_).map_or_else(
         || msg_variant_focus_range(db, top_mod, struct_, MsgDesugaredFocus::Selector),
         |ty| ty.syntax().text_range(),
     );
+    // Match JSON ABI emission: a top-level tuple return denotes multi-value outputs.
+    let output_views: Vec<_> = if ret_ty.is_tuple(db) {
+        let canonical_elems = ret_ty.field_types(db);
+        let source_elems = source_ret_ty.field_types(db);
+        if !source_ret_ty.is_tuple(db) || source_elems.len() != canonical_elems.len() {
+            diags.push(Box::new(MsgDiagnostic {
+                kind: MsgDiagnosticKind::UnsupportedAbiReturn {
+                    ty: ret_ty.pretty_print(db).to_string(),
+                    reason: "ABI source and canonical tuple shapes differ".to_string(),
+                },
+                file: top_mod.file(db),
+                primary_range,
+                secondary_range: None,
+                variant_name: variant_name.to_string(),
+            }));
+            return;
+        }
+        canonical_elems
+            .into_iter()
+            .zip(source_elems)
+            .map(|(canonical, source)| ConcreteTypeView::new(canonical, source))
+            .collect()
+    } else {
+        vec![ConcreteTypeView::new(ret_ty, source_ret_ty)]
+    };
+
     for view in output_views {
         if view.canonical.has_invalid(db) {
             continue;
         }
         let kind = match semantic_ty_to_abi_desc_with_source(db, view) {
-            Ok(_) | Err(AbiTypeError::Recursive(_)) => continue,
+            Ok(_)
+            | Err(AbiTypeError::Recursive {
+                reported_at_definition: true,
+                ..
+            }) => continue,
+            Err(AbiTypeError::Recursive {
+                message,
+                reported_at_definition: false,
+            }) => MsgDiagnosticKind::UnsupportedAbiReturn {
+                ty: view.canonical.pretty_print(db).to_string(),
+                reason: message,
+            },
             Err(AbiTypeError::InvalidConst { cause, message }) => {
                 let span = impl_trait.span().associated_type(assoc_idx).ty().into();
                 if let Some(diag) = diag_from_invalid_cause(span, &cause) {

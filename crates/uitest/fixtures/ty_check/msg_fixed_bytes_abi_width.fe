@@ -7,6 +7,15 @@ struct WrappedBad {
     inner: FixedBytes<0>,
 }
 
+struct IndirectRecursive {
+    children: DynArray<IndirectRecursive>,
+    invalid: FixedBytes<0>,
+}
+
+struct DivBytes<const N: usize> {
+    inner: FixedBytes<{ 10 / N }>,
+}
+
 msg FixedBytesWidths {
     #[selector = sol("empty((uint256))")]
     Empty { input: FixedBytes<0> },
@@ -50,6 +59,15 @@ msg FixedBytesWidths {
     #[selector = sol("return_tuple_wide()")]
     ReturnTupleWide {} -> (u256, FixedBytes<33>),
 
+    #[selector = 0x1234567a]
+    IndirectRecursiveField { node: IndirectRecursive },
+
+    #[selector = 0x1234567b]
+    IndirectRecursiveReturn {} -> IndirectRecursive,
+
+    #[selector = 0x1234567c]
+    ReturnTupleDivZero {} -> (u256, DivBytes<0>),
+
     // Valid controls.
     #[selector = sol("one(bytes1)")]
     One { input: FixedBytes<1> },
@@ -80,8 +98,13 @@ msg FixedBytesWidths {
 }
 
 pub contract BadInit {
-    init(zero: FixedBytes<0>, wide: FixedBytes<33>, nested: (u256, FixedBytes<65536>)) {
-        let _ = (zero, wide, nested)
+    init(
+        zero: FixedBytes<0>,
+        wide: FixedBytes<33>,
+        nested: (u256, FixedBytes<65536>),
+        recursive: IndirectRecursive,
+    ) {
+        let _ = (zero, wide, nested, recursive)
     }
 }
 

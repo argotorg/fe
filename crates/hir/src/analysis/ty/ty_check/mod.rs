@@ -2328,7 +2328,20 @@ impl<'db> TyChecker<'db> {
                             ConcreteTypeView::new(ty, source),
                         ) {
                             Ok(_)
-                            | Err(crate::analysis::ty::abi_ty::AbiTypeError::Recursive(_)) => {}
+                            | Err(crate::analysis::ty::abi_ty::AbiTypeError::Recursive {
+                                reported_at_definition: true,
+                                ..
+                            }) => {}
+                            Err(crate::analysis::ty::abi_ty::AbiTypeError::Recursive {
+                                message,
+                                reported_at_definition: false,
+                            }) => {
+                                self.push_diag(BodyDiag::UnsupportedContractInitParamAbiType {
+                                    primary: span,
+                                    ty,
+                                    reason: message,
+                                });
+                            }
                             Err(crate::analysis::ty::abi_ty::AbiTypeError::InvalidConst {
                                 cause,
                                 message,

@@ -4,169 +4,211 @@ expression: diags
 input_file: fixtures/ty_check/msg_fixed_bytes_abi_width.fe
 ---
 error[9-0008]: unsupported ABI field type in msg variant `Empty`
-   ┌─ msg_fixed_bytes_abi_width.fe:12:20
+   ┌─ msg_fixed_bytes_abi_width.fe:21:20
    │
-12 │     Empty { input: FixedBytes<0> },
+21 │     Empty { input: FixedBytes<0> },
    │                    ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI field type in msg variant `Wide`
-   ┌─ msg_fixed_bytes_abi_width.fe:15:19
+   ┌─ msg_fixed_bytes_abi_width.fe:24:19
    │
-15 │     Wide { input: FixedBytes<33> },
+24 │     Wide { input: FixedBytes<33> },
    │                   ^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
 
 error[9-0008]: unsupported ABI field type in msg variant `Huge`
-   ┌─ msg_fixed_bytes_abi_width.fe:18:19
+   ┌─ msg_fixed_bytes_abi_width.fe:27:19
    │
-18 │     Huge { input: FixedBytes<65536> },
+27 │     Huge { input: FixedBytes<65536> },
    │                   ^^^^^^^^^^^^^^^^^ `FixedBytes<65536>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<65536>`: `FixedBytes` width must be between 1 and 32, got 65536
 
 error[9-0008]: unsupported ABI field type in msg variant `NumericSelector`
-   ┌─ msg_fixed_bytes_abi_width.fe:21:30
+   ┌─ msg_fixed_bytes_abi_width.fe:30:30
    │
-21 │     NumericSelector { input: FixedBytes<0> },
+30 │     NumericSelector { input: FixedBytes<0> },
    │                              ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI field type in msg variant `ComputedZero`
-   ┌─ msg_fixed_bytes_abi_width.fe:24:27
+   ┌─ msg_fixed_bytes_abi_width.fe:33:27
    │
-24 │     ComputedZero { input: FixedBytes<{ 1 - 1 }> },
+33 │     ComputedZero { input: FixedBytes<{ 1 - 1 }> },
    │                           ^^^^^^^^^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI field type in msg variant `ComputedWide`
-   ┌─ msg_fixed_bytes_abi_width.fe:27:27
+   ┌─ msg_fixed_bytes_abi_width.fe:36:27
    │
-27 │     ComputedWide { input: FixedBytes<{ 32 + 1 }> },
+36 │     ComputedWide { input: FixedBytes<{ 32 + 1 }> },
    │                           ^^^^^^^^^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
 
 error[9-0008]: unsupported ABI field type in msg variant `Aliased`
-   ┌─ msg_fixed_bytes_abi_width.fe:30:22
+   ┌─ msg_fixed_bytes_abi_width.fe:39:22
    │
-30 │     Aliased { input: ZeroBytes },
+39 │     Aliased { input: ZeroBytes },
    │                      ^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI field type in msg variant `InTuple`
-   ┌─ msg_fixed_bytes_abi_width.fe:33:22
+   ┌─ msg_fixed_bytes_abi_width.fe:42:22
    │
-33 │     InTuple { input: (FixedBytes<0>, u256) },
+42 │     InTuple { input: (FixedBytes<0>, u256) },
    │                      ^^^^^^^^^^^^^^^^^^^^^ `(FixedBytes<0>, u256)` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI field type in msg variant `InArray`
-   ┌─ msg_fixed_bytes_abi_width.fe:36:22
+   ┌─ msg_fixed_bytes_abi_width.fe:45:22
    │
-36 │     InArray { input: [FixedBytes<33>; 2] },
+45 │     InArray { input: [FixedBytes<33>; 2] },
    │                      ^^^^^^^^^^^^^^^^^^^ `[FixedBytes<33>; 2]` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
 
 error[9-0008]: unsupported ABI field type in msg variant `InDynArray`
-   ┌─ msg_fixed_bytes_abi_width.fe:39:25
+   ┌─ msg_fixed_bytes_abi_width.fe:48:25
    │
-39 │     InDynArray { input: DynArray<FixedBytes<0>> },
+48 │     InDynArray { input: DynArray<FixedBytes<0>> },
    │                         ^^^^^^^^^^^^^^^^^^^^^^^ `DynArray<FixedBytes<0>>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI field type in msg variant `InAbiStruct`
-   ┌─ msg_fixed_bytes_abi_width.fe:42:26
+   ┌─ msg_fixed_bytes_abi_width.fe:51:26
    │
-42 │     InAbiStruct { input: WrappedBad },
+51 │     InAbiStruct { input: WrappedBad },
    │                          ^^^^^^^^^^ `WrappedBad` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI return type in msg variant `ReturnZero`
-   ┌─ msg_fixed_bytes_abi_width.fe:45:22
+   ┌─ msg_fixed_bytes_abi_width.fe:54:22
    │
-45 │     ReturnZero {} -> FixedBytes<0>,
+54 │     ReturnZero {} -> FixedBytes<0>,
    │                      ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[9-0008]: unsupported ABI return type in msg variant `ReturnWideSol`
-   ┌─ msg_fixed_bytes_abi_width.fe:48:25
+   ┌─ msg_fixed_bytes_abi_width.fe:57:25
    │
-48 │     ReturnWideSol {} -> FixedBytes<33>,
+57 │     ReturnWideSol {} -> FixedBytes<33>,
    │                         ^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
 
 error[9-0008]: unsupported ABI return type in msg variant `ReturnTupleWide`
-   ┌─ msg_fixed_bytes_abi_width.fe:51:27
+   ┌─ msg_fixed_bytes_abi_width.fe:60:27
    │
-51 │     ReturnTupleWide {} -> (u256, FixedBytes<33>),
+60 │     ReturnTupleWide {} -> (u256, FixedBytes<33>),
    │                           ^^^^^^^^^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
 
-error[10-0011]: ABI field type has no Solidity type name
-   ┌─ msg_fixed_bytes_abi_width.fe:96:11
+error[9-0008]: unsupported ABI field type in msg variant `IndirectRecursiveField`
+   ┌─ msg_fixed_bytes_abi_width.fe:63:36
    │
-96 │     zero: FixedBytes<0>,
-   │           ^^^^^^^^^^^^^ `FixedBytes<0>` does not implement `SolCompat`
+63 │     IndirectRecursiveField { node: IndirectRecursive },
+   │                                    ^^^^^^^^^^^^^^^^^ `IndirectRecursive` cannot be represented in the Solidity ABI
    │
-   = the signature of an event names the Solidity type of each field, which `std::abi::SolCompat` provides
+   = recursive ABI type `IndirectRecursive`
+
+error[9-0008]: unsupported ABI return type in msg variant `IndirectRecursiveReturn`
+   ┌─ msg_fixed_bytes_abi_width.fe:66:35
+   │
+66 │     IndirectRecursiveReturn {} -> IndirectRecursive,
+   │                                   ^^^^^^^^^^^^^^^^^ `IndirectRecursive` cannot be represented in the Solidity ABI
+   │
+   = recursive ABI type `IndirectRecursive`
 
 error[10-0011]: ABI field type has no Solidity type name
-   ┌─ msg_fixed_bytes_abi_width.fe:97:11
-   │
-97 │     wide: FixedBytes<33>,
-   │           ^^^^^^^^^^^^^^ `FixedBytes<33>` does not implement `SolCompat`
-   │
-   = the signature of an event names the Solidity type of each field, which `std::abi::SolCompat` provides
+    ┌─ msg_fixed_bytes_abi_width.fe:119:11
+    │
+119 │     zero: FixedBytes<0>,
+    │           ^^^^^^^^^^^^^ `FixedBytes<0>` does not implement `SolCompat`
+    │
+    = the signature of an event names the Solidity type of each field, which `std::abi::SolCompat` provides
+
+error[10-0011]: ABI field type has no Solidity type name
+    ┌─ msg_fixed_bytes_abi_width.fe:120:11
+    │
+120 │     wide: FixedBytes<33>,
+    │           ^^^^^^^^^^^^^^ `FixedBytes<33>` does not implement `SolCompat`
+    │
+    = the signature of an event names the Solidity type of each field, which `std::abi::SolCompat` provides
 
 error[13-0007]: ABI field type has no Solidity type name
-    ┌─ msg_fixed_bytes_abi_width.fe:108:11
+    ┌─ msg_fixed_bytes_abi_width.fe:131:11
     │
-108 │     zero: FixedBytes<0>,
+131 │     zero: FixedBytes<0>,
     │           ^^^^^^^^^^^^^ `FixedBytes<0>` does not implement `SolCompat`
     │
     = the signature of a custom error names the Solidity type of each field, which `std::abi::SolCompat` provides
 
 error[13-0007]: ABI field type has no Solidity type name
-    ┌─ msg_fixed_bytes_abi_width.fe:109:11
+    ┌─ msg_fixed_bytes_abi_width.fe:132:11
     │
-109 │     wide: FixedBytes<33>,
+132 │     wide: FixedBytes<33>,
     │           ^^^^^^^^^^^^^^ `FixedBytes<33>` does not implement `SolCompat`
     │
     = the signature of a custom error names the Solidity type of each field, which `std::abi::SolCompat` provides
 
-error[8-0171]: unsupported ABI parameter type in contract `init`
-   ┌─ msg_fixed_bytes_abi_width.fe:83:16
+error[3-0025]: division by zero in const context
+   ┌─ msg_fixed_bytes_abi_width.fe:16:25
    │
-83 │     init(zero: FixedBytes<0>, wide: FixedBytes<33>, nested: (u256, FixedBytes<65536>)) {
-   │                ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+16 │     inner: FixedBytes<{ 10 / N }>,
+   │                         ^^^^^^ cannot divide by zero
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ msg_fixed_bytes_abi_width.fe:66:35
    │
-   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+66 │     IndirectRecursiveReturn {} -> IndirectRecursive,
+   │                                   ^^^^^^^^^^^^^^^^^ `IndirectRecursive` doesn't implement `Decode<Sol>`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ msg_fixed_bytes_abi_width.fe:69:30
+   │
+69 │     ReturnTupleDivZero {} -> (u256, DivBytes<0>),
+   │                              ^^^^^^^^^^^^^^^^^^^ `(u256, DivBytes<0>)` doesn't implement `Decode<Sol>`
 
 error[8-0171]: unsupported ABI parameter type in contract `init`
-   ┌─ msg_fixed_bytes_abi_width.fe:83:37
-   │
-83 │     init(zero: FixedBytes<0>, wide: FixedBytes<33>, nested: (u256, FixedBytes<65536>)) {
-   │                                     ^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
-   │
-   = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+    ┌─ msg_fixed_bytes_abi_width.fe:102:15
+    │
+102 │         zero: FixedBytes<0>,
+    │               ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+    │
+    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
 
 error[8-0171]: unsupported ABI parameter type in contract `init`
-   ┌─ msg_fixed_bytes_abi_width.fe:83:61
-   │
-83 │     init(zero: FixedBytes<0>, wide: FixedBytes<33>, nested: (u256, FixedBytes<65536>)) {
-   │                                                             ^^^^^^^^^^^^^^^^^^^^^^^^^ `(u256, FixedBytes<65536>)` cannot be represented in the Solidity ABI
-   │
-   = unsupported ABI type `FixedBytes<65536>`: `FixedBytes` width must be between 1 and 32, got 65536
+    ┌─ msg_fixed_bytes_abi_width.fe:103:15
+    │
+103 │         wide: FixedBytes<33>,
+    │               ^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
+    │
+    = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+
+error[8-0171]: unsupported ABI parameter type in contract `init`
+    ┌─ msg_fixed_bytes_abi_width.fe:104:17
+    │
+104 │         nested: (u256, FixedBytes<65536>),
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^ `(u256, FixedBytes<65536>)` cannot be represented in the Solidity ABI
+    │
+    = unsupported ABI type `FixedBytes<65536>`: `FixedBytes` width must be between 1 and 32, got 65536
+
+error[8-0171]: unsupported ABI parameter type in contract `init`
+    ┌─ msg_fixed_bytes_abi_width.fe:105:20
+    │
+105 │         recursive: IndirectRecursive,
+    │                    ^^^^^^^^^^^^^^^^^ `IndirectRecursive` cannot be represented in the Solidity ABI
+    │
+    = recursive ABI type `IndirectRecursive`

@@ -54,7 +54,12 @@ pub struct AbiComponent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AbiTypeError<'db> {
     /// The type contains an invalid nominal recursion cycle.
-    Recursive(String),
+    Recursive {
+        message: String,
+        /// Whether `AdtDefAnalysisPass` already reports this cycle at a cycle
+        /// member's definition.
+        reported_at_definition: bool,
+    },
     /// The type has no supported Solidity ABI representation.
     Unsupported(String),
     /// A concrete const in the ABI shape failed evaluation at its source.
@@ -73,7 +78,7 @@ impl AbiTypeError<'_> {
 impl fmt::Display for AbiTypeError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Recursive(message)
+            Self::Recursive { message, .. }
             | Self::Unsupported(message)
             | Self::InvalidConst { message, .. } => message.fmt(f),
         }
@@ -272,15 +277,15 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
                     {
                         return Ok(AbiTypeDesc::simple(sol_type));
                     }
-                    if adt_ref
-                        .as_adt(db)
-                        .recursive_cycle_through_arguments(db)
-                        .is_some()
-                    {
-                        return Err(AbiTypeError::Recursive(format!(
-                            "recursive ABI type `{}`",
-                            ty.pretty_print(db)
-                        )));
+                    if let Some(cycle) = adt_ref.as_adt(db).recursive_cycle_through_arguments(db) {
+                        let reported_at_definition = cycle.iter().any(|member| {
+                            crate::analysis::ty::adt_reported_recursive_cycle(db, member.adt)
+                                .is_some()
+                        });
+                        return Err(AbiTypeError::Recursive {
+                            message: format!("recursive ABI type `{}`", ty.pretty_print(db)),
+                            reported_at_definition,
+                        });
                     }
                     if source.adt_def(db) != Some(adt_ref.as_adt(db))
                         || source.generic_args(db).len() != ty.generic_args(db).len()
