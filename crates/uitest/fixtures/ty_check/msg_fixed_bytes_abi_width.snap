@@ -90,3 +90,83 @@ error[9-0008]: unsupported ABI field type in msg variant `InAbiStruct`
    │                          ^^^^^^^^^^ `WrappedBad` cannot be represented in the Solidity ABI
    │
    = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI return type in msg variant `ReturnZero`
+   ┌─ msg_fixed_bytes_abi_width.fe:45:22
+   │
+45 │     ReturnZero {} -> FixedBytes<0>,
+   │                      ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI return type in msg variant `ReturnWideSol`
+   ┌─ msg_fixed_bytes_abi_width.fe:48:25
+   │
+48 │     ReturnWideSol {} -> FixedBytes<33>,
+   │                         ^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+
+error[9-0008]: unsupported ABI return type in msg variant `ReturnTupleWide`
+   ┌─ msg_fixed_bytes_abi_width.fe:51:27
+   │
+51 │     ReturnTupleWide {} -> (u256, FixedBytes<33>),
+   │                           ^^^^^^^^^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+
+error[10-0011]: ABI field type has no Solidity type name
+   ┌─ msg_fixed_bytes_abi_width.fe:96:11
+   │
+96 │     zero: FixedBytes<0>,
+   │           ^^^^^^^^^^^^^ `FixedBytes<0>` does not implement `SolCompat`
+   │
+   = the signature of an event names the Solidity type of each field, which `std::abi::SolCompat` provides
+
+error[10-0011]: ABI field type has no Solidity type name
+   ┌─ msg_fixed_bytes_abi_width.fe:97:11
+   │
+97 │     wide: FixedBytes<33>,
+   │           ^^^^^^^^^^^^^^ `FixedBytes<33>` does not implement `SolCompat`
+   │
+   = the signature of an event names the Solidity type of each field, which `std::abi::SolCompat` provides
+
+error[13-0007]: ABI field type has no Solidity type name
+    ┌─ msg_fixed_bytes_abi_width.fe:108:11
+    │
+108 │     zero: FixedBytes<0>,
+    │           ^^^^^^^^^^^^^ `FixedBytes<0>` does not implement `SolCompat`
+    │
+    = the signature of a custom error names the Solidity type of each field, which `std::abi::SolCompat` provides
+
+error[13-0007]: ABI field type has no Solidity type name
+    ┌─ msg_fixed_bytes_abi_width.fe:109:11
+    │
+109 │     wide: FixedBytes<33>,
+    │           ^^^^^^^^^^^^^^ `FixedBytes<33>` does not implement `SolCompat`
+    │
+    = the signature of a custom error names the Solidity type of each field, which `std::abi::SolCompat` provides
+
+error[8-0171]: unsupported ABI parameter type in contract `init`
+   ┌─ msg_fixed_bytes_abi_width.fe:83:16
+   │
+83 │     init(zero: FixedBytes<0>, wide: FixedBytes<33>, nested: (u256, FixedBytes<65536>)) {
+   │                ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[8-0171]: unsupported ABI parameter type in contract `init`
+   ┌─ msg_fixed_bytes_abi_width.fe:83:37
+   │
+83 │     init(zero: FixedBytes<0>, wide: FixedBytes<33>, nested: (u256, FixedBytes<65536>)) {
+   │                                     ^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+
+error[8-0171]: unsupported ABI parameter type in contract `init`
+   ┌─ msg_fixed_bytes_abi_width.fe:83:61
+   │
+83 │     init(zero: FixedBytes<0>, wide: FixedBytes<33>, nested: (u256, FixedBytes<65536>)) {
+   │                                                             ^^^^^^^^^^^^^^^^^^^^^^^^^ `(u256, FixedBytes<65536>)` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<65536>`: `FixedBytes` width must be between 1 and 32, got 65536

@@ -388,17 +388,25 @@ fn array_len_to_string<'db>(
             message: cause.pretty_print(db),
             cause,
         }),
-        Ok(None) | Err(ConcreteArrayLengthError::Mismatch) => {
-            Err(AbiTypeError::unsupported(format!(
-                "array length `{}` is not a concrete integer",
-                ty.pretty_print(db)
-            )))
-        }
+        Err(ConcreteArrayLengthError::Mismatch) => Err(AbiTypeError::unsupported(format!(
+            "ABI source and canonical array lengths differ: `{}` vs `{}`",
+            source.pretty_print(db),
+            ty.pretty_print(db)
+        ))),
+        Ok(None) => Err(AbiTypeError::unsupported(format!(
+            "array length `{}` is not a concrete integer",
+            ty.pretty_print(db)
+        ))),
     }
 }
 
-fn is_std_adt_at<'db>(db: &'db dyn HirAnalysisDb, adt_ref: AdtRef<'db>, path: &str) -> bool {
-    adt_ref.scope().ingot(db).kind(db) == IngotKind::Std
+fn is_lib_adt_at<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt_ref: AdtRef<'db>,
+    kind: IngotKind,
+    path: &str,
+) -> bool {
+    adt_ref.scope().ingot(db).kind(db) == kind
         && resolve_lib_type_path(db, adt_ref.scope(), path).and_then(|ty| ty.adt_def(db))
             == Some(adt_ref.as_adt(db))
 }
@@ -407,7 +415,7 @@ fn is_std_address_ty<'db>(db: &'db dyn HirAnalysisDb, adt_ref: AdtRef<'db>) -> b
     adt_ref
         .name(db)
         .is_some_and(|name| name.data(db) == "Address")
-        && is_std_adt_at(db, adt_ref, "std::evm::Address")
+        && is_lib_adt_at(db, adt_ref, IngotKind::Std, "std::evm::Address")
 }
 
 fn std_dyn_array_elem_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
@@ -421,16 +429,18 @@ fn std_dyn_array_elem_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Opti
     };
     let adt_ref = adt.adt_ref(db);
     let name = adt_ref.name(db)?;
-    if name.data(db) != "DynArray" || !is_std_adt_at(db, adt_ref, "std::abi::DynArray") {
+    if name.data(db) != "DynArray"
+        || !is_lib_adt_at(db, adt_ref, IngotKind::Std, "std::abi::DynArray")
+    {
         return None;
     }
 
     args.first().copied()
 }
 
-fn is_core_adt_named(db: &dyn HirAnalysisDb, ty: TyId<'_>, expected_name: &str) -> bool {
+fn is_core_abi_adt(db: &dyn HirAnalysisDb, ty: TyId<'_>, expected_name: &str, path: &str) -> bool {
     if let Some((_, inner)) = ty.as_capability(db) {
-        return is_core_adt_named(db, inner, expected_name);
+        return is_core_abi_adt(db, inner, expected_name, path);
     }
 
     let base = ty.base_ty(db);
@@ -438,23 +448,18 @@ fn is_core_adt_named(db: &dyn HirAnalysisDb, ty: TyId<'_>, expected_name: &str) 
         return false;
     };
     let adt_ref = adt.adt_ref(db);
-    let Some(name) = adt_ref.name(db) else {
-        return false;
-    };
-    if name.data(db) != expected_name {
-        return false;
-    }
-
-    base.ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+    adt_ref
+        .name(db)
+        .is_some_and(|name| name.data(db) == expected_name)
+        && is_lib_adt_at(db, adt_ref, IngotKind::Core, path)
 }
 
 fn is_core_bytes_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> bool {
-    is_core_adt_named(db, ty, "Bytes")
+    is_core_abi_adt(db, ty, "Bytes", "core::abi::Bytes")
 }
 
 fn is_core_dyn_string_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> bool {
-    is_core_adt_named(db, ty, "DynString")
+    is_core_abi_adt(db, ty, "DynString", "core::abi::DynString")
 }
 
 pub(crate) fn is_dynamic_event_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> bool {
@@ -627,12 +632,17 @@ fn std_sol_compat_abi_type<'db>(
 
     // The `std::evm::units` newtypes are plain `uint256` words.
     if matches!(name.as_str(), "Wei" | "Timestamp" | "Duration")
-        && is_std_adt_at(db, adt_ref, &format!("std::evm::units::{name}"))
+        && is_lib_adt_at(
+            db,
+            adt_ref,
+            IngotKind::Std,
+            &format!("std::evm::units::{name}"),
+        )
     {
         return Ok(Some("uint256".to_string()));
     }
 
-    if name == "FixedBytes" && is_std_adt_at(db, adt_ref, "std::abi::FixedBytes") {
+    if name == "FixedBytes" && is_lib_adt_at(db, adt_ref, IngotKind::Std, "std::abi::FixedBytes") {
         let (_, args) = ty.decompose_ty_app(db);
         let (_, source_args) = source.decompose_ty_app(db);
         if source.adt_def(db) != Some(adt_ref.as_adt(db)) || args.len() != source_args.len() {
@@ -665,7 +675,12 @@ fn std_sol_compat_abi_type<'db>(
     };
     if (8..=256).contains(&bits)
         && bits.is_multiple_of(8)
-        && is_std_adt_at(db, adt_ref, &format!("std::abi::sol::{name}"))
+        && is_lib_adt_at(
+            db,
+            adt_ref,
+            IngotKind::Std,
+            &format!("std::abi::sol::{name}"),
+        )
     {
         Ok(Some(format!("{prefix}{bits}")))
     } else {
@@ -696,13 +711,16 @@ fn fixed_bytes_len<'db>(
             message: cause.pretty_print(db),
             cause,
         }),
-        Ok(None) | Err(ConcreteArrayLengthError::Mismatch) => {
-            Err(AbiTypeError::unsupported(format!(
-                "unsupported ABI type `{}`: `FixedBytes` width `{}` is not a concrete integer",
-                ty.pretty_print(db),
-                len_ty.pretty_print(db)
-            )))
-        }
+        Err(ConcreteArrayLengthError::Mismatch) => Err(AbiTypeError::unsupported(format!(
+            "ABI source and canonical `FixedBytes` widths differ: `{}` vs `{}`",
+            source_len.pretty_print(db),
+            len_ty.pretty_print(db)
+        ))),
+        Ok(None) => Err(AbiTypeError::unsupported(format!(
+            "unsupported ABI type `{}`: `FixedBytes` width `{}` is not a concrete integer",
+            ty.pretty_print(db),
+            len_ty.pretty_print(db)
+        ))),
     }
 }
 
@@ -826,5 +844,50 @@ pub fn suggested_fe_type_for_sol_type(sol_ty: &str) -> Option<String> {
         Some(format!("{native_prefix}{bits}"))
     } else {
         Some(format!("std::abi::{wrapper_prefix}{bits}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::ty::ty_check::check_func_body;
+    use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    #[test]
+    fn mismatched_concrete_lengths_report_disagreement() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "mismatched_lengths.fe".into(),
+            "fn pair(a: [u8; 2], b: [u8; 3]) { let _ = (a, b) }\n",
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let func = find_func(&db, top_mod, "pair");
+        let (_, typed_body) = check_func_body(&db, func);
+        let arr_a = typed_body.binding_ty(&db, typed_body.param_binding(0).expect("param 0"));
+        let arr_b = typed_body.binding_ty(&db, typed_body.param_binding(1).expect("param 1"));
+
+        let err = semantic_ty_to_abi_desc_with_source(&db, ConcreteTypeView::new(arr_a, arr_b))
+            .expect_err("mismatched array lengths");
+        assert!(
+            matches!(
+                &err,
+                AbiTypeError::Unsupported(msg)
+                    if msg.contains("ABI source and canonical array lengths differ")
+            ),
+            "unexpected array mismatch error: {err:?}"
+        );
+
+        let (_, args_a) = arr_a.decompose_ty_app(&db);
+        let (_, args_b) = arr_b.decompose_ty_app(&db);
+        let err = fixed_bytes_len(&db, arr_a, args_a[1], args_b[1])
+            .expect_err("mismatched FixedBytes widths");
+        assert!(
+            matches!(
+                &err,
+                AbiTypeError::Unsupported(msg)
+                    if msg.contains("ABI source and canonical `FixedBytes` widths differ")
+            ),
+            "unexpected FixedBytes mismatch error: {err:?}"
+        );
     }
 }

@@ -2322,6 +2322,36 @@ impl<'db> TyChecker<'db> {
                         }
                         Ok(Some(_)) => {}
                     }
+                    if !param.is_self_param(self.db) {
+                        match crate::analysis::ty::abi_ty::semantic_ty_to_abi_desc_with_source(
+                            self.db,
+                            ConcreteTypeView::new(ty, source),
+                        ) {
+                            Ok(_)
+                            | Err(crate::analysis::ty::abi_ty::AbiTypeError::Recursive(_)) => {}
+                            Err(crate::analysis::ty::abi_ty::AbiTypeError::InvalidConst {
+                                cause,
+                                message,
+                            }) => {
+                                if let Some(diag) = diag_from_invalid_cause(span.clone(), &cause) {
+                                    self.push_diag(diag);
+                                } else {
+                                    self.push_diag(BodyDiag::UnsupportedContractInitParamAbiType {
+                                        primary: span,
+                                        ty,
+                                        reason: message,
+                                    });
+                                }
+                            }
+                            Err(crate::analysis::ty::abi_ty::AbiTypeError::Unsupported(reason)) => {
+                                self.push_diag(BodyDiag::UnsupportedContractInitParamAbiType {
+                                    primary: span,
+                                    ty,
+                                    reason,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             BodyOwner::Const(_)

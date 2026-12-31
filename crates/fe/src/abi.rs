@@ -939,7 +939,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 0",
+                "`FixedBytes` width must be between 1 and 32, got 0",
             ),
             (
                 "msg input wide",
@@ -957,7 +957,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 33",
+                "`FixedBytes` width must be between 1 and 32, got 33",
             ),
             (
                 "msg input huge",
@@ -975,7 +975,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 65536",
+                "`FixedBytes` width must be between 1 and 32, got 65536",
             ),
             (
                 "msg input computed wide",
@@ -993,7 +993,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 33",
+                "`FixedBytes` width must be between 1 and 32, got 33",
             ),
             (
                 "msg return zero",
@@ -1011,7 +1011,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 0",
+                "`FixedBytes` width must be between 1 and 32, got 0",
             ),
             (
                 "msg return tuple wide",
@@ -1029,7 +1029,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 33",
+                "`FixedBytes` width must be between 1 and 32, got 33",
             ),
             (
                 "init param zero",
@@ -1040,7 +1040,7 @@ pub contract Foo {
     init(input: FixedBytes<0>) { let _ = input }
 }
 "#,
-                "got 0",
+                "`FixedBytes` width must be between 1 and 32, got 0",
             ),
             (
                 "init param wide",
@@ -1051,7 +1051,7 @@ pub contract Foo {
     init(input: FixedBytes<33>) { let _ = input }
 }
 "#,
-                "got 33",
+                "`FixedBytes` width must be between 1 and 32, got 33",
             ),
             (
                 "nested abi struct",
@@ -1072,7 +1072,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 0",
+                "`FixedBytes` width must be between 1 and 32, got 0",
             ),
             (
                 "nested tuple",
@@ -1090,7 +1090,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 0",
+                "`FixedBytes` width must be between 1 and 32, got 0",
             ),
             (
                 "nested array",
@@ -1108,7 +1108,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 33",
+                "`FixedBytes` width must be between 1 and 32, got 33",
             ),
             (
                 "nested dyn array",
@@ -1126,7 +1126,7 @@ pub contract Foo {
     }
 }
 "#,
-                "got 0",
+                "`FixedBytes` width must be between 1 and 32, got 0",
             ),
         ];
 
@@ -1230,6 +1230,10 @@ fn check(
 ) {
     let _ = (valid, div_zero, trunc_zero, evm_dur)
 }
+
+fn generic_width<const N: usize>(x: FixedBytes<N>) {
+    let _ = x
+}
 "#;
 
         let temp = tempfile::tempdir().expect("create temp dir");
@@ -1275,6 +1279,30 @@ fn check(
         let evm_dur =
             abi_ty::semantic_ty_to_abi_desc(&db, param_ty(3)).expect("std::evm::Duration");
         assert_eq!(evm_dur.canonical_type, "uint256");
+
+        let generic_func = top_mod
+            .all_funcs(&db)
+            .iter()
+            .copied()
+            .find(|f| {
+                f.name(&db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&db) == "generic_width")
+            })
+            .expect("generic_width func");
+        let (_, generic_body) = hir::analysis::ty::ty_check::check_func_body(&db, generic_func);
+        let generic_ty =
+            generic_body.binding_ty(&db, generic_body.param_binding(0).expect("generic param"));
+        let generic_err =
+            abi_ty::semantic_ty_to_abi_desc(&db, generic_ty).expect_err("FixedBytes<N>");
+        assert!(
+            matches!(
+                &generic_err,
+                abi_ty::AbiTypeError::Unsupported(msg)
+                    if msg.contains("is not a concrete integer")
+            ),
+            "unexpected FixedBytes<N> error: {generic_err:?}"
+        );
 
         // `std::time::Duration` is Unix-only and wraps `u64` nanos, not `u256`.
         use common::compilation::{Arch, Os, Platform, Target};
