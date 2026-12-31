@@ -6,6 +6,7 @@
 use std::fmt;
 
 use common::ingot::IngotKind;
+use num_traits::ToPrimitive;
 use ruint::aliases::U256;
 
 use crate::analysis::HirAnalysisDb;
@@ -13,7 +14,7 @@ use crate::analysis::semantic::{
     EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
     eval_body_owner_const_with_args, sem_const_ty,
 };
-use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_trait_path};
+use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_trait_path, resolve_lib_type_path};
 use crate::analysis::ty::evidence::prove;
 use crate::analysis::ty::normalize::normalize_ty;
 use crate::analysis::ty::trait_def::{TraitInstId, assoc_const_body_template_for_trait_inst};
@@ -247,7 +248,7 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
         },
         TyData::TyBase(TyBase::Adt(adt)) => {
             let adt_ref = adt.adt_ref(db);
-            if is_std_address_ty(db, ty, adt_ref) {
+            if is_std_address_ty(db, adt_ref) {
                 return Ok(AbiTypeDesc::simple("address"));
             }
             if let Some(sol_type) = std_sol_compat_abi_type(db, ty, source, adt_ref)? {
@@ -396,15 +397,17 @@ fn array_len_to_string<'db>(
     }
 }
 
-fn is_std_address_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>, adt_ref: AdtRef<'_>) -> bool {
-    let Some(name) = adt_ref.name(db) else {
-        return false;
-    };
-    if name.data(db) != "Address" {
-        return false;
-    }
-    ty.ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Std)
+fn is_std_adt_at<'db>(db: &'db dyn HirAnalysisDb, adt_ref: AdtRef<'db>, path: &str) -> bool {
+    adt_ref.scope().ingot(db).kind(db) == IngotKind::Std
+        && resolve_lib_type_path(db, adt_ref.scope(), path).and_then(|ty| ty.adt_def(db))
+            == Some(adt_ref.as_adt(db))
+}
+
+fn is_std_address_ty<'db>(db: &'db dyn HirAnalysisDb, adt_ref: AdtRef<'db>) -> bool {
+    adt_ref
+        .name(db)
+        .is_some_and(|name| name.data(db) == "Address")
+        && is_std_adt_at(db, adt_ref, "std::evm::Address")
 }
 
 fn std_dyn_array_elem_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
@@ -418,13 +421,7 @@ fn std_dyn_array_elem_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Opti
     };
     let adt_ref = adt.adt_ref(db);
     let name = adt_ref.name(db)?;
-    if name.data(db) != "DynArray" {
-        return None;
-    }
-    if !base
-        .ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Std)
-    {
+    if name.data(db) != "DynArray" || !is_std_adt_at(db, adt_ref, "std::abi::DynArray") {
         return None;
     }
 
@@ -620,10 +617,7 @@ fn std_sol_compat_abi_type<'db>(
     source: TyId<'db>,
     adt_ref: AdtRef<'db>,
 ) -> Result<Option<String>, AbiTypeError<'db>> {
-    if !ty
-        .ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Std)
-    {
+    if adt_ref.scope().ingot(db).kind(db) != IngotKind::Std {
         return Ok(None);
     }
     let Some(name) = adt_ref.name(db) else {
@@ -632,31 +626,28 @@ fn std_sol_compat_abi_type<'db>(
     let name = name.data(db).to_string();
 
     // The `std::evm::units` newtypes are plain `uint256` words.
-    if matches!(name.as_str(), "Wei" | "Timestamp" | "Duration") {
+    if matches!(name.as_str(), "Wei" | "Timestamp" | "Duration")
+        && is_std_adt_at(db, adt_ref, &format!("std::evm::units::{name}"))
+    {
         return Ok(Some("uint256".to_string()));
     }
 
-    if name == "FixedBytes" {
+    if name == "FixedBytes" && is_std_adt_at(db, adt_ref, "std::abi::FixedBytes") {
         let (_, args) = ty.decompose_ty_app(db);
-        let source_args = source.generic_args(db);
-        let (Some(&len_ty), Some(&source_len)) = (
-            args.first().or_else(|| args.get(1)),
-            source_args.first().or_else(|| source_args.get(1)),
-        ) else {
-            return Ok(None);
-        };
-        let len = fixed_bytes_len_to_string(db, len_ty, source_len)?;
-        return Ok(len.map(|len| format!("bytes{len}")));
-    }
-
-    if let Some(rest) = name.strip_prefix("Bytes") {
-        let Ok(len) = rest.parse::<u16>() else {
-            return Ok(None);
-        };
-        if (1..=32).contains(&len) {
-            return Ok(Some(format!("bytes{len}")));
+        let (_, source_args) = source.decompose_ty_app(db);
+        if source.adt_def(db) != Some(adt_ref.as_adt(db)) || args.len() != source_args.len() {
+            return Err(AbiTypeError::unsupported(
+                "ABI source and canonical `FixedBytes` shapes differ",
+            ));
         }
-        return Ok(None);
+        let (Some(&len_ty), Some(&source_len)) = (args.first(), source_args.first()) else {
+            return Err(AbiTypeError::unsupported(format!(
+                "unsupported ABI type `{}`: `FixedBytes` is missing its byte width",
+                ty.pretty_print(db)
+            )));
+        };
+        let len = fixed_bytes_len(db, ty, len_ty, source_len)?;
+        return Ok(Some(format!("bytes{len}")));
     }
 
     // Match Uint{N} or Int{N} where N is a valid Solidity bit width (8..=256, multiple of 8)
@@ -672,23 +663,47 @@ fn std_sol_compat_abi_type<'db>(
     let Ok(bits) = digits.parse::<u16>() else {
         return Ok(None);
     };
-    if (8..=256).contains(&bits) && bits.is_multiple_of(8) {
+    if (8..=256).contains(&bits)
+        && bits.is_multiple_of(8)
+        && is_std_adt_at(db, adt_ref, &format!("std::abi::sol::{name}"))
+    {
         Ok(Some(format!("{prefix}{bits}")))
     } else {
         Ok(None)
     }
 }
 
-fn fixed_bytes_len_to_string<'db>(
+fn fixed_bytes_len<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
-    source: TyId<'db>,
-) -> Result<Option<String>, AbiTypeError<'db>> {
-    let len = array_len_to_string(db, ty, source)?;
-    let Ok(len) = len.parse::<u16>() else {
-        return Ok(None);
-    };
-    Ok((1..=32).contains(&len).then(|| len.to_string()))
+    len_ty: TyId<'db>,
+    source_len: TyId<'db>,
+) -> Result<u16, AbiTypeError<'db>> {
+    match demand_concrete_array_length(db, len_ty, source_len) {
+        Ok(Some(value)) => {
+            if let Some(len) = value.to_u16()
+                && (1..=32).contains(&len)
+            {
+                Ok(len)
+            } else {
+                Err(AbiTypeError::unsupported(format!(
+                    "unsupported ABI type `{}`: `FixedBytes` width must be between 1 and 32, got {value}",
+                    ty.pretty_print(db)
+                )))
+            }
+        }
+        Err(ConcreteArrayLengthError::Invalid(cause)) => Err(AbiTypeError::InvalidConst {
+            message: cause.pretty_print(db),
+            cause,
+        }),
+        Ok(None) | Err(ConcreteArrayLengthError::Mismatch) => {
+            Err(AbiTypeError::unsupported(format!(
+                "unsupported ABI type `{}`: `FixedBytes` width `{}` is not a concrete integer",
+                ty.pretty_print(db),
+                len_ty.pretty_print(db)
+            )))
+        }
+    }
 }
 
 /// A selector signature literal such as `transfer(address,uint256)`, split

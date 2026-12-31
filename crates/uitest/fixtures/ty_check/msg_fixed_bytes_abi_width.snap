@@ -1,0 +1,92 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/msg_fixed_bytes_abi_width.fe
+---
+error[9-0008]: unsupported ABI field type in msg variant `Empty`
+   ┌─ msg_fixed_bytes_abi_width.fe:12:20
+   │
+12 │     Empty { input: FixedBytes<0> },
+   │                    ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI field type in msg variant `Wide`
+   ┌─ msg_fixed_bytes_abi_width.fe:15:19
+   │
+15 │     Wide { input: FixedBytes<33> },
+   │                   ^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+
+error[9-0008]: unsupported ABI field type in msg variant `Huge`
+   ┌─ msg_fixed_bytes_abi_width.fe:18:19
+   │
+18 │     Huge { input: FixedBytes<65536> },
+   │                   ^^^^^^^^^^^^^^^^^ `FixedBytes<65536>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<65536>`: `FixedBytes` width must be between 1 and 32, got 65536
+
+error[9-0008]: unsupported ABI field type in msg variant `NumericSelector`
+   ┌─ msg_fixed_bytes_abi_width.fe:21:30
+   │
+21 │     NumericSelector { input: FixedBytes<0> },
+   │                              ^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI field type in msg variant `ComputedZero`
+   ┌─ msg_fixed_bytes_abi_width.fe:24:27
+   │
+24 │     ComputedZero { input: FixedBytes<{ 1 - 1 }> },
+   │                           ^^^^^^^^^^^^^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI field type in msg variant `ComputedWide`
+   ┌─ msg_fixed_bytes_abi_width.fe:27:27
+   │
+27 │     ComputedWide { input: FixedBytes<{ 32 + 1 }> },
+   │                           ^^^^^^^^^^^^^^^^^^^^^^ `FixedBytes<33>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+
+error[9-0008]: unsupported ABI field type in msg variant `Aliased`
+   ┌─ msg_fixed_bytes_abi_width.fe:30:22
+   │
+30 │     Aliased { input: ZeroBytes },
+   │                      ^^^^^^^^^ `FixedBytes<0>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI field type in msg variant `InTuple`
+   ┌─ msg_fixed_bytes_abi_width.fe:33:22
+   │
+33 │     InTuple { input: (FixedBytes<0>, u256) },
+   │                      ^^^^^^^^^^^^^^^^^^^^^ `(FixedBytes<0>, u256)` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI field type in msg variant `InArray`
+   ┌─ msg_fixed_bytes_abi_width.fe:36:22
+   │
+36 │     InArray { input: [FixedBytes<33>; 2] },
+   │                      ^^^^^^^^^^^^^^^^^^^ `[FixedBytes<33>; 2]` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<33>`: `FixedBytes` width must be between 1 and 32, got 33
+
+error[9-0008]: unsupported ABI field type in msg variant `InDynArray`
+   ┌─ msg_fixed_bytes_abi_width.fe:39:25
+   │
+39 │     InDynArray { input: DynArray<FixedBytes<0>> },
+   │                         ^^^^^^^^^^^^^^^^^^^^^^^ `DynArray<FixedBytes<0>>` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
+
+error[9-0008]: unsupported ABI field type in msg variant `InAbiStruct`
+   ┌─ msg_fixed_bytes_abi_width.fe:42:26
+   │
+42 │     InAbiStruct { input: WrappedBad },
+   │                          ^^^^^^^^^^ `WrappedBad` cannot be represented in the Solidity ABI
+   │
+   = unsupported ABI type `FixedBytes<0>`: `FixedBytes` width must be between 1 and 32, got 0
