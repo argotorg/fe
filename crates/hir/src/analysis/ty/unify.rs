@@ -1636,10 +1636,30 @@ fn expr_bodies_structurally_equal<'db>(
                     typed2.type_construct_lowering(e2),
                 ) {
                     (
-                        Some(TypeConstructLowering::Apply { base: l, args: xs }),
-                        Some(TypeConstructLowering::Apply { base: r, args: ys }),
+                        Some(TypeConstructLowering::Apply {
+                            base: l,
+                            args: xs,
+                            formed_types: l_forms,
+                            formed_alias_apps: l_apps,
+                        }),
+                        Some(TypeConstructLowering::Apply {
+                            base: r,
+                            args: ys,
+                            formed_types: r_forms,
+                            formed_alias_apps: r_apps,
+                        }),
                     ) => {
                         use super::ty_check::TypeConstructor;
+                        if xs.len() != ys.len()
+                            || l_forms.len() != r_forms.len()
+                            || l_apps.len() != r_apps.len()
+                            || !l_apps
+                                .iter()
+                                .zip(r_apps)
+                                .all(|(a, b)| a.alias == b.alias && a.args.len() == b.args.len())
+                        {
+                            return false;
+                        }
                         // TypedBody specialization already folded the base and static arguments.
                         match (l, r) {
                             (TypeConstructor::Base(a), TypeConstructor::Base(b)) => {
@@ -1649,14 +1669,29 @@ fn expr_bodies_structurally_equal<'db>(
                                 // The handle is shared, but its template still names outer parameters.
                                 use super::generic_defaults::{GenericDefault, generic_default};
                                 let mut templates = a.formed_types(db).to_vec();
+                                templates.extend(
+                                    a.formed_alias_apps(db)
+                                        .iter()
+                                        .flat_map(|app| app.args.iter().copied()),
+                                );
                                 templates.push(a.alias_to(db).instantiate_identity());
                                 for index in xs.len()..a.param_set.explicit_param_count(db) {
-                                    if let Ok(Some(GenericDefault::Type { ty, formed_types })) =
-                                        generic_default(db, a.alias.into(), index)
+                                    if let Ok(Some(GenericDefault::Type {
+                                        ty,
+                                        formed_types,
+                                        formed_alias_apps,
+                                    })) = generic_default(db, a.alias.into(), index)
                                     {
                                         templates.push(ty.instantiate_identity());
                                         templates
                                             .extend(formed_types.clone().instantiate_identity());
+                                        templates.extend(
+                                            formed_alias_apps
+                                                .clone()
+                                                .instantiate_identity()
+                                                .into_iter()
+                                                .flat_map(|app| app.args),
+                                        );
                                     }
                                 }
                                 for template in templates {
@@ -1668,17 +1703,24 @@ fn expr_bodies_structurally_equal<'db>(
                             }
                             _ => return false,
                         }
-                        return xs.len() == ys.len()
-                            && xs.iter().zip(ys).all(|(x, y)| match (x, y) {
-                                (TypeConstructArg::Local(a), TypeConstructArg::Local(b)) => {
-                                    binding_eq(bindings, *a, *b)
-                                }
-                                (TypeConstructArg::Static(a), TypeConstructArg::Static(b)) => {
-                                    bindings.constraints.push((*a, *b));
-                                    true
-                                }
-                                _ => false,
-                            });
+                        for (&a, &b) in l_forms.iter().zip(r_forms) {
+                            bindings.constraints.push((a, b));
+                        }
+                        for (a, b) in l_apps.iter().zip(r_apps) {
+                            for (&x, &y) in a.args.iter().zip(&b.args) {
+                                bindings.constraints.push((x, y));
+                            }
+                        }
+                        return xs.iter().zip(ys).all(|(x, y)| match (x, y) {
+                            (TypeConstructArg::Local(a), TypeConstructArg::Local(b)) => {
+                                binding_eq(bindings, *a, *b)
+                            }
+                            (TypeConstructArg::Static(a), TypeConstructArg::Static(b)) => {
+                                bindings.constraints.push((*a, *b));
+                                true
+                            }
+                            _ => false,
+                        });
                     }
                     (None, None) => {}
                     _ => return false,

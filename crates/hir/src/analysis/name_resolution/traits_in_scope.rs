@@ -6,7 +6,7 @@ use crate::analysis::{
     name_resolution::{
         items_in_scope::item_scope,
         path_resolver::{PathResErrorKind, early_type_definition, resolve_trait_path_definition},
-        resolve_imports,
+        resolve_imports_raw,
     },
 };
 
@@ -89,9 +89,7 @@ pub(super) fn trait_visibility_is_pending<'db: 'a, 'a>(
     available: impl FnOnce() -> &'a IndexSet<Trait<'db>>,
 ) -> bool {
     let view = scope.ingot_view(db);
-    if view.stage(db) != common::ingot::Stage::InterfaceInput
-        || crate::core::meta_pending::collect_pending_mods(db, view).is_empty()
-    {
+    if !crate::core::meta_pending::has_pending_mods_in_graph(db, view) {
         return false;
     }
     let mut current = Some(item_scope(db, scope));
@@ -102,7 +100,7 @@ pub(super) fn trait_visibility_is_pending<'db: 'a, 'a>(
         current = layer.parent(db).map(|parent| item_scope(db, parent));
     }
     available().iter().any(|&def| {
-        def.scope().ingot_view(db).stage(db) == common::ingot::Stage::InterfaceInput
+        crate::core::meta_pending::has_pending_mods_in_graph(db, def.scope().ingot_view(db))
             && declared_super_paths(db, def).any(|path| {
                 matches!(
                     early_type_definition(db, path, def.scope(), true),
@@ -137,7 +135,7 @@ pub(crate) fn available_traits_in_scope_impl<'db>(
     let mut traits = IndexSet::default();
     let scope = t_scope.scope(db);
 
-    let imports = &resolve_imports(db, scope.ingot_view(db)).1;
+    let imports = &resolve_imports_raw(db, scope.ingot_view(db)).1;
     if let Some(named) = imports.named_resolved.get(&scope) {
         named
             .values()

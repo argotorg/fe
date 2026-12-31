@@ -1948,7 +1948,12 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         };
 
         match lowering {
-            TypeConstructLowering::Apply { base, args } => {
+            TypeConstructLowering::Apply {
+                base,
+                args,
+                formed_types,
+                formed_alias_apps,
+            } => {
                 use crate::analysis::ty::ty_check::TypeConstructor;
                 let base = match base {
                     TypeConstructor::Base(ty) => {
@@ -1965,7 +1970,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     origin,
                     ty,
                     SExpr::ConstructType {
-                        op: TypeConstructOp::Apply { base },
+                        op: TypeConstructOp::Apply {
+                            base,
+                            formed_types: formed_types.into_boxed_slice(),
+                            formed_alias_apps: formed_alias_apps.into_boxed_slice(),
+                        },
                         args: lowered_args,
                     },
                 )

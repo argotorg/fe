@@ -185,27 +185,158 @@ fn lower_hir_ty_impl<'db>(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct FormedAliasApp<'db> {
+    pub(crate) alias: HirTypeAlias<'db>,
+    pub(crate) args: Vec<TyId<'db>>,
+}
+
+impl<'db> super::visitor::TyVisitable<'db> for FormedAliasApp<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        for &arg in &self.args {
+            visitor.visit_ty(arg);
+        }
+    }
+}
+
+impl<'db> super::fold::TyFoldable<'db> for FormedAliasApp<'db> {
+    fn super_fold_with<F>(mut self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: super::fold::TyFolder<'db>,
+    {
+        self.args = self
+            .args
+            .into_iter()
+            .map(|arg| arg.fold_with(db, folder))
+            .collect();
+        self
+    }
+}
+
+fn alias_has_param_bounds<'db>(db: &'db dyn HirAnalysisDb, alias: HirTypeAlias<'db>) -> bool {
+    GenericParamOwner::TypeAlias(alias)
+        .params_list(db)
+        .data(db)
+        .iter()
+        .any(|p| matches!(p, GenericParam::Type(t) if !t.bounds.is_empty()))
+}
+
 pub(crate) struct LoweredTypePaths<'db> {
     pub(crate) ty: TyId<'db>,
     pub(crate) resolutions: Vec<(PathId<'db>, PathRes<'db>)>,
     pub(crate) formed_types: Vec<TyId<'db>>,
+    pub(crate) formed_alias_apps: Vec<FormedAliasApp<'db>>,
+}
+
+/// Whether a lowered type may carry parameter-dependent, projection, family,
+/// pending, invalid, ADT-bound/const-requirement, or unevaluated-const
+/// obligations that must be retained in alias/default templates even when
+/// erased from the outer result type.
+pub(crate) fn ty_needs_template_check<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    if ty.flags(db).intersects(
+        TyFlags::HAS_PARAM
+            | TyFlags::HAS_FAMILY
+            | TyFlags::HAS_PROJECTION
+            | TyFlags::HAS_PENDING
+            | TyFlags::HAS_INVALID,
+    ) {
+        return true;
+    }
+    struct Checker<'db> {
+        db: &'db dyn HirAnalysisDb,
+        seen: FxHashSet<TyId<'db>>,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for Checker<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.found || !self.seen.insert(ty) {
+                return;
+            }
+            match ty.data(self.db) {
+                TyData::TyBase(TyBase::Adt(adt)) => {
+                    use super::adt_def::AdtRef;
+                    use crate::hir_def::WhereClauseOwner;
+                    let (where_owner, param_owner) = match adt.adt_ref(self.db) {
+                        AdtRef::Struct(s) => {
+                            (WhereClauseOwner::Struct(s), GenericParamOwner::Struct(s))
+                        }
+                        AdtRef::Enum(e) => (WhereClauseOwner::Enum(e), GenericParamOwner::Enum(e)),
+                    };
+                    let has_obligations =
+                        !where_owner
+                            .where_clause(self.db)
+                            .predicates(self.db)
+                            .is_empty()
+                            || param_owner.params_list(self.db).data(self.db).iter().any(
+                                |p| matches!(p, GenericParam::Type(t) if !t.bounds.is_empty()),
+                            );
+                    if has_obligations {
+                        self.found = true;
+                        return;
+                    }
+                }
+                TyData::ConstTy(const_ty) => {
+                    if matches!(
+                        const_ty.data(self.db),
+                        ConstTyData::UnEvaluated { .. }
+                            | ConstTyData::Abstract(..)
+                            | ConstTyData::Computation { .. }
+                    ) {
+                        self.found = true;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            super::visitor::walk_ty(self, ty);
+        }
+    }
+    let mut checker = Checker {
+        db,
+        seen: FxHashSet::default(),
+        found: false,
+    };
+    checker.visit_ty(ty);
+    checker.found
 }
 
 impl<'db> LoweredTypePaths<'db> {
-    pub(crate) fn into_template_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyId<'db>> {
+    pub(crate) fn into_template_obligations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (Vec<TyId<'db>>, Vec<FormedAliasApp<'db>>) {
         let mut formed = self.formed_types;
-        let flags = TyFlags::HAS_PARAM | TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION;
+        let mut formed_aliases = self.formed_alias_apps;
         let prefixes: FxHashSet<_> = self
             .resolutions
             .iter()
             .filter_map(|(path, _)| path.parent(db))
             .collect();
+        let keep = |ty| ty_needs_template_check(db, ty);
         for (path, res) in self.resolutions {
-            res.add_formed_types(db, path, flags, || prefixes.contains(&path), &mut formed);
+            res.add_formed_types(db, path, keep, || prefixes.contains(&path), &mut formed);
+            if let PathRes::TyAlias(alias, _, Some(args)) = res {
+                if alias_has_param_bounds(db, alias.alias) {
+                    formed_aliases.push(FormedAliasApp {
+                        alias: alias.alias,
+                        args: args.clone(),
+                    });
+                }
+                formed_aliases.extend(alias.instantiated_formed_alias_apps(db, &args));
+            }
         }
         let mut seen = FxHashSet::default();
-        formed.retain(|&ty| ty != self.ty && ty.flags(db).intersects(flags) && seen.insert(ty));
-        formed
+        formed.retain(|&ty| ty != self.ty && keep(ty) && seen.insert(ty));
+        let mut seen_aliases = FxHashSet::default();
+        formed_aliases.retain(|app| seen_aliases.insert(app.clone()));
+        (formed, formed_aliases)
     }
 }
 
@@ -232,10 +363,12 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
         }
     };
     let formed_types = lowering_cx.take_formed_types();
+    let formed_alias_apps = lowering_cx.take_formed_alias_apps();
     LoweredTypePaths {
         ty: lowered,
         resolutions: lowering_cx.into_resolutions(),
         formed_types,
+        formed_alias_apps,
     }
 }
 
@@ -1371,6 +1504,7 @@ fn lower_type_alias_from_hir_in_mode<'db>(
                 db,
                 TyId::invalid(db, InvalidCause::ParseError),
                 Vec::new(),
+                Vec::new(),
             ),
             param_set,
         };
@@ -1414,10 +1548,10 @@ fn lower_type_alias_from_hir_in_mode<'db>(
     } else {
         alias_to
     };
-    let formed_types = lowered.into_template_types(db);
+    let (formed_types, formed_alias_apps) = lowered.into_template_obligations(db);
     TyAlias {
         alias,
-        template: TyAliasTemplate::new(db, alias_to, formed_types),
+        template: TyAliasTemplate::new(db, alias_to, formed_types, formed_alias_apps),
         param_set,
     }
 }
@@ -1432,6 +1566,7 @@ fn lower_type_alias_cycle_initial<'db>(
         template: TyAliasTemplate::new(
             db,
             TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias])),
+            Vec::new(),
             Vec::new(),
         ),
         param_set: GenericParamTypeSet::empty(db, alias.scope()),
@@ -1490,6 +1625,7 @@ struct TyAliasTemplate<'db> {
     #[returns(copy)]
     rhs: TyId<'db>,
     formed_types: Vec<TyId<'db>>,
+    formed_alias_apps: Vec<FormedAliasApp<'db>>,
 }
 
 impl<'db> TyAlias<'db> {
@@ -1505,6 +1641,13 @@ impl<'db> TyAlias<'db> {
         self.template.formed_types(db)
     }
 
+    pub(crate) fn formed_alias_apps(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> &'db [FormedAliasApp<'db>] {
+        self.template.formed_alias_apps(db)
+    }
+
     pub(crate) fn instantiated_formed_types(
         &self,
         db: &'db dyn HirAnalysisDb,
@@ -1515,6 +1658,19 @@ impl<'db> TyAlias<'db> {
             Vec::new()
         } else {
             Binder::bind(self.alias.into(), forms.clone()).instantiate(db, args)
+        }
+    }
+
+    pub(crate) fn instantiated_formed_alias_apps(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        args: &[TyId<'db>],
+    ) -> Vec<FormedAliasApp<'db>> {
+        let apps = self.template.formed_alias_apps(db);
+        if apps.is_empty() {
+            Vec::new()
+        } else {
+            Binder::bind(self.alias.into(), apps.clone()).instantiate(db, args)
         }
     }
 

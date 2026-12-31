@@ -2050,11 +2050,11 @@ impl<'db> TraitResolutionContext<'db> {
     ) -> Result<Vec<Clause<'db>>, super::PendingReason> {
         let db = self.db;
         let mut clauses = Vec::new();
-        if self.origin_ingot.stage(db) != common::ingot::Stage::InterfaceInput {
-            return Ok(clauses);
-        }
         if let Some(reason) = super::super::visitor::pending_reason(db, goal) {
             return Err(reason);
+        }
+        if self.origin_ingot.stage(db) != common::ingot::Stage::InterfaceInput {
+            return Ok(clauses);
         }
         let modules = crate::core::meta_pending::collect_pending_mods(db, self.origin_ingot);
         if modules.is_empty() {

@@ -1527,7 +1527,7 @@ impl<'db> Callable<'db> {
             // error merely because candidate signatures are intentionally
             // deferred during lookup.
             if !keep(declared_constraint.mode(db))
-                || !check_trait_inst_wf(db, definition_solve_cx, declared_constraint).is_wf()
+                || check_trait_inst_wf(db, definition_solve_cx, declared_constraint).is_ill_formed()
             {
                 continue;
             }

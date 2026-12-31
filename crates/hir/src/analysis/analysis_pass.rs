@@ -185,7 +185,7 @@ impl ModuleAnalysisPass for GenerationAnalysisPass {
         if top_mod.stage(db) == common::ingot::Stage::Prepared
             && crate::core::generation::ingot_generation_gate(db, ingot)
         {
-            for (range, err) in &top_mod.scope_graph(db).generation_errors {
+            for (_, range, err) in &top_mod.scope_graph(db).generation_errors {
                 let diag = common::generation::FrozenGenerationDiag {
                     message: err.clone(),
                     file: file_url.clone(),

@@ -76,7 +76,11 @@ impl<'db> ScopeGraphBuilder<'db> {
     pub(super) fn build(
         self,
         lower_diagnostics: Vec<LowerDiagnostic>,
-        generation_errors: Vec<(parser::TextRange, String)>,
+        generation_errors: Vec<(
+            Option<common::generation::RequestKey>,
+            parser::TextRange,
+            String,
+        )>,
     ) -> ScopeGraph<'db> {
         self.graph
             .build(self.top_mod, lower_diagnostics, generation_errors)
@@ -541,7 +545,11 @@ impl<'db> IntermediateScopeGraph<'db> {
         mut self,
         top_mod: TopLevelMod<'db>,
         lower_diagnostics: Vec<LowerDiagnostic>,
-        generation_errors: Vec<(parser::TextRange, String)>,
+        generation_errors: Vec<(
+            Option<common::generation::RequestKey>,
+            parser::TextRange,
+            String,
+        )>,
     ) -> ScopeGraph<'db> {
         // The first scope entered is the root.
         let root = self.nodes[NodeId::new(0)].0;

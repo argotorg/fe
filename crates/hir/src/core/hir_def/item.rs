@@ -686,8 +686,8 @@ impl<'db> Mod<'db> {
         self.generate_provider(db)
     }
 
-    /// Returns whether this module is an unsettled `mod name with (Provider)`
-    /// request in `Stage::InterfaceInput`.
+    /// Returns whether this module is an unexpanded `mod name with (Provider)`
+    /// request at the current stage.
     pub fn is_pending_mod(self, db: &'db dyn HirDb) -> bool {
         self.is_pending_generated(db)
     }
@@ -1469,6 +1469,7 @@ pub struct ImplTraitFlags<'db> {
     pub callable_output_conflicts: bool,
     pub is_unsafe: bool,
     pub derive_provider: Option<TypeId<'db>>,
+    pub is_pending_generated: bool,
 }
 
 #[salsa::tracked]
@@ -1518,8 +1519,7 @@ impl<'db> ImplTrait<'db> {
     }
 
     pub(crate) fn is_pending_derive(self, db: &'db dyn HirDb) -> bool {
-        self.top_mod(db).stage(db) == common::ingot::Stage::InterfaceInput
-            && self.derive_request_key(db).is_some()
+        self.flags(db).is_pending_generated
     }
 
     /// Returns the canonical URL-keyed [`common::generation::RequestKey`] when

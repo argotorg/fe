@@ -14,6 +14,7 @@ pub(crate) use visibility_checker::is_use_visible;
 use crate::core::hir_def::TopLevelMod;
 pub use import_resolver::ResolvedImports;
 pub use items_in_scope::items_in_scope;
+pub(crate) use name_resolver::PropagationResult;
 pub use name_resolver::{
     EarlyNameQueryId, NameDerivation, NameDomain, NameRes, NameResBucket, NameResKind,
     NameResolutionError, QueryDirective,
@@ -89,20 +90,26 @@ impl ModuleAnalysisPass for ImportAnalysisPass {
     }
 }
 
-#[salsa::tracked(cycle_initial=resolve_imports_cycle_initial)]
-pub fn resolve_imports<'db>(
+#[salsa::tracked(cycle_initial=resolve_imports_raw_cycle_initial)]
+pub(crate) fn resolve_imports_raw<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
-) -> (Vec<ImportDiag<'db>>, ResolvedImports<'db>) {
+) -> (
+    Vec<import_resolver::RawImportDiag<'db>>,
+    ResolvedImports<'db>,
+) {
     let resolver = import_resolver::ImportResolver::new(db, view);
     let (imports, diags) = resolver.resolve_imports();
     (diags, imports)
 }
-fn resolve_imports_cycle_initial<'db>(
+fn resolve_imports_raw_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     view: crate::hir_def::IngotView<'db>,
-) -> (Vec<ImportDiag<'db>>, ResolvedImports<'db>) {
+) -> (
+    Vec<import_resolver::RawImportDiag<'db>>,
+    ResolvedImports<'db>,
+) {
     // Log initial cycle value creation for debugging
     debug!(
         "[CYCLE INITIAL] Creating initial value for resolve_imports cycle in ingot '{}' (kind={:?}, stage={:?})",
@@ -114,6 +121,39 @@ fn resolve_imports_cycle_initial<'db>(
     // Return empty results for the initial value in case of a cycle
     // This provides a starting point for fixpoint iteration
     (Vec::new(), ResolvedImports::default())
+}
+
+#[salsa::tracked]
+pub fn resolve_imports<'db>(
+    db: &'db dyn HirAnalysisDb,
+    view: crate::hir_def::IngotView<'db>,
+) -> (Vec<ImportDiag<'db>>, ResolvedImports<'db>) {
+    let (raw_diags, imports) = resolve_imports_raw(db, view);
+    let filter_pending =
+        !raw_diags.is_empty() && crate::core::meta_pending::has_pending_mods_in_graph(db, view);
+    let diags = raw_diags
+        .iter()
+        .filter(|(meta, diag)| {
+            if !filter_pending {
+                return true;
+            }
+            let Some((use_, idx, domain)) = meta else {
+                return true;
+            };
+            if matches!(diag, ImportDiag::Conflict(..)) {
+                return true;
+            }
+            !crate::core::meta_pending::use_diag_is_pending(
+                db,
+                *use_,
+                *idx,
+                *domain,
+                matches!(diag, ImportDiag::NotFound(..)),
+            )
+        })
+        .map(|(_, diag)| diag.clone())
+        .collect();
+    (diags, imports.clone())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

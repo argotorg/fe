@@ -686,7 +686,7 @@ impl<'db> Mod<'db> {
             None
         };
 
-        let mut is_pending_generated = false;
+        let mut is_pending_generated = generate_provider.is_some();
         if generate_request_key.is_some() {
             let slot = ctxt.next_module_request_slot();
             let db = ctxt.db();
@@ -702,10 +702,16 @@ impl<'db> Mod<'db> {
                         && let crate::core::generation::RequestEvalOutcome::Ok(plan) =
                             crate::core::generation::eval_module_request(analysis_db, ingot, slot)
                     {
+                        is_pending_generated = false;
                         let prev_origin = ctxt.generated_origin;
+                        let prev_request = std::mem::replace(
+                            &mut ctxt.active_generation_request,
+                            generate_request_key.clone(),
+                        );
                         ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
                         ctxt.lower_frozen_module_items(&plan.items);
                         ctxt.generated_origin = prev_origin;
+                        ctxt.active_generation_request = prev_request;
                     }
                 }
                 common::ingot::Stage::Prepared => {
@@ -713,10 +719,16 @@ impl<'db> Mod<'db> {
                         && let crate::core::generation::RequestEvalOutcome::Ok(plan) =
                             crate::core::generation::eval_module_request(analysis_db, ingot, slot)
                     {
+                        is_pending_generated = false;
                         let prev_origin = ctxt.generated_origin;
+                        let prev_request = std::mem::replace(
+                            &mut ctxt.active_generation_request,
+                            generate_request_key.clone(),
+                        );
                         ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
                         ctxt.lower_frozen_module_items(&plan.items);
                         ctxt.generated_origin = prev_origin;
+                        ctxt.active_generation_request = prev_request;
                     }
                 }
             }
@@ -1506,7 +1518,8 @@ impl<'db> ImplTrait<'db> {
             });
         }
 
-        if derive_provider.is_some() && ast.item_list().is_none() {
+        let mut is_pending_generated = derive_provider.is_some() && ast.item_list().is_none();
+        if is_pending_generated {
             if ctxt.generated_origin.is_some() {
                 ctxt.report_generation_error(
                     "nested derive request `impl ... with (...)` inside generated output is not supported",
@@ -1531,7 +1544,16 @@ impl<'db> ImplTrait<'db> {
                         crate::core::generation::eval_derive_interface(analysis_db, ingot, slot)
                 {
                     let header_range = ast.syntax().text_range();
+                    let derive_key = ctxt.top_mod().file(db).url(db).map(|url| {
+                        common::generation::RequestKey::new(
+                            url,
+                            header_range,
+                            common::generation::RequestKind::Derive,
+                        )
+                    });
                     let prev_origin = ctxt.generated_origin;
+                    let prev_request =
+                        std::mem::replace(&mut ctxt.active_generation_request, derive_key);
                     let prev_header_range = ctxt.active_derive_header_range;
                     ctxt.generated_origin = Some(parser::ast::SyntaxNodePtr::new(ast.syntax()));
                     ctxt.active_derive_header_range = Some(header_range);
@@ -1569,19 +1591,22 @@ impl<'db> ImplTrait<'db> {
                             },
                         );
                     }
-                    if install_full
-                        && let crate::core::generation::RequestEvalOutcome::Ok(derived) =
-                            crate::core::generation::eval_derive_body(analysis_db, ingot, slot)
-                        && !derived.code.is_empty()
+                    if !install_full {
+                        is_pending_generated = false;
+                    } else if let crate::core::generation::RequestEvalOutcome::Ok(derived) =
+                        crate::core::generation::eval_derive_body(analysis_db, ingot, slot)
                     {
-                        ctxt.lower_frozen_impl_trait_items(
-                            &derived.code,
-                            &mut types,
-                            &mut consts,
-                            &mut rows,
-                            &mut seen_funcs,
-                            super::generated::DerivePhase::Implementation,
-                        );
+                        is_pending_generated = false;
+                        if !derived.code.is_empty() {
+                            ctxt.lower_frozen_impl_trait_items(
+                                &derived.code,
+                                &mut types,
+                                &mut consts,
+                                &mut rows,
+                                &mut seen_funcs,
+                                super::generated::DerivePhase::Implementation,
+                            );
+                        }
                     }
 
                     for (name, pending) in seen_funcs {
@@ -1594,6 +1619,7 @@ impl<'db> ImplTrait<'db> {
                     }
                     ctxt.active_derive_header_range = prev_header_range;
                     ctxt.generated_origin = prev_origin;
+                    ctxt.active_generation_request = prev_request;
                 }
             }
         }
@@ -1624,6 +1650,7 @@ impl<'db> ImplTrait<'db> {
                 callable_output_conflicts,
                 is_unsafe: ast.unsafe_kw().is_some(),
                 derive_provider,
+                is_pending_generated,
             },
             ctxt.top_mod(),
             origin,

@@ -687,6 +687,8 @@ pub enum TypeConstructOp<'db> {
     /// Apply a constructor or alias template to type and/or const arguments.
     Apply {
         base: crate::analysis::ty::ty_check::TypeConstructor<'db>,
+        formed_types: Box<[TyId<'db>]>,
+        formed_alias_apps: Box<[crate::analysis::ty::ty_lower::FormedAliasApp<'db>]>,
     },
     /// Construct a tuple type `(T0, T1, ...)` from `Type` operands.
     Tuple,

@@ -749,11 +749,19 @@ pub(crate) fn check_ty_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
-    let wf = check_ty_wf_structural(db, solve_cx, ty);
-    if !wf.is_wf() || !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
-        return wf;
+    let mut pending = None;
+    if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, ty)) {
+        return err;
     }
-    written_goal_wf(db, solve_cx, std::iter::once(ty))
+    if ty.flags(db).contains(TyFlags::HAS_FAMILY)
+        && let Err(err) = merge_wf(
+            &mut pending,
+            written_goal_wf(db, solve_cx, std::iter::once(ty)),
+        )
+    {
+        return err;
+    }
+    finish_wf(pending)
 }
 
 /// Checks the types that a use formed, including the part the result erased.
@@ -769,7 +777,15 @@ pub(crate) fn check_written_type_wf<'db>(
 ) -> WellFormedness<'db> {
     let types = ty.into_iter().chain(formed_types.iter().copied());
     match check_type_structures(db, solve_cx, scope, assumptions, types) {
-        Ok(terms) => written_goal_wf(db, solve_cx, terms.into_iter()),
+        Ok((terms, mut pending)) => {
+            if let Err(err) = merge_wf(
+                &mut pending,
+                written_goal_wf(db, solve_cx, terms.into_iter()),
+            ) {
+                return err;
+            }
+            finish_wf(pending)
+        }
         Err(wf) => wf,
     }
 }
@@ -780,27 +796,25 @@ fn check_type_structures<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     types: impl Iterator<Item = TyId<'db>>,
-) -> Result<IndexSet<TyId<'db>>, WellFormedness<'db>> {
+) -> Result<(IndexSet<TyId<'db>>, Option<PendingReason>), WellFormedness<'db>> {
     let mut terms = IndexSet::new();
+    let mut pending = None;
     for ty in types {
         if !terms.insert(ty) {
             continue;
         }
-        let wf = check_ty_wf_structural(db, solve_cx, ty);
-        if !wf.is_wf() {
-            return Err(wf);
-        }
+        merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, ty))?;
         if ty.has_projection(db) {
             let normalized = normalize_ty(db, ty, scope, assumptions);
             if terms.insert(normalized) {
-                let wf = check_ty_wf_structural(db, solve_cx, normalized);
-                if !wf.is_wf() {
-                    return Err(wf);
-                }
+                merge_wf(
+                    &mut pending,
+                    check_ty_wf_structural(db, solve_cx, normalized),
+                )?;
             }
         }
     }
-    Ok(terms)
+    Ok((terms, pending))
 }
 
 /// Checks the trait reference of each applied trait family in `ty`, as
@@ -845,17 +859,20 @@ fn written_goal_wf<'db>(
     for ty in roots {
         applications.visit_ty(ty);
     }
+    let mut pending = None;
     for (applied, explicit_args) in applications.found {
         match family_goal(db, applied) {
             Some(Ok(goal)) => {
-                let wf = trait_inst_wf(
-                    db,
-                    solve_cx,
-                    *goal,
-                    TraitInstWfMode::AllStructural { explicit_args },
-                );
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(
+                    &mut pending,
+                    trait_inst_wf(
+                        db,
+                        solve_cx,
+                        *goal,
+                        TraitInstWfMode::AllStructural { explicit_args },
+                    ),
+                ) {
+                    return err;
                 }
             }
             // An argument that failed to lower reports its own error.
@@ -869,7 +886,7 @@ fn written_goal_wf<'db>(
             }
         }
     }
-    WellFormedness::WellFormed
+    finish_wf(pending)
 }
 
 /// The structural tier of [`check_ty_wf`]: the children of each application
@@ -886,39 +903,44 @@ fn check_ty_wf_structural<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
+    let mut pending = None;
     // Check the arguments and the structural content of the application base
     // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        let wf = check_ty_wf_structural(db, solve_cx, arg);
-        if !wf.is_wf() {
-            return wf;
+        if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, arg)) {
+            return err;
         }
     }
     match base.data(db) {
         TyData::AssocTy(assoc) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, assoc.trait_.as_predicate(db));
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(
+                &mut pending,
+                check_projected_trait_use_wf(db, solve_cx, assoc.trait_.as_predicate(db)),
+            ) {
+                return err;
             }
         }
         TyData::QualifiedTy(inst) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, *inst);
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(
+                &mut pending,
+                check_projected_trait_use_wf(db, solve_cx, *inst),
+            ) {
+                return err;
             }
         }
         TyData::TyBase(TyBase::TraitFamily(family)) => {
-            let wf = family_wf(db, solve_cx, *family, args);
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(&mut pending, family_wf(db, solve_cx, *family, args)) {
+                return err;
             }
         }
         TyData::ConstTy(const_ty) => {
-            let wf = check_const_ty_wf(db, solve_cx, *const_ty);
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(&mut pending, check_const_ty_wf(db, solve_cx, *const_ty)) {
+                return err;
             }
+        }
+        TyData::Invalid(super::ty_def::InvalidCause::PendingDependency(reason, _)) => {
+            reason.record(&mut pending);
         }
         TyData::TyApp(..)
         | TyData::TyVar(_)
@@ -929,30 +951,36 @@ fn check_ty_wf_structural<'db>(
         | TyData::Invalid(_) => {}
     }
 
-    if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_) | TyData::TypeEval(_)) {
+    let wf = if ty.is_star_kind(db)
+        && matches!(base.data(db), TyData::AssocTy(_) | TyData::TypeEval(_))
+    {
         let normalized = normalize_ty(
             db,
             ty,
             solve_cx.origin_scope(db),
             solve_cx.assumptions().extend_all_bounds(db),
         );
-        return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
-    }
-
-    let constraints = ty_constraints(db, ty).list(db);
-    if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
-        // `ty_constraints` fills missing parameters of a partial application
-        // with inference variables; skip goals mentioning an inference var
-        // and check the concrete goals for the supplied arguments.
-        let goals: Vec<_> = constraints
-            .iter()
-            .copied()
-            .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
-            .collect();
-        check_goals_wf(db, solve_cx, &goals)
+        check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db))
     } else {
-        check_goals_wf(db, solve_cx, constraints)
+        let constraints = ty_constraints(db, ty).list(db);
+        if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
+            // `ty_constraints` fills missing parameters of a partial application
+            // with inference variables; skip goals mentioning an inference var
+            // and check the concrete goals for the supplied arguments.
+            let goals: Vec<_> = constraints
+                .iter()
+                .copied()
+                .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
+                .collect();
+            check_goals_wf(db, solve_cx, &goals)
+        } else {
+            check_goals_wf(db, solve_cx, constraints)
+        }
+    };
+    if let Err(err) = merge_wf(&mut pending, wf) {
+        return err;
     }
+    finish_wf(pending)
 }
 
 /// A well-formedness check that re-enters itself (for example through an
@@ -975,7 +1003,7 @@ fn wf_cycle_fn<'db>(
     last: &WellFormedness<'db>,
     value: WellFormedness<'db>,
 ) -> WellFormedness<'db> {
-    if cycle.iteration() >= 8 && !last.is_wf() {
+    if cycle.iteration() >= 8 && last.is_ill_formed() {
         *last
     } else {
         value
@@ -1002,16 +1030,18 @@ pub(crate) fn check_goals_wf<'db>(
     goals: &[TraitInstId<'db>],
 ) -> WellFormedness<'db> {
     let scope = solve_cx.origin_scope(db);
-    goals
-        .iter()
-        .find_map(|&goal| {
-            unsatisfied_goal(
-                db,
-                solve_cx,
-                goal.normalize(db, scope, solve_cx.assumptions()),
-            )
-        })
-        .unwrap_or(WellFormedness::WellFormed)
+    let mut pending = None;
+    for &goal in goals {
+        if let Some(wf) = unsatisfied_goal(
+            db,
+            solve_cx,
+            goal.normalize(db, scope, solve_cx.assumptions()),
+        ) && let Err(err) = merge_wf(&mut pending, wf)
+        {
+            return err;
+        }
+    }
+    finish_wf(pending)
 }
 
 /// Not inlined: `check_ty_wf_structural` recurses once for every level of a
@@ -1023,36 +1053,60 @@ fn check_const_ty_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     const_ty: super::const_ty::ConstTyId<'db>,
 ) -> WellFormedness<'db> {
-    let wf = check_ty_wf_structural(db, solve_cx, const_ty.ty(db));
-    if !wf.is_wf() {
-        return wf;
+    let mut pending = None;
+    if let Err(err) = merge_wf(
+        &mut pending,
+        check_ty_wf_structural(db, solve_cx, const_ty.ty(db)),
+    ) {
+        return err;
     }
 
     match const_ty.data(db) {
         ConstTyData::Computation { description, .. } => {
             let evaluated = const_ty.evaluate(db, Some(description.ty()));
             if evaluated != const_ty {
-                return check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, evaluated));
-            }
-            if let ConstRepr::Term(term) = description.repr() {
-                return check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term));
+                if let Err(err) = merge_wf(
+                    &mut pending,
+                    check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, evaluated)),
+                ) {
+                    return err;
+                }
+            } else if let ConstRepr::Term(term) = description.repr()
+                && let Err(err) = merge_wf(
+                    &mut pending,
+                    check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term)),
+                )
+            {
+                return err;
             }
         }
-        ConstTyData::Value(value) => return check_sem_const_wf(db, solve_cx, value.value()),
-        ConstTyData::Description(value) => return check_sem_const_wf(db, solve_cx, *value),
+        ConstTyData::Value(value) => {
+            if let Err(err) = merge_wf(
+                &mut pending,
+                check_sem_const_wf(db, solve_cx, value.value()),
+            ) {
+                return err;
+            }
+        }
+        ConstTyData::Description(value) => {
+            if let Err(err) = merge_wf(&mut pending, check_sem_const_wf(db, solve_cx, *value)) {
+                return err;
+            }
+        }
         ConstTyData::Abstract(expr, _) => {
-            let wf = check_const_expr_wf(db, solve_cx, *expr);
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(&mut pending, check_const_expr_wf(db, solve_cx, *expr)) {
+                return err;
             }
         }
-        ConstTyData::TyVar(..)
-        | ConstTyData::TyParam(..)
-        | ConstTyData::Invalid(..)
-        | ConstTyData::UnEvaluated { .. } => {}
+        ConstTyData::Invalid(ty) => {
+            if let Some(reason) = super::visitor::pending_reason(db, *ty) {
+                reason.record(&mut pending);
+            }
+        }
+        ConstTyData::TyVar(..) | ConstTyData::TyParam(..) | ConstTyData::UnEvaluated { .. } => {}
     }
 
-    WellFormedness::WellFormed
+    finish_wf(pending)
 }
 
 fn check_sem_const_wf<'db>(
@@ -1060,40 +1114,58 @@ fn check_sem_const_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     value: SemConstId<'db>,
 ) -> WellFormedness<'db> {
+    let mut pending = None;
     match value.value(db) {
         SemConstValue::Description(term) => {
-            check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term))
+            if let Err(err) = merge_wf(
+                &mut pending,
+                check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term)),
+            ) {
+                return err;
+            }
         }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => {
             for child in elems.iter().copied() {
-                let wf = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(
+                    &mut pending,
+                    check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child)),
+                ) {
+                    return err;
                 }
-                let wf = check_sem_const_wf(db, solve_cx, child);
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(&mut pending, check_sem_const_wf(db, solve_cx, child)) {
+                    return err;
                 }
             }
-            WellFormedness::WellFormed
         }
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => {
             for child in fields.iter().copied() {
-                let wf = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(
+                    &mut pending,
+                    check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child)),
+                ) {
+                    return err;
                 }
-                let wf = check_sem_const_wf(db, solve_cx, child);
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(&mut pending, check_sem_const_wf(db, solve_cx, child)) {
+                    return err;
                 }
             }
-            WellFormedness::WellFormed
         }
-        SemConstValue::Type(ty) => check_ty_wf_structural(db, solve_cx, ty.represented),
-        SemConstValue::Meta { ty, .. } => check_ty_wf_structural(db, solve_cx, *ty),
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => WellFormedness::WellFormed,
+        SemConstValue::Type(ty) => {
+            if let Err(err) = merge_wf(
+                &mut pending,
+                check_ty_wf_structural(db, solve_cx, ty.represented),
+            ) {
+                return err;
+            }
+        }
+        SemConstValue::Meta { ty, .. } => {
+            if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, *ty)) {
+                return err;
+            }
+        }
+        SemConstValue::Unit | SemConstValue::Scalar { .. } => {}
     }
+    finish_wf(pending)
 }
 
 fn check_const_expr_wf<'db>(
@@ -1116,6 +1188,7 @@ fn check_const_expr_wf<'db>(
         }
     }
 
+    let mut pending = None;
     match expr.data(db) {
         ConstExpr::Invocation(invocation) => {
             let mut collector = TyCollector {
@@ -1125,9 +1198,8 @@ fn check_const_expr_wf<'db>(
             invocation.key.visit_with(&mut collector);
             invocation.args.visit_with(&mut collector);
             for ty in collector.tys {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, ty)) {
+                    return err;
                 }
             }
         }
@@ -1142,9 +1214,8 @@ fn check_const_expr_wf<'db>(
             index: rhs,
         } => {
             for ty in [*lhs, *rhs] {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, ty)) {
+                    return err;
                 }
             }
         }
@@ -1154,41 +1225,42 @@ fn check_const_expr_wf<'db>(
             otherwise,
         } => {
             for ty in [*cond, *then, *otherwise] {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, ty)) {
+                    return err;
                 }
             }
         }
         ConstExpr::UnOp { expr, .. } | ConstExpr::Field { value: expr, .. } => {
-            let wf = check_ty_wf_structural(db, solve_cx, *expr);
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, *expr)) {
+                return err;
             }
         }
         ConstExpr::Cast { expr, to } => {
             for ty in [*expr, *to] {
-                let wf = check_ty_wf_structural(db, solve_cx, ty);
-                if !wf.is_wf() {
-                    return wf;
+                if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, ty)) {
+                    return err;
                 }
             }
         }
         ConstExpr::TraitConst(assoc) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, assoc.inst());
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(
+                &mut pending,
+                check_projected_trait_use_wf(db, solve_cx, assoc.inst()),
+            ) {
+                return err;
             }
         }
         ConstExpr::InherentConst(use_) => {
-            let wf = check_ty_wf_structural(db, solve_cx, use_.receiver_ty());
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(
+                &mut pending,
+                check_ty_wf_structural(db, solve_cx, use_.receiver_ty()),
+            ) {
+                return err;
             }
         }
     }
 
-    WellFormedness::WellFormed
+    finish_wf(pending)
 }
 
 fn check_projected_trait_use_wf<'db>(
@@ -1196,20 +1268,24 @@ fn check_projected_trait_use_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
+    let mut pending = None;
     for &arg in inst.args(db) {
-        let wf = check_ty_wf_structural(db, solve_cx, arg);
-        if !wf.is_wf() {
-            return wf;
+        if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, arg)) {
+            return err;
         }
     }
     for &ty in inst.assoc_type_bindings(db).values() {
-        let wf = check_ty_wf_structural(db, solve_cx, ty);
-        if !wf.is_wf() {
-            return wf;
+        if let Err(err) = merge_wf(&mut pending, check_ty_wf_structural(db, solve_cx, ty)) {
+            return err;
         }
     }
 
-    unsatisfied_goal(db, solve_cx, inst).unwrap_or(WellFormedness::WellFormed)
+    if let Some(wf) = unsatisfied_goal(db, solve_cx, inst)
+        && let Err(err) = merge_wf(&mut pending, wf)
+    {
+        return err;
+    }
+    finish_wf(pending)
 }
 
 fn unsatisfied_goal<'db>(
@@ -1220,11 +1296,15 @@ fn unsatisfied_goal<'db>(
     let assumptions = solve_cx.assumptions();
     let mut table = UnificationTable::new(db);
     let query = CanonicalGoalQuery::new(db, goal, assumptions);
-    if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query) {
-        let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
-        Some(WellFormedness::IllFormed { goal, subgoal })
-    } else {
-        None
+    match is_goal_query_satisfiable(db, solve_cx, &query) {
+        GoalSatisfiability::UnSat(subgoal) => {
+            let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
+            Some(WellFormedness::IllFormed { goal, subgoal })
+        }
+        GoalSatisfiability::PendingDependency(reason) => Some(WellFormedness::Pending(reason)),
+        GoalSatisfiability::Satisfied(_)
+        | GoalSatisfiability::ContainsInvalid
+        | GoalSatisfiability::NeedsConfirmation { .. } => None,
     }
 }
 
@@ -1240,6 +1320,7 @@ pub(crate) struct FamilyGoalError<'db> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
 pub(crate) enum WellFormedness<'db> {
     WellFormed,
+    Pending(PendingReason),
     IllFormed {
         goal: TraitInstId<'db>,
         subgoal: Option<TraitInstId<'db>>,
@@ -1250,9 +1331,35 @@ pub(crate) enum WellFormedness<'db> {
     UnformableGoal(FamilyGoalError<'db>),
 }
 
+fn merge_wf<'db>(
+    pending: &mut Option<PendingReason>,
+    wf: WellFormedness<'db>,
+) -> Result<(), WellFormedness<'db>> {
+    match wf {
+        WellFormedness::WellFormed => Ok(()),
+        WellFormedness::Pending(reason) => {
+            reason.record(pending);
+            Ok(())
+        }
+        ill_formed => Err(ill_formed),
+    }
+}
+
+fn finish_wf<'db>(pending: Option<PendingReason>) -> WellFormedness<'db> {
+    pending.map_or(WellFormedness::WellFormed, WellFormedness::Pending)
+}
+
 impl<'db> WellFormedness<'db> {
+    #[cfg(test)]
     pub(crate) fn is_wf(self) -> bool {
         matches!(self, WellFormedness::WellFormed)
+    }
+
+    pub(crate) fn is_ill_formed(self) -> bool {
+        matches!(
+            self,
+            WellFormedness::IllFormed { .. } | WellFormedness::UnformableGoal(_)
+        )
     }
 
     /// The diagnostic that reports an ill-formed use at `span`: an unsatisfied
@@ -1266,7 +1373,7 @@ impl<'db> WellFormedness<'db> {
         with_subgoal: bool,
     ) -> Option<super::diagnostics::TyDiagCollection<'db>> {
         match self {
-            WellFormedness::WellFormed => None,
+            WellFormedness::WellFormed | WellFormedness::Pending(_) => None,
             WellFormedness::IllFormed { goal, subgoal } => Some(
                 super::diagnostics::TraitConstraintDiag::TraitBoundNotSat {
                     span,
@@ -1457,6 +1564,7 @@ fn trait_inst_wf<'db>(
         }
         check_written_type_wf(db, solve_cx, Some(ty), &[], scope, solve_cx.assumptions())
     };
+    let mut pending = None;
     for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
         if check_arg(idx, ty) {
             let defaulted = explicit_args.is_some_and(|explicit| idx > explicit);
@@ -1475,9 +1583,10 @@ fn trait_inst_wf<'db>(
                 && (ty.has_projection(db) || !formed_types.is_empty())
             {
                 let types = std::iter::once(ty).chain(formed_types);
-                check_type_structures(db, solve_cx, scope, solve_cx.assumptions(), types)
-                    .err()
-                    .unwrap_or(WellFormedness::WellFormed)
+                match check_type_structures(db, solve_cx, scope, solve_cx.assumptions(), types) {
+                    Ok((_, structure_pending)) => finish_wf(structure_pending),
+                    Err(wf) => wf,
+                }
             } else if formed_types.is_empty() {
                 check_ty(ty)
             } else {
@@ -1490,8 +1599,8 @@ fn trait_inst_wf<'db>(
                     solve_cx.assumptions(),
                 )
             };
-            if !wf.is_wf() {
-                return wf;
+            if let Err(err) = merge_wf(&mut pending, wf) {
+                return err;
             }
         }
     }
@@ -1500,9 +1609,8 @@ fn trait_inst_wf<'db>(
         .values()
         .filter(|ty| mode.with_args() || ty.is_const_ty(db))
     {
-        let wf = check_ty(ty);
-        if !wf.is_wf() {
-            return wf;
+        if let Err(err) = merge_wf(&mut pending, check_ty(ty)) {
+            return err;
         }
     }
 
@@ -1514,7 +1622,13 @@ fn trait_inst_wf<'db>(
         .copied()
         .filter(|&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
         .collect();
-    first_unsatisfied_requirement(db, solve_cx, scope, goals)
+    if let Err(err) = merge_wf(
+        &mut pending,
+        first_unsatisfied_requirement(db, solve_cx, scope, goals),
+    ) {
+        return err;
+    }
+    finish_wf(pending)
 }
 
 /// Whether the instantiated requirements `goals` of a trait hold under the
@@ -1535,17 +1649,23 @@ fn first_unsatisfied_requirement<'db>(
             .collect::<Vec<_>>(),
     );
 
+    let mut pending = None;
     for &goal in normalized_constraints.list(db) {
         let mut table = UnificationTable::new(db);
         let query = CanonicalGoalQuery::new(db, goal, assumptions);
-        if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query)
-        {
-            let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
-            return WellFormedness::IllFormed { goal, subgoal };
+        match is_goal_query_satisfiable(db, solve_cx, &query) {
+            GoalSatisfiability::UnSat(subgoal) => {
+                let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
+                return WellFormedness::IllFormed { goal, subgoal };
+            }
+            GoalSatisfiability::PendingDependency(reason) => reason.record(&mut pending),
+            GoalSatisfiability::Satisfied(_)
+            | GoalSatisfiability::ContainsInvalid
+            | GoalSatisfiability::NeedsConfirmation { .. } => {}
         }
     }
 
-    WellFormedness::WellFormed
+    finish_wf(pending)
 }
 
 /// The well-formedness of a trait family head applied to `args`, the arguments

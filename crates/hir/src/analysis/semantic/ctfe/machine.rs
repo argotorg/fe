@@ -4702,9 +4702,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     crate::hir_def::ItemKind::ImplTrait(impl_trait)
                         if impl_trait.derive_request_key(self.db).is_some() =>
                     {
-                        if impl_trait.top_mod(self.db).stage(self.db)
-                            == common::ingot::Stage::InterfaceInput
-                        {
+                        if impl_trait.is_pending_derive(self.db) {
                             return true;
                         }
                         let Some(contributors) =
@@ -7897,9 +7895,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         use crate::analysis::ty::ty_def::{Kind, PrimTy, TyBase, TyData};
 
         let ty = match op {
-            TypeConstructOp::Apply { base } => {
+            TypeConstructOp::Apply {
+                base,
+                formed_types: static_formed_types,
+                formed_alias_apps: static_formed_alias_apps,
+            } => {
                 use crate::analysis::ty::ty_check::{
-                    TypeConstructor, instantiate_constructed_alias,
+                    ConstructedAliasInstantiation, ConstructedTypeValidity, TypeConstructor,
+                    check_formed_alias_apps_validity, constructed_type_validity,
+                    instantiate_constructed_alias,
                 };
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
@@ -7933,29 +7937,94 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .normalization_scope(self.db)
                 });
                 let is_alias = matches!(base, TypeConstructor::Alias(_));
+                let mut pending: Option<crate::analysis::ty::trait_resolution::PendingReason> =
+                    None;
+                let mut base_alias_apps = Vec::new();
+                let enclosing = key.subst(self.db).mapping(self.db).as_ref();
                 let application = match base {
                     TypeConstructor::Base(ty) => {
                         use crate::analysis::ty::{
-                            const_ty::LoweringContext, generic_defaults::DefaultApplication,
+                            const_ty::LoweringContext,
+                            generic_defaults::{
+                                DefaultApplication, GenericDefault, generic_default,
+                            },
+                            subst::substitute_complete,
+                            ty_lower::{CompleteSubst, ParamDomainId, param_schema},
                         };
                         let lowering = LoweringContext::new().recording_formed_types();
                         let (adt_base, prefix_args) = ty.decompose_ty_app(self.db);
                         operands.splice(..0, prefix_args.iter().copied());
+                        let provided_len = operands.len();
+                        let mut forms = Vec::new();
                         if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db) {
-                            operands = adt
-                                .param_set(self.db)
-                                .complete_args(
-                                    self.db,
-                                    &[],
-                                    &operands,
-                                    DefaultApplication::StructuralMetadata(&lowering),
-                                )
+                            let param_set = adt.param_set(self.db);
+                            let default_app = match enclosing {
+                                Some(enclosing) => DefaultApplication::ConstructedAlias(enclosing),
+                                None => DefaultApplication::StructuralMetadata(&lowering),
+                            };
+                            operands = param_set
+                                .complete_args(self.db, &[], &operands, default_app)
                                 .map_err(|_| CtfeError::InvalidOperation {
                                     origin,
                                     message: "invalid compile-time ADT arguments".into(),
                                 })?;
+                            if let Some(enclosing) = enclosing
+                                && provided_len < operands.len()
+                            {
+                                let owner = adt.as_generic_param_owner(self.db);
+                                let domain = ParamDomainId::prefix(
+                                    self.db,
+                                    param_schema(self.db, owner, param_set.basis(self.db)),
+                                    operands.len(),
+                                );
+                                let adt_subst =
+                                    CompleteSubst::new(domain, self.db, operands.clone()).map_err(
+                                        |_| CtfeError::InvalidOperation {
+                                            origin,
+                                            message: "invalid compile-time ADT arguments".into(),
+                                        },
+                                    )?;
+                                for index in provided_len..operands.len() {
+                                    if let Ok(Some(GenericDefault::Type {
+                                        formed_types: default_forms,
+                                        formed_alias_apps: default_alias_apps,
+                                        ..
+                                    })) = generic_default(self.db, owner, index)
+                                    {
+                                        let default_forms = substitute_complete(
+                                            self.db,
+                                            default_forms.clone().instantiate_identity(),
+                                            enclosing,
+                                        )
+                                        .and_then(|tys| {
+                                            substitute_complete(self.db, tys, &adt_subst)
+                                        })
+                                        .map_err(|_| CtfeError::InvalidOperation {
+                                            origin,
+                                            message: "invalid compile-time ADT arguments".into(),
+                                        })?;
+                                        let default_alias_apps = substitute_complete(
+                                            self.db,
+                                            default_alias_apps.clone().instantiate_identity(),
+                                            enclosing,
+                                        )
+                                        .and_then(|apps| {
+                                            substitute_complete(self.db, apps, &adt_subst)
+                                        })
+                                        .map_err(|_| CtfeError::InvalidOperation {
+                                            origin,
+                                            message: "invalid compile-time ADT arguments".into(),
+                                        })?;
+                                        forms.extend(default_forms);
+                                        base_alias_apps.extend(default_alias_apps);
+                                    }
+                                }
+                            }
                         }
-                        let mut forms = lowering.take_formed_types();
+                        if enclosing.is_none() {
+                            forms = lowering.take_formed_types();
+                            base_alias_apps = lowering.take_formed_alias_apps();
+                        }
                         forms.extend_from_slice(&operands);
                         Some((
                             operands
@@ -7964,79 +8033,133 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             forms,
                         ))
                     }
-                    TypeConstructor::Alias(alias) => instantiate_constructed_alias(
+                    TypeConstructor::Alias(alias) => match instantiate_constructed_alias(
                         self.db,
                         &alias,
-                        key.subst(self.db).mapping(self.db).as_ref(),
+                        enclosing,
                         &operands,
                         scope,
                         premise_scope,
                         assumptions,
-                    ),
+                    ) {
+                        ConstructedAliasInstantiation::Ready {
+                            ty,
+                            forms,
+                            pending: alias_pending,
+                        } => {
+                            if let Some(reason) = alias_pending {
+                                reason.record(&mut pending);
+                            }
+                            Some((ty, forms))
+                        }
+                        ConstructedAliasInstantiation::Invalid => None,
+                    },
                 };
-                if let Some((ty, _)) = &application {
-                    CtfeError::check_pending(self.db, origin, *ty)?;
-                }
-                let Some((acc, forms)) = application.filter(|(ty, _)| !ty.has_invalid(self.db))
-                else {
+                let Some((acc, mut forms)) = application else {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "invalid compile-time type application".into(),
                     });
                 };
-                let normalize_checked = |form| {
+                forms.extend(static_formed_types.iter().copied());
+                base_alias_apps.extend(static_formed_alias_apps.iter().cloned());
+                if !base_alias_apps.is_empty() {
+                    use crate::analysis::ty::trait_resolution::TraitSolveCx;
+                    let solve_cx = TraitSolveCx::new(self.db, scope).with_assumptions(assumptions);
+                    match check_formed_alias_apps_validity(
+                        self.db,
+                        &base_alias_apps,
+                        enclosing,
+                        solve_cx,
+                    ) {
+                        ConstructedTypeValidity::Valid => {}
+                        ConstructedTypeValidity::Pending(reason) => reason.record(&mut pending),
+                        ConstructedTypeValidity::Invalid => {
+                            return Err(CtfeError::InvalidOperation {
+                                origin,
+                                message: "invalid compile-time type application".into(),
+                            });
+                        }
+                    }
+                }
+                let mut validate_ty = |ty: TyId<'db>,
+                                       normalize_it: bool,
+                                       invalid_msg: &str|
+                 -> Result<TyId<'db>, CtfeError<'db>> {
                     use crate::analysis::ty::ty_error::{
                         demanded_ground_const_cause, first_invalid_ty_cause,
                     };
-                    let form = normalize_ty(self.db, form, scope, assumptions);
-                    CtfeError::check_pending(self.db, origin, form)?;
-                    if let Some(cause) = first_invalid_ty_cause(self.db, form)
-                        .or_else(|| demanded_ground_const_cause(self.db, form))
-                    {
-                        return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                    let ty = if normalize_it {
+                        normalize_ty(self.db, ty, scope, assumptions)
+                    } else {
+                        ty
+                    };
+                    if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
+                        match cause {
+                            InvalidCause::PendingDependency(reason, _) => {
+                                reason.record(&mut pending);
+                            }
+                            cause => {
+                                return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                            }
+                        }
                     }
-                    Ok(form)
+                    if let Some(cause) = demanded_ground_const_cause(self.db, ty) {
+                        match cause {
+                            InvalidCause::PendingDependency(reason, _) => {
+                                reason.record(&mut pending);
+                            }
+                            cause => {
+                                return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                            }
+                        }
+                    }
+                    if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, ty)
+                    {
+                        reason.record(&mut pending);
+                    }
+                    match constructed_type_validity(self.db, ty, scope, premise_scope, assumptions)
+                    {
+                        ConstructedTypeValidity::Valid => {}
+                        ConstructedTypeValidity::Pending(reason) => {
+                            reason.record(&mut pending);
+                        }
+                        ConstructedTypeValidity::Invalid => {
+                            return Err(CtfeError::InvalidOperation {
+                                origin,
+                                message: invalid_msg.into(),
+                            });
+                        }
+                    }
+                    Ok(ty)
                 };
                 for form in forms {
-                    let form = normalize_checked(form)?;
-                    if !crate::analysis::ty::ty_check::constructed_type_is_valid(
-                        self.db,
+                    validate_ty(
                         form,
-                        scope,
-                        premise_scope,
-                        assumptions,
-                    ) {
-                        return Err(CtfeError::InvalidOperation {
-                            origin,
-                            message: "invalid type formed during compile-time type application"
-                                .into(),
-                        });
-                    }
+                        true,
+                        "invalid type formed during compile-time type application",
+                    )?;
                 }
                 // The alias RHS can fault independently of its operands, even
                 // when the constructed type value is never read.
-                let acc = if is_alias {
-                    normalize_checked(acc)?
-                } else {
-                    acc
-                };
-                let expected_kind = expected_ty.is_type_val(self.db).unwrap_or(Kind::Star);
-                if !acc.kind(self.db).does_match(&expected_kind) {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "incomplete compile-time type application".into(),
-                    });
-                }
-                if !crate::analysis::ty::ty_check::constructed_type_is_valid(
-                    self.db,
+                let acc = validate_ty(
                     acc,
-                    scope,
-                    premise_scope,
-                    assumptions,
-                ) {
-                    return Err(CtfeError::InvalidOperation {
+                    is_alias,
+                    "compile-time type application does not satisfy its declaration requirements",
+                )?;
+                if !matches!(acc.data(self.db), TyData::Invalid(_)) {
+                    let expected_kind = expected_ty.is_type_val(self.db).unwrap_or(Kind::Star);
+                    if !acc.kind(self.db).does_match(&expected_kind) {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "incomplete compile-time type application".into(),
+                        });
+                    }
+                }
+                if let Some(reason) = pending {
+                    return Err(CtfeError::PendingDependency {
                         origin,
-                        message: "compile-time type application does not satisfy its declaration requirements".into(),
+                        message: reason.message().into(),
                     });
                 }
                 acc

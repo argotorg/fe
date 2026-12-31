@@ -148,6 +148,7 @@ pub(crate) struct LoweringContext<'db> {
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
+    formed_alias_apps: Option<std::cell::RefCell<Vec<super::ty_lower::FormedAliasApp<'db>>>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
@@ -178,6 +179,7 @@ impl<'db> LoweringContext<'db> {
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,
+            formed_alias_apps: None,
             const_dependencies: None,
             recording_paused: std::cell::Cell::new(false),
         }
@@ -202,6 +204,7 @@ impl<'db> LoweringContext<'db> {
 
     pub(crate) fn recording_formed_types(mut self) -> Self {
         self.formed_types = Some(Default::default());
+        self.formed_alias_apps = Some(Default::default());
         self
     }
 
@@ -282,6 +285,29 @@ impl<'db> LoweringContext<'db> {
         self.formed_types
             .as_ref()
             .map_or_else(Vec::new, |types| types.take())
+    }
+
+    pub(crate) fn clone_formed_types(&self) -> Vec<TyId<'db>> {
+        self.formed_types
+            .as_ref()
+            .map_or_else(Vec::new, |types| types.borrow().clone())
+    }
+
+    pub(crate) fn record_formed_alias_apps(
+        &self,
+        collect: impl FnOnce(&mut Vec<super::ty_lower::FormedAliasApp<'db>>),
+    ) {
+        if let Some(apps) = &self.formed_alias_apps
+            && !self.recording_paused.get()
+        {
+            collect(&mut apps.borrow_mut());
+        }
+    }
+
+    pub(crate) fn take_formed_alias_apps(&self) -> Vec<super::ty_lower::FormedAliasApp<'db>> {
+        self.formed_alias_apps
+            .as_ref()
+            .map_or_else(Vec::new, |apps| apps.take())
     }
 
     /// Called by path resolution for each segment it resolves.

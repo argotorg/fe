@@ -40,7 +40,7 @@ use crate::{
                 check_anon_const_body, check_body, const_body_ctfe_diags,
                 const_requirements::PathRequirements, failed_condition_diag,
             },
-            ty_def::{PrimTy, TyBase, TyData, TyId},
+            ty_def::{InvalidCause, PrimTy, TyBase, TyData, TyId},
             ty_error::{WrittenPath, emit_invalid_ty_error, written_path_diags},
         },
     },
@@ -827,10 +827,13 @@ pub(crate) fn eval_msg_variant_selector<'db>(
         }
         EvalOutcome::Failed(failure) => {
             let cause = invalid_cause_from_eval_failure(db, owner, failure);
-            diags.push(
-                failed_condition_diag(db, body, cause)
-                    .unwrap_or_else(|| BodyDiag::ConstValueMustBeKnown(body.span().into()).into()),
-            );
+            if !matches!(cause, InvalidCause::PendingDependency(..)) {
+                diags.push(
+                    failed_condition_diag(db, body, cause).unwrap_or_else(|| {
+                        BodyDiag::ConstValueMustBeKnown(body.span().into()).into()
+                    }),
+                );
+            }
             None
         }
     }
@@ -872,23 +875,34 @@ pub(crate) fn contract_field_slot<'db>(
         body,
         expected: u256,
     };
-    if let EvalOutcome::Ready(value) = eval_body_owner_const(db, owner, GenericSubst::none(db))
-        && let SemConstValue::Scalar {
-            value: SemConstScalar::Int { value },
-            ..
-        } = value.value(db)
-        && let Some(value) = value.to_biguint()
-        && let Some(slot) = U256::try_from_be_slice(&value.to_bytes_be())
-    {
-        Ok(slot)
-    } else {
-        Err(vec![FuncBodyDiag::Ty(
-            TyLowerDiag::ContractFieldSlotNotConst {
-                span: body.span().into(),
+    match eval_body_owner_const(db, owner, GenericSubst::none(db)) {
+        EvalOutcome::Ready(value) => {
+            if let SemConstValue::Scalar {
+                value: SemConstScalar::Int { value },
+                ..
+            } = value.value(db)
+                && let Some(value) = value.to_biguint()
+                && let Some(slot) = U256::try_from_be_slice(&value.to_bytes_be())
+            {
+                return Ok(slot);
             }
-            .into(),
-        )])
+        }
+        EvalOutcome::Failed(failure) => {
+            if matches!(
+                invalid_cause_from_eval_failure(db, owner, failure),
+                InvalidCause::PendingDependency(..)
+            ) {
+                return Err(Vec::new());
+            }
+        }
+        EvalOutcome::Blocked(_) => {}
     }
+    Err(vec![FuncBodyDiag::Ty(
+        TyLowerDiag::ContractFieldSlotNotConst {
+            span: body.span().into(),
+        }
+        .into(),
+    )])
 }
 
 /// Reports the `#[slot(e)]` arguments of `contract`'s fields that are not

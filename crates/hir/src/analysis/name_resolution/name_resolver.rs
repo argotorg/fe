@@ -814,7 +814,7 @@ bitflags! {
 
 #[allow(non_upper_case_globals)]
 impl NameDomain {
-    pub(super) fn from_scope(db: &dyn HirAnalysisDb, scope: ScopeId) -> Self {
+    pub(crate) fn from_scope(db: &dyn HirAnalysisDb, scope: ScopeId) -> Self {
         match scope {
             ScopeId::Item(ItemKind::Func(_) | ItemKind::Const(_))
             | ScopeId::FuncParam(..)
@@ -843,7 +843,7 @@ impl Default for NameDomain {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum PropagationResult {
+pub(crate) enum PropagationResult {
     /// The query is resolved to the next scope(edge's destination).
     Terminated,
     /// The query resolution should be continued, i.e., the query is propagated
@@ -855,7 +855,7 @@ enum PropagationResult {
 
 impl<'db> EdgeKind<'db> {
     /// Returns how a query for `name` propagates along an edge of this kind.
-    fn propagate(
+    pub(crate) fn propagate(
         self,
         db: &'db dyn HirAnalysisDb,
         name: IdentId<'db>,

@@ -5315,7 +5315,7 @@ impl<'db> TyChecker<'db> {
         }
 
         let head_path = path.strip_generic_args(self.db);
-        let mut lowering_cx = self.operand_lowering_context();
+        let mut lowering_cx = self.operand_lowering_context().recording_resolutions();
         lowering_cx.constructor_head = Some((head_path, ConstructorUse::DynamicApplication));
         let head_res = self
             .resolve_path(
@@ -5328,22 +5328,31 @@ impl<'db> TyChecker<'db> {
             )
             .ok()?;
         use super::TypeConstructor;
-        let (base, mut cur_kind) = match head_res {
+        let (base, mut cur_kind, head_ty) = match &head_res {
             PathRes::Ty(ty) => {
                 if ty.const_ty_ty(self.db).is_some() || ty.applicable_ty(self.db).is_none() {
                     return None;
                 }
-                (TypeConstructor::Base(ty), ty.kind(self.db).clone())
+                (TypeConstructor::Base(*ty), ty.kind(self.db).clone(), *ty)
             }
-            PathRes::TyAlias(alias, ..) => {
+            PathRes::TyAlias(alias, ty, ..) => {
                 let kind =
                     crate::analysis::ty::ty_def::kind_from_params(self.db, alias.params(self.db));
-                (TypeConstructor::Alias(alias), kind)
+                (TypeConstructor::Alias(alias.clone()), kind, *ty)
             }
             _ => return None,
         };
+        let head_formed = lowering_cx.take_formed_types();
+        let head_alias_apps = lowering_cx.take_formed_alias_apps();
+        let (mut formed_types, mut formed_alias_apps) =
+            crate::analysis::ty::ty_lower::LoweredTypePaths {
+                ty: head_ty,
+                resolutions: lowering_cx.into_resolutions(),
+                formed_types: head_formed,
+                formed_alias_apps: head_alias_apps,
+            }
+            .into_template_obligations(self.db);
         let mut args = Vec::with_capacity(generic_args.data(self.db).len());
-        let operand_cx = self.operand_lowering_context();
         for ((arg, arg_span), binding) in
             crate::analysis::ty::ty_error::path_generic_args(self.db, path, path_span).zip(bindings)
         {
@@ -5380,20 +5389,37 @@ impl<'db> TyChecker<'db> {
                 args.push(TypeConstructArg::Local(binding));
                 continue;
             }
-            let lowered = match arg {
-                GenericArg::Type(ty_arg) => crate::analysis::ty::ty_lower::lower_type_arg(
-                    self.db,
-                    ty_arg.ty,
-                    self.env.scope(),
-                    self.env.assumptions(),
-                    &operand_cx,
-                ),
+            let (lowered, arg_formed, arg_alias_apps) = match arg {
+                GenericArg::Type(ty_arg) => {
+                    let operand_cx = self.operand_lowering_context().recording_resolutions();
+                    let lowered = crate::analysis::ty::ty_lower::lower_type_arg(
+                        self.db,
+                        ty_arg.ty,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        &operand_cx,
+                    );
+                    self.env
+                        .const_dependencies
+                        .extend(operand_cx.take_const_dependencies());
+                    let arg_formed = operand_cx.take_formed_types();
+                    let arg_alias_apps = operand_cx.take_formed_alias_apps();
+                    let (arg_formed, arg_alias_apps) =
+                        crate::analysis::ty::ty_lower::LoweredTypePaths {
+                            ty: lowered,
+                            resolutions: operand_cx.into_resolutions(),
+                            formed_types: arg_formed,
+                            formed_alias_apps: arg_alias_apps,
+                        }
+                        .into_template_obligations(self.db);
+                    (lowered, arg_formed, arg_alias_apps)
+                }
                 GenericArg::Const(const_arg) => {
                     let const_ty = const_arg.value.to_opt().map_or_else(
                         || ConstTyId::invalid(self.db, InvalidCause::ParseError),
                         |body| ConstTyId::from_body(self.db, body, expected_const_ty, None),
                     );
-                    TyId::const_ty(self.db, const_ty)
+                    (TyId::const_ty(self.db, const_ty), Vec::new(), Vec::new())
                 }
                 _ => return None,
             };
@@ -5428,6 +5454,8 @@ impl<'db> TyChecker<'db> {
                     return Some(ExprProp::invalid(self.db));
                 }
             }
+            formed_types.extend(arg_formed);
+            formed_alias_apps.extend(arg_alias_apps);
             cur_kind = next_kind;
             args.push(TypeConstructArg::Static(lowered));
         }
@@ -5459,8 +5487,19 @@ impl<'db> TyChecker<'db> {
                 }
             }
         }
-        self.env
-            .register_type_construct_lowering(expr, TypeConstructLowering::Apply { base, args });
+        let mut seen_formed = rustc_hash::FxHashSet::default();
+        formed_types.retain(|&ty| seen_formed.insert(ty));
+        let mut seen_alias_apps = rustc_hash::FxHashSet::default();
+        formed_alias_apps.retain(|app| seen_alias_apps.insert(app.clone()));
+        self.env.register_type_construct_lowering(
+            expr,
+            TypeConstructLowering::Apply {
+                base,
+                args,
+                formed_types,
+                formed_alias_apps,
+            },
+        );
         let result_ty = TyId::type_of_kind(self.db, cur_kind);
         Some(ExprProp::new(result_ty, true))
     }

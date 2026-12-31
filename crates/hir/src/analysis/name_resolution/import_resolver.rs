@@ -41,8 +41,10 @@ use crate::{
 /// The names a glob import brings into its scope.
 type GlobNames<'db> = FxHashMap<IdentId<'db>, Vec<NameRes<'db>>>;
 
-/// A failed lookup: the index of the path segment, and the error.
-type SegmentError<'db> = (usize, NameResolutionError<'db>);
+/// A failed lookup: the index of the path segment, its domain, and the error.
+type SegmentError<'db> = (usize, NameDomain, NameResolutionError<'db>);
+
+pub(super) type RawImportDiag<'db> = (Option<(Use<'db>, usize, NameDomain)>, ImportDiag<'db>);
 
 pub(crate) struct ImportResolver<'db> {
     db: &'db dyn HirAnalysisDb,
@@ -145,7 +147,7 @@ impl<'db> ImportResolver<'db> {
         }
     }
 
-    pub(crate) fn resolve_imports(mut self) -> (ResolvedImports<'db>, Vec<ImportDiag<'db>>) {
+    pub(crate) fn resolve_imports(mut self) -> (ResolvedImports<'db>, Vec<RawImportDiag<'db>>) {
         let db = self.db;
         let uses: Vec<_> = self
             .ingot_view
@@ -323,6 +325,7 @@ impl<'db> ImportResolver<'db> {
             outcomes[idx] = match (at, resolved, settled) {
                 (Some(at), ..) => Err((
                     at,
+                    NameDomain::TYPE,
                     NameResolutionError::Ambiguous(ThinVec::from([res(old[at]), res(trace[at])])),
                 )),
                 _ if trace.len() > old.len() => continue,
@@ -343,21 +346,26 @@ impl<'db> ImportResolver<'db> {
                             cands.push(res);
                         }
                     }
-                    Err((trace.len(), NameResolutionError::Ambiguous(cands)))
+                    Err((
+                        trace.len(),
+                        NameDomain::TYPE | NameDomain::VALUE,
+                        NameResolutionError::Ambiguous(cands),
+                    ))
                 }
             };
         }
 
-        let mut diags: Vec<_> = uses
+        let mut diags: Vec<RawImportDiag<'db>> = uses
             .iter()
             .zip(outcomes)
             .filter(|(use_, _)| !use_.is_synthetic_use(db))
             .filter_map(|(&use_, outcome)| {
-                let (idx, err) = outcome.err()?;
-                self.diag(use_, idx, err)
+                let (idx, domain, err) = outcome.err()?;
+                let diag = self.diag(use_, idx, err)?;
+                Some((Some((use_, idx, domain)), diag))
             })
             .collect();
-        diags.extend(self.conflicts());
+        diags.extend(self.conflicts().map(|diag| (None, diag)));
 
         for &use_ in &uses {
             if !use_.is_glob(db)
@@ -498,6 +506,7 @@ impl<'db> ImportResolver<'db> {
                 } else {
                     Err(Stop::Failed((
                         idx,
+                        NameDomain::TYPE,
                         NameResolutionError::InvalidPathSegment(res.clone()),
                     )))
                 }
@@ -519,10 +528,11 @@ impl<'db> ImportResolver<'db> {
     ) -> Result<NameResBucket<'db>, Stop<'db>> {
         let db = self.db;
         let use_scope = use_scope(db, use_);
-        let name = segment
-            .to_opt()
-            .and_then(UsePathSegment::ident)
-            .ok_or((idx, NameResolutionError::Invalid))?;
+        let name = segment.to_opt().and_then(UsePathSegment::ident).ok_or((
+            idx,
+            domain,
+            NameResolutionError::Invalid,
+        ))?;
         // A prelude use names an ingot dependency, whatever the names of the
         // scope it's in.
         if idx == 0
@@ -575,20 +585,20 @@ impl<'db> ImportResolver<'db> {
             return Err(Stop::Blocked(blockers));
         }
 
-        if let Some((_, err)) = bucket.errors().find(|&(err_domain, err)| {
+        if let Some((err_domain, err)) = bucket.errors().find(|&(err_domain, err)| {
             domain.intersects(err_domain)
                 && !matches!(
                     err,
                     NameResolutionError::NotFound | NameResolutionError::Invalid
                 )
         }) {
-            return Err(Stop::Failed((idx, err.clone())));
+            return Err(Stop::Failed((idx, err_domain, err.clone())));
         }
         if bucket.is_empty() {
             let err = invisible.map_or(NameResolutionError::NotFound, |span| {
                 NameResolutionError::Invisible(Some(span))
             });
-            return Err(Stop::Failed((idx, err)));
+            return Err(Stop::Failed((idx, domain, err)));
         }
 
         // A name that a glob imports shadows an external ingot or a builtin
@@ -607,7 +617,7 @@ impl<'db> ImportResolver<'db> {
                     .any(|(ingot_name, _)| *ingot_name == name));
         if glob_shadows_external {
             let err = NameResolutionError::Ambiguous(ThinVec::new());
-            return Err(Stop::Failed((idx, err)));
+            return Err(Stop::Failed((idx, NameDomain::TYPE, err)));
         }
         Ok(bucket)
     }
@@ -752,7 +762,7 @@ fn use_path<'db>(
         .to_opt()
         .map(|path| path.data(db).as_slice())
         .filter(|segments| !segments.is_empty())
-        .ok_or((0, NameResolutionError::Invalid))
+        .ok_or((0, NameDomain::TYPE, NameResolutionError::Invalid))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
@@ -796,7 +806,7 @@ impl<'db> Importer<'db> for DefaultImporter {
         db: &'db dyn HirAnalysisDb,
         scope: ScopeId<'db>,
     ) -> &'a ResolvedImports<'db> {
-        &super::resolve_imports(db, scope.ingot_view(db)).1
+        &super::resolve_imports_raw(db, scope.ingot_view(db)).1
     }
 }
 

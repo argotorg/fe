@@ -37,7 +37,11 @@ pub struct ScopeGraph<'db> {
     /// Generation-specific lowering errors (e.g., nested `with (Provider)` or
     /// non-function items spliced into `extern { ... }`), keyed by the request
     /// header range.
-    pub generation_errors: Vec<(parser::TextRange, String)>,
+    pub generation_errors: Vec<(
+        Option<common::generation::RequestKey>,
+        parser::TextRange,
+        String,
+    )>,
 }
 
 impl<'db> ScopeGraph<'db> {
