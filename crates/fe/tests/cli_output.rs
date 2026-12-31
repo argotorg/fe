@@ -4298,6 +4298,12 @@ fn test_solidity_codecs() {
     assert_ingot_tests_run(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi"));
 }
 
+#[test]
+fn test_solidity_word_codec() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi/tests/word_codec");
+    assert_ingot_tests_run(&path);
+}
+
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/tests/fixtures/fe_test",
     glob: "*.fe",

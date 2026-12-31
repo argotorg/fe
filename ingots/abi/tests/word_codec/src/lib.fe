@@ -1,0 +1,108 @@
+use abi::{SolCompat, SolFixedBytes}
+use abi::bytes::bytes_view_canonical
+use core::codec::{
+    ArraySink,
+    ByteCursor,
+    ByteSeq,
+    ByteSink,
+    CodecError,
+    CountingSink,
+    decode_be_u256,
+    write_be_u256,
+}
+use core::keccak
+use core::result::Result
+
+// The length word is followed by 768 bytes. Reading any data except the two
+// requested positions would fail, including a copy of the complete payload.
+struct SparseInput {}
+impl Copy for SparseInput {}
+impl ByteSeq for SparseInput {
+    fn byte_len(self) -> usize {
+        800
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        if index == 30 { return 3 }
+        if index < 32 { return 0 }
+        if index == 32 { return 0xaa }
+        if index == 799 {
+            return 0xbb
+        }
+        core::panic()
+    }
+}
+
+#[test]
+fn test_bytes_view_reads_only_requested_payload_bytes() {
+    let input = ByteCursor::new(SparseInput {})
+    let view = match bytes_view_canonical(input) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(view.remaining() == 768)
+    assert!(expect_ok(view.peek_at(0)) == 0xaa)
+    assert!(expect_ok(view.peek_at(767)) == 0xbb)
+    match view.peek_at(768) {
+        Result::Err(CodecError::Truncated) => {},
+        _ => core::panic(),
+    }
+    view.abort()
+}
+
+// A generic caller needs only the bytes of the signature, even as its length changes.
+const fn name_hash<const N: usize>() -> u256 {
+    keccak(<SolFixedBytes<N> as SolCompat>::SOL_TYPE)
+}
+
+static_assert(name_hash<9>() == keccak("bytes9"))
+static_assert(name_hash<10>() == keccak("bytes10"))
+
+const fn expect_ok<T>(_ result: own Result<CodecError, T>) -> T {
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+const WORD: u256 = 0xab0000000000000000000000000000000000000000000000000000000000cdef
+const BYTES: [u8; 32] = expect_ok(
+    expect_ok(write_be_u256(ArraySink<32>::new(), WORD)).finish(),
+)
+static_assert(BYTES[0] == 0xab && BYTES[30] == 0xcd && BYTES[31] == 0xef)
+static_assert(decode_be_u256(BYTES) == WORD)
+static_assert(decode_be_u256([0x01, 0x23, 0x45, 0x67]) == 0x01234567)
+
+#[test]
+fn test_bounded_integer_access() {
+    var bytes: [u8; 34] = [0; 34]
+    bytes[0] = 0xff
+    bytes[1] = 0xab
+    bytes[31] = 0xcd
+    bytes[32] = 0xef
+    bytes[33] = 0xff
+
+    // A word fits in the source, but the first subrange excludes its final byte.
+    let short = expect_ok(ByteCursor::subrange(bytes, 1, 32))
+    match short.read_be_u256() {
+        Result::Err(CodecError::Truncated) => {},
+        _ => core::panic(),
+    }
+    let exact = expect_ok(ByteCursor::subrange(bytes, 1, 33))
+    let (word, tail) = expect_ok(exact.read_be_u256())
+    assert!(word == WORD)
+    assert!(tail.position() == 33 && tail.remaining() == 0)
+    expect_ok(tail.finish())
+
+    let zero = expect_ok(ByteCursor::subrange(bytes, 34, 34))
+    let (empty, unchanged) = expect_ok(zero.read_be_u256_width<0>())
+    assert!(empty == 0 && unchanged.position() == 34)
+    expect_ok(unchanged.finish())
+
+    match write_be_u256(ArraySink<31>::new(), WORD) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    let count = expect_ok(write_be_u256(CountingSink::new(32), WORD))
+    assert!(expect_ok(count.finish()) == 32)
+}
