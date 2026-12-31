@@ -6459,3 +6459,344 @@ pub mod generated with (Make)
         "expected no diagnostics for valid constructors in generate provider, got:\n{formatted}"
     );
 }
+
+#[test]
+fn generated_module_interpolates_msg_variant_types_and_preserves_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dep_dir = tmp.path().join("dep_msgs");
+    let app_dir = tmp.path().join("app_msgs");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+
+    std::fs::write(
+        dep_dir.join("fe.toml"),
+        "[ingot]\nname = \"dep_msgs\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub struct MakeMsgs {}
+impl Generate for MakeMsgs {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            pub msg GeneratedOps {
+                #[selector = 0x33]
+                Pong { y: u32 } -> u32,
+            }
+        }
+    }
+}
+pub mod gen_msgs with (MakeMsgs)
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app_msgs\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_msgs = { path = \"../dep_msgs\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/left.fe"),
+        r#"
+pub msg Ops {
+    #[selector = 0x11]
+    Ping { x: u32 } -> u32,
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/right.fe"),
+        r#"
+pub msg Ops {
+    #[selector = 0x22]
+    Ping { x: u32 } -> u32,
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::{Reflect, field}
+use std::abi::Sol
+use dep_msgs::gen_msgs
+use ingot::left::Ops::Ping as FirstPing
+use ingot::right::Ops::Ping as SecondPing
+
+pub msg Requests {
+    #[selector = 1]
+    Read {} -> u32,
+}
+
+#[abi]
+pub struct AbiRec {
+    pub value: u256,
+}
+
+#[event]
+pub struct Logged {
+    pub value: u256,
+}
+
+#[error]
+pub struct Failed {
+    pub code: u256,
+}
+
+pub struct ApiGen {}
+impl Generate for ApiGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let request: Type = Requests::Read
+        let first: Type = FirstPing
+        let second: Type = SecondPing
+        let gen_pong: Type = gen_msgs::GeneratedOps::Pong
+        let abi_ty: Type = AbiRec
+        let event_ty: Type = Logged
+        let error_ty: Type = Failed
+        let first_x = field(FirstPing, 0)
+        quote {
+            pub fn echo(_ value: own ${request}) -> ${request} { value }
+            pub const FIRST_SEL: u32 = <${first} as core::MsgVariant<Sol>>::SELECTOR
+            pub const SECOND_SEL: u32 = <${second} as core::MsgVariant<Sol>>::SELECTOR
+            pub const GEN_SEL: u32 = <${gen_pong} as core::MsgVariant<Sol>>::SELECTOR
+            pub fn get_first_x(_ value: own ${first}) -> u32 { value.${first_x} }
+            pub fn echo_abi(_ value: own ${abi_ty}) -> ${abi_ty} { value }
+            pub fn echo_event(_ value: own ${event_ty}) -> ${event_ty} { value }
+            pub fn echo_error(_ value: own ${error_ty}) -> ${error_ty} { value }
+        }
+    }
+}
+
+pub mod api with (ApiGen)
+
+static_assert(api::FIRST_SEL == 0x11)
+static_assert(api::SECOND_SEL == 0x22)
+static_assert(api::GEN_SEL == 0x33)
+"#,
+    )
+    .unwrap();
+
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut db, &app_url));
+    let lib = db
+        .workspace()
+        .get(&db, &app_url.join("src/lib.fe").unwrap())
+        .unwrap();
+    let mut diags = db.run_on_top_mod(db.top_mod(lib)).finalize(&db);
+    diags.extend(file_gen_diags(&db, lib));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics when interpolating msg variants and desugared structs, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn contract_derive_interpolates_msg_variants_from_receiver_tuple() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Arm, Code, DiagSite, Item, append, empty, fail}
+use core::option::Option
+use core::reflect::{Reflect, field_count, field_type, kind_of, type_eq, TypeKind}
+use std::abi::Sol
+
+pub msg Read {
+    #[selector = 0x12345600]
+    At { index: u32 } -> u32,
+    #[selector = 0x01234567]
+    Size -> u32,
+}
+
+pub contract Source {
+    recv Read {
+        At { index } -> u32 { index }
+        Size -> u32 { 42 }
+    }
+}
+
+trait Routes {
+    fn route(_ selector: u32) -> Option<usize>
+}
+
+trait Interface {
+    type Receivers
+}
+
+impl Interface for Source {
+    type Receivers = (Read::At, Read::Size)
+}
+
+struct Publish<C> {}
+impl<C: Interface> Derive<trait Routes> for Publish<C> {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        if kind_of(subject) != TypeKind::Contract || !type_eq(subject, C) {
+            fail(DiagSite::Type(subject), "expected a contract")
+        }
+        let methods: Type = <C as Interface>::Receivers
+        var cases = empty<Arm>()
+        var i: usize = 0
+        while i < field_count(methods) {
+            let request = field_type(methods, i)
+            let arm: Code<Arm> = quote {
+                <${request} as core::MsgVariant<Sol>>::SELECTOR => Option::Some(${i})
+            }
+            cases = append<Arm>(cases, arm)
+            i += 1
+        }
+        quote {
+            fn route(_ selector: u32) -> Option<usize> {
+                match selector {
+                    ${cases}
+                    _ => Option::None,
+                }
+            }
+        }
+    }
+}
+
+impl Routes for Source with (Publish<Source>)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///contract_derive_msg_tuple.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for contract derive interpolating msg tuple, got:\n{formatted}"
+    );
+
+    // Check DiagSite::Type and DiagSite::Field point at the actual msg variant declaration.
+    let diag_source = r#"
+use core::meta::{Code, Generate, Item, DiagSite, fail}
+use core::reflect::{Reflect, field}
+
+pub msg Read {
+    #[selector = 0x12345600]
+    At { index: u32 } -> u32,
+}
+
+pub struct TypeProbe {}
+impl Generate for TypeProbe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Type(Read::At), [98, 97, 100])
+    }
+}
+pub mod bad_type with (TypeProbe)
+
+pub struct FieldProbe {}
+impl Generate for FieldProbe {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Field(field(Read::At, 0)), [98, 97, 100])
+    }
+}
+pub mod bad_field with (FieldProbe)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///msg_diag_site_spans.fe").unwrap(),
+        Some(diag_source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    let at_start = diag_source.find("At { index: u32 }").unwrap();
+    let field_start = diag_source.find("index: u32").unwrap();
+    let ranges: Vec<std::ops::Range<usize>> = diags
+        .iter()
+        .filter_map(|d| d.sub_diagnostics.first()?.span.as_ref())
+        .map(|s| s.range.into())
+        .collect();
+    assert!(
+        ranges.contains(&(at_start..at_start + "At".len())),
+        "expected DiagSite::Type(Read::At) span at `At` ({at_start}..{}), got ranges={ranges:?}:\n{formatted}",
+        at_start + "At".len()
+    );
+    assert!(
+        ranges.contains(&(field_start..field_start + "index: u32".len())),
+        "expected DiagSite::Field(field(Read::At, 0)) span at `index: u32` ({field_start}..{}), got ranges={ranges:?}:\n{formatted}",
+        field_start + "index: u32".len()
+    );
+}
+
+#[test]
+fn generated_msg_variant_identity_survives_edits_and_reordering() {
+    let source_for = |first_msg: &str, second_msg: &str, variants: &str| {
+        format!(
+            r#"
+use core::meta::{{Code, Generate, Item}}
+use core::reflect::Reflect
+use std::abi::Sol
+
+{first_msg}
+{second_msg}
+
+pub msg Ops {{
+{variants}
+}}
+
+pub struct ApiGen {{}}
+impl Generate for ApiGen {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let alpha: Type = Ops::Alpha
+        let beta: Type = Ops::Beta
+        let left_ping: Type = LeftMsg::Ping
+        let right_ping: Type = RightMsg::Ping
+        quote {{
+            pub const ALPHA_SEL: u32 = <${{alpha}} as core::MsgVariant<Sol>>::SELECTOR
+            pub const BETA_SEL: u32 = <${{beta}} as core::MsgVariant<Sol>>::SELECTOR
+            pub const LEFT_SEL: u32 = <${{left_ping}} as core::MsgVariant<Sol>>::SELECTOR
+            pub const RIGHT_SEL: u32 = <${{right_ping}} as core::MsgVariant<Sol>>::SELECTOR
+        }}
+    }}
+}}
+
+pub mod api with (ApiGen)
+
+static_assert(api::ALPHA_SEL == 0x101)
+static_assert(api::BETA_SEL == 0x202)
+static_assert(api::LEFT_SEL == 0x303)
+static_assert(api::RIGHT_SEL == 0x404)
+"#
+        )
+    };
+    let left_msg = "pub msg LeftMsg {\n    #[selector = 0x303]\n    Ping { x: u32 } -> u32,\n}";
+    let right_msg = "pub msg RightMsg {\n    #[selector = 0x404]\n    Ping { x: u32 } -> u32,\n}";
+    let v1 = source_for(
+        left_msg,
+        right_msg,
+        "    #[selector = 0x101]\n    Alpha { x: u32 } -> u32,\n    #[selector = 0x202]\n    Beta { x: u32 } -> u32,",
+    );
+    let v2 = source_for(
+        right_msg,
+        left_msg,
+        "    #[selector = 0x202]\n    Beta { x: u32 } -> u32,\n    #[selector = 0x101]\n    Alpha { x: u32 } -> u32,",
+    );
+
+    let url = Url::parse("file:///msg_variant_reorder.fe").unwrap();
+    let mut db = DriverDataBase::default();
+    for (label, src) in [("before_reorder", v1), ("after_reorder", v2)] {
+        let file = db.workspace().touch(&mut db, url.clone(), Some(src));
+        let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+        diags.extend(file_gen_diags(&db, file));
+        let formatted = db.format_complete_diagnostics(&diags);
+        assert!(
+            diags.is_empty(),
+            "case `{label}` expected no diagnostics, got:\n{formatted}"
+        );
+    }
+}

@@ -586,6 +586,81 @@ impl<'db> IntegerId<'db> {
     }
 }
 
+#[salsa::tracked(returns(copy))]
+fn authored_msg_variant_range(
+    db: &dyn HirDb,
+    file: common::file::File,
+    msg_range: parser::TextRange,
+    variant_idx: usize,
+) -> Option<parser::TextRange> {
+    let root = parser::SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
+    let msg_node = generated::find_node_at_range(&root, msg_range, parser::SyntaxKind::Msg)?;
+    let variant = ast::Msg::cast(msg_node)?
+        .variants()?
+        .into_iter()
+        .nth(variant_idx)?;
+    Some(variant.syntax().text_range())
+}
+
+/// Returns the unique authored syntax range in `item`'s file for declarations
+/// referenced by [`common::generation::FrozenDeclRef::Authored`] and
+/// [`crate::hir_def::AuthoredLocator::Item`].
+pub(crate) fn authored_decl_range<'db>(
+    db: &'db dyn HirDb,
+    item: crate::hir_def::ItemKind<'db>,
+) -> Option<parser::TextRange> {
+    use crate::{
+        hir_def::ItemKind,
+        span::{DesugaredOrigin, HirOrigin},
+    };
+    match item {
+        ItemKind::Struct(s) => match s.origin(db) {
+            HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+            HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+            HirOrigin::Desugared(DesugaredOrigin::Msg(msg_d)) if msg_d.expansion.is_none() => {
+                let idx = msg_d.variant_idx?;
+                authored_msg_variant_range(
+                    db,
+                    s.top_mod(db).file(db),
+                    msg_d.msg.syntax_node_ptr().text_range(),
+                    idx,
+                )
+            }
+            HirOrigin::Desugared(DesugaredOrigin::Event(ev)) if ev.expansion.is_none() => {
+                Some(ev.event_struct.syntax_node_ptr().text_range())
+            }
+            HirOrigin::Desugared(DesugaredOrigin::Error(err)) if err.expansion.is_none() => {
+                Some(err.error_struct.syntax_node_ptr().text_range())
+            }
+            HirOrigin::Desugared(DesugaredOrigin::AbiStruct(abi)) if abi.expansion.is_none() => {
+                Some(abi.abi_struct.syntax_node_ptr().text_range())
+            }
+            _ => None,
+        },
+        ItemKind::Enum(e) => match e.origin(db) {
+            HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+            HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+            _ => None,
+        },
+        ItemKind::Trait(t) => match t.origin(db) {
+            HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+            HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+            _ => None,
+        },
+        ItemKind::Mod(m) => match m.origin(db) {
+            HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+            HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+            HirOrigin::Desugared(DesugaredOrigin::Msg(msg_d))
+                if msg_d.expansion.is_none() && msg_d.variant_idx.is_none() =>
+            {
+                Some(msg_d.msg.syntax_node_ptr().text_range())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Resolves a lazy [`crate::hir_def::AuthoredScope`] to its concrete [`ScopeId`].
 pub(crate) fn resolve_authored_scope<'db>(
     db: &'db dyn HirDb,
@@ -601,34 +676,14 @@ pub(crate) fn resolve_authored_scope<'db>(
         AuthoredLocator::Completed(item) => ScopeId::from_item(item),
         AuthoredLocator::Item(range) => {
             for item in top_mod.scope_graph(db).items_dfs() {
-                let item_range = match item {
-                    ItemKind::Struct(s) => match s.origin(db) {
-                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
-                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
-                        _ => None,
-                    },
-                    ItemKind::Enum(e) => match e.origin(db) {
-                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
-                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
-                        _ => None,
-                    },
-                    ItemKind::Trait(t) => match t.origin(db) {
-                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
-                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
-                        _ => None,
-                    },
-                    ItemKind::Mod(m) => match m.origin(db) {
-                        HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
-                        HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
-                        _ => None,
-                    },
+                let item_range = authored_decl_range(db, item).or_else(|| match item {
                     ItemKind::ImplTrait(it) => match it.origin(db) {
                         HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
                         HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
                         _ => None,
                     },
                     _ => None,
-                };
+                });
                 if item_range == Some(range) {
                     return ScopeId::from_item(item);
                 }
