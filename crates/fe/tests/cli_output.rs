@@ -4293,6 +4293,11 @@ fn test_actor_example(fixture: Fixture<&str>) {
     assert_ingot_tests_run(Path::new(fixture.path()).parent().unwrap());
 }
 
+#[test]
+fn test_solidity_codecs() {
+    assert_ingot_tests_run(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi"));
+}
+
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/tests/fixtures/fe_test",
     glob: "*.fe",
