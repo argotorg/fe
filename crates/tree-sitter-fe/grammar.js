@@ -53,6 +53,7 @@ module.exports = grammar({
     $._kind_open,
     $._kind_close,
     $._kind_star,
+    $._carry_keyword,
   ],
 
   word: $ => $.identifier,
@@ -328,6 +329,7 @@ module.exports = grammar({
     struct_definition: $ => seq(
       optional($.attribute_list),
       optional($.visibility),
+      optional(alias($._carry_keyword, 'carry')),
       'struct',
       field('name', $._quoted_name),
       optional($.generic_param_list),
@@ -379,6 +381,7 @@ module.exports = grammar({
     enum_definition: $ => seq(
       optional($.attribute_list),
       optional($.visibility),
+      optional(alias($._carry_keyword, 'carry')),
       'enum',
       field('name', $._quoted_name),
       optional($.generic_param_list),
@@ -542,7 +545,7 @@ module.exports = grammar({
     // `Fn(own A, B) -> R`: the callable trait of a parameter list; `-> _`
     // leaves the result open
     fn_shape: $ => prec.right(seq(
-      field('name', alias(choice('Fn', 'FnMut'), $.identifier)),
+      field('name', alias(choice('Fn', 'FnMut', 'FnOnce'), $.identifier)),
       field('params', $.tuple_type),
       optional(seq('->', field('return_type', choice($._type, '_')))),
     )),
@@ -732,10 +735,10 @@ module.exports = grammar({
     ),
 
     type_bound: $ => choice(
-      // Trait bound: Path<Args>, with the modes it grants: `mut Index<usize>`
-      prec.right(PREC.PATH + 5, seq(optional(choice('mut', 'mut?')), $.path, optional($.generic_arg_list))),
+      // Trait bound: Path<Args>, with a mode (`mut Index<usize>`) or a default bound suppression.
+      prec.right(PREC.PATH + 5, seq(optional(choice('mut', 'mut?', '?')), $.path, optional($.generic_arg_list))),
       // Callable shape: Fn(own A, B) -> R
-      $.fn_shape,
+      seq(optional('?'), $.fn_shape),
       // Kind bound: * -> * -> *, (* -> *) -> *, etc.
       $.kind_bound,
     ),
@@ -1990,7 +1993,7 @@ module.exports = grammar({
     // They serve as ordinary identifiers in other name positions.
     _contextual_identifier: $ => choice(
       $.identifier,
-      alias(choice('Constraint', 'Fn', 'FnMut', 'kind'), $.identifier),
+      alias(choice('Constraint', 'Fn', 'FnMut', 'FnOnce', 'kind'), $.identifier),
     ),
 
     // ==================== ATTRIBUTES ====================

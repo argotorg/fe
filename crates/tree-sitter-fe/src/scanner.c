@@ -24,6 +24,7 @@ enum TokenType {
   KIND_OPEN,
   KIND_CLOSE,
   KIND_STAR,
+  CARRY_KEYWORD,
 };
 
 typedef struct {
@@ -694,6 +695,26 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     if (lexer->lookahead == 'q') {
       lexer->result_symbol = QUOTE_KEYWORD;
       return scan_quote_keyword(lexer);
+    }
+  }
+
+  if (valid_symbols[CARRY_KEYWORD]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == 'c') {
+      // Like at_carried_item in the compiler, require a whole struct or enum
+      // keyword later on this line. In other contexts carry is an identifier.
+      if (!scan_word(lexer, "carry")) return false;
+      lexer->mark_end(lexer);
+      advance_kind_space(lexer);
+      if ((lexer->lookahead == 's' && scan_word(lexer, "struct")) ||
+          (lexer->lookahead == 'e' && scan_word(lexer, "enum"))) {
+        lexer->result_symbol = CARRY_KEYWORD;
+        return true;
+      }
+      return false;
     }
   }
 
