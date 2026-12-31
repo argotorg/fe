@@ -900,6 +900,16 @@ impl DiagnosticVoucher for crate::MsgDiagnostic {
                 vec![reason.clone()],
                 None,
             ),
+            MsgDiagnosticKind::UnsupportedAbiReturn { ty, reason } => (
+                8,
+                format!(
+                    "unsupported ABI return type in msg variant `{}`",
+                    self.variant_name
+                ),
+                format!("`{ty}` cannot be represented in the Solidity ABI"),
+                vec![reason.clone()],
+                None,
+            ),
             MsgDiagnosticKind::MissingAbiTraits { ty, traits } => (
                 8,
                 format!(
@@ -5497,6 +5507,25 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     error_code,
                 }
             }
+
+            Self::UnsupportedContractInitParamAbiType {
+                primary,
+                ty,
+                reason,
+            } => CompleteDiagnostic::new(
+                severity,
+                "unsupported ABI parameter type in contract `init`".to_string(),
+                vec![SubDiagnostic::new(
+                    LabelStyle::Primary,
+                    format!(
+                        "`{}` cannot be represented in the Solidity ABI",
+                        ty.pretty_print(db)
+                    ),
+                    primary.resolve(db),
+                )],
+                vec![reason.clone()],
+                error_code,
+            ),
 
             Self::UnsupportedContractFieldAddressSpace {
                 primary,

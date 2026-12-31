@@ -62,6 +62,8 @@ pub enum MsgDiagnosticKind {
     MalformedSignature { signature: String, reason: String },
     /// A field type has no supported Solidity ABI representation.
     UnsupportedAbiField { ty: String, reason: String },
+    /// A return type has no supported Solidity ABI representation.
+    UnsupportedAbiReturn { ty: String, reason: String },
     /// A field type does not satisfy the traits required by generated ABI helpers.
     MissingAbiTraits {
         ty: String,

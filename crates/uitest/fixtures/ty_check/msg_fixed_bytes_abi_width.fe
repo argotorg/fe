@@ -1,0 +1,139 @@
+use std::abi::{Bytes1, Bytes4, Bytes32, DynArray, FixedBytes}
+
+type ZeroBytes = FixedBytes<0>
+
+#[abi]
+struct WrappedBad {
+    inner: FixedBytes<0>,
+}
+
+struct IndirectRecursive {
+    children: DynArray<IndirectRecursive>,
+    invalid: FixedBytes<0>,
+}
+
+struct DivBytes<const N: usize> {
+    inner: FixedBytes<{ 10 / N }>,
+}
+
+msg FixedBytesWidths {
+    #[selector = sol("empty((uint256))")]
+    Empty { input: FixedBytes<0> },
+
+    #[selector = sol("wide((uint256))")]
+    Wide { input: FixedBytes<33> },
+
+    #[selector = sol("huge((uint256))")]
+    Huge { input: FixedBytes<65536> },
+
+    #[selector = 0x12345678]
+    NumericSelector { input: FixedBytes<0> },
+
+    #[selector = sol("computed_zero((uint256))")]
+    ComputedZero { input: FixedBytes<{ 1 - 1 }> },
+
+    #[selector = sol("computed_wide((uint256))")]
+    ComputedWide { input: FixedBytes<{ 32 + 1 }> },
+
+    #[selector = sol("aliased((uint256))")]
+    Aliased { input: ZeroBytes },
+
+    #[selector = sol("in_tuple(((uint256),uint256))")]
+    InTuple { input: (FixedBytes<0>, u256) },
+
+    #[selector = sol("in_array((uint256)[2])")]
+    InArray { input: [FixedBytes<33>; 2] },
+
+    #[selector = sol("in_dyn_array((uint256)[])")]
+    InDynArray { input: DynArray<FixedBytes<0>> },
+
+    #[selector = sol("in_abi_struct(((uint256)))")]
+    InAbiStruct { input: WrappedBad },
+
+    #[selector = 0x12345679]
+    ReturnZero {} -> FixedBytes<0>,
+
+    #[selector = sol("return_wide()")]
+    ReturnWideSol {} -> FixedBytes<33>,
+
+    #[selector = sol("return_tuple_wide()")]
+    ReturnTupleWide {} -> (u256, FixedBytes<33>),
+
+    #[selector = 0x1234567a]
+    IndirectRecursiveField { node: IndirectRecursive },
+
+    #[selector = 0x1234567b]
+    IndirectRecursiveReturn {} -> IndirectRecursive,
+
+    #[selector = 0x1234567c]
+    ReturnTupleDivZero {} -> (u256, DivBytes<0>),
+
+    // Valid controls.
+    #[selector = sol("one(bytes1)")]
+    One { input: FixedBytes<1> },
+
+    #[selector = sol("full(bytes32)")]
+    Full { input: FixedBytes<32> },
+
+    #[selector = sol("alias_one(bytes1)")]
+    AliasOne { input: Bytes1 },
+
+    #[selector = sol("alias_full(bytes32)")]
+    AliasFull { input: Bytes32 },
+
+    #[selector = sol("computed_valid(bytes4)")]
+    ComputedValid { input: FixedBytes<{ 2 + 2 }> },
+
+    #[selector = sol("evm_duration(uint256)")]
+    EvmDuration { d: std::evm::Duration },
+
+    #[selector = sol("return_one()")]
+    ReturnOne {} -> FixedBytes<1>,
+
+    #[selector = sol("return_full()")]
+    ReturnFull {} -> FixedBytes<32>,
+
+    #[selector = sol("return_pair()")]
+    ReturnPair {} -> (Bytes1, Bytes32),
+}
+
+pub contract BadInit {
+    init(
+        zero: FixedBytes<0>,
+        wide: FixedBytes<33>,
+        nested: (u256, FixedBytes<65536>),
+        recursive: IndirectRecursive,
+    ) {
+        let _ = (zero, wide, nested, recursive)
+    }
+}
+
+pub contract GoodInit {
+    init(a: FixedBytes<1>, b: FixedBytes<32>, c: Bytes4) {
+        let _ = (a, b, c)
+    }
+}
+
+#[event]
+struct BadEvent {
+    zero: FixedBytes<0>,
+    wide: FixedBytes<33>,
+}
+
+#[event]
+struct GoodEvent {
+    one: Bytes1,
+    full: Bytes32,
+}
+
+#[error]
+struct BadError {
+    zero: FixedBytes<0>,
+    wide: FixedBytes<33>,
+}
+
+#[error]
+struct GoodError {
+    one: Bytes1,
+    full: Bytes32,
+}

@@ -1307,6 +1307,12 @@ pub enum BodyDiag<'db> {
         field: IdentId<'db>,
         space: AddressSpace,
     },
+    /// A contract `init` parameter type has no supported Solidity ABI representation.
+    UnsupportedContractInitParamAbiType {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        reason: String,
+    },
     ImmutableContractFieldMutBinding {
         primary: DynLazySpan<'db>,
         field: IdentId<'db>,
@@ -1825,6 +1831,7 @@ impl<'db> BodyDiag<'db> {
             Self::ImmutableAssignment { .. } => 18,
             Self::ImmutableContractFieldNotInitialized { .. } => 86,
             Self::UnsupportedContractFieldAddressSpace { .. } => 84,
+            Self::UnsupportedContractInitParamAbiType { .. } => 171,
             Self::ImmutableContractFieldMutBinding { .. } => 85,
             Self::LoopControlOutsideOfLoop { .. } => 19,
             Self::TraitNotImplemented { .. } => 20,

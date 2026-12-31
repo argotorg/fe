@@ -14,17 +14,19 @@ use crate::analysis::ty::adt_def::{
 };
 use crate::analysis::ty::corelib::{resolve_core_trait, resolve_lib_type_path};
 use crate::analysis::ty::diagnostics::FuncBodyDiag;
+use crate::analysis::ty::normalize::normalize_ty;
 use crate::analysis::ty::trait_def::TraitInstId;
 use crate::analysis::ty::trait_resolution::{
-    GoalSatisfiability, TraitSolveCx, is_goal_satisfiable,
+    GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
 };
 use crate::analysis::ty::ty_check::eval_msg_variant_selector;
 use crate::analysis::ty::ty_def::{InvalidCause, TyId};
 use crate::analysis::ty::ty_error::diag_from_invalid_cause;
+use crate::analysis::ty::ty_lower::{lower_hir_ty, lower_hir_ty_deferred};
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
 };
-use crate::hir_def::{ItemKind, Mod, Struct, TopLevelMod};
+use crate::hir_def::{IdentId, ImplTrait, ItemKind, Mod, Struct, TopLevelMod, TypeId};
 use crate::lower::parse_file_impl;
 use crate::semantic::get_variant_selector_info;
 use crate::span::{DesugaredOrigin, HirOrigin, MsgDesugared, MsgDesugaredFocus};
@@ -83,6 +85,15 @@ fn check_msg_mod<'db>(
         check_variant_field_abi_requirements(
             db,
             top_mod,
+            struct_,
+            &variant_name,
+            &mut diags,
+            ty_diags,
+        );
+        check_variant_return_abi_requirements(
+            db,
+            top_mod,
+            msg_mod,
             struct_,
             &variant_name,
             &mut diags,
@@ -163,7 +174,14 @@ fn field_abi_failures<'db>(
                 db,
                 ConcreteTypeView::new(field_ty, source),
             ) {
-                Err(AbiTypeError::Recursive(_)) => FieldAbiFailure::ReportedElsewhere,
+                Err(AbiTypeError::Recursive {
+                    reported_at_definition: true,
+                    ..
+                }) => FieldAbiFailure::ReportedElsewhere,
+                Err(AbiTypeError::Recursive {
+                    message,
+                    reported_at_definition: false,
+                }) => FieldAbiFailure::Unsupported(message),
                 Err(AbiTypeError::InvalidConst { cause, message }) => {
                     FieldAbiFailure::InvalidConst { cause, message }
                 }
@@ -252,6 +270,152 @@ fn check_variant_field_abi_requirements<'db>(
             variant_name: variant_name.to_string(),
         }));
     }
+}
+
+fn check_variant_return_abi_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: TopLevelMod<'db>,
+    msg_mod: Mod<'db>,
+    struct_: Struct<'db>,
+    variant_name: &str,
+    diags: &mut Vec<Box<dyn DiagnosticVoucher + 'db>>,
+    ty_diags: &mut Vec<FuncBodyDiag<'db>>,
+) {
+    let Some((impl_trait, hir_ret_ty, assoc_idx)) = msg_variant_return_hir_ty(db, msg_mod, struct_)
+    else {
+        return;
+    };
+    let scope = impl_trait.scope();
+    let assumptions = PredicateListId::empty_list(db);
+    let ret_ty = normalize_ty(
+        db,
+        lower_hir_ty(db, hir_ret_ty, scope, assumptions),
+        scope,
+        assumptions,
+    );
+    if ret_ty.has_invalid(db) || ret_ty == TyId::unit(db) {
+        return;
+    }
+    let source_ret_ty = normalize_ty(
+        db,
+        lower_hir_ty_deferred(db, hir_ret_ty, scope, assumptions),
+        scope,
+        assumptions,
+    );
+    let primary_range = msg_variant_ret_ty(db, top_mod, struct_).map_or_else(
+        || msg_variant_focus_range(db, top_mod, struct_, MsgDesugaredFocus::Selector),
+        |ty| ty.syntax().text_range(),
+    );
+    // Match JSON ABI emission: a top-level tuple return denotes multi-value outputs.
+    let output_views: Vec<_> = if ret_ty.is_tuple(db) {
+        let canonical_elems = ret_ty.field_types(db);
+        let source_elems = source_ret_ty.field_types(db);
+        if !source_ret_ty.is_tuple(db) || source_elems.len() != canonical_elems.len() {
+            diags.push(Box::new(MsgDiagnostic {
+                kind: MsgDiagnosticKind::UnsupportedAbiReturn {
+                    ty: ret_ty.pretty_print(db).to_string(),
+                    reason: "ABI source and canonical tuple shapes differ".to_string(),
+                },
+                file: top_mod.file(db),
+                primary_range,
+                secondary_range: None,
+                variant_name: variant_name.to_string(),
+            }));
+            return;
+        }
+        canonical_elems
+            .into_iter()
+            .zip(source_elems)
+            .map(|(canonical, source)| ConcreteTypeView::new(canonical, source))
+            .collect()
+    } else {
+        vec![ConcreteTypeView::new(ret_ty, source_ret_ty)]
+    };
+
+    for view in output_views {
+        if view.canonical.has_invalid(db) {
+            continue;
+        }
+        let kind = match semantic_ty_to_abi_desc_with_source(db, view) {
+            Ok(_)
+            | Err(AbiTypeError::Recursive {
+                reported_at_definition: true,
+                ..
+            }) => continue,
+            Err(AbiTypeError::Recursive {
+                message,
+                reported_at_definition: false,
+            }) => MsgDiagnosticKind::UnsupportedAbiReturn {
+                ty: view.canonical.pretty_print(db).to_string(),
+                reason: message,
+            },
+            Err(AbiTypeError::InvalidConst { cause, message }) => {
+                let span = impl_trait.span().associated_type(assoc_idx).ty().into();
+                if let Some(diag) = diag_from_invalid_cause(span, &cause) {
+                    ty_diags.push(diag.into());
+                    continue;
+                }
+                MsgDiagnosticKind::UnsupportedAbiReturn {
+                    ty: view.canonical.pretty_print(db).to_string(),
+                    reason: message,
+                }
+            }
+            Err(AbiTypeError::Unsupported(reason)) => MsgDiagnosticKind::UnsupportedAbiReturn {
+                ty: view.canonical.pretty_print(db).to_string(),
+                reason,
+            },
+        };
+        diags.push(Box::new(MsgDiagnostic {
+            kind,
+            file: top_mod.file(db),
+            primary_range,
+            secondary_range: None,
+            variant_name: variant_name.to_string(),
+        }));
+    }
+}
+
+fn msg_variant_return_hir_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    msg_mod: Mod<'db>,
+    struct_: Struct<'db>,
+) -> Option<(ImplTrait<'db>, TypeId<'db>, usize)> {
+    let (_, variant_idx) = msg_origin_for_variant_struct(db, struct_)?;
+    let return_name = IdentId::new(db, "Return".to_string());
+    for item in msg_mod.children_non_nested(db) {
+        let ItemKind::ImplTrait(impl_trait) = item else {
+            continue;
+        };
+        let HirOrigin::Desugared(DesugaredOrigin::Msg(origin)) = impl_trait.origin(db) else {
+            continue;
+        };
+        if origin.variant_idx != Some(variant_idx) {
+            continue;
+        }
+        if let Some((idx, assoc)) = impl_trait
+            .types(db)
+            .iter()
+            .enumerate()
+            .find(|(_, assoc)| assoc.name.to_opt() == Some(return_name))
+        {
+            return Some((impl_trait, assoc.type_ref.to_opt()?, idx));
+        }
+    }
+    None
+}
+
+fn msg_variant_ret_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: TopLevelMod<'db>,
+    struct_: Struct<'db>,
+) -> Option<ast::Type> {
+    let (origin, variant_idx) = msg_origin_for_variant_struct(db, struct_)?;
+    if origin.expansion.is_some() {
+        return None;
+    }
+    let root = SyntaxNode::new_root(parse_file_impl(db, top_mod.file(db)).root.clone());
+    let msg_node = origin.msg.to_node(&root);
+    msg_node.variants()?.into_iter().nth(variant_idx)?.ret_ty()
 }
 
 /// Checks the argument types declared in a variant's `sol("...")` selector

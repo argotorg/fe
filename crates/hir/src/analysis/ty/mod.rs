@@ -293,19 +293,7 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
             if cycle_participants.contains(&adt) {
                 continue;
             }
-            // An `#[abi]` struct's ABI type holds its fields' wherever their
-            // values keep them.
-            let cycle = match adt_ref {
-                AdtRef::Struct(struct_)
-                    if matches!(
-                        struct_.origin(db),
-                        HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
-                    ) =>
-                {
-                    adt.recursive_cycle_through_arguments(db)
-                }
-                _ => adt.recursive_cycle(db),
-            };
+            let cycle = adt_reported_recursive_cycle(db, adt);
             if let Some(cycle) = cycle {
                 diags.push(Box::new(TyLowerDiag::RecursiveType(cycle.clone())) as _);
                 cycle_participants.extend(cycle.iter().map(|m| m.adt));
@@ -314,6 +302,25 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
             }
         }
         diags
+    }
+}
+
+/// The recursion cycle `AdtDefAnalysisPass` reports at `adt`'s definition, if any.
+pub(crate) fn adt_reported_recursive_cycle<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+) -> Option<Vec<adt_def::AdtCycleMember<'db>>> {
+    // An `#[abi]` struct's ABI type holds its fields' wherever their values keep them.
+    match adt.adt_ref(db) {
+        AdtRef::Struct(struct_)
+            if matches!(
+                struct_.origin(db),
+                HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
+            ) =>
+        {
+            adt.recursive_cycle_through_arguments(db)
+        }
+        _ => adt.recursive_cycle(db),
     }
 }
 

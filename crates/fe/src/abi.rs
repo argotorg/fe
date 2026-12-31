@@ -921,6 +921,436 @@ pub contract Foo {
     }
 
     #[test]
+    fn sol_fixed_bytes_rejects_unsupported_widths_in_abi() {
+        let cases = [
+            (
+                "msg input zero",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("empty((uint256))")]
+    Empty { input: FixedBytes<0> },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Empty { input } { let _ = input }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 0",
+            ),
+            (
+                "msg input wide",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("wide((uint256))")]
+    Wide { input: FixedBytes<33> },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Wide { input } { let _ = input }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 33",
+            ),
+            (
+                "msg input huge",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("huge((uint256))")]
+    Huge { input: FixedBytes<65536> },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Huge { input } { let _ = input }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 65536",
+            ),
+            (
+                "msg input computed wide",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("wide((uint256))")]
+    Wide { input: FixedBytes<{ 32 + 1 }> },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Wide { input } { let _ = input }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 33",
+            ),
+            (
+                "msg return zero",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("empty()")]
+    Empty {} -> FixedBytes<0>,
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Empty {} -> FixedBytes<0> { FixedBytes { val: 0 } }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 0",
+            ),
+            (
+                "msg return tuple wide",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("pair()")]
+    Pair {} -> (u256, FixedBytes<33>),
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Pair {} -> (u256, FixedBytes<33>) { (0, FixedBytes { val: 0 }) }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 33",
+            ),
+            (
+                "init param zero",
+                r#"
+use std::abi::FixedBytes
+
+pub contract Foo {
+    init(input: FixedBytes<0>) { let _ = input }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 0",
+            ),
+            (
+                "init param wide",
+                r#"
+use std::abi::FixedBytes
+
+pub contract Foo {
+    init(input: FixedBytes<33>) { let _ = input }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 33",
+            ),
+            (
+                "nested abi struct",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+#[abi]
+struct Wrapped { inner: FixedBytes<0> }
+
+msg FooMsg {
+    #[selector = sol("wrapped(((uint256)))")]
+    Wrap { value: Wrapped },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Wrap { value } { let _ = value }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 0",
+            ),
+            (
+                "nested tuple",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("pair(((uint256),uint256))")]
+    Pair { value: (FixedBytes<0>, u256) },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Pair { value } { let _ = value }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 0",
+            ),
+            (
+                "nested array",
+                r#"
+use std::abi::{FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("arr((uint256)[2])")]
+    Arr { value: [FixedBytes<33>; 2] },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Arr { value } { let _ = value }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 33",
+            ),
+            (
+                "nested dyn array",
+                r#"
+use std::abi::{DynArray, FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("dyn_arr((uint256)[])")]
+    Dyn { value: DynArray<FixedBytes<0>> },
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Dyn { value } { let _ = value }
+    }
+}
+"#,
+                "`FixedBytes` width must be between 1 and 32, got 0",
+            ),
+        ];
+
+        for (label, code, expected) in cases {
+            let err = generate_test_abi(code, "Foo")
+                .expect_err(&format!("{label}: expected ABI rejection"));
+            assert!(
+                err.contains(expected),
+                "{label}: expected `{expected}` in error `{err}`"
+            );
+            assert!(
+                !err.contains("tuple"),
+                "{label}: error must not fall back to tuple: `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn sol_fixed_bytes_valid_widths_emit_in_inputs_outputs_and_init() {
+        let code = r#"
+use std::abi::{Bytes1, Bytes32, FixedBytes, sol}
+
+msg FooMsg {
+    #[selector = sol("echo(bytes1,bytes32,bytes1,bytes32,bytes4)")]
+    Echo {
+        a: FixedBytes<1>,
+        b: FixedBytes<32>,
+        c: Bytes1,
+        d: Bytes32,
+        e: FixedBytes<{ 2 + 2 }>,
+    } -> (FixedBytes<1>, Bytes32, FixedBytes<{ 2 + 2 }>),
+}
+
+pub contract Foo {
+    init(a: FixedBytes<1>, b: FixedBytes<32>, c: Bytes1, d: Bytes32, e: FixedBytes<{ 2 + 2 }>) {
+        let _ = (a, b, c, d, e)
+    }
+
+    recv FooMsg {
+        Echo { a, b, c, d, e } -> (FixedBytes<1>, Bytes32, FixedBytes<{ 2 + 2 }>) {
+            let _ = (c, d)
+            (a, b, e)
+        }
+    }
+}
+"#;
+
+        let entries = abi_entries(code, "Foo");
+        let ctor = entries
+            .iter()
+            .find(|entry| entry["type"] == "constructor")
+            .expect("constructor entry");
+        let ctor_types: Vec<_> = ctor["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ctor_types,
+            vec!["bytes1", "bytes32", "bytes1", "bytes32", "bytes4"]
+        );
+
+        let func = entries
+            .iter()
+            .find(|entry| entry["type"] == "function")
+            .expect("function entry");
+        let input_types: Vec<_> = func["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["type"].as_str().unwrap())
+            .collect();
+        let output_types: Vec<_> = func["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            input_types,
+            vec!["bytes1", "bytes32", "bytes1", "bytes32", "bytes4"]
+        );
+        assert_eq!(output_types, vec!["bytes1", "bytes32", "bytes4"]);
+    }
+
+    #[test]
+    fn specialized_fixed_bytes_and_duration_abi_descs() {
+        let code = r#"
+use std::abi::FixedBytes
+
+struct DivBytes<const N: usize> {
+    inner: FixedBytes<{ 10 / N }>,
+}
+
+fn check(
+    valid: DivBytes<5>,
+    div_zero: DivBytes<0>,
+    trunc_zero: DivBytes<11>,
+    evm_dur: std::evm::Duration,
+) {
+    let _ = (valid, div_zero, trunc_zero, evm_dur)
+}
+
+fn generic_width<const N: usize>(x: FixedBytes<N>) {
+    let _ = x
+}
+"#;
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let file_path = temp.path().join("test.fe");
+        let url = url::Url::from_file_path(&file_path).expect("file path to url");
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(&mut db, url, Some(code.to_string()));
+        let top_mod = db.top_mod(file);
+        let func = top_mod
+            .all_funcs(&db)
+            .iter()
+            .copied()
+            .find(|f| f.name(&db).to_opt().is_some_and(|n| n.data(&db) == "check"))
+            .expect("check func");
+        let (_, typed_body) = hir::analysis::ty::ty_check::check_func_body(&db, func);
+        let param_ty = |idx: usize| {
+            let binding = typed_body.param_binding(idx).expect("param binding");
+            typed_body.binding_ty(&db, binding)
+        };
+
+        let valid = abi_ty::semantic_ty_to_abi_desc(&db, param_ty(0)).expect("DivBytes<5>");
+        assert_eq!(valid.canonical_type, "(bytes2)");
+
+        let div_zero = abi_ty::semantic_ty_to_abi_desc(&db, param_ty(1)).expect_err("DivBytes<0>");
+        assert!(
+            matches!(
+                div_zero,
+                abi_ty::AbiTypeError::InvalidConst {
+                    cause: hir::analysis::ty::ty_def::InvalidCause::ConstEvalDivisionByZero { .. },
+                    ..
+                }
+            ),
+            "unexpected DivBytes<0> error: {div_zero:?}"
+        );
+
+        let trunc_zero =
+            abi_ty::semantic_ty_to_abi_desc(&db, param_ty(2)).expect_err("DivBytes<11>");
+        assert!(
+            matches!(&trunc_zero, abi_ty::AbiTypeError::Unsupported(msg) if msg.contains("got 0")),
+            "unexpected DivBytes<11> error: {trunc_zero:?}"
+        );
+
+        let evm_dur =
+            abi_ty::semantic_ty_to_abi_desc(&db, param_ty(3)).expect("std::evm::Duration");
+        assert_eq!(evm_dur.canonical_type, "uint256");
+
+        let generic_func = top_mod
+            .all_funcs(&db)
+            .iter()
+            .copied()
+            .find(|f| {
+                f.name(&db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&db) == "generic_width")
+            })
+            .expect("generic_width func");
+        let (_, generic_body) = hir::analysis::ty::ty_check::check_func_body(&db, generic_func);
+        let generic_ty =
+            generic_body.binding_ty(&db, generic_body.param_binding(0).expect("generic param"));
+        let generic_err =
+            abi_ty::semantic_ty_to_abi_desc(&db, generic_ty).expect_err("FixedBytes<N>");
+        assert!(
+            matches!(
+                &generic_err,
+                abi_ty::AbiTypeError::Unsupported(msg)
+                    if msg.contains("is not a concrete integer")
+            ),
+            "unexpected FixedBytes<N> error: {generic_err:?}"
+        );
+
+        // `std::time::Duration` is Unix-only and wraps `u64` nanos, not `u256`.
+        use common::compilation::{Arch, Os, Platform, Target};
+        use salsa::Setter;
+
+        let native_code = "fn check(time_dur: std::time::Duration) { let _ = time_dur }\n";
+        let native_path = temp.path().join("native.fe");
+        let native_url = url::Url::from_file_path(&native_path).expect("native file path to url");
+        let mut native_db = DriverDataBase::default();
+        native_db
+            .compilation_settings()
+            .set_target(&mut native_db)
+            .to(Target::Native);
+        native_db
+            .compilation_settings()
+            .set_platform(&mut native_db)
+            .to(Some(Platform {
+                os: Os::Linux,
+                arch: Arch::X86_64,
+            }));
+        let native_file =
+            native_db
+                .workspace()
+                .touch(&mut native_db, native_url, Some(native_code.to_string()));
+        let native_top = native_db.top_mod(native_file);
+        let native_func = native_top
+            .all_funcs(&native_db)
+            .iter()
+            .copied()
+            .find(|f| {
+                f.name(&native_db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&native_db) == "check")
+            })
+            .expect("native check func");
+        let (_, native_body) =
+            hir::analysis::ty::ty_check::check_func_body(&native_db, native_func);
+        let native_binding = native_body.param_binding(0).expect("native param binding");
+        let time_dur = abi_ty::semantic_ty_to_abi_desc(
+            &native_db,
+            native_body.binding_ty(&native_db, native_binding),
+        )
+        .expect("std::time::Duration");
+        assert_ne!(time_dur.canonical_type, "uint256");
+        assert_eq!(time_dur.canonical_type, "(uint64)");
+    }
+
+    #[test]
     fn selector_const_alias_preserves_signature() {
         let code = r#"
 use std::abi::sol
