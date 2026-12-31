@@ -2191,6 +2191,9 @@ fn freeze_decl_ref<'db>(
             crate::hir_def::ItemKind::Enum(_) => {
                 "cannot freeze synthetic enum without syntax origin"
             }
+            crate::hir_def::ItemKind::Contract(_) => {
+                "cannot freeze synthetic contract without syntax origin"
+            }
             crate::hir_def::ItemKind::Trait(_) => {
                 "cannot freeze synthetic trait without syntax origin"
             }
@@ -2444,6 +2447,20 @@ fn build_frozen_ty<'db>(
                 trait_args,
                 name: assoc.name.data(db).to_string(),
                 args: freeze_args()?,
+            })
+        }
+        TyData::TyBase(TyBase::Contract(contract)) => {
+            if !ty.generic_args(db).is_empty() {
+                return Err(format!(
+                    "cannot freeze contract type `{}` with generic arguments in generated code",
+                    ty.pretty_print(db)
+                ));
+            }
+            let decl = freeze_decl_ref(db, contract.scope())?;
+            Ok(FrozenTy::Declared {
+                kind: FrozenDeclKind::Contract,
+                decl,
+                args: None,
             })
         }
         _ => {
