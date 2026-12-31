@@ -659,7 +659,7 @@ fn parse_selector_attr<'db>(
     use crate::hir_def::LitKind;
     use num_bigint::BigUint;
 
-    for attr in named_attr_specs(Some(attr_list), "selector") {
+    for attr in named_attr_specs(Some(ctxt), Some(attr_list), "selector") {
         let range = attr.range;
         if let Some(value) = attr.value {
             let expr = match value {

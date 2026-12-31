@@ -191,6 +191,7 @@ pub(crate) fn enclosing_cfg_holds_impl<'db>(db: &'db dyn HirDb, top_mod: TopLeve
     top_mod.parent(db).is_none_or(|parent| {
         enclosing_cfg_holds_impl(db, parent)
             && attr::named_attr_specs(
+                None,
                 top_mod_ast(db, parent)
                     .items()
                     .and_then(|items| items.inner_attr_list()),

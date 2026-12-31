@@ -29,7 +29,7 @@ use super::{
     has_invisible_newtype_field, merged_borrow_provider,
     path::ResolvedPathInBody,
     stmt::ForLoopCall,
-    transparent_newtype_field_ty, ty_may_be_code_region_token,
+    transparent_newtype_field_ty,
 };
 use crate::analysis::place::{Place, PlaceBase};
 use crate::analysis::semantic::{RuntimeSizeError, runtime_size_bytes};
@@ -2432,16 +2432,15 @@ impl<'db> TyChecker<'db> {
 
         if let Some(kind) = self.code_region_intrinsic_kind(callable.callable_def())
             && args.len() == 1
-            && let Some(result) = self.check_code_region_intrinsic(
+        {
+            return self.check_code_region_intrinsic(
                 expr,
                 &mut callable,
                 args,
                 kind,
                 None,
                 Some(*callee),
-            )
-        {
-            return result;
+            );
         }
 
         callable.check_args(self, expr, args, call_span.clone().args(), None, false);
@@ -3253,7 +3252,7 @@ impl<'db> TyChecker<'db> {
         kind: CodeRegionIntrinsicKind,
         receiver: Option<(ExprId, ExprProp<'db>)>,
         direct_callee: Option<ExprId>,
-    ) -> Option<ExprProp<'db>> {
+    ) -> ExprProp<'db> {
         let arg_expr = args[0].expr;
         callable.check_args(
             self,
@@ -3263,20 +3262,13 @@ impl<'db> TyChecker<'db> {
             receiver,
             false,
         );
-        let arg_ty = self.env.typed_expr(arg_expr).map_or_else(
-            || TyId::invalid(self.db, InvalidCause::Other),
-            |prop| self.normalize_ty(prop.ty),
-        );
-        if !ty_may_be_code_region_token(self.db, arg_ty) {
-            return None;
-        }
         if let Some(callee) = direct_callee {
             self.env
                 .type_expr(callee, ExprProp::new(callable.ty(self.db), true));
         }
         self.env
             .register_code_region_intrinsic(expr, callable.clone(), arg_expr, kind);
-        Some(ExprProp::new(TyId::u256(self.db), true))
+        ExprProp::new(TyId::u256(self.db), true)
     }
 
     pub(super) fn check_callable_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
@@ -5168,16 +5160,15 @@ impl<'db> TyChecker<'db> {
             .code_region_intrinsic_kind(callable.callable_def())
             .or_else(|| self.code_region_method_kind(selected_receiver_ty, method_name))
             && args.len() == 1
-            && let Some(result) = self.check_code_region_intrinsic(
+        {
+            return self.check_code_region_intrinsic(
                 expr,
                 &mut callable,
                 args,
                 kind,
                 Some((*receiver, receiver_prop.clone())),
                 None,
-            )
-        {
-            return result;
+            );
         }
 
         let literal_ty = receiver_prop.ty;

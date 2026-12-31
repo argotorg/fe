@@ -28,8 +28,8 @@ use crate::{
     ParserError, SpannedHirDb,
     core::semantic::ZeroInvalidReason,
     hir_def::{
-        AssocTyDecl, CallableDef, FieldIndex, GenericParamOwner, ModeMarker, PathKind, Trait,
-        TypeMode, params::FuncParamMode,
+        AssocTyDecl, CallableDef, FieldIndex, Func, GenericParamOwner, ManualContractRootAttrError,
+        ModeMarker, PathKind, Trait, TypeMode, params::FuncParamMode,
     },
     span::{DynLazySpan, LazySpan},
 };
@@ -716,6 +716,55 @@ impl DiagnosticVoucher for crate::AttrMisuseError {
             Severity::Error,
             message,
             vec![SubDiagnostic::new(LabelStyle::Primary, label, Some(span))],
+            vec![],
+            GlobalErrorCode::new(DiagnosticPass::AttrMisuse, local_code),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ManualContractRootAttrDiag<'db> {
+    pub(crate) func: Func<'db>,
+    pub(crate) kind: ManualContractRootAttrError,
+    pub(crate) attr_name: &'db str,
+    pub(crate) source_idx: Option<usize>,
+}
+
+impl DiagnosticVoucher for ManualContractRootAttrDiag<'_> {
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        let span = self
+            .source_idx
+            .and_then(|idx| self.func.span().attributes().attr(idx).resolve(db))
+            .or_else(|| self.func.span().resolve(db));
+        let target = match self.func.name(db).to_opt() {
+            Some(name) => format!("fn `{}`", name.data(db)),
+            None => "fn".to_string(),
+        };
+        let attr = format!("#[{}]", self.attr_name);
+        let (local_code, message, label) = match self.kind {
+            ManualContractRootAttrError::WrongTarget => (
+                1,
+                format!("unsupported `{attr}` attribute on {target}"),
+                format!(
+                    "`{attr}` is only supported on parameterless non-generic unit-returning free functions"
+                ),
+            ),
+            ManualContractRootAttrError::InvalidForm => (
+                2,
+                format!("invalid `{attr}` attribute form on {target}"),
+                format!("expected `#[{}(Name)]`", self.attr_name),
+            ),
+            ManualContractRootAttrError::Duplicate => (
+                3,
+                format!("duplicate `{attr}` attribute on {target}"),
+                "remove the extra manual contract root attribute".to_string(),
+            ),
+        };
+
+        CompleteDiagnostic::new(
+            Severity::Error,
+            message,
+            vec![SubDiagnostic::new(LabelStyle::Primary, label, span)],
             vec![],
             GlobalErrorCode::new(DiagnosticPass::AttrMisuse, local_code),
         )
@@ -3805,7 +3854,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     EffectParamOwner::Const(_) => format!(
                         "a `const` item receives its effects from the compile-time root effect, `{root}`"
                     ),
-                    EffectParamOwner::Func(func) if func.is_exported(db) || func.manual_contract_root_attr(db).is_some() => format!(
+                    EffectParamOwner::Func(func) if func.is_exported(db) || func.is_manual_contract_root(db) => format!(
                         "this entry receives its effects from the target's root effect, `{root}`"
                     ),
                     _ => format!(

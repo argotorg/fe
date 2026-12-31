@@ -644,7 +644,7 @@ pub(crate) fn required_root<'db>(
     site: EffectParamSite<'db>,
 ) -> Result<TyId<'db>, &'static str> {
     let contract = match site {
-        EffectParamSite::Func(func, _) => func.manual_contract_root_attr(db).is_some(),
+        EffectParamSite::Func(func, _) => func.is_manual_contract_root(db),
         EffectParamSite::Contract(_)
         | EffectParamSite::ContractInit { .. }
         | EffectParamSite::ContractRecvArm { .. } => true,

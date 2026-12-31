@@ -157,6 +157,7 @@ where
                     value: None,
                     has_value: false,
                 }],
+                is_unsafe: false,
             })],
         )
     }

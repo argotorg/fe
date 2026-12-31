@@ -82,6 +82,7 @@ pub enum ManualContractRootAttrError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeywordAttrSpec {
+    pub is_unsafe: bool,
     pub has_value: bool,
     pub has_args: bool,
     pub args: Vec<KeywordAttrArgSpec>,
@@ -109,6 +110,13 @@ pub(crate) struct LoopUnrollAttrParseError {
 pub(crate) struct MustUseAttrParseError {
     pub kind: MustUseAttrErrorKind,
     pub attr_index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManualContractRootAttrSite<'db> {
+    pub attr_name: &'db str,
+    pub source_idx: Option<usize>,
+    pub is_unsafe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +230,7 @@ fn parse_manual_contract_root_attr_spec<'db>(
     name: &str,
     attr: &KeywordAttrSpec,
 ) -> Result<ManualContractRootAttr<'db>, ManualContractRootAttrError> {
-    if attr.has_value || !attr.has_args || attr.args.len() != 1 {
+    if attr.is_unsafe || attr.has_value || !attr.has_args || attr.args.len() != 1 {
         return Err(ManualContractRootAttrError::InvalidForm);
     }
 
@@ -242,10 +250,31 @@ fn parse_manual_contract_root_attr_spec<'db>(
 }
 
 pub(crate) fn parse_marker_attr_spec(attr: &KeywordAttrSpec) -> Result<(), ()> {
-    parse_keyword_attr_spec(attr, (), &[])
+    parse_marker_attr_spec_with_unsafe(attr, false)
+}
+
+fn parse_marker_attr_spec_with_unsafe(
+    attr: &KeywordAttrSpec,
+    require_unsafe: bool,
+) -> Result<(), ()> {
+    if attr.is_unsafe != require_unsafe {
+        return Err(());
+    }
+    parse_keyword_attr_spec_body(attr, (), &[])
 }
 
 fn parse_keyword_attr_spec<T: Copy>(
+    attr: &KeywordAttrSpec,
+    bare: T,
+    args: &[(&str, T)],
+) -> Result<T, ()> {
+    if attr.is_unsafe {
+        return Err(());
+    }
+    parse_keyword_attr_spec_body(attr, bare, args)
+}
+
+fn parse_keyword_attr_spec_body<T: Copy>(
     attr: &KeywordAttrSpec,
     bare: T,
     args: &[(&str, T)],
@@ -298,6 +327,20 @@ impl<'db> AttrListId<'db> {
     /// Marker attributes have no arguments, no value, and no `()` in lowered HIR,
     /// for example `#[payable]`.
     pub fn has_marker_attr(self, db: &'db dyn HirDb, name: &str) -> bool {
+        self.has_marker_attr_with_unsafe(db, name, false)
+    }
+
+    /// Returns true if this attribute list contains an `#[unsafe(name)]` marker attribute.
+    pub fn has_unsafe_marker_attr(self, db: &'db dyn HirDb, name: &str) -> bool {
+        self.has_marker_attr_with_unsafe(db, name, true)
+    }
+
+    fn has_marker_attr_with_unsafe(
+        self,
+        db: &'db dyn HirDb,
+        name: &str,
+        require_unsafe: bool,
+    ) -> bool {
         self.data(db).iter().any(|attr| {
             let Attr::Normal(normal_attr) = attr else {
                 return false;
@@ -311,7 +354,8 @@ impl<'db> AttrListId<'db> {
                 return false;
             }
 
-            parse_marker_attr_spec(&normal_attr.keyword_attr_spec(db)).is_ok()
+            parse_marker_attr_spec_with_unsafe(&normal_attr.keyword_attr_spec(db), require_unsafe)
+                .is_ok()
         })
     }
 
@@ -407,13 +451,17 @@ impl<'db> AttrListId<'db> {
         .unwrap_or(false)
     }
 
-    pub fn manual_contract_root_attr(
+    pub(crate) fn parse_manual_contract_root_attr(
         self,
         db: &'db dyn HirDb,
-    ) -> Option<ManualContractRootAttr<'db>> {
-        match parse_manual_contract_root_attr_specs(
-            db,
-            self.data(db).iter().filter_map(|attr| {
+    ) -> Result<
+        Option<(ManualContractRootAttr<'db>, ManualContractRootAttrSite<'db>)>,
+        (ManualContractRootAttrError, ManualContractRootAttrSite<'db>),
+    > {
+        let entries: Vec<_> = self
+            .data(db)
+            .iter()
+            .filter_map(|attr| {
                 let Attr::Normal(normal_attr) = attr else {
                     return None;
                 };
@@ -422,13 +470,36 @@ impl<'db> AttrListId<'db> {
                     .to_opt()
                     .and_then(|path| path.as_ident(db))
                     .map(|ident| ident.data(db).as_str())?;
-                matches!(name, "contract_init" | "contract_runtime")
-                    .then_some((name, normal_attr.keyword_attr_spec(db)))
-            }),
+                matches!(name, "contract_init" | "contract_runtime").then_some((
+                    ManualContractRootAttrSite {
+                        attr_name: name,
+                        source_idx: normal_attr.source_idx,
+                        is_unsafe: normal_attr.is_unsafe,
+                    },
+                    normal_attr.keyword_attr_spec(db),
+                ))
+            })
+            .collect();
+        match parse_manual_contract_root_attr_specs(
+            db,
+            entries
+                .iter()
+                .map(|(site, spec)| (site.attr_name, spec.clone())),
         ) {
-            Ok(Some(attr)) => Some(attr),
+            Ok(Some(attr)) => Ok(Some((attr, entries[0].0))),
+            Ok(None) => Ok(None),
+            Err(err) => Err((err.kind, entries[err.attr_index].0)),
+        }
+    }
+
+    pub fn manual_contract_root_attr(
+        self,
+        db: &'db dyn HirDb,
+    ) -> Option<ManualContractRootAttr<'db>> {
+        match self.parse_manual_contract_root_attr(db) {
+            Ok(Some((attr, _))) => Some(attr),
             Ok(None) => None,
-            Err(err) => Some(ManualContractRootAttr::Error(err.kind)),
+            Err((err, _)) => Some(ManualContractRootAttr::Error(err)),
         }
     }
 }
@@ -483,6 +554,7 @@ impl<'db> NormalAttr<'db> {
 
     pub(crate) fn keyword_attr_spec(&self, db: &'db dyn HirDb) -> KeywordAttrSpec {
         KeywordAttrSpec {
+            is_unsafe: self.is_unsafe,
             has_value: self.has_value,
             has_args: self.has_args,
             args: self
@@ -530,6 +602,8 @@ pub struct NormalAttr<'db> {
     /// True when the source contained `(...)`, even if the lowered arg list is empty.
     pub has_args: bool,
     pub args: Vec<AttrArg<'db>>,
+    /// True when the source wrapped the attribute in `#[unsafe(...)]`.
+    pub is_unsafe: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]

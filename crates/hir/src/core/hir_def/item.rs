@@ -10,9 +10,8 @@ use parser::ast;
 
 use super::{
     AttrListId, Body, CompBinOp, EffectParamListId, FuncParamListId, FuncParamName,
-    GenericParamListId, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint,
-    ManualContractRootAttr, Partial, Pat, PatId, TupleTypeId, TypeBound, TypeId, UseAlias,
-    WhereClauseId,
+    GenericParamListId, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, Partial, Pat, PatId,
+    TupleTypeId, TypeBound, TypeId, UseAlias, WhereClauseId,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use crate::{
@@ -827,7 +826,7 @@ impl<'db> Func<'db> {
     pub fn is_exported(self, db: &'db dyn HirDb) -> bool {
         !self.is_extern(db)
             && !self.is_associated_func(db)
-            && self.attributes(db).has_marker_attr(db, "export")
+            && self.attributes(db).has_unsafe_marker_attr(db, "export")
     }
 
     /// A `#[test]` function, which `fe test` enters with the target's root
@@ -870,27 +869,6 @@ impl<'db> Func<'db> {
             Some(InlineAttr::Error(kind)) => Some(kind),
             Some(InlineAttr::Hint(_)) | None => None,
         }
-    }
-
-    pub fn manual_contract_root_attr(
-        self,
-        db: &'db dyn HirDb,
-    ) -> Option<ManualContractRootAttr<'db>> {
-        let attr = self.attributes(db).manual_contract_root_attr(db)?;
-        if matches!(attr, ManualContractRootAttr::Error(_)) {
-            return Some(attr);
-        }
-        if self.is_method(db)
-            || self.is_associated_func(db)
-            || self.is_extern(db)
-            || self.params(db).next().is_some()
-            || self.generic_params(db).has_declared_params(db)
-        {
-            return Some(ManualContractRootAttr::Error(
-                crate::hir_def::ManualContractRootAttrError::WrongTarget,
-            ));
-        }
-        Some(attr)
     }
 
     pub fn is_extern(self, db: &dyn HirDb) -> bool {
