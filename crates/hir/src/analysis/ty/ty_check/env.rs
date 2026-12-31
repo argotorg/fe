@@ -360,7 +360,7 @@ impl<'db> TyCheckEnv<'db> {
             base_assumptions,
             signature: base_assumptions,
             assumptions: base_assumptions,
-            var_env: vec![BlockEnv::new(owner_scope, 0)],
+            var_env: vec![BlockEnv::new(owner_scope, 0, true)],
             binding_block_idx: FxHashMap::default(),
             closure_stack: Vec::new(),
             closure_expectations: FxHashMap::default(),
@@ -1271,17 +1271,17 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     pub(super) fn enter_scope(&mut self, block: ExprId) {
-        let new_scope = match block.data(self.db, self.body) {
-            Partial::Present(Expr::Block(..)) => ScopeId::Block(self.body, block),
-            _ => self.scope(),
+        let (new_scope, owns_scope) = match block.data(self.db, self.body) {
+            Partial::Present(Expr::Block(..)) => (ScopeId::Block(self.body, block), true),
+            _ => (self.scope(), false),
         };
 
-        let var_env = BlockEnv::new(new_scope, self.var_env.len());
+        let var_env = BlockEnv::new(new_scope, self.var_env.len(), owns_scope);
         self.var_env.push(var_env);
     }
 
     pub(super) fn enter_lexical_scope(&mut self) {
-        let var_env = BlockEnv::new(self.scope(), self.var_env.len());
+        let var_env = BlockEnv::new(self.scope(), self.var_env.len(), false);
         self.var_env.push(var_env);
     }
 
@@ -2238,6 +2238,7 @@ impl<'db> TyChecker<'db> {
 
 pub(super) struct BlockEnv<'db> {
     pub(super) scope: ScopeId<'db>,
+    pub(super) owns_scope: bool,
     pub(super) vars: FxHashMap<IdentId<'db>, Vec<(Option<usize>, LocalBinding<'db>)>>,
     idx: usize,
 }
@@ -2267,9 +2268,10 @@ impl<'db> BlockEnv<'db> {
             })
     }
 
-    fn new(scope: ScopeId<'db>, idx: usize) -> Self {
+    fn new(scope: ScopeId<'db>, idx: usize, owns_scope: bool) -> Self {
         Self {
             scope,
+            owns_scope,
             vars: FxHashMap::default(),
             idx,
         }

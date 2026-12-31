@@ -3471,3 +3471,160 @@ evil = { path = "../../../evil_core" }
         assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
     }
 }
+
+#[test]
+fn local_bindings_shadow_external_dependencies_in_nested_scopes() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let actor_dep = root.join("actor_dep");
+    let incoming_dep = root.join("incoming_dep");
+
+    write_file(
+        &actor_dep.join("fe.toml"),
+        "[ingot]\nname = \"actor\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&actor_dep.join("src/lib.fe"), "pub struct Package {}\n");
+
+    write_file(
+        &incoming_dep.join("fe.toml"),
+        "[ingot]\nname = \"incoming\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&incoming_dep.join("src/lib.fe"), "pub struct Tag {}\n");
+
+    let client_src = r#"
+pub struct Item { pub n: u32 }
+pub struct State { pub sum: u32 }
+
+fn use_item(_ value: mut Item) {
+    value.n += 1
+}
+
+pub fn same_and_nested() -> u32 {
+    let incoming: u32 = 1
+    let same_block = incoming
+    let nested = { incoming }
+    same_block + nested
+}
+
+pub fn relay(_ incoming: u32) -> u32 {
+    incoming
+}
+
+pub fn loop_reads_and_writes() -> u32 {
+    var incoming: [u32; 2] = [1, 2]
+    var i: usize = 0
+    var total: u32 = 0
+    while i < 2 {
+        let cur = incoming[i]
+        incoming[i] = cur + 1
+        total += incoming[i]
+        i += 1
+    }
+    total
+}
+
+pub fn top_level() {
+    var actor = Item { n: 1 }
+    use_item(mut actor)
+}
+
+pub fn nested_block() {
+    var actor = Item { n: 1 }
+    if true { use_item(mut actor) }
+}
+
+pub fn nested_effect() {
+    var state = State { sum: 0 }
+    var actor = Item { n: 1 }
+    with (State = mut state) {
+        use_item(mut actor)
+    }
+}
+
+pub fn nested_match() {
+    var actor = Item { n: 1 }
+    match true {
+        true => use_item(mut actor),
+        false => {},
+    }
+}
+
+pub fn local_and_qualified_path() -> u32 {
+    let actor: u32 = 7
+    let _pkg = actor::Package {}
+    let inner = {
+        let _nested_pkg = actor::Package {}
+        actor
+    }
+    inner
+}
+
+pub fn generic_value_closure<T: Copy>(_ actor: T) -> T {
+    let read = || actor
+    read()
+}
+
+pub fn generic_type_and_const<actor, const incoming: usize>(_ value: actor) -> (actor, usize) {
+    let nested_val = { value }
+    let nested_const = { incoming }
+    (nested_val, nested_const)
+}
+
+pub fn generic_value_shadows_type_and_const<actor: Copy, const incoming: usize>(_ actor: actor) -> (actor, usize) {
+    let read = || actor
+    let count = { incoming }
+    (read(), count)
+}
+"#;
+
+    let check_app = |dir_name: &str, deps: &str, src: &str| {
+        let app = root.join(dir_name);
+        write_file(
+            &app.join("fe.toml"),
+            &format!("[ingot]\nname = \"client\"\nversion = \"0.1.0\"\n\n[dependencies]\n{deps}\n"),
+        );
+        write_file(&app.join("src/lib.fe"), src);
+        let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+        let mut db = DriverDataBase::default();
+        assert!(!init_ingot(&mut db, &app_url));
+        let app_ingot = app_url.ingot(&db).expect("client ingot");
+        let diags = db.run_on_ingot(app_ingot);
+        (diags.has_errors(&db), diags.format_diags(&db))
+    };
+
+    // Direct dependency names `actor` and `incoming`.
+    let (has_err, fmt) = check_app(
+        "app_direct",
+        "actor = { path = \"../actor_dep\" }\nincoming = { path = \"../incoming_dep\" }",
+        client_src,
+    );
+    assert!(!has_err, "unexpected errors:\n{fmt}");
+
+    // Control: renamed dependency aliases.
+    let (has_err, fmt) = check_app(
+        "app_renamed",
+        "actor_pkg = { path = \"../actor_dep\" }\nincoming_pkg = { path = \"../incoming_dep\" }",
+        &client_src.replace("actor::Package", "actor_pkg::Package"),
+    );
+    assert!(!has_err, "unexpected errors with renamed deps:\n{fmt}");
+
+    // Control: lexical module named `actor` instead of dependency.
+    let (has_err, fmt) = check_app(
+        "app_lexical_mod",
+        "",
+        &format!("mod actor {{ pub struct Package {{}} }}\n{client_src}"),
+    );
+    assert!(!has_err, "unexpected errors with lexical mod:\n{fmt}");
+
+    // Negative control: bare `actor` with no local binding still fails with 8-0030.
+    let (has_err, fmt) = check_app(
+        "app_bare_dep",
+        "actor = { path = \"../actor_dep\" }",
+        "pub fn bare_dep() -> u32 { actor }\n",
+    );
+    assert!(has_err, "expected error for bare dependency name");
+    assert!(
+        fmt.contains("8-0030"),
+        "expected 8-0030 for bare dependency name, got:\n{fmt}"
+    );
+}

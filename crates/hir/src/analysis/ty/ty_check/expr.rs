@@ -7615,31 +7615,34 @@ fn resolve_ident_expr<'db>(
             return ResolvedPathInBody::Binding(binding);
         }
 
-        let scope = block.scope;
-        let directive = QueryDirective::for_scope(db, scope).disallow_lex();
-        let query = EarlyNameQueryId::new(db, ident, scope, directive);
-        let bucket = if ref_frame.is_some() {
-            resolve_query(db, query)
-        } else {
-            match crate::core::meta_pending::lookup(db, query, NameDomain::VALUE) {
-                Ok(bucket) => bucket,
-                Err(module) => return ResolvedPathInBody::PendingDependency(module),
-            }
-        };
+        if block.owns_scope {
+            let scope = block.scope;
+            let directive = QueryDirective::for_scope(db, scope).disallow_lex();
+            let query = EarlyNameQueryId::new(db, ident, scope, directive);
+            let bucket = if ref_frame.is_some() {
+                resolve_query(db, query)
+            } else {
+                match crate::core::meta_pending::lookup(db, query, NameDomain::VALUE) {
+                    Ok(bucket) => bucket,
+                    Err(module) => return ResolvedPathInBody::PendingDependency(module),
+                }
+            };
 
-        let filtered = ref_frame.map(|frame| {
-            crate::analysis::name_resolution::path_resolver::block_names_in_frame(db, bucket, frame)
-        });
-        let bucket = filtered.as_ref().unwrap_or(bucket);
-        let resolved = resolve_bucket(bucket, scope);
-        if matches!(resolved, ResolvedPathInBody::Invalid) {
-            if current_idx == 0 {
-                break;
+            let filtered = ref_frame.map(|frame| {
+                crate::analysis::name_resolution::path_resolver::block_names_in_frame(
+                    db, bucket, frame,
+                )
+            });
+            let bucket = filtered.as_ref().unwrap_or(bucket);
+            let resolved = resolve_bucket(bucket, scope);
+            if !matches!(resolved, ResolvedPathInBody::Invalid) {
+                return resolved;
             }
-            current_idx -= 1;
-        } else {
-            return resolved;
         }
+        if current_idx == 0 {
+            break;
+        }
+        current_idx -= 1;
     }
 
     let (lookup_scope, disallow_lex) = if !path.is_self_ty(db)

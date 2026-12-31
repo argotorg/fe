@@ -39,17 +39,24 @@ pub struct EarlyNameQueryId<'db> {
     directive: QueryDirective,
 }
 
+/// Controls how far a name lookup propagates beyond the queried scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LookupDepth {
+    /// Only definitions and imports in the queried scope itself.
+    CurrentScope,
+    /// The queried scope and enclosing lexical scopes, excluding external
+    /// ingots and builtin primitive types.
+    Lexical,
+    /// The queried scope, enclosing lexical scopes, external ingots, and
+    /// builtin primitive types.
+    Full,
+}
+
 /// The query directive is used to control the name resolution behavior, such as
 /// whether to lookup the name in the lexical scope or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QueryDirective {
-    /// If `allow_lex` is `true`, then the query will be propagated to the
-    /// lexical scope if the name is not found in the current scope.
-    allow_lex: bool,
-
-    /// If `allow_external` is `true`, then the query will be propagated to the
-    /// external ingot and builtin types as well.
-    allow_external: bool,
+    depth: LookupDepth,
 
     /// If `allow_assoc_fn` is `false`, functions defined in an `impl`,
     /// `impl trait` or `trait` scope are not visible. This is the case for
@@ -71,26 +78,38 @@ impl QueryDirective {
     /// imports and external ingots.
     pub fn new() -> Self {
         Self {
-            allow_lex: true,
-            allow_external: true,
+            depth: LookupDepth::Full,
             allow_assoc_fn: true,
         }
     }
 
-    /// Disallow lexical scope lookup.
+    /// Restrict lookup to definitions and imports in the queried scope itself.
+    ///
+    /// External ingots and builtin primitive types have lower precedence than
+    /// lexical scopes, so disallowing lexical lookup disallows them too.
     pub fn disallow_lex(mut self) -> Self {
-        self.allow_lex = false;
+        self.depth = LookupDepth::CurrentScope;
         self
     }
 
     pub(super) fn disallow_external(mut self) -> Self {
-        self.allow_external = false;
+        if self.depth == LookupDepth::Full {
+            self.depth = LookupDepth::Lexical;
+        }
         self
     }
 
     fn disallow_assoc_fn(mut self) -> Self {
         self.allow_assoc_fn = false;
         self
+    }
+
+    fn allow_lex(self) -> bool {
+        self.depth != LookupDepth::CurrentScope
+    }
+
+    fn allow_external(self) -> bool {
+        self.depth == LookupDepth::Full
     }
 }
 
@@ -505,7 +524,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
-            let allow_lex = query.directive(self.db).allow_lex;
+            let allow_lex = query.directive(self.db).allow_lex();
             let mut process_edge =
                 |edge: &ScopeEdge<'db>| match edge.kind.propagate(self.db, name, allow_lex) {
                     PropagationResult::Terminated => {
@@ -576,7 +595,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             bucket.merge(self.db, &resolved);
         }
 
-        if !query.directive(self.db).allow_external {
+        if !query.directive(self.db).allow_external() {
             return Ok(bucket);
         }
 
