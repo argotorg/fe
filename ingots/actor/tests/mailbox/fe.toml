@@ -1,0 +1,8 @@
+[ingot]
+name = "mailbox"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../.." }
+counter = { path = "../counter" }
+document = { path = "../document" }

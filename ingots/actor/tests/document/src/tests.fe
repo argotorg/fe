@@ -1,0 +1,68 @@
+use actor::{Direct, Send, direct}
+use ingot::{Closed, Doc, Editor, Snapshot, Store, Text, get_text, service}
+
+fn one(_ byte: u8) -> Text {
+    Text { bytes: [byte, 0, 0, 0], len: 1 }
+}
+
+#[test]
+fn reader_needs_only_get_text() {
+    var snapshot = Direct { actor: Snapshot { text: one(88) } }
+    assert(get_text(mut snapshot).bytes[0] == 88)
+}
+
+#[test]
+fn direct_and_forwarded_calls_share_one_editor() {
+    var client = service::connect(Editor { text: one(66), open: true })
+    let first = client.send(Doc::InsertText { position: 0, text: one(65) })
+    assert(first.accepted)
+    let bad = direct(
+        mut client.actor,
+        Doc::InsertText { position: 3, text: one(88) },
+    )
+    assert(!bad.accepted)
+    let ab = get_text(mut client)
+    assert(ab.len == 2 && ab.bytes[0] == 65 && ab.bytes[1] == 66)
+
+    var store = Store { last: one(88), writes: 0 }
+    let saved = with (store) {
+        client.send(Doc::Save {})
+    }
+    assert(saved.written && store.writes == 1)
+    assert(
+        store.last.len == 2 && store.last.bytes[0] == 65 && store.last.bytes[1] == 66,
+    )
+    let Closed {} = direct(mut client.actor, Doc::Close {})
+    let late = client.send(Doc::InsertText { position: 2, text: one(88) })
+    let skipped = with (store) {
+        direct(mut client.actor, Doc::Save {})
+    }
+    assert(!late.accepted && !skipped.written && store.writes == 1)
+    let read = get_text(mut client)
+    assert(
+        read.len == 2 && read.bytes[0] == 65 && read.bytes[1] == 66,
+    )
+}
+
+#[test]
+fn only_the_saved_editor_writes() {
+    var left = Direct { actor: Editor { text: one(65), open: true } }
+    var right = Direct { actor: Editor { text: one(88), open: true } }
+    var store = Store { last: one(66), writes: 0 }
+
+    let Closed {} = left.send(Doc::Close {})
+    let closed = with (store) {
+        left.send(Doc::Save {})
+    }
+    assert(
+        !closed.written && store.writes == 0 && store.last.bytes[0] == 66,
+    )
+    let open = with (store) {
+        right.send(Doc::Save {})
+    }
+    assert(
+        open.written && store.writes == 1 && store.last.bytes[0] == 88,
+    )
+    assert(get_text(mut left).bytes[0] == 65)
+    assert(get_text(mut right).bytes[0] == 88)
+}

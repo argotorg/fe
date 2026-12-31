@@ -1,0 +1,47 @@
+use core::functional::Fn
+use core::meta::{Code, DiagSite, Generate, Item, Where, append, empty, fail}
+use core::reflect::{self, Reflect, TypeKind}
+use ingot::{Direct, Handles}
+
+/// Visit each request once in the order declared by the family.
+pub fn fold_requests<A: Copy, F: Fn(A, Type) -> A>(_ requests: Type, _ initial: A, _ step: F) -> A
+uses (Reflect, F::E)
+{
+    if reflect::kind_of(requests) != TypeKind::Tuple {
+        fail(DiagSite::Call, "expected a tuple of request types")
+    }
+    var result = initial
+    for i in 0 .. reflect::field_count(requests) {
+        let request = reflect::field_type(requests, i)
+        for j in 0 .. i {
+            if reflect::type_eq(request, reflect::field_type(requests, j)) {
+                fail(
+                    DiagSite::Field(reflect::field(requests, i)),
+                    "duplicate request in family",
+                )
+            }
+        }
+        result = step(result, request)
+    }
+    result
+}
+
+/// Only a server offering the whole family needs all the handler bounds.
+pub struct Family<Requests> {}
+
+impl<Requests> Generate for Family<Requests> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let handlers = fold_requests(
+            Requests,
+            empty<Where>(),
+            |bounds: Code<Where>, request: Type| {
+                append(bounds, quote { where A: Handles<${request}> })
+            },
+        )
+        quote {
+            pub fn connect<A>(_ target: own A) -> Direct<A> where ${..handlers} {
+                Direct { actor: target }
+            }
+        }
+    }
+}
