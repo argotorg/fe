@@ -673,6 +673,11 @@ impl TypeBound {
         support::child(self.syntax())
     }
 
+    /// The `?` suppressing a default trait bound, such as `?Droppable`.
+    pub fn question_token(&self) -> Option<SyntaxToken> {
+        support::token(self.syntax(), SK::Question)
+    }
+
     /// The `mut` or `mut?` before a trait bound: the modes it grants the
     /// trait's `mut?` methods at.
     pub fn mode_token(&self) -> Option<SyntaxToken> {
@@ -707,14 +712,14 @@ impl TraitRef {
 }
 
 ast_node! {
-    /// `Fn(own A, B) -> R`: the callable trait, `Fn` or `FnMut`, of the
+    /// `Fn(own A, B) -> R`: the callable trait of the
     /// parameter list `(own A, B)`, with the result `R` (or `-> _`, left
     /// open).
     pub struct FnShape,
     SK::FnShape
 }
 impl FnShape {
-    /// `Fn` or `FnMut`.
+    /// `Fn`, `FnMut`, or `FnOnce`.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }

@@ -82,6 +82,7 @@
 
 [
   "as"
+  "carry"
   "const"
   "contract"
   "else"
@@ -179,6 +180,7 @@
 ] @operator
 
 (unary_expression "!" @operator)
+(type_bound "?" @operator)
 
 ; === Punctuation ===
 
