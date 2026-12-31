@@ -237,6 +237,15 @@ impl<const M: usize> ByteWriter<M> {
         self.bytes
     }
 
+    pub(ingot) const fn written(self) -> usize {
+        self.len
+    }
+
+    /// For a bounded output, keep the count alongside the zero-filled tail.
+    pub(ingot) const fn finish_padded(own self) -> (PackedBytes<M>, usize) {
+        (self.bytes, self.len)
+    }
+
     /// Appends exactly the byte count promised by this component.
     #[inline(always)]
     pub const fn append<T: AsBytes>(mut self, _ value: T) {

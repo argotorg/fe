@@ -1,0 +1,67 @@
+use core::codec::{ArraySink, BoundedSink, ByteSink, CodecError}
+
+// The second write straddles a word. The final byte belongs to the unused tail.
+const fn crosses_boundary(_ value: u8) -> bool {
+    let first = match BoundedSink<34>::new().write_bytes([value; 31]) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            return false
+        },
+    }
+    let next = match first.write_bytes([0x45, 0x67]) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            return false
+        },
+    }
+    let last = match next.write_bytes([0; 0]) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            return false
+        },
+    }
+    if last.written() != 33 {
+        return false
+    }
+    match last.finish() {
+        Result::Ok((bytes, n)) => {
+            n == 33
+                && bytes[0] == value
+                && bytes[30] == value
+                && bytes[31] == 0x45
+                && bytes[32] == 0x67
+                && bytes[33] == 0
+        },
+        Result::Err(_) => false,
+    }
+}
+
+const CROSSING: bool = crosses_boundary(0x12)
+
+#[test]
+fn bounded_writes_at_compile_time_and_runtime() {
+    assert!(CROSSING)
+    assert!(crosses_boundary(0x34))
+}
+
+#[test]
+fn capacity_and_exact_length_are_separate() {
+    let full = match BoundedSink<0>::new().write_bytes([0; 0]) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    match full.write_bytes([1]) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    let short = match ArraySink<33>::new().write_bytes([1; 32]) {
+        Result::Ok(s) => s,
+        Result::Err(_) => core::panic(),
+    }
+    match short.finish() {
+        Result::Err(CodecError::Underflow { written, expected }) => {
+            assert!(written == 32 && expected == 33)
+        },
+        _ => core::panic(),
+    }
+}
