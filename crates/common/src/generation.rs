@@ -99,6 +99,7 @@ pub enum FrozenCodeKind {
 pub enum FrozenDeclKind {
     Struct,
     Enum,
+    Contract,
     Trait,
     Module,
 }

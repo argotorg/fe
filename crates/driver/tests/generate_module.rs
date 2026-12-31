@@ -7544,3 +7544,607 @@ pub mod api with (BadEventErrorFields)
         );
     }
 }
+
+#[test]
+fn generated_contract_type_splice_preserves_identity_and_visibility_parity() {
+    let source = r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub contract Inbox {}
+pub contract Other {}
+
+struct Echo {}
+impl Generate for Echo {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let subject: Type = Inbox
+        quote { pub type Recipient = ${subject} }
+    }
+}
+
+pub mod api with (Echo)
+
+trait Same<T> {
+    fn ok() {}
+}
+impl<T> Same<T> for T {}
+
+pub fn verify() {
+    <api::Recipient as Same<Inbox>>::ok()
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_type_splice_identity.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for contract type splice, got:\n{formatted}"
+    );
+
+    let wrong_source = source.replace("Same<Inbox>", "Same<Other>");
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_type_splice_identity_wrong.fe").unwrap(),
+        Some(wrong_source),
+    );
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "expected alias generation to succeed before negative trait check, got:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.iter().any(
+            |d| d.error_code.to_string() == "6-0003" && formatted.contains("doesn't implement")
+        ),
+        "expected 6-0003 unsatisfied trait bound when comparing api::Recipient to Other, got:\n{formatted}"
+    );
+
+    let nested_source = r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub contract Inbox {}
+pub mod nested {
+    pub contract DeepInbox {}
+}
+
+struct EchoNested {}
+impl Generate for EchoNested {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let subject: Type = nested::DeepInbox
+        quote { pub type DeepRecipient = ${subject} }
+    }
+}
+
+pub mod api with (EchoNested)
+
+trait Same<T> {
+    fn ok() {}
+}
+impl<T> Same<T> for T {}
+
+pub fn verify() {
+    <api::DeepRecipient as Same<nested::DeepInbox>>::ok()
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_type_splice_nested.fe").unwrap(),
+        Some(nested_source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for nested authored contract splice, got:\n{formatted}"
+    );
+
+    let nested_wrong = nested_source.replace("Same<nested::DeepInbox>", "Same<Inbox>");
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_type_splice_nested_wrong.fe").unwrap(),
+        Some(nested_wrong),
+    );
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "expected nested alias generation to succeed, got:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.iter().any(
+            |d| d.error_code.to_string() == "6-0003" && formatted.contains("doesn't implement")
+        ),
+        "expected 6-0003 comparing nested::DeepInbox alias to Inbox, got:\n{formatted}"
+    );
+
+    let vis_case = |decl: &str, sibling: bool| {
+        let mod_block = if sibling {
+            r#"
+mod sibling {
+    pub mod api with (super::inner::Echo)
+}"#
+        } else {
+            ""
+        };
+        let inner_api = if sibling {
+            ""
+        } else {
+            "    pub mod api with (Echo)"
+        };
+        let src = format!(
+            r#"mod inner {{
+    use core::meta::{{Code, Generate, Item}}
+    use core::reflect::Reflect
+
+    {decl}
+    pub struct Echo {{}}
+    impl Generate for Echo {{
+        fn generate() -> Code<Item> uses (Reflect) {{
+            let subject: Type = Secret
+            quote {{ pub type Exposed = ${{subject}} }}
+        }}
+    }}
+{inner_api}
+}}
+{mod_block}
+"#
+        );
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse("file:///generated_private_type_vis_parity.fe").unwrap(),
+            Some(src),
+        );
+        let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+        diags.extend(file_gen_diags(&db, file));
+        let summary: Vec<_> = diags.iter().map(|d| d.error_code.to_string()).collect();
+        (summary, db.format_complete_diagnostics(&diags))
+    };
+
+    for sibling in [false, true] {
+        let (contract_codes, contract_fmt) = vis_case("contract Secret {}", sibling);
+        let (struct_codes, struct_fmt) = vis_case("struct Secret {}", sibling);
+        assert_eq!(
+            contract_codes, struct_codes,
+            "private contract visibility diagnostics should match private struct (sibling={sibling}):\ncontract:\n{contract_fmt}\nstruct:\n{struct_fmt}"
+        );
+        if !sibling {
+            assert!(
+                contract_codes.is_empty(),
+                "expected no diagnostics for private contract alias inside enclosing module, got:\n{contract_fmt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generated_contract_type_splice_same_file_overlapping_range() {
+    let prefix = "use core::meta::{Code, Generate, Item}\nuse core::reflect::Reflect\n\npub mod g with (Make)\n";
+    let a_offset = prefix.len();
+    let quote_prefix = "quote {";
+    let pad = " ".repeat(a_offset - quote_prefix.len());
+    let quote_expr = format!("{quote_prefix}{pad}pub contract B {{}}}}");
+    assert_eq!(
+        quote_expr.find("pub contract B {}").unwrap(),
+        a_offset,
+        "quote-relative range of B must equal file-relative range of A"
+    );
+    let source = format!(
+        r#"{prefix}pub contract A {{}}
+
+struct Make {{}}
+impl Generate for Make {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        {quote_expr}
+    }}
+}}
+
+struct Echo {{}}
+impl Generate for Echo {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let subject: Type = A
+        quote {{ pub type Recipient = ${{subject}} }}
+    }}
+}}
+
+pub mod api with (Echo)
+
+trait Same<T> {{
+    fn ok() {{}}
+}}
+impl<T> Same<T> for T {{}}
+
+pub fn verify() {{
+    <api::Recipient as Same<A>>::ok()
+}}
+"#
+    );
+    assert_eq!(source.find("pub contract A {}").unwrap(), a_offset);
+
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_type_splice_overlap.fe").unwrap(),
+        Some(source.clone()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for overlapping-range authored contract splice, got:\n{formatted}"
+    );
+
+    let wrong_source = source.replace("Same<A>", "Same<g::B>");
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_type_splice_overlap_wrong.fe").unwrap(),
+        Some(wrong_source),
+    );
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "expected alias generation to succeed before negative overlap check, got:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.iter().any(
+            |d| d.error_code.to_string() == "6-0003" && formatted.contains("doesn't implement")
+        ),
+        "expected 6-0003 when comparing api::Recipient (A) to overlapping g::B, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn generated_contract_type_splice_generic_projection_impl_and_derive() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub trait ContractMeta {
+    type Messages
+}
+
+pub trait Marker {
+    fn tag() -> u32
+}
+
+pub struct Wrap<T> {}
+
+pub contract Inbox {}
+
+impl ContractMeta for Inbox {
+    type Messages = u32
+}
+
+struct DeriveMarker {}
+impl Derive<trait Marker> for DeriveMarker {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        quote {
+            fn tag() -> u32 { 7 }
+        }
+    }
+}
+
+impl Marker for Inbox with (DeriveMarker)
+
+struct Publish<C> {}
+impl<C: ContractMeta> Generate for Publish<C> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let source: Type = C
+        quote {
+            pub type Spliced = <${source} as ContractMeta>::Messages
+            pub type Direct = <C as ContractMeta>::Messages
+            pub type Wrapped = Wrap<${source}>
+            pub type Captured = C
+        }
+    }
+}
+
+pub mod published with (Publish<Inbox>)
+
+struct ImplExtra {}
+impl Generate for ImplExtra {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let source: Type = Inbox
+        quote {
+            pub trait Extra {
+                fn id() -> u32
+            }
+            impl Extra for ${source} {
+                fn id() -> u32 { 42 }
+            }
+        }
+    }
+}
+
+pub mod extra with (ImplExtra)
+
+trait Same<T> {
+    fn ok() {}
+}
+impl<T> Same<T> for T {}
+
+pub fn verify() {
+    <published::Spliced as Same<u32>>::ok()
+    <published::Direct as Same<u32>>::ok()
+    <published::Captured as Same<Inbox>>::ok()
+    <published::Wrapped as Same<Wrap<Inbox>>>::ok()
+    let _a: u32 = <Inbox as Marker>::tag()
+    let _b: u32 = <Inbox as extra::Extra>::id()
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_type_splice_generic.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for generic/derive/impl contract splice, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn generated_contract_type_splice_from_completed_generated_contract() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dep_dir = tmp.path().join("dep_contract");
+    let app_dir = tmp.path().join("app_contract");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+
+    std::fs::write(
+        dep_dir.join("fe.toml"),
+        "[ingot]\nname = \"dep_contract\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub struct MakeContract {}
+impl Generate for MakeContract {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub contract GenInbox {} }
+    }
+}
+
+pub mod left with (MakeContract)
+pub mod right with (MakeContract)
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app_contract\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_contract = { path = \"../dep_contract\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use dep_contract::{left, right}
+
+struct Echo<T> {}
+impl<T> Generate for Echo<T> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let subject: Type = T
+        quote { pub type Recipient = ${subject} }
+    }
+}
+
+pub mod api_left with (Echo<left::GenInbox>)
+pub mod api_right with (Echo<right::GenInbox>)
+
+trait Same<T> {
+    fn ok() {}
+}
+impl<T> Same<T> for T {}
+
+pub fn verify() {
+    <api_left::Recipient as Same<left::GenInbox>>::ok()
+    <api_right::Recipient as Same<right::GenInbox>>::ok()
+}
+"#,
+    )
+    .unwrap();
+
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut db, &app_url));
+    let gen_diags = ingot_gen_diags(&db, &app_url);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected cross-package contract gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let app_ingot = db
+        .workspace()
+        .containing_ingot(&db, app_url)
+        .expect("app_contract ingot");
+    let hir_diags = db.run_on_ingot(app_ingot);
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected cross-package contract HIR diags:\n{}",
+        hir_diags.format_diags(&db)
+    );
+
+    let wrong_app_dir = tmp.path().join("app_contract_wrong");
+    std::fs::create_dir_all(wrong_app_dir.join("src")).unwrap();
+    std::fs::write(
+        wrong_app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app_contract_wrong\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_contract = { path = \"../dep_contract\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wrong_app_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use dep_contract::{left, right}
+
+struct Echo<T> {}
+impl<T> Generate for Echo<T> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let subject: Type = T
+        quote { pub type Recipient = ${subject} }
+    }
+}
+
+pub mod api_left with (Echo<left::GenInbox>)
+
+trait Same<T> {
+    fn ok() {}
+}
+impl<T> Same<T> for T {}
+
+pub fn verify() {
+    <api_left::Recipient as Same<right::GenInbox>>::ok()
+}
+"#,
+    )
+    .unwrap();
+    let wrong_url = Url::from_directory_path(&wrong_app_dir).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut db, &wrong_url));
+    let wrong_ingot = db
+        .workspace()
+        .containing_ingot(&db, wrong_url.clone())
+        .expect("app_contract_wrong ingot");
+    let wrong_gen_diags = ingot_gen_diags(&db, &wrong_url);
+    assert!(
+        wrong_gen_diags.is_empty(),
+        "expected cross-package alias generation to succeed before negative trait check, got:\n{}",
+        db.format_complete_diagnostics(&wrong_gen_diags)
+    );
+    let wrong_diags = db.run_on_ingot(wrong_ingot);
+    let wrong_formatted = wrong_diags.format_diags(&db);
+    assert!(
+        wrong_diags.has_errors(&db)
+            && wrong_formatted.contains("6-0003")
+            && wrong_formatted.contains("doesn't implement"),
+        "expected 6-0003 when comparing left::GenInbox alias against right::GenInbox, got:\n{wrong_formatted}"
+    );
+}
+
+#[test]
+fn generated_contract_type_splice_rejects_generic_args_and_construct() {
+    let generic_arg_source = r#"use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+pub contract Inbox {}
+
+struct BadGeneric {}
+impl Generate for BadGeneric {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let subject: Type = Inbox
+        quote { pub type Bad = ${subject}<u256> }
+    }
+}
+
+pub mod api with (BadGeneric)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_bad_generic_args.fe").unwrap(),
+        Some(generic_arg_source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let generic_formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        generic_formatted.contains("type application splice requires a constructor"),
+        "expected constructor diagnostic when applying generic args to spliced contract type, got:\n{generic_formatted}"
+    );
+
+    let construct_source = r#"use core::meta::{Code, Generate, Init, Item, construct, empty}
+use core::reflect::Reflect
+
+pub contract Inbox {}
+
+struct BadConstruct {}
+impl Generate for BadConstruct {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let inits: Code<Init> = empty<Init>()
+        let expr = construct(Inbox, inits)
+        quote {
+            pub fn bad() {
+                let _x = ${expr}
+            }
+        }
+    }
+}
+
+pub mod api with (BadConstruct)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_bad_construct.fe").unwrap(),
+        Some(construct_source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let construct_formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        construct_formatted.contains("expected a struct or tuple type"),
+        "expected struct/tuple diagnostic when calling construct on a contract type, got:\n{construct_formatted}"
+    );
+
+    let pattern_source = r#"use core::meta::{BindMode, Code, Generate, Item, empty, with_type_pat}
+use core::reflect::Reflect
+
+pub contract Inbox {}
+
+struct BadPattern {}
+impl Generate for BadPattern {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let _pat = with_type_pat<Item>(Inbox, BindMode::Ref, |_pat, _scope| {
+            empty<Item>()
+        })
+        empty<Item>()
+    }
+}
+
+pub mod api with (BadPattern)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_contract_bad_pattern.fe").unwrap(),
+        Some(pattern_source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let pattern_formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        pattern_formatted.contains("expected a struct or tuple type"),
+        "expected struct/tuple diagnostic when calling with_type_pat on a contract type, got:\n{pattern_formatted}"
+    );
+}

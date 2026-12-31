@@ -643,6 +643,11 @@ pub(crate) fn authored_decl_range<'db>(
             HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
             _ => None,
         },
+        ItemKind::Contract(c) => match c.origin(db) {
+            HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+            HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
+            _ => None,
+        },
         ItemKind::Trait(t) => match t.origin(db) {
             HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
             HirOrigin::Expanded(ptr) => Some(ptr.text_range()),
@@ -676,7 +681,22 @@ pub(crate) fn resolve_authored_scope<'db>(
     match authored.locator(db) {
         AuthoredLocator::Completed(item) => ScopeId::from_item(item),
         AuthoredLocator::Item(range) => {
+            fn is_inside_generated_mod<'db>(db: &'db dyn HirDb, item: ItemKind<'db>) -> bool {
+                let mut cur = ScopeId::from_item(item).parent(db);
+                while let Some(scope) = cur {
+                    if let ScopeId::Item(ItemKind::Mod(m)) = scope
+                        && m.generate_request_key(db).is_some()
+                    {
+                        return true;
+                    }
+                    cur = scope.parent(db);
+                }
+                false
+            }
             for item in top_mod.scope_graph(db).items_dfs() {
+                if is_inside_generated_mod(db, item) {
+                    continue;
+                }
                 let item_range = authored_decl_range(db, item).or_else(|| match item {
                     ItemKind::ImplTrait(it) => match it.origin(db) {
                         HirOrigin::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),

@@ -6,9 +6,9 @@
 //! re-parsing source strings.
 
 use common::generation::{
-    FrozenCode, FrozenCodeKind, FrozenConst, FrozenConstructor, FrozenDeclRef, FrozenFieldOwner,
-    FrozenFieldRef, FrozenGenericArg, FrozenHoleValue, FrozenPatBindMode, FrozenPatSubject,
-    FrozenScalar, FrozenTy, FrozenVariantRef, ScopedBindingKind,
+    FrozenCode, FrozenCodeKind, FrozenConst, FrozenConstructor, FrozenDeclKind, FrozenDeclRef,
+    FrozenFieldOwner, FrozenFieldRef, FrozenGenericArg, FrozenHoleValue, FrozenPatBindMode,
+    FrozenPatSubject, FrozenScalar, FrozenTy, FrozenVariantRef, ScopedBindingKind,
 };
 use num_bigint::BigUint;
 use parser::{
@@ -1374,7 +1374,11 @@ impl<'db> BodyCtxt<'_, 'db> {
                 );
                 id
             }
-            FrozenTy::Declared { decl, args, .. } => {
+            FrozenTy::Declared {
+                kind: FrozenDeclKind::Struct,
+                decl,
+                args,
+            } => {
                 let Some((scope, display)) = self.f_ctxt.resolve_frozen_decl_ref(decl) else {
                     return self.push_invalid_expr(origin);
                 };
@@ -1706,7 +1710,11 @@ impl<'db> BodyCtxt<'_, 'db> {
                 self.quote_info.tuple_patterns.insert(id, ty);
                 id
             }
-            FrozenPatSubject::Type(FrozenTy::Declared { decl, args, .. }) => {
+            FrozenPatSubject::Type(FrozenTy::Declared {
+                kind: FrozenDeclKind::Struct,
+                decl,
+                args,
+            }) => {
                 let Some((scope, display)) = self.f_ctxt.resolve_frozen_decl_ref(decl) else {
                     return self.invalid_generated_pattern();
                 };
@@ -2160,6 +2168,9 @@ fn find_decl_name_at_range(root: &parser::SyntaxNode, range: TextRange) -> Optio
             }
             if let Some(e) = ast::Enum::cast(ancestor.clone()) {
                 return e.name().map(|t| t.text().to_string());
+            }
+            if let Some(c) = ast::Contract::cast(ancestor.clone()) {
+                return c.name().map(|t| t.text().to_string());
             }
             if let Some(t) = ast::Trait::cast(ancestor.clone()) {
                 return t.name().map(|t| t.text().to_string());
