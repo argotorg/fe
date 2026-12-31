@@ -262,7 +262,7 @@ impl DesugaredOrigin {
             Self::Event(e) => e.expansion,
             Self::Error(e) => e.expansion,
             Self::AbiStruct(s) => s.expansion,
-            Self::Use(_) => None,
+            Self::Use(u) => u.expansion,
         }
     }
 }
@@ -317,6 +317,7 @@ pub struct AbiStructDesugared {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UseDesugared {
+    pub(crate) expansion: Option<SyntaxNodePtr>,
     pub root: AstPtr<ast::Use>,
     pub path: Vec<AstPtr<ast::UsePathSegment>>,
     pub alias: Option<AstPtr<ast::UseAlias>>,
@@ -331,8 +332,9 @@ enum DesugaredUseFocus {
 }
 
 impl UseDesugared {
-    pub(super) fn new(ast: &ast::Use) -> Self {
+    pub(super) fn new(ast: &ast::Use, expansion: Option<SyntaxNodePtr>) -> Self {
         Self {
+            expansion,
             root: AstPtr::new(ast),
             path: vec![],
             alias: None,
