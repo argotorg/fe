@@ -4272,6 +4272,19 @@ fn assert_ingot_tests_run(path: &Path) {
     );
 }
 
+#[test]
+fn mailbox_rejects_a_ticket_from_the_other_batch() {
+    let client =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/tests/mailbox/reject");
+    let (output, status) = run_fe_main_in_dir(&["check", "."], &client);
+    assert_eq!(status, 1, "{output}");
+    assert_eq!(output.matches("error[8-0000]").count(), 2, "{output}");
+    for batch in ["B", "C"] {
+        let expected = format!("expected `Ticket<{batch}, Save>`");
+        assert!(output.contains(&expected), "{output}");
+    }
+}
+
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/../../ingots/actor/tests",
     glob: "*/fe.toml",

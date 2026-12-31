@@ -22,9 +22,9 @@ port. Draining serves each delivery once in posting order. The handler
 is the same one used for a direct call.
 
 A batch supplies an abstract type `B` to `run`. A `Ticket<B, M>` can
-retrieve only the reply to `M` in that batch. Passing a ticket between
-two batches is a type error. The slot within a batch is still the
-runtime's responsibility. Reversing the save destinations inside
+retrieve only the reply to `M` in that batch. The compiler rejects
+[crossed tickets](reject/src/lib.fe) even if both saves use slot zero.
+The runtime still chooses the slot within a batch. Reversing the save destinations inside
 `accept` must fail the test even though each port is consumed once.
 
 The looper can also hand a delivery to a closure. In the [one-shot

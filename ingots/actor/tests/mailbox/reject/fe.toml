@@ -1,0 +1,7 @@
+[ingot]
+name = "crossed_tickets"
+version = "0.1.0"
+
+[dependencies]
+mailbox = { path = ".." }
+document = { path = "../../document" }
