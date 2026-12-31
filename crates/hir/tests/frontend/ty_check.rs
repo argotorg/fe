@@ -3109,3 +3109,123 @@ impl<T> UnknownTrait for Wrap<T> {
         "expected normalization limit diagnostic only at Grow impl, got: {diags:#?}"
     );
 }
+
+#[test]
+fn local_bindings_shadow_std_and_primitives_in_nested_scopes() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "local_shadow_std_and_prim.fe".into(),
+        r#"
+pub struct State { pub sum: u32 }
+
+pub fn read_std_nested() -> u32 {
+    var state = State { sum: 0 }
+    let std: u32 = 7
+    let direct = std
+    let in_block = { std }
+    let in_if = if true { std } else { 0 }
+    let in_match = match true {
+        true => std,
+        false => 0,
+    }
+    with (State = mut state) {
+        state.sum += std
+    }
+    var i: u32 = 0
+    while i < 1 {
+        i = std
+    }
+    let read_closure = || std
+    direct + in_block + in_if + in_match + state.sum + i + read_closure()
+}
+
+pub fn relay_std(_ std: u32) -> u32 {
+    std
+}
+
+pub fn relay_std_nested(_ std: u32) -> u32 {
+    if true { std } else { 0 }
+}
+
+pub fn relay_prim(_ u32: usize) -> usize {
+    u32
+}
+
+pub fn relay_prim_nested(_ u32: usize) -> usize {
+    if true { u32 } else { 0 }
+}
+
+pub fn prim_ty() -> Type {
+    u32
+}
+
+pub fn effect_param_std() -> u32 uses (std: u32) {
+    if true { std } else { 0 }
+}
+
+msg Ping {
+    #[selector = 1]
+    Send { std: u32 }
+}
+
+pub contract Boxed {
+    mut last: u32
+
+    init(_ std: u32) {
+        last = if true { std } else { 0 }
+    }
+
+    recv Ping {
+        Send { std } {
+            last = { std }
+        }
+    }
+}
+
+pub fn shared_scope_local_shadows_outer_item() -> u32 {
+    fn x() -> u32 { 10 }
+    let x: u32 = 7
+    let from_match = match true {
+        true => x,
+        false => 0,
+    }
+    let from_if = if x == 7 { x } else { 0 }
+    let read_closure = || x
+    from_match + from_if + read_closure()
+}
+
+pub fn inner_block_item_shadows_outer_local() -> u32 {
+    let x: u32 = 7
+    if true {
+        fn x() -> u32 { 10 }
+        x()
+    } else {
+        x
+    }
+}
+
+pub fn body_local_item_shadows_param(_ x: u32) -> u32 {
+    fn x() -> u32 { 10 }
+    x()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:#?}");
+
+    // Negative control: bare `std` without a local binding still fails as a module value.
+    let mut neg_db = HirAnalysisTestDb::default();
+    let neg_file = neg_db.new_stand_alone(
+        "bare_std_module_value.fe".into(),
+        "pub fn bare_std() -> u32 { std }\n",
+    );
+    let (neg_mod, _) = neg_db.top_mod(neg_file);
+    let neg_diags = diagnostics_for(&neg_db, neg_mod);
+    assert_eq!(
+        neg_diags.len(),
+        1,
+        "expected one diagnostic: {neg_diags:#?}"
+    );
+    assert_eq!(neg_diags[0].error_code.to_string(), "8-0030");
+}
