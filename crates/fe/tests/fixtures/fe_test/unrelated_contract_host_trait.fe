@@ -1,0 +1,46 @@
+mod contracts {
+    pub trait ContractHost {}
+    impl ContractHost for u32 {}
+
+    pub trait Marker {}
+    impl Marker for u32 {}
+}
+
+mod mycontracts {
+    pub trait ContractHost {}
+    impl ContractHost for u32 {}
+}
+
+mod shadow_core {
+    mod core {
+        pub mod contracts {
+            pub trait ContractHost {}
+            impl ContractHost for u32 {}
+        }
+    }
+
+    pub fn echo_shadow_core<T: core::contracts::ContractHost>(_ value: own T) -> T {
+        value
+    }
+}
+
+fn echo_local<T: contracts::ContractHost>(_ value: own T) -> T {
+    value
+}
+
+fn echo_suffix<T: mycontracts::ContractHost>(_ value: own T) -> T {
+    value
+}
+
+fn echo_marker<T: contracts::Marker>(_ value: own T) -> T {
+    value
+}
+
+#[test]
+fn unrelated_contract_host_preserves_scalar_value() {
+    let value: u32 = 17
+    assert!(echo_local(value) == 17)
+    assert!(echo_suffix(value) == 17)
+    assert!(echo_marker(value) == 17)
+    assert!(shadow_core::echo_shadow_core(value) == 17)
+}

@@ -75,13 +75,38 @@ fn raw_pointers_support_read_write() uses (evm: mut Evm) {
     }
 }
 
+mod host_alias {
+    pub use core::contracts::ContractHost as AliasedHost
+}
+
+trait SubHost: ContractHost {}
+impl SubHost for Evm {}
+
+fn host_input_len_aliased<H>(_ host: mut H) -> u256
+    where H: host_alias::AliasedHost
+{
+    host.input().len()
+}
+
+fn host_input_len_subtrait<H>(_ host: mut H) -> u256
+    where H: SubHost
+{
+    host.input().len()
+}
+
 #[test]
 fn test_explicit_root_provider_params_keep_runtime_carriers() uses (evm: mut Evm) {
     let generic_len = host_input_len(mut evm)
+    let aliased_len = host_input_len_aliased(mut evm)
+    let subtrait_len = host_input_len_subtrait(mut evm)
     let direct_len = evm.input().len()
 
     assert!(generic_len == direct_len)
     assert!(generic_len == 4)
+    assert!(aliased_len == direct_len)
+    assert!(aliased_len == 4)
+    assert!(subtrait_len == direct_len)
+    assert!(subtrait_len == 4)
 }
 
 #[test]
