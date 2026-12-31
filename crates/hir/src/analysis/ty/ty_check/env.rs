@@ -2810,9 +2810,8 @@ impl<'db> LocalBinding<'db> {
     }
 
     /// The first parameter of a closure body: the closure value itself, its
-    /// environment of captures, viewed or `mut` as the callable trait's
-    /// receiver is. The body's lowering and its callers must agree on it, so
-    /// it is constructed only here.
+    /// environment of captures. The callable trait determines whether the
+    /// body's environment is viewed, mutable, or owned.
     pub fn closure_env(
         db: &'db dyn HirAnalysisDb,
         closure: ClosureTy<'db>,
@@ -2845,32 +2844,39 @@ impl<'db> LocalBinding<'db> {
         }
     }
 
-    pub(super) fn binding_name(&self, env: &TyCheckEnv<'db>) -> IdentId<'db> {
+    /// The name written at the binding site, independent of a type-checking environment.
+    pub(crate) fn name_in_body(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+    ) -> Option<IdentId<'db>> {
         match self {
-            Self::Local { pat, .. } => {
-                let hir_db = env.db;
-                let Partial::Present(Pat::Path(Partial::Present(path), ..)) =
-                    pat.data(hir_db, env.body())
-                else {
-                    unreachable!();
-                };
-                path.ident(hir_db).unwrap()
-            }
-
-            Self::Param {
-                site: ParamSite::EffectField(effect_site),
-                idx,
-                ..
-            } => env
-                .semantic_effect_requirement(*effect_site, *idx)
-                .map(|binding| binding.binding_name)
-                .or_else(|| param_name(env.db, ParamSite::EffectField(*effect_site), *idx))
-                .unwrap_or_else(|| IdentId::new(env.db, "_".to_string())),
+            Self::Local { pat, .. } => match pat.data(db, body) {
+                Partial::Present(Pat::Path(Partial::Present(path), ..)) => path.ident(db).to_opt(),
+                _ => None,
+            },
             Self::Param { site, idx, .. } | Self::ParamPart { site, idx, .. } => {
-                param_name(env.db, *site, *idx)
-                    .unwrap_or_else(|| IdentId::new(env.db, "_".to_string()))
+                param_name(db, *site, *idx)
             }
-            Self::EffectParam { binding_name, .. } => *binding_name,
+            Self::EffectParam { binding_name, .. } => Some(*binding_name),
+        }
+    }
+
+    pub(super) fn binding_name(&self, env: &TyCheckEnv<'db>) -> IdentId<'db> {
+        if let Self::Param {
+            site: ParamSite::EffectField(site),
+            idx,
+            ..
+        } = self
+            && let Some(binding) = env.semantic_effect_requirement(*site, *idx)
+        {
+            return binding.binding_name;
+        }
+        let name = self.name_in_body(env.db, env.body());
+        if matches!(self, Self::Local { .. }) {
+            name.expect("a local binding has a name")
+        } else {
+            name.unwrap_or_else(|| IdentId::new(env.db, "_".to_string()))
         }
     }
 

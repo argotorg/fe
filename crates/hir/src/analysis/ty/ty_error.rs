@@ -1883,6 +1883,9 @@ pub(crate) fn diag_from_invalid_cause<'db>(
     cause: &InvalidCause<'db>,
 ) -> Option<TyDiagCollection<'db>> {
     Some(match cause.clone() {
+        InvalidCause::CarryConstruction(ty, adt) => {
+            TyLowerDiag::CarryConstruction { span, ty, adt }.into()
+        }
         InvalidCause::NotFullyApplied => TyLowerDiag::ExpectedStarKind(span).into(),
 
         InvalidCause::ModeNotType => TyLowerDiag::ModeNotType(span).into(),

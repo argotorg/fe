@@ -81,7 +81,7 @@ fn use_unbounded_copy<F: Copy + Fn(u32) -> u32>(_ f: own F) -> u32 uses F::E {
     f(1)
 }
 
-fn err_unbounded_generic_value<T: Fn(u32) -> u32>(_ rest: own T) -> u32 uses T::E {
+fn err_unbounded_generic_value<T: Droppable + Fn(u32) -> u32>(_ rest: own T) -> u32 uses T::E {
     let wrapped = |x: u32| rest(x)
     use_unbounded_copy(wrapped)
 }

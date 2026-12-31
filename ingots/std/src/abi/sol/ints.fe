@@ -1,4 +1,5 @@
 use core::abi::{Abi, AbiDecoder, AbiFrame, AbiSize, AbiSpan, ByteInput, Decode, Encode, store_word}
+use core::marker::Droppable
 use core::num::IntDowncast
 use core::ops::{WrappingAdd, WrappingMul, WrappingSub}
 use ingot::evm::{EncodePacked, Packed, packed::write_word_prefix, SolPacked, sol_slot::SolValueType, StorageKey, TopicValue, ops::{revert_empty, signextend}}
@@ -1639,7 +1640,7 @@ impl<T: SolWordRepr + SolInt> StorageKey for T {
 }
 
 // `abi.encodePacked` uses the type's exact byte width, e.g. 3 bytes for int24.
-impl<T: SolWordRepr + SolInt> EncodePacked for T {
+impl<T: SolWordRepr + SolInt + Droppable> EncodePacked for T {
     #[inline(always)]
     fn packed_width(self) -> u256 {
         T::BITS / 8

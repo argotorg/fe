@@ -38,12 +38,12 @@ mod CounterMsg {
     impl core::abi::Decode<std::abi::Sol> for Increment {
 
         #[inline(always)]
-        fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol>, __fe_I: core::abi::ByteInput>(_ __fe_msg_decode_decoder: mut __fe_D, _ __fe_msg_decode_input: __fe_I) -> Self {
+        fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol> + ?core::marker::Droppable, __fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_msg_decode_decoder: mut __fe_D, _ __fe_msg_decode_input: __fe_I) -> Self {
             return Self {  }
         }
 
         #[inline(always)]
-        fn decode_from<__fe_I: core::abi::ByteInput>(_ __fe_msg_decode_input: __fe_I, _ __fe_msg_decode_base: u256) -> Self {
+        fn decode_from<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_msg_decode_input: __fe_I, _ __fe_msg_decode_base: u256) -> Self {
             return Self {  }
         }
     }
@@ -74,12 +74,12 @@ mod CounterMsg {
     impl core::abi::Decode<std::abi::Sol> for Get {
 
         #[inline(always)]
-        fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol>, __fe_I: core::abi::ByteInput>(_ __fe_msg_decode_decoder: mut __fe_D, _ __fe_msg_decode_input: __fe_I) -> Self {
+        fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol> + ?core::marker::Droppable, __fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_msg_decode_decoder: mut __fe_D, _ __fe_msg_decode_input: __fe_I) -> Self {
             return Self {  }
         }
 
         #[inline(always)]
-        fn decode_from<__fe_I: core::abi::ByteInput>(_ __fe_msg_decode_input: __fe_I, _ __fe_msg_decode_base: u256) -> Self {
+        fn decode_from<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_msg_decode_input: __fe_I, _ __fe_msg_decode_base: u256) -> Self {
             return Self {  }
         }
     }
@@ -116,13 +116,13 @@ mod CounterMsg {
     impl core::abi::Decode<std::abi::Sol> for Set {
 
         #[inline(always)]
-        fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol>, __fe_I: core::abi::ByteInput>(_ __fe_msg_decode_decoder: mut __fe_D, _ __fe_msg_decode_input: __fe_I) -> Self {
+        fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol> + ?core::marker::Droppable, __fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_msg_decode_decoder: mut __fe_D, _ __fe_msg_decode_input: __fe_I) -> Self {
             let __fe_field_0: u64 = core::abi::decode_field<std::abi::Sol, u64, __fe_D, __fe_I>(mut __fe_msg_decode_decoder, __fe_msg_decode_input)
             return Self { val: __fe_field_0 }
         }
 
         #[inline(always)]
-        fn decode_from<__fe_I: core::abi::ByteInput>(_ __fe_msg_decode_input: __fe_I, _ __fe_msg_decode_base: u256) -> Self {
+        fn decode_from<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_msg_decode_input: __fe_I, _ __fe_msg_decode_base: u256) -> Self {
             let __fe_msg_decode_input_len: u256 = __fe_msg_decode_input.len()
             let __fe_field_0: u64 = core::abi::decode_msg_field_from<std::abi::Sol, u64, __fe_I>(__fe_msg_decode_input, base: __fe_msg_decode_base, head_pos: __fe_msg_decode_base, input_len: __fe_msg_decode_input_len)
             return Self { val: __fe_field_0 }

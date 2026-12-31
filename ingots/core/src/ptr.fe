@@ -1,6 +1,6 @@
 use super::bytes::WordPrefix
 use super::intrinsic::size_of
-use super::marker::{Clearable, Copy}
+use super::marker::{Clearable, Copy, Droppable}
 use super::mem::{drop, forget, needs_drop}
 use super::num::{Bounded, IntDowncast, IntWord, from_be, from_le, to_be, to_le, word_to_usize}
 use super::option::Option
@@ -74,7 +74,7 @@ extern {
 ///
 /// The array owns its allocation and its elements: destroying it destroys
 /// the elements, then frees the allocation.
-pub struct MemArray<T> {
+pub struct MemArray<T: Droppable> {
     unsafe ptr: *T,
     unsafe len: usize,
 }
@@ -86,7 +86,7 @@ pub struct MemArray<T> {
 /// elements; growth takes `mut self`, so no element access is open across
 /// it. Destroying the vector destroys the elements in use, then frees the
 /// allocation.
-pub struct MemVec<T> {
+pub struct MemVec<T: Droppable> {
     unsafe ptr: *T,
     unsafe len: usize,
     unsafe capacity: usize,
@@ -133,7 +133,7 @@ pub struct FixedMemBuffer<const N: usize> {
 /// Moving a box moves only its pointer, so a box can hold a large value
 /// cheaply, or a value of a type that holds itself. Destroying the box
 /// destroys the value, then frees the allocation.
-pub struct Box<T> {
+pub struct Box<T: Droppable> {
     unsafe ptr: *T,
 }
 
@@ -167,7 +167,7 @@ impl<T> Eq for *T {
     }
 }
 
-impl<T> MemArray<T> {
+impl<T: Droppable> MemArray<T> {
     /// Allocates space for `len` values without initializing their contents.
     ///
     /// The caller must initialize each element before it is read, and before
@@ -328,7 +328,7 @@ impl<T> MemArray<T> {
     }
 }
 
-impl<T> MemVec<T> {
+impl<T: Droppable> MemVec<T> {
     /// An empty vector. Allocates nothing until the first `push`.
     pub fn new() -> Self {
         Self::with_capacity(0)
@@ -787,7 +787,9 @@ impl<T> MemSlice<T> {
     }
 
     /// Moves `value` into element `index`, destroying the one it replaces.
-    pub fn set(mut self, _ index: usize, _ value: own T) {
+    pub fn set(mut self, _ index: usize, _ value: own T)
+        where T: Droppable
+    {
         self[index] = value
     }
 
@@ -840,7 +842,7 @@ impl<T> MemSlice<T> {
     /// value of a `Clearable` type. Each element's previous value is
     /// destroyed first, as an assignment destroys what it overwrites.
     pub fn zero(mut self)
-        where T: Clearable
+        where T: Clearable + Droppable
     {
         unsafe {
             drop_in_place_n(self.ptr, self.len)
@@ -1290,7 +1292,7 @@ impl<const N: usize> FixedMemBuffer<N> {
     }
 }
 
-impl<T> Box<T> {
+impl<T: Droppable> Box<T> {
     /// Moves `value` into a new allocation.
     pub fn new(_ value: own T) -> Self {
         let ptr = alloc<T>()
@@ -1516,25 +1518,25 @@ fn grown_capacity(_ capacity: usize, needed: usize, initial: usize, max: usize) 
 
 /// Allocates an array without initializing its contents. The caller must
 /// initialize each element before it is read or the array is destroyed.
-pub unsafe fn alloc_array<T>(_ len: usize) -> MemArray<T> {
+pub unsafe fn alloc_array<T: Droppable>(_ len: usize) -> MemArray<T> {
     MemArray::new_uninit(len)
 }
 
 /// Destroys the value at `ptr`, leaving its memory uninitialized.
 ///
 /// `ptr` must hold an initialized `T` that nothing reads or destroys again.
-pub unsafe fn drop_in_place<T>(_ ptr: *T) {
+pub unsafe fn drop_in_place<T: Droppable>(_ ptr: *T) {
     drop(*ptr)
 }
 
 /// Destroys the `len` values from `ptr` on, in order; see `drop_in_place`.
-pub unsafe fn drop_in_place_n<T>(_ ptr: *T, _ len: usize) {
+pub unsafe fn drop_in_place_n<T: Droppable>(_ ptr: *T, _ len: usize) {
     drop_range(ptr, start: 0, end: len)
 }
 
 /// Destroys values `start..end` of those from `ptr` on, in order.
 #[inline(always)]
-unsafe fn drop_range<T>(_ ptr: *T, start: usize, end: usize) {
+unsafe fn drop_range<T: Droppable>(_ ptr: *T, start: usize, end: usize) {
     if needs_drop<T>() {
         for i in start..end {
             drop_in_place(elem(ptr, i))
@@ -1568,7 +1570,7 @@ pub unsafe fn copy_raw(_ dest: *u8, _ source: *u8, _ len: usize) {
 }
 
 #[inline(always)]
-fn mem_array_elem<T>(_ array: MemArray<T>, _ index: usize) -> *T {
+fn mem_array_elem<T: Droppable>(_ array: MemArray<T>, _ index: usize) -> *T {
     if index >= array.len {
         index_out_of_bounds()
     }
@@ -1576,7 +1578,7 @@ fn mem_array_elem<T>(_ array: MemArray<T>, _ index: usize) -> *T {
 }
 
 #[inline(always)]
-fn mem_vec_elem<T>(_ vec: MemVec<T>, _ index: usize) -> *T {
+fn mem_vec_elem<T: Droppable>(_ vec: MemVec<T>, _ index: usize) -> *T {
     if index >= vec.len {
         index_out_of_bounds()
     }
@@ -1590,7 +1592,7 @@ fn elem<T>(_ ptr: *T, _ index: usize) -> *T {
     offset_bytes(ptr, index.wrapping_mul(size_of<T>()))
 }
 
-impl<T> Index<usize> for MemArray<T> {
+impl<T: Droppable> Index<usize> for MemArray<T> {
     type Output = T
 
     #[inline(always)]
@@ -1599,7 +1601,7 @@ impl<T> Index<usize> for MemArray<T> {
     }
 }
 
-impl<T> Index<usize> for MemVec<T> {
+impl<T: Droppable> Index<usize> for MemVec<T> {
     type Output = T
 
     #[inline(always)]
@@ -1617,7 +1619,7 @@ impl<T> Index<usize> for MemSlice<T> {
     }
 }
 
-impl<T> Drop for MemArray<T> {
+impl<T: Droppable> Drop for MemArray<T> {
     fn drop(own self) {
         // The array owns its elements and its allocation.
         if self.len != 0 {
@@ -1631,7 +1633,7 @@ impl<T> Drop for MemArray<T> {
     }
 }
 
-impl<T> Drop for MemVec<T> {
+impl<T: Droppable> Drop for MemVec<T> {
     fn drop(own self) {
         // The vector owns its elements in use and its allocation.
         unsafe {
@@ -1661,7 +1663,7 @@ impl<const N: usize> Drop for FixedMemBuffer<N> {
     }
 }
 
-impl<T> Drop for Box<T> {
+impl<T: Droppable> Drop for Box<T> {
     fn drop(own self) {
         // The box owns its value and the allocation.
         unsafe {
@@ -1675,13 +1677,13 @@ impl<T> Drop for Box<T> {
     }
 }
 
-impl<T> Len for MemArray<T> {
+impl<T: Droppable> Len for MemArray<T> {
     fn len(self) -> usize {
         self.len
     }
 }
 
-impl<T> Len for MemVec<T> {
+impl<T: Droppable> Len for MemVec<T> {
     fn len(self) -> usize {
         self.len
     }

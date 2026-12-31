@@ -2962,7 +2962,7 @@ where
     Q: Both<H, U, F>,
 {}
 
-fn test<T: Preset>(_ h: Holder<T>) {
+fn test<T: Preset + Droppable>(_ h: Holder<T>) {
     let u = make_u()
     let f = || { make_arr(u) }
     check_both(S {}, h, u, f)

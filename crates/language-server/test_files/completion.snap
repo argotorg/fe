@@ -25,12 +25,14 @@ completions:
   - Decode (Interface)
   - Default (Interface)
   - Drawable (Interface)
+  - Droppable (Interface)
   - Duration (Struct)
   - Encode (Interface)
   - Err (EnumMember)
   - ErrorVariant (Interface)
   - Evm (Struct)
   - FixedMemBuffer (Struct)
+  - FnOnce (Interface)
   - HashMap (Struct)
   - Helpable (Interface) [use utils::Helpable [Helpable]] {+0:use utils::Helpable}
   - Helper (Struct) [use utils::Helper [Helper]] {+0:use utils::Helper}
@@ -340,12 +342,14 @@ completions:
   - Decode (Interface)
   - Default (Interface)
   - Drawable (Interface)
+  - Droppable (Interface)
   - Duration (Struct)
   - Encode (Interface)
   - Err (EnumMember)
   - ErrorVariant (Interface)
   - Evm (Struct)
   - FixedMemBuffer (Struct)
+  - FnOnce (Interface)
   - HashMap (Struct)
   - Helpable (Interface) [use utils::Helpable [Helpable]] {+0:use utils::Helpable}
   - Helper (Struct) [use utils::Helper [Helper]] {+0:use utils::Helper}

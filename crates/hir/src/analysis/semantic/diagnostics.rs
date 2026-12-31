@@ -17,9 +17,9 @@ use crate::{
                 NormalizedLayoutPlanVerifyError,
             },
         },
-        ty::ty_check::{BodyOwner, SmirLoweringIssue},
+        ty::ty_check::{BodyOwner, LocalBinding, SmirLoweringIssue},
     },
-    hir_def::{Body, ExprId, Partial},
+    hir_def::{Body, ExprId, Partial, scope_graph::ScopeId},
     span::LazySpan,
 };
 
@@ -193,6 +193,9 @@ impl DiagnosticVoucher for SemanticDiagnostic<'_> {
             SemanticDiagnosticKind::InstanceLimit => 16,
             SemanticDiagnosticKind::ConstDestructor => 17,
             SemanticDiagnosticKind::UnencodablePanic => 18,
+            // Code 19 belongs to incomplete trust checking.
+            SemanticDiagnosticKind::CarryValueDropped => 20,
+            SemanticDiagnosticKind::CarryOpening => 21,
         };
         let severity = match self.kind {
             SemanticDiagnosticKind::DiscardedWrites => Severity::Warning,
@@ -249,6 +252,10 @@ impl SemanticDiagnosticKind {
             Self::InstanceLimit => format!("instantiation limit exceeded in `{item}`"),
             Self::ConstDestructor => format!("compile-time destructor in `{item}`"),
             Self::UnencodablePanic => format!("panic value without revert data in `{item}`"),
+            Self::CarryValueDropped => {
+                format!("value requiring explicit consumption discarded in `{item}`")
+            }
+            Self::CarryOpening => format!("invalid opening of a carrying value in `{item}`"),
         }
     }
 }
@@ -269,7 +276,9 @@ impl<'db> SemanticDiagnosticSpan<'db> {
             Self::LocalSourceOrBody { instance, local } => {
                 resolve_local_source_span(db, instance, local)
             }
+            Self::Binding { body, binding } => binding.def_span_in_body(db, body).resolve(db),
             Self::HirExpr { body, expr } => expr.span(body).resolve(db),
+            Self::Declaration(scope) => scope.name_span(db)?.resolve(db),
         }
     }
 }
@@ -373,10 +382,15 @@ pub enum SemanticDiagnosticSpan<'db> {
         instance: SemanticInstance<'db>,
         local: SLocalId,
     },
+    Binding {
+        body: Body<'db>,
+        binding: LocalBinding<'db>,
+    },
     HirExpr {
         body: Body<'db>,
         expr: ExprId,
     },
+    Declaration(ScopeId<'db>),
 }
 
 #[salsa::interned]
@@ -437,4 +451,8 @@ pub enum SemanticDiagnosticKind {
     /// A call reaching `panic_with_value` with a type that has no Sol encoding,
     /// on a target where that encoding is the panic's revert data.
     UnencodablePanic,
+    /// A reachable normal loss lacks proof of `Droppable` for its live remainder.
+    CarryValueDropped,
+    /// A pattern or projection opened a carrying value without authority.
+    CarryOpening,
 }

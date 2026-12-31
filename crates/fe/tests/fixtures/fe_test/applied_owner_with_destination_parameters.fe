@@ -15,7 +15,7 @@ impl Generate for Gen {
             bind_param<Item>(ident_of("f"), |func: ParamBinding| {
                 let body = construct_applied(head, output_ty, init(quote { ${func.value()}(${value}) }))
                 quote {
-                    pub fn map<T, U, F: Fn(own T) -> U>(_ input: own Box<T>, _ f: own F) -> Box<U> uses F::E {
+                    pub fn map<T, U, F: FnOnce(own T) -> U>(_ input: own Box<T>, _ f: own F) -> Box<U> uses F::E {
                         let ${func.pattern()} = f
                         match input { ${pat} => ${body} }
                     }

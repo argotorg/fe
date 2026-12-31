@@ -4,10 +4,10 @@ use core::abi::DynString
 
 const SHORT_LEN: usize = "abc".len()
 
-fn generic_len<T: StringBytes>(_ x: own T) -> usize {
+fn generic_len<T: StringBytes + Droppable>(_ x: own T) -> usize {
     x.len()
 }
-fn generic_byte<T: StringBytes>(_ x: own T) -> u8 {
+fn generic_byte<T: StringBytes + Droppable>(_ x: own T) -> u8 {
     x.byte_at(1)
 }
 

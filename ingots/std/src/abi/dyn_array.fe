@@ -20,6 +20,7 @@ use core::abi::{
 }
 use core::default::Default
 use core::iter::{Bidirectional, Collection}
+use core::marker::Droppable
 use ingot::abi::Sol
 use core::mem::forget
 use core::num::max
@@ -175,7 +176,7 @@ impl<T> DynArray<T> {
 
     /// The elements, decoded into an array.
     pub fn to_mem_array(self) -> MemArray<T>
-        where T: Decode<Sol> + AbiSize
+        where T: Decode<Sol> + AbiSize + Droppable
     {
         let elements = unsafe { MemArray::new_uninit(self.len) }
         for i in 0..self.len {
@@ -203,7 +204,7 @@ impl<T> DynArray<T> {
     /// as soon as it is encoded, which spares the second pass over the elements
     /// that dropping a `MemVec` makes after `from_slice`.
     pub fn from_mem_vec(_ values: own MemVec<T>) -> Self
-        where T: Encode<Sol> + AbiSize
+        where T: Encode<Sol> + AbiSize + Droppable
     {
         let len = values.len()
         let (data, size) = canonical_tail(values.as_slice())
@@ -385,7 +386,7 @@ fn payload_end_with_input_len<A: Abi, T, I>(_ input: I, tail_at: u256, elem_coun
 
 /// An element by position, decoded into a temporary.
 impl<T> Index<usize> for DynArray<T>
-    where T: Decode<Sol> + AbiSize
+    where T: Decode<Sol> + AbiSize + Droppable
 {
     type Output = T
 
@@ -402,7 +403,7 @@ impl<T> Len for DynArray<T> {
 
 /// A loop over a `DynArray` sees each element decoded into a temporary.
 impl<T> Collection for DynArray<T>
-    where T: Decode<Sol> + AbiSize
+    where T: Decode<Sol> + AbiSize + Droppable
 {
     type Cursor = usize
     type Item = T
@@ -429,7 +430,7 @@ impl<T> Collection for DynArray<T>
 }
 
 impl<T> Bidirectional for DynArray<T>
-    where T: Decode<Sol> + AbiSize
+    where T: Decode<Sol> + AbiSize + Droppable
 {
     #[inline(always)]
     fn last(self) -> usize {
@@ -470,7 +471,7 @@ pub fn dyn_array_from<T, const N: usize>(_ values: [T; N]) -> DynArray<T>
 /// Codecs that opt into `Decode::IS_CANONICAL_WORD` already have canonical
 /// payloads and copy their encoded words as one block.
 pub fn canonical_dyn_array<T>(_ values: DynArray<T>) -> DynArray<T>
-    where T: Decode<Sol> + Encode<Sol> + AbiSize
+    where T: Decode<Sol> + Encode<Sol> + AbiSize + Droppable
 {
     if !T::IS_DYNAMIC && T::HEAD_SIZE == 32 && <T as Decode<Sol>>::IS_CANONICAL_WORD {
         // The tail's extent was validated on construction. Every word is

@@ -151,10 +151,8 @@ pub(crate) fn select_method_candidate<'db>(
     )
 }
 
-/// Selects the method a call `f(..)` of the value `receiver` runs: `call`
-/// of a core callable trait whose receiver is `self`, else `call_mut`
-/// of one whose receiver is `mut self`. Other methods named `call` do not
-/// make a type callable.
+/// Selects a core callable method for `f(..)`, preferring a view receiver,
+/// then a mutable receiver, then an owned receiver.
 pub(crate) fn select_callable_value_method<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
@@ -173,12 +171,13 @@ pub(crate) fn select_callable_value_method<'db>(
             |_, _| true,
         )
     };
-    match select(CallableTrait {
-        mut_receiver: false,
-    }) {
-        Err(MethodSelectionError::NotFound) => select(CallableTrait { mut_receiver: true }),
-        selected => selected,
+    for callable in [CallableTrait::Fn, CallableTrait::FnMut] {
+        let selected = select(callable);
+        if !matches!(selected, Err(MethodSelectionError::NotFound)) {
+            return selected;
+        }
     }
+    select(CallableTrait::FnOnce)
 }
 
 pub(crate) fn select_filtered_method<'db>(

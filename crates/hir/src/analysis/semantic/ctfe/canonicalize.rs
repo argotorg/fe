@@ -266,6 +266,9 @@ fn canonicalize_stmt<'db>(
             }
         }
         SStmtKind::End { access } => SStmtKind::End { access: *access },
+        SStmtKind::OpenCarry { place } => SStmtKind::OpenCarry {
+            place: place.clone(),
+        },
         // A destroyed local holds nothing to substitute.
         SStmtKind::Drop { place } => {
             locals[place.local.index()] = None;
@@ -292,7 +295,9 @@ fn collect_local_roots(body: &SemanticBody<'_>) -> LocalRoots {
         let mut changed = false;
         for statement in body.blocks.iter().flat_map(|block| &block.stmts) {
             let (dst, sources, address, writes) = match &statement.kind {
-                SStmtKind::End { .. } | SStmtKind::Drop { .. } => continue,
+                SStmtKind::End { .. } | SStmtKind::Drop { .. } | SStmtKind::OpenCarry { .. } => {
+                    continue;
+                }
                 SStmtKind::Assign { dst, expr } => {
                     let mut address = None;
                     let mut writes = Vec::new();

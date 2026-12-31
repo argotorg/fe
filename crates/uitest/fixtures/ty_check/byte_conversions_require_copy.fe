@@ -12,7 +12,7 @@ fn buffers_into_buffer(_ buffers: own MemArray<MemBuffer>) -> MemBuffer {
 }
 
 // Rejected: nothing says `T` is `Copy`.
-fn generic_into_buffer<T>(_ values: own MemArray<T>) -> MemBuffer {
+fn generic_into_buffer<T: Droppable>(_ values: own MemArray<T>) -> MemBuffer {
     values.into_buffer()
 }
 

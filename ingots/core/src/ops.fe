@@ -1,4 +1,4 @@
-use ingot::marker::{Clearable, Copy, Pinned}
+use ingot::marker::{Clearable, Copy, Droppable, Pinned}
 use ingot::option::Option
 
 pub trait Add<T = Self> {
@@ -282,8 +282,9 @@ pub struct Location {
 pub unsafe trait StateIndex: Pinned {
     /// The index operand, evaluated once and retained by the access.
     type Key: Copy
-    /// The element's type.
-    type Entry
+    /// A state entry can be overwritten or reset independently of the
+    /// current call. The entry cannot require a final owned transfer.
+    type Entry: Droppable
     /// The codec of elements packed into lanes: an element is a lane of
     /// `Lanes::BITS` bits when `Lanes: LaneCodec<Entry>` with `BITS` at most
     /// 128, and otherwise keeps its type's storage layout. `()` packs none.
@@ -409,6 +410,6 @@ pub trait BitXorAssign<T = Self> {
 /// nothing calls it directly: `core::mem::drop` ends a value early. An
 /// implementation covers the whole type, as `impl<T> Drop for Buf<T>` does,
 /// and a type with one is never `Copy`.
-pub trait Drop {
+pub trait Drop: Droppable {
     fn drop(own self)
 }

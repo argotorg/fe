@@ -24,10 +24,10 @@ error[6-0037]: `Drop` cannot be implemented for `Wrap<u8>`
    = a drop runs for every value of a type, so its implementation covers the whole type, as `impl<T> Drop for Buf<T>` does
 
 error[6-0037]: `Drop` cannot be implemented for `Same<T, T>`
-   ┌─ drop_impls.fe:37:18
+   ┌─ drop_impls.fe:37:29
    │
-37 │ impl<T> Drop for Same<T, T> {
-   │                  ^^^^^^^^^^ not a struct or enum applied to the implementation's own distinct parameters
+37 │ impl<T: Droppable> Drop for Same<T, T> {
+   │                             ^^^^^^^^^^ not a struct or enum applied to the implementation's own distinct parameters
    │
    = a drop runs for every value of a type, so its implementation covers the whole type, as `impl<T> Drop for Buf<T>` does
 
@@ -48,10 +48,10 @@ error[6-0039]: `Copied` cannot implement both `Copy` and `Drop`
    = a copy duplicates whatever the value owns, and each copy would destroy it again
 
 error[6-0039]: `Conditional<T>` cannot implement both `Copy` and `Drop`
-   ┌─ drop_impls.fe:80:18
+   ┌─ drop_impls.fe:80:29
    │
-80 │ impl<T> Drop for Conditional<T> {
-   │                  ^^^^^^^^^^^^^^ `Conditional<T>` has a `Copy` implementation
+80 │ impl<T: Droppable> Drop for Conditional<T> {
+   │                             ^^^^^^^^^^^^^^ `Conditional<T>` has a `Copy` implementation
    │
    = a copy duplicates whatever the value owns, and each copy would destroy it again
 

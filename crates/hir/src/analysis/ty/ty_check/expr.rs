@@ -84,8 +84,8 @@ use crate::analysis::ty::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
     },
     ty_def::{
-        BorrowKind, ClosureDef, ClosureTy, Kind, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
-        TyFlags, TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
+        BorrowKind, ClosureCallKind, ClosureDef, ClosureTy, Kind, MAX_INLINE_STRING_BYTES, PrimTy,
+        TyBase, TyData, TyFlags, TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
     ty_error::{
         WrittenPath, diag_from_invalid_cause, emit_invalid_ty_error, first_invalid_ty_cause,
@@ -938,14 +938,19 @@ impl<'db> TyChecker<'db> {
             BodyOwner::Func(func, _) => CallableDef::Func(func).params(self.db).to_vec(),
             _ => Vec::new(),
         };
+        let captures = info
+            .captures
+            .iter()
+            .map(|capture| capture.ty.fold_with(self.db, &mut self.table))
+            .collect::<Vec<_>>();
+        let call_kind =
+            ClosureCallKind::classify(self.db, def.body.scope(), self.env.assumptions(), &captures);
         let closure = ClosureTy::new(
             self.db,
             def,
             parent_args,
-            info.captures
-                .iter()
-                .map(|capture| capture.ty)
-                .collect::<Vec<_>>(),
+            captures,
+            call_kind,
             param_shapes,
             ret,
             effects,
@@ -1547,7 +1552,7 @@ impl<'db> TyChecker<'db> {
                 self.int_literal_fits_in_ty(value, to)
             };
             if fits {
-                return ExprProp::new(to, true);
+                return self.finish_newtype_cast(expr, to);
             }
             Some((value, negative))
         } else {
@@ -1564,7 +1569,7 @@ impl<'db> TyChecker<'db> {
             if self.is_lossless_cast(from, to)
                 || self.is_provably_lossless_cast_expr(inner_expr, from, to)
             {
-                return ExprProp::new(to, true);
+                return self.finish_newtype_cast(expr, to);
             }
         }
 
@@ -1618,6 +1623,17 @@ impl<'db> TyChecker<'db> {
         };
         self.push_diag(diag);
         ExprProp::invalid(self.db)
+    }
+
+    fn finish_newtype_cast(&mut self, expr: ExprId, target: TyId<'db>) -> ExprProp<'db> {
+        let mut layer = target;
+        while let Some(inner) = transparent_newtype_field_ty(self.db, self.env.scope(), layer) {
+            if !self.check_carry_construction(layer, expr.span(self.body()).into()) {
+                return ExprProp::invalid(self.db);
+            }
+            layer = inner;
+        }
+        ExprProp::new(target, true)
     }
 
     // Allow eg `(some_u256 >> 224) as u32`
@@ -1713,6 +1729,23 @@ impl<'db> TyChecker<'db> {
             ty.base_ty(self.db).data(self.db),
             TyData::TyBase(TyBase::Prim(PrimTy::U256))
         )
+    }
+
+    fn check_carry_construction(&mut self, ty: TyId<'db>, span: DynLazySpan<'db>) -> bool {
+        let Some(adt) = ty.adt_def(self.db).map(|adt| adt.adt_ref(self.db)) else {
+            return true;
+        };
+        // A quoted path can resolve using its producer's scope. Construction
+        // belongs to the body where that path is actually used.
+        if adt.permits_construction_from(self.db, self.env.owner().scope()) {
+            return true;
+        }
+        self.push_diag(BodyDiag::CarryConstruction {
+            primary: span,
+            ty,
+            definition: adt.name_span(self.db),
+        });
+        false
     }
 
     /// Constructing or destructuring a tuple struct requires all of its fields
@@ -5603,8 +5636,7 @@ impl<'db> TyChecker<'db> {
                     .fold_with(self.db, &mut self.table);
                 let ty = self.normalize_ty(ty);
                 let access = self.env.binding_access(&binding);
-                // A closure has its own read-only copy of each binding it
-                // captures.
+                // Captured bindings are fields of the closure's environment.
                 let captured = self.env.binding_is_capture(binding);
                 if captured {
                     if matches!(binding, LocalBinding::EffectParam { .. }) {
@@ -5754,8 +5786,11 @@ impl<'db> TyChecker<'db> {
                     } else if matches!(reso, PathRes::Ty(_))
                         && let Some(ctor_ty) = ty.tuple_struct_ctor_ty(self.db)
                     {
-                        if !self
-                            .check_tuple_struct_fields_visible(ty, path_expr_span.clone().into())
+                        if !self.check_carry_construction(ty, path_expr_span.clone().into())
+                            || !self.check_tuple_struct_fields_visible(
+                                ty,
+                                path_expr_span.clone().into(),
+                            )
                         {
                             return ExprProp::invalid(self.db);
                         }
@@ -5818,7 +5853,13 @@ impl<'db> TyChecker<'db> {
                     ExprProp::invalid(self.db)
                 }
                 PathRes::EnumVariant(variant) => {
-                    let ty = match variant.kind(self.db) {
+                    let kind = variant.kind(self.db);
+                    if !matches!(kind, VariantKind::Record(_))
+                        && !self.check_carry_construction(variant.ty, path_expr_span.clone().into())
+                    {
+                        return ExprProp::invalid(self.db);
+                    }
+                    let ty = match kind {
                         VariantKind::Unit => {
                             self.env
                                 .register_value_path_ref(expr, ValuePathRef::UnitVariant(variant));
@@ -6161,6 +6202,9 @@ impl<'db> TyChecker<'db> {
 
                 let record_like = RecordLike::from_ty(ty);
                 if record_like.is_record(self.db) {
+                    if !self.check_carry_construction(ty, span.path().into()) {
+                        return ExprProp::invalid(self.db);
+                    }
                     self.env
                         .register_record_init_lowering(expr, RecordInitLowering::Struct);
                     self.check_record_init_fields(&record_like, expr);
@@ -6205,6 +6249,9 @@ impl<'db> TyChecker<'db> {
 
                 let record_like = RecordLike::from_variant(variant);
                 if record_like.is_record(self.db) {
+                    if !self.check_carry_construction(variant.ty, span.path().into()) {
+                        return ExprProp::invalid(self.db);
+                    }
                     self.env.register_record_init_lowering(
                         expr,
                         RecordInitLowering::EnumVariant(variant),

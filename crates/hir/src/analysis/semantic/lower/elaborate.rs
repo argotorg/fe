@@ -203,7 +203,9 @@ fn access_families<'db>(
                 (*dst, expr.used_locals())
             }
             SStmtKind::Store { dst, src } => (dst.local, vec![src.value]),
-            SStmtKind::End { .. } | SStmtKind::Drop { .. } => continue,
+            SStmtKind::End { .. } | SStmtKind::Drop { .. } | SStmtKind::OpenCarry { .. } => {
+                continue;
+            }
         };
         if holds_carrier(db, body.locals[dst.index()].ty) {
             for local in used {
@@ -271,6 +273,7 @@ fn transfer(stmt: &SStmt<'_>, live: &mut FxHashSet<SLocalId>) {
                 .into_iter()
                 .filter(|local| *local != place.local),
         ),
+        SStmtKind::OpenCarry { place } => live.extend(place.used_locals()),
         SStmtKind::End { .. } => {}
     }
 }

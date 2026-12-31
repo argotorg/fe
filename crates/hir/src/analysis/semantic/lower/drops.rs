@@ -101,7 +101,7 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
         {
             self.hold_in_innermost(value);
         }
-        self.leave(scope.exits(value));
+        self.leave(scope.exits(value), SemOrigin::Synthetic);
     }
 
     /// Ends the innermost scope without destroying its owners, which the
@@ -116,13 +116,18 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
     /// Destroys the owners of the scopes from `depth` in, and holds what
     /// they hold, innermost first, for a path leaving them; `value` leaves
     /// with the path.
-    pub(super) fn destroy_scopes_from(&mut self, depth: usize, value: Option<SLocalId>) {
+    pub(super) fn destroy_scopes_from(
+        &mut self,
+        depth: usize,
+        value: Option<SLocalId>,
+        origin: SemOrigin<'db>,
+    ) {
         let exits = self.drop_scopes[depth..]
             .iter()
             .rev()
             .flat_map(|scope| scope.exits(value))
             .collect();
-        self.leave(exits);
+        self.leave(exits, origin);
     }
 
     /// Whether a binding of `pat` holds an access, which may borrow the
@@ -259,7 +264,7 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
         place: &SPlace<'db>,
         ty: TyId<'db>,
     ) {
-        if self.needs_destroying(ty)
+        if (self.needs_destroying(ty) || self.may_be_linear(ty))
             && !place
                 .path
                 .iter()
@@ -297,15 +302,18 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
 
     /// Destroys the owners and keeps the held accesses open to here, in the
     /// order `exits` gives, on a path that is still live.
-    fn leave(&mut self, exits: Vec<Exit>) {
+    fn leave(&mut self, exits: Vec<Exit>, origin: SemOrigin<'db>) {
         if self.is_terminated(self.current) {
             return;
         }
         for exit in exits {
             match exit {
-                Exit::Drop(owner) => self.push_synthetic_stmt(SStmtKind::Drop {
-                    place: SPlace::new(owner),
-                }),
+                Exit::Drop(owner) => self.push_stmt(
+                    origin,
+                    SStmtKind::Drop {
+                        place: SPlace::new(owner),
+                    },
+                ),
                 Exit::Hold(local) => self.holds.push(Hold {
                     block: self.current,
                     position: self.blocks[self.current.index()].stmts.len(),
@@ -405,6 +413,18 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
             != DestructorStatus::Trivial
     }
 
+    /// Whether a value of `ty` lacks a proof of `Droppable`, so normal
+    /// exits and overwrites must be tracked for consumption.
+    pub(super) fn may_be_linear(&self, ty: TyId<'db>) -> bool {
+        crate::analysis::ty::disposal::ty_discard_status(
+            self.db,
+            self.body.scope(),
+            self.assumptions,
+            ty,
+        )
+        .may_be_linear()
+    }
+
     fn is_held(&self, local: SLocalId) -> bool {
         self.drop_scopes
             .iter()
@@ -418,7 +438,8 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
     }
 
     /// Makes the scope at `depth` the owner of `local`'s value, if the value
-    /// may need destroying and no scope holds it yet.
+    /// may need destroying or linear consumption tracking and no scope holds
+    /// it yet.
     pub(super) fn hold_in(&mut self, local: SLocalId, depth: usize) {
         let data = &self.locals[local.index()];
         if matches!(
@@ -426,7 +447,7 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
             SemanticLocalRole::DirectValue {
                 provenance: ValueProvenance::Ordinary
             }
-        ) && self.needs_destroying(data.ty)
+        ) && (self.needs_destroying(data.ty) || self.may_be_linear(data.ty))
             && !self.is_held(local)
         {
             self.drop_scopes[depth].owners.push(local);
