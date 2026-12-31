@@ -244,19 +244,21 @@ pub fn describe_const_computation<'db>(
 ) -> EvalOutcome<'db, ConstDesc<'db>> {
     let mut cx = ForceContext::new(config);
     // Admission applies even when explicit inputs prevent whole-term extraction.
-    let admission = match computation.entry(db) {
-        ConstEntry::Resolved(key) => {
-            admit_term_graph(db, key, &config, &[]).map(|ok| ok.then_some(key))
-        }
-        ConstEntry::Associated(_) | ConstEntry::Inherent(_) => Ok(None),
+    let (admitted_key, path_error) = match computation.entry(db) {
+        ConstEntry::Resolved(key) => match admit_term_graph(db, key, &config, &[]) {
+            TermGraphAdmission::Admitted => (Some(key), None),
+            TermGraphAdmission::Incomplete => (None, None),
+            TermGraphAdmission::PathRejected(error) => (None, Some(error)),
+            // A pending body has no executable meaning yet, even when a generic
+            // operand would otherwise let us retain the call as a neutral term.
+            TermGraphAdmission::BodyUnavailable(error) => {
+                return EvalOutcome::Failed(EvalFailure::Ctfe(error));
+            }
+        },
+        ConstEntry::Associated(_) | ConstEntry::Inherent(_) => (None, None),
     };
-    // A pending body has no executable meaning yet, even when a generic
-    // operand would otherwise let us retain the call as a neutral term.
-    if let Err(error @ CtfeError::PendingDependency { .. }) = admission {
-        return EvalOutcome::Failed(EvalFailure::Ctfe(error));
-    }
-    let extracted = match admission {
-        Ok(Some(key)) if computation.inputs(db).is_empty() => {
+    let extracted = match admitted_key {
+        Some(key) if computation.inputs(db).is_empty() => {
             extract_whole_const_term(db, key, computation.result_ty(db), &config)
         }
         _ => None,
@@ -319,12 +321,15 @@ pub fn describe_const_computation<'db>(
         // Concrete execution takes precedence for closed faults and untaken branches.
         // A generic operand can block it before it reaches a rejected call.
         EvalOutcome::Blocked(info) => {
-            if let Err(error) = admission {
+            if let Some(error) = path_error {
                 let Some(root) = info.frontier.last() else {
                     return EvalOutcome::Failed(EvalFailure::Ctfe(error));
                 };
                 // Only the unexecuted suffix can still reach a rejected call.
-                if let Err(error) = admit_term_graph(db, root.key, &config, &info.frontier) {
+                if let TermGraphAdmission::PathRejected(error)
+                | TermGraphAdmission::BodyUnavailable(error) =
+                    admit_term_graph(db, root.key, &config, &info.frontier)
+                {
                     return EvalOutcome::Failed(EvalFailure::Ctfe(error));
                 }
             }
@@ -448,20 +453,27 @@ fn known_successor<'db>(
     None
 }
 
+enum TermGraphAdmission<'db> {
+    Admitted,
+    Incomplete,
+    PathRejected(CtfeError<'db>),
+    BodyUnavailable(CtfeError<'db>),
+}
+
 /// Check reachable instances independently of the single-use term walk.
-/// A definite rejection survives blocked execution. Incomplete admission
-/// requires retaining the original computation.
+/// An unavailable body prevents execution. A path rejection matters only if
+/// execution reaches it or blocks while it is still reachable.
 fn admit_term_graph<'db>(
     db: &'db dyn HirAnalysisDb,
     root: SemanticInstanceKey<'db>,
     config: &CtfeConfig,
     frontier: &[BlockedFrame<'db>],
-) -> Result<bool, CtfeError<'db>> {
+) -> TermGraphAdmission<'db> {
     let depth_limit = config.recursion_limit;
     let work_limit = config.step_limit.min(TERM_WORK_LIMIT);
     let origin = SemOrigin::Body(root.owner(db));
     if depth_limit == 0 || work_limit == 0 {
-        return Ok(false);
+        return TermGraphAdmission::Incomplete;
     }
     let mut pending = vec![((root, config.profile), origin, 0, frontier)];
     let mut seen = FxHashSet::default();
@@ -469,29 +481,35 @@ fn admit_term_graph<'db>(
         seen.insert((root, config.profile));
     }
     let mut admitted = true;
+    // Retain the first path rejection while checking other reachable instances
+    // for unavailable bodies.
+    let mut path_error = None;
     while let Some(((key, profile), origin, depth, frontier)) = pending.pop() {
         let owner = key.owner(db);
         if let BodyOwner::Func(func, mode) = owner {
-            match profile.admit_func(db, func, mode) {
-                CalleeAdmission::DisallowedExtern => {
-                    return Err(CtfeError::NonConstCall { origin });
-                }
+            let error = match profile.admit_func(db, func, mode) {
+                CalleeAdmission::DisallowedExtern => Some(CtfeError::NonConstCall { origin }),
                 CalleeAdmission::CapabilityDenied { required } => {
-                    return Err(CtfeError::CapabilityDenied { origin, required });
+                    Some(CtfeError::CapabilityDenied { origin, required })
                 }
                 CalleeAdmission::UnsupportedEffects => {
-                    return Err(CtfeError::NotConstEvaluable { origin });
+                    Some(CtfeError::NotConstEvaluable { origin })
                 }
                 CalleeAdmission::SymbolicExtern => continue,
                 CalleeAdmission::Executable if func.is_extern(db) => continue,
-                CalleeAdmission::Executable => {}
+                CalleeAdmission::Executable => None,
+            };
+            if let Some(error) = error {
+                path_error.get_or_insert(error);
+                continue;
             }
         }
         if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
             match profile.admit_instance_effects(db, key) {
                 InstanceEffects::Pure | InstanceEffects::MemoryProviders => {}
                 InstanceEffects::Unsupported => {
-                    return Err(CtfeError::NotConstEvaluable { origin });
+                    path_error.get_or_insert(CtfeError::NotConstEvaluable { origin });
+                    continue;
                 }
                 InstanceEffects::Blocked(_) => admitted = false,
             }
@@ -503,7 +521,12 @@ fn admit_term_graph<'db>(
                 crate::analysis::semantic::instance::SemanticBodyAdmissionError::PendingDependency(
                     message,
                 ),
-            ) => return Err(CtfeError::PendingDependency { origin, message }),
+            ) => {
+                return TermGraphAdmission::BodyUnavailable(CtfeError::PendingDependency {
+                    origin,
+                    message,
+                });
+            }
             Err(_) => {
                 admitted = false;
                 continue;
@@ -526,10 +549,11 @@ fn admit_term_graph<'db>(
             }
         };
         if let Some(diagnostic) = diagnostic {
-            return Err(CtfeError::BodyCheckFailed {
+            path_error.get_or_insert(CtfeError::BodyCheckFailed {
                 origin: SemOrigin::Body(owner),
                 diagnostic,
             });
+            continue;
         }
         let (start, skip, mut nested) = match frontier.split_last() {
             Some((frame, rest)) => (frame.block, frame.statement, rest),
@@ -543,7 +567,8 @@ fn admit_term_graph<'db>(
                 continue;
             }
             let Some(block) = body.blocks.get(index) else {
-                return Ok(false);
+                admitted = false;
+                continue;
             };
             // Expression IDs are local to a body. Report nested rejections
             // at the call in the root computation.
@@ -565,9 +590,10 @@ fn admit_term_graph<'db>(
                         SExpr::CodeRegionRef { .. }
                         | SExpr::CodeRegionLen { .. }
                         | SExpr::CodeRegionOffset { .. } => {
-                            return Err(CtfeError::NonConstCall {
+                            path_error.get_or_insert(CtfeError::NonConstCall {
                                 origin: root_origin(stmt.origin),
                             });
+                            continue;
                         }
                         _ => continue,
                     };
@@ -605,7 +631,11 @@ fn admit_term_graph<'db>(
             );
         }
     }
-    Ok(admitted)
+    match path_error {
+        Some(error) => TermGraphAdmission::PathRejected(error),
+        None if admitted => TermGraphAdmission::Admitted,
+        None => TermGraphAdmission::Incomplete,
+    }
 }
 
 // Extraction is an optional description optimization. A bounded attempt falls
