@@ -208,7 +208,7 @@ fn receives_target_root<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> boo
     func.is_test(db)
         || func.is_main_entry(db)
         || func.is_exported(db)
-        || func.manual_contract_root_attr(db).is_some()
+        || func.is_manual_contract_root(db)
 }
 
 fn restricted_effect_binding<'db>(
@@ -2400,8 +2400,7 @@ impl<'db> TyChecker<'db> {
         // An entry has no caller: the target's root effect supplies its
         // effects.
         let root_ty = if receives_target_root(self.db, func)
-            && (!effects.data(self.db).is_empty()
-                || func.manual_contract_root_attr(self.db).is_some())
+            && (!effects.data(self.db).is_empty() || func.is_manual_contract_root(self.db))
         {
             match super::provider::required_root(self.db, EffectParamSite::Func(func, None)) {
                 Ok(root) => Some(root),
@@ -3572,8 +3571,6 @@ impl<'db> TyChecker<'db> {
     ) {
         let db = self.db;
         let body = self.env.body();
-        let scope = self.env.scope();
-        let assumptions = self.env.assumptions();
         let call_span = expr.span(body);
 
         let receiver_prop = self
@@ -3635,9 +3632,6 @@ impl<'db> TyChecker<'db> {
 
         if let Some(kind) = self.code_region_method_kind(recv_ty, method_name)
             && call_args.len() == 1
-            && self.env.typed_expr(call_args[0].expr).is_some_and(|prop| {
-                ty_may_be_code_region_token(db, normalize_ty(db, prop.ty, scope, assumptions))
-            })
         {
             self.env
                 .register_code_region_intrinsic(expr, callable, call_args[0].expr, kind);
@@ -6577,6 +6571,18 @@ impl<'db> TypedBody<'db> {
             {
                 missing_plan()
             }
+            Expr::Call(..) | Expr::MethodCall(..)
+                if matches!(
+                    self.semantic_expr_lowering(expr),
+                    Some(SemanticExprLowering::CodeRegionIntrinsic { region_arg, .. })
+                        if {
+                            let arg_ty = self.expr_ty(db, *region_arg);
+                            arg_ty.has_invalid(db) || arg_ty.has_var(db)
+                        }
+                ) =>
+            {
+                Some(SmirLoweringIssue::InvalidExpr(expr))
+            }
             // An operator calls an operator method or performs a built-in
             // operation.
             Expr::Bin(_, _, BinOp::Arith(_) | BinOp::Comp(_))
@@ -8645,16 +8651,7 @@ pub(super) fn trait_const_goal_has_foreign_params<'db>(
     false
 }
 
-pub(super) fn ty_may_be_code_region_token<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
-    let ty = strip_code_region_token_wrapper(db, ty);
-    manual_contract_root_ref_from_ty(db, ty).is_some()
-        || matches!(
-            ty.base_ty(db).data(db),
-            TyData::TyParam(_) | TyData::TyVar(_)
-        )
-}
-
-fn strip_code_region_token_wrapper<'db>(
+pub(crate) fn strip_code_region_token_wrapper<'db>(
     db: &'db dyn HirAnalysisDb,
     mut ty: TyId<'db>,
 ) -> TyId<'db> {

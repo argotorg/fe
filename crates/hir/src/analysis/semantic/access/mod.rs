@@ -458,7 +458,7 @@ fn collect_semantic_access_with_blocked<'db>(
                     func.is_main_entry(db)
                         || func.is_test(db)
                         || func.is_exported(db)
-                        || func.manual_contract_root_attr(db).is_some()
+                        || func.is_manual_contract_root(db)
                 }
                 BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => true,
                 BodyOwner::Func(..)
@@ -951,7 +951,7 @@ fn collect_runtime_const_eval_failures<'db>(
                 let entry = func.is_main_entry(db)
                     || func.is_test(db)
                     || func.is_exported(db)
-                    || func.manual_contract_root_attr(db).is_some();
+                    || func.is_manual_contract_root(db);
                 if entry || !func.is_const(db) {
                     roots.extend(BodyOwner::func_bodies(db, *func).map(|owner| (owner, entry)));
                 }

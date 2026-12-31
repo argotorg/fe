@@ -702,10 +702,77 @@ impl<'db> ScopeId<'db> {
 
 // Function items ------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManualContractRootAttrErrorInfo<'db> {
+    pub(crate) kind: ManualContractRootAttrError,
+    pub(crate) attr_name: &'db str,
+    pub(crate) source_idx: Option<usize>,
+    pub(crate) reported_by_lower: bool,
+}
+
 impl<'db> Func<'db> {
     /// Semantic predicate list (assumptions) for this function.
     pub(crate) fn assumptions(self, db: &'db dyn HirAnalysisDb) -> PredicateListId<'db> {
         constraints_for(db, self.into())
+    }
+
+    fn manual_contract_root_attr_status(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<Option<ManualContractRootAttr<'db>>, ManualContractRootAttrErrorInfo<'db>> {
+        match self.attributes(db).parse_manual_contract_root_attr(db) {
+            Ok(Some((attr, site))) => {
+                if self.is_method(db)
+                    || self.is_associated_func(db)
+                    || self.is_extern(db)
+                    || self.params(db).next().is_some()
+                    || self.generic_params(db).has_declared_params(db)
+                    || self.return_ty(db) != TyId::unit(db)
+                {
+                    return Err(ManualContractRootAttrErrorInfo {
+                        kind: ManualContractRootAttrError::WrongTarget,
+                        attr_name: site.attr_name,
+                        source_idx: site.source_idx,
+                        reported_by_lower: false,
+                    });
+                }
+                Ok(Some(attr))
+            }
+            Ok(None) => Ok(None),
+            Err((kind, site)) => Err(ManualContractRootAttrErrorInfo {
+                kind,
+                attr_name: site.attr_name,
+                source_idx: site.source_idx,
+                reported_by_lower: site.is_unsafe
+                    && kind == ManualContractRootAttrError::InvalidForm,
+            }),
+        }
+    }
+
+    pub fn is_manual_contract_root(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(
+            self.manual_contract_root_attr_status(db),
+            Ok(Some(
+                ManualContractRootAttr::Init { .. } | ManualContractRootAttr::Runtime { .. }
+            ))
+        )
+    }
+
+    pub(crate) fn manual_contract_root_attr_error(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<ManualContractRootAttrErrorInfo<'db>> {
+        self.manual_contract_root_attr_status(db).err()
+    }
+
+    pub fn manual_contract_root_attr(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<ManualContractRootAttr<'db>> {
+        match self.manual_contract_root_attr_status(db) {
+            Ok(attr) => attr,
+            Err(info) => Some(ManualContractRootAttr::Error(info.kind)),
+        }
     }
 
     /// Returns true if this function declares an explicit return type.

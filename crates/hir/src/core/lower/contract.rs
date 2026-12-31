@@ -118,7 +118,7 @@ impl<'db> Contract<'db> {
                     ctxt,
                     r.attr_list(),
                     super::attr::AttrTarget::new("recv block", None),
-                    &["payable"],
+                    super::item::UNSUPPORTED_MEMBER_ATTR_NAMES,
                     "no attributes",
                 );
                 let msg_path = r.path().map(|p| crate::hir_def::PathId::lower_ast(ctxt, p));

@@ -9,7 +9,7 @@ use parser::{
 use super::FileLowerCtxt;
 use crate::{
     HirDb,
-    core::hir_def::{IdentId, LitKind, PathId, StringId, attr::*},
+    core::hir_def::{IdentId, LitKind, Partial, PathId, StringId, attr::*},
 };
 
 static CFG_EXPECTED: LazyLock<String> = LazyLock::new(|| {
@@ -231,12 +231,25 @@ pub(super) struct AstAttrSpec {
     pub is_unsafe: bool,
 }
 
+fn attr_arg_hole_value(
+    ctxt: &FileLowerCtxt<'_>,
+    value: &Option<ast::AttrArgValueKind>,
+) -> Option<common::generation::FrozenHoleValue> {
+    let Some(ast::AttrArgValueKind::Expr(expr)) = value else {
+        return None;
+    };
+    let ast::ExprKind::QuoteHole(hole) = expr.kind() else {
+        return None;
+    };
+    ctxt.lookup_quote_hole(hole.syntax().text_range())
+}
+
 impl AstAttrSpec {
     pub(super) fn is_bare(&self) -> bool {
         self.value.is_none() && !self.has_args
     }
 
-    fn lower_ast(ast: ast::NormalAttr) -> Self {
+    fn lower_ast(ctxt: Option<&FileLowerCtxt<'_>>, ast: ast::NormalAttr) -> Self {
         let args = ast.args();
         Self {
             range: ast.syntax().text_range(),
@@ -246,9 +259,23 @@ impl AstAttrSpec {
             args: args
                 .map(|args| {
                     args.into_iter()
-                        .map(|arg| AstAttrArgSpec {
-                            key: arg.key().map(|key| key.text().to_string()),
-                            value: arg.value(),
+                        .map(|arg| {
+                            let key = arg.key();
+                            let value = arg.value();
+                            if key.is_none()
+                                && let Some(ctxt) = ctxt
+                                && let Some(common::generation::FrozenHoleValue::Ident(ident)) =
+                                    attr_arg_hole_value(ctxt, &value)
+                            {
+                                return AstAttrArgSpec {
+                                    key: Some(ident.spelling),
+                                    value: None,
+                                };
+                            }
+                            AstAttrArgSpec {
+                                key: key.map(|key| key.text().to_string()),
+                                value,
+                            }
                         })
                         .collect()
                 })
@@ -261,13 +288,17 @@ pub(super) fn has_named_attr(attrs: Option<ast::AttrList>, name: &str) -> bool {
     attrs.is_some_and(|attrs| attrs.normal_attrs_named(name).next().is_some())
 }
 
-pub(super) fn named_attr_specs(attrs: Option<ast::AttrList>, name: &str) -> Vec<AstAttrSpec> {
+pub(super) fn named_attr_specs(
+    ctxt: Option<&FileLowerCtxt<'_>>,
+    attrs: Option<ast::AttrList>,
+    name: &str,
+) -> Vec<AstAttrSpec> {
     attrs
         .into_iter()
         .flatten()
         .filter_map(|attr| match attr.kind() {
             ast::AttrKind::Normal(normal_attr) if normal_attr.is_named(name) => {
-                Some(AstAttrSpec::lower_ast(normal_attr))
+                Some(AstAttrSpec::lower_ast(ctxt, normal_attr))
             }
             ast::AttrKind::Normal(_) | ast::AttrKind::DocComment(_) => None,
         })
@@ -281,7 +312,7 @@ pub(super) fn validate_attr_rules<'db>(
     rules: &[AttrRule],
 ) {
     for rule in rules {
-        let specs = named_attr_specs(attrs.clone(), rule.name);
+        let specs = named_attr_specs(Some(ctxt), attrs.clone(), rule.name);
         if specs.is_empty() {
             continue;
         }
@@ -337,7 +368,7 @@ pub(super) fn cfg_holds<'db>(
     target: AttrTarget,
 ) -> bool {
     let db = ctxt.db();
-    named_attr_specs(attrs, "cfg")
+    named_attr_specs(Some(ctxt), attrs, "cfg")
         .into_iter()
         .fold(true, |holds, spec| {
             let held = cfg_spec_holds(db, &spec);
@@ -512,7 +543,8 @@ impl<'db> NormalAttr<'db> {
         ast: ast::NormalAttr,
         source_idx: usize,
     ) -> Self {
-        if ast.is_unsafe() && !ast.is_named("export") {
+        let is_unsafe = ast.is_unsafe();
+        if is_unsafe && !ast.is_named("export") {
             report_attr_misuse(
                 ctxt,
                 ast.syntax().text_range(),
@@ -545,6 +577,7 @@ impl<'db> NormalAttr<'db> {
             has_value,
             has_args,
             args,
+            is_unsafe,
         }
     }
 }
@@ -563,10 +596,24 @@ impl<'db> DocCommentAttr<'db> {
 
 impl<'db> AttrArg<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::AttrArg) -> Self {
-        let key = PathId::lower_ast_partial(ctxt, ast.key());
-        let value = ast.value();
-        let has_value = value.is_some();
-        let value = AttrArgValue::lower_ast_opt(ctxt, value);
+        let ast_key = ast.key();
+        let ast_value = ast.value();
+        if ast_key.is_none()
+            && let Some(common::generation::FrozenHoleValue::Ident(ident)) =
+                attr_arg_hole_value(ctxt, &ast_value)
+        {
+            return Self {
+                key: Partial::Present(PathId::from_ident(
+                    ctxt.db(),
+                    IdentId::new(ctxt.db(), ident.spelling),
+                )),
+                value: None,
+                has_value: false,
+            };
+        }
+        let key = PathId::lower_ast_partial(ctxt, ast_key);
+        let has_value = ast_value.is_some();
+        let value = AttrArgValue::lower_ast_opt(ctxt, ast_value);
         Self {
             key,
             value,
@@ -587,6 +634,31 @@ impl<'db> AttrArgValue<'db> {
             Some(ast::AttrArgValueKind::Lit(lit)) => LitKind::lower_ast(ctxt, lit).map(Self::Lit),
             Some(ast::AttrArgValueKind::Expr(expr)) => {
                 let known = match expr.kind() {
+                    ast::ExprKind::QuoteHole(hole) => {
+                        use common::generation::{FrozenHoleValue, FrozenScalar};
+                        match ctxt.lookup_quote_hole(hole.syntax().text_range()) {
+                            Some(FrozenHoleValue::Ident(ident)) => {
+                                Some(Self::Ident(IdentId::new(ctxt.db(), ident.spelling)))
+                            }
+                            Some(FrozenHoleValue::Scalar(FrozenScalar::Bool(b))) => {
+                                Some(Self::Lit(LitKind::Bool(b)))
+                            }
+                            Some(FrozenHoleValue::Scalar(FrozenScalar::Text(text))) => {
+                                Some(Self::Lit(LitKind::String(StringId::new(ctxt.db(), text))))
+                            }
+                            Some(FrozenHoleValue::Scalar(FrozenScalar::Int {
+                                negative: false,
+                                bytes,
+                                ..
+                            })) => Some(Self::Lit(LitKind::Int(
+                                crate::core::hir_def::IntegerId::new(
+                                    ctxt.db(),
+                                    num_bigint::BigUint::from_bytes_be(&bytes),
+                                ),
+                            ))),
+                            _ => None,
+                        }
+                    }
                     ast::ExprKind::Lit(lit) => lit
                         .lit()
                         .and_then(|lit| LitKind::lower_ast(ctxt, lit))

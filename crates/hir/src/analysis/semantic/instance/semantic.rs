@@ -16,7 +16,10 @@ use crate::{
                 SemanticDiagnosticLabel, SemanticDiagnosticSpan, checker_name,
             },
             effect_param_site, effect_param_site_with_db,
-            lower::{BindingRoleMode, lower_to_smir, lower_to_smir_with_call_sites},
+            lower::{
+                BindingRoleMode, assumptions_for_lowering_mode, lower_to_smir,
+                lower_to_smir_with_call_sites, resolve_code_region_target,
+            },
             owner_effect_bindings, runtime_size_bytes, verify_semantic_body,
         },
         ty::{
@@ -52,16 +55,17 @@ use crate::{
                 BodyOwner, Callable, ConstIntrinsicKind, EffectArg, EffectArgTarget,
                 EffectParamSite, EffectProviderProvenance, EffectProviderSpecialization,
                 ForLoopStep, LocalBinding, ParamSite, ResolvedEffectArg, SemanticExprLowering,
-                SmirLoweringIssue, TypedBody,
+                SmirLoweringIssue, TypedBody, strip_code_region_token_wrapper,
             },
-            ty_def::{BorrowKind, InvalidCause, TyData, TyId},
+            ty_def::{BorrowKind, InvalidCause, TyBase, TyData, TyId},
             ty_is_snapshot,
             ty_lower::{ParamSchemaId, SubstError},
             visitor::{TyVisitable, TyVisitor, collect_flags},
         },
     },
     hir_def::{
-        CallableDef, Contract, ExprId, FuncParamMode, IdentId, StmtId, scope_graph::ScopeId,
+        CallableDef, Contract, ExprId, FuncParamMode, IdentId, ManualContractRootAttr,
+        ManualContractRootAttrError, StmtId, scope_graph::ScopeId,
     },
     semantic::{
         EffectEnvView, EffectRequirement, EffectRequirementKey, ProviderBinding, ProviderSource,
@@ -1791,10 +1795,35 @@ impl<'db> SemanticInstance<'db> {
     }
 }
 
+fn invalid_code_region_target_message<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arg_ty: TyId<'db>,
+) -> String {
+    let inner = strip_code_region_token_wrapper(db, arg_ty);
+    if let TyData::TyBase(TyBase::Func(CallableDef::Func(func))) = inner.base_ty(db).data(db)
+        && let Some(ManualContractRootAttr::Error(err)) = func.manual_contract_root_attr(db)
+    {
+        let reason = match err {
+            ManualContractRootAttrError::InvalidForm => "invalid",
+            ManualContractRootAttrError::Duplicate => "duplicate",
+            ManualContractRootAttrError::WrongTarget => "wrong-target",
+        };
+        return format!(
+            "`{}` has a {reason} `#[contract_init]`/`#[contract_runtime]` attribute",
+            arg_ty.pretty_print(db)
+        );
+    }
+    format!(
+        "`{}` is not a valid `#[contract_init(...)]` or `#[contract_runtime(...)]` function",
+        arg_ty.pretty_print(db)
+    )
+}
+
 impl<'db> SemanticInstance<'db> {
     fn ensure_body_admitted(
         self,
         db: &'db dyn HirAnalysisDb,
+        mode: BindingRoleMode,
     ) -> Result<(), SemanticBodyAdmissionError<'db>> {
         let typed_body = self.key(db).typed_body(db);
         if let Some(message) = typed_body.pending_dependency() {
@@ -1814,64 +1843,87 @@ impl<'db> SemanticInstance<'db> {
 
         if let Some(body) = typed_body.body() {
             for (expr, _) in body.exprs(db).iter() {
-                let Some(SemanticExprLowering::ConstIntrinsic { callable, kind }) =
-                    typed_body.semantic_expr_lowering(expr)
-                else {
-                    continue;
-                };
-                let Some(arg) = callable.generic_args().first().copied() else {
-                    continue;
-                };
-                let arg = normalize_ty(db, arg, body.scope(), self.assumptions(db));
                 let origin = SemOrigin::Expr(expr);
-                match kind {
-                    ConstIntrinsicKind::SizeOf => {
-                        if let Err(error) = runtime_size_bytes(db, arg) {
-                            if let RuntimeSizeError::InvalidType(InvalidCause::PendingDependency(
-                                reason,
-                                _,
-                            )) = &error
-                            {
-                                return Err(SemanticBodyAdmissionError::PendingDependency(
-                                    reason.message().to_owned(),
-                                ));
+                match typed_body.semantic_expr_lowering(expr) {
+                    Some(SemanticExprLowering::ConstIntrinsic { callable, kind }) => {
+                        let Some(arg) = callable.generic_args().first().copied() else {
+                            continue;
+                        };
+                        let arg = normalize_ty(db, arg, body.scope(), self.assumptions(db));
+                        match kind {
+                            ConstIntrinsicKind::SizeOf => {
+                                if let Err(error) = runtime_size_bytes(db, arg) {
+                                    if let RuntimeSizeError::InvalidType(
+                                        InvalidCause::PendingDependency(reason, _),
+                                    ) = &error
+                                    {
+                                        return Err(SemanticBodyAdmissionError::PendingDependency(
+                                            reason.message().to_owned(),
+                                        ));
+                                    }
+                                    return Err(SemanticBodyAdmissionError::InvalidConcreteType(
+                                        invalid_size_diagnostic(
+                                            db,
+                                            self,
+                                            SemanticDiagnosticSpan::Origin {
+                                                owner: self.key(db).owner(db),
+                                                origin,
+                                            },
+                                            arg,
+                                            error,
+                                        ),
+                                    ));
+                                }
                             }
-                            return Err(SemanticBodyAdmissionError::InvalidConcreteType(
-                                invalid_size_diagnostic(
-                                    db,
-                                    self,
-                                    SemanticDiagnosticSpan::Origin {
-                                        owner: self.key(db).owner(db),
-                                        origin,
-                                    },
-                                    arg,
-                                    error,
-                                ),
-                            ));
+                            ConstIntrinsicKind::StorageSlots => {
+                                if let Err(error) = storage_slot_span(db, arg) {
+                                    return Err(SemanticBodyAdmissionError::InvalidConcreteType(
+                                        SemanticDiagnosticId::new(
+                                            db,
+                                            SemanticDiagnostic::new(
+                                                self,
+                                                SemanticDiagnosticKind::InvalidConcreteType,
+                                                format!(
+                                                    "`{}` cannot be laid out in storage: {}",
+                                                    arg.pretty_print(db),
+                                                    error.summary()
+                                                ),
+                                                SemanticDiagnosticSpan::Origin {
+                                                    owner: self.key(db).owner(db),
+                                                    origin,
+                                                },
+                                            ),
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                     }
-                    ConstIntrinsicKind::StorageSlots => {
-                        if let Err(error) = storage_slot_span(db, arg) {
+                    Some(SemanticExprLowering::CodeRegionIntrinsic { region_arg, .. }) => {
+                        if let Err(arg_ty) = resolve_code_region_target(
+                            db,
+                            body,
+                            typed_body,
+                            assumptions_for_lowering_mode(db, self, mode),
+                            *region_arg,
+                        ) {
                             return Err(SemanticBodyAdmissionError::InvalidConcreteType(
                                 SemanticDiagnosticId::new(
                                     db,
                                     SemanticDiagnostic::new(
                                         self,
                                         SemanticDiagnosticKind::InvalidConcreteType,
-                                        format!(
-                                            "`{}` cannot be laid out in storage: {}",
-                                            arg.pretty_print(db),
-                                            error.summary()
-                                        ),
+                                        invalid_code_region_target_message(db, arg_ty),
                                         SemanticDiagnosticSpan::Origin {
                                             owner: self.key(db).owner(db),
-                                            origin,
+                                            origin: SemOrigin::Expr(*region_arg),
                                         },
                                     ),
                                 ),
                             ));
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -1914,7 +1966,7 @@ impl<'db> SemanticInstance<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<&'db SemanticBody<'db>, SemanticBodyAdmissionError<'db>> {
-        self.ensure_body_admitted(db)?;
+        self.ensure_body_admitted(db, BindingRoleMode::Final)?;
         if let Some(diag) = self.call_site_finalization_diagnostic(db) {
             return Err(SemanticBodyAdmissionError::CallSiteFinalization(diag));
         }
@@ -1925,7 +1977,7 @@ impl<'db> SemanticInstance<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<&'db SemanticBody<'db>, SemanticBodyAdmissionError<'db>> {
-        self.ensure_body_admitted(db)?;
+        self.ensure_body_admitted(db, BindingRoleMode::Provisional)?;
         if let Some(diagnostic) = provisional_call_site_diagnostic(db, self) {
             return Err(SemanticBodyAdmissionError::CallSiteFinalization(diagnostic));
         }

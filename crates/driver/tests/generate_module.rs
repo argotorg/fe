@@ -7127,3 +7127,420 @@ impl Check for Target with (BadUseDerive)
         "impl Check for Target with (BadUseDerive)",
     );
 }
+
+#[test]
+fn generated_attr_ident_splices_for_contract_roots_inline_and_slot() {
+    use hir::hir_def::{ManualContractRootAttr, StringId};
+
+    let source = r#"use core::contracts::ContractHost
+use core::meta::{Code, Expr, Generate, Item, ident_of}
+use core::reflect::Reflect
+use std::evm::Evm
+
+const OUTER_SLOT: u256 = 7
+
+struct Entries {}
+impl Generate for Entries {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let object = ident_of("Example")
+        let inline_mode = ident_of("always")
+        quote {
+            #[inline(${inline_mode})]
+            fn helper() {}
+
+            #[contract_init(${object})]
+            fn install() uses (evm: mut Evm) {
+                helper()
+                evm.create_contract(dispatch)
+            }
+
+            #[contract_runtime(${object})]
+            fn dispatch() uses (evm: mut Evm) {
+                evm.return_unit()
+            }
+        }
+    }
+}
+
+struct PairA {}
+impl Generate for PairA {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let object = ident_of("First")
+        quote {
+            #[contract_init(${object})]
+            fn install() uses (evm: mut Evm) { evm.create_contract(dispatch) }
+            #[contract_runtime(${object})]
+            fn dispatch() uses (evm: mut Evm) { evm.return_unit() }
+        }
+    }
+}
+
+struct PairB {}
+impl Generate for PairB {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let object = ident_of("Second")
+        quote {
+            #[contract_init(${object})]
+            fn install() uses (evm: mut Evm) { evm.create_contract(dispatch) }
+            #[contract_runtime(${object})]
+            fn dispatch() uses (evm: mut Evm) { evm.return_unit() }
+        }
+    }
+}
+
+struct SlotGen {}
+impl Generate for SlotGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let slot_num: u256 = 3
+        let slot_ident = ident_of("LOCAL_SLOT")
+        let slot_expr: Code<Expr> = quote { OUTER_SLOT + 1 }
+        quote {
+            const LOCAL_SLOT: u256 = 5
+            pub contract Store {
+                #[slot(${slot_num})]
+                mut a: u256,
+                #[slot(${slot_ident})]
+                mut b: u256,
+                #[slot(${slot_expr})]
+                mut c: u256,
+            }
+        }
+    }
+}
+
+pub mod published with (Entries)
+pub mod first with (PairA)
+pub mod second with (PairB)
+pub mod slotted with (SlotGen)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_attr_ident_splices.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let top_mod = db.top_mod(file);
+    let mut diags = db.run_on_top_mod(top_mod).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for generated ident/slot attribute splices, got:\n{formatted}"
+    );
+
+    let init_names: Vec<_> = top_mod
+        .all_funcs(&db)
+        .iter()
+        .filter_map(|func| match func.manual_contract_root_attr(&db) {
+            Some(ManualContractRootAttr::Init { contract_name }) => {
+                Some(contract_name.data(&db).to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(init_names.contains(&"Example".to_string()));
+    assert!(init_names.contains(&"First".to_string()));
+    assert!(init_names.contains(&"Second".to_string()));
+    assert_eq!(
+        top_mod
+            .all_funcs(&db)
+            .iter()
+            .filter(|func| {
+                func.manual_contract_root_attr(&db)
+                    == Some(ManualContractRootAttr::Runtime {
+                        contract_name: StringId::new(&db, "Example".to_string()),
+                    })
+            })
+            .count(),
+        1
+    );
+
+    let bad_inline_source = r#"use core::meta::{Code, Generate, Item, ident_of}
+use core::reflect::Reflect
+struct BadInline {}
+impl Generate for BadInline {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let mode = ident_of("bogus")
+        quote {
+            #[inline(${mode})]
+            fn helper() {}
+        }
+    }
+}
+pub mod bad_inline with (BadInline)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_bad_inline_attr.fe").unwrap(),
+        Some(bad_inline_source.to_string()),
+    );
+    let diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message.contains("invalid `#[inline]`")),
+        "expected invalid #[inline] diagnostic, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn generated_attr_non_ident_splice_for_contract_root_reports_diagnostic_without_panic() {
+    use common::diagnostics::SpanKind;
+
+    let source = r#"use core::contracts::ContractHost
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+use std::evm::Evm
+
+struct BadEntries {}
+impl Generate for BadEntries {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            #[contract_init(${123 as u256})]
+            fn install() uses (evm: mut Evm) {
+                evm.create_contract(dispatch)
+            }
+
+            #[contract_runtime(${123 as u256})]
+            fn dispatch() uses (evm: mut Evm) {
+                evm.return_unit()
+            }
+        }
+    }
+}
+
+pub mod api with (BadEntries)
+"#;
+    let request = "pub mod api with (BadEntries)";
+    let req_start = source.find(request).expect("request site");
+    let req_range = req_start..req_start + request.len();
+
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_non_ident_contract_attr.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let mut diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    let attr_diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.message.contains("contract_init") || d.message.contains("contract_runtime"))
+        .collect();
+    assert_eq!(
+        attr_diags.len(),
+        2,
+        "expected two invalid manual contract root diagnostics, got:\n{formatted}"
+    );
+    for diag in attr_diags {
+        let span = diag.primary_span().expect("primary span");
+        assert_eq!(span.file, file, "{formatted}");
+        assert_eq!(span.kind, SpanKind::Expanded, "{formatted}");
+        assert_eq!(
+            std::ops::Range::<usize>::from(span.range),
+            req_range,
+            "diagnostic should point at expansion request:\n{formatted}"
+        );
+    }
+}
+
+#[test]
+fn generated_attr_invalid_manual_contract_root_targets_report_diagnostics() {
+    use common::diagnostics::SpanKind;
+
+    let source = r#"use core::contracts::ContractHost
+use core::meta::{Code, Generate, Item, ident_of}
+use core::reflect::Reflect
+
+struct BadTargets {}
+impl Generate for BadTargets {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let object = ident_of("Example")
+        quote {
+            #[contract_init(${object})]
+            struct Accidental {}
+
+            #[unsafe(contract_runtime(${object}))]
+            fn wrapped() {}
+
+            #[contract_runtime(${object})]
+            fn non_unit() -> u256 {
+                42
+            }
+        }
+    }
+}
+
+pub mod api with (BadTargets)
+"#;
+    let request = "pub mod api with (BadTargets)";
+    let req_start = source.find(request).expect("request site");
+    let req_range = req_start..req_start + request.len();
+
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_invalid_contract_root_targets.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let top_mod = db.top_mod(file);
+    for &func in top_mod.all_funcs(&db) {
+        assert!(!func.is_manual_contract_root(&db));
+    }
+
+    let mut diags = db.run_on_top_mod(top_mod).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    let attr_diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.message.contains("contract_init") || d.message.contains("contract_runtime"))
+        .collect();
+    assert_eq!(
+        attr_diags.len(),
+        3,
+        "expected struct, unsafe wrapper, and non-unit diagnostics, got:\n{formatted}"
+    );
+    let struct_diag = attr_diags
+        .iter()
+        .find(|d| d.error_code.to_string().ends_with("-0001") && d.message.contains("Accidental"))
+        .unwrap_or_else(|| panic!("missing struct diagnostic:\n{formatted}"));
+    let unsafe_diag = attr_diags
+        .iter()
+        .find(|d| {
+            d.error_code.to_string().ends_with("-0002") && d.message.contains("contract_runtime")
+        })
+        .unwrap_or_else(|| panic!("missing unsafe wrapper diagnostic:\n{formatted}"));
+    let non_unit_diag = attr_diags
+        .iter()
+        .find(|d| d.error_code.to_string().ends_with("-0001") && d.message.contains("non_unit"))
+        .unwrap_or_else(|| panic!("missing non-unit return diagnostic:\n{formatted}"));
+
+    let struct_attr = "#[contract_init(${object})]";
+    let struct_start = source.find(struct_attr).expect("struct attr site");
+    let struct_span = struct_diag.primary_span().expect("struct primary span");
+    assert_eq!(struct_span.file, file, "{formatted}");
+    assert_eq!(struct_span.kind, SpanKind::Original, "{formatted}");
+    assert_eq!(
+        std::ops::Range::<usize>::from(struct_span.range),
+        struct_start..struct_start + struct_attr.len(),
+        "{formatted}"
+    );
+
+    let unsafe_attr = "#[unsafe(contract_runtime(${object}))]";
+    let unsafe_start = source.find(unsafe_attr).expect("unsafe attr site");
+    let unsafe_span = unsafe_diag.primary_span().expect("unsafe primary span");
+    assert_eq!(unsafe_span.file, file, "{formatted}");
+    assert_eq!(unsafe_span.kind, SpanKind::Original, "{formatted}");
+    assert_eq!(
+        std::ops::Range::<usize>::from(unsafe_span.range),
+        unsafe_start..unsafe_start + unsafe_attr.len(),
+        "{formatted}"
+    );
+
+    let non_unit_span = non_unit_diag.primary_span().expect("non-unit primary span");
+    assert_eq!(non_unit_span.file, file, "{formatted}");
+    assert_eq!(non_unit_span.kind, SpanKind::Expanded, "{formatted}");
+    assert_eq!(
+        std::ops::Range::<usize>::from(non_unit_span.range),
+        req_range,
+        "diagnostic should point at expansion request:\n{formatted}"
+    );
+}
+
+#[test]
+fn generated_attr_invalid_event_and_error_field_root_attrs_report_diagnostics() {
+    use common::diagnostics::SpanKind;
+
+    let source = r#"use core::meta::{Code, Generate, Item, ident_of}
+use core::reflect::Reflect
+
+struct BadEventErrorFields {}
+impl Generate for BadEventErrorFields {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let object = ident_of("Example")
+        quote {
+            #[event]
+            struct Transfer {
+                #[contract_init(${object})]
+                amount: u256,
+                #[contract_runtime(${object})]
+                sender: u256,
+            }
+
+            #[error]
+            struct Failed {
+                #[contract_init(${object})]
+                code: u256,
+                #[contract_runtime(${object})]
+                reason: u256,
+            }
+        }
+    }
+}
+
+pub mod api with (BadEventErrorFields)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///generated_invalid_event_error_field_root_attrs.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let top_mod = db.top_mod(file);
+    let mut diags = db.run_on_top_mod(top_mod).finalize(&db);
+    diags.extend(file_gen_diags(&db, file));
+    let formatted = db.format_complete_diagnostics(&diags);
+    let attr_diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.message.contains("contract_init") || d.message.contains("contract_runtime"))
+        .collect();
+    assert_eq!(
+        attr_diags.len(),
+        4,
+        "expected 4 event/error field root diagnostics, got:\n{formatted}"
+    );
+
+    let init_attr = "#[contract_init(${object})]";
+    let runtime_attr = "#[contract_runtime(${object})]";
+    let init_positions: Vec<_> = source.match_indices(init_attr).map(|(i, _)| i).collect();
+    let runtime_positions: Vec<_> = source.match_indices(runtime_attr).map(|(i, _)| i).collect();
+    assert_eq!(init_positions.len(), 2);
+    assert_eq!(runtime_positions.len(), 2);
+
+    for (label, expected_range) in [
+        (
+            "event field `amount`",
+            init_positions[0]..init_positions[0] + init_attr.len(),
+        ),
+        (
+            "event field `sender`",
+            runtime_positions[0]..runtime_positions[0] + runtime_attr.len(),
+        ),
+        (
+            "error field `code`",
+            init_positions[1]..init_positions[1] + init_attr.len(),
+        ),
+        (
+            "error field `reason`",
+            runtime_positions[1]..runtime_positions[1] + runtime_attr.len(),
+        ),
+    ] {
+        let diag = attr_diags
+            .iter()
+            .find(|d| d.error_code.to_string().ends_with("-0001") && d.message.contains(label))
+            .unwrap_or_else(|| panic!("missing -0001 diagnostic for {label}:\n{formatted}"));
+        let span = diag.primary_span().expect("primary span");
+        assert_eq!(span.file, file, "{formatted}");
+        assert_eq!(span.kind, SpanKind::Original, "{formatted}");
+        assert_eq!(
+            std::ops::Range::<usize>::from(span.range),
+            expected_range,
+            "unexpected span for {label}:\n{formatted}"
+        );
+    }
+}

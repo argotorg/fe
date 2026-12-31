@@ -28,6 +28,7 @@ use crate::{
             },
             normalize::normalize_ty,
             shape::{Shape, SumKind, sum_kind},
+            trait_resolution::PredicateListId,
             ty_check::{
                 BindingAccess, BodyOwner, BuiltinOp, CallParam, Callable, CodeRegionIntrinsicKind,
                 ConstIntrinsicKind, ConstRef, ForLoopStep, LocalBinding, PathReadSemantics,
@@ -54,6 +55,82 @@ use super::{
     local_facts::{initial_snapshot_source, ordinary_direct_value_role},
     pattern::PatternSource,
 };
+
+fn is_yield_leaf<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>, expr: ExprId) -> bool {
+    !matches!(
+        expr.data(db, body),
+        Partial::Present(Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::With(..))
+    )
+}
+
+fn expr_never_returns<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    typed_body: &TypedBody<'db>,
+    assumptions: PredicateListId<'db>,
+    expr: ExprId,
+) -> bool {
+    typed_body.callable_expr(expr).is_some_and(|callable| {
+        normalize_ty(db, callable.ret_ty(db), body.scope(), assumptions).is_never(db)
+    })
+}
+
+fn effective_expr_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    typed_body: &TypedBody<'db>,
+    assumptions: PredicateListId<'db>,
+    expr: ExprId,
+) -> TyId<'db> {
+    match typed_body.yield_shape(expr) {
+        Some(Shape::Access(..))
+            if is_yield_leaf(db, body, expr)
+                && !expr_never_returns(db, body, typed_body, assumptions, expr) =>
+        {
+            typed_body.expr_ty(db, expr)
+        }
+        Some(shape) => shape.carrier_ty(db),
+        None if typed_body.is_never_coerced(expr) => TyId::never(db),
+        None => typed_body.expr_ty(db, expr),
+    }
+}
+
+pub(crate) fn assumptions_for_lowering_mode<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    mode: BindingRoleMode,
+) -> PredicateListId<'db> {
+    match mode {
+        BindingRoleMode::Final => instance.assumptions(db),
+        BindingRoleMode::Provisional => {
+            crate::analysis::semantic::semantic_instance_base_assumptions_for_key(
+                db,
+                instance.key(db),
+            )
+        }
+    }
+}
+
+pub(crate) fn resolve_code_region_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    typed_body: &TypedBody<'db>,
+    assumptions: PredicateListId<'db>,
+    region_arg: ExprId,
+) -> Result<SemanticCodeRegionTarget<'db>, TyId<'db>> {
+    if let Some(region) = typed_body.expr_code_region_ref(db, region_arg) {
+        return Ok(SemanticCodeRegionTarget::Resolved(region));
+    }
+    let ty = effective_expr_ty(db, body, typed_body, assumptions, region_arg);
+    if ty.has_param(db) {
+        Ok(SemanticCodeRegionTarget::Deferred {
+            arg: region_arg,
+            ty,
+        })
+    } else {
+        Err(ty)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BindingRoleMode {
@@ -378,15 +455,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             call_sites: inputs.call_sites,
             for_loop_call_sites: inputs.for_loop_call_sites,
             binding_role_mode: inputs.binding_role_mode,
-            assumptions: match inputs.binding_role_mode {
-                BindingRoleMode::Final => instance.assumptions(db),
-                BindingRoleMode::Provisional => {
-                    crate::analysis::semantic::semantic_instance_base_assumptions_for_key(
-                        db,
-                        instance.key(db),
-                    )
-                }
-            },
+            assumptions: assumptions_for_lowering_mode(db, instance, inputs.binding_role_mode),
             entry_locals: Vec::new(),
             locals: Vec::new(),
             assigned_snapshots: Vec::new(),
@@ -881,36 +950,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// `!` expression typed as its context's type is lowered as the `!` it
     /// is (`lower_expr`).
     pub(super) fn expr_ty(&self, expr: ExprId) -> TyId<'db> {
-        match self.typed_body.yield_shape(expr) {
-            Some(Shape::Access(..)) if self.is_yield_leaf(expr) && !self.never_returns(expr) => {
-                self.typed_body.expr_ty(self.db, expr)
-            }
-            Some(shape) => shape.carrier_ty(self.db),
-            None if self.typed_body.is_never_coerced(expr) => TyId::never(self.db),
-            None => self.typed_body.expr_ty(self.db, expr),
-        }
-    }
-
-    /// Whether `expr` calls something that never returns.
-    fn never_returns(&self, expr: ExprId) -> bool {
-        self.typed_body.callable_expr(expr).is_some_and(|callable| {
-            normalize_ty(
-                self.db,
-                callable.ret_ty(self.db),
-                self.body.scope(),
-                self.assumptions,
-            )
-            .is_never(self.db)
-        })
-    }
-
-    /// Whether the yield site `expr` yields itself, rather than through the
-    /// branches or the tail of the block it is.
-    fn is_yield_leaf(&self, expr: ExprId) -> bool {
-        !matches!(
-            expr.data(self.db, self.body),
-            Partial::Present(Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::With(..))
-        )
+        effective_expr_ty(self.db, self.body, self.typed_body, self.assumptions, expr)
     }
 
     pub(super) fn unit_value(&mut self) -> SValueId {
@@ -1194,7 +1234,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         if self.typed_body.expr_prop(self.db, expr).shape.is_some() {
             return self.lower_access(expr);
         }
-        if self.never_returns(expr) {
+        if expr_never_returns(self.db, self.body, self.typed_body, self.assumptions, expr) {
             return self.lower_expr_inner(expr);
         }
         let Shape::Access(kind, _) = shape else {
@@ -1291,7 +1331,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         let yield_leaf = self
             .typed_body
             .yield_shape(expr)
-            .filter(|_| self.is_yield_leaf(expr));
+            .filter(|_| is_yield_leaf(self.db, self.body, expr));
         if let Some(shape) = yield_leaf
             && self.typed_body.expr_prop(self.db, expr).shape.is_none()
             && let Some((elems, variant)) = match (shape, expr.data(self.db, self.body)) {
@@ -2415,19 +2455,18 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         call_expr: ExprId,
         region_arg: ExprId,
     ) -> SemanticCodeRegionTarget<'db> {
-        self.typed_body
-            .expr_code_region_ref(self.db, region_arg).map_or_else(|| {
-                let ty = self.expr_ty(region_arg);
-                if ty.has_param(self.db) || ty.has_var(self.db) {
-                    SemanticCodeRegionTarget::Deferred {
-                        arg: region_arg, ty
-                    }
-                } else {
-                    panic!(
-                        "typed code-region intrinsic is missing instantiated code-region ref: call={call_expr:?} arg={region_arg:?} ty={ty:?}"
-                    )
-                }
-            }, SemanticCodeRegionTarget::Resolved)
+        resolve_code_region_target(
+            self.db,
+            self.body,
+            self.typed_body,
+            self.assumptions,
+            region_arg,
+        )
+        .unwrap_or_else(|ty| {
+            panic!(
+                "typed code-region intrinsic is missing instantiated code-region ref: call={call_expr:?} arg={region_arg:?} ty={ty:?}"
+            )
+        })
     }
 
     /// Lowers a call. Its receiver's root place was resolved before the

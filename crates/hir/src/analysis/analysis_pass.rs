@@ -551,7 +551,7 @@ impl ModuleAnalysisPass for AttrMisusePass {
         &mut self,
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
-    ) -> Vec<Box<dyn DiagnosticVoucher>> {
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
         // Loop attributes in a function body are checked when the body is
         // lowered, which may happen apart from the module.
         let func_body_diagnostics = top_mod.all_funcs(db).iter().flat_map(|&func| {
@@ -571,6 +571,27 @@ impl ModuleAnalysisPass for AttrMisusePass {
             LowerDiagnostic::FieldModifier(d) => Some(Box::new(d.clone()) as _),
             _ => None,
         }));
+        diags.extend(
+            top_mod
+                .all_funcs(db)
+                .iter()
+                .copied()
+                .filter(|func| func.top_mod(db) == top_mod)
+                .filter_map(|func| {
+                    let info = func.manual_contract_root_attr_error(db)?;
+                    if info.reported_by_lower {
+                        return None;
+                    }
+                    Some(
+                        Box::new(crate::analysis::diagnostics::ManualContractRootAttrDiag {
+                            func,
+                            kind: info.kind,
+                            attr_name: info.attr_name,
+                            source_idx: info.source_idx,
+                        }) as _,
+                    )
+                }),
+        );
         diags
     }
 }

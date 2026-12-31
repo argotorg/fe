@@ -182,6 +182,8 @@ const EXPORT_TARGETS: &str = "free functions";
 const INDEXED_TARGETS: &str = "event fields";
 const POINTER_TARGETS: &str = "type aliases in `core`";
 const CFG_TARGETS: &str = "items and modules";
+const MANUAL_CONTRACT_ROOT_TARGETS: &str =
+    "parameterless non-generic unit-returning free functions";
 
 fn target(kind: &'static str, name: Option<String>) -> AttrTarget {
     AttrTarget::new(kind, name)
@@ -206,6 +208,8 @@ fn validate_mod_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
@@ -224,6 +228,8 @@ pub(super) fn validate_module_inner_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("abi", ABI_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
@@ -306,6 +312,8 @@ fn validate_struct_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
@@ -330,6 +338,8 @@ fn validate_enum_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
@@ -361,6 +371,8 @@ fn validate_type_alias_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
@@ -385,6 +397,8 @@ fn validate_unsupported_item_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
@@ -419,11 +433,16 @@ pub(super) fn validate_for_loop_attrs<'db>(
             AttrRule::supported("unroll", UNROLL_FORM, "`#[unroll]` or `#[unroll(never)]`"),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("cfg", CFG_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
 
-/// Reports `payable` and `cfg` on a field, variant or other part of an item.
+pub(super) const UNSUPPORTED_MEMBER_ATTR_NAMES: &[&str] =
+    &["payable", "cfg", "contract_init", "contract_runtime"];
+
+/// Reports `payable`, `cfg`, and manual contract root attrs on a field, variant or other part of an item.
 pub(super) fn report_unsupported_member_attrs<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
@@ -437,6 +456,8 @@ pub(super) fn report_unsupported_member_attrs<'db>(
         &[
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("cfg", CFG_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }

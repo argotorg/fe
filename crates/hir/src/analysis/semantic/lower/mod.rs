@@ -7,7 +7,10 @@ mod pattern;
 mod place;
 
 pub use body::lower_to_smir;
-pub(crate) use body::{BindingRoleMode, entry_bindings, lower_to_smir_with_call_sites};
+pub(crate) use body::{
+    BindingRoleMode, assumptions_for_lowering_mode, entry_bindings, lower_to_smir_with_call_sites,
+    resolve_code_region_target,
+};
 pub use effects::{
     effect_param_site, effect_param_site_with_db, owner_effect_bindings, same_owner_effect_binding,
 };

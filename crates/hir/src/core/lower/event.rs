@@ -194,6 +194,12 @@ fn parse_event_fields<'db>(
         common::generation::FrozenCodeKind::Fields,
         parser::SyntaxKind::RecordFieldDefList,
         &mut |ctxt, field: ast::RecordFieldDef| {
+            super::item::report_unsupported_member_attrs(
+                ctxt,
+                field.attr_list(),
+                "event field",
+                field.name().map(|name| name.text().to_string()),
+            );
             validate_attr_rules(
                 ctxt,
                 field.attr_list(),
@@ -208,7 +214,7 @@ fn parse_event_fields<'db>(
                 )],
             );
             super::item::report_unsupported_field_mut(ctxt, &field, "event field");
-            let indexed_attrs = named_attr_specs(field.attr_list(), "indexed");
+            let indexed_attrs = named_attr_specs(Some(ctxt), field.attr_list(), "indexed");
             let attrs = lower_attrs_without_named(ctxt, field.attr_list(), "indexed");
             let indexed_range = indexed_attrs.first().map(|attr| attr.range);
             let is_indexed = indexed_range.is_some();

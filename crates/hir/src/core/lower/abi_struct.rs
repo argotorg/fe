@@ -49,7 +49,7 @@ pub(super) fn is_abi_struct(ast: &ast::Struct) -> bool {
 
 /// Reports `#[abi]` on a struct that `#[event]` or `#[error]` already encodes.
 pub(super) fn report_abi_attr_conflict<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: &ast::Struct) {
-    for attr in named_attr_specs(ast.attr_list(), "abi") {
+    for attr in named_attr_specs(Some(ctxt), ast.attr_list(), "abi") {
         let (file, primary_range) = ctxt.source_location(attr.range);
         ctxt.report(AbiStructDiagnostic {
             kind: AbiStructDiagnosticKind::AttrConflict,

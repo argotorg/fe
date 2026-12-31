@@ -41,7 +41,7 @@ pub(super) fn report_event_error_attr_conflict<'db>(
 ) {
     let struct_name = ast.name().map(|n| n.text().to_string());
 
-    for attr in named_attr_specs(ast.attr_list(), "error") {
+    for attr in named_attr_specs(Some(ctxt), ast.attr_list(), "error") {
         let (file, primary_range) = ctxt.source_location(attr.range);
         ctxt.report(ErrorDiagnostic {
             kind: ErrorDiagnosticKind::EventErrorAttrConflict,
@@ -202,6 +202,12 @@ fn parse_error_fields<'db>(
         common::generation::FrozenCodeKind::Fields,
         parser::SyntaxKind::RecordFieldDefList,
         &mut |ctxt, field: ast::RecordFieldDef| {
+            super::item::report_unsupported_member_attrs(
+                ctxt,
+                field.attr_list(),
+                "error field",
+                field.name().map(|name| name.text().to_string()),
+            );
             super::item::report_unsupported_field_mut(ctxt, &field, "error field");
             let attrs = AttrListId::lower_ast_opt(ctxt, field.attr_list());
             let name_ident =
