@@ -2117,7 +2117,6 @@ fn freeze_decl_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
 ) -> Result<common::generation::FrozenDeclRef, String> {
-    use crate::span::HirOrigin;
     use common::generation::{FrozenDeclPathSegment, FrozenDeclRef};
     let item = scope.item();
     let top_mod = item.top_mod(db);
@@ -2184,28 +2183,23 @@ fn freeze_decl_ref<'db>(
     let Some(file) = top_mod.file(db).url(db) else {
         return Err("declaration file has no URL".into());
     };
-    let range = match item {
-        crate::hir_def::ItemKind::Struct(s) => match s.origin(db) {
-            HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range(),
-            HirOrigin::Expanded(ptr) => ptr.text_range(),
-            _ => return Err("cannot freeze synthetic struct without syntax origin".into()),
-        },
-        crate::hir_def::ItemKind::Enum(e) => match e.origin(db) {
-            HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range(),
-            HirOrigin::Expanded(ptr) => ptr.text_range(),
-            _ => return Err("cannot freeze synthetic enum without syntax origin".into()),
-        },
-        crate::hir_def::ItemKind::Trait(t) => match t.origin(db) {
-            HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range(),
-            HirOrigin::Expanded(ptr) => ptr.text_range(),
-            _ => return Err("cannot freeze synthetic trait without syntax origin".into()),
-        },
-        crate::hir_def::ItemKind::Mod(m) => match m.origin(db) {
-            HirOrigin::Raw(ptr) => ptr.syntax_node_ptr().text_range(),
-            HirOrigin::Expanded(ptr) => ptr.text_range(),
-            _ => return Err("cannot freeze synthetic module without syntax origin".into()),
-        },
-        _ => return Err("cannot freeze non-type declaration reference".into()),
+    let Some(range) = crate::core::lower::authored_decl_range(db, item) else {
+        return Err(match item {
+            crate::hir_def::ItemKind::Struct(_) => {
+                "cannot freeze synthetic struct without syntax origin"
+            }
+            crate::hir_def::ItemKind::Enum(_) => {
+                "cannot freeze synthetic enum without syntax origin"
+            }
+            crate::hir_def::ItemKind::Trait(_) => {
+                "cannot freeze synthetic trait without syntax origin"
+            }
+            crate::hir_def::ItemKind::Mod(_) => {
+                "cannot freeze synthetic module without syntax origin"
+            }
+            _ => "cannot freeze non-type declaration reference",
+        }
+        .into());
     };
     Ok(FrozenDeclRef::Authored { file, range })
 }

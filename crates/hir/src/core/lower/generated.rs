@@ -561,18 +561,31 @@ impl<'db> FileLowerCtxt<'db> {
             FrozenDeclRef::Authored { file, range } => {
                 let file = db.workspace().get(db, file)?;
                 let root = parser::SyntaxNode::new_root(parse_file_impl(db, file).root.clone());
-                let node = find_node_at_range(&root, *range, SyntaxKind::Struct)?;
-                let struct_ast = ast::Struct::cast(node)?;
-                let is_tuple = struct_ast.fields().is_some_and(|fields| fields.is_tuple());
-                let names = struct_ast
-                    .fields()
-                    .map(|rec| {
-                        rec.into_iter()
+                if let Some(node) = find_node_at_range(&root, *range, SyntaxKind::Struct) {
+                    let struct_ast = ast::Struct::cast(node)?;
+                    let is_tuple = struct_ast.fields().is_some_and(|fields| fields.is_tuple());
+                    let names = struct_ast
+                        .fields()
+                        .map(|rec| {
+                            rec.into_iter()
+                                .map(|f| f.name().map(|t| t.text().to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Some((is_tuple, names));
+                }
+                let node = find_node_at_range(&root, *range, SyntaxKind::MsgVariant)?;
+                let variant_ast = ast::MsgVariant::cast(node)?;
+                let names = variant_ast
+                    .params()
+                    .map(|params| {
+                        params
+                            .into_iter()
                             .map(|f| f.name().map(|t| t.text().to_string()))
                             .collect()
                     })
                     .unwrap_or_default();
-                Some((is_tuple, names))
+                Some((false, names))
             }
             FrozenDeclRef::Completed {
                 request_file,
@@ -2115,7 +2128,7 @@ impl<'db> FileLowerCtxt<'db> {
     }
 }
 
-fn find_node_at_range(
+pub(super) fn find_node_at_range(
     root: &parser::SyntaxNode,
     range: TextRange,
     kind: SyntaxKind,
@@ -2151,8 +2164,14 @@ fn find_decl_name_at_range(root: &parser::SyntaxNode, range: TextRange) -> Optio
             if let Some(t) = ast::Trait::cast(ancestor.clone()) {
                 return t.name().map(|t| t.text().to_string());
             }
-            if let Some(m) = ast::Mod::cast(ancestor) {
+            if let Some(m) = ast::Mod::cast(ancestor.clone()) {
                 return m.name().map(|t| t.text().to_string());
+            }
+            if let Some(msg) = ast::Msg::cast(ancestor.clone()) {
+                return msg.name().map(|t| t.text().to_string());
+            }
+            if let Some(mv) = ast::MsgVariant::cast(ancestor) {
+                return mv.name().map(|t| t.text().to_string());
             }
         }
     }
