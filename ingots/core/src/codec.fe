@@ -7,6 +7,7 @@ use super::ptr::MemSpan
 use super::result::Result
 
 pub use offsets
+pub use reply::ReplyBuffer
 
 /// Errors reading an input range, writing a bounded destination or computing a length.
 pub enum CodecError {

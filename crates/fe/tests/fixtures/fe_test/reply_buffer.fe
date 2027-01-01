@@ -1,0 +1,82 @@
+use core::codec::{ByteSink, CodecError, ReplyBuffer}
+use core::ptr::MemBuffer
+use core::result::Result
+
+// The two writes exercise separate bounds checks and an unaligned word.
+fn framed_word(_ capacity: usize) -> Result<CodecError, MemBuffer> {
+    let prefix = match ReplyBuffer::new(capacity).write_bytes([0xfe, 0x01]) {
+        Result::Ok(next) => next,
+        Result::Err(error) => {
+            return Result::Err(error)
+        },
+    }
+    match prefix.write_be_u256(0x1234) {
+        Result::Ok(next) => next.finish(),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+fn expect_reply(_ result: own Result<CodecError, MemBuffer>) -> MemBuffer {
+    match result {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+#[test]
+fn reply_buffer_returns_exactly_the_written_bytes() {
+    let out = expect_reply(framed_word(34))
+    assert!(out.len() == 34)
+    assert!(out.read_be<u16>(0) == 0xfe01)
+    assert!(out.read_word(2) == 0x1234)
+    assert!(expect_reply(ReplyBuffer::new(0).finish()).len() == 0)
+}
+
+#[test]
+fn reply_buffer_rejects_either_overflow_and_a_short_finish() {
+    for capacity in [1 as usize, 33] {
+        match framed_word(capacity) {
+            Result::Err(CodecError::BufferOverflow) => {},
+            _ => core::panic(),
+        }
+    }
+    match framed_word(35) {
+        Result::Err(CodecError::Underflow { written, expected }) => {
+            assert!(written == 34 && expected == 35)
+        },
+        _ => core::panic(),
+    }
+}
+
+#[test]
+fn reply_buffer_can_move_after_a_refused_append() {
+    var writer = ReplyBuffer::new(3)
+    var pair = MemBuffer::new(2)
+    pair.write_be<u16>(offset: 0, value: 0xaabb)
+    assert!(writer.try_append(pair.span()))
+    assert!(!writer.try_append(pair.span()))
+    assert!(writer.try_append(pair.span().head(0)))
+    let complete = || writer.write_byte(0xcc)
+    let out = match complete() {
+        Result::Ok(next) => expect_reply(next.finish()),
+        Result::Err(_) => core::panic(),
+    }
+    assert!(out.len() == 3)
+    assert!(out.read_be<u16>(0) == 0xaabb && out[2] == 0xcc)
+}
+
+#[test]
+fn span_writes_count_only_the_selected_bytes() {
+    var data = MemBuffer::new(4)
+    data.write_be<u32>(offset: 0, value: 0x11aabb22)
+    let pair = data.span().slice(offset: 1, len: 2)
+    let out = match ReplyBuffer::new(2).write_span(pair) {
+        Result::Ok(next) => expect_reply(next.finish()),
+        Result::Err(_) => core::panic(),
+    }
+    assert!(out.len() == 2 && out[0] == 0xaa && out[1] == 0xbb)
+    match ReplyBuffer::new(1).write_span(pair) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+}

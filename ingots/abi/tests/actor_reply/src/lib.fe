@@ -1,0 +1,120 @@
+use abi::{SolDynBytes, SolEncode, SolError, SolLayout, encode_reply, return_reply}
+use actor::{Handles, Request, direct}
+use core::codec::{ByteSink, CodecError}
+use core::contracts::ContractHost
+use core::ptr::{MemBuffer, MemSpan}
+use std::evm::{Call, Create, Evm}
+
+struct Read {}
+impl Request for Read {
+    type Reply = (SolDynBytes<2>, u32)
+}
+
+struct Meter { ticks: u32 }
+impl Handles<Read> for Meter {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Read) -> (SolDynBytes<2>, u32) {
+        let Read {} = request
+        (SolDynBytes<2> { data: [0xab, 0xcd], len: 2 }, self.ticks)
+    }
+}
+
+pub contract MeterEndpoint uses (host: mut Evm) {
+    recv {
+        _ uses (mut host) {
+            if host.input().len() != 0 {
+                host.abort()
+            }
+            var meter = Meter { ticks: 7 }
+            return_reply(host, direct(mut meter, Read {}))
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_pair_returns_the_exact_head_and_tail() uses (evm: mut Evm) {
+    let target = evm.create2<MeterEndpoint>(value: Wei::zero(), args: (), salt: 1)
+    let result = evm
+        .try_call_raw(
+            addr: target,
+            gas: 500000,
+            value: Wei::zero(),
+            args: MemSpan::empty(),
+        )
+    assert!(result.success())
+    let bytes = result.returndata()
+    assert!(bytes.len() == 128)
+    assert!(bytes.read_word(0) == 64)
+    assert!(bytes.read_word(32) == 7)
+    assert!(bytes.read_word(64) == 2)
+    assert!(
+        bytes.read_word(96) == 0xabcd000000000000000000000000000000000000000000000000000000000000,
+    )
+}
+
+#[test]
+fn an_empty_request_rejects_unexpected_payload() uses (evm: mut Evm) {
+    let target = evm.create2<MeterEndpoint>(value: Wei::zero(), args: (), salt: 3)
+    let unexpected = MemBuffer::new(1)
+    let result = evm
+        .try_call_raw(
+            addr: target,
+            gas: 500000,
+            value: Wei::zero(),
+            args: unexpected.span(),
+        )
+    assert!(!result.success() && result.returndata_len() == 0)
+}
+
+// Promise two words but write only one. The allocation has room for both.
+struct Short {}
+impl SolLayout for Short {
+    const IS_FIXED: bool = true
+    const HEAD_SIZE: usize = 64
+    const FIXED_SIZE: usize = 64
+    const IS_PARAM_LIST: bool = false
+}
+
+impl SolEncode for Short {
+    fn encoded_len(self) -> usize {
+        64
+    }
+
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
+        match sink.write_be_u256(7) {
+            Result::Ok(next) => Result::Ok(next),
+            Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        }
+    }
+}
+
+pub contract ShortEndpoint uses (host: mut Evm) {
+    recv {
+        _ uses (mut host) {
+            return_reply(host, Short {})
+        }
+    }
+}
+
+#[test]
+fn a_short_reply_cannot_publish_an_unwritten_word() uses (evm: mut Evm) {
+    match encode_reply(Short {}) {
+        Result::Err(SolError::Codec(CodecError::Underflow { written, expected })) => {
+            assert!(written == 32 && expected == 64)
+        },
+        _ => core::panic(),
+    }
+    let target = evm.create2<ShortEndpoint>(value: Wei::zero(), args: (), salt: 2)
+    let result = evm
+        .try_call_raw(
+            addr: target,
+            gas: 500000,
+            value: Wei::zero(),
+            args: MemSpan::empty(),
+        )
+    assert!(!result.success())
+    assert!(result.returndata_len() == 0)
+}

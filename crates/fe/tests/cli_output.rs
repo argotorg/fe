@@ -4299,6 +4299,12 @@ fn test_solidity_codecs() {
 }
 
 #[test]
+fn test_actor_reply_bytes() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi/tests/actor_reply");
+    assert_ingot_tests_run(&path);
+}
+
+#[test]
 fn test_solidity_word_codec() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi/tests/word_codec");
     assert_ingot_tests_run(&path);

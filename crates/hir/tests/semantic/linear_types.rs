@@ -139,25 +139,58 @@ impl ErrorScope {
 
 #[test]
 fn byte_sink_chained_writes_and_finish_vs_omitted_finish() {
-    let prelude = r#"
-pub carry struct ByteSink { len: u32 }
-impl ByteSink {
-    pub fn new() -> Self { Self { len: 0 } }
-    pub fn write(mut self, _ n: u32) { self.len += n }
-    pub fn finish(own self) -> u32 {
-        let ByteSink { len } = self
-        len
-    }
-}
-"#;
+    let imports = "use core::codec::{ByteSink, ReplyBuffer}\nuse core::ptr::MemSpan";
 
     assert_ok(&format!(
-        "{prelude}\npub fn ok() -> u32 {{ var s = ByteSink::new()\n s.write(4)\n s.write(8)\n s.finish() }}"
+        r#"{imports}
+pub fn complete(_ part: MemSpan) -> usize {{
+    var out = ReplyBuffer::new(12)
+    if !out.try_append(part) || !out.try_append(part) {{
+        out.abort()
+        return 0
+    }}
+    match out.finish() {{
+        Result::Ok(bytes) => bytes.len(),
+        Result::Err(_) => 0,
+    }}
+}}
+"#
     ));
 
     assert_err_contains(
-        &format!("{prelude}\npub fn leak() -> u32 {{ var s = ByteSink::new()\n s.write(4)\n 4 }}"),
+        &format!(
+            r#"{imports}
+pub fn leak(_ part: MemSpan) -> bool {{
+    var out = ReplyBuffer::new(4)
+    out.try_append(part)
+}}
+"#
+        ),
         "must be consumed",
+    );
+
+    assert_err_contains(
+        &format!(
+            r#"{imports}
+pub fn ignore_write() {{
+    let pending = ReplyBuffer::new(1).write_byte(7)
+}}
+"#
+        ),
+        "must be consumed",
+    );
+
+    assert_err_contains(
+        &format!(
+            r#"{imports}
+pub fn reuse() {{
+    let out = ReplyBuffer::new(0)
+    out.abort()
+    out.abort()
+}}
+"#
+        ),
+        "move",
     );
 }
 

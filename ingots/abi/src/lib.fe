@@ -1,4 +1,5 @@
 pub use error::{self, SolError}
+pub use reply::{self, encode_reply, return_reply}
 pub use layout::{
     self,
     MAX_SOL_OFFSET,
