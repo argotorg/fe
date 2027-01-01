@@ -11,7 +11,6 @@ pub type Text = DynString
 /// Solidity ABI dynamic array.
 pub type Vec<T> = DynArray<T>
 pub use sol::{self, *}
-pub use reply::ReplyBuffer
 pub use dyn_array::{DynArray, canonical_dyn_array, dyn_array_from}
 pub use array_view::{ArrayView, decode_array_view, decode_array_view_at}
 
