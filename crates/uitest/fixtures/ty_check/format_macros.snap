@@ -33,7 +33,25 @@ error[8-0031]: type annotation is needed
    │             ^
    │             │
    │             type annotation is needed
-   │             consider giving `: fn fmt<{integer}>` here
+   │             consider giving the integer a type, as in `0 as u256`
+
+error[8-0031]: type annotation is needed
+   ┌─ format_macros.fe:62:21
+   │
+62 │     println!("x =", 51)
+   │                     ^^
+   │                     │
+   │                     type annotation is needed
+   │                     consider giving the integer a type, as in `0 as u256`
+
+error[8-0031]: type annotation is needed
+   ┌─ format_macros.fe:66:13
+   │
+66 │     format!(1 + 2)
+   │             ^^^^^
+   │             │
+   │             type annotation is needed
+   │             consider giving the integer a type, as in `0 as u256`
 
 error[8-0036]: missing effect `Stdout` required by `print_buffer`
    ┌─ format_macros.fe:18:5
