@@ -46,6 +46,12 @@
     (_)* @class.inside
     "}" ) @class.around
 
+(mod_definition
+    generate_expr: (_) @class.inside) @class.around
+
+(mod_definition
+    generate_provider: (with_provider) @class.inside) @class.around
+
 ; comments
 (line_comment)+ @comment.around
 (block_comment) @comment.around

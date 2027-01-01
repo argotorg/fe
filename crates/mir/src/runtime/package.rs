@@ -2847,7 +2847,9 @@ fn symbol_base_for_semantic_instance<'db>(
             arm_idx
         ),
         BodyOwner::Closure { ty, receiver, .. } => closure_symbol_component(db, ty, receiver),
-        BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => "__const".to_string(),
+        BodyOwner::Const(_) | BodyOwner::ModGenerate { .. } | BodyOwner::AnonConstBody { .. } => {
+            "__const".to_string()
+        }
     }
 }
 
@@ -2915,6 +2917,7 @@ fn inline_hint_for_semantic<'db>(
             None => RuntimeInlineHint::Auto,
         },
         BodyOwner::Const(_)
+        | BodyOwner::ModGenerate { .. }
         | BodyOwner::AnonConstBody { .. }
         | BodyOwner::ContractInit { .. }
         | BodyOwner::ContractRecvArm { .. }

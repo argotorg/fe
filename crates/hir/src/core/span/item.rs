@@ -66,6 +66,7 @@ define_lazy_span_node!(
     }
     @node {
         (generate_provider, generate_provider, LazyWithProviderSpan),
+        (generate_expr, generate_expr, LazyExprSpan),
         (attributes, attr_list, LazyAttrListSpan),
     }
 );

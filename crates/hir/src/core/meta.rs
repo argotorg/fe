@@ -2607,6 +2607,11 @@ pub enum HookEvalError<'db> {
     Exhaustion(Box<crate::analysis::semantic::ctfe::ExhaustionCause<'db>>),
     /// Evaluation stopped because a dependency is still being generated.
     PendingDependency(String),
+    /// A semantic access diagnostic raised while checking the generator body or a callee.
+    Semantic(crate::analysis::semantic::SemanticDiagnosticId<'db>),
+    /// The generator body already emitted its own compiler diagnostics; keep
+    /// the generation gate closed without adding a duplicate message.
+    AlreadyDiagnosed,
     /// A provider-authored report with lazy source locations.
     #[from]
     Reported(Arc<crate::analysis::diagnostics::UserReport<'db>>),
@@ -3408,6 +3413,70 @@ pub fn find_core_generate_trait<'db>(
         "meta",
         "Generate",
     )
+}
+
+/// Evaluates an expression-bodied generated module (`[pub] mod name = <expr>`)
+/// with `Reflect` and manifest-gated `Assets` capabilities, returning the
+/// frozen `Code<Item>` fragment and reflection evidence.
+pub fn eval_module_expr<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: crate::hir_def::Mod<'db>,
+    body: crate::hir_def::Body<'db>,
+) -> Result<EvaluatedHook, HookEvalError<'db>> {
+    use crate::analysis::semantic::{
+        EffectProviderSubst, GenericSubst, ImplEnv, SemanticInstanceKey,
+    };
+    use crate::analysis::ty::const_check::EvalCaps;
+    use crate::analysis::ty::evidence::EvidenceList;
+    use crate::analysis::ty::ty_check::BodyOwner;
+
+    let owner = BodyOwner::ModGenerate { mod_, body };
+    let target_ingot = mod_.top_mod(db).ingot(db);
+    crate::analysis::semantic::access::trust::check_ctfe_owner_trust(db, target_ingot, owner)?;
+    let (diags, typed) = crate::analysis::ty::ty_check::check_mod_generate_body(db, mod_);
+    if let Some(pending) = typed.pending_dependency() {
+        return Err(HookEvalError::PendingDependency(pending.to_string()));
+    }
+    if !crate::analysis::ty::ty_check::diags_allow_evaluation(db, diags) {
+        return Err(HookEvalError::AlreadyDiagnosed);
+    }
+    let key = SemanticInstanceKey::of(
+        db,
+        owner,
+        GenericSubst::none(db),
+        EffectProviderSubst::empty(db),
+        ImplEnv::empty(db, owner.scope()),
+        EvidenceList::none(db),
+    );
+    let report = crate::analysis::semantic::ctfe::eval_generate_hook(
+        db,
+        key,
+        HookEffects {
+            root: None,
+            caps: EvalCaps::REFLECT_AND_ASSETS,
+        },
+        target_ingot,
+    );
+    if let crate::analysis::semantic::ctfe::EvalOutcome::Failed(
+        crate::analysis::semantic::ctfe::EvalFailure::Ctfe(err),
+    ) = &report.outcome
+    {
+        let mut current = err;
+        loop {
+            match current {
+                crate::analysis::semantic::ctfe::CtfeError::CalleeError { source, .. } => {
+                    current = source;
+                }
+                crate::analysis::semantic::ctfe::CtfeError::BodyCheckFailed {
+                    diagnostic, ..
+                } => {
+                    return Err(HookEvalError::Semantic(*diagnostic));
+                }
+                _ => break,
+            }
+        }
+    }
+    finish_evaluated_hook(db, report, CodeKind::Item, &[], "mod generator")
 }
 
 /// Resolves the `core::meta::Generate` provider for an authored

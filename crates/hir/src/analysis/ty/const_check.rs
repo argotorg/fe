@@ -206,6 +206,7 @@ pub(crate) fn requested_eval_profile_for_owner(
 ) -> EvalProfile {
     match owner {
         BodyOwner::Const(const_) => EvalProfile::from_caps(const_root_capabilities(db, const_)),
+        BodyOwner::ModGenerate { .. } => EvalProfile::ReflectAndAssets,
         BodyOwner::AnonConstBody { body, .. } => requested_eval_profile_for_body(db, body),
         _ => EvalProfile::PureType,
     }

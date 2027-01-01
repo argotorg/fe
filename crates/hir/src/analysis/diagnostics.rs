@@ -3952,6 +3952,10 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         MissingEffectSite::Const => vec![format!(
                             "provide a local `{key_str}` in the constant initializer with `with (provider) {{ .. }}`"
                         )],
+                        MissingEffectSite::ModGenerate => vec![
+                            "generated module expressions only receive compile-time root effects (`Reflect`, `Assets`, or `CompileTime`)".to_string(),
+                            format!("provide a local `{key_str}` inside the module generator expression with `with (provider) {{ .. }}`"),
+                        ],
                         MissingEffectSite::Function if *compile_time_only => vec![
                             format!("only the compile-time root can provide `{key_str}`"),
                             format!(

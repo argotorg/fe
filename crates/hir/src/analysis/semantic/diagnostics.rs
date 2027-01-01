@@ -321,6 +321,10 @@ pub(crate) fn checker_name<'db>(
             Partial::Present(name) => name.data(db).to_string(),
             Partial::Absent => "<const>".to_string(),
         },
+        BodyOwner::ModGenerate { mod_, .. } => match mod_.name(db) {
+            Partial::Present(name) => format!("mod {}", name.data(db)),
+            Partial::Absent => "<mod generator>".to_string(),
+        },
         BodyOwner::AnonConstBody { .. } => "<anon const>".to_string(),
         BodyOwner::Closure { .. } => "<closure>".to_string(),
         BodyOwner::ContractInit { contract } => format!(

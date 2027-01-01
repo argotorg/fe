@@ -13,6 +13,7 @@ use common::{
     },
     ingot::{Ingot, Stage},
 };
+use parser::ast::prelude::AstNode as _;
 use rustc_hash::FxHashSet;
 use salsa::{Accumulator, SalsaValue};
 use std::sync::Arc;
@@ -38,6 +39,13 @@ pub enum GenerationDiag<'db> {
         key: RequestKey,
         report: Arc<crate::analysis::diagnostics::UserReport<'db>>,
     },
+    Semantic {
+        key: RequestKey,
+        diagnostic: crate::analysis::semantic::SemanticDiagnosticId<'db>,
+    },
+    AlreadyDiagnosed {
+        key: RequestKey,
+    },
 }
 
 impl From<FrozenGenerationDiag> for GenerationDiag<'_> {
@@ -50,8 +58,14 @@ impl GenerationDiag<'_> {
     pub(crate) fn requesting_file(&self) -> &Url {
         match self {
             Self::Request(diag) => &diag.file,
-            Self::Reported { key, .. } => &key.file,
+            Self::Reported { key, .. }
+            | Self::Semantic { key, .. }
+            | Self::AlreadyDiagnosed { key } => &key.file,
         }
+    }
+
+    pub(crate) fn is_already_diagnosed(&self) -> bool {
+        matches!(self, Self::AlreadyDiagnosed { .. })
     }
 }
 
@@ -70,10 +84,10 @@ pub struct RequestSlot {
 #[salsa::tracked]
 pub fn file_generation_requests(db: &dyn HirAnalysisDb, file: File) -> Vec<RequestSlot> {
     let root = parser::SyntaxNode::new_root(crate::lower::parse_file_impl(db, file).root.clone());
-    if !root
-        .descendants()
-        .any(|node| node.kind() == parser::SyntaxKind::WithProvider)
-    {
+    if !root.descendants().any(|node| {
+        node.kind() == parser::SyntaxKind::WithProvider
+            || parser::ast::Mod::cast(node).is_some_and(|m| m.generate_expr().is_some())
+    }) {
         return Vec::new();
     }
     let top_mod = map_file_to_mod_at_stage_impl(db, file, Stage::InterfaceInput);
@@ -256,6 +270,11 @@ fn hook_issue<'db>(key: &RequestKey, error: HookEvalError<'db>) -> GenerationDia
             ..plain_diag(key, message)
         }
         .into(),
+        HookEvalError::Semantic(diagnostic) => GenerationDiag::Semantic {
+            key: key.clone(),
+            diagnostic,
+        },
+        HookEvalError::AlreadyDiagnosed => GenerationDiag::AlreadyDiagnosed { key: key.clone() },
         HookEvalError::Reported(report) => GenerationDiag::Reported {
             key: key.clone(),
             report,
@@ -313,10 +332,14 @@ fn eval_module_at<'db>(
         return Err(stale_slot_diag(db, slot).into());
     };
     crate::analysis::semantic::ctfe::maybe_trace_request(&key, "module");
-    let provider = resolve_module_provider(db, mod_).map_err(|error| hook_issue(&key, error))?;
-    let eval = provider
-        .eval_generate(db)
-        .map_err(|error| hook_issue(&key, error))?;
+    let eval = if let Some(body) = mod_.generate_body_item(db) {
+        crate::core::meta::eval_module_expr(db, mod_, body)
+    } else {
+        let provider =
+            resolve_module_provider(db, mod_).map_err(|error| hook_issue(&key, error))?;
+        provider.eval_generate(db)
+    }
+    .map_err(|error| hook_issue(&key, error))?;
     let mut contributors = Vec::new();
     eval.code.collect_contributors(&mut contributors);
     Ok(FrozenModulePlan {

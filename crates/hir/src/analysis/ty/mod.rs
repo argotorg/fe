@@ -665,6 +665,18 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
 
         diags.extend(
             top_mod
+                .all_items(db)
+                .iter()
+                .filter_map(|item| match item {
+                    ItemKind::Mod(mod_) if mod_.generate_body_item(db).is_some() => Some(*mod_),
+                    _ => None,
+                })
+                .flat_map(|mod_| ty_check::check_mod_generate_body(db, mod_).0.iter())
+                .map(|diag| diag.to_voucher()),
+        );
+
+        diags.extend(
+            top_mod
                 .all_impl_traits(db)
                 .iter()
                 .filter(|impl_trait| {

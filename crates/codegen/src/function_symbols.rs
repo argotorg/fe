@@ -291,6 +291,10 @@ fn semantic_leaf_component<'db>(db: &'db DriverDataBase, owner: BodyOwner<'db>) 
             .name(db)
             .to_opt()
             .map_or_else(|| "__const".to_string(), |name| name.data(db).to_string()),
+        BodyOwner::ModGenerate { mod_, .. } => mod_.name(db).to_opt().map_or_else(
+            || "__mod_gen".to_string(),
+            |name| format!("__mod_gen_{}", name.data(db)),
+        ),
         BodyOwner::AnonConstBody { .. } => "__anon_const".to_string(),
         BodyOwner::ContractInit { contract } => format!(
             "__{}_init",

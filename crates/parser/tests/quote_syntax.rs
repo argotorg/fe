@@ -206,6 +206,56 @@ mod with {
 }
 
 #[test]
+fn mod_expr_generate_parses_and_rejects_malformed_combinations() {
+    let ok_src = r#"
+pub mod inline = quote { pub const X: u256 = 1 }
+mod block = {
+    let v = 2
+    quote { pub const Y: u256 = ${v} }
+}
+#[cfg(target = "wasm")]
+pub mod gated = make_items()
+"#;
+    let root = parse_ok(ok_src);
+    let mods: Vec<_> = root.descendants().filter_map(ast::Mod::cast).collect();
+    assert_eq!(mods.len(), 3);
+    assert!(mods.iter().all(|m| m.generate_expr().is_some()));
+    assert!(mods.iter().all(|m| m.generate_provider().is_none()));
+    assert!(mods.iter().all(|m| m.items().is_none()));
+
+    for (label, bad_src) in [
+        ("with_and_eq", "mod bad with (MyGen) = make_items()"),
+        ("eq_and_with", "mod bad = make_items() with (MyGen)"),
+        ("eq_and_where", "mod bad = make_items() where T: Copy"),
+        ("eq_and_body", "mod bad = make_items() {}"),
+    ] {
+        let (_green, errors) = parse_source_file(bad_src, RecoveryMode::Recover);
+        assert!(
+            !errors.is_empty(),
+            "case `{label}` should report a parse error: {bad_src}"
+        );
+    }
+
+    let next_line_with = r#"
+fn host() -> u256 {
+    mod m = quote { pub const X: u256 = 1 }
+    with (u256 = 1) { m::X }
+}
+"#;
+    let root = parse_ok(next_line_with);
+    let local_mods: Vec<_> = root.descendants().filter_map(ast::Mod::cast).collect();
+    assert_eq!(local_mods.len(), 1);
+    assert!(local_mods[0].generate_expr().is_some());
+    assert!(local_mods[0].generate_provider().is_none());
+    assert_eq!(
+        root.descendants()
+            .filter(|n| n.kind() == SyntaxKind::WithExpr)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn nested_splice_pattern_is_outside_quotation() {
     let (_, errors) = parse_source_file(
         "fn f() { let _ = quote { ${match x { ${p} => 1, _ => 2 }} } }",

@@ -111,6 +111,33 @@ impl DiagnosticVoucher for GenerationDiag<'_> {
             Self::Reported { key, report } => {
                 return report.for_request(db, key);
             }
+            Self::Semantic { diagnostic, .. } => {
+                return diagnostic.diag(db).to_complete(db);
+            }
+            Self::AlreadyDiagnosed { key } => {
+                let span = db.workspace().get(db, &key.file).map(|file| {
+                    common::diagnostics::Span::new(
+                        file,
+                        key.range,
+                        common::diagnostics::SpanKind::Original,
+                    )
+                });
+                let message = "module generator expression failed checks".to_string();
+                return common::diagnostics::CompleteDiagnostic::new(
+                    common::diagnostics::Severity::Error,
+                    message.clone(),
+                    vec![common::diagnostics::SubDiagnostic::new(
+                        common::diagnostics::LabelStyle::Primary,
+                        message,
+                        span,
+                    )],
+                    Vec::new(),
+                    common::diagnostics::GlobalErrorCode::new(
+                        common::diagnostics::DiagnosticPass::TyCheck,
+                        90,
+                    ),
+                );
+            }
         };
         let span = db.workspace().get(db, &diag.file).map(|file| {
             common::diagnostics::Span::new(
@@ -176,7 +203,9 @@ impl ModuleAnalysisPass for GenerationAnalysisPass {
         let mut out: Vec<Box<dyn DiagnosticVoucher + 'db>> =
             crate::core::generation::ingot_generation_diagnostics(db, ingot)
                 .iter()
-                .filter(|issue| issue.requesting_file() == &file_url)
+                .filter(|issue| {
+                    issue.requesting_file() == &file_url && !issue.is_already_diagnosed()
+                })
                 .map(|diag| Box::new(diag.clone()) as _)
                 .collect();
 

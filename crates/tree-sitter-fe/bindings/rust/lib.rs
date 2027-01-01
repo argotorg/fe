@@ -277,6 +277,110 @@ fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
     }
 
     #[test]
+    fn mod_expr_generate_definitions() {
+        let language = super::LANGUAGE.into();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&language)
+            .expect("Error loading Fe parser");
+        for (source, expect_with_expr) in [
+            ("pub mod api = make_api()", false),
+            (
+                "mod block = {\n    let v = 2\n    quote { pub const Y: u256 = ${v} }\n}",
+                false,
+            ),
+            (
+                "#[cfg(target = \"wasm\")]\npub mod gated = make_items()",
+                false,
+            ),
+            (
+                "fn host() -> u256 {\n    mod m = quote { pub const X: u256 = 1 }\n    with (u256 = 1) { m::X }\n}",
+                true,
+            ),
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let sexp = root.to_sexp();
+            assert!(
+                !root.has_error(),
+                "tree-sitter-fe failed to parse `{source}`:\n{sexp}"
+            );
+            assert!(
+                sexp.contains("(mod_definition"),
+                "expected mod_definition for `{source}`:\n{sexp}"
+            );
+            assert!(
+                sexp.contains("generate_expr:"),
+                "expected generate_expr field for `{source}`:\n{sexp}"
+            );
+            if expect_with_expr {
+                assert!(
+                    sexp.contains("(with_expression"),
+                    "expected with_expression for `{source}`:\n{sexp}"
+                );
+            }
+        }
+
+        let outline_query =
+            tree_sitter::Query::new(&language, include_str!("../../queries/outline.scm"))
+                .expect("the outline query must match the grammar");
+        let name_index = outline_query
+            .capture_index_for_name("name")
+            .expect("outline query should define @name");
+        let source = "pub mod api = make_api()";
+        let tree = parser.parse(source, None).unwrap();
+        let mut cursor = tree_sitter::QueryCursor::new();
+        use streaming_iterator::StreamingIterator as _;
+        let mut matches = cursor.matches(&outline_query, tree.root_node(), source.as_bytes());
+        let mut names = Vec::new();
+        while let Some(m) = matches.next() {
+            for capture in m.captures {
+                if capture.index == name_index {
+                    names.push(capture.node.utf8_text(source.as_bytes()).unwrap());
+                }
+            }
+        }
+        assert_eq!(names, vec!["api"]);
+
+        let textobjects_query =
+            tree_sitter::Query::new(&language, include_str!("../../queries/textobjects.scm"))
+                .expect("the textobjects query must match the grammar");
+        let around_index = textobjects_query
+            .capture_index_for_name("class.around")
+            .expect("textobjects query should define @class.around");
+        let inside_index = textobjects_query
+            .capture_index_for_name("class.inside")
+            .expect("textobjects query should define @class.inside");
+        for (source, expected_inside) in [
+            ("pub mod api = make_api()", "make_api()"),
+            (
+                "pub mod block = {\n    quote { pub const X: u256 = 1 }\n}",
+                "{\n    quote { pub const X: u256 = 1 }\n}",
+            ),
+            ("pub mod prov with (Gen)", "with (Gen)"),
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{}", root.to_sexp());
+            let mut cursor = tree_sitter::QueryCursor::new();
+            let mut matches = cursor.matches(&textobjects_query, root, source.as_bytes());
+            let mut around_count = 0;
+            let mut inside_texts = Vec::new();
+            while let Some(m) = matches.next() {
+                for capture in m.captures {
+                    if capture.index == around_index {
+                        around_count += 1;
+                    } else if capture.index == inside_index {
+                        inside_texts.push(capture.node.utf8_text(source.as_bytes()).unwrap());
+                    }
+                }
+            }
+            assert_eq!(around_count, 1, "source: {source}");
+            assert_eq!(inside_texts, vec![expected_inside], "source: {source}");
+        }
+    }
+
+    #[test]
     fn test_can_load_grammar() {
         let language = super::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();

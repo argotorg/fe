@@ -2414,7 +2414,7 @@ pub(crate) fn provisional_provider_idx_for_requirement<'db>(
     requirement_idx: u32,
 ) -> Option<u32> {
     match site {
-        EffectParamSite::Func(..) | EffectParamSite::Const(_) => {
+        EffectParamSite::Func(..) | EffectParamSite::Const(_) | EffectParamSite::ModGenerate(_) => {
             effect_resolutions_for_site(db, site)
                 .iter()
                 .find(|resolution| resolution.requirement_idx == requirement_idx)
@@ -2479,12 +2479,13 @@ fn provisional_provider_binding_for_effect<'db>(
             }
             provisional_root_provider_binding(db, key, site, provider_idx)
         }
-        EffectParamSite::Func(..) | EffectParamSite::Const(_) | EffectParamSite::Closure(_) => {
-            provider_bindings_for_site(db, site)
-                .iter()
-                .find(|provider| provider.provider_idx == provider_idx)
-                .and_then(|provider| instantiate_provider_binding(db, key, provider.clone()).ok())
-        }
+        EffectParamSite::Func(..)
+        | EffectParamSite::Const(_)
+        | EffectParamSite::ModGenerate(_)
+        | EffectParamSite::Closure(_) => provider_bindings_for_site(db, site)
+            .iter()
+            .find(|provider| provider.provider_idx == provider_idx)
+            .and_then(|provider| instantiate_provider_binding(db, key, provider.clone()).ok()),
     }
 }
 
@@ -2593,6 +2594,7 @@ pub fn root_semantic_instance_key<'db>(
     let subst = match owner {
         BodyOwner::Func(func, _) => GenericSubst::for_owner(db, func.into(), generic_args),
         BodyOwner::Const(_)
+        | BodyOwner::ModGenerate { .. }
         | BodyOwner::AnonConstBody { .. }
         | BodyOwner::ContractInit { .. }
         | BodyOwner::ContractRecvArm { .. }
@@ -2909,6 +2911,7 @@ fn root_owner_generic_args<'db>(
     match owner {
         BodyOwner::Func(func, mode) => root_func_generic_args(db, func, mode),
         BodyOwner::Const(_)
+        | BodyOwner::ModGenerate { .. }
         | BodyOwner::AnonConstBody { .. }
         | BodyOwner::ContractInit { .. }
         | BodyOwner::ContractRecvArm { .. }

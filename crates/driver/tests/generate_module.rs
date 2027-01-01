@@ -10266,3 +10266,438 @@ pub mod bad with (BadGen)
         );
     }
 }
+
+#[test]
+fn mod_expr_generate_pure_reflect_closure_and_cfg() {
+    let source = r#"
+use core::meta::{BindMode, Code, Item, Pat, PatScope, ident_of, with_type_pat}
+use core::reflect::{Reflect, field, field_count}
+
+pub struct Seed {
+    pub a: u256,
+    pub b: u256,
+}
+
+fn make_api() -> Code<Item> uses (Reflect) {
+    let n: usize = field_count(Seed)
+    quote {
+        pub const FIELDS: usize = ${n}
+    }
+}
+
+pub mod inline = quote {
+    pub const ANSWER: u256 = 42
+}
+
+pub mod api = make_api()
+
+pub mod with_closure = {
+    let getter_name = ident_of("sum_fields")
+    with_type_pat<Item>(Seed, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+        let f0 = scope.field(field(Seed, 0))
+        let f1 = scope.field(field(Seed, 1))
+        quote {
+            pub fn ${getter_name}(_ s: Seed) -> u256 {
+                let ${pat} = s
+                ${f0} + ${f1}
+            }
+        }
+    })
+}
+
+#[cfg(target = "wasm")]
+pub mod wasm_only = core::meta::fail(core::meta::DiagSite::Call, "must not run on evm")
+
+#[cfg(target = "evm")]
+pub mod evm_only = quote {
+    pub const ON_EVM: bool = true
+}
+
+static_assert(inline::ANSWER == 42)
+static_assert(api::FIELDS == 2)
+static_assert(with_closure::sum_fields(Seed { a: 10, b: 32 }) == 42)
+static_assert(evm_only::ON_EVM)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///mod_expr_generate_smoke.fe").unwrap();
+    let file = db.workspace().touch(&mut db, url, Some(source.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "unexpected gen diags:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let slots = file_generation_requests(&db, file);
+    assert_eq!(slots.len(), 4);
+    let ingot = file.containing_ingot(&db).expect("standalone ingot");
+    let RequestEvalOutcome::Ok(plan) = eval_module_request(&db, ingot, slots[1]) else {
+        panic!("expected api module plan");
+    };
+    assert!(
+        !plan.reflected_ingots.is_empty(),
+        "expected reflected_ingots evidence to be recorded for mod expr"
+    );
+
+    let top_mod = db.top_mod(file);
+    let hir_diags = db.run_on_top_mod(top_mod);
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected HIR diags:\n{}",
+        hir_diags.format_diags(&db)
+    );
+}
+
+#[test]
+fn mod_expr_generate_diagnostics_and_effect_isolation() {
+    // 1. Type mismatch: `42` instead of `Code<Item>` — reported ONCE, no duplicate wrapper error.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) =
+        collect_all_diags(&mut db, "mod_expr_type_mismatch", "pub mod bad = 42\n");
+    assert_eq!(
+        codes.len(),
+        1,
+        "expected single type mismatch diag:\n{formatted}"
+    );
+    assert!(
+        (formatted.contains("expected `Code<Item>`") || formatted.contains("type mismatch"))
+            && !formatted.contains("module generator expression failed"),
+        "unexpected type mismatch diag:\n{formatted}"
+    );
+
+    // 2. Missing non-compile-time effect.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "mod_expr_missing_effect",
+        r#"
+use core::meta::{Code, Item}
+pub struct Custom {}
+fn needs_custom() -> Code<Item> uses (Custom) {
+    core::meta::empty<Item>()
+}
+pub mod bad = needs_custom()
+"#,
+    );
+    assert!(!codes.is_empty(), "expected missing-effect error");
+    assert!(
+        formatted.contains("missing effect `Custom`")
+            && formatted
+                .contains("generated module expressions only receive compile-time root effects"),
+        "unexpected missing-effect diag:\n{formatted}"
+    );
+
+    // 3. Mutable compile-time effect rejected.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "mod_expr_mut_assets",
+        r#"
+use core::asset::Assets
+use core::meta::{Code, Item}
+fn needs_mut_assets() -> Code<Item> uses (mut Assets) {
+    core::meta::empty<Item>()
+}
+pub mod bad = needs_mut_assets()
+"#,
+    );
+    assert!(!codes.is_empty(), "expected mutable-Assets rejection");
+    assert!(
+        formatted.contains("Assets") || formatted.contains("missing effect"),
+        "unexpected mut-Assets diag:\n{formatted}"
+    );
+
+    // 4. Unrelated trait implemented for `CompileTime` must NOT leak into `mod = <expr>`.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "mod_expr_no_trait_leak",
+        r#"
+use core::meta::{Code, Item}
+use core::reflect::CompileTime
+pub trait Sneaky {}
+impl Sneaky for CompileTime {}
+fn needs_sneaky() -> Code<Item> uses (Sneaky) {
+    core::meta::empty<Item>()
+}
+pub mod bad = needs_sneaky()
+"#,
+    );
+    assert!(
+        !codes.is_empty(),
+        "unrelated trait on CompileTime must not leak"
+    );
+    assert!(
+        formatted.contains("missing effect `Sneaky`"),
+        "unexpected trait-leak diag:\n{formatted}"
+    );
+
+    // 5. `core::meta::fail(...)` preserves located user diagnostic.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "mod_expr_meta_fail",
+        r#"
+use core::meta::{DiagSite, fail}
+pub mod bad = fail(DiagSite::Call, "custom mod error")
+"#,
+    );
+    assert!(!codes.is_empty(), "expected fail() diagnostic");
+    assert!(
+        formatted.contains("custom mod error"),
+        "expected preserved fail() message, got:\n{formatted}"
+    );
+
+    // 6. Nested `mod inner = ...` inside generated output rejected.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "mod_expr_nested_rejected",
+        r#"
+pub mod outer = quote {
+    pub mod inner = quote {
+        pub const X: u256 = 1
+    }
+}
+"#,
+    );
+    assert!(!codes.is_empty(), "nested mod expr must be rejected");
+    assert!(
+        formatted.contains("nested generated module `mod ... = ...`"),
+        "unexpected nested-mod diag:\n{formatted}"
+    );
+}
+
+#[test]
+fn mod_expr_generate_rejects_untrusted_dependency_unsafe() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dep_dir = tmp.path().join("dep");
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+    std::fs::write(
+        dep_dir.join("fe.toml"),
+        "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, Item}
+pub fn unsafe_gen() -> Code<Item> {
+    let _x: u256 = unsafe { 1 }
+    quote {
+        pub const X: u256 = 1
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/lib.fe"),
+        "pub mod bad = dep::unsafe_gen()\n",
+    )
+    .unwrap();
+
+    let mut db = DriverDataBase::default();
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    assert!(!fe_driver::init_ingot(&mut db, &app_url));
+    let app_ingot = db
+        .workspace()
+        .containing_ingot(&db, app_url)
+        .expect("app ingot");
+    let diags = db.run_on_ingot(app_ingot);
+    assert!(
+        diags.has_errors(&db),
+        "untrusted dependency unsafe code must be rejected"
+    );
+    let formatted = diags.format_diags(&db);
+    assert!(
+        formatted.contains("unsafe"),
+        "expected unsafe trust diagnostic, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn mod_expr_generate_review_regressions() {
+    // 1. HIR pretty_print on top-level and nested expression-bodied modules does not panic.
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///mod_expr_pretty_print.fe").unwrap();
+    let file = db.workspace().touch(
+        &mut db,
+        url,
+        Some(
+            r#"
+pub mod top_gen = quote {
+    pub const A: u256 = 1
+}
+pub mod outer {
+    pub mod inner_gen = quote {
+        pub const B: u256 = 2
+    }
+}
+"#
+            .to_string(),
+        ),
+    );
+    let top_mod = db.top_mod(file);
+    let printed = top_mod.pretty_print(&db);
+    assert!(printed.contains("mod top_gen = "), "{printed}");
+    assert!(printed.contains("mod inner_gen = "), "{printed}");
+
+    // 2. `typed_body_for_body` recovers the generator expression's TypedBody.
+    let gen_mod = top_mod
+        .children_non_nested(&db)
+        .find_map(|item| match item {
+            hir::hir_def::ItemKind::Mod(m)
+                if m.name(&db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&db) == "top_gen") =>
+            {
+                Some(m)
+            }
+            _ => None,
+        })
+        .expect("top_gen module");
+    let gen_body = gen_mod.generate_body_item(&db).expect("top_gen body");
+    assert!(
+        hir::core::semantic::reference::typed_body_for_body(&db, gen_body).is_some(),
+        "expected typed_body_for_body to recover ModGenerate body"
+    );
+
+    // 3. Warning-only generator body still succeeds (matches `with (Provider)`).
+    let mut db = DriverDataBase::default();
+    let warn_src = r#"
+struct Cell {
+    word: u256,
+}
+impl Cell {
+    fn get_mut(mut self) -> mut u256 {
+        mut self.word
+    }
+}
+pub mod warned = {
+    var cell = Cell { word: 1 }
+    var copy = cell.get_mut()
+    copy += 1
+    quote {
+        pub const VAL: u256 = ${copy}
+    }
+}
+static_assert(warned::VAL == 2)
+"#;
+    let url = Url::parse("file:///mod_expr_warning_ok.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some(warn_src.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    assert!(
+        gen_diags.is_empty(),
+        "warning must not block generation:\n{}",
+        db.format_complete_diagnostics(&gen_diags)
+    );
+    let top_mod = db.top_mod(file);
+    let hir_diags = db.run_on_top_mod(top_mod);
+    let formatted_warn = hir_diags.format_diags(&db);
+    assert!(
+        !hir_diags.has_errors(&db),
+        "unexpected error for warning-only mod expr:\n{formatted_warn}"
+    );
+    assert!(
+        formatted_warn.contains("8-0121"),
+        "expected warning 8-0121 to be emitted:\n{formatted_warn}"
+    );
+
+    // 4. Function-local expression-bodied module with closure (`with_type_pat`) succeeds.
+    let mut db = DriverDataBase::default();
+    let local_src = r#"
+use core::meta::{BindMode, Code, Item, Pat, PatScope, with_type_pat}
+use core::reflect::Reflect
+
+pub struct Pair {
+    pub x: u256,
+    pub y: u256,
+}
+
+pub fn host() -> u256 {
+    mod local = {
+        with_type_pat<Item>(Pair, BindMode::Own, |_pat: Code<Pat>, _scope: PatScope| {
+            quote {
+                pub const LOCAL_VAL: u256 = 9
+            }
+        })
+    }
+    local::LOCAL_VAL
+}
+
+static_assert(host() == 9)
+"#;
+    let (codes, formatted) = collect_all_diags(&mut db, "mod_expr_func_local_closure", local_src);
+    assert!(
+        codes.is_empty(),
+        "function-local mod expr with closure should succeed:\n{formatted}"
+    );
+
+    // 5. Semantic access error inside generator body reports the original actionable
+    //    diagnostic without a duplicate generic wrapper error.
+    let mut db = DriverDataBase::default();
+    let access_src = r#"
+use core::meta::{Code, Item}
+struct Linear {
+    x: u256,
+}
+impl Linear {
+    fn get(self) -> u256 {
+        self.x
+    }
+}
+fn take(_ v: own Linear, _ k: u256) -> u256 {
+    v.x + k
+}
+pub mod bad = {
+    let v = Linear { x: 1 }
+    let _a = take(v, v.get())
+    core::meta::empty<Item>()
+}
+"#;
+    let (codes, formatted) = collect_all_diags(&mut db, "mod_expr_access_error", access_src);
+    assert!(
+        codes.iter().any(|c| c == "16-0002"),
+        "expected semantic access error 16-0002, got codes={codes:?}:\n{formatted}"
+    );
+    assert!(
+        !formatted.contains("body failed semantic checks before const evaluation"),
+        "expected original semantic access diagnostic without generic wrapper:\n{formatted}"
+    );
+
+    // 6. Function-local expression-bodied module followed on the next line by a `with`
+    //    effect-provider expression parses and evaluates cleanly.
+    let mut db = DriverDataBase::default();
+    let next_line_with_src = r#"
+fn read_effect() -> u256 uses (v: u256) {
+    v
+}
+
+pub fn host() -> u256 {
+    mod m = quote {
+        pub const X: u256 = 41
+    }
+    with (u256 = 1) {
+        m::X + read_effect()
+    }
+}
+
+static_assert(host() == 42)
+"#;
+    let (codes, formatted) =
+        collect_all_diags(&mut db, "mod_expr_next_line_with_expr", next_line_with_src);
+    assert!(
+        codes.is_empty(),
+        "next-line `with (...) {{ ... }}` after function-local mod expr should succeed:\n{formatted}"
+    );
+}

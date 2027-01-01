@@ -1,8 +1,8 @@
 use crate::{
     analysis::place::{Place, is_grant_place_expr, is_pointer_place_expr},
     hir_def::{
-        Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, ModeMarker, Partial, Pat,
-        PatId, Stmt, StmtId, TypeId as HirTypeId, scope_graph::ScopeId,
+        Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, Mod, ModeMarker, Partial,
+        Pat, PatId, Stmt, StmtId, TypeId as HirTypeId, scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
@@ -326,7 +326,9 @@ impl<'db> TyCheckEnv<'db> {
                 let assumptions = preds.extend_all_bounds(db);
                 (preds, assumptions)
             }
-            BodyOwner::AnonConstBody { .. } | BodyOwner::Const(_) => {
+            BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. } => {
                 let preds = const_body_assumptions(db, owner_scope);
                 let assumptions = preds.extend_all_bounds(db);
                 (preds, assumptions)
@@ -417,7 +419,9 @@ impl<'db> TyCheckEnv<'db> {
                 env.input_bindings = bindings.inputs;
                 env.param_products = bindings.products;
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => {}
+            BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
+            | BodyOwner::AnonConstBody { .. } => {}
             BodyOwner::ContractInit { contract } => {
                 let Some(init) = contract.init(db) else {
                     return Ok(env);
@@ -480,7 +484,7 @@ impl<'db> TyCheckEnv<'db> {
                     self.register_const_effect_bindings(const_);
                 }
             }
-            BodyOwner::Closure { .. } => {}
+            BodyOwner::ModGenerate { .. } | BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
@@ -577,6 +581,7 @@ impl<'db> TyCheckEnv<'db> {
             )),
             BodyOwner::Func(_, _)
             | BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::Closure { .. } => None,
         }
@@ -642,6 +647,9 @@ impl<'db> TyCheckEnv<'db> {
         match site {
             EffectParamSite::Func(func, _) => func.scope(),
             EffectParamSite::Const(const_) => const_.scope(),
+            EffectParamSite::ModGenerate(mod_) => {
+                mod_.scope().parent(self.db).unwrap_or_else(|| mod_.scope())
+            }
             EffectParamSite::Contract(contract)
             | EffectParamSite::ContractInit { contract }
             | EffectParamSite::ContractRecvArm { contract, .. } => contract.scope(),
@@ -710,6 +718,7 @@ impl<'db> TyCheckEnv<'db> {
         match site {
             EffectParamSite::Func(func, _) => func.scope().data(self.db).quote_frame_id,
             EffectParamSite::Const(const_) => const_.scope().data(self.db).quote_frame_id,
+            EffectParamSite::ModGenerate(mod_) => mod_.scope().data(self.db).quote_frame_id,
             EffectParamSite::Contract(contract)
             | EffectParamSite::ContractInit { contract }
             | EffectParamSite::ContractRecvArm { contract, .. } => {
@@ -1050,6 +1059,12 @@ impl<'db> TyCheckEnv<'db> {
                     TyId::invalid(self.db, InvalidCause::Other)
                 }
             }
+            BodyOwner::ModGenerate { .. } => crate::core::meta::code_ty_for_kind(
+                self.db,
+                self.owner_scope,
+                crate::core::meta::CodeKind::Item,
+            )
+            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other)),
             BodyOwner::AnonConstBody { expected, .. } => {
                 if expected.is_star_kind(self.db) {
                     expected
@@ -2023,6 +2038,7 @@ impl<'db> TyChecker<'db> {
         match self.env.owner {
             BodyOwner::Func(func, mode) => self.seed_func_effect_witnesses(func, mode),
             BodyOwner::Const(const_) => self.seed_const_effect_witnesses(const_),
+            BodyOwner::ModGenerate { mod_, .. } => self.seed_mod_generate_effect_witnesses(mod_),
             BodyOwner::AnonConstBody { body, .. } => {
                 if let Some(ItemKind::Const(const_)) = body.scope().parent_item(self.db)
                     && const_.body(self.db).to_opt() == Some(body)
@@ -2038,8 +2054,16 @@ impl<'db> TyChecker<'db> {
     }
 
     fn seed_const_effect_witnesses(&mut self, const_: Const<'db>) {
+        self.seed_site_effect_witnesses(EffectParamSite::Const(const_), const_.scope());
+    }
+
+    fn seed_mod_generate_effect_witnesses(&mut self, mod_: Mod<'db>) {
+        let parent_scope = mod_.scope().parent(self.db).unwrap_or_else(|| mod_.scope());
+        self.seed_site_effect_witnesses(EffectParamSite::ModGenerate(mod_), parent_scope);
+    }
+
+    fn seed_site_effect_witnesses(&mut self, site: EffectParamSite<'db>, scope: ScopeId<'db>) {
         let assumptions = self.env.base_assumptions();
-        let site = EffectParamSite::Const(const_);
 
         for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
             if !matches!(
@@ -2063,20 +2087,12 @@ impl<'db> TyChecker<'db> {
             };
 
             if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, &binding)
-                && let Some(forwarder) = seed_forwarder_from_requirement(
-                    self,
-                    &req,
-                    provided,
-                    const_.scope(),
-                    assumptions,
-                )
+                && let Some(forwarder) =
+                    seed_forwarder_from_requirement(self, &req, provided, scope, assumptions)
             {
-                self.env.effect_env_mut().insert_forwarder(
-                    self.db,
-                    forwarder,
-                    const_.scope(),
-                    assumptions,
-                );
+                self.env
+                    .effect_env_mut()
+                    .insert_forwarder(self.db, forwarder, scope, assumptions);
             }
         }
     }
@@ -2294,6 +2310,9 @@ pub enum EffectParamSite<'db> {
     Func(Func<'db>, Option<BorrowKind>),
     /// A `const` item's effects (e.g., `const X: T uses (Reflect) = ...`).
     Const(Const<'db>),
+    /// Implicit compile-time effects (`CompileTime`, `Reflect`, `Assets`) for
+    /// an expression-bodied generated module (`mod name = <expr>`).
+    ModGenerate(Mod<'db>),
     Contract(Contract<'db>),
     ContractInit {
         contract: Contract<'db>,
@@ -2512,6 +2531,7 @@ fn effect_param_name<'db>(
     match site {
         EffectParamSite::Func(func, _) => func.effect_params(db).nth(idx).and_then(|p| p.name(db)),
         EffectParamSite::Const(const_) => const_.effects(db).data(db).get(idx).and_then(|p| p.name),
+        EffectParamSite::ModGenerate(_) => None,
         EffectParamSite::Contract(contract) => {
             contract.effects(db).data(db).get(idx).and_then(|p| p.name)
         }
@@ -2549,6 +2569,7 @@ pub(super) fn effect_param_span<'db>(
             .param_idx(func.effect_origin(db, idx))
             .into(),
         EffectParamSite::Const(const_) => const_.span().effects().param_idx(idx).into(),
+        EffectParamSite::ModGenerate(mod_) => mod_.span().into(),
         EffectParamSite::Contract(contract) => contract.span().effects().param_idx(idx).into(),
         EffectParamSite::ContractInit { contract } => {
             contract.span().init_block().effects().param_idx(idx).into()

@@ -5,7 +5,8 @@ use crate::span::{DynLazySpan, types::LazyTySpan};
 use crate::{
     analysis::HirAnalysisDb,
     hir_def::{
-        Body, Const, Contract, EffectParamListId, Func, ImplTrait, TypeId, scope_graph::ScopeId,
+        Body, Const, Contract, EffectParamListId, Func, ImplTrait, Mod, TypeId,
+        scope_graph::ScopeId,
     },
     span::item::LazyRecvArmSpan,
 };
@@ -18,6 +19,10 @@ pub enum BodyOwner<'db> {
     /// function: one body per mode.
     Func(Func<'db>, Option<BorrowKind>),
     Const(Const<'db>),
+    ModGenerate {
+        mod_: Mod<'db>,
+        body: Body<'db>,
+    },
     AnonConstBody {
         body: Body<'db>,
         expected: TyId<'db>,
@@ -192,6 +197,22 @@ impl<'db> BodyOwner<'db> {
         }
     }
 
+    /// Returns `BodyOwner::ModGenerate` if `body` is the generator expression
+    /// body of a `mod name = <expr>` item declared in `body`'s enclosing scope
+    /// (module, nested module, or function block).
+    pub fn mod_generate_for_body(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> Option<Self> {
+        let parent_scope = body.scope().parent(db)?;
+        let parent_graph = parent_scope.scope_graph(db);
+        parent_graph
+            .child_items(parent_scope)
+            .find_map(|item| match item {
+                ItemKind::Mod(mod_) if mod_.generate_body_item(db) == Some(body) => {
+                    Some(Self::ModGenerate { mod_, body })
+                }
+                _ => None,
+            })
+    }
+
     /// The owner of the item body that defines the closure `def`: a `mut?`
     /// function's body at the mode `def` was defined at.
     pub fn closure_parent(db: &'db dyn HirAnalysisDb, def: ClosureDef<'db>) -> Option<Self> {
@@ -200,6 +221,9 @@ impl<'db> BodyOwner<'db> {
             && func.body(db) == Some(body)
         {
             return Some(Self::Func(func, def.mode));
+        }
+        if let Some(mod_gen) = Self::mod_generate_for_body(db, body) {
+            return Some(mod_gen);
         }
         match body.scope().parent_item(db)? {
             ItemKind::Const(const_) if const_.body(db).to_opt() == Some(body) => {
@@ -290,9 +314,10 @@ impl<'db> BodyOwner<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> Option<crate::hir_def::ContractRecvArm<'db>> {
         match self {
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {
-                None
-            }
+            BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Closure { .. } => None,
             BodyOwner::ContractInit { .. } => None,
             BodyOwner::ContractRecvArm {
                 contract,
@@ -307,7 +332,9 @@ impl<'db> BodyOwner<'db> {
         match self {
             BodyOwner::Func(func, _) => func.body(db),
             BodyOwner::Const(const_) => const_.body(db).to_opt(),
-            BodyOwner::AnonConstBody { body, .. } => Some(body),
+            BodyOwner::ModGenerate { body, .. } | BodyOwner::AnonConstBody { body, .. } => {
+                Some(body)
+            }
             BodyOwner::ContractInit { contract } => Some(contract.init(db)?.body(db)),
             BodyOwner::ContractRecvArm {
                 contract,
@@ -327,7 +354,9 @@ impl<'db> BodyOwner<'db> {
         match self {
             BodyOwner::Func(func, _) => func.scope(),
             BodyOwner::Const(const_) => const_.scope(),
-            BodyOwner::AnonConstBody { body, .. } => body.scope(),
+            BodyOwner::ModGenerate { body, .. } | BodyOwner::AnonConstBody { body, .. } => {
+                body.scope()
+            }
             BodyOwner::ContractInit { contract } => contract.scope(),
             BodyOwner::ContractRecvArm { contract, .. } => contract.scope(),
             BodyOwner::Closure { def, .. } => def.body.scope(),
@@ -337,9 +366,10 @@ impl<'db> BodyOwner<'db> {
     pub fn effects(self, db: &'db dyn HirAnalysisDb) -> EffectParamListId<'db> {
         match self {
             BodyOwner::Func(func, _) => func.effects(db),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {
-                EffectParamListId::new(db, Vec::new())
-            }
+            BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Closure { .. } => EffectParamListId::new(db, Vec::new()),
             BodyOwner::ContractInit { contract } => contract.init(db).map_or_else(
                 || EffectParamListId::new(db, Vec::new()),
                 |init| init.effects(db),
@@ -363,9 +393,10 @@ impl<'db> BodyOwner<'db> {
                 .param_idx(func.effect_origin(db, idx))
                 .ty()
                 .into(),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {
-                DynLazySpan::invalid()
-            }
+            BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Closure { .. } => DynLazySpan::invalid(),
             BodyOwner::ContractInit { contract } => contract
                 .span()
                 .init_block()

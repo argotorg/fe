@@ -431,6 +431,21 @@ pub(crate) fn eval_generate_hook<'db>(
     eval_meta_hook(db, key, grants, root, None)
 }
 
+fn compile_time_root_value<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> CtfeValue<'db> {
+    let fields = ty
+        .field_types(db)
+        .into_iter()
+        .map(|field_ty| {
+            if field_ty.is_struct(db) {
+                CtfeConstValue::struct_(field_ty, Vec::new())
+            } else {
+                CtfeConstValue::unit()
+            }
+        })
+        .collect();
+    CtfeValue::Value(CtfeConstValue::struct_(ty, fields))
+}
+
 fn eval_meta_hook<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
@@ -453,18 +468,7 @@ fn eval_meta_hook<'db>(
 
     let mut effects = Vec::new();
     if let Some(compile_time_ty) = grants.root {
-        let fields = compile_time_ty
-            .field_types(db)
-            .into_iter()
-            .map(|field_ty| {
-                if field_ty.is_struct(db) {
-                    CtfeConstValue::struct_(field_ty, Vec::new())
-                } else {
-                    CtfeConstValue::unit()
-                }
-            })
-            .collect();
-        let root_val = CtfeValue::Value(CtfeConstValue::struct_(compile_time_ty, fields));
+        let root_val = compile_time_root_value(db, compile_time_ty);
         for binding in key.effect_providers(db).providers(db) {
             effects.push((binding.provider_idx, root_val.clone()));
         }
@@ -1844,6 +1848,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 })
                 .collect::<Vec<_>>(),
             BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::ContractInit { .. }
             | BodyOwner::ContractRecvArm { .. } => Vec::new(),
@@ -1915,19 +1920,41 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .into());
                     }
                     if !is_mut && ty.is_core_compile_time_root(self.db) {
-                        let fields = ty
-                            .field_types(self.db)
-                            .into_iter()
-                            .map(|field_ty| {
-                                if field_ty.is_struct(self.db) {
-                                    CtfeConstValue::struct_(field_ty, Vec::new())
-                                } else {
-                                    CtfeConstValue::unit()
-                                }
-                            })
-                            .collect();
                         locals[local.index()] =
-                            CtfeSlot::Init(CtfeValue::Value(CtfeConstValue::struct_(ty, fields)));
+                            CtfeSlot::Init(compile_time_root_value(self.db, ty));
+                    } else {
+                        return Err(CtfeError::NotConstEvaluable { origin }.into());
+                    }
+                }
+            }
+        }
+        // Supply the root `CompileTime` capability for expression-bodied
+        // generated modules (`mod name = <expr>`).
+        if let BodyOwner::ModGenerate { mod_, .. } = instance.key(self.db).owner(self.db) {
+            for &local in &body.entry_locals {
+                let Some(local_info) = body.local(local) else {
+                    continue;
+                };
+                if let Some(LocalBinding::EffectParam {
+                    site: EffectParamSite::ModGenerate(site_mod),
+                    is_mut,
+                    ..
+                }) = local_info.source
+                    && site_mod == mod_
+                {
+                    let ty = local_info.ty;
+                    if !self.config.profile.allows_reflection()
+                        || !self.config.profile.allows_assets()
+                    {
+                        return Err(CtfeError::CapabilityDenied {
+                            origin,
+                            required: EvalProfile::ReflectAndAssets,
+                        }
+                        .into());
+                    }
+                    if !is_mut && ty.is_core_compile_time_root(self.db) {
+                        locals[local.index()] =
+                            CtfeSlot::Init(compile_time_root_value(self.db, ty));
                     } else {
                         return Err(CtfeError::NotConstEvaluable { origin }.into());
                     }
@@ -2144,6 +2171,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             owner @ (BodyOwner::Func(_, _)
             | BodyOwner::Closure { .. }
             | BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
             | BodyOwner::AnonConstBody { .. }) => {
                 if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
                     self.admit_instance_effects(instance.key(self.db), origin)?;
