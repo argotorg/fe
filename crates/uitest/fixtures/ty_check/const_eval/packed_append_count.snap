@@ -9,9 +9,9 @@ error[3-0073]: assertion failed in const context
  25 │ const SHORT: PackedBytes<2> = (Short {}, "x" as String<1>).as_bytes()
     │                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/bytes.fe:245:9
+    ┌─ src/bytes.fe:254:9
     │
-245 │         assert!(self.len - start == T::N)
+254 │         assert!(self.len - start == T::N)
     │         --------------------------------- `assert!` evaluated to `false`
 
 error[3-0073]: assertion failed in const context
@@ -20,9 +20,9 @@ error[3-0073]: assertion failed in const context
  26 │ const LONG: PackedBytes<2> = (Long {}, "x" as String<1>).as_bytes()
     │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/bytes.fe:245:9
+    ┌─ src/bytes.fe:254:9
     │
-245 │         assert!(self.len - start == T::N)
+254 │         assert!(self.len - start == T::N)
     │         --------------------------------- `assert!` evaluated to `false`
 
 error[3-0073]: assertion failed in const context
@@ -31,9 +31,9 @@ error[3-0073]: assertion failed in const context
  27 │ const COMPENSATING: PackedBytes<2> = (Short {}, Long {}).as_bytes()
     │                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/bytes.fe:245:9
+    ┌─ src/bytes.fe:254:9
     │
-245 │         assert!(self.len - start == T::N)
+254 │         assert!(self.len - start == T::N)
     │         --------------------------------- `assert!` evaluated to `false`
 
 error[3-0073]: assertion failed in const context
@@ -42,9 +42,9 @@ error[3-0073]: assertion failed in const context
  28 │ const ZERO: PackedBytes<1> = (ZeroLong {}, "x" as String<1>).as_bytes()
     │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/bytes.fe:245:9
+    ┌─ src/bytes.fe:254:9
     │
-245 │         assert!(self.len - start == T::N)
+254 │         assert!(self.len - start == T::N)
     │         --------------------------------- `assert!` evaluated to `false`
 
 error[3-0073]: assertion failed in const context
@@ -53,9 +53,9 @@ error[3-0073]: assertion failed in const context
  29 │ const EMPTY_OVERFLOW: PackedBytes<0> = ZeroLong {}.as_bytes()
     │                                        ^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/bytes.fe:261:9
+    ┌─ src/bytes.fe:270:9
     │
-261 │         assert!(width <= M - self.len)
+270 │         assert!(width <= M - self.len)
     │         ------------------------------ `assert!` evaluated to `false`
 
 error[3-0073]: assertion failed in const context

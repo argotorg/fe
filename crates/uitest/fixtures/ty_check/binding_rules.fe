@@ -46,7 +46,7 @@ fn bounded<T: Copy>(_ a: MemArray<T>) -> T {
     x
 }
 
-fn unbounded<T>(_ a: MemArray<T>) {
+fn unbounded<T: Droppable>(_ a: MemArray<T>) {
     let x = a[0]
 }
 

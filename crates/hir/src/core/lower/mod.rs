@@ -233,6 +233,21 @@ pub(crate) fn top_mod_attributes_impl<'db>(
     )
 }
 
+pub(crate) use attr::DefaultBounds;
+
+/// Read the authored empty or singleton list without consulting generated items.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn default_bounds_header<'db>(
+    db: &'db dyn HirDb,
+    module: TopLevelMod<'db>,
+) -> Option<DefaultBounds> {
+    use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
+    let attrs = top_mod_ast(db, module).items()?.inner_attr_list()?;
+    let attr = attrs.normal_attrs_named("default_bounds").next()?;
+    let in_core = is_authorized_builtin_library(db, module.ingot(db), BuiltinLibrary::Core);
+    attr::read_default_bounds(&attr, in_core)
+}
+
 pub(crate) fn top_mod_ast(db: &dyn HirDb, top_mod: TopLevelMod) -> ast::Root {
     let node = SyntaxNode::new_root(parse_file_impl(db, top_mod.file(db)).root.clone());
     // This cast never fails even if the file content is empty.

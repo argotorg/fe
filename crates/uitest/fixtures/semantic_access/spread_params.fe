@@ -25,7 +25,7 @@ fn product_part<F: Apply<((mut u256, ref u256),)>>(_ f: own F) {
 }
 
 // Accepted: disjoint fields.
-fn disjoint<F: Apply<(mut u256, ref u256)>>(_ f: own F) {
+fn disjoint<F: Apply<(mut u256, ref u256)> + Droppable>(_ f: own F) {
     var p = Pair { a: 1, b: 2 }
     f.apply(mut p.a, p.b)
 }

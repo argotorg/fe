@@ -1,0 +1,290 @@
+use core::AsBytes
+use core::codec::{ByteCursor, ByteSeq, ByteSink, CodecError}
+use core::marker::Copy
+use core::num::IntDowncast
+use core::ops::CheckedAdd
+use core::option::Option
+use core::panic
+use core::result::Result
+use ingot::error::SolError
+
+/// Solidity ABI word size in bytes.
+pub const WORD_BYTES: usize = 32
+
+/// Maximum supported ABI byte offset or length (`2^64 - 1`).
+pub const MAX_SOL_OFFSET: u256 = 0xffffffffffffffff
+
+/// Checked `usize` addition for `encoded_len` calculations.
+pub const fn checked_add_len(_ a: usize, _ b: usize) -> usize {
+    match a.checked_add(b) {
+        Option::Some(v) => v,
+        Option::None => panic(),
+    }
+}
+
+/// Number of base-10 digits in `value` (at least 1).
+pub const fn decimal_digits(_ value: usize) -> usize {
+    var rem = value
+    var digits: usize = 1
+    while rem >= 10 {
+        rem /= 10
+        digits += 1
+    }
+    digits
+}
+
+/// Static Solidity ABI head/tail layout metadata.
+///
+/// Invariants:
+/// - `IS_FIXED ==> FIXED_SIZE == HEAD_SIZE`
+/// - `!IS_FIXED ==> FIXED_SIZE == 0`
+/// - When embedded as a field of an enclosing struct or array, a field occupies
+///   `HEAD_SIZE` bytes if `IS_FIXED`, or `WORD_BYTES` (32) bytes if `!IS_FIXED`.
+pub trait SolLayout {
+    const IS_FIXED: bool
+    const HEAD_SIZE: usize
+    const FIXED_SIZE: usize
+    /// A tuple represents all the top-level results of the operation.
+    const IS_PARAM_LIST: bool
+}
+
+/// The destination supplies the effects needed to encode the value.
+pub trait SolEncode: SolLayout {
+    fn encoded_len(self) -> usize
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+}
+
+/// Solidity ABI decoder with explicit offset-table policy separation:
+/// - `decode_permissive`: matches `solc` calldata decoding (allows gaps,
+///   unaligned offsets, absent zero padding, and trailing bytes while keeping
+///   scalar canonicality strict).
+/// - `decode_canonical`: enforces strict canonical framing (monotone offsets, zero padding, and exact cursor exhaustion).
+pub trait SolDecode: SolLayout {
+    /// Borrow one source and pass only the positions to each child decoder.
+    fn read_permissive<I: SolInput>(_ input: I, _ span: SolSpan<I>) -> Result<SolError, Self>
+    fn read_canonical<I: SolInput>(_ input: I, _ span: SolSpan<I>) -> Result<SolError, Self>
+
+    fn decode_permissive<S: ByteSeq>(_ cursor: ByteCursor<S>) -> Result<SolError, Self> {
+        Self::read_permissive(cursor, bounds(cursor))
+    }
+
+    fn decode_canonical<S: ByteSeq>(_ cursor: ByteCursor<S>) -> Result<SolError, Self> {
+        Self::read_canonical(cursor, bounds(cursor))
+    }
+}
+
+/// A range of bytes in a particular kind of input. Offsets in an ABI record
+/// are relative to its start. Errors report positions in the original input.
+pub struct SolSpan<I> { start: usize, len: usize }
+impl<I> Copy for SolSpan<I> {}
+
+pub(ingot) fn full_span<S: ByteSeq>(_ src: S) -> SolSpan<S> {
+    SolSpan { start: 0, len: src.byte_len() }
+}
+
+pub(ingot) fn bounds<S: ByteSeq>(_ cursor: ByteCursor<S>) -> SolSpan<ByteCursor<S>> {
+    SolSpan { start: cursor.position(), len: cursor.remaining() }
+}
+
+impl<I> SolSpan<I> {
+    pub fn len(self) -> usize {
+        self.len
+    }
+
+    fn fits(self, _ end: usize, _ at: usize, _ width: usize) -> bool {
+        self.start <= end
+            && self.len <= end - self.start
+            && at <= self.len
+            && width <= self.len - at
+    }
+
+    pub fn require(self, _ size: usize, _ exact: bool) -> Result<SolError, ()> {
+        if size > self.len {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        if exact && size != self.len {
+            return Result::Err(
+                SolError::from_codec(
+                    CodecError::TrailingBytes {
+                        pos: self.start + size,
+                        end: self.start + self.len,
+                    },
+                ),
+            )
+        }
+        Result::Ok(())
+    }
+
+    pub fn slice(self, _ at: usize, _ size: usize) -> Result<SolError, Self> {
+        if at > self.len || size > self.len - at {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        Result::Ok(Self { start: self.start + at, len: size })
+    }
+}
+
+/// A field decoder can read through its span or lend a subrange to a child.
+/// The source has no Copy requirement, even for a record of dynamic fields.
+pub trait SolInput {
+    fn byte_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u8>
+    fn word_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u256>
+
+    fn word(self, _ span: SolSpan<Self>, _ exact: bool) -> Result<SolError, u256> {
+        match span.require(WORD_BYTES, exact) {
+            Result::Ok(()) => self.word_at(span, 0),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    // Check the whole word against this field before narrowing it.
+    fn offset_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, usize> {
+        let word = match self.word_at(span, at) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                return Result::Err(e)
+            },
+        }
+        if word > MAX_SOL_OFFSET || word > (span.len() as u256) {
+            return Result::Err(SolError::InvalidOffset { offset: word })
+        }
+        Result::Ok(word.downcast_truncate())
+    }
+
+    fn permissive<T: SolDecode>(self, _ span: SolSpan<Self>, _ at: usize, _ size: usize) -> Result<
+        SolError,
+        T,
+    > {
+        match span.slice(at, size) {
+            Result::Ok(child) => T::read_permissive(self, child),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    fn canonical<T: SolDecode>(self, _ span: SolSpan<Self>, _ at: usize, _ size: usize) -> Result<
+        SolError,
+        T,
+    > {
+        match span.slice(at, size) {
+            Result::Ok(child) => T::read_canonical(self, child),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+}
+
+// Pass a borrowed source straight to the decoder. A range can originate
+// from another source of the same type, so check it against this one too.
+impl<S: ByteSeq> SolInput for S {
+    fn byte_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u8> {
+        if !span.fits(self.byte_len(), at, 1) {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        Result::Ok(<S as ByteSeq>::byte_at(self, span.start + at))
+    }
+
+    fn word_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u256> {
+        if !span.fits(self.byte_len(), at, WORD_BYTES) {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        Result::Ok(self.be_uint_at<32>(span.start + at))
+    }
+}
+
+impl<S: ByteSeq> SolInput for ByteCursor<S> {
+    fn byte_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u8> {
+        if span.start < self.position() || !span.fits(self.end(), at, 1) {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        match self.peek_at(span.start - self.position() + at) {
+            Result::Ok(b) => Result::Ok(b),
+            Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        }
+    }
+
+    fn word_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u256> {
+        if span.start < self.position() || !span.fits(self.end(), at, WORD_BYTES) {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        match self.peek_be_uint_at<32>(span.start - self.position() + at) {
+            Result::Ok(w) => Result::Ok(w),
+            Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        }
+    }
+}
+
+/// Canonical Solidity ABI type signature projection (one-way `AsBytes` view).
+pub trait SolCompat {
+    type S: AsBytes + Copy
+    const SOL_TYPE: Self::S
+}
+
+// A single dynamic result occupies one offset in the return list. A tuple
+// already is the return list, so its field offsets are relative to byte zero.
+const fn return_offset<T: SolLayout>() -> usize {
+    if T::IS_FIXED || T::IS_PARAM_LIST {
+        0
+    } else {
+        WORD_BYTES
+    }
+}
+
+/// Number of bytes a Solidity caller expects, including the outer offset if any.
+pub fn sol_return_len<T: SolEncode>(_ value: T) -> usize {
+    checked_add_len(return_offset<T>(), value.encoded_len())
+}
+
+/// Encode a top-level function result. Use encode_sol_to for a bare payload.
+pub fn encode_sol_return_to<T: SolEncode, K: ByteSink>(_ value: T, _ sink: own K) -> Result<
+    SolError,
+    K::Output,
+>
+uses K::E
+{
+    let offset = return_offset<T>()
+    if offset == 0 {
+        return encode_sol_to(value, sink)
+    }
+    match sink.write_be_u256(offset as u256) {
+        Result::Ok(next) => encode_sol_to(value, next),
+        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+    }
+}
+
+/// Encodes `val` into `sink` and finalizes the sink output.
+pub fn encode_sol_to<T: SolEncode, K: ByteSink>(_ val: T, _ sink: own K) -> Result<
+    SolError,
+    K::Output,
+>
+uses K::E
+{
+    let s1 = match val.encode_to(sink) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    match s1.finish() {
+        Result::Ok(out) => Result::Ok(out),
+        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+    }
+}
+
+/// Decodes `T` from `src` under the permissive (`solc`-compatible) policy.
+pub fn decode_sol_permissive<T: SolDecode, S: ByteSeq>(_ src: S) -> Result<SolError, T> {
+    T::read_permissive(src, full_span(src))
+}
+
+/// Decodes `T` from `src` under the strict canonical policy.
+pub fn decode_sol_canonical<T: SolDecode, S: ByteSeq>(_ src: S) -> Result<SolError, T> {
+    T::read_canonical(src, full_span(src))
+}
+
+/// Returns the head width occupied by a field of type `T` inside an enclosing
+/// composite (`T::HEAD_SIZE` if fixed, otherwise `WORD_BYTES`).
+pub const fn field_head_size<T: SolLayout>() -> usize {
+    if T::IS_FIXED {
+        T::HEAD_SIZE
+    } else {
+        WORD_BYTES
+    }
+}

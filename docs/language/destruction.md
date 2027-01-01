@@ -1,11 +1,73 @@
 # Destruction and memory owners
 
-Every owned value is destroyed exactly once, when its owner gives it up. No
-call is written for it: the compiler inserts each destruction where the
-value's lifetime ends, and a type that holds a resource releases it in its
-`core::ops::Drop` implementation.
+An owned value can move to another owner, be consumed explicitly or be
+destroyed when its lifetime ends. Fe checks whether it may be left for
+automatic destruction. A type can also supply a cleanup function to run
+at that point.
+
+## When an operation needs an answer
+
+A carried value must be accounted for on every normally returning path.
+For example, an accepted call may leave the service responsible for a reply
+even after it has computed the result.
+
+```fe
+pub carry struct Pending { slot: usize }
+
+impl Pending {
+    pub fn finish(own self, _ answer: u32) -> (usize, u32) {
+        let Pending { slot } = self
+        (slot, answer)
+    }
+}
+
+fn relay<T>(_ value: own T) -> T { value }
+```
+
+With the [current prelude](../../ingots/core/src/prelude.fe), `relay` can
+transfer a `Pending`. Its new owner still owes the reply. Calling `finish`
+twice would reuse a moved value. Returning early without passing it on,
+overwriting it or discarding it with `_` would lose the obligation.
+
+Only the defining module can construct a `Pending` or open one with an
+owned pattern. Opening consumes the enclosing obligation. Each carried
+field must still be accounted for. An ordinary struct or enum containing
+a carried value inherits the obligation through that field.
+
+Fe checks how the value is used. The service must still put the answer in
+the right slot. The check promises neither eventual service nor cleanup
+after a panic.
+
+## Which generic functions can discard a value?
+
+`Droppable` grants permission to leave a value behind. Fe derives this
+permission from the owned parts of an ordinary value. A `carry struct`
+does not have it, even when all of its fields do. Both `Copy` and `Drop`
+require `Droppable`.
+
+```fe
+fn discard<T: Droppable>(_ unused: own T) {}
+fn transfer<T: ?Droppable>(_ value: own T) -> T { value }
+```
+
+An ingot can choose a default for fresh generic parameters at the top of
+its root file. With no header it inherits the prelude's choice.
+
+- `#![default_bounds()]` leaves `T` unrestricted. A relay can accept a
+  carried value. A body that discards its argument must require permission,
+  as `discard` does above.
+- `#![default_bounds(core::marker::Droppable)]` adds that requirement to
+  `T`. The same relay now rejects a carried argument. `?Droppable` removes
+  the implicit requirement for `transfer`, which accepts both kinds of
+  values. It grants no permission to discard them.
+
+A caller uses the bounds of the declaration it calls. A generator's own
+functions keep their original bounds. Declarations it emits use the
+receiving ingot's default, just like handwritten declarations there.
 
 ## When values are destroyed
+
+These rules apply to values that may be left for automatic destruction.
 
 - A binding is destroyed at the end of the block that binds it, after the
   bindings declared after it. A `var` declared without a value belongs to
@@ -54,8 +116,9 @@ A value that moved is not destroyed where it moved from, and a partial move
 destroys only the fields left behind. Where a value moved on some paths
 only, a flag decides at run time.
 
-`core::mem::drop(x)` ends a value's lifetime early, and `core::mem::forget(x)`
-gives it up without destroying it, which leaks what it owns but is safe.
+Both `core::mem::drop(x)` and `core::mem::forget(x)` require `Droppable`.
+The first ends a value's lifetime early. The second skips destruction
+and can leak resources.
 
 Destroying a value runs its type's `drop`, if the type implements `Drop`,
 then destroys its fields in declaration order: an enum's are those of the

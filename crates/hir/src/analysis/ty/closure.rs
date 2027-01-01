@@ -1,13 +1,12 @@
 //! Builtin implementations of the core callable traits for closures and
 //! function items.
 //!
-//! A callable value implements `Fn<A>` and `FnMut<A>` of `core::functional`,
+//! A callable value implements `FnOnce<A>` of `core::functional`,
 //! where `A` is the shape of its own parameter list, without HIR `impl`
-//! items: `Out` is its result and `E` the effects a call runs, those a
-//! closure's body uses or a function's own. A closure's body only reads its
-//! captures and a function item holds nothing, so the `FnMut` implementation
-//! is the `Fn` one. The trait solver, normalizer, method selection and callee
-//! resolution derive the relationship from here.
+//! items. Reusable values also implement `Fn<A>` and `FnMut<A>`. `Out`
+//! is the result and `E` the effects a call runs. The trait solver,
+//! normalizer, method selection and callee resolution derive the
+//! relationship from here.
 
 use crate::hir_def::ModeMarker;
 use common::indexmap::IndexMap;
@@ -17,11 +16,13 @@ use salsa::SalsaValue;
 use super::{
     binder::Binder,
     corelib::resolve_core_trait,
+    disposal::ty_discard_status,
     effects::rows::RowComponent,
     shape::Shape,
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
+    trait_resolution::PredicateListId,
     ty_check::{BodyOwner, EffectParamSite, infer_body},
-    ty_def::{ClosureDef, ClosureTy, TyBase, TyData, TyId},
+    ty_def::{ClosureCallKind, ClosureDef, ClosureTy, TyBase, TyData, TyId, TyVarSort},
 };
 use crate::{
     analysis::HirAnalysisDb,
@@ -32,25 +33,31 @@ use crate::{
     },
 };
 
-/// A core callable trait, `Fn` or `FnMut`: whether its receiver is
-/// `mut self`.
+/// A core callable trait, identified by its canonical Fe declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CallableTrait {
-    pub(crate) mut_receiver: bool,
+pub(crate) enum CallableTrait {
+    Fn,
+    FnMut,
+    FnOnce,
 }
 
 impl CallableTrait {
-    /// The callable trait `trait_` is, if it is `Fn` or `FnMut` of
-    /// `core::functional`.
     pub(crate) fn of<'db>(db: &'db dyn HirAnalysisDb, trait_: Trait<'db>) -> Option<Self> {
         let this = match trait_.name(db).to_opt()?.data(db).as_str() {
-            "Fn" => Self {
-                mut_receiver: false,
-            },
-            "FnMut" => Self { mut_receiver: true },
+            "Fn" => Self::Fn,
+            "FnMut" => Self::FnMut,
+            "FnOnce" => Self::FnOnce,
             _ => return None,
         };
         (this.trait_(db, trait_.scope()) == Some(trait_)).then_some(this)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Fn => "Fn",
+            Self::FnMut => "FnMut",
+            Self::FnOnce => "FnOnce",
+        }
     }
 
     pub(crate) fn trait_<'db>(
@@ -58,18 +65,71 @@ impl CallableTrait {
         db: &'db dyn HirAnalysisDb,
         scope: ScopeId<'db>,
     ) -> Option<Trait<'db>> {
-        let name = if self.mut_receiver { "FnMut" } else { "Fn" };
-        resolve_core_trait(db, scope, &["functional", name])
+        resolve_core_trait(db, scope, &["functional", self.name()])
     }
 
-    /// The trait's method: `call`, or `call_mut` for a `mut` receiver.
     pub(crate) fn method(self) -> &'static str {
-        if self.mut_receiver {
-            "call_mut"
-        } else {
-            "call"
+        match self {
+            Self::Fn => "call",
+            Self::FnMut => "call_mut",
+            Self::FnOnce => "call_once",
         }
     }
+
+    fn receiver(self) -> FuncParamMode {
+        match self {
+            Self::Fn => FuncParamMode::View,
+            Self::FnMut => FuncParamMode::Mut,
+            Self::FnOnce => FuncParamMode::Own,
+        }
+    }
+}
+
+impl<'db> ClosureCallKind<'db> {
+    pub(crate) fn classify(
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+        captures: &[TyId<'db>],
+    ) -> Self {
+        let mut kind = Self::Reusable;
+        for &ty in captures {
+            if literal_capture(db, ty) {
+                continue;
+            }
+            if ty.has_var(db) {
+                kind = Self::Inferred(assumptions);
+            } else if ty_discard_status(db, scope, assumptions, ty).may_be_linear() {
+                return Self::Once;
+            }
+        }
+        kind
+    }
+
+    fn is_reusable(db: &'db dyn HirAnalysisDb, closure: ClosureTy<'db>) -> bool {
+        match closure.call_kind(db) {
+            Self::Reusable => true,
+            Self::Once => false,
+            Self::Inferred(assumptions) => {
+                let scope = closure.def(db).body.scope();
+                closure.captures(db).iter().all(|&ty| {
+                    literal_capture(db, ty)
+                        || !ty_discard_status(db, scope, assumptions, ty).may_be_linear()
+                })
+            }
+        }
+    }
+}
+
+// Inference variables for literals range only over disposable types. This
+// also covers inline strings whose length is still being inferred.
+fn literal_capture<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    ty.is_string(db)
+        || matches!(
+            ty.data(db),
+            TyData::TyVar(var)
+                if matches!(var.sort, TyVarSort::Integral | TyVarSort::String { .. })
+        )
 }
 
 /// The parameters an instance of a callable trait takes: those its shape
@@ -159,6 +219,14 @@ impl<'db> CallableValue<'db> {
         }
     }
 
+    pub(crate) fn supports(self, db: &'db dyn HirAnalysisDb, callable: CallableTrait) -> bool {
+        callable == CallableTrait::FnOnce
+            || match self {
+                Self::Closure(closure) => ClosureCallKind::is_reusable(db, closure),
+                Self::Func(..) => true,
+            }
+    }
+
     /// The instance of `trait_` the value implements, if `trait_` is a
     /// callable trait: the shape of its parameter list, and its result as
     /// `Out`.
@@ -168,7 +236,9 @@ impl<'db> CallableValue<'db> {
         self_ty: TyId<'db>,
         trait_: Trait<'db>,
     ) -> Option<TraitInstId<'db>> {
-        CallableTrait::of(db, trait_)?;
+        if !self.supports(db, CallableTrait::of(db, trait_)?) {
+            return None;
+        }
         Some(TraitInstId::new(
             db,
             trait_,
@@ -192,8 +262,7 @@ pub(crate) fn func_item_callable_inst<'db>(
     value.callable_inst(db, self_ty, goal.def(db))
 }
 
-/// Both callable trait instances a value of type `ty` implements, `Fn` and
-/// `FnMut`, if it is a callable value.
+/// The callable trait instances a value of type `ty` implements.
 pub(crate) fn callable_insts<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
@@ -201,13 +270,17 @@ pub(crate) fn callable_insts<'db>(
     let Some(value) = CallableValue::of(db, ty) else {
         return Vec::new();
     };
-    [false, true]
-        .into_iter()
-        .filter_map(|mut_receiver| {
-            let trait_ = CallableTrait { mut_receiver }.trait_(db, value.scope(db))?;
-            value.callable_inst(db, ty, trait_)
-        })
-        .collect()
+    [
+        CallableTrait::Fn,
+        CallableTrait::FnMut,
+        CallableTrait::FnOnce,
+    ]
+    .into_iter()
+    .filter_map(|callable| {
+        let trait_ = callable.trait_(db, value.scope(db))?;
+        value.callable_inst(db, ty, trait_)
+    })
+    .collect()
 }
 
 /// The builtin implementor of `goal` when its self type is a callable value
@@ -228,7 +301,8 @@ pub(crate) fn callable_implementor<'db>(
     ))
 }
 
-/// Functions and type values are unconditionally Copy. Closures require Copy captures.
+/// Functions and type values are unconditionally Copy. A closure must be
+/// reusable and have Copy captures.
 pub(crate) fn structural_copy_implementor<'db>(
     db: &'db dyn HirAnalysisDb,
     goal: TraitInstId<'db>,
@@ -240,13 +314,15 @@ pub(crate) fn structural_copy_implementor<'db>(
     let components = match CallableValue::of(db, goal.self_ty(db)) {
         Some(CallableValue::Func(..)) => Vec::new(),
         None if goal.self_ty(db).is_type_val(db).is_some() => Vec::new(),
-        None => return None,
-        Some(CallableValue::Closure(closure)) => closure
-            .captures(db)
-            .iter()
-            .copied()
-            .map(|capture_ty| TraitInstId::new_simple(db, copy_trait, vec![capture_ty]))
-            .collect(),
+        Some(CallableValue::Closure(closure)) if ClosureCallKind::is_reusable(db, closure) => {
+            closure
+                .captures(db)
+                .iter()
+                .copied()
+                .map(|capture_ty| TraitInstId::new_simple(db, copy_trait, vec![capture_ty]))
+                .collect()
+        }
+        _ => return None,
     };
     let implementor = ImplementorId::new(
         db,
@@ -269,7 +345,9 @@ pub(crate) fn callable_out_ty<'db>(
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
     let value = CallableValue::of(db, self_ty)?;
-    CallableTrait::of(db, trait_)?;
+    if !value.supports(db, CallableTrait::of(db, trait_)?) {
+        return None;
+    }
     let params = value.params(db);
     let same_modes = shape.as_params_shape(db).is_none_or(|listed| {
         listed.len() == params.len()
@@ -436,15 +514,9 @@ pub(crate) fn callee_closure<'db>(
 ) -> Option<(ClosureTy<'db>, FuncParamMode)> {
     let closure = inst.self_ty(db).as_closure(db)?;
     let callable = CallableTrait::of(db, inst.def(db))?;
-    if func.name(db).to_opt()?.data(db) != callable.method() {
-        return None;
-    }
-    let receiver = if callable.mut_receiver {
-        FuncParamMode::Mut
-    } else {
-        FuncParamMode::View
-    };
-    Some((closure, receiver))
+    (func.name(db).to_opt()?.data(db) == callable.method()
+        && CallableValue::Closure(closure).supports(db, callable))
+    .then_some((closure, callable.receiver()))
 }
 
 /// The function item whose function a call of `func`, a method of the

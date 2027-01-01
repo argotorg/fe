@@ -311,8 +311,9 @@ pub(crate) fn direct_row_components<'db>(
     assumptions: PredicateListId<'db>,
 ) -> Option<Vec<RowComponent<'db>>> {
     // A callable value's row is the effects a call of it runs.
-    if CallableTrait::of(db, key.inst.def(db)).is_some()
+    if let Some(callable) = CallableTrait::of(db, key.inst.def(db))
         && let Some(value) = CallableValue::of(db, key.inst.self_ty(db))
+        && value.supports(db, callable)
     {
         return Some(value.effects(db));
     }

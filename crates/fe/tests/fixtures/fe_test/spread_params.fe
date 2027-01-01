@@ -53,7 +53,7 @@ impl Apply<(own u256, (mut u256, ref u256))> for Scale {
 
 struct First {}
 
-impl<T> Apply<(own T, own T)> for First {
+impl<T: Droppable> Apply<(own T, own T)> for First {
     type Out = T
 
     fn apply(self, _ a: own T, _ b: own T) -> T {
@@ -80,15 +80,17 @@ impl Apply<(own u256, own u256)> for Count {
     }
 }
 
-fn run<F: Apply<(own u256, ref u256), Out = u256>>(_ f: own F, _ x: u256) -> u256 {
+fn run<F: Droppable + Apply<(own u256, ref u256), Out = u256>>(_ f: own F, _ x: u256) -> u256 {
     f.apply(1, x)
 }
 
-fn bump<F: Apply<(mut u256,)>>(_ f: own F, _ x: mut u256) {
+fn bump<F: Droppable + Apply<(mut u256,)>>(_ f: own F, _ x: mut u256)
+where F::Out: Droppable
+{
     f.apply(mut x)
 }
 
-fn pick<T, F: Apply<(own T, own T), Out = T>>(_ f: own F, _ a: own T, _ b: own T) -> T {
+fn pick<T, F: Droppable + Apply<(own T, own T), Out = T>>(_ f: own F, _ a: own T, _ b: own T) -> T {
     f.apply(a, b)
 }
 

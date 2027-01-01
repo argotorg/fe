@@ -12,7 +12,7 @@ impl std::evm::Event for Paused {
     const TOPIC0: u256 = core::keccak(("Paused", "(", ")"))
 
     #[inline(always)]
-    fn emit<__fe_L: std::evm::Log>(own self, _ log: mut __fe_L) {
+    fn emit<__fe_L: std::evm::Log + ?core::marker::Droppable>(own self, _ log: mut __fe_L) {
         log.log1(data: core::ptr::MemBuffer::empty().span(), topic0: Self::TOPIC0)
     }
 }

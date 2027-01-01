@@ -1,14 +1,17 @@
+#![default_bounds()]
+
 pub use option::Option
 pub use result::Result
 pub use default::Default
 pub use clone::Clone
-pub use marker::{Clearable, Copy, Pinned, Snapshot}
+pub use marker::{Clearable, Copy, Droppable, Pinned, Snapshot}
 pub use abi::{self, *}
 pub use message::MsgVariant
 pub use error::ErrorVariant
 pub use ops::{self, *}
 pub use ptr::{self, *}
 pub use bytes::{AsBytes, ByteWriter, PackedBytes, WordPrefix, keccak}
+pub use codec
 pub use string::{self, concat}
 pub use intrinsic::{contract_field_slot, size_of}
 pub use reflect
@@ -17,7 +20,7 @@ pub use meta
 pub use derive
 pub use hash
 pub use map::HashMap
-pub use functional::{Fn, FnMut, Functor, Applicative, Monad}
+pub use functional::{Fn, FnMut, FnOnce, Functor, Applicative, Monad}
 pub use contracts::{self, *}
 pub use range::{Bound, Known, Unknown, Range}
 pub use iter::{Bidirectional, Collection, Driver, Producer}

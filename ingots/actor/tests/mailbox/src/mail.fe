@@ -1,0 +1,380 @@
+use actor::{Direct, Handles, Request, Route, Routes, Send, Through, direct}
+use core::mem::replace
+use counter::{Count, Counter, State}
+use document::{Closed, Doc, Editor, SaveResult, Store}
+
+// One side can observe this call. Only the other side can answer it.
+pub struct Ticket<B, M: Request> { slot: usize }
+carry struct Pending<M: Request> { slot: usize }
+pub carry struct Delivery<M: Request> { request: M, pending: Pending<M> }
+// Computing a reply leaves the service responsible for putting it in the caller's slot.
+carry struct Answer<M: Request> { pending: Pending<M>, reply: M::Reply }
+
+fn accept<B, M: Request>(_ request: own M, _ slot: usize) -> (Ticket<B, M>, Delivery<M>) {
+    (Ticket { slot }, Delivery { request, pending: Pending { slot } })
+}
+
+fn admit<B, M: Request>(_ request: own M, _ slot: usize) -> Result<M, (Ticket<B, M>, Delivery<M>)> {
+    if slot >= 3 {
+        return Result::Err(request)
+    }
+    Result::Ok(accept(request, slot))
+}
+
+impl<M: Request> Delivery<M> {
+    fn serve<A: Handles<M>>(own self, _ target: mut A) -> Answer<M>
+    uses <A as Handles<M>>::E
+    {
+        let Delivery { request, pending } = self
+        let reply = direct(mut target, request)
+        Answer { pending, reply }
+    }
+}
+
+// Keep the operation and its destination together even in a mixed queue.
+enum Mail {
+    Save(Delivery<Doc::Save>),
+    Close(Delivery<Doc::Close>),
+}
+
+enum Reply {
+    Saved(SaveResult),
+    Closed(Closed),
+}
+// Only this runtime can turn a delivery into mail or interpret a completed reply.
+trait Queued: Request {
+    fn wrap(_ delivery: own Delivery<Self>) -> Mail
+    fn record(_ reply: own Self::Reply) -> Reply
+    fn read(_ reply: own Reply) -> Self::Reply
+}
+
+impl Queued for Doc::Save {
+    fn wrap(_ delivery: own Delivery<Self>) -> Mail {
+        Mail::Save(delivery)
+    }
+    fn record(_ reply: own SaveResult) -> Reply {
+        Reply::Saved(reply)
+    }
+    fn read(_ reply: own Reply) -> SaveResult {
+        match reply {
+            Reply::Saved(result) => result,
+            _ => core::panic(),
+        }
+    }
+}
+
+impl Queued for Doc::Close {
+    fn wrap(_ delivery: own Delivery<Self>) -> Mail {
+        Mail::Close(delivery)
+    }
+    fn record(_ reply: own Closed) -> Reply {
+        Reply::Closed(reply)
+    }
+    fn read(_ reply: own Reply) -> Closed {
+        match reply {
+            Reply::Closed(result) => result,
+            _ => core::panic(),
+        }
+    }
+}
+
+pub struct Replies<B> { slots: [Option<Reply>; 3] }
+
+impl<B> Replies<B> {
+    fn put<M: Queued>(mut self, _ answer: own Answer<M>) {
+        let Answer { pending, reply } = answer
+        let Pending { slot } = pending
+        assert(self.slots[slot].is_none())
+        self.slots[slot] = Option::Some(M::record(reply))
+    }
+
+    pub fn take<M: Queued>(mut self, _ ticket: own Ticket<B, M>) -> M::Reply {
+        M::read(self.slots[ticket.slot].take().unwrap())
+    }
+}
+
+// A ticket can name a slot only in the batch that issued it. The caller
+// chooses the result type before the batch type B is in scope.
+struct BatchId {}
+pub trait Batch<R> {
+    uses E
+    fn run<B>(own self, _ queue: own Looper<B>) -> R uses E
+}
+
+pub fn with_batch<R, F: Batch<R>>(_ task: own F) -> R uses F::E {
+    task.run<BatchId>(
+        Looper { first: Option::None, second: Option::None, third: Option::None, next: 0 },
+    )
+}
+
+// One bounded FIFO batch. Admission ends when the looper drains it.
+pub struct Looper<B> { first: Option<Mail>, second: Option<Mail>, third: Option<Mail>, next: usize }
+
+impl<B> Looper<B> {
+    pub fn post<M: Queued>(mut self, _ request: own M) -> Result<M, Ticket<B, M>> {
+        match admit<B, M>(request, self.next) {
+            Result::Err(original) => Result::Err(original),
+            Result::Ok((ticket, delivery)) => {
+                self.push(M::wrap(delivery))
+                Result::Ok(ticket)
+            },
+        }
+    }
+
+    fn push(mut self, _ mail: own Mail) {
+        let old = match self.next {
+            0 => replace(mut self.first, Option::Some(mail)),
+            1 => replace(mut self.second, Option::Some(mail)),
+            _ => replace(mut self.third, Option::Some(mail)),
+        }
+        match old {
+            Option::None => self.next += 1,
+            Option::Some(_) => core::panic(),
+        }
+    }
+
+    pub fn drain(own self, _ editor: mut Editor) -> Replies<B> uses (store: mut Store) {
+        let Looper { first, second, third, next: _ } = self
+        var replies = Replies { slots: [Option::None, Option::None, Option::None] }
+        run(first, mut editor, mut replies)
+        run(second, mut editor, mut replies)
+        run(third, mut editor, mut replies)
+        replies
+    }
+}
+
+fn run<B>(_ mail: own Option<Mail>, _ editor: mut Editor, _ replies: mut Replies<B>)
+uses (store: mut Store)
+{
+    match mail {
+        Option::None => {},
+        Option::Some(Mail::Save(d)) => replies.put(d.serve(mut editor)),
+        Option::Some(Mail::Close(d)) => replies.put(d.serve(mut editor)),
+    }
+}
+
+// The library traits also accept an operation whose input and answer each
+// carry an obligation. Neither can disappear inside a generic adapter.
+carry struct Permit { id: u32 }
+carry struct Deposit { amount: u32, permit: Permit }
+carry struct Receipt { balance: u32, permit: Permit }
+
+fn deposit(_ amount: u32, _ id: u32) -> Deposit {
+    Deposit { amount, permit: Permit { id } }
+}
+
+impl Request for Deposit {
+    type Reply = Receipt
+}
+
+struct Account { balance: u32 }
+impl Handles<Deposit> for Account {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Deposit) -> Receipt {
+        let Deposit { amount, permit } = request
+        self.balance += amount
+        Receipt { balance: self.balance, permit }
+    }
+}
+
+#[test]
+fn rejection_returns_the_carried_request() {
+    match admit<(), Deposit>(deposit(13, 23), 3) {
+        Result::Err(original) => {
+            let Deposit { amount, permit: Permit { id } } = original
+            assert(amount == 13 && id == 23)
+        },
+        Result::Ok(_) => core::panic(),
+    }
+}
+
+#[test]
+fn a_delivery_keeps_the_carried_input_and_reply() {
+    var account = Account { balance: 10 }
+    let (ticket, delivery): (Ticket<(), Deposit>, Delivery<Deposit>) = accept(deposit(4, 31), 2)
+    let Answer { pending: Pending { slot }, reply } = delivery.serve(mut account)
+    let Receipt { balance, permit: Permit { id } } = reply
+    assert(
+        slot == ticket.slot && id == 31 && balance == 14 && account.balance == 14,
+    )
+
+    var client = Direct { actor: account }
+    let Receipt { balance: next, permit: Permit { id: second } } = client.send(deposit(3, 32))
+    assert(second == 32 && next == 17 && client.actor.balance == 17)
+}
+
+// Routing can move an accepted call or a computed reply without opening either.
+enum Payment {
+    Waiting(Delivery<Deposit>),
+    Ready(Answer<Deposit>),
+}
+
+enum Address {
+    Here(Payment),
+    Away(Payment),
+}
+
+mod payment with (Routes<Payment>)
+mod address with (Routes<Address>)
+type Waiting = Through<payment::Waiting, address::Here>
+type Ready = Through<payment::Ready, address::Here>
+
+#[test]
+fn a_missed_route_keeps_the_request_and_then_the_reply() {
+    let (ticket, call): (Ticket<(), Deposit>, Delivery<Deposit>) = accept(deposit(7, 41), 2)
+    let mail = Address::Here(Payment::Waiting(call))
+    let waiting = match Ready::select(mail) {
+        Result::Err(original) => original,
+        Result::Ok(_) => core::panic(),
+    }
+    var account = Account { balance: 10 }
+    let answer = match Waiting::select(waiting) {
+        Result::Ok(delivery) => delivery.serve(mut account),
+        Result::Err(_) => core::panic(),
+    }
+    // Miss the outer route too. The original address must come back unchanged.
+    let sent = Address::Away(Payment::Ready(answer))
+    let returned = match Ready::select(sent) {
+        Result::Err(Address::Away(Payment::Ready(result))) => result,
+        _ => core::panic(),
+    }
+    let Answer { pending: Pending { slot }, reply } = returned
+    let Receipt { balance, permit: Permit { id } } = reply
+    assert(
+        slot == ticket.slot && id == 41 && balance == 17 && account.balance == 17,
+    )
+}
+
+// Before service, cancellation returns the original request. After service,
+// only Answer remains and the reply must reach its destination.
+impl<M: Request> Delivery<M> {
+    fn cancel(own self) -> (usize, M) {
+        let Delivery { request, pending: Pending { slot } } = self
+        (slot, request)
+    }
+}
+
+// Each account holds one accepted payment until its next turn or shutdown.
+carry struct OpenAccount { account: Account, waiting: Delivery<Deposit> }
+
+impl OpenAccount {
+    fn advance(mut self, _ next: own Delivery<Deposit>) -> Answer<Deposit> {
+        let ready = replace(mut self.waiting, next)
+        ready.serve(mut self.account)
+    }
+
+    fn close(own self) -> (u32, usize, Deposit) {
+        let OpenAccount { account, waiting } = self
+        let (slot, original) = waiting.cancel()
+        (account.balance, slot, original)
+    }
+}
+
+struct Accounts { left: OpenAccount, right: OpenAccount }
+
+fn payment_at(_ slot: usize, _ amount: u32, _ id: u32) -> Delivery<Deposit> {
+    let (_, delivery) = accept<(), Deposit>(deposit(amount, id), slot)
+    delivery
+}
+
+fn received(_ answer: own Answer<Deposit>, _ at: usize, _ expected: u32, _ permit_id: u32) {
+    let Answer { pending: Pending { slot }, reply } = answer
+    let Receipt { balance, permit: Permit { id } } = reply
+    assert(slot == at && balance == expected && id == permit_id)
+}
+
+#[test]
+fn closing_two_accounts_returns_only_the_unprocessed_permits() {
+    var accounts = Accounts {
+        left: OpenAccount { account: Account { balance: 10 }, waiting: payment_at(0, 4, 41) },
+        right: OpenAccount { account: Account { balance: 20 }, waiting: payment_at(0, 3, 51) },
+    }
+    let first = accounts.left.advance(payment_at(1, 5, 42))
+    let second = accounts.left.advance(payment_at(2, 6, 43))
+    assert(accounts.right.account.balance == 20)
+    let third = accounts.right.advance(payment_at(1, 7, 52))
+
+    // Shutdown can return the unprocessed payments, never a completed one.
+    let Accounts { left, right } = accounts
+    let (a, slot_a, last_a) = left.close()
+    let (b, slot_b, last_b) = right.close()
+    let Deposit { amount: x, permit: Permit { id: i } } = last_a
+    let Deposit { amount: y, permit: Permit { id: j } } = last_b
+    assert(a == 19 && slot_a == 2 && x == 6 && i == 43)
+    assert(b == 23 && slot_b == 1 && y == 7 && j == 52)
+
+    // Outstanding replies survive the actors. Read them out of order.
+    received(third, 0, 23, 51)
+    received(second, 1, 19, 42)
+    received(first, 0, 14, 41)
+}
+
+// A scheduled call owns its delivery. The executor only needs to know
+// the receiver and result types, even when the result still owes a reply.
+fn apply<T, R, F: FnOnce(mut T) -> R>(_ target: mut T, _ job: own F) -> R
+uses F::E
+{
+    job(mut target)
+}
+
+#[test]
+fn a_closure_can_take_responsibility_for_an_accepted_call() {
+    let (ticket, delivery): (Ticket<(), Doc::Close>, Delivery<Doc::Close>) = accept(
+        Doc::Close {},
+        0,
+    )
+    let close = |target: mut Editor| delivery.serve(mut target)
+    let text = document::Text { bytes: [65, 0, 0, 0], len: 1 }
+    var editor = Editor { text, open: true }
+    var replies: Replies<()> = Replies { slots: [Option::None, Option::None, Option::None] }
+    let answer = apply(mut editor, close)
+    replies.put(answer)
+    let Closed {} = replies.take(ticket)
+    assert(!editor.open)
+}
+
+// Direct clients, scheduled work and the contract all use this same handler.
+// The state is supplied by the executor, after the request has been accepted.
+#[test]
+fn a_queued_mix_uses_the_state_supplied_at_service() {
+    let mix = Count::Mix { a: 2, b: 7, c: 1 }
+    let (ticket, delivery): (Ticket<(), Count::Mix>, Delivery<Count::Mix>) = accept(mix, 1)
+    let queued = |target: mut Counter| delivery.serve(mut target)
+    var target = Counter {}
+    var state = State { value: 10, marker: 97 }
+    let answer = with (state) {
+        apply(mut target, queued)
+    }
+    let Answer { pending: Pending { slot }, reply } = answer
+    assert(slot == ticket.slot && reply == 281)
+    assert(state.value == 281 && state.marker == 97)
+}
+
+// Only this module can change the destination of an accepted request.
+// Exchange the two save ports while preserving the processing order.
+#[test]
+fn swapping_two_pending_saves_breaks_caller_correlation() {
+    let (a, first): (Ticket<(), Doc::Save>, Delivery<Doc::Save>) = accept(Doc::Save {}, 0)
+    let (c, close): (Ticket<(), Doc::Close>, Delivery<Doc::Close>) = accept(Doc::Close {}, 1)
+    let (b, last): (Ticket<(), Doc::Save>, Delivery<Doc::Save>) = accept(Doc::Save {}, 2)
+    let Delivery { request: before, pending: port_a } = first
+    let Delivery { request: after, pending: port_b } = last
+    let queue: Looper<()> = Looper {
+        first: Option::Some(Mail::Save(Delivery { request: before, pending: port_b })),
+        second: Option::Some(Mail::Close(close)),
+        third: Option::Some(Mail::Save(Delivery { request: after, pending: port_a })),
+        next: 3,
+    }
+    let text = document::Text { bytes: [65, 0, 0, 0], len: 1 }
+    var editor = Editor { text, open: true }
+    var store = Store { last: text, writes: 0 }
+    var replies = with (store) {
+        queue.drain(mut editor)
+    }
+    // One write, one close and two well-typed answers still give both saves the wrong result.
+    assert(!editor.open && store.writes == 1)
+    assert(replies.take(b).written)
+    let Closed {} = replies.take(c)
+    assert(!replies.take(a).written)
+}

@@ -1,0 +1,93 @@
+use core::codec::{
+    ArraySink,
+    ByteCursor,
+    ByteSeq,
+    ByteSink,
+    CodecError,
+    read_le_u32,
+    read_le_u64,
+    write_le_u32,
+    write_le_u64,
+}
+use core::ptr::MemBuffer
+
+const fn expect_ok<T>(_ result: own Result<CodecError, T>) -> T {
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+// The allocation has more bytes than the view. Only the view may be read.
+#[test]
+fn a_word_must_fit_the_borrowed_range() {
+    var buffer = MemBuffer::with_capacity(10)
+    for b in [0xaa, 1, 2, 3, 4, 5, 6, 7, 8, 0xbb] {
+        buffer.push(b)
+    }
+    let span = buffer.span().slice(offset: 1, len: 8)
+    assert!(expect_ok(read_le_u32(span, 4)) == 0x08070605)
+    assert!(expect_ok(read_le_u64(span, 0)) == 0x0807060504030201)
+    assert!(read_le_u32(span, 5).is_err())
+    assert!(read_le_u64(span, 1).is_err())
+    assert!(read_le_u32(span, usize::max()).is_err())
+
+    let output = expect_ok(expect_ok(ArraySink<8>::new().write_span(span)).finish())
+    assert!(output[0] == 1 && output[7] == 8)
+    let small = ArraySink<7>::new().write_span(span)
+    match small {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    buffer.push(9)
+    assert!(buffer.len() == 11)
+}
+
+// No byte operation should run when the source provides a native word.
+carry struct Word { value: u32 }
+impl ByteSeq for Word {
+    fn byte_len(self) -> usize {
+        4
+    }
+    fn byte_at(self, _ index: usize) -> u8 {
+        core::panic()
+    }
+    fn le_u32_at(self, _ at: usize) -> u32 {
+        assert!(at == 0)
+        self.value
+    }
+}
+
+#[test]
+fn a_failed_read_leaves_the_owner_with_the_caller() {
+    let source = Word { value: 0x76543210 }
+    assert!(read_le_u32(source, 1).is_err())
+    assert!(expect_ok(read_le_u32(source, 0)) == 0x76543210)
+    var cursor = ByteCursor::new(source)
+    assert!(cursor.next_le_u64().is_err() && cursor.position() == 0)
+    assert!(expect_ok(cursor.next_le_u32()) == 0x76543210)
+    assert!(cursor.next_le_u32().is_err() && cursor.position() == 4)
+    let Word { value } = cursor.into_source()
+    assert!(value == 0x76543210)
+}
+
+const fn encoded() -> [u8; 12] {
+    let sink = expect_ok(write_le_u32(ArraySink<12>::new(), 0x12345678))
+    let sink = expect_ok(write_le_u64(sink, 0xfedcba9801020304))
+    expect_ok(sink.finish())
+}
+
+const BYTES: [u8; 12] = encoded()
+
+#[test]
+fn little_endian_words_have_the_same_layout_at_compile_time_and_runtime() {
+    let expected: [u8; 12] = [0x78, 0x56, 0x34, 0x12, 4, 3, 2, 1, 0x98, 0xba, 0xdc, 0xfe]
+    let actual = encoded()
+    for i in 0 .. 12 {
+        assert!(actual[i] == expected[i] && BYTES[i] == expected[i])
+    }
+    let (lo, next) = expect_ok(ByteCursor::new(expected).read_le_u32())
+    let (hi, end) = expect_ok(next.read_le_u64())
+    expect_ok(end.finish())
+    assert!(lo == 0x12345678 && hi == 0xfedcba9801020304)
+}

@@ -2864,6 +2864,7 @@ fn use_ctx_semantic_body_keeps_receiver_as_effect_binding_local() {
             fe_hir::analysis::semantic::SStmtKind::Assign { .. }
             | fe_hir::analysis::semantic::SStmtKind::Store { .. }
             | fe_hir::analysis::semantic::SStmtKind::End { .. }
+            | fe_hir::analysis::semantic::SStmtKind::OpenCarry { .. }
             | fe_hir::analysis::semantic::SStmtKind::Drop { .. } => None,
         })
         .unwrap_or_else(|| panic!("{body:#?}"));
@@ -3049,6 +3050,7 @@ fn impl_sum_semantic_body_uses_self_binding_directly() {
                 fe_hir::analysis::semantic::SStmtKind::Assign { .. }
                 | fe_hir::analysis::semantic::SStmtKind::Store { .. }
                 | fe_hir::analysis::semantic::SStmtKind::End { .. }
+                | fe_hir::analysis::semantic::SStmtKind::OpenCarry { .. }
                 | fe_hir::analysis::semantic::SStmtKind::Drop { .. } => true,
             }),
         "{body:#?}"

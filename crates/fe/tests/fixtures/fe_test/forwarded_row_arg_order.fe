@@ -129,17 +129,17 @@ impl Bump for BumpLog {
     fn bump(self) uses E { log.n += 10 }
 }
 
-fn bump_two<A: Bump, B: Bump>(_ a: own A, _ b: own B) uses (A::E, B::E) {
+fn bump_two<A: Bump + Droppable, B: Bump + Droppable>(_ a: own A, _ b: own B) uses (A::E, B::E) {
     a.bump()
     b.bump()
 }
 
-fn bump_through<A: Bump, B: Bump>(_ a: own A, _ b: own B) uses (A::E, B::E) {
+fn bump_through<A: Bump + Droppable, B: Bump + Droppable>(_ a: own A, _ b: own B) uses (A::E, B::E) {
     bump_two(a, b)
 }
 
 // `A::E` is forwarded; `BumpLog::E` is expanded and given by the `with`.
-fn bump_local<A: Bump>(_ a: own A) -> u256 uses (A::E) {
+fn bump_local<A: Bump + Droppable>(_ a: own A) -> u256 uses (A::E) {
     var l = Log { n: 0 }
     with (Log = mut l) {
         bump_through(a, BumpLog {})

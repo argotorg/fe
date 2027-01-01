@@ -466,12 +466,16 @@ impl<'db> WherePredicate<'db> {
 impl<'db> TypeBound<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TypeBound) -> Self {
         if let Some(trait_bound) = ast.trait_bound() {
-            let mode = match ast.mode_token().map(|token| token.kind()) {
-                Some(SyntaxKind::MutKw) => ModeMarker::Mut,
-                Some(SyntaxKind::MaybeMutKw) => ModeMarker::MaybeMut,
-                _ => ModeMarker::None,
-            };
-            Self::Trait(TraitRefId::lower_ast(ctxt, trait_bound), mode)
+            if ast.question_token().is_some() {
+                Self::Relaxed(TraitRefId::lower_ast(ctxt, trait_bound))
+            } else {
+                let mode = match ast.mode_token().map(|token| token.kind()) {
+                    Some(SyntaxKind::MutKw) => ModeMarker::Mut,
+                    Some(SyntaxKind::MaybeMutKw) => ModeMarker::MaybeMut,
+                    _ => ModeMarker::None,
+                };
+                Self::Trait(TraitRefId::lower_ast(ctxt, trait_bound), mode)
+            }
         } else {
             Self::Kind(KindBound::lower_ast_opt(ctxt, ast.kind_bound()))
         }

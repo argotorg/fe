@@ -36,7 +36,7 @@ error[16-0017]: compile-time destructor in `fn drop_noncopy_drop_range`
    │                                                                        ^^ destroying `Range<DropBound, DropBound>` may run a `Drop` implementation, which compile-time code cannot
 
 error[16-0017]: compile-time destructor in `fn drop_generic_range`
-   ┌─ const_range_destructors.fe:71:71
+   ┌─ const_range_destructors.fe:73:1
    │
-71 │ const fn drop_generic_range<S: Bound, E: Bound>(_ r: own Range<S, E>) {}
-   │                                                                       ^^ destroying `Range<S, E>` may run a `Drop` implementation, which compile-time code cannot
+73 │ {}
+   │ ^^ destroying `Range<S, E>` may run a `Drop` implementation, which compile-time code cannot

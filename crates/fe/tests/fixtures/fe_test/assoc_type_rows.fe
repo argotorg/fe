@@ -58,7 +58,9 @@ struct Wrap<H> {
     held: H,
 }
 
-impl<H: Holds> Holds for Wrap<H> {
+impl<H: Holds> Holds for Wrap<H>
+where H::Inner: Droppable
+{
     type Inner = H::Inner
 
     fn inner(self) -> H::Inner {

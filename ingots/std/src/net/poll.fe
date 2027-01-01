@@ -1,7 +1,7 @@
 #![cfg(target_family = "unix")]
 /// Waiting for events on many sockets at once: a `Poller`, on `epoll` on
 /// Linux and `kqueue` on macOS.
-use core::{MemBuffer, MemVec, Option, Result}
+use core::{Droppable, MemBuffer, MemVec, Option, Result}
 use core::ops::Eq
 use ingot::io::{Error, ErrorKind}
 use ingot::sys::{self, EVENT_ERROR, EVENT_HANGUP, EVENT_READABLE, EVENT_WRITABLE, Fd}
@@ -163,7 +163,7 @@ impl Events {
 /// A peer that shuts down its writing side makes a source waited for reads
 /// readable, at the end of the stream, and a hangup; a source waited for
 /// writes alone has no event for it.
-pub struct Poller<S> {
+pub struct Poller<S: Droppable> {
     queue: Fd,
     slots: MemVec<Slot<S>>,
     // The indices of the slots without a source.
@@ -185,7 +185,7 @@ struct Slot<S> {
     interest: Interest,
 }
 
-impl<S: Pollable> Poller<S> {
+impl<S: Pollable + Droppable> Poller<S> {
     /// A poller without sources.
     pub fn new() -> Result<Error, Self> {
         Result::Ok(Poller { queue: sys::new_queue()?, slots: MemVec::new(), free: MemVec::new() })

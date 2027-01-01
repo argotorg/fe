@@ -18,6 +18,7 @@
 //! cannot be moved out of one.
 
 use ingot::Default
+use ingot::marker::Droppable
 
 /// Moves `value` into `dest` and returns the value `dest` held.
 pub fn replace<T>(_ dest: mut T, _ value: own T) -> T {
@@ -32,12 +33,12 @@ pub fn take<T: Default>(_ dest: mut T) -> T {
 }
 
 /// Destroys `value` here, ending its lifetime before its owner's scope does.
-pub fn drop<T>(_ value: own T) {}
+pub fn drop<T: Droppable>(_ value: own T) {}
 
 extern {
     /// Consumes `value` without destroying it, so whatever it owns stays
-    /// allocated. Leaking is memory-safe, so this is safe.
-    pub fn forget<T>(_ value: own T)
+    /// allocated. The caller must have permission to give up the value.
+    pub fn forget<T: Droppable>(_ value: own T)
 
     /// Whether destroying a `T` does anything on the target being compiled.
     /// Code that destroys values in bulk, such as a collection's elements,

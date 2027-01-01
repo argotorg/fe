@@ -1,4 +1,5 @@
 use ingot::Copy
+use ingot::marker::Droppable
 use ingot::Option
 use ingot::bytes::{PackedBytes, WordPrefix}
 use ingot::clone::Clone
@@ -231,7 +232,7 @@ impl<I> Cursor<I>
 pub trait Abi {
     type Selector
     /// Decoder state: a position in an input that each read is passed.
-    type Decoder: AbiDecoder<Self>
+    type Decoder: AbiDecoder<Self> + Droppable
 
     /// Size of the selector in bytes.
     const SELECTOR_SIZE: u256
@@ -624,7 +625,7 @@ pub fn encode_field<A: Abi, T>(_ value: T, _ out: AbiFrame, head_pos: u256, tail
 
 #[inline(always)]
 pub fn encode_alloc<A: Abi, T>(_ value: own T) -> ptr::MemBuffer
-    where T: Encode<A> + AbiSize
+    where T: Encode<A> + AbiSize + Droppable
 {
     let total = abi_payload_size(value)
     let buffer = ptr::MemBuffer::new(ptr::allocation_len(total))
@@ -635,7 +636,7 @@ pub fn encode_alloc<A: Abi, T>(_ value: own T) -> ptr::MemBuffer
 
 #[inline(always)]
 pub fn encode_single_root_alloc<A: Abi, T>(_ value: own T) -> ptr::MemBuffer
-    where T: Encode<A> + AbiSize
+    where T: Encode<A> + AbiSize + Droppable
 {
     let total = abi_single_root_size(value)
     let buffer = ptr::MemBuffer::new(ptr::allocation_len(total))
@@ -651,7 +652,7 @@ pub fn encode_single_root_alloc<A: Abi, T>(_ value: own T) -> ptr::MemBuffer
 /// everything else uses the single-root layout.
 #[inline(always)]
 pub fn encode_return_alloc<A: Abi, T>(_ value: own T) -> ptr::MemBuffer
-    where T: Encode<A> + AbiSize
+    where T: Encode<A> + AbiSize + Droppable
 {
     if T::IS_PARAM_LIST {
         return encode_alloc<A, T>(value)

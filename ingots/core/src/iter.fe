@@ -1,5 +1,5 @@
 use ingot::option::Option
-use ingot::marker::Copy
+use ingot::marker::{Copy, Droppable}
 use ingot::ops::{WrappingAdd, WrappingSub}
 use ingot::ptr::{MemArray, MemSlice, MemVec}
 use ingot::{assert, panic_code}
@@ -184,7 +184,7 @@ impl<T, const N: usize> Bidirectional for [T; N] {
     }
 }
 
-impl<T> Collection for MemArray<T> {
+impl<T: Droppable> Collection for MemArray<T> {
     type Cursor = usize
     type Item = T
 
@@ -209,7 +209,7 @@ impl<T> Collection for MemArray<T> {
     }
 }
 
-impl<T> Bidirectional for MemArray<T> {
+impl<T: Droppable> Bidirectional for MemArray<T> {
     #[inline(always)]
     fn last(self) -> usize {
         self.len().wrapping_sub(1)
@@ -221,7 +221,7 @@ impl<T> Bidirectional for MemArray<T> {
     }
 }
 
-impl<T> Collection for MemVec<T> {
+impl<T: Droppable> Collection for MemVec<T> {
     type Cursor = usize
     type Item = T
 
@@ -246,7 +246,7 @@ impl<T> Collection for MemVec<T> {
     }
 }
 
-impl<T> Bidirectional for MemVec<T> {
+impl<T: Droppable> Bidirectional for MemVec<T> {
     #[inline(always)]
     fn last(self) -> usize {
         self.len().wrapping_sub(1)
@@ -683,12 +683,12 @@ impl<D: Driver, F: FnMut(D::Step<ref>) -> _> Producer for Map<D, F> {
 pub trait FromProducer
     where Self: * -> *
 {
-    fn collect<P: Producer<Out = T>, T>(_ base: P::Base, _ p: own P) -> Self<T>
+    fn collect<P: Producer<Out = T> + Droppable, T: Droppable>(_ base: P::Base, _ p: own P) -> Self<T>
         uses (P::Base::E, P::E)
 }
 
 impl FromProducer for MemArray {
-    fn collect<P: Producer<Out = T>, T>(_ base: P::Base, _ p: own P) -> MemArray<T>
+    fn collect<P: Producer<Out = T> + Droppable, T: Droppable>(_ base: P::Base, _ p: own P) -> MemArray<T>
         uses (P::Base::E, P::E)
     {
         var p = p
@@ -719,7 +719,7 @@ impl FromProducer for MemArray {
 }
 
 impl FromProducer for MemVec {
-    fn collect<P: Producer<Out = T>, T>(_ base: P::Base, _ p: own P) -> MemVec<T>
+    fn collect<P: Producer<Out = T> + Droppable, T: Droppable>(_ base: P::Base, _ p: own P) -> MemVec<T>
         uses (P::Base::E, P::E)
     {
         var p = p

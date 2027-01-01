@@ -1,0 +1,234 @@
+use abi::{
+    SolCompat,
+    SolFixedBytes,
+    decode_sol_canonical,
+    decode_sol_permissive,
+    encode_sol_return_to,
+}
+use abi::bytes::{borrow_bytes_canonical, borrow_bytes_permissive, bytes_view_canonical}
+use core::codec::{
+    ArraySink,
+    ByteCursor,
+    ByteSeq,
+    ByteSink,
+    CodecError,
+    CountingSink,
+    decode_be_u256,
+    read_le_u32,
+    write_be_u256,
+}
+use core::keccak
+use core::ptr::{MemBuffer, MemSpan}
+use core::result::Result
+
+// The length word is followed by 768 bytes. Reading any data except the two
+// requested positions would fail, including a copy of the complete payload.
+struct SparseInput {}
+impl Copy for SparseInput {}
+impl ByteSeq for SparseInput {
+    fn byte_len(self) -> usize {
+        800
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        if index == 30 { return 3 }
+        if index < 32 { return 0 }
+        if index == 32 { return 0xaa }
+        if index == 799 {
+            return 0xbb
+        }
+        core::panic()
+    }
+}
+
+#[test]
+fn test_bytes_view_reads_only_requested_payload_bytes() {
+    let input = ByteCursor::new(SparseInput {})
+    let view = match bytes_view_canonical(input) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(view.remaining() == 768)
+    assert!(expect_ok(view.peek_at(0)) == 0xaa)
+    assert!(expect_ok(view.peek_at(767)) == 0xbb)
+    match view.peek_at(768) {
+        Result::Err(CodecError::Truncated) => {},
+        _ => core::panic(),
+    }
+    view.abort()
+}
+
+// A generic caller needs only the bytes of the signature, even as its length changes.
+const fn name_hash<const N: usize>() -> u256 {
+    keccak(<SolFixedBytes<N> as SolCompat>::SOL_TYPE)
+}
+
+static_assert(name_hash<9>() == keccak("bytes9"))
+static_assert(name_hash<10>() == keccak("bytes10"))
+
+const fn expect_ok<T>(_ result: own Result<CodecError, T>) -> T {
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+const WORD: u256 = 0xab0000000000000000000000000000000000000000000000000000000000cdef
+const BYTES: [u8; 32] = expect_ok(
+    expect_ok(write_be_u256(ArraySink<32>::new(), WORD)).finish(),
+)
+static_assert(BYTES[0] == 0xab && BYTES[30] == 0xcd && BYTES[31] == 0xef)
+static_assert(decode_be_u256(BYTES) == WORD)
+static_assert(decode_be_u256([0x01, 0x23, 0x45, 0x67]) == 0x01234567)
+
+#[test]
+fn test_bounded_integer_access() {
+    var bytes: [u8; 34] = [0; 34]
+    bytes[0] = 0xff
+    bytes[1] = 0xab
+    bytes[31] = 0xcd
+    bytes[32] = 0xef
+    bytes[33] = 0xff
+
+    // A word fits in the source, but the first subrange excludes its final byte.
+    let short = expect_ok(ByteCursor::subrange(bytes, 1, 32))
+    match short.read_be_u256() {
+        Result::Err(CodecError::Truncated) => {},
+        _ => core::panic(),
+    }
+    let exact = expect_ok(ByteCursor::subrange(bytes, 1, 33))
+    let (word, tail) = expect_ok(exact.read_be_u256())
+    assert!(word == WORD)
+    assert!(tail.position() == 33 && tail.remaining() == 0)
+    expect_ok(tail.finish())
+
+    let zero = expect_ok(ByteCursor::subrange(bytes, 34, 34))
+    let (empty, unchanged) = expect_ok(zero.read_be_u256_width<0>())
+    assert!(empty == 0 && unchanged.position() == 34)
+    expect_ok(unchanged.finish())
+
+    match write_be_u256(ArraySink<31>::new(), WORD) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    let count = expect_ok(write_be_u256(CountingSink::new(32), WORD))
+    assert!(expect_ok(count.finish()) == 32)
+}
+
+// The decoder borrows the allocation for one call. On failure the caller
+// still owns the same bytes and must close the lease.
+carry struct Lease { bytes: MemBuffer }
+impl ByteSeq for Lease {
+    fn byte_len(self) -> usize {
+        self.bytes.len()
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        self.bytes.span().byte_at(index)
+    }
+}
+
+#[test]
+fn decoding_borrows_a_view_or_a_carried_source() {
+    var data = MemBuffer::new(33)
+    data.write_word(offset: 1, value: 7)
+    let exact = data.span().slice(offset: 1, len: 32)
+    let short = exact.head(31)
+    match decode_sol_canonical<u32, MemSpan>(exact) {
+        Result::Ok(value) => assert!(value == 7),
+        Result::Err(_) => core::panic(),
+    }
+    assert!(decode_sol_permissive<u32, MemSpan>(short).is_err())
+
+    // A trailing byte distinguishes the two policies on the same loan.
+    data.write_word(offset: 0, value: 23)
+    let lease = Lease { bytes: data }
+    assert!(decode_sol_canonical<u32, Lease>(lease).is_err())
+    match decode_sol_permissive<u32, Lease>(lease) {
+        Result::Ok(value) => assert!(value == 23),
+        Result::Err(_) => core::panic(),
+    }
+    let Lease { bytes } = lease
+    assert!(bytes.len() == 33 && bytes.span().byte_at(32) == 7)
+}
+
+// A generated product must forward the destination's effects, preserve the
+// order of equal-typed fields and return ownership of the completion.
+struct Port { words: [u256; 2] }
+carry struct Writes { count: usize }
+carry struct Completed { count: usize }
+
+impl ByteSink for Writes {
+    uses E = (port: mut Port)
+    type Output = Completed
+
+    // This test expects both values to use the full-word method.
+    fn write_bytes<const N: usize>(own self, _ data: [u8; N]) -> Result<CodecError, Self>
+    uses E
+    {
+        core::panic()
+    }
+
+    fn write_be_u256(own self, _ value: u256) -> Result<CodecError, Self>
+    uses E
+    {
+        let Writes { count } = self
+        if count == 2 {
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        port.words[count] = value
+        Result::Ok(Writes { count: count + 1 })
+    }
+
+    fn finish(own self) -> Result<CodecError, Completed> uses E {
+        let Writes { count } = self
+        Result::Ok(Completed { count })
+    }
+
+    fn abort(own self) uses E {
+        let Writes { count: _ } = self
+    }
+}
+
+#[test]
+fn a_generated_encoder_writes_both_fields_in_order() {
+    var output = Port { words: [0, 0] }
+    let pair = (7 as u32, 23 as u32)
+    let result = with (output) {
+        encode_sol_return_to(pair, Writes { count: 0 })
+    }
+    let Completed { count } = match result {
+        Result::Ok(done) => done,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(
+        count == 2 && output.words[0] == 7 && output.words[1] == 23,
+    )
+}
+
+// A length-prefixed body can contain data for a different codec. Borrow
+// only the payload and release the loan before changing the frame.
+#[test]
+fn a_borrowed_payload_can_feed_a_little_endian_reader() {
+    var body = MemBuffer::new(64)
+    body.write_word(offset: 0, value: 4)
+    body.write_le<u32>(offset: 32, value: 0x12345678)
+    match borrow_bytes_canonical(body.span()) {
+        Result::Ok(ref data) => {
+            assert!(data.len() == 4)
+            assert!(expect_ok(read_le_u32(data, 0)) == 0x12345678)
+            assert!(read_le_u32(data, 1).is_err())
+        },
+        Result::Err(_) => core::panic(),
+    }
+    body.write_be<u8>(offset: 63, value: 1)
+    assert!(borrow_bytes_canonical(body.span()).is_err())
+    body.truncate(36)
+    assert!(borrow_bytes_canonical(body.span()).is_err())
+    match borrow_bytes_permissive(body.span()) {
+        Result::Ok(ref data) => assert!(data.len() == 4 && data[0] == 0x78),
+        Result::Err(_) => core::panic(),
+    }
+    body.truncate(35)
+    assert!(borrow_bytes_permissive(body.span()).is_err())
+}
