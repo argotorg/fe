@@ -1,4 +1,5 @@
 pub mod access;
+pub mod artifact;
 pub mod capability;
 pub mod consts;
 pub mod ctfe;
@@ -12,6 +13,7 @@ mod verify;
 
 pub use crate::analysis::ty::const_ty::const_eval_failure_diagnostic;
 pub use access::*;
+pub use artifact::{ConstArtifact, ConstArtifactError, evaluate_const_artifact_root};
 pub use consts::*;
 pub use ctfe::*;
 pub use definite_assignment::contract_init_assigned_fields;

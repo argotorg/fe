@@ -368,6 +368,7 @@ pub(crate) enum ReflectIntrinsic {
     AppArgCount,
     AppArg,
     AllFieldsVisible,
+    TypeName,
 }
 
 #[derive(Clone, Copy)]
@@ -375,7 +376,10 @@ pub(crate) enum MetaExternIntrinsic {
     Ident,
     IdentOf,
     IdentEq,
+    IdentLen,
+    IdentByteAt,
     Fail,
+    FailRange,
     StringLiteral,
     Empty,
     Append,
@@ -591,14 +595,22 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(
             ReflectIntrinsic::AllFieldsVisible,
         ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TypeName))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_eq") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentEq))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident_len") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentLen))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident_byte_at") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentByteAt))
     } else if lib_func_matches(db, func, "core::meta::__meta_fail") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Fail))
+    } else if lib_func_matches(db, func, "core::meta::__meta_fail_range") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FailRange))
     } else if lib_func_matches(db, func, "core::meta::__meta_string_literal") {
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::StringLiteral,
@@ -1137,6 +1149,7 @@ pub(crate) fn reflected_type_input<'db>(
         "kind_of" | "size_of" | "describe" | "field_type" | "field_count" | "field"
         | "variant_count" | "variant" | "type_attr_count" | "type_attr" | "arity" | "parameter"
         | "app_head" | "app_arg_count" | "app_arg" | "decompose_app" | "all_fields_visible"
+        | "type_name"
             if index == 0 =>
         {
             "reflect"

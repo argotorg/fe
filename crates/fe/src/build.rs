@@ -328,6 +328,211 @@ fn report_scope_dir(report: Option<&BuildReportContext>, scope: &str) -> Option<
     Some(dir)
 }
 
+/// Evaluates and atomically writes one or more `--emit-artifact ROOT=FILE`
+/// compile-time constant roots without invoking any codegen backend or
+/// external tool.
+pub(crate) fn build_artifacts(
+    path: &Utf8PathBuf,
+    ingot: Option<&str>,
+    force_standalone: bool,
+    specs: &[String],
+    out_dir: Option<&Utf8PathBuf>,
+    profile: &str,
+    recovery_mode: bool,
+) -> Result<(), String> {
+    let mut parsed = Vec::with_capacity(specs.len());
+    let mut seen_leaves = HashSet::new();
+    for spec in specs {
+        let Some((root_path, leaf_name)) = spec.split_once('=') else {
+            return Err(format!(
+                "Error: invalid `--emit-artifact` value `{spec}`; expected `ROOT=FILE`"
+            ));
+        };
+        if root_path.is_empty() {
+            return Err(format!(
+                "Error: empty constant root path in `--emit-artifact {spec}`"
+            ));
+        }
+        driver::artifact::validate_leaf_name(leaf_name).map_err(|e| format!("Error: {e}"))?;
+        if !seen_leaves.insert(leaf_name.to_ascii_lowercase()) {
+            return Err(format!(
+                "Error: duplicate or case-colliding `--emit-artifact` output file `{leaf_name}`"
+            ));
+        }
+        parsed.push((root_path.to_string(), leaf_name.to_string()));
+    }
+
+    let (target, platform) = crate::check_target(None, path, ingot, force_standalone);
+    let mut db = DriverDataBase::default();
+    crate::configure_database(&mut db, profile, recovery_mode, target, platform);
+
+    let cli_target = resolve_cli_target(&mut db, path, force_standalone)
+        .map_err(|message| format!("Error: {message}"))?;
+
+    let (top_mod, default_out_dir, source_files) = match cli_target {
+        CliTarget::StandaloneFile(file_path) => {
+            if ingot.is_some() {
+                return Err(format!("Error: {INGOT_REQUIRES_WORKSPACE_ROOT}"));
+            }
+            let canonical = file_path
+                .canonicalize_utf8()
+                .map_err(|e| format!("Error: Cannot canonicalize {file_path}: {e}"))?;
+            let url = Url::from_file_path(&canonical)
+                .map_err(|()| format!("Error: Invalid file path: {file_path}"))?;
+            let content = fs::read_to_string(&file_path)
+                .map_err(|e| format!("Error: Failed to read file {file_path}: {e}"))?;
+            db.workspace().touch(&mut db, url.clone(), Some(content));
+            let file = db
+                .workspace()
+                .get(&db, &url)
+                .ok_or_else(|| format!("Error: Could not process file {file_path}"))?;
+            let top_mod = db.top_mod(file);
+            let default_out = canonical
+                .parent()
+                .map_or_else(|| Utf8PathBuf::from("out"), |p| p.join("out"));
+            (top_mod, default_out, vec![canonical])
+        }
+        CliTarget::Directory(dir_path) => {
+            let canonical = dir_path.canonicalize_utf8().map_err(|e| {
+                format!("Error: Invalid or non-existent directory path: {dir_path}: {e}")
+            })?;
+            if !canonical.join("fe.toml").is_file() {
+                if ingot.is_some() {
+                    return Err(format!("Error: {INGOT_REQUIRES_WORKSPACE_ROOT}"));
+                }
+                return Err(format!(
+                    "Error: No fe.toml file found in the provided directory: {canonical}"
+                ));
+            }
+            let url = Url::from_directory_path(canonical.as_str())
+                .map_err(|()| format!("Error: Invalid directory path: {dir_path}"))?;
+            if driver::init_ingot(&mut db, &url) {
+                return Err(format!("Error: Failed to initialize ingot at {canonical}"));
+            }
+            let config_text = fs::read_to_string(canonical.join("fe.toml"))
+                .map_err(|e| format!("Error: Failed to read {canonical}/fe.toml: {e}"))?;
+            let config = Config::parse(&config_text)
+                .map_err(|e| format!("Error: Failed to parse {canonical}/fe.toml: {e}"))?;
+
+            let (ingot_url, target_dir) = match config {
+                Config::Ingot(_) => {
+                    if ingot.is_some() {
+                        return Err(format!("Error: {INGOT_REQUIRES_WORKSPACE_ROOT}"));
+                    }
+                    (url, canonical.clone())
+                }
+                Config::Workspace(_) => {
+                    let mut members = db.dependency_graph().workspace_member_records(&db, &url);
+                    members.sort_by(|a, b| a.path.cmp(&b.path));
+                    let selected = select_workspace_member_paths(
+                        &canonical,
+                        &canonical,
+                        members.iter().map(|m| {
+                            WorkspaceMemberRef::new(m.path.as_path(), Some(m.name.as_str()))
+                        }),
+                        ingot,
+                    )
+                    .map_err(|e| format!("Error: {e}"))?;
+                    if selected.len() != 1 {
+                        return Err(
+                            "Error: `--emit-artifact` on a workspace requires `-i <ingot>` to select one member"
+                                .to_string(),
+                        );
+                    }
+                    let member_dir = selected[0].clone();
+                    let member_url = Url::from_directory_path(member_dir.as_str())
+                        .map_err(|()| format!("Error: Invalid member path: {member_dir}"))?;
+                    (member_url, member_dir)
+                }
+            };
+
+            if let Some(mismatch) = dependency_target_mismatch(&db, &ingot_url) {
+                return Err(format!("Error: {mismatch}"));
+            }
+            let resolved_ingot = db
+                .workspace()
+                .containing_ingot(&db, ingot_url.clone())
+                .ok_or_else(|| "Error: Could not resolve ingot from directory".to_string())?;
+            if !ingot_has_source_files(&db, resolved_ingot) {
+                return Err(format!(
+                    "Error: Could not find source files for ingot {ingot_url}"
+                ));
+            }
+            let source_files = collect_artifact_source_files(&db, resolved_ingot, &canonical);
+            (
+                resolved_ingot.root_mod(&db),
+                target_dir.join("out"),
+                source_files,
+            )
+        }
+    };
+
+    // Evaluate all requested roots and preflight all destination paths before
+    // writing any file. Each file is replaced atomically; an OS I/O error
+    // during a later file write can still leave earlier files updated.
+    let mut produced = Vec::with_capacity(parsed.len());
+    for (root_path, leaf_name) in &parsed {
+        let artifact = driver::artifact::produce_const_artifact(&db, top_mod, root_path)
+            .map_err(|err| err.format(&db).trim_end().to_string())?;
+        produced.push((leaf_name, artifact));
+    }
+
+    let final_out_dir = out_dir.cloned().unwrap_or(default_out_dir);
+    for (leaf_name, _) in &produced {
+        driver::artifact::preflight_materialize_artifact(&final_out_dir, leaf_name, &source_files)
+            .map_err(|err| format!("Error: {err}"))?;
+    }
+    for (leaf_name, artifact) in &produced {
+        driver::artifact::materialize_artifact(artifact, &final_out_dir, leaf_name, &source_files)
+            .map_err(|err| format!("Error: {err}"))?;
+    }
+
+    Ok(())
+}
+
+fn collect_artifact_source_files(
+    db: &DriverDataBase,
+    root_ingot: hir::Ingot<'_>,
+    fallback_dir: &Utf8Path,
+) -> Vec<Utf8PathBuf> {
+    let mut files = Vec::new();
+    let fallback_manifest = fallback_dir.join("fe.toml");
+    if fallback_manifest.exists() {
+        files.push(fallback_manifest);
+    }
+    let mut seen = HashSet::new();
+    let mut pending = std::collections::VecDeque::new();
+    pending.push_back(root_ingot.base(db).clone());
+    while let Some(url) = pending.pop_front() {
+        if !seen.insert(url.clone()) || common::stdlib::is_embedded_builtin(&url) {
+            continue;
+        }
+        let Some(ingot) = db.workspace().containing_ingot(db, url.clone()) else {
+            continue;
+        };
+        if let Ok(path) = url.to_file_path()
+            && let Ok(utf8) = Utf8PathBuf::from_path_buf(path)
+        {
+            let manifest = utf8.join("fe.toml");
+            if manifest.exists() {
+                files.push(manifest);
+            }
+        }
+        for (file_url, file) in ingot.files(db).iter() {
+            if let Ok(path) = file_url.to_file_path()
+                && let Ok(utf8) = Utf8PathBuf::from_path_buf(path)
+            {
+                files.push(utf8);
+            } else if let Some(path) = file.path(db) {
+                files.push(path.clone());
+            }
+        }
+        pending.extend(ingot.dependencies(db).iter().map(|(_, dep)| dep.clone()));
+    }
+    files
+}
+
+/// Evaluates and runs a single `fe build` request. Exits the process on error.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     path: &Utf8PathBuf,
