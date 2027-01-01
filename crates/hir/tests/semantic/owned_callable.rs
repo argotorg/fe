@@ -48,6 +48,128 @@ pub fn generic_capture<T: ?Droppable>(_ payload: own T) -> T {
 }
 
 #[test]
+fn moving_a_disposable_capture_still_requires_an_owned_call() {
+    for (generics, ty) in [
+        ("", "Parcel"),
+        ("<T: Droppable>", "T"),
+        ("<T: ?Droppable>", "T"),
+    ] {
+        let check = |out: &str, body: &str| {
+            check_source(&format!(
+                r#"
+pub struct Parcel {{ id: u256 }}
+
+pub fn exercise{generics}(_ payload: own {ty}) -> {out} {{
+    let f = || payload
+    {body}
+}}
+"#
+            ))
+        };
+        let once = check(ty, "f()");
+        assert!(once.is_empty(), "one call, {generics} {ty}:\n{once}");
+        let twice = check(&format!("({ty}, {ty})"), "(f(), f())");
+        assert!(
+            twice.contains("cannot use a value after it was moved"),
+            "expected a move diagnostic at reuse, {generics} {ty}:\n{twice}"
+        );
+    }
+}
+
+#[test]
+fn reading_a_disposable_capture_allows_repeated_calls() {
+    let diags = check_source(
+        r#"
+pub struct Parcel { id: u256 }
+
+fn inspect(_ payload: Parcel) -> u256 { payload.id }
+
+pub fn exercise(_ payload: own Parcel) -> u256 {
+    let f = || inspect(payload)
+    f() + f()
+}
+"#,
+    );
+    assert!(diags.is_empty(), "{diags}");
+}
+
+#[test]
+fn only_the_parts_taken_by_value_require_an_owned_call() {
+    let diags = check_source(
+        r#"
+use core::functional::Fn
+
+struct Parcel { id: u256 }
+struct Packet { left: Parcel, right: Parcel }
+
+fn twice<F: Fn() -> u256>(_ f: F) -> u256 uses F::E { f() + f() }
+fn once<F: FnOnce() -> Parcel>(_ f: own F) -> Parcel uses F::E { f() }
+fn send(_ p: own Parcel) -> Parcel { p }
+fn inspect(_ p: Parcel) -> u256 { p.id }
+
+fn projected(_ packet: own Packet) -> Parcel {
+    once(|| send(packet.right))
+}
+
+fn destructured(_ packet: own Packet) -> Parcel {
+    let f = || {
+        let Packet { left, right: _ } = packet
+        left
+    }
+    f()
+}
+
+fn reading(_ packet: own Packet) -> u256 {
+    twice(|| inspect(packet.left) + packet.right.id)
+}
+
+fn reading_part(_ packet: own Packet) -> u256 {
+    twice(|| {
+        let Parcel { id } = packet.left
+        id
+    })
+}
+
+fn nested(_ parcel: own Parcel) -> u256 {
+    let outer = || twice(|| inspect(parcel))
+    outer()
+}
+
+fn may_skip(_ parcel: own Parcel) {
+    let unused = || parcel
+}
+
+fn copyable<T: Copy>(_ input: own T) -> (T, T) {
+    let f = || input
+    (f(), f())
+}
+"#,
+    );
+    assert!(diags.is_empty(), "{diags}");
+}
+
+#[test]
+fn a_nested_closure_takes_the_environment_even_when_it_only_reads() {
+    let diags = check_source(
+        r#"
+struct Parcel { id: u256 }
+fn repeat(_ parcel: own Parcel) -> u256 {
+    let outer = || {
+        let inner = || parcel.id
+        inner()
+    }
+    outer() + outer()
+}
+"#,
+    );
+    assert!(
+        diags.contains("cannot use a value after it was moved"),
+        "{diags}"
+    );
+    assert!(diags.contains("outer() + outer()"), "{diags}");
+}
+
+#[test]
 fn a_once_only_callback_cannot_be_copied() {
     let diags = check_source(
         r#"
@@ -202,4 +324,1163 @@ fn balance(_ first: own Ticket) -> usize {{
             "{body}\n{diags}"
         );
     }
+}
+
+#[test]
+fn owned_closure_reuse_blames_the_second_call() {
+    for (decls, params, setup, capture, ty) in [
+        (
+            r#"use core::ops::Add
+impl Add for Parcel {
+    type Output = u256
+    fn add(own self, _ other: own Parcel) -> u256 { self.id + other.id }
+}"#,
+            "_ p: own Parcel, _ q: own Parcel",
+            "",
+            "p + q",
+            "u256",
+        ),
+        ("", "_ p: own Parcel", "", "({ p }).id", "u256"),
+        ("", "_ a: own [Parcel; 1]", "", "({ a })[0]", "Parcel"),
+        (
+            "use core::abi::DynString",
+            "",
+            r#"let s = "hi""#,
+            "s",
+            "DynString",
+        ),
+        (
+            "use core::abi::DynString",
+            "",
+            r#"let s = "abcdefghijklmnopqrstuvwxyz0123456789""#,
+            "s",
+            "DynString",
+        ),
+        (
+            "",
+            "_ p: own Parcel",
+            "",
+            "{\n        p\n        1\n    }",
+            "u256",
+        ),
+    ] {
+        let source = format!(
+            r#"
+struct Parcel {{ id: u256 }}
+{decls}
+
+pub fn exercise({params}) -> ({ty}, {ty}) {{
+    {setup}
+    let take = || {capture}
+    (take(), take())
+}}
+"#
+        );
+        let diags = check_source(&source);
+        assert!(
+            diags.contains("error[16-0002]: move conflict in `fn exercise`")
+                && diags.contains("cannot use a value after it was moved")
+                && diags.contains("(take(), take())")
+                && !diags.contains("cannot move out of a closure's captures"),
+            "{source}\n{diags}"
+        );
+    }
+}
+
+#[test]
+fn callable_bounds_keep_the_capture_move_as_a_secondary_label() {
+    for (bound, parameter_mode, argument_mode) in [("Fn", "", ""), ("FnMut", "mut ", "mut ")] {
+        let diags = check_source(&format!(
+            r#"
+use core::functional::{{Fn, FnMut}}
+
+struct Parcel {{ id: u256 }}
+
+fn require<F: {bound}() -> u256>(_ f: {parameter_mode}F) {{}}
+
+fn exercise(_ p: own Parcel) {{
+    var take = || ({{ p }}).id
+    require({argument_mode}take)
+}}
+"#
+        ));
+        assert!(
+            diags.contains("trait bound")
+                && diags.contains(&format!("doesn't implement `{bound}() -> u256`"))
+                && diags
+                    .contains("moving a captured value here makes this closure callable only once")
+                && diags.contains("var take = || ({ p }).id"),
+            "{bound}:\n{diags}"
+        );
+    }
+}
+
+#[test]
+fn reusable_call_methods_blame_a_late_inferred_capture_move() {
+    for (bound, binding, method) in [("Fn", "let", "call"), ("FnMut", "var", "call_mut")] {
+        let diags = check_source(&format!(
+            r#"
+use core::abi::DynString
+use core::functional::{bound}
+
+fn exercise() -> DynString {{
+    let text = "hi"
+    {binding} take = || text
+    take.{method}()
+}}
+"#
+        ));
+        assert!(
+            diags.contains("trait bound")
+                && diags.contains(&format!("doesn't implement `{bound}()"))
+                && diags
+                    .contains("moving a captured value here makes this closure callable only once")
+                && diags.contains(&format!("{binding} take = || text"))
+                && diags.contains(&format!("take.{method}()")),
+            "{method}:\n{diags}"
+        );
+    }
+}
+
+#[test]
+fn owned_string_closures_find_callable_extensions() {
+    for extension_import in ["", "use helpers::Inspect"] {
+        for annotation in ["", ": DynString"] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+{CALL_METHOD_EXTENSIONS}
+{extension_import}
+
+fn with_view() -> DynString {{
+    let text{annotation} = "hi"
+    let read = || text
+    let n: u256 = read.call(7)
+    read.call_once()
+}}
+
+fn with_mut() -> DynString {{
+    let text{annotation} = "hi"
+    var read = || text
+    let n: u256 = read.call_mut(7)
+    read.call_once()
+}}
+"#
+            );
+            let diags = check_source(&source);
+            assert!(diags.is_empty(), "{source}\n{diags}");
+        }
+    }
+}
+
+const CALL_METHOD_EXTENSIONS: &str = r#"
+mod helpers {
+    pub trait Inspect {
+        fn call(self, _ n: u256) -> u256
+        fn call_mut(mut self, _ n: u256) -> u256
+    }
+
+    impl<T> Inspect for T {
+        fn call(self, _ n: u256) -> u256 { n }
+        fn call_mut(mut self, _ n: u256) -> u256 { n }
+    }
+}
+"#;
+
+#[test]
+fn reusable_string_closures_find_intrinsic_call_methods() {
+    for extension_import in ["", "use helpers::Inspect"] {
+        for annotation in ["", ": String<2>"] {
+            let source = format!(
+                r#"
+use core::functional::{{Fn, FnMut}}
+{CALL_METHOD_EXTENSIONS}
+{extension_import}
+
+fn with_view() -> (String<2>, String<2>) {{
+    let text{annotation} = "hi"
+    let read = || text
+    (read.call(), read.call())
+}}
+
+fn with_mut() -> (String<2>, String<2>) {{
+    let text{annotation} = "hi"
+    var read = || text
+    (read.call_mut(), read.call_mut())
+}}
+"#
+            );
+            let diags = check_source(&source);
+            assert!(diags.is_empty(), "{source}\n{diags}");
+        }
+    }
+}
+
+#[test]
+fn reusable_string_closures_keep_intrinsic_call_arity() {
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        let source = format!(
+            r#"
+use core::functional::{{Fn, FnMut, FnOnce}}
+{CALL_METHOD_EXTENSIONS}
+
+fn exercise() -> String<2> {{
+    let text = "hi"
+    {binding} read = || text
+    let n: u256 = read.{method}(7)
+    read.call_once()
+}}
+"#
+        );
+        let diags = check_source(&source);
+        assert!(
+            diags.contains("argument number mismatch")
+                && diags.contains(&format!("read.{method}(7)")),
+            "{source}\n{diags}"
+        );
+    }
+}
+
+#[test]
+fn pending_closure_method_results_can_be_projected_or_called() {
+    for extension_import in ["", "use helpers::Inspect"] {
+        for (param, argument, value) in [(", _ n: u256", "7", "n"), ("", "", "7")] {
+            let mut source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+
+mod helpers {{
+    pub trait Inspect {{
+        fn call(self{param}) -> (u256, u256)
+        fn call_mut(mut self{param}) -> (u256, u256)
+    }}
+
+    impl<T> Inspect for T {{
+        fn call(self{param}) -> (u256, u256) {{ ({value}, {value}) }}
+        fn call_mut(mut self{param}) -> (u256, u256) {{ ({value}, {value}) }}
+    }}
+}}
+{extension_import}
+
+trait Bar {{
+    fn bar(self) -> u256
+}}
+
+impl Bar for (u256, u256) {{
+    fn bar(self) -> u256 {{ self.0 }}
+}}
+"#
+            );
+            for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+                for (name, member) in [("field", ".0"), ("chain", ".bar()")] {
+                    for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+                        source.push_str(&format!(
+                            r#"
+fn {method}_{name}_{label}() -> DynString {{
+    let text{annotation} = "hi"
+    {binding} read = || text
+    let n: u256 = read.{method}({argument}){member}
+    read.call_once()
+}}
+"#
+                        ));
+                    }
+                }
+            }
+            let diags = check_source(&source);
+            if argument.is_empty() {
+                // Both zero-argument providers fit. Only the four inferred
+                // projections lack a common result at the point of use.
+                assert_eq!(diags.matches("error[").count(), 4, "{source}\n{diags}");
+                for method in ["call", "call_mut"] {
+                    assert!(
+                        diags.contains("type must be known")
+                            && diags.contains(&format!("read.{method}().0"))
+                            && diags.contains(&format!("read.{method}().bar()")),
+                        "{source}\n{diags}"
+                    );
+                }
+            } else {
+                assert!(diags.is_empty(), "{source}\n{diags}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_method_projections_need_a_shared_result() {
+    for (result, value) in [("(u256, u256)", "(7, 13)"), ("u256", "7")] {
+        let source = format!(
+            r#"
+use core::abi::DynString
+
+trait Inline {{
+    fn m(self) -> (u256, u256)
+}}
+trait Dynamic {{
+    fn m(self) -> {result}
+}}
+impl<const N: usize> Inline for String<N> {{
+    fn m(self) -> (u256, u256) {{ (7, 13) }}
+}}
+impl Dynamic for DynString {{
+    fn m(self) -> {result} {{ {value} }}
+}}
+
+fn inferred() -> u256 {{
+    let text = "hi"
+    text.m().0
+}}
+
+fn annotated() -> u256 {{
+    let text: String<2> = "hi"
+    text.m().0
+}}
+"#
+        );
+        let diags = check_source(&source);
+        if result == "u256" {
+            // A field projection cannot provide the missing receiver type when
+            // the viable overloads return different types.
+            assert!(
+                diags.contains("type must be known")
+                    && diags.matches("error[").count() == 1
+                    && diags.contains("text.m().0"),
+                "{source}\n{diags}"
+            );
+        } else {
+            assert!(diags.is_empty(), "{source}\n{diags}");
+        }
+    }
+}
+
+const CALLBACK_METHODS: &str = r#"
+use core::abi::DynString
+use core::functional::FnOnce
+
+mod helpers {
+    use core::functional::Fn
+
+    pub struct Item { pub id: u256 }
+
+    pub trait Inspect {
+        fn call<F: Fn(Item) -> u256>(self, _ callback: F) -> u256
+        fn call_mut<F: Fn(Item) -> u256>(mut self, _ callback: F) -> u256
+    }
+
+    impl<T> Inspect for T {
+        fn call<F: Fn(Item) -> u256>(self, _ callback: F) -> u256 { 0 }
+        fn call_mut<F: Fn(Item) -> u256>(mut self, _ callback: F) -> u256 { 0 }
+    }
+}
+use helpers::Item
+"#;
+
+#[test]
+fn pending_closure_methods_keep_callback_context() {
+    for extension_import in ["", "use helpers::Inspect"] {
+        let mut source = format!("{CALLBACK_METHODS}\n{extension_import}\n");
+        for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+            for (label, capture) in [("annotated", ": DynString"), ("inferred", "")] {
+                for (name, item) in [("plain", ""), ("typed", ": Item")] {
+                    source.push_str(&format!(
+                        r#"
+fn {method}_{label}_{name}() -> DynString {{
+    let text{capture} = "hi"
+    {binding} read = || text
+    let offset: u256 = 5
+    let n: u256 = read.{method}(|item{item}| item.id + offset)
+    read.call_once()
+}}
+"#
+                    ));
+                }
+            }
+        }
+        let diags = check_source(&source);
+        assert!(diags.is_empty(), "{source}\n{diags}");
+    }
+}
+
+#[test]
+fn pending_closure_methods_keep_literal_context() {
+    for extension_import in ["", "use helpers::Inspect"] {
+        let mut source = format!(
+            r#"
+use core::abi::DynString
+use core::functional::FnOnce
+
+mod helpers {{
+    pub trait Inspect {{
+        fn call(self, _ text: [u8; 2]) -> u256
+        fn call_mut(mut self, _ text: [u8; 2]) -> u256
+    }}
+
+    impl<T> Inspect for T {{
+        fn call(self, _ text: [u8; 2]) -> u256 {{ text[0] as u256 }}
+        fn call_mut(mut self, _ text: [u8; 2]) -> u256 {{ text[0] as u256 }}
+    }}
+}}
+{extension_import}
+"#
+        );
+        for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+            for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+                source.push_str(&format!(
+                    r#"
+fn {method}_{label}() -> DynString {{
+    let text{annotation} = "hi"
+    {binding} read = || text
+    let n: u256 = read.{method}("ab")
+    read.call_once()
+}}
+
+fn {method}_{label}_nested() -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}("ab")
+        read.call_once()
+    }}
+    outer()
+}}
+"#
+                ));
+            }
+        }
+        let diags = check_source(&source);
+        assert!(diags.is_empty(), "{source}\n{diags}");
+    }
+}
+
+#[test]
+fn deferred_nested_closure_methods_keep_their_effects() {
+    let diags = check_source(
+        r#"
+use core::abi::DynString
+use core::functional::FnOnce
+
+struct Counter { count: u256 }
+
+fn bump() uses (counter: mut Counter) {
+    counter.count += 1
+}
+
+trait Measure<Input> {
+    fn call(self, _ input: Input) -> u256 uses (Counter)
+}
+
+impl<T, const N: usize> Measure<String<N>> for T {
+    fn call(self, _ input: String<N>) -> u256 uses (Counter) { 2 }
+}
+
+impl<T> Measure<DynString> for T {
+    fn call(self, _ input: DynString) -> u256 uses (Counter) { 3 }
+}
+
+fn exercise() -> DynString {
+    let nested = || {
+        bump()
+        let capture = "hi"
+        let read = || capture
+        let ignored: u256 = read.call("ab")
+        read.call_once()
+    }
+    var counter = Counter { count: 0 }
+    with (Counter = mut counter) {
+        nested()
+    }
+}
+"#,
+    );
+    assert!(diags.is_empty(), "{diags}");
+}
+
+#[test]
+fn delayed_callbacks_keep_captures_through_completed_closures() {
+    let mut source = CALLBACK_METHODS.to_string();
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+            source.push_str(&format!(
+                r#"
+fn {method}_{label}(_ offset: u256) -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| item.id + offset)
+        read.call_once()
+    }}
+    outer()
+}}
+
+fn {method}_{label}_through_two(_ offset: u256) -> DynString {{
+    let outer = || {{
+        let inner = || {{
+            let text{annotation} = "hi"
+            {binding} read = || text
+            {{
+                let step: u256 = 1
+                let n: u256 = read.{method}(|item| item.id + offset + step)
+                let offset = false
+            }}
+            read.call_once()
+        }}
+        inner()
+    }}
+    outer()
+}}
+"#
+            ));
+        }
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
+fn delayed_callbacks_keep_non_copy_captures_owned() {
+    for annotation in ["", ": DynString"] {
+        let mut source = format!("{CALLBACK_METHODS}\nstruct Parcel {{ id: u256 }}\n");
+        for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+            source.push_str(&format!(
+                r#"
+fn exercise_{method}(_ parcel: own Parcel) -> (DynString, DynString) {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| item.id + parcel.id)
+        read.call_once()
+    }}
+    (outer(), outer())
+}}
+"#
+            ));
+        }
+        let diags = check_source(&source);
+        assert_eq!(diags.matches("error[").count(), 2, "{source}\n{diags}");
+        for method in ["call", "call_mut"] {
+            assert!(
+                diags.contains(&format!(
+                    "error[16-0002]: move conflict in `fn exercise_{method}`"
+                )),
+                "{source}\n{diags}"
+            );
+        }
+        assert_eq!(
+            diags
+                .matches("cannot use a value after it was moved")
+                .count(),
+            2,
+            "{source}\n{diags}"
+        );
+        assert_eq!(
+            diags.matches("(outer(), outer())").count(),
+            2,
+            "{source}\n{diags}"
+        );
+    }
+}
+
+#[test]
+fn delayed_callbacks_do_not_capture_shadowed_bindings_or_field_names() {
+    let mut source = format!("{CALLBACK_METHODS}\nstruct Parcel {{ id: u256 }}\n");
+    for (name, parcel, callback) in [
+        ("parameter", "parcel", "|parcel| parcel.id"),
+        (
+            "let_pattern",
+            "parcel",
+            r#"|item| {
+            let (parcel, _) = (item.id, item.id)
+            parcel
+        }"#,
+        ),
+        (
+            "match_pattern",
+            "parcel",
+            r#"|item| match item.id {
+            parcel => parcel,
+        }"#,
+        ),
+        (
+            "for_pattern",
+            "parcel",
+            r#"|item| {
+            var total: u256 = 0
+            for parcel in [item.id] {
+                total += parcel
+            }
+            total
+        }"#,
+        ),
+        (
+            "nested_parameter",
+            "parcel",
+            r#"|item| {
+            let project = |parcel: u256| parcel
+            project(item.id)
+        }"#,
+        ),
+        (
+            "field",
+            "id",
+            r#"|item| {
+            let rebuilt = Item { id: item.id }
+            rebuilt.id
+        }"#,
+        ),
+    ] {
+        source.push_str(&format!(
+            r#"
+fn {name}(_ {parcel}: own Parcel) -> (DynString, Parcel) {{
+    let outer = || {{
+        let text = "hi"
+        let read = || text
+        let n: u256 = read.call({callback})
+        read.call_once()
+    }}
+    (outer(), {parcel})
+}}
+"#
+        ));
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
+fn delayed_callbacks_capture_local_type_construction_operands() {
+    let mut source = format!(
+        r#"{CALLBACK_METHODS}
+struct Box<T> {{ value: T }}
+struct Buffer<const N: usize> {{ data: [u8; N] }}
+fn take_type(_ value: Type) {{}}
+"#
+    );
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+            for (form, parameters, statement) in [
+                ("application", "_ t: Type", "let result: Type = Box<t>"),
+                (
+                    "array",
+                    "_ length: usize",
+                    "let result: Type = [u8; length]",
+                ),
+                (
+                    "const_argument",
+                    "_ length: usize",
+                    "let result: Type = Buffer<length>",
+                ),
+                (
+                    "nested_array",
+                    "_ n: usize, _ m: usize",
+                    "let result: Type = [[u8; n]; m]",
+                ),
+                (
+                    "call_argument",
+                    "_ length: usize",
+                    "take_type([u8; length])",
+                ),
+            ] {
+                source.push_str(&format!(
+                    r#"
+fn {method}_{label}_{form}({parameters}) -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| {{
+            {statement}
+            item.id
+        }})
+        read.call_once()
+    }}
+    outer()
+}}
+"#
+                ));
+            }
+        }
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
+fn delayed_callbacks_keep_type_expectations_from_siblings() {
+    let mut source = format!(
+        r#"{CALLBACK_METHODS}
+use core::functional::Fn
+
+fn require_reusable<F: Fn() -> DynString + Copy + Droppable>(_ f: F) {{}}
+"#
+    );
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+            for (form, parameters, statement) in [
+                ("array", "_ length: usize", "let types = [t, [u8; length]]"),
+                (
+                    "annotated_array",
+                    "_ length: usize",
+                    "let types: [Type; 2] = [t, [u8; length]]",
+                ),
+                (
+                    "match",
+                    "_ length: usize, _ flag: bool",
+                    "let ty = match flag { true => t, false => [u8; length] }",
+                ),
+            ] {
+                source.push_str(&format!(
+                    r#"
+fn {method}_{label}_{form}({parameters}) -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| {{
+            let t: Type = u8
+            {statement}
+            item.id
+        }})
+        read.call_once()
+    }}
+    require_reusable(outer)
+    outer()
+}}
+"#
+                ));
+            }
+            source.push_str(&format!(
+                r#"
+fn {method}_{label}_through_two(_ length: usize) -> DynString {{
+    let grandparent = || {{
+        let outer = || {{
+            let text{annotation} = "hi"
+            {binding} read = || text
+            let n: u256 = read.{method}(|item| {{
+                let t: Type = u8
+                let types = [t, [u8; length]]
+                item.id
+            }})
+            read.call_once()
+        }}
+        outer()
+    }}
+    require_reusable(grandparent)
+    grandparent()
+}}
+
+fn {method}_{label}_two_calls(_ a: usize, _ b: usize) -> (DynString, DynString) {{
+    let outer = || {{
+        let first{annotation} = "a"
+        let second{annotation} = "b"
+        {binding} left = || first
+        {binding} right = || second
+        let x: u256 = left.{method}(|item| {{
+            let types: Type = [u8; a]
+            item.id
+        }})
+        let y: u256 = right.{method}(|item| {{
+            let types: Type = [u8; b]
+            item.id
+        }})
+        (left.call_once(), right.call_once())
+    }}
+    outer()
+}}
+"#
+            ));
+        }
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
+fn delayed_non_copy_captures_prevent_reuse_and_copy_across_closures() {
+    for annotation in [": DynString", ""] {
+        for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+            let source = format!(
+                r#"{CALLBACK_METHODS}
+use core::functional::Fn
+
+struct Parcel {{ id: u256 }}
+fn require_fn<F: Fn() -> DynString>(_ f: F) {{}}
+fn require_copy<F: Copy>(_ f: F) {{}}
+
+fn exercise(_ parcel: own Parcel) -> (DynString, DynString) {{
+    let grandparent = || {{
+        let outer = || {{
+            let text{annotation} = "hi"
+            {binding} read = || text
+            let n: u256 = read.{method}(|item| item.id + parcel.id)
+            read.call_once()
+        }}
+        outer()
+    }}
+    (grandparent(), grandparent())
+}}
+
+fn bounds(_ parcel: own Parcel) -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| item.id + parcel.id)
+        read.call_once()
+    }}
+    require_fn(outer)
+    require_copy(outer)
+    outer()
+}}
+"#
+            );
+            let diags = check_source(&source);
+            assert_eq!(diags.matches("error[").count(), 3, "{source}\n{diags}");
+            for detail in [
+                "error[16-0002]: move conflict in `fn exercise`",
+                "cannot use a value after it was moved",
+                "(grandparent(), grandparent())",
+                "require_fn(outer)",
+                "require_copy(outer)",
+                "doesn't implement `Fn() -> DynString`",
+                "doesn't implement `Copy`",
+                "moving a captured value here makes this closure callable only once",
+            ] {
+                assert!(diags.contains(detail), "{source}\n{diags}");
+            }
+            assert_eq!(
+                diags.matches("trait bound is not satisfied").count(),
+                2,
+                "{source}\n{diags}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_callbacks_preserve_a_carried_capture_in_disposal_bounds() {
+    for annotation in [": DynString", ""] {
+        for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+
+mod helpers {{
+    use core::functional::FnOnce
+
+    pub struct Item {{ pub id: u256 }}
+
+    pub trait Inspect {{
+        fn call<F: ?Droppable + FnOnce(Item) -> u256>(self, _ callback: own F) -> u256 uses F::E
+        fn call_mut<F: ?Droppable + FnOnce(Item) -> u256>(mut self, _ callback: own F) -> u256 uses F::E
+    }}
+
+    impl<T> Inspect for T {{
+        fn call<F: ?Droppable + FnOnce(Item) -> u256>(self, _ callback: own F) -> u256 uses F::E {{
+            callback(Item {{ id: 0 }})
+        }}
+        fn call_mut<F: ?Droppable + FnOnce(Item) -> u256>(mut self, _ callback: own F) -> u256 uses F::E {{
+            callback(Item {{ id: 0 }})
+        }}
+    }}
+}}
+
+carry struct Ticket {{ id: u256 }}
+fn redeem(_ ticket: own Ticket) -> u256 {{
+    let Ticket {{ id }} = ticket
+    id
+}}
+fn require_drop<F: Droppable>(_ f: F) {{}}
+
+fn exercise(_ ticket: own Ticket) -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| item.id + redeem(ticket))
+        read.call_once()
+    }}
+    require_drop(outer)
+    outer()
+}}
+"#
+            );
+            let diags = check_source(&source);
+            assert_eq!(diags.matches("error[").count(), 1, "{source}\n{diags}");
+            assert!(
+                diags.contains("trait bound")
+                    && diags.contains("doesn't implement `Droppable`")
+                    && diags.contains("require_drop(outer)"),
+                "{source}\n{diags}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_callbacks_keep_type_constructor_operands_in_their_own_scopes() {
+    let mut source = format!(
+        r#"{CALLBACK_METHODS}
+struct Box<T> {{ value: T }}
+struct Parcel {{ id: u256 }}
+const LENGTH: usize = 2
+"#
+    );
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        source.push_str(&format!(
+            r#"
+fn {method}_shadowed(_ t: own Parcel, _ length: own Parcel) -> (DynString, Parcel, Parcel) {{
+    let outer = || {{
+        let text = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| {{
+            let t: Type = u8
+            let length: usize = 2
+            let boxed: Type = Box<t>
+            let repeated: Type = [u8; length]
+            item.id
+        }})
+        read.call_once()
+    }}
+    (outer(), t, length)
+}}
+
+fn {method}_static_length() -> DynString {{
+    let outer = || {{
+        let text = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| {{
+            let simple: Type = [u8; LENGTH]
+            let compound: Type = [u8; LENGTH + 1]
+            item.id
+        }})
+        read.call_once()
+    }}
+    outer()
+}}
+"#
+        ));
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
+fn delayed_callbacks_use_block_constants_for_repeat_lengths() {
+    let mut source = format!("{CALLBACK_METHODS}\nstruct Parcel {{ id: u256 }}\n");
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+            source.push_str(&format!(
+                r#"
+fn {method}_{label}(_ LENGTH: own Parcel) -> (DynString, Parcel) {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| {{
+            const LENGTH: usize = 2
+            let value: [u8; 2] = [0; LENGTH]
+            let type_value: Type = [u8; LENGTH]
+            item.id
+        }})
+        read.call_once()
+    }}
+    (outer(), LENGTH)
+}}
+"#
+            ));
+        }
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+const REPEAT_LENGTHS: &str = r#"
+            let result: [u8; 2] = [0; LENGTH]
+            let result = [0; LENGTH]
+            take_arr(result)
+            let result: [Type; 2] = [u8; LENGTH]
+            take_arr([0; LENGTH])
+"#;
+
+#[test]
+fn delayed_callback_value_repeats_do_not_capture_local_names() {
+    let mut source = format!(
+        r#"{CALLBACK_METHODS}
+struct Parcel {{ id: u256 }}
+const LENGTH: usize = 2
+fn take_arr(_ value: [u8; 2]) {{}}
+"#
+    );
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+            source.push_str(&format!(
+                r#"
+fn {method}_{label}(_ p: own Parcel) -> (DynString, Parcel) {{
+    let pass = |LENGTH: own Parcel| {{
+        let outer = || {{
+            let text{annotation} = "hi"
+            {binding} read = || text
+            let n: u256 = read.{method}(|item| {{
+                {REPEAT_LENGTHS}
+                item.id
+            }})
+            read.call_once()
+        }}
+        (outer(), LENGTH)
+    }}
+    pass(p)
+}}
+"#
+            ));
+        }
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
+fn delayed_callbacks_keep_a_constant_pattern_distinct_from_a_binding() {
+    let mut source = format!(
+        r#"{CALLBACK_METHODS}
+struct Parcel {{ id: u256 }}
+const LENGTH: usize = 2
+fn take_arr(_ value: [u8; 2]) {{}}
+"#
+    );
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+            source.push_str(&format!(
+                r#"
+fn {method}_{label}(_ p: own Parcel) -> (DynString, Parcel) {{
+    let LENGTH: Parcel = p
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let n: u256 = read.{method}(|item| {{
+            {REPEAT_LENGTHS}
+            item.id
+        }})
+        read.call_once()
+    }}
+    (outer(), LENGTH)
+}}
+"#
+            ));
+        }
+    }
+    let diags = check_source(&source);
+    assert_eq!(diags.matches("error[").count(), 8, "{source}\n{diags}");
+    assert_eq!(
+        diags.matches("error[8-0000]: type mismatch").count(),
+        8,
+        "{source}\n{diags}"
+    );
+    for site in ["let LENGTH: Parcel = p", "(outer(), LENGTH)"] {
+        assert_eq!(diags.matches(site).count(), 4, "{source}\n{diags}");
+    }
+    assert!(!diags.contains("move conflict"), "{source}\n{diags}");
+}
+
+#[test]
+fn a_non_copy_element_cannot_be_moved_at_a_dynamic_index() {
+    for (function, site) in [
+        (
+            r#"
+pub fn exercise(_ items: own [Parcel; 2], _ i: usize) {
+    let take = || {
+        var values = items
+        consume(values[i])
+    }
+    take()
+}
+"#,
+            "consume(values[i])",
+        ),
+        (
+            r#"
+pub fn exercise(_ items: own [Parcel; 2], _ i: usize) -> Parcel {
+    let take = || items[i]
+    take()
+}
+"#,
+            "let take = || items[i]",
+        ),
+        (
+            r#"
+pub fn exercise(_ items: own [Parcel; 2], _ i: usize) -> Parcel {
+    items[i]
+}
+"#,
+            "    items[i]",
+        ),
+    ] {
+        let diags = check_source(&format!(
+            r#"
+struct Parcel {{ id: u256 }}
+
+fn consume(_ item: own Parcel) {{}}
+
+{function}
+"#
+        ));
+        assert!(
+            diags.contains("error[16-0002]")
+                && diags.contains("cannot move out of an element at a dynamic index")
+                && diags.contains(site),
+            "{function}\n{diags}"
+        );
+    }
+}
+
+#[test]
+fn an_uncalled_closure_cannot_discard_a_captured_ticket() {
+    let diags = check_source(
+        r#"
+carry struct Ticket { id: u256 }
+
+fn redeem(_ ticket: own Ticket) -> u256 {
+    let Ticket { id } = ticket
+    id
+}
+
+fn skip(_ ticket: own Ticket) {
+    let uncalled = || redeem(ticket)
+}
+"#,
+    );
+    assert!(
+        diags.contains("error[16-0020]")
+            && diags.contains(
+                "`uncalled` of type `|| -> u256` must be consumed before this exit or overwrite"
+            )
+            && diags.contains("let uncalled = || redeem(ticket)"),
+        "{diags}"
+    );
+}
+
+#[test]
+fn an_explicit_closure_return_cannot_discard_a_sibling_ticket() {
+    let diags = check_source(
+        r#"
+carry struct Ticket { id: u256 }
+struct Pack { first: Ticket, second: Ticket }
+
+fn redeem(_ ticket: own Ticket) -> u256 {
+    let Ticket { id } = ticket
+    id
+}
+
+fn claim(_ pack: own Pack) -> u256 {
+    let take = || {
+        return redeem(pack.first)
+    }
+    take()
+}
+"#,
+    );
+    assert!(
+        diags.contains("error[16-0020]")
+            && diags.contains("`pack`.second of type `Ticket`")
+            && diags.contains("return redeem(pack.first)"),
+        "{diags}"
+    );
 }

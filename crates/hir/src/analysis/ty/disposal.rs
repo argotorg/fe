@@ -132,7 +132,9 @@ fn components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Vec<TyId
                 .filter(|arg| matches!(arg.kind(db), Kind::Star))
                 .collect(),
         ),
-        TyData::TyBase(TyBase::Closure(closure)) => Some(closure.captures(db).to_vec()),
+        TyData::TyBase(TyBase::Closure(closure)) if !closure.call_kind(db).captures_open() => {
+            Some(closure.captures(db).to_vec())
+        }
         TyData::TyBase(TyBase::Adt(adt)) => {
             if adt.adt_ref(db).is_linear(db) || args.len() != adt.params(db).len() {
                 return None;

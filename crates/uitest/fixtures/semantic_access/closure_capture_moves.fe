@@ -1,7 +1,7 @@
 use core::iter::Collection
 
-// Each call of a closure only views its captures, so nothing moves out of
-// them, whatever reads the capture.
+// Collection::any can call its predicate repeatedly. A closure moving an
+// account can only be called once, even on a single-element collection.
 struct Account {
     balance: u256,
 }

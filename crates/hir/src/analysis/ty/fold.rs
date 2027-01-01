@@ -13,7 +13,7 @@ use super::{
         ClosureCapture, ClosureInfo, EffectArg, EffectArgTarget, ExprProp, LocalBinding,
         ResolvedEffectArg,
     },
-    ty_def::{ClosureTy, TyBase as TyBaseData, TyData, TyId},
+    ty_def::{ClosureCallKind, ClosureTy, PendingCaptureRead, TyBase as TyBaseData, TyData, TyId},
     visitor::TyVisitable,
 };
 use crate::analysis::{
@@ -189,6 +189,30 @@ impl<'db> TyFoldable<'db> for TyId<'db> {
                 };
                 let parent_args = fold_tys(closure.parent_args(db));
                 let captures = fold_tys(closure.captures(db));
+                let call_kind = match closure.call_kind(db) {
+                    ClosureCallKind::Inferred {
+                        captures_open,
+                        assumptions,
+                        reads,
+                        pending_disposal,
+                        requires_owned,
+                    } => ClosureCallKind::Inferred {
+                        captures_open: captures_open.map(|ty| folder.fold_ty(db, ty)),
+                        assumptions: *assumptions,
+                        reads: reads
+                            .iter()
+                            .map(|read| PendingCaptureRead {
+                                site: read.site,
+                                ty: folder.fold_ty(db, read.ty),
+                                shape: read.shape.map(|shape| folder.fold_ty(db, shape)),
+                                copy: read.copy,
+                            })
+                            .collect(),
+                        pending_disposal: pending_disposal.clone(),
+                        requires_owned: *requires_owned,
+                    },
+                    kind => kind.clone(),
+                };
                 let params = closure.params(db).clone().fold_with(db, folder);
                 let ret_ty = folder.fold_ty(db, closure.ret_ty(db));
                 let effects = closure.effects(db).clone().fold_with(db, folder);
@@ -199,7 +223,7 @@ impl<'db> TyFoldable<'db> for TyId<'db> {
                         closure.def(db),
                         parent_args,
                         captures,
-                        closure.call_kind(db),
+                        call_kind,
                         params,
                         ret_ty,
                         effects,

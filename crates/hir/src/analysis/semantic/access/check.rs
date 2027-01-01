@@ -2086,11 +2086,12 @@ impl<'a, 'db> Analysis<'a, 'db> {
         ty_destructor_status(self.db, self.scope, self.assumptions, ty) != DestructorStatus::Trivial
     }
 
+    /// Checks whether a move can leave the given path uninitialized.
     /// A value whose type implements `Drop` is destroyed whole, so no part
     /// of it moves out; its own `drop` destroys `self` field by field, and
     /// never moves it whole. `prefix_ty` is the type after a path prefix of
     /// a length.
-    fn check_drop_move(
+    fn check_move_path(
         &self,
         key: MoveKey,
         prefix_ty: impl Fn(usize) -> Option<TyId<'db>>,
@@ -2136,6 +2137,14 @@ impl<'a, 'db> Analysis<'a, 'db> {
                     ),
                 ));
             }
+        }
+        // `[*]` names no definite element to restore.
+        if path.contains(&Step::Index(None)) {
+            return Err(self.diag(
+                SemanticDiagnosticKind::MoveConflict,
+                origin,
+                "cannot move out of an element at a dynamic index".into(),
+            ));
         }
         Ok(())
     }
@@ -3033,7 +3042,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 .is_none()
         {
             let body = self.body;
-            self.check_drop_move(
+            self.check_move_path(
                 key,
                 |len| match structural {
                     Some(structural) => {
@@ -3082,8 +3091,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
             NPlaceBase::Root(_) | NPlaceBase::Deref { .. } => None,
             NPlaceBase::CapabilityTarget { carrier } => self.carrier_key(carrier),
         };
-        // A closure's environment, data parameter 0, holds its captures, and
-        // each call of the closure only views them.
+        // When the call lends the closure environment (input 0), its
+        // captures cannot move through that access. An owned environment
+        // is tracked as a local root or value.
         if kind == MemoryAccessKind::Move
             && matches!(self.body.template_owner, BodyOwner::Closure { .. })
             && resolved
@@ -3094,8 +3104,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             return Err(self.diag(
                 SemanticDiagnosticKind::MoveConflict,
                 origin,
-                "cannot move out of a closure's captures, which each call of the closure only views"
-                    .into(),
+                "cannot move out of a closure's captures through a borrowed receiver".into(),
             ));
         }
         if kind == MemoryAccessKind::Move
@@ -3137,21 +3146,13 @@ impl<'a, 'db> Analysis<'a, 'db> {
             }
             if kind == MemoryAccessKind::Move {
                 let body = self.body;
-                self.check_drop_move(
+                self.check_move_path(
                     key,
                     |len| body.place_prefix_ty(self.db, place, len),
                     &path,
                     state,
                     origin,
                 )?;
-                // `[*]` names no definite element to restore.
-                if path.contains(&Step::Index(None)) {
-                    return Err(self.diag(
-                        SemanticDiagnosticKind::MoveConflict,
-                        origin,
-                        "cannot move out of an element at a dynamic index".into(),
-                    ));
-                }
                 // A view's descriptor stays tied to the session that
                 // reserves its owner, so it never leaves a hole.
                 if place.ty.is_view(self.db) {

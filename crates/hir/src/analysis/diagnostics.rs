@@ -11,7 +11,7 @@ use crate::analysis::{
     },
     ty::{
         AddressSpace,
-        closure::func_item_callable_inst,
+        closure::{CallableTrait, func_item_callable_inst},
         diagnostics::{
             BodyDiag, ConstraintDiagInfo, ContractFieldLayoutIssue, DefConflictError, ExportIssue,
             FuncBodyDiag, ImplDiag, KindParamIssue, MarkerPosition, MustUseSubject, MutabilityFix,
@@ -20,7 +20,9 @@ use crate::analysis::{
         },
         trait_def::TraitInstId,
         ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
-        ty_def::{BorrowKind, FamilyCon, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
+        ty_def::{
+            BorrowKind, ClosureCallKind, FamilyCon, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort,
+        },
         ty_lower::collect_generic_params,
     },
 };
@@ -7156,6 +7158,23 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                         style: LabelStyle::Secondary,
                         message: subgoal,
                         span: span.resolve(db),
+                    });
+                }
+
+                if let Some(closure) = primary_goal.self_ty(db).as_closure(db)
+                    && let Some(ClosureCallKind::Moves(site)) =
+                        ClosureCallKind::resolved(db, closure)
+                    && matches!(
+                        CallableTrait::of(db, primary_goal.def(db)),
+                        Some(CallableTrait::Fn | CallableTrait::FnMut)
+                    )
+                {
+                    sub_diagnostics.push(SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message:
+                            "moving a captured value here makes this closure callable only once"
+                                .into(),
+                        span: site.span(closure.def(db).body).resolve(db),
                     });
                 }
 

@@ -265,12 +265,31 @@ where
                 TyData::TyBase(TyBase::Closure(closure2)),
             ) => {
                 let db = self.db;
+                let open1 = closure1.call_kind(db).captures_open();
+                let open2 = closure2.call_kind(db).captures_open();
+                let mixed = open1 != open2;
+                let captures1 = closure1.captures(db).len();
+                let captures2 = closure2.captures(db).len();
+                if mixed
+                    && ((open1 && captures1 > captures2)
+                        || (open2 && captures2 > captures1)
+                        || closure1.parent_args(db).len() != closure2.parent_args(db).len())
+                {
+                    return Err(UnificationError::TypeMismatch);
+                }
+                // Capture settlement can append fields to the open environment.
+                let capture_limit = if mixed {
+                    captures1.min(captures2)
+                } else {
+                    usize::MAX
+                };
                 let components = |closure: ClosureTy<'db>| {
                     closure
                         .parent_args(db)
                         .iter()
-                        .chain(closure.captures(db))
+                        .chain(closure.captures(db).iter().take(capture_limit))
                         .copied()
+                        .chain(closure.call_kind(db).pending_types().filter(|_| !mixed))
                         .chain(
                             closure
                                 .params(db)
