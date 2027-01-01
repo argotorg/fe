@@ -65,12 +65,21 @@ struct IngotBuildAnalysis {
     abi_artifact_names: Vec<String>,
 }
 
+/// The ABI file of an empty contract can be removed locally unless another
+/// workspace member can write to the same path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbiCleanup {
+    PerContract,
+    Workspace,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct EmitSelection {
     bytecode: bool,
     runtime_bytecode: bool,
     ir: bool,
     abi: bool,
+    abi_cleanup: AbiCleanup,
     metadata: bool,
     sizes: bool,
     executable: bool,
@@ -87,6 +96,7 @@ impl EmitSelection {
             runtime_bytecode: false,
             ir: false,
             abi: false,
+            abi_cleanup: AbiCleanup::PerContract,
             metadata: false,
             sizes: false,
             executable: false,
@@ -1140,6 +1150,31 @@ fn build_workspace(
         return true;
     }
 
+    let mut emit = emit;
+    if abi_collision_check_needs_filtering {
+        // Remove only paths for which no selected member emits an ABI.
+        // Do this before any writes: Foo and FOO are distinct on some
+        // filesystems and refer to the same file on others.
+        let mut stale: BTreeSet<_> = contract_names_by_member
+            .iter()
+            .flat_map(|(_, names)| names)
+            .map(|name| sanitize_filename(name))
+            .collect();
+        for (_, names) in &abi_artifact_names_by_member {
+            for name in names {
+                stale.remove(&sanitize_filename(name));
+            }
+        }
+        for base in stale {
+            let path = out_dir.join(format!("{base}.abi.json"));
+            if let Err(err) = remove_file_if_exists(&path) {
+                eprintln!("Error: Failed to remove stale ABI {path}: {err}");
+                return true;
+            }
+        }
+        emit.abi_cleanup = AbiCleanup::Workspace;
+    }
+
     let mut had_errors = false;
     let mut any_contracts = false;
     for (member, contract_names) in contract_names_by_member {
@@ -1593,7 +1628,14 @@ fn build_ingot(
     }
 
     if emit.abi {
-        had_errors |= write_abi_artifacts(db, ingot, &names_to_build, out_dir, report_dir);
+        had_errors |= write_abi_artifacts(
+            db,
+            ingot,
+            &names_to_build,
+            out_dir,
+            report_dir,
+            emit.abi_cleanup,
+        );
     }
 
     if emit.metadata {
@@ -1776,8 +1818,14 @@ fn build_top_mod(
     }
 
     if emit.abi {
-        had_errors |=
-            write_abi_artifacts(db, top_mod.ingot(db), &names_to_build, out_dir, report_dir);
+        had_errors |= write_abi_artifacts(
+            db,
+            top_mod.ingot(db),
+            &names_to_build,
+            out_dir,
+            report_dir,
+            emit.abi_cleanup,
+        );
     }
 
     if emit.metadata {
@@ -2136,51 +2184,58 @@ fn write_abi_artifacts(
     names_to_build: &[String],
     out_dir: &Utf8Path,
     report_dir: Option<&Utf8Path>,
+    cleanup: AbiCleanup,
 ) -> bool {
     let mut had_errors = false;
     let contracts = mir::ingot_contracts(db, ingot);
     for name in names_to_build {
-        // Manual contract roots and `main` have no ABI.
-        let Some(contract) = contracts
-            .iter()
-            .find(|candidate| candidate.name == *name)
-            .and_then(|candidate| candidate.contract())
-        else {
+        let Some(declared) = contracts.iter().find(|candidate| candidate.name == *name) else {
+            // The entry point main is not a contract.
             continue;
         };
-        match crate::abi::generate_contract_abi(db, contract) {
-            Ok(result) => {
+        // A manual root can replace a contract that previously had an ABI.
+        let abi = match declared
+            .contract()
+            .map(|contract| crate::abi::generate_contract_abi(db, contract))
+        {
+            Some(Ok(result)) => {
                 for warning in &result.warnings {
                     eprintln!("Warning: {warning}");
                 }
-                let base = sanitize_filename(name);
-                let abi_path = out_dir.join(format!("{base}.abi.json"));
-                let report_path = report_dir.map(|dir| dir.join(format!("{base}.abi.json")));
-                if result.entry_count == 0 {
-                    if let Err(err) = remove_file_if_exists(&abi_path) {
-                        eprintln!("Error: Failed to remove stale ABI: {err}");
-                        had_errors = true;
-                    }
-                    if let Some(path) = report_path.as_ref()
-                        && let Err(err) = remove_file_if_exists(path)
-                    {
-                        eprintln!("Error: Failed to remove stale ABI from report dir: {err}");
-                        had_errors = true;
-                    }
-                    continue;
-                }
-                if let Err(err) = fs::write(abi_path.as_std_path(), &result.json) {
-                    eprintln!("Error: Failed to write ABI: {err}");
-                    had_errors = true;
-                } else {
-                    if let Some(path) = report_path.as_ref() {
-                        let _ = fs::write(path.as_std_path(), &result.json);
-                    }
-                    println!("Wrote {out_dir}/{base}.abi.json");
-                }
+                (result.entry_count > 0).then_some(result.json)
             }
-            Err(err) => {
+            None => None,
+            Some(Err(err)) => {
                 eprintln!("Error: Failed to generate ABI for {name}: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+        let base = sanitize_filename(name);
+        let abi_path = out_dir.join(format!("{base}.abi.json"));
+        let report_path = report_dir.map(|dir| dir.join(format!("{base}.abi.json")));
+        if let Some(json) = abi {
+            if let Err(err) = fs::write(&abi_path, &json) {
+                eprintln!("Error: Failed to write ABI: {err}");
+                had_errors = true;
+            } else {
+                if let Some(path) = report_path {
+                    let _ = fs::write(path, &json);
+                }
+                println!("Wrote {abi_path}");
+            }
+        } else {
+            if cleanup == AbiCleanup::PerContract
+                && let Err(err) = remove_file_if_exists(&abi_path)
+            {
+                eprintln!("Error: Failed to remove stale ABI: {err}");
+                had_errors = true;
+            }
+            // Reports are scoped to the member even when outputs are shared.
+            if let Some(path) = report_path
+                && let Err(err) = remove_file_if_exists(&path)
+            {
+                eprintln!("Error: Failed to remove stale ABI from report dir: {err}");
                 had_errors = true;
             }
         }
@@ -2908,6 +2963,7 @@ mod tests {
             runtime_bytecode: false,
             ir: false,
             abi: true,
+            abi_cleanup: AbiCleanup::PerContract,
             metadata: false,
             sizes: false,
             executable: false,
@@ -2938,8 +2994,14 @@ mod tests {
         fs::create_dir_all(report_dir.as_std_path()).expect("create report dir");
 
         let names = vec!["Foo".to_string()];
-        let had_errors =
-            write_abi_artifacts(&db, top_mod.ingot(&db), &names, &out_dir, Some(&report_dir));
+        let had_errors = write_abi_artifacts(
+            &db,
+            top_mod.ingot(&db),
+            &names,
+            &out_dir,
+            Some(&report_dir),
+            AbiCleanup::PerContract,
+        );
         assert!(!had_errors, "unexpected ABI write error");
 
         let out_abi = out_dir.join("Foo.abi.json");
@@ -2988,6 +3050,7 @@ mod tests {
             &names,
             &out_dir,
             Some(&report_dir),
+            AbiCleanup::PerContract,
         );
         assert!(!had_errors, "unexpected ABI write error");
         assert!(out_dir.join("Foo.abi.json").exists(), "missing output ABI");
@@ -3022,6 +3085,7 @@ pub contract Foo {
             &names,
             &out_dir,
             Some(&report_dir),
+            AbiCleanup::PerContract,
         );
         assert!(!had_errors, "unexpected ABI cleanup error");
         assert!(

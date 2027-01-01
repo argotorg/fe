@@ -4052,6 +4052,46 @@ pub contract Foo {
     );
 }
 
+const MANUAL_FOO: &str = r#"
+#[contract_init(Foo)]
+fn init() {}
+
+#[contract_runtime(Foo)]
+fn runtime() {}
+"#;
+
+#[test]
+fn test_cli_build_emit_abi_removes_stale_abi_for_manual_contract() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("lib.fe");
+    let abi = temp.path().join("out/Foo.abi.json");
+    let build = || {
+        let (output, status) = run_fe_main_in_dir(
+            &["build", "--emit", "runtime-bytecode,abi,metadata", "lib.fe"],
+            temp.path(),
+        );
+        assert_eq!(status, 0, "{output}");
+    };
+
+    fs::write(
+        &source,
+        include_str!("fixtures/cli_output/emit_abi/abi_contract.fe"),
+    )
+    .unwrap();
+    build();
+    assert!(abi.is_file());
+
+    fs::write(&source, MANUAL_FOO).unwrap();
+    build();
+    let metadata = fs::read(temp.path().join("out/Foo.metadata.json")).unwrap();
+    let metadata: Value = serde_json::from_slice(&metadata).unwrap();
+    assert_eq!(metadata["output"]["abi"], serde_json::json!([]));
+    assert!(
+        !abi.exists(),
+        "the previous contract's ABI survived the rebuild"
+    );
+}
+
 #[test]
 fn test_cli_build_ingot_root_reexported_contract_sonatina_artifacts() {
     let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5953,6 +5993,50 @@ fn test_cli_build_emit_abi_workspace_empty_collisions_are_allowed() {
         !out_dir.join("Foo.abi.json").exists(),
         "empty ABI-only workspace build should not write an ABI artifact"
     );
+}
+
+#[test]
+fn test_cli_build_emit_abi_workspace_preserves_the_only_nonempty_abi() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nname = \"pair\"\nversion = \"0.1.0\"\nmembers = [\"a\", \"b\"]\n",
+    )
+    .unwrap();
+    for member in ["a", "b"] {
+        fs::create_dir_all(root.join(member).join("src")).unwrap();
+        fs::write(
+            root.join(member).join("fe.toml"),
+            format!("[ingot]\nname = \"{member}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+    }
+
+    let build = |a: &str, b: &str| {
+        fs::write(root.join("a/src/lib.fe"), a).unwrap();
+        fs::write(root.join("b/src/lib.fe"), b).unwrap();
+        let (output, status) = run_fe_main_in_dir(&["build", "--emit", "abi"], root);
+        assert_eq!(status, 0, "{output}");
+    };
+    let exported = include_str!("fixtures/cli_output/emit_abi/abi_contract.fe");
+    let empty = "pub contract Foo {}";
+    let abi = root.join("out/Foo.abi.json");
+    for (a, b) in [(exported, empty), (empty, exported), (exported, MANUAL_FOO)] {
+        build(a, b);
+        let json: Value =
+            serde_json::from_slice(&fs::read(&abi).expect("missing Foo ABI")).unwrap();
+        assert_eq!(json[0]["name"], "ping");
+        build(empty, empty);
+        assert!(!abi.exists(), "no member emits Foo's ABI anymore");
+    }
+
+    // When the producer changes case, there must be exactly one ABI on
+    // both case-sensitive and case-insensitive filesystems.
+    build(exported, empty);
+    build(&exported.replace("Foo", "FOO"), empty);
+    assert!(root.join("out/FOO.abi.json").is_file());
+    assert_eq!(fs::read_dir(root.join("out")).unwrap().count(), 1);
 }
 
 #[test]
