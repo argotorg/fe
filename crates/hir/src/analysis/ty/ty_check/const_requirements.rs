@@ -13,7 +13,7 @@ use crate::analysis::name_resolution::{
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::family_fault::{first_non_plain_const_param, refused_family_params};
 use crate::analysis::ty::trait_resolution::{
-    check_written_type_wf, constraint::collect_constraints,
+    PendingReason, check_written_type_wf, constraint::collect_constraints,
 };
 use crate::analysis::ty::{
     const_ty::{ConstBodyLowering, ConstTyData, LoweringContext},
@@ -471,6 +471,7 @@ impl<'db> RequirementFailure<'db> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub(super) enum Discharge<'db> {
     Holds,
+    Pending(PendingReason),
     Fails(RequirementFailure<'db>),
 }
 
@@ -1409,7 +1410,10 @@ impl<'db> PathRequirements<'db> {
         res.add_formed_types(
             db,
             path,
-            TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR,
+            |ty| {
+                ty.flags(db)
+                    .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR)
+            },
             is_receiver,
             &mut self.formed_types,
         );
@@ -1761,6 +1765,64 @@ pub(super) struct TypeRequirementFailure<'db> {
     failure: RequirementFailure<'db>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConstructedAliasInstantiation<'db> {
+    Ready {
+        ty: TyId<'db>,
+        forms: Vec<TyId<'db>>,
+        pending: Option<PendingReason>,
+    },
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstructedTypeValidity {
+    Valid,
+    Pending(PendingReason),
+    Invalid,
+}
+
+enum TypeRequirementStatus<'db> {
+    Satisfied,
+    Pending(PendingReason),
+    Unmet(TypeRequirementFailure<'db>),
+}
+
+pub(crate) fn check_formed_alias_apps_validity<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias_apps: &[crate::analysis::ty::ty_lower::FormedAliasApp<'db>],
+    enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
+    cx: TraitSolveCx<'db>,
+) -> ConstructedTypeValidity {
+    let mut pending = None;
+    for app in alias_apps {
+        let mut app_bounds = collect_constraints(db, app.alias.into()).instantiate_identity();
+        if let Some(enclosing) = enclosing {
+            let Ok(specialized) = substitute_complete(db, app_bounds, enclosing) else {
+                return ConstructedTypeValidity::Invalid;
+            };
+            app_bounds = specialized;
+        }
+        let Ok(app_subst) = CompleteSubst::for_owner(db, app.alias.into(), app.args.clone()) else {
+            return ConstructedTypeValidity::Invalid;
+        };
+        let Ok(app_bounds) = substitute_complete(db, app_bounds, &app_subst) else {
+            return ConstructedTypeValidity::Invalid;
+        };
+        match check_goals_wf(db, cx, app_bounds.list(db)) {
+            WellFormedness::WellFormed => {}
+            WellFormedness::Pending(reason) => reason.record(&mut pending),
+            WellFormedness::IllFormed { .. } | WellFormedness::UnformableGoal(_) => {
+                return ConstructedTypeValidity::Invalid;
+            }
+        }
+    }
+    match pending {
+        Some(reason) => ConstructedTypeValidity::Pending(reason),
+        None => ConstructedTypeValidity::Valid,
+    }
+}
+
 pub(crate) fn instantiate_constructed_alias<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
@@ -1769,70 +1831,122 @@ pub(crate) fn instantiate_constructed_alias<'db>(
     scope: ScopeId<'db>,
     premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
-    if args.len() > alias.param_set.explicit_param_count(db) {
-        return None;
-    }
-    use crate::analysis::ty::generic_defaults::DefaultApplication;
+) -> ConstructedAliasInstantiation<'db> {
+    let Some((ty, forms, alias_apps, bounds, args)) = (|| {
+        if args.len() > alias.param_set.explicit_param_count(db) {
+            return None;
+        }
+        use crate::analysis::ty::generic_defaults::DefaultApplication;
 
-    let owner = alias.alias.into();
-    let mut ty = alias.alias_to(db).instantiate_identity();
-    let mut forms = alias.formed_types(db).to_vec();
-    let mut bounds = collect_constraints(db, owner).instantiate_identity();
-    // Like the RHS, erased default operands must see the enclosing
-    // substitution before the alias arguments are inserted.
-    use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
-    for index in args.len()..alias.param_set.explicit_param_count(db) {
-        if let Some(GenericDefault::Type { formed_types, .. }) =
-            generic_default(db, owner, index).as_ref().ok()?
-        {
-            forms.extend(formed_types.clone().instantiate_identity());
+        let owner = alias.alias.into();
+        let mut ty = alias.alias_to(db).instantiate_identity();
+        let mut forms = alias.formed_types(db).to_vec();
+        let mut alias_apps = alias.formed_alias_apps(db).to_vec();
+        let mut bounds = collect_constraints(db, owner).instantiate_identity();
+        // Like the RHS, erased default operands must see the enclosing
+        // substitution before the alias arguments are inserted.
+        use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
+        for index in args.len()..alias.param_set.explicit_param_count(db) {
+            if let Some(GenericDefault::Type {
+                formed_types,
+                formed_alias_apps,
+                ..
+            }) = generic_default(db, owner, index).as_ref().ok()?
+            {
+                forms.extend(formed_types.clone().instantiate_identity());
+                alias_apps.extend(formed_alias_apps.clone().instantiate_identity());
+            }
+        }
+        let lowering = LoweringContext::new();
+        let application = if let Some(enclosing) = enclosing {
+            // These templates still contain the alias's own parameters. The
+            // enclosing substitution must never see the caller's operands.
+            ty = substitute_complete(db, ty, enclosing).ok()?;
+            forms = substitute_complete(db, forms, enclosing).ok()?;
+            alias_apps = substitute_complete(db, alias_apps, enclosing).ok()?;
+            bounds = substitute_complete(db, bounds, enclosing).ok()?;
+            DefaultApplication::ConstructedAlias(enclosing)
+        } else {
+            DefaultApplication::StructuralMetadata(&lowering)
+        };
+        let args = alias
+            .param_set
+            .complete_args(db, &[], args, application)
+            .ok()?;
+        let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
+        let ty = substitute_complete(db, ty, &subst).ok()?;
+        let forms = substitute_complete(db, forms, &subst).ok()?;
+        let alias_apps = substitute_complete(db, alias_apps, &subst).ok()?;
+        let bounds = substitute_complete(db, bounds, &subst).ok()?;
+        Some((ty, forms, alias_apps, bounds, subst.values().to_vec()))
+    })() else {
+        return ConstructedAliasInstantiation::Invalid;
+    };
+    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let mut pending = None;
+    match check_goals_wf(db, cx, bounds.list(db)) {
+        WellFormedness::WellFormed => {}
+        WellFormedness::Pending(reason) => reason.record(&mut pending),
+        WellFormedness::IllFormed { .. } | WellFormedness::UnformableGoal(_) => {
+            return ConstructedAliasInstantiation::Invalid;
         }
     }
-    let lowering = LoweringContext::new();
-    let application = if let Some(enclosing) = enclosing {
-        // These templates still contain the alias's own parameters. The
-        // enclosing substitution must never see the caller's operands.
-        ty = substitute_complete(db, ty, enclosing).ok()?;
-        forms = substitute_complete(db, forms, enclosing).ok()?;
-        bounds = substitute_complete(db, bounds, enclosing).ok()?;
-        DefaultApplication::ConstructedAlias(enclosing)
-    } else {
-        DefaultApplication::StructuralMetadata(&lowering)
-    };
-    let args = alias
-        .param_set
-        .complete_args(db, &[], args, application)
-        .ok()?;
-    let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
-    let ty = substitute_complete(db, ty, &subst).ok()?;
-    let forms = substitute_complete(db, forms, &subst).ok()?;
-    let bounds = substitute_complete(db, bounds, &subst).ok()?;
-    let args = subst.values();
-    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    (check_goals_wf(db, cx, bounds.list(db)).is_wf()
-        // A computed default can itself fault even if the RHS erases it
-        // and none of its nested forms have requirements.
-        && args.iter().all(|&arg| {
-            use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
-            let arg = normalize_ty(db, arg, scope, assumptions);
-            first_invalid_ty_cause(db, arg).is_none()
-                && demanded_ground_const_cause(db, arg).is_none()
-                && constructed_type_is_valid(db, arg, scope, premise_scope, assumptions)
-        }))
-    .then_some((ty, forms))
+    match check_formed_alias_apps_validity(db, &alias_apps, enclosing, cx) {
+        ConstructedTypeValidity::Valid => {}
+        ConstructedTypeValidity::Pending(reason) => reason.record(&mut pending),
+        ConstructedTypeValidity::Invalid => return ConstructedAliasInstantiation::Invalid,
+    }
+    // A computed default can itself fault even if the RHS erases it
+    // and none of its nested forms have requirements.
+    for arg in args {
+        use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
+        let arg = normalize_ty(db, arg, scope, assumptions);
+        if let Some(cause) = first_invalid_ty_cause(db, arg) {
+            match cause {
+                InvalidCause::PendingDependency(reason, _) => reason.record(&mut pending),
+                _ => return ConstructedAliasInstantiation::Invalid,
+            }
+        }
+        if let Some(cause) = demanded_ground_const_cause(db, arg) {
+            match cause {
+                InvalidCause::PendingDependency(reason, _) => reason.record(&mut pending),
+                _ => return ConstructedAliasInstantiation::Invalid,
+            }
+        }
+        match constructed_type_validity(db, arg, scope, premise_scope, assumptions) {
+            ConstructedTypeValidity::Valid => {}
+            ConstructedTypeValidity::Pending(reason) => reason.record(&mut pending),
+            ConstructedTypeValidity::Invalid => return ConstructedAliasInstantiation::Invalid,
+        }
+    }
+    ConstructedAliasInstantiation::Ready { ty, forms, pending }
 }
 
-pub(crate) fn constructed_type_is_valid<'db>(
+pub(crate) fn constructed_type_validity<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     premise_scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> bool {
+) -> ConstructedTypeValidity {
+    let mut pending = None;
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    check_ty_wf(db, solve_cx, ty).is_wf()
-        && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
+    match check_ty_wf(db, solve_cx, ty) {
+        WellFormedness::WellFormed => {}
+        WellFormedness::Pending(reason) => reason.record(&mut pending),
+        WellFormedness::IllFormed { .. } | WellFormedness::UnformableGoal(_) => {
+            return ConstructedTypeValidity::Invalid;
+        }
+    }
+    match check_type_requirements_status(db, ty, premise_scope, &FxHashSet::default(), true) {
+        TypeRequirementStatus::Satisfied => {}
+        TypeRequirementStatus::Pending(reason) => reason.record(&mut pending),
+        TypeRequirementStatus::Unmet(_) => return ConstructedTypeValidity::Invalid,
+    }
+    pending.map_or(
+        ConstructedTypeValidity::Valid,
+        ConstructedTypeValidity::Pending,
+    )
 }
 
 /// Returns the first unmet requirement in `ty`. Failures of the
@@ -1844,7 +1958,27 @@ fn check_type_requirements<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
-    check_type_requirements_inner(db, ty, scope, reported, &mut FxHashSet::default())
+    match check_type_requirements_status(db, ty, scope, reported, false) {
+        TypeRequirementStatus::Unmet(failure) => Some(failure),
+        TypeRequirementStatus::Satisfied | TypeRequirementStatus::Pending(_) => None,
+    }
+}
+
+fn check_type_requirements_status<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    reported: &FxHashSet<TyId<'db>>,
+    include_ground: bool,
+) -> TypeRequirementStatus<'db> {
+    check_type_requirements_inner(
+        db,
+        ty,
+        scope,
+        reported,
+        include_ground,
+        &mut FxHashSet::default(),
+    )
 }
 
 fn check_type_requirements_inner<'db>(
@@ -1852,22 +1986,32 @@ fn check_type_requirements_inner<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    include_ground: bool,
     seen: &mut FxHashSet<TyId<'db>>,
-) -> Option<TypeRequirementFailure<'db>> {
+) -> TypeRequirementStatus<'db> {
     if !seen.insert(ty) {
-        return None;
+        return TypeRequirementStatus::Satisfied;
     }
+    let mut pending = None;
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements_inner(db, arg, scope, reported, seen) {
-            return Some(failure);
+        match check_type_requirements_inner(db, arg, scope, reported, include_ground, seen) {
+            TypeRequirementStatus::Satisfied => {}
+            TypeRequirementStatus::Pending(reason) => reason.record(&mut pending),
+            unmet @ TypeRequirementStatus::Unmet(_) => return unmet,
         }
     }
     if reported.contains(&ty) {
-        return None;
+        return pending.map_or(
+            TypeRequirementStatus::Satisfied,
+            TypeRequirementStatus::Pending,
+        );
     }
     let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
-        return None;
+        return pending.map_or(
+            TypeRequirementStatus::Satisfied,
+            TypeRequirementStatus::Pending,
+        );
     };
     use crate::analysis::ty::adt_def::AdtRef;
     let (declaration, generic_owner, partially_applied) = match adt.adt_ref(db) {
@@ -1884,32 +2028,79 @@ fn check_type_requirements_inner<'db>(
     };
     let predicates = declaration.where_clause(db).const_predicates(db);
     if predicates.is_empty() {
-        return None;
+        return pending.map_or(
+            TypeRequirementStatus::Satisfied,
+            TypeRequirementStatus::Pending,
+        );
     }
     if args.len() != collect_generic_params(db, generic_owner).params(db).len() {
-        return Some(TypeRequirementFailure {
+        return TypeRequirementStatus::Unmet(TypeRequirementFailure {
             ty,
             predicate: predicates[0],
             failure: partially_applied,
         });
     }
-    if args.iter().any(|arg| arg.has_var(db)) {
-        return None;
-    }
+    let has_var = args.iter().any(|arg| arg.has_var(db));
     let caller = premise_owner_in_scope(db, scope);
-    predicates
-        .iter()
-        .filter(|&&predicate| checked_at_uses(db, predicate))
-        .find_map(|&predicate| {
-            match discharge_requirement(db, declaration, predicate, args.to_vec(), caller) {
-                Discharge::Holds => None,
-                Discharge::Fails(failure) => Some(TypeRequirementFailure {
+    for &predicate in predicates {
+        let outcome = if checked_at_uses(db, predicate) {
+            if has_var {
+                continue;
+            }
+            discharge_requirement(db, declaration, predicate, args.to_vec(), caller)
+        } else if include_ground {
+            discharge_ground_requirement(db, predicate)
+        } else {
+            continue;
+        };
+        match outcome {
+            Discharge::Holds => {}
+            Discharge::Pending(reason) => reason.record(&mut pending),
+            Discharge::Fails(failure) => {
+                return TypeRequirementStatus::Unmet(TypeRequirementFailure {
                     ty,
                     predicate,
                     failure,
-                }),
+                });
             }
-        })
+        }
+    }
+    pending.map_or(
+        TypeRequirementStatus::Satisfied,
+        TypeRequirementStatus::Pending,
+    )
+}
+
+fn discharge_ground_requirement<'db>(
+    db: &'db dyn HirAnalysisDb,
+    predicate: Body<'db>,
+) -> Discharge<'db> {
+    let typed = match &check_predicate_formation(db, predicate).status {
+        FormationStatus::WellFormed(typed) => typed,
+        FormationStatus::IllFormed => {
+            return Discharge::Fails(RequirementFailure::NotEstablished);
+        }
+        FormationStatus::Recursive => return Discharge::Fails(RequirementFailure::Recursive),
+    };
+    let owner = BodyOwner::const_predicate(db, predicate);
+    match condition_outcome(db, owner, GenericSubst::none(db)) {
+        ConditionOutcome::True => Discharge::Holds,
+        ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
+        ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
+            if typed.pending_dependency().is_some() {
+                Discharge::Pending(PendingReason::Input)
+            } else {
+                Discharge::Fails(RequirementFailure::NotEstablished)
+            }
+        }
+        ConditionOutcome::Failed(cause) => {
+            if let InvalidCause::PendingDependency(reason, _) = cause {
+                Discharge::Pending(reason)
+            } else {
+                Discharge::Fails(RequirementFailure::from_evaluation(&cause))
+            }
+        }
+    }
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=requirement_cycle_initial)]
@@ -1927,6 +2118,13 @@ fn discharge_requirement<'db>(
         }
         FormationStatus::Recursive => return Discharge::Fails(RequirementFailure::Recursive),
     };
+    if let Some(reason) = args
+        .iter()
+        .filter_map(|arg| crate::analysis::ty::visitor::pending_reason(db, *arg))
+        .max()
+    {
+        return Discharge::Pending(reason);
+    }
     let not_instantiable = Discharge::Fails(RequirementFailure::NotInstantiable);
     // The use's arguments name the caller's parameters as its body and
     // assumptions do; premises are stated over the caller's full parameter
@@ -1972,13 +2170,20 @@ fn discharge_requirement<'db>(
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
                     return Discharge::Fails(RequirementFailure::from_evaluation(&cause));
                 }
+                ConditionOutcome::Failed(InvalidCause::PendingDependency(reason, _)) => {
+                    return Discharge::Pending(reason);
+                }
                 ConditionOutcome::NotBool
                 | ConditionOutcome::Blocked(_)
                 | ConditionOutcome::Failed(_) => {}
             }
         }
         let Ok(key) = predicate_key(db, predicate, typed, &subst) else {
-            return not_instantiable;
+            return if typed.pending_dependency().is_some() {
+                Discharge::Pending(PendingReason::Input)
+            } else {
+                not_instantiable
+            };
         };
         if let Some(key) = &key {
             let size_goal = key.size_equality(db);
@@ -2000,7 +2205,11 @@ fn discharge_requirement<'db>(
                     };
                     let Ok(premise_key) = predicate_key(db, premise, premise_typed, &premise_subst)
                     else {
-                        return not_instantiable;
+                        return if premise_typed.pending_dependency().is_some() {
+                            Discharge::Pending(PendingReason::Input)
+                        } else {
+                            not_instantiable
+                        };
                     };
                     if premise_key.as_ref() == Some(key) {
                         return Discharge::Holds;
@@ -2019,6 +2228,9 @@ fn discharge_requirement<'db>(
                 }
             }
         }
+        if typed.pending_dependency().is_some() {
+            return Discharge::Pending(PendingReason::Input);
+        }
         return Discharge::Fails(if key.is_some() {
             RequirementFailure::NoMatchingPremise
         } else {
@@ -2030,10 +2242,18 @@ fn discharge_requirement<'db>(
         ConditionOutcome::True => Discharge::Holds,
         ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
         ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
-            Discharge::Fails(RequirementFailure::NotEstablished)
+            if typed.pending_dependency().is_some() {
+                Discharge::Pending(PendingReason::Input)
+            } else {
+                Discharge::Fails(RequirementFailure::NotEstablished)
+            }
         }
         ConditionOutcome::Failed(cause) => {
-            Discharge::Fails(RequirementFailure::from_evaluation(&cause))
+            if let InvalidCause::PendingDependency(reason, _) = cause {
+                Discharge::Pending(reason)
+            } else {
+                Discharge::Fails(RequirementFailure::from_evaluation(&cause))
+            }
         }
     }
 }
@@ -2686,7 +2906,7 @@ fn written_type_check_query<'db>(
             WrittenEntry::Type(written) => {
                 let alias_bounds = &written.requirements.bounds;
                 let has_unmet_bound = !alias_bounds.is_empty()
-                    && !check_goals_wf(db, solve_cx(written.scope), alias_bounds).is_wf();
+                    && check_goals_wf(db, solve_cx(written.scope), alias_bounds).is_ill_formed();
                 if has_unmet_bound {
                     None
                 } else {
@@ -3163,7 +3383,99 @@ fn recursive_call_preserves_swapped_alias_operand() {
     );
     let default = TyId::tuple_with_elems(&db, &[t, u]);
     assert_eq!(
-        actual.map(|(ty, _)| ty),
+        match actual {
+            ConstructedAliasInstantiation::Ready {
+                ty, pending: None, ..
+            } => Some(ty),
+            ConstructedAliasInstantiation::Ready {
+                pending: Some(_), ..
+            }
+            | ConstructedAliasInstantiation::Invalid => None,
+        },
         Some(TyId::tuple_with_elems(&db, &[u, u, default]))
     );
+}
+
+#[test]
+fn constructed_alias_specializes_captured_generics_in_recorded_alias_bounds() {
+    let mut db = crate::test_db::HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "captured_alias_bound.fe".into(),
+        "trait Rel<T> {}
+        struct Plain {}
+        impl Rel<u256> for Plain {}
+        fn f<T, U: Rel<T>>() -> Type {
+            type E<V: Rel<T>> = u256
+            type Outer<X, Y = E<X>> = u256
+            Outer<U>
+        }",
+    );
+    let (module, _) = db.top_mod(file);
+    let func = module.all_funcs(&db)[0];
+    let &[t, u] = collect_generic_params(&db, func.into()).params(&db) else {
+        panic!()
+    };
+    let outer = module
+        .all_type_aliases(&db)
+        .iter()
+        .copied()
+        .find(|alias| {
+            alias
+                .name(&db)
+                .to_opt()
+                .is_some_and(|name| name.data(&db) == "Outer")
+        })
+        .expect("Outer alias");
+    let outer = lower_type_alias(&db, outer);
+    let plain = module.all_structs(&db)[0];
+    let plain_ty = TyId::adt(&db, crate::core::adt_lower::lower_adt(&db, plain.into()));
+    let u256_ty = TyId::u256(&db);
+    let bool_ty = TyId::bool(&db);
+
+    let ok_subst = CompleteSubst::for_owner(&db, func.into(), vec![u256_ty, plain_ty]).unwrap();
+    let ok = instantiate_constructed_alias(
+        &db,
+        outer,
+        Some(&ok_subst),
+        &[plain_ty],
+        func.scope(),
+        func.scope(),
+        PredicateListId::empty_list(&db),
+    );
+    assert!(matches!(
+        ok,
+        ConstructedAliasInstantiation::Ready { pending: None, .. }
+    ));
+
+    let bad_subst = CompleteSubst::for_owner(&db, func.into(), vec![bool_ty, plain_ty]).unwrap();
+    let bad = instantiate_constructed_alias(
+        &db,
+        outer,
+        Some(&bad_subst),
+        &[plain_ty],
+        func.scope(),
+        func.scope(),
+        PredicateListId::empty_list(&db),
+    );
+    assert!(matches!(bad, ConstructedAliasInstantiation::Invalid));
+
+    let rel_trait = module.all_traits(&db)[0];
+    let swapped = CompleteSubst::for_owner(&db, func.into(), vec![u, t]).unwrap();
+    let assumed = PredicateListId::new(
+        &db,
+        vec![TraitInstId::new_simple(&db, rel_trait, vec![t, u])],
+    );
+    let swap_ok = instantiate_constructed_alias(
+        &db,
+        outer,
+        Some(&swapped),
+        &[t],
+        func.scope(),
+        func.scope(),
+        assumed,
+    );
+    assert!(matches!(
+        swap_ok,
+        ConstructedAliasInstantiation::Ready { pending: None, .. }
+    ));
 }

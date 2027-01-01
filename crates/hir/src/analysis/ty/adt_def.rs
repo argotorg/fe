@@ -1062,7 +1062,7 @@ struct Container { value: Apply<Phantom, Type> }
     fn shared_constructed_type_dag() {
         use crate::analysis::ty::{
             trait_resolution::check_ty_wf,
-            ty_check::constructed_type_is_valid,
+            ty_check::{ConstructedTypeValidity, constructed_type_validity},
             ty_error::{demanded_ground_const_cause, first_invalid_ty_cause},
         };
         let mut db = HirAnalysisTestDb::default();
@@ -1080,13 +1080,10 @@ struct Container { value: Apply<Phantom, Type> }
         assert!(crate::analysis::ty::const_ty::ty_is_fully_ground(&db, ty));
         assert!(first_invalid_ty_cause(&db, ty).is_none());
         assert!(demanded_ground_const_cause(&db, ty).is_none());
-        assert!(constructed_type_is_valid(
-            &db,
-            ty,
-            scope,
-            scope,
-            assumptions
-        ));
+        assert_eq!(
+            constructed_type_validity(&db, ty, scope, scope, assumptions),
+            ConstructedTypeValidity::Valid
+        );
         assert!(check_ty_wf(&db, TraitSolveCx::new(&db, scope), ty).is_wf());
     }
 

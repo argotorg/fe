@@ -3,18 +3,6 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_derive_errors.fe
 ---
-error[6-0002]: not all trait methods are implemented
-   ┌─ ctfe_derive_errors.fe:35:16
-   │
-35 │ impl Dummy for PublicA with (SneakyDerive)
-   │                ^^^^^^^ missing implementations: dummy
-
-error[6-0002]: not all trait methods are implemented
-   ┌─ ctfe_derive_errors.fe:66:16
-   │
-66 │ impl Dummy for PublicB with (BadNestingDerive)
-   │                ^^^^^^^ missing implementations: dummy
-
 error[8-0000]: type mismatch
    ┌─ ctfe_derive_errors.fe:53:46
    │

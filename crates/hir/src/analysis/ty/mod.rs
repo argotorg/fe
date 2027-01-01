@@ -664,11 +664,15 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
             top_mod
                 .all_impl_traits(db)
                 .iter()
-                .filter(|impl_trait| match impl_trait.origin(db) {
-                    HirOrigin::Desugared(origin) => {
-                        keep(origin) && !is_inapplicable_sol_compat_impl(db, top_mod, **impl_trait)
-                    }
-                    _ => true,
+                .filter(|impl_trait| {
+                    !impl_trait.is_pending_derive(db)
+                        && match impl_trait.origin(db) {
+                            HirOrigin::Desugared(origin) => {
+                                keep(origin)
+                                    && !is_inapplicable_sol_compat_impl(db, top_mod, **impl_trait)
+                            }
+                            _ => true,
+                        }
                 })
                 .flat_map(|impl_trait| ty_check::check_impl_trait_const_bodies(db, *impl_trait))
                 .map(|diag| diag.to_voucher()),
@@ -820,6 +824,7 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                                 trait_req
                             ),
                             GoalSatisfiability::Satisfied(_)
+                                | GoalSatisfiability::PendingDependency(_)
                         ) {
                             diags.push(Box::new(BodyDiag::ContractRootEffectTraitNotImplemented {
                                 owner: EffectParamOwner::Contract(contract),
@@ -1103,15 +1108,16 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
             .iter()
             .filter(|&&impl_trait| reports_impl_trait(db, top_mod, &reported_at_source, impl_trait))
             .flat_map(|impl_trait| {
+                let row_diags = if impl_trait.is_pending_derive(db) {
+                    Vec::new()
+                } else {
+                    ty_check::check_impl_trait_row_effect_keys(db, *impl_trait)
+                };
                 impl_trait
                     .diags(db)
                     .into_iter()
                     .map(|diag| diag.to_voucher())
-                    .chain(
-                        ty_check::check_impl_trait_row_effect_keys(db, *impl_trait)
-                            .into_iter()
-                            .map(|diag| diag.to_voucher()),
-                    )
+                    .chain(row_diags.into_iter().map(|diag| diag.to_voucher()))
             })
             .collect()
     }

@@ -457,6 +457,7 @@ where
                 callable_output_conflicts: false,
                 is_unsafe: false,
                 derive_provider: None,
+                is_pending_generated: false,
             },
             self.top_mod(),
             origin,

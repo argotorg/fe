@@ -513,6 +513,41 @@ mod tests {
         assert!(formatted.contains("expected expression"));
     }
 
+    #[test]
+    fn failed_dependency_generator_reports_cause_without_parent_missing_name_cascade() {
+        let db = db_with_ingots(&[
+            (
+                "parent",
+                "parent",
+                &[(
+                    "src/lib.fe",
+                    "use child::generated::Entry\n\npub fn use_child() -> Entry {\n    Entry {}\n}\n",
+                )],
+            ),
+            (
+                "child",
+                "child",
+                &[(
+                    "src/lib.fe",
+                    "use core::meta::{Code, DiagSite, Generate, Item, fail}\nuse core::reflect::Reflect\n\nstruct Failing {}\nimpl Generate for Failing {\n    fn generate() -> Code<Item> uses (Reflect) {\n        fail(DiagSite::Call, \"bad schema\")\n    }\n}\n\npub mod generated with (Failing)\n",
+                )],
+            ),
+        ]);
+        let parent_url = Url::parse("file:///parent/").unwrap();
+        let ingot = db.workspace().containing_ingot(&db, parent_url).unwrap();
+        let diagnostics = CompilationDiagnostics::for_ingot(&db, ingot);
+        let parent_formatted = diagnostics.hir.format_diags(&db);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty(), "{parent_formatted}");
+        assert!(!diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        assert!(formatted.contains("Dependency: child"), "{formatted}");
+        assert!(formatted.contains("8-0090"), "{formatted}");
+        assert!(formatted.contains("bad schema"), "{formatted}");
+        assert!(!formatted.contains("2-0002"), "{formatted}");
+    }
+
     // A dependency whose `twice` passes type checking and moves a value twice.
     const MOVES_TWICE: &str = "pub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub fn twice() {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n}\npub fn once() {\n    take(Token { id: 1 })\n}\n";
 

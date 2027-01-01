@@ -4695,7 +4695,9 @@ impl<'db> Impl<'db> {
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
             ty,
         ) {
-            WellFormedness::WellFormed => InherentImplAdmissibility::Admissible { ty },
+            WellFormedness::WellFormed | WellFormedness::Pending(_) => {
+                InherentImplAdmissibility::Admissible { ty }
+            }
             wf => InherentImplAdmissibility::IllFormed { ty, wf },
         }
     }

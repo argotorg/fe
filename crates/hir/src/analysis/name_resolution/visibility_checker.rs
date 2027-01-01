@@ -5,7 +5,8 @@ use crate::core::hir_def::{ItemKind, Use, scope_graph::ScopeId};
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        EarlyNameQueryId, NameDomain, NameResKind, QueryDirective, resolve_imports, resolve_query,
+        EarlyNameQueryId, NameDomain, NameResKind, QueryDirective, resolve_imports_raw,
+        resolve_query,
     },
     ty::{
         const_ty::ConstTyData,
@@ -177,7 +178,7 @@ fn is_scope_nameable_by_plain_path_impl<'db>(
     };
 
     for view in [Some(scope_view), from_view].into_iter().flatten() {
-        let imports = &resolve_imports(db, view).1;
+        let imports = &resolve_imports_raw(db, view).1;
 
         let named_scopes = imports
             .named_resolved

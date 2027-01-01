@@ -3049,6 +3049,7 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.diags_header_trait_ref_args(db);
+        let is_pending_derive = self.is_pending_derive(db);
 
         // Early path/domain/WF checks; bail out on impl-body follow-ups on error,
         // while still checking where-clauses and generic parameters.
@@ -3071,35 +3072,37 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
                     .into(),
                 );
             }
-            // The effects of a `drop` are diagnosed as such, not as bounds the
-            // trait's method lacks.
-            match self.drop_with_effects(db, implementor) {
-                Some(func) => out.push(
-                    ty::diagnostics::ImplDiag::DropEffects {
-                        primary: func.span().effects().into(),
-                    }
-                    .into(),
-                ),
-                None => out.extend(implementor.diags_method_conformance(db)),
-            }
             out.extend(self.diags_blanket_copy(db, implementor));
             out.extend(self.diags_view_copy(db, implementor));
             out.extend(self.diags_state_only_copy(db, implementor));
-            out.extend(self.diags_copy_fields(db, implementor));
             out.extend(self.diags_drop(db, implementor));
             out.extend(self.diags_compiler_implemented_trait(db, implementor));
-            out.extend(self.diags_pin(db, implementor));
             out.extend(self.diags_unsafe_impl(db, implementor));
-            out.extend(self.diags_trait_ref_and_wf(db));
-            out.extend(self.diags_assoc_types_wf(db));
-            out.extend(self.diags_assoc_types(db));
-            out.extend(self.diags_super_trait_shapes(db, implementor));
-            out.extend(self.diags_access_items(db));
-            out.extend(self.diags_assoc_types_bounds(db));
-            out.extend(self.diags_missing_assoc_consts(db));
-            out.extend(self.diags_assoc_consts(db));
-            out.extend(self.diags_assoc_const_evaluability(db));
-        } else if lower_impl_trait_header(db, self).is_some() {
+            if !is_pending_derive {
+                // The effects of a `drop` are diagnosed as such, not as bounds the
+                // trait's method lacks.
+                match self.drop_with_effects(db, implementor) {
+                    Some(func) => out.push(
+                        ty::diagnostics::ImplDiag::DropEffects {
+                            primary: func.span().effects().into(),
+                        }
+                        .into(),
+                    ),
+                    None => out.extend(implementor.diags_method_conformance(db)),
+                }
+                out.extend(self.diags_copy_fields(db, implementor));
+                out.extend(self.diags_pin(db, implementor));
+                out.extend(self.diags_trait_ref_and_wf(db));
+                out.extend(self.diags_assoc_types_wf(db));
+                out.extend(self.diags_assoc_types(db));
+                out.extend(self.diags_super_trait_shapes(db, implementor));
+                out.extend(self.diags_access_items(db));
+                out.extend(self.diags_assoc_types_bounds(db));
+                out.extend(self.diags_missing_assoc_consts(db));
+                out.extend(self.diags_assoc_consts(db));
+                out.extend(self.diags_assoc_const_evaluability(db));
+            }
+        } else if !is_pending_derive && lower_impl_trait_header(db, self).is_some() {
             // Even when header validation fails, a registered impl can still
             // mark projections as divergent and suppress use-site limit errors;
             // report any divergent associated types here so the error is never
@@ -3109,7 +3112,9 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
         for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));
         }
-        out.extend(self.diags_duplicate_members(db));
+        if !is_pending_derive {
+            out.extend(self.diags_duplicate_members(db));
+        }
         out.extend(GenericParamOwner::ImplTrait(self).diags(db));
         out
     }

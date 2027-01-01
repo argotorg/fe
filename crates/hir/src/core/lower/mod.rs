@@ -260,7 +260,12 @@ pub(super) struct FileLowerCtxt<'db> {
     next_derive_request_ordinal: u32,
     next_module_request_ordinal: u32,
     diagnostics: Vec<LowerDiagnostic>,
-    generation_errors: Vec<(parser::TextRange, String)>,
+    generation_errors: Vec<(
+        Option<common::generation::RequestKey>,
+        parser::TextRange,
+        String,
+    )>,
+    pub(super) active_generation_request: Option<common::generation::RequestKey>,
     /// When lowering synthetic AST fragments produced by a `Derive` expansion,
     /// all lowered nodes record `HirOrigin::Expanded(ptr)` pointing to the
     /// authored request header in the real file.
@@ -283,6 +288,7 @@ impl<'db> FileLowerCtxt<'db> {
             next_module_request_ordinal: 0,
             diagnostics: Vec::new(),
             generation_errors: Vec::new(),
+            active_generation_request: None,
             generated_origin: None,
             quote_frames: Vec::new(),
             quote_capture_paused: 0,
@@ -302,6 +308,7 @@ impl<'db> FileLowerCtxt<'db> {
             next_module_request_ordinal: 0,
             diagnostics: Vec::new(),
             generation_errors: Vec::new(),
+            active_generation_request: None,
             generated_origin: None,
             quote_frames: Vec::new(),
             quote_capture_paused: 0,
@@ -370,7 +377,11 @@ impl<'db> FileLowerCtxt<'db> {
             .generated_origin
             .map(|ptr| ptr.text_range())
             .unwrap_or_default();
-        self.generation_errors.push((range, message.into()));
+        self.generation_errors.push((
+            self.active_generation_request.clone(),
+            range,
+            message.into(),
+        ));
     }
 
     pub(super) fn db(&self) -> &'db dyn HirDb {

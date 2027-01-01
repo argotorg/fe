@@ -80,6 +80,7 @@ pub(crate) enum GenericDefault<'db> {
     Type {
         ty: Binder<'db, TyId<'db>>,
         formed_types: Binder<'db, Vec<TyId<'db>>>,
+        formed_alias_apps: Binder<'db, Vec<super::ty_lower::FormedAliasApp<'db>>>,
     },
     Const {
         value: Body<'db>,
@@ -170,9 +171,11 @@ pub(crate) fn generic_default<'db>(
             reject_forward_dependency(db, set, param_idx, ty)?;
             let ty = check_argument(db, ty, formal.kind(db), None, false)
                 .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
+            let (formed_types, formed_alias_apps) = lowered.into_template_obligations(db);
             Ok(Some(GenericDefault::Type {
                 ty: Binder::bind(owner, ty),
-                formed_types: Binder::bind(owner, lowered.into_template_types(db)),
+                formed_types: Binder::bind(owner, formed_types),
+                formed_alias_apps: Binder::bind(owner, formed_alias_apps),
             }))
         }
         GenericParam::Const(param) => {
@@ -816,7 +819,8 @@ impl<'db> GenericParamTypeSet<'db> {
                             | TyFlags::HAS_VAR
                             | TyFlags::HAS_PROJECTION
                             | TyFlags::HAS_FAMILY,
-                    ) {
+                    ) || crate::analysis::ty::ty_lower::ty_needs_template_check(db, arg)
+                    {
                         terms.push(arg);
                     }
                     let default_subst = match (owner, explicit_subst.as_ref()) {
@@ -832,6 +836,40 @@ impl<'db> GenericParamTypeSet<'db> {
                         _ => &subst,
                     };
                     terms.extend(instantiate_formed_default_types(
+                        db,
+                        owner,
+                        index - offset,
+                        default_subst,
+                    ));
+                }
+            });
+            lowering_cx.record_formed_alias_apps(|alias_apps| {
+                let schema = param_schema(db, owner, self.basis(db));
+                let domain = ParamDomainId::prefix(db, schema, args.len());
+                let subst = CompleteSubst::new(domain, db, args.clone())
+                    .expect("the recorded prefix contains the arguments just completed");
+                let explicit_subst = if matches!(owner, GenericParamOwner::Trait(_)) && offset == 1
+                {
+                    let explicit_domain =
+                        ParamDomainId::range(db, schema, offset, args.len() - offset);
+                    CompleteSubst::new(explicit_domain, db, args[offset..].to_vec()).ok()
+                } else {
+                    None
+                };
+                for index in first_default..args.len() {
+                    let default_subst = match (owner, explicit_subst.as_ref()) {
+                        (GenericParamOwner::Trait(trait_), Some(explicit_subst))
+                            if trait_default_is_closed_and_self_free(
+                                db,
+                                trait_,
+                                index - offset,
+                            ) =>
+                        {
+                            explicit_subst
+                        }
+                        _ => &subst,
+                    };
+                    alias_apps.extend(instantiate_formed_default_alias_apps(
                         db,
                         owner,
                         index - offset,
@@ -1248,11 +1286,20 @@ fn trait_default_semantically_mentions_self<'db>(
 ) -> bool {
     let owner = GenericParamOwner::Trait(trait_);
     match generic_default(db, owner, param_idx) {
-        Ok(Some(GenericDefault::Type { ty, formed_types })) => {
+        Ok(Some(GenericDefault::Type {
+            ty,
+            formed_types,
+            formed_alias_apps,
+        })) => {
             mentions_trait_self(db, trait_, param_idx, *ty.skip_binder())
                 || formed_types
                     .skip_binder()
                     .iter()
+                    .any(|&t| mentions_trait_self(db, trait_, param_idx, t))
+                || formed_alias_apps
+                    .skip_binder()
+                    .iter()
+                    .flat_map(|app| &app.args)
                     .any(|&t| mentions_trait_self(db, trait_, param_idx, t))
         }
         Ok(Some(GenericDefault::Const { value, expected })) => {
@@ -1445,10 +1492,21 @@ pub(crate) fn complete_closed_family_defaults<'db>(
                             | TyFlags::HAS_VAR
                             | TyFlags::HAS_PROJECTION
                             | TyFlags::HAS_FAMILY,
-                    ) {
+                    ) || crate::analysis::ty::ty_lower::ty_needs_template_check(db, arg)
+                    {
                         terms.push(arg);
                     }
                     terms.extend(instantiate_formed_default_types(db, owner, index, &subst));
+                }
+            }
+        });
+        lowering_cx.record_formed_alias_apps(|alias_apps| {
+            let domain = ParamDomainId::range(db, schema, offset, completed_prefix.len());
+            if let Ok(subst) = CompleteSubst::new(domain, db, completed_prefix.clone()) {
+                for index in initial_len..args.len() {
+                    alias_apps.extend(instantiate_formed_default_alias_apps(
+                        db, owner, index, &subst,
+                    ));
                 }
             }
         });
@@ -1477,6 +1535,43 @@ fn instantiate_formed_default_types<'db>(
                 .skip_binder()
                 .iter()
                 .filter_map(|&ty| available.apply(db, ty).ok())
+                .collect()
+        }
+    }
+}
+
+fn instantiate_formed_default_alias_apps<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+    subst: &CompleteSubst<'db>,
+) -> Vec<super::ty_lower::FormedAliasApp<'db>> {
+    let Ok(Some(GenericDefault::Type {
+        formed_alias_apps, ..
+    })) = generic_default(db, owner, index)
+    else {
+        return Vec::new();
+    };
+    match formed_alias_apps.clone().instantiate_subst(db, subst) {
+        Ok(apps) => apps,
+        Err(SubstError::InvalidDomain(_)) => Vec::new(),
+        Err(_) => {
+            let available = ParameterSubst::Complete(subst);
+            formed_alias_apps
+                .skip_binder()
+                .iter()
+                .filter_map(|app| {
+                    let args = app
+                        .args
+                        .iter()
+                        .map(|&ty| available.apply(db, ty))
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()?;
+                    Some(super::ty_lower::FormedAliasApp {
+                        alias: app.alias,
+                        args,
+                    })
+                })
                 .collect()
         }
     }

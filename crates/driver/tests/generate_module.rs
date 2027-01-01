@@ -8148,3 +8148,1905 @@ pub mod api with (BadPattern)
         "expected struct/tuple diagnostic when calling with_type_pat on a contract type, got:\n{pattern_formatted}"
     );
 }
+
+fn collect_all_diags(db: &mut DriverDataBase, name: &str, source: &str) -> (Vec<String>, String) {
+    let file = db.workspace().touch(
+        db,
+        Url::parse(&format!("file:///{name}.fe")).unwrap(),
+        Some(source.to_string()),
+    );
+    let diags = db.run_on_top_mod(db.top_mod(file)).finalize(db);
+    let codes = diags.iter().map(|d| d.error_code.to_string()).collect();
+    let formatted = db.format_complete_diagnostics(&diags);
+    (codes, formatted)
+}
+
+#[test]
+fn failed_derive_omits_secondary_missing_member_errors_while_completed_impls_report_them() {
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "failed_layout_only_8_0090",
+        r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Item, fail}
+use core::reflect::Reflect
+
+trait Layout { const WIDTH: usize }
+struct Refuse {}
+impl Derive<trait Layout> for Refuse {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Type(subject), "layout is unavailable")
+    }
+}
+struct Empty {}
+impl Layout for Empty with (Refuse)
+"#,
+    );
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+    assert!(formatted.contains("layout is unavailable"), "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "empty_derive_still_reports_missing_const",
+        r#"
+use core::derive::Derive
+use core::meta::{Code, Item, empty}
+use core::reflect::Reflect
+
+trait Layout { const WIDTH: usize }
+struct Blank {}
+impl Derive<trait Layout> for Blank {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        empty<Item>()
+    }
+}
+struct Empty {}
+impl Layout for Empty with (Blank)
+"#,
+    );
+    assert!(codes.contains(&"6-0015".to_string()), "{formatted}");
+    assert!(!codes.contains(&"8-0090".to_string()), "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "handwritten_impl_still_reports_missing_const",
+        r#"
+trait Layout { const WIDTH: usize }
+struct Empty {}
+impl Layout for Empty {}
+"#,
+    );
+    assert_eq!(codes, vec!["6-0015"], "{formatted}");
+}
+
+#[test]
+fn rejected_derive_does_not_report_missing_members_on_independent_valid_sibling() {
+    let header = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Item, Where, empty, fail}
+use core::reflect::{Reflect, type_eq}
+
+trait Layout { const WIDTH: usize }
+struct Bad {}
+struct Good {}
+struct Provider {}
+impl Derive<trait Layout> for Provider {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {
+        if type_eq(t, Bad) { fail(DiagSite::Type(t), "bad payload") }
+        empty<Where>()
+    }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote { const WIDTH: usize = 4 }
+    }
+}
+"#;
+    for (name, tail) in [
+        (
+            "bad_first",
+            "impl Layout for Bad with (Provider)\nimpl Layout for Good with (Provider)\nstatic_assert(Good::WIDTH == 4)\nconst W: usize = Good::WIDTH\n",
+        ),
+        (
+            "good_first",
+            "impl Layout for Good with (Provider)\nimpl Layout for Bad with (Provider)\nstatic_assert(Good::WIDTH == 4)\nconst W: usize = Good::WIDTH\n",
+        ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(&mut db, name, &format!("{header}{tail}"));
+        assert_eq!(codes, vec!["8-0090"], "{name}:\n{formatted}");
+        assert!(formatted.contains("bad payload"), "{name}:\n{formatted}");
+    }
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "good_only_passes",
+        &format!(
+            "{header}impl Layout for Good with (Provider)\nstatic_assert(Good::WIDTH == 4)\nconst W: usize = Good::WIDTH\n"
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+}
+
+#[test]
+fn failing_requires_and_failing_derive_both_report_in_source_order() {
+    let defs = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Item, Where, fail}
+use core::reflect::Reflect
+
+trait Encode { fn size(self) -> usize }
+struct Empty {}
+struct Refuse {}
+impl Derive<trait Encode> for Refuse {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {
+        fail(DiagSite::Type(t), "bad payload")
+    }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote { fn size(self) -> usize { 0 } }
+    }
+}
+
+trait Layout { const WIDTH: usize }
+struct Other {}
+struct Reject {}
+impl Derive<trait Layout> for Reject {
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Type(t), "bad layout")
+    }
+}
+"#;
+    for (name, tail, expected_first, expected_second) in [
+        (
+            "req_then_derive",
+            "impl Encode for Empty with (Refuse)\nimpl Layout for Other with (Reject)\n",
+            "bad payload",
+            "bad layout",
+        ),
+        (
+            "derive_then_req",
+            "impl Layout for Other with (Reject)\nimpl Encode for Empty with (Refuse)\n",
+            "bad layout",
+            "bad payload",
+        ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let src = format!("{defs}{tail}");
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse(&format!("file:///{name}.fe")).unwrap(),
+            Some(src),
+        );
+        let gen_diags = file_gen_diags(&db, file);
+        let gen_formatted = db.format_complete_diagnostics(&gen_diags);
+        assert_eq!(gen_diags.len(), 2, "{name}:\n{gen_formatted}");
+        assert!(
+            gen_diags[0].message.contains(expected_first)
+                && gen_diags[1].message.contains(expected_second),
+            "{name}: expected request source order ({expected_first}, {expected_second}), got:\n{gen_formatted}"
+        );
+        let diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+        let codes: Vec<_> = diags.iter().map(|d| d.error_code.to_string()).collect();
+        let formatted = db.format_complete_diagnostics(&diags);
+        assert_eq!(codes, vec!["8-0090", "8-0090"], "{name}:\n{formatted}");
+    }
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "both_valid_controls",
+        r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Where, empty}
+use core::reflect::Reflect
+
+trait Encode { fn size(self) -> usize }
+struct Empty {}
+struct OkEncode {}
+impl Derive<trait Encode> for OkEncode {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) { empty<Where>() }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote { fn size(self) -> usize { 0 } }
+    }
+}
+trait Layout { const WIDTH: usize }
+struct Other {}
+struct OkLayout {}
+impl Derive<trait Layout> for OkLayout {
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote { const WIDTH: usize = 4 }
+    }
+}
+impl Encode for Empty with (OkEncode)
+impl Layout for Other with (OkLayout)
+static_assert(Other::WIDTH == 4)
+"#,
+    );
+    assert!(codes.is_empty(), "{formatted}");
+}
+
+#[test]
+fn failing_sibling_request_hides_unresolved_generated_module_items_only() {
+    let base = r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const ANSWER: usize = 42 }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+"#;
+    for (name, tail) in [
+        (
+            "qualified_sibling",
+            "static_assert(generated::ANSWER == 42)\n",
+        ),
+        (
+            "named_use_sibling",
+            "use generated::ANSWER\nstatic_assert(ANSWER == 42)\n",
+        ),
+        (
+            "curable_ambiguity_with_named_pending",
+            "mod a { pub const ANSWER: usize = 1 }\nmod b { pub const ANSWER: usize = 2 }\nuse a::*\nuse b::*\nuse generated::ANSWER\nstatic_assert(ANSWER == 42)\n",
+        ),
+        (
+            "glob_use_sibling",
+            "mod consumer {\n    use super::generated::*\n    static_assert(ANSWER == 42)\n}\n",
+        ),
+        (
+            "nested_use_sibling",
+            "mod consumer {\n    use super::generated::sub::Item\n}\n",
+        ),
+        (
+            "mixed_derive_and_module",
+            r#"
+use core::derive::Derive
+trait Layout { const WIDTH: usize }
+struct Refuse {}
+impl Derive<trait Layout> for Refuse {
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Type(t), "layout unavailable")
+    }
+}
+struct Subject {}
+impl Layout for Subject with (Refuse)
+static_assert(generated::ANSWER == 42)
+"#,
+        ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(&mut db, name, &format!("{base}{tail}"));
+        let expected = if name == "mixed_derive_and_module" {
+            vec!["8-0090", "8-0090"]
+        } else {
+            vec!["8-0090"]
+        };
+        assert_eq!(codes, expected, "{name}:\n{formatted}");
+        assert!(formatted.contains("unavailable"), "{name}:\n{formatted}");
+    }
+
+    // Completed module emitting no items still reports missing declaration.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "empty_generated_mod_reports_missing",
+        r#"
+use core::meta::{Code, Generate, Item, empty}
+use core::reflect::Reflect
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) { empty<Item>() }
+}
+pub mod generated with (Values)
+static_assert(generated::ANSWER == 42)
+"#,
+    );
+    assert!(codes.contains(&"2-0002".to_string()), "{formatted}");
+
+    // Unrelated missing name and import alongside a failing generator still report 2-0002.
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "unrelated_missing_still_reported",
+        &format!("{base}use missing::Item\nstatic_assert(NO_SUCH == 1)\n"),
+    );
+    assert!(codes.contains(&"8-0090".to_string()), "{formatted}");
+    assert!(codes.contains(&"2-0002".to_string()), "{formatted}");
+    assert!(codes.contains(&"8-0012".to_string()), "{formatted}");
+    assert_eq!(codes.len(), 3, "{formatted}");
+}
+
+#[test]
+fn displaced_prefix_alias_hides_pending_import_in_both_orders() {
+    let base = r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub mod replacement { pub const ANSWER: usize = 42 } }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+mod fallback {
+    pub mod selected {}
+}
+"#;
+    for (name, imports) in [
+        (
+            "fallback_then_pending",
+            "    use super::fallback::*\n    use super::generated::replacement as selected\n",
+        ),
+        (
+            "pending_then_fallback",
+            "    use super::generated::replacement as selected\n    use super::fallback::*\n",
+        ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let src = format!("{base}mod consumer {{\n{imports}    use selected::ANSWER\n}}\n");
+        let (codes, formatted) = collect_all_diags(&mut db, name, &src);
+        assert_eq!(codes, vec!["8-0090"], "{name}:\n{formatted}");
+        assert!(formatted.contains("unavailable"), "{name}:\n{formatted}");
+    }
+}
+
+#[test]
+fn reexported_curable_vs_incurable_glob_ambiguity() {
+    let base = r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const VALUE: usize = 42 }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+mod a { pub const VALUE: usize = 1 }
+mod b { pub const VALUE: usize = 2 }
+"#;
+    let mut db = DriverDataBase::default();
+    let curable = format!(
+        "{base}mod facade {{\n    pub use super::a::*\n    pub use super::b::*\n    pub use super::generated::VALUE\n}}\nmod consumer {{\n    use super::facade::*\n    static_assert(VALUE == 42)\n}}\n"
+    );
+    let (codes, formatted) = collect_all_diags(&mut db, "curable_reexport_glob", &curable);
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let incurable = format!(
+        "{base}mod facade {{\n    pub use super::a::*\n    pub use super::b::*\n    pub use super::generated::*\n}}\nmod consumer {{\n    use super::facade::*\n    static_assert(VALUE == 42)\n}}\n"
+    );
+    let (codes, formatted) = collect_all_diags(&mut db, "incurable_reexport_glob", &incurable);
+    assert!(codes.contains(&"8-0090".to_string()), "{formatted}");
+    assert!(formatted.contains("is ambiguous"), "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let distributed_curable = format!(
+        "{base}mod c {{ pub const VALUE: usize = 3 }}\nmod x {{ pub use super::a::*\n    pub use super::generated::VALUE }}\nmod y {{ pub use super::b::*\n    pub use super::generated::VALUE }}\nmod z {{ pub use super::c::*\n    pub use super::generated::VALUE }}\nmod consumer {{\n    use super::x::*\n    use super::y::*\n    use super::z::*\n    static_assert(VALUE == 42)\n}}\n"
+    );
+    let (codes, formatted) =
+        collect_all_diags(&mut db, "distributed_curable_glob", &distributed_curable);
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let distributed_incurable = format!(
+        "{base}mod facade {{\n    pub use super::a::*\n    pub use super::generated::*\n}}\nmod consumer {{\n    use super::facade::*\n    use super::b::*\n    static_assert(VALUE == 42)\n}}\n"
+    );
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "distributed_incurable_glob",
+        &distributed_incurable,
+    );
+    assert!(codes.contains(&"8-0090".to_string()), "{formatted}");
+    assert!(formatted.contains("is ambiguous"), "{formatted}");
+
+    // Duplicate supplying routes must keep ambiguity regardless of import order or nesting.
+    for (name, body) in [
+        (
+            "dup_route_facade_first",
+            "mod facade {\n    pub use super::a::*\n    pub use super::generated::VALUE\n}\nmod consumer {\n    use super::facade::*\n    use super::a::*\n    use super::b::*\n    static_assert(VALUE == 42)\n}\n",
+        ),
+        (
+            "dup_route_direct_first",
+            "mod facade {\n    pub use super::a::*\n    pub use super::generated::VALUE\n}\nmod consumer {\n    use super::a::*\n    use super::facade::*\n    use super::b::*\n    static_assert(VALUE == 42)\n}\n",
+        ),
+        (
+            "dup_route_nested_facade",
+            "mod facade {\n    pub use super::a::*\n    pub use super::generated::VALUE\n}\nmod outer {\n    pub use super::facade::*\n    pub use super::a::*\n}\nmod consumer {\n    use super::outer::*\n    use super::b::*\n    static_assert(VALUE == 42)\n}\n",
+        ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let src = format!("{base}{body}");
+        let (codes, formatted) = collect_all_diags(&mut db, name, &src);
+        assert!(
+            codes.contains(&"8-0090".to_string()),
+            "{name}:\n{formatted}"
+        );
+        assert!(formatted.contains("is ambiguous"), "{name}:\n{formatted}");
+    }
+}
+
+#[test]
+fn cross_ingot_pending_reexport_suppresses_consumer_missing_name() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dep_dir = tmp.path().join("dep");
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+    std::fs::write(
+        dep_dir.join("fe.toml"),
+        "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("src/lib.fe"),
+        r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const ANSWER: usize = 42 }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+pub mod facade {
+    pub use super::generated::*
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/lib.fe"),
+        r#"
+use dep::facade::ANSWER
+static_assert(ANSWER == 42)
+static_assert(dep::facade::ANSWER == 42)
+"#,
+    )
+    .unwrap();
+
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!fe_driver::init_ingot(&mut db, &app_url));
+    let app_lib = db
+        .workspace()
+        .get(&db, &app_url.join("src/lib.fe").unwrap())
+        .expect("app lib");
+    let diags = db.run_on_top_mod(db.top_mod(app_lib)).finalize(&db);
+    let formatted = db.format_complete_diagnostics(&diags);
+    assert!(
+        diags.is_empty(),
+        "expected no secondary diagnostics in consumer ingot, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn cross_ingot_private_generated_module_and_private_reexport_report_errors() {
+    for (name, dep_tail, app_src, expected_code) in [
+        (
+            "private_generated_mod",
+            "mod generated with (Values)\n",
+            "use dep::generated::ANSWER\n",
+            "2-0003",
+        ),
+        (
+            "private_facade_reexport",
+            "pub mod generated with (Values)\npub mod facade {\n    use super::generated::ANSWER\n}\n",
+            "use dep::facade::ANSWER\nstatic_assert(dep::facade::ANSWER == 42)\n",
+            "2-0002",
+        ),
+        (
+            "private_generated_type_path",
+            "mod generated with (Values)\n",
+            "struct Wrapper {\n    value: dep::generated::MissingType,\n}\n",
+            "2-0003",
+        ),
+        (
+            "private_generated_trait_bound",
+            "mod generated with (Values)\n",
+            "fn f<T: dep::generated::MissingTrait>() {}\n",
+            "2-0003",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dep_dir = tmp.path().join("dep");
+        let app_dir = tmp.path().join("app");
+        std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+        std::fs::create_dir_all(app_dir.join("src")).unwrap();
+        std::fs::write(
+            dep_dir.join("fe.toml"),
+            "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep_dir.join("src/lib.fe"),
+            format!(
+                r#"
+use core::meta::{{Code, DiagSite, Generate, Item, fail}}
+use core::reflect::Reflect
+struct Broken {{}}
+impl Generate for Broken {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        fail(DiagSite::Call, "unavailable")
+    }}
+}}
+struct Values {{}}
+impl Generate for Values {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        quote {{ pub const ANSWER: usize = 42 }}
+    }}
+}}
+pub mod broken with (Broken)
+{dep_tail}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            app_dir.join("fe.toml"),
+            "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        )
+        .unwrap();
+        std::fs::write(app_dir.join("src/lib.fe"), app_src).unwrap();
+
+        let app_url = Url::from_directory_path(&app_dir).unwrap();
+        let mut db = DriverDataBase::default();
+        assert!(!fe_driver::init_ingot(&mut db, &app_url));
+        let app_lib = db
+            .workspace()
+            .get(&db, &app_url.join("src/lib.fe").unwrap())
+            .expect("app lib");
+        let diags = db.run_on_top_mod(db.top_mod(app_lib)).finalize(&db);
+        let formatted = db.format_complete_diagnostics(&diags);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.error_code.to_string() == expected_code),
+            "{name}: expected {expected_code}, got:\n{formatted}"
+        );
+    }
+}
+
+#[test]
+fn closed_interface_issue_preserves_source_order_with_earlier_derive_failure() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+
+trait Layout { const WIDTH: usize }
+struct Other {}
+struct Reject {}
+impl Derive<trait Layout> for Reject {
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Type(t), "bad layout")
+    }
+}
+
+pub trait ForeignTrait { fn val(self) -> u256 }
+pub struct ForeignType {}
+struct BadLocality {}
+impl Generate for BadLocality {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            impl ForeignTrait for ForeignType {
+                fn val(self) -> u256 { 9 }
+            }
+        }
+    }
+}
+
+impl Layout for Other with (Reject)
+pub mod bad_loc with (BadLocality)
+"#;
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///closed_order.fe").unwrap(),
+        Some(source.to_string()),
+    );
+    let gen_diags = file_gen_diags(&db, file);
+    let formatted = db.format_complete_diagnostics(&gen_diags);
+    assert_eq!(gen_diags.len(), 2, "{formatted}");
+    assert!(
+        gen_diags[0].message.contains("bad layout"),
+        "expected derive failure first, got:\n{formatted}"
+    );
+    assert!(
+        gen_diags[1].message.contains("rigid occurrence"),
+        "expected locality error second, got:\n{formatted}"
+    );
+}
+
+#[test]
+fn generic_and_concrete_const_requirements_referencing_pending_derive_do_not_cascade() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Item, Where, empty, fail}
+use core::reflect::{Reflect, type_eq}
+
+trait Layout { const WIDTH: usize }
+struct Bad {}
+struct Good {}
+struct Provider {}
+impl Derive<trait Layout> for Provider {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {
+        if type_eq(t, Bad) { fail(DiagSite::Type(t), "bad payload") }
+        empty<Where>()
+    }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote { const WIDTH: usize = 4 }
+    }
+}
+impl Layout for Bad with (Provider)
+impl Layout for Good with (Provider)
+
+struct Bounded<const N: usize>
+where
+    N <= Good::WIDTH
+{}
+
+fn wrap<const N: usize>(_ x: Bounded<N>) -> Bounded<N> {
+    x
+}
+
+fn use_both() {
+    let concrete: Bounded<4> = Bounded {}
+    let _ = wrap(concrete)
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "pending_const_req_generic", source);
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+    assert!(formatted.contains("bad payload"), "{formatted}");
+}
+
+#[test]
+fn one_segment_renamed_alias_through_local_glob_suppresses_curable_ambiguity() {
+    let source = r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const VALUE: usize = 42 }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+mod a { pub const VALUE: usize = 1 }
+mod b { pub const VALUE: usize = 2 }
+mod x {
+    use super::a::*
+    use super::generated::VALUE
+    pub use VALUE as RESULT
+}
+mod y {
+    use super::b::*
+    use super::generated::VALUE
+    pub use VALUE as RESULT
+}
+mod consumer {
+    use super::x::*
+    use super::y::*
+    static_assert(RESULT == 42)
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "renamed_local_glob_alias", source);
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+
+    let underscore_source = r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const VALUE: usize = 42 }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+mod a { pub const VALUE: usize = 1 }
+mod b { pub const VALUE: usize = 2 }
+mod x {
+    use super::a::*
+    use super::a::VALUE as _
+    use super::generated::VALUE
+    pub use VALUE as RESULT
+}
+mod y {
+    use super::b::*
+    use super::b::VALUE as _
+    use super::generated::VALUE
+    pub use VALUE as RESULT
+}
+mod consumer {
+    use super::x::*
+    use super::y::*
+    static_assert(RESULT == 42)
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "renamed_local_glob_alias_underscore",
+        underscore_source,
+    );
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+}
+
+#[test]
+fn pending_outer_type_path_still_reports_missing_generic_arg() {
+    let source = r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub struct Container<T> { pub inner: T } }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+struct Wrapper {
+    value: generated::Container<NoSuchType>,
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "pending_outer_type_arg_error", source);
+    assert_eq!(codes.len(), 2, "{formatted}");
+    assert!(codes.contains(&"8-0090".to_string()), "{formatted}");
+    assert!(codes.contains(&"2-0002".to_string()), "{formatted}");
+    assert!(
+        formatted.contains("`NoSuchType` is not found"),
+        "expected missing arg diagnostic:\n{formatted}"
+    );
+    assert!(
+        !formatted.contains("`Container`"),
+        "pending outer path segment should remain suppressed:\n{formatted}"
+    );
+}
+
+#[test]
+fn layered_diamond_glob_reexports_suppress_ambiguity_quickly() {
+    let mut src = String::from(
+        r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const VALUE: usize = 42 }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+mod a { pub const VALUE: usize = 1 }
+mod b { pub const VALUE: usize = 2 }
+mod d0a {
+    pub use super::a::*
+    pub use super::generated::VALUE
+}
+mod d0b {
+    pub use super::b::*
+    pub use super::generated::VALUE
+}
+"#,
+    );
+    let layers = 8usize;
+    for i in 1..layers {
+        let prev = i - 1;
+        src.push_str(&format!(
+            "mod d{i}a {{\n    pub use super::d{prev}a::*\n    pub use super::d{prev}b::*\n}}\nmod d{i}b {{\n    pub use super::d{prev}a::*\n    pub use super::d{prev}b::*\n}}\n"
+        ));
+    }
+    let last = layers - 1;
+    src.push_str(&format!(
+        "mod consumer {{\n    use super::d{last}a::*\n    use super::d{last}b::*\n    static_assert(VALUE == 42)\n}}\n"
+    ));
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "layered_diamond_globs", &src);
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+
+    let mut alias_src = String::from(
+        r#"
+use core::meta::{Code, DiagSite, Generate, Item, fail}
+use core::reflect::Reflect
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unavailable")
+    }
+}
+struct Values {}
+impl Generate for Values {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const VALUE: usize = 42 }
+    }
+}
+pub mod broken with (Broken)
+pub mod generated with (Values)
+mod a { pub const VALUE: usize = 1 }
+mod b { pub const VALUE: usize = 2 }
+mod d0a {
+    use super::a::*
+    use super::generated::VALUE
+    pub use VALUE as RESULT
+}
+mod d0b {
+    use super::b::*
+    use super::generated::VALUE
+    pub use VALUE as RESULT
+}
+"#,
+    );
+    for i in 1..layers {
+        let prev = i - 1;
+        alias_src.push_str(&format!(
+            "mod d{i}a {{\n    pub use super::d{prev}a::*\n    pub use super::d{prev}b::*\n}}\nmod d{i}b {{\n    pub use super::d{prev}a::*\n    pub use super::d{prev}b::*\n}}\n"
+        ));
+    }
+    alias_src.push_str(&format!(
+        "mod consumer {{\n    use super::d{last}a::*\n    use super::d{last}b::*\n    static_assert(RESULT == 42)\n}}\n"
+    ));
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "layered_alias_diamond_globs", &alias_src);
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+}
+
+#[test]
+fn ctfe_dynamic_type_construction_does_not_escape_pending_const_requirements() {
+    let make_src = |limits_mod: &str, alias_decl: &str, expr: &str| {
+        format!(
+            r#"
+use core::meta::{{Code, Generate, Item, empty}}
+use core::reflect::Reflect
+
+{limits_mod}
+
+struct Bounded<const N: usize>
+where
+    N <= limits::MAX
+{{}}
+
+{alias_decl}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let n: usize = 1
+        let _ = {expr}
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let generated_limits_zero = r#"
+struct MakeLimits {}
+impl Generate for MakeLimits {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const MAX: usize = 0 }
+    }
+}
+pub mod limits with (MakeLimits)
+"#;
+
+    for (name, alias_decl, expr, expect_exact_settled_bad) in [
+        ("direct_bounded", "", "Bounded<n>", true),
+        (
+            "erased_bounded",
+            "type ErasedBounded<const N: usize, T = Bounded<1>> = u256",
+            "ErasedBounded<n>",
+            false,
+        ),
+    ] {
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(
+            &mut db,
+            name,
+            &make_src(generated_limits_zero, alias_decl, expr),
+        );
+        assert_eq!(codes, vec!["19-0000"], "{name}:\n{formatted}");
+
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(
+            &mut db,
+            &format!("{name}_settled_bad"),
+            &make_src("mod limits { pub const MAX: usize = 0 }", alias_decl, expr),
+        );
+        if expect_exact_settled_bad {
+            assert_eq!(codes, vec!["8-0090"], "{name}_settled_bad:\n{formatted}");
+        } else {
+            assert!(
+                codes.contains(&"8-0090".to_string()),
+                "{name}_settled_bad:\n{formatted}"
+            );
+        }
+        assert!(
+            formatted.contains("declaration requirements")
+                || formatted.contains("invalid type formed")
+                || formatted.contains("invalid compile-time type application"),
+            "{name}_settled_bad:\n{formatted}"
+        );
+
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(
+            &mut db,
+            &format!("{name}_ok"),
+            &make_src("mod limits { pub const MAX: usize = 2 }", alias_decl, expr),
+        );
+        assert!(codes.is_empty(), "{name}_ok:\n{formatted}");
+    }
+}
+
+#[test]
+fn ctfe_dynamic_type_construction_does_not_escape_pending_trait_bounds() {
+    let make_src = |marker_impl: &str| {
+        format!(
+            r#"
+use core::derive::Derive
+use core::meta::{{Code, Generate, Item, Where, empty}}
+use core::reflect::Reflect
+
+trait Unsatisfied {{}}
+trait Marker {{}}
+struct NeedsMarker<T: Marker> {{}}
+struct Plain {{}}
+
+{marker_impl}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let t: Type = Plain
+        let _ = NeedsMarker<t>
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let pending_derive = r#"
+struct MarkerDerive {}
+impl Derive<trait Marker> for MarkerDerive {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {
+        quote { where Plain: Unsatisfied }
+    }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        empty<Item>()
+    }
+}
+impl Marker for Plain with (MarkerDerive)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "pending_trait_bound_fail",
+        &make_src(pending_derive),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "settled_trait_bound_fail",
+        &make_src("impl Marker for Plain where Plain: Unsatisfied {}"),
+    );
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+    assert!(
+        formatted.contains("declaration requirements"),
+        "{formatted}"
+    );
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "settled_trait_bound_ok",
+        &make_src("impl Marker for Plain {}"),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+}
+
+#[test]
+fn pending_derive_keeps_authored_header_checks_and_defers_member_cascades() {
+    let base = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Generate, Item, Where, empty, fail}
+use core::reflect::Reflect
+
+struct Broken {}
+impl Generate for Broken {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unrelated failure")
+    }
+}
+pub mod broken with (Broken)
+
+mod dep {
+    struct PrivateType {}
+}
+
+trait Bound {}
+struct NoBound {}
+struct NeedsBound<T: Bound> { inner: T }
+struct Good {}
+struct Wrap<T> { inner: T }
+
+trait LocalTrait {
+    type Assoc
+    const K: usize
+    fn f(self) -> usize
+}
+trait LocalParamTrait<T> {
+    type Assoc
+    const K: usize
+    fn f(self) -> usize
+}
+struct GoodProvider {}
+impl Derive<trait LocalTrait> for GoodProvider {
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote {
+            type Assoc = usize
+            const K: usize = 1
+            fn f(self) -> usize { 1 }
+        }
+    }
+}
+impl<A> Derive<trait LocalParamTrait<A>> for GoodProvider {
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote {
+            type Assoc = usize
+            const K: usize = 1
+            fn f(self) -> usize { 1 }
+        }
+    }
+}
+"#;
+
+    let cases = [
+        (
+            "private_target",
+            "impl LocalTrait for dep::PrivateType with (GoodProvider)",
+            "2-0003",
+        ),
+        (
+            "private_trait_arg",
+            "impl LocalParamTrait<dep::PrivateType> for Good with (GoodProvider)",
+            "2-0003",
+        ),
+        (
+            "missing_generic_param_bound",
+            "impl<T: MissingTrait> LocalTrait for Wrap<T> with (GoodProvider)",
+            "2-0002",
+        ),
+        (
+            "missing_where_clause_bound",
+            "impl<T> LocalTrait for Wrap<T> with (GoodProvider) where T: MissingTrait",
+            "2-0002",
+        ),
+        (
+            "unsatisfied_target_bound",
+            "impl LocalTrait for NeedsBound<NoBound> with (GoodProvider)",
+            "6-0003",
+        ),
+    ];
+
+    for (name, item, expected_header_code) in cases {
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(&mut db, name, &format!("{base}\n{item}\n"));
+        assert!(
+            codes.contains(&"8-0090".to_string())
+                && codes.contains(&expected_header_code.to_string()),
+            "{name}: expected 8-0090 and {expected_header_code}, got {codes:?}:\n{formatted}"
+        );
+        for cascade in ["6-0015", "6-0016", "6-0017"] {
+            assert!(
+                !codes.contains(&cascade.to_string()),
+                "{name}: unexpected missing-member cascade {cascade} in {codes:?}:\n{formatted}"
+            );
+        }
+    }
+
+    let control_body = r#"
+use core::derive::Derive
+use core::meta::{Code, DiagSite, Item, Where, empty, fail}
+use core::reflect::{Reflect, field, field_ty}
+
+trait Super {}
+trait Sub: Super {
+    fn g(self) -> usize
+}
+struct Wrap<T> { inner: T }
+impl<T: Super> Super for Wrap<T> {}
+struct DeriveSub {}
+impl Derive<trait Sub> for DeriveSub {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {
+        let ft = field_ty(field(t, 0))
+        quote { where ${ft}: Super }
+    }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote { fn g(self) -> usize { 0 } }
+    }
+}
+impl<T> Sub for Wrap<T> with (DeriveSub)
+"#;
+    let failing_sibling = r#"
+struct FailGen {}
+impl core::meta::Generate for FailGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        fail(DiagSite::Call, "unrelated failure")
+    }
+}
+pub mod broken with (FailGen)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "pending_derive_supertrait_control_with_sibling",
+        &format!("{control_body}\n{failing_sibling}\n"),
+    );
+    assert_eq!(codes, vec!["8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "pending_derive_supertrait_control_ok",
+        control_body,
+    );
+    assert!(codes.is_empty(), "{formatted}");
+}
+
+#[test]
+fn ctfe_dynamic_type_construction_enforces_ground_predicates_nested_defaults_and_rhs_precedence() {
+    // 1. Ground const requirement independent of generic params.
+    let ground_src = |limits_mod: &str| {
+        format!(
+            r#"
+use core::meta::{{Code, Generate, Item, empty}}
+use core::reflect::Reflect
+
+{limits_mod}
+
+struct GroundBounded<const N: usize>
+where
+    limits::MAX > 0
+{{}}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let n: usize = 1
+        let _ = GroundBounded<n>
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let generated_limits_zero = r#"
+struct MakeLimits {}
+impl Generate for MakeLimits {
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote { pub const MAX: usize = 0 }
+    }
+}
+pub mod limits with (MakeLimits)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "ground_bounded_pending",
+        &ground_src(generated_limits_zero),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "ground_bounded_settled_bad",
+        &ground_src("mod limits { pub const MAX: usize = 0 }"),
+    );
+    assert_eq!(codes, vec!["8-0090", "8-0091"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "ground_bounded_settled_ok",
+        &ground_src("mod limits { pub const MAX: usize = 2 }"),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    // 2. Nested erased defaults, alias defaults, and erased alias parameter bounds.
+    let marker_nested_src = |marker_impl: &str, alias_defs: &str, expr: &str| {
+        format!(
+            r#"
+use core::derive::Derive
+use core::meta::{{Code, Generate, Item, Where, empty}}
+use core::reflect::Reflect
+
+trait Unsatisfied {{}}
+trait Marker {{}}
+struct NeedsMarker<T: Marker> {{}}
+struct Plain {{}}
+
+{marker_impl}
+{alias_defs}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let n: usize = 1
+        let _ = {expr}
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let pending_derive = r#"
+struct MarkerDerive {}
+impl Derive<trait Marker> for MarkerDerive {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {
+        quote { where Plain: Unsatisfied }
+    }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        empty<Item>()
+    }
+}
+impl Marker for Plain with (MarkerDerive)
+"#;
+
+    let erase_defs =
+        "type Erase<T> = u256\ntype Outer<const N: usize, T = Erase<NeedsMarker<Plain>>> = u256";
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_marker_pending",
+        &marker_nested_src(pending_derive, erase_defs, "Outer<n>"),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_marker_bad",
+        &marker_nested_src(
+            "impl Marker for Plain where Plain: Unsatisfied {}",
+            erase_defs,
+            "Outer<n>",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_marker_ok",
+        &marker_nested_src("impl Marker for Plain {}", erase_defs, "Outer<n>"),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let wrap_defs = "type WrapNeeds<T = NeedsMarker<Plain>> = u256\ntype Outer2<const N: usize, T = WrapNeeds> = u256";
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_alias_default_marker_pending",
+        &marker_nested_src(pending_derive, wrap_defs, "Outer2<n>"),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_alias_default_marker_bad",
+        &marker_nested_src(
+            "impl Marker for Plain where Plain: Unsatisfied {}",
+            wrap_defs,
+            "Outer2<n>",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_alias_default_marker_ok",
+        &marker_nested_src("impl Marker for Plain {}", wrap_defs, "Outer2<n>"),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let erased_alias_bound_defs = "type EraseBound<T: Marker> = u256\ntype OuterBound<const N: usize, T = EraseBound<Plain>> = u256";
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_alias_bound_pending",
+        &marker_nested_src(pending_derive, erased_alias_bound_defs, "OuterBound<n>"),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_alias_bound_bad",
+        &marker_nested_src(
+            "impl Marker for Plain where Plain: Unsatisfied {}",
+            erased_alias_bound_defs,
+            "OuterBound<n>",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_alias_bound_ok",
+        &marker_nested_src(
+            "impl Marker for Plain {}",
+            erased_alias_bound_defs,
+            "OuterBound<n>",
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let deep_alias_bound_defs = "type EraseBound1<T: Marker> = u256\ntype EraseBound2<U> = EraseBound1<Plain>\ntype OuterDeep<const N: usize, T = EraseBound2<u256>> = u256";
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "deep_erased_alias_bound_pending",
+        &marker_nested_src(pending_derive, deep_alias_bound_defs, "OuterDeep<n>"),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "deep_erased_alias_bound_bad",
+        &marker_nested_src(
+            "impl Marker for Plain where Plain: Unsatisfied {}",
+            deep_alias_bound_defs,
+            "OuterDeep<n>",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "deep_erased_alias_bound_ok",
+        &marker_nested_src(
+            "impl Marker for Plain {}",
+            deep_alias_bound_defs,
+            "OuterDeep<n>",
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let struct_erased_alias_bound_defs = "type EraseBound<T: Marker> = u256\nstruct OuterStruct<const N: usize, T = EraseBound<Plain>> {}";
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "struct_erased_alias_bound_pending",
+        &marker_nested_src(
+            pending_derive,
+            struct_erased_alias_bound_defs,
+            "OuterStruct<n>",
+        ),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "struct_erased_alias_bound_bad",
+        &marker_nested_src(
+            "impl Marker for Plain where Plain: Unsatisfied {}",
+            struct_erased_alias_bound_defs,
+            "OuterStruct<n>",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "struct_erased_alias_bound_ok",
+        &marker_nested_src(
+            "impl Marker for Plain {}",
+            struct_erased_alias_bound_defs,
+            "OuterStruct<n>",
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let static_default_erased_defs = "type EraseBound<T: Marker> = u256\nstruct Inner<U, T = EraseBound<Plain>> {}\ntype OuterStatic<const N: usize, T> = u256";
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_default_erased_alias_bound_pending",
+        &marker_nested_src(
+            pending_derive,
+            static_default_erased_defs,
+            "OuterStatic<n, Inner<u256>>",
+        ),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_default_erased_alias_bound_bad",
+        &marker_nested_src(
+            "impl Marker for Plain where Plain: Unsatisfied {}",
+            static_default_erased_defs,
+            "OuterStatic<n, Inner<u256>>",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_default_erased_alias_bound_ok",
+        &marker_nested_src(
+            "impl Marker for Plain {}",
+            static_default_erased_defs,
+            "OuterStatic<n, Inner<u256>>",
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let static_direct_erased_defs =
+        "type EraseBound<T: Marker> = u256\ntype OuterStatic<const N: usize, T> = u256";
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_direct_erased_alias_bound_pending",
+        &marker_nested_src(
+            pending_derive,
+            static_direct_erased_defs,
+            "OuterStatic<n, EraseBound<Plain>>",
+        ),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_direct_erased_alias_bound_bad",
+        &marker_nested_src(
+            "impl Marker for Plain where Plain: Unsatisfied {}",
+            static_direct_erased_defs,
+            "OuterStatic<n, EraseBound<Plain>>",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_direct_erased_alias_bound_ok",
+        &marker_nested_src(
+            "impl Marker for Plain {}",
+            static_direct_erased_defs,
+            "OuterStatic<n, EraseBound<Plain>>",
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let const_nested_src = |limits_mod: &str| {
+        format!(
+            r#"
+use core::meta::{{Code, Generate, Item, empty}}
+use core::reflect::Reflect
+
+{limits_mod}
+
+struct Bounded<const N: usize>
+where
+    N <= limits::MAX
+{{}}
+type Erase<T> = u256
+type OuterConst<const N: usize, T = Erase<Bounded<1>>> = u256
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let n: usize = 1
+        let _ = OuterConst<n>
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_const_pending",
+        &const_nested_src(generated_limits_zero),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_const_bad",
+        &const_nested_src("mod limits { pub const MAX: usize = 0 }"),
+    );
+    assert_eq!(codes, vec!["8-0090", "8-0093"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "nested_erased_const_ok",
+        &const_nested_src("mod limits { pub const MAX: usize = 2 }"),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let const_static_operand_src = |limits_mod: &str| {
+        format!(
+            r#"
+use core::meta::{{Code, Generate, Item, empty}}
+use core::reflect::Reflect
+
+{limits_mod}
+
+struct Bounded<const N: usize>
+where
+    N <= limits::MAX
+{{}}
+type Erase<T> = u256
+type OuterConstArg<const N: usize, T> = u256
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let n: usize = 1
+        let _ = OuterConstArg<n, Erase<Bounded<1>>>
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_erased_const_pending",
+        &const_static_operand_src(generated_limits_zero),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_erased_const_bad",
+        &const_static_operand_src("mod limits { pub const MAX: usize = 0 }"),
+    );
+    assert_eq!(codes, vec!["8-0090", "8-0093"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "static_operand_erased_const_ok",
+        &const_static_operand_src("mod limits { pub const MAX: usize = 2 }"),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    // 3. Definite RHS failure beats pending alias bound.
+    let mixed_src = format!(
+        r#"
+use core::derive::Derive
+use core::meta::{{Code, Generate, Item, Where, empty}}
+use core::reflect::Reflect
+
+trait Unsatisfied {{}}
+trait Marker {{}}
+struct Plain {{}}
+{pending_derive}
+
+struct Pos<const N: usize>
+where
+    N > 0
+{{}}
+type Mixed<T: Marker> = Pos<0>
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let t: Type = Plain
+        let _ = Mixed<t>
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+    );
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "mixed_rhs_beats_pending", &mixed_src);
+    assert_eq!(codes, vec!["8-0090", "8-0093"], "{formatted}");
+
+    // 4. Composite RHS with pending component and definite failure in both orders.
+    for (name, rhs) in [
+        (
+            "composite_pending_first",
+            "(generated::PendingType, Pos<N>)",
+        ),
+        (
+            "composite_invalid_first",
+            "(Pos<N>, generated::PendingType)",
+        ),
+    ] {
+        let composite_src = format!(
+            r#"
+use core::meta::{{Code, Generate, Item, empty}}
+use core::reflect::Reflect
+
+struct MakePending {{}}
+impl Generate for MakePending {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        quote {{ pub struct PendingType {{}} }}
+    }}
+}}
+pub mod generated with (MakePending)
+
+struct Pos<const N: usize>
+where
+    N > 0
+{{}}
+type Mixed<const N: usize> = {rhs}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let n: usize = 0
+        let _ = Mixed<n>
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        );
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(&mut db, name, &composite_src);
+        assert_eq!(codes, vec!["8-0090"], "{name}:\n{formatted}");
+    }
+
+    // 5. Captured enclosing generics in local alias bounds (static operand + local default).
+    let captured_rel_src = |impl_block: &str, helper_defs: &str, body_expr: &str| {
+        format!(
+            r#"
+use core::derive::Derive
+use core::meta::{{Code, Generate, Item, Where, empty}}
+use core::reflect::Reflect
+
+trait Unsatisfied {{}}
+trait Rel<T> {{}}
+struct Plain {{}}
+struct RelDerive {{}}
+impl Derive<trait Rel<u256>> for RelDerive {{
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {{ empty<Where>() }}
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {{ empty<Item>() }}
+}}
+{impl_block}
+
+{helper_defs}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let _ = {body_expr}
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let static_helper_defs = r#"
+type OuterStatic<const N: usize, A> = u256
+fn f_static<T, U: Rel<T>>() -> Type {
+    type E<V: Rel<T>> = u256
+    let n: usize = 1
+    OuterStatic<n, E<U>>
+}
+"#;
+    let default_helper_defs = r#"
+fn f_default<T, U: Rel<T>>() -> Type {
+    type E<V: Rel<T>> = u256
+    type OuterDefault<const N: usize, X: Rel<T>, A = E<X>> = u256
+    let n: usize = 1
+    OuterDefault<n, U>
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "captured_generic_static_alias_bound_ok",
+        &captured_rel_src(
+            "impl Rel<u256> for Plain {}",
+            static_helper_defs,
+            "f_static<u256, Plain>()",
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "captured_generic_static_alias_bound_pending",
+        &captured_rel_src(
+            "impl Rel<u256> for Plain with (RelDerive)",
+            static_helper_defs,
+            "f_static<u256, Plain>()",
+        ),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "captured_generic_static_alias_bound_bad",
+        &captured_rel_src(
+            "impl Rel<u256> for Plain where Plain: Unsatisfied {}",
+            static_helper_defs,
+            "f_static<u256, Plain>()",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "captured_generic_default_alias_bound_ok",
+        &captured_rel_src(
+            "impl Rel<u256> for Plain {}",
+            default_helper_defs,
+            "f_default<u256, Plain>()",
+        ),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "captured_generic_default_alias_bound_pending",
+        &captured_rel_src(
+            "impl Rel<u256> for Plain with (RelDerive)",
+            default_helper_defs,
+            "f_default<u256, Plain>()",
+        ),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "captured_generic_default_alias_bound_bad",
+        &captured_rel_src(
+            "impl Rel<u256> for Plain where Plain: Unsatisfied {}",
+            default_helper_defs,
+            "f_default<u256, Plain>()",
+        ),
+    );
+    assert_eq!(codes, vec!["6-0003", "8-0090"], "{formatted}");
+
+    // 6. Enclosing generic parameter specialized inside a static erased alias application.
+    let specialized_static_src = |impl_block: &str| {
+        format!(
+            r#"
+use core::derive::Derive
+use core::meta::{{Code, Generate, Item, Where, empty}}
+use core::reflect::Reflect
+
+trait Unsatisfied {{}}
+trait Marker {{}}
+struct Plain {{}}
+{impl_block}
+
+type EraseBound<T: Marker> = u256
+type OuterStatic<const N: usize, T> = u256
+fn helper<T: Marker>() -> Type {{
+    let n: usize = 1
+    OuterStatic<n, EraseBound<T>>
+}}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let _ = helper<Plain>()
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+        )
+    };
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "specialized_static_alias_bound_ok",
+        &specialized_static_src("impl Marker for Plain {}"),
+    );
+    assert!(codes.is_empty(), "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "specialized_static_alias_bound_pending",
+        &specialized_static_src(pending_derive),
+    );
+    assert_eq!(codes, vec!["19-0000"], "{formatted}");
+}

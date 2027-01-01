@@ -61,8 +61,7 @@ use crate::analysis::{
             explicit_trait_ref_arg_count, is_goal_satisfiable,
         },
         ty_def::{
-            ArgumentFailureOrigin, AssocTy, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags,
-            TyId,
+            ArgumentFailureOrigin, AssocTy, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyId,
         },
         ty_error::{emit_invalid_ty_error, first_invalid_ty_cause},
         ty_lower::{
@@ -929,8 +928,13 @@ pub(crate) fn early_type_definition<'db>(
         });
         let query = make_query(db, segment, query_scope);
         let bucket = if check_imports {
-            crate::core::meta_pending::lookup(db, query, NameDomain::TYPE)
-                .map_err(PathResErrorKind::PendingDependency)?
+            crate::core::meta_pending::lookup_visible(
+                db,
+                query,
+                NameDomain::TYPE,
+                parent_scope.is_some().then_some(scope),
+            )
+            .map_err(PathResErrorKind::PendingDependency)?
         } else {
             resolve_query(db, query)
         };
@@ -1031,12 +1035,12 @@ impl<'db> PathRes<'db> {
         &self,
         db: &'db dyn HirAnalysisDb,
         path: PathId<'db>,
-        flags: TyFlags,
+        keep: impl Fn(TyId<'db>) -> bool,
         is_receiver: impl FnOnce() -> bool,
         found: &mut Vec<TyId<'db>>,
     ) {
         let mut add = |ty: TyId<'db>| {
-            if ty.flags(db).intersects(flags) {
+            if keep(ty) {
                 found.push(ty);
             }
         };
@@ -1048,7 +1052,7 @@ impl<'db> PathRes<'db> {
                 .for_each(&mut add);
         }
         if let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = self
-            && ty.flags(db).intersects(flags)
+            && keep(*ty)
             && is_receiver()
         {
             if let TyData::QualifiedTy(inst) = ty.data(db) {
@@ -2465,10 +2469,13 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
     } else {
         NameDomain::TYPE
     };
-    let bucket = crate::core::meta_pending::lookup(db, make_query(db, path, query_scope), domain)
-        .map_err(|module| {
-        PathResError::new(PathResErrorKind::PendingDependency(module), path)
-    })?;
+    let bucket = crate::core::meta_pending::lookup_visible(
+        db,
+        make_query(db, path, query_scope),
+        domain,
+        parent_res.is_some().then_some(scope),
+    )
+    .map_err(|module| PathResError::new(PathResErrorKind::PendingDependency(module), path))?;
     let value = (is_tail && resolve_tail_as_value).then(|| match bucket.pick(NameDomain::VALUE) {
         Ok(r) if is_blocked(r) => Err(NameResolutionError::NotFound),
         other => other.clone(),

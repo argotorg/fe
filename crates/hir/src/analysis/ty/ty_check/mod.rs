@@ -1,11 +1,12 @@
 mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
-pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
-    canonical_size_equality_const, check_declared_type_requirements, constructed_type_is_valid,
+    ConstructedAliasInstantiation, ConstructedTypeValidity, canonical_size_equality_const,
+    check_declared_type_requirements, check_formed_alias_apps_validity, constructed_type_validity,
     instantiate_constructed_alias, written_type_bounds,
 };
+pub use const_requirements::{EvaluationStop, RequirementFailure};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
@@ -841,6 +842,9 @@ fn const_predicate_outcome_diag<'db>(
         ConditionOutcome::NotBool => unknown(),
         ConditionOutcome::Blocked(info) => blocked_condition_diag(db, predicate, &info),
         ConditionOutcome::Failed(cause) => {
+            if matches!(cause, InvalidCause::PendingDependency(..)) {
+                return None;
+            }
             failed_condition_diag(db, predicate, cause).unwrap_or_else(unknown)
         }
     })
@@ -1791,6 +1795,9 @@ fn const_body_ctfe_diags_with_context<'db>(
             return diags;
         }
     };
+    if matches!(cause, InvalidCause::PendingDependency(..)) {
+        return diags;
+    }
     // An explicit report already identifies both the selected declaration
     // and the call. Neither generic wrapper should move its primary label.
     let (context, revealed_at) = match cause {
@@ -5263,7 +5270,7 @@ impl<'db> TyChecker<'db> {
         let res = res?;
         requirements
             .formed_types
-            .extend(lowering_cx.take_formed_types());
+            .extend(lowering_cx.clone_formed_types());
         self.env
             .register_path_requirements(site_node, site, requirements);
         if !resolve_tail_as_value {
@@ -5931,6 +5938,8 @@ pub enum TypeConstructLowering<'db> {
     Apply {
         base: TypeConstructor<'db>,
         args: Vec<TypeConstructArg<'db>>,
+        formed_types: Vec<TyId<'db>>,
+        formed_alias_apps: Vec<crate::analysis::ty::ty_lower::FormedAliasApp<'db>>,
     },
     Tuple,
     Array {
@@ -6054,7 +6063,12 @@ impl<'db> TyVisitable<'db> for TypeConstructLowering<'db> {
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
         match self {
-            Self::Apply { base, args } => {
+            Self::Apply {
+                base,
+                args,
+                formed_types,
+                formed_alias_apps,
+            } => {
                 if let TypeConstructor::Base(ty) = base {
                     ty.visit_with(visitor);
                 }
@@ -6062,6 +6076,12 @@ impl<'db> TyVisitable<'db> for TypeConstructLowering<'db> {
                     if let TypeConstructArg::Static(ty) = arg {
                         ty.visit_with(visitor);
                     }
+                }
+                for ty in formed_types {
+                    ty.visit_with(visitor);
+                }
+                for app in formed_alias_apps {
+                    app.visit_with(visitor);
                 }
             }
             Self::Tuple => {}
@@ -6080,7 +6100,12 @@ impl<'db> TyFoldable<'db> for TypeConstructLowering<'db> {
         F: crate::analysis::ty::fold::TyFolder<'db>,
     {
         match self {
-            Self::Apply { base, args } => Self::Apply {
+            Self::Apply {
+                base,
+                args,
+                formed_types,
+                formed_alias_apps,
+            } => Self::Apply {
                 base: match base {
                     TypeConstructor::Base(ty) => TypeConstructor::Base(ty.fold_with(db, folder)),
                     alias => alias,
@@ -6093,6 +6118,14 @@ impl<'db> TyFoldable<'db> for TypeConstructLowering<'db> {
                         }
                         TypeConstructArg::Local(binding) => TypeConstructArg::Local(binding),
                     })
+                    .collect(),
+                formed_types: formed_types
+                    .into_iter()
+                    .map(|ty| ty.fold_with(db, folder))
+                    .collect(),
+                formed_alias_apps: formed_alias_apps
+                    .into_iter()
+                    .map(|app| app.fold_with(db, folder))
                     .collect(),
             },
             Self::Tuple => Self::Tuple,
@@ -9297,7 +9330,7 @@ impl<'db> TyCheckerFinalizer<'db> {
                         WellFormedness::UnformableGoal(err) => {
                             self.written_unformable.insert((written.stmt, err));
                         }
-                        WellFormedness::WellFormed => {}
+                        WellFormedness::WellFormed | WellFormedness::Pending(_) => {}
                     }
                 }
                 self.diags.push(diag.into());
@@ -9396,7 +9429,7 @@ impl<'db> TyCheckerFinalizer<'db> {
                     WellFormedness::UnformableGoal(err) => {
                         self.written_unformable.insert((projection.stmt, err))
                     }
-                    WellFormedness::WellFormed => false,
+                    WellFormedness::WellFormed | WellFormedness::Pending(_) => false,
                 }
             {
                 self.diags.extend(

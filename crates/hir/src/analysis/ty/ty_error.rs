@@ -295,7 +295,17 @@ fn trait_path_visibility_diag<'db>(
         },
         &LoweringContext::new(),
     );
-    invisible_segment_diag(db, invisible.filter(|_| resolved.is_ok()), &path_span)
+    invisible_segment_diag(
+        db,
+        invisible.filter(|_| {
+            resolved.is_ok()
+                || matches!(
+                    resolved,
+                    Err(ref err) if matches!(err.kind, PathResErrorKind::PendingDependency(_))
+                )
+        }),
+        &path_span,
+    )
 }
 
 /// Diagnostics for the types `path`'s last segment writes as generic
@@ -1328,6 +1338,10 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 let independent = err.is_independent_of_args(self.db);
                 let last_arg_error = (effect_key || !independent)
                     && self.visit_path_args(path, path_span.clone(), scope, false);
+                if matches!(err.kind, PathResErrorKind::PendingDependency(_)) {
+                    self.push_opt_diag(invisible_segment_diag(self.db, invisible, &path_span));
+                    return false;
+                }
                 if unresolved_key {
                     match err.kind {
                         PathResErrorKind::NotFound { .. } => {
@@ -1568,6 +1582,11 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                             ));
                         }
                         Err(err) => {
+                            if matches!(err.kind, PathResErrorKind::PendingDependency(_)) {
+                                self.push_opt_diag(invisible_segment_diag(
+                                    self.db, invisible, &path_span,
+                                ));
+                            }
                             if let Some(diag) = err.into_diag(
                                 self.db,
                                 path,
@@ -1681,6 +1700,14 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                         self.lowering_cx,
                     ));
                 }
+                if matches!(err.kind, PathResErrorKind::PendingDependency(_)) {
+                    self.push_opt_diag(invisible_segment_diag(
+                        self.db,
+                        invisible,
+                        &span.clone().path(),
+                    ));
+                    return;
+                }
                 if self.diags.len() > before {
                     return;
                 }
@@ -1717,6 +1744,7 @@ pub(crate) fn first_invalid_ty_cause<'db>(
         db: &'db dyn HirAnalysisDb,
         first: Option<InvalidCause<'db>>,
         reportable: Option<InvalidCause<'db>>,
+        pending: Option<InvalidCause<'db>>,
     }
     impl<'db> TyVisitor<'db> for InvalidCauseVisitor<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -1728,6 +1756,10 @@ pub(crate) fn first_invalid_ty_cause<'db>(
             }
         }
         fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            if matches!(cause, InvalidCause::PendingDependency(..)) {
+                self.pending.get_or_insert_with(|| cause.clone());
+                return;
+            }
             self.first.get_or_insert_with(|| cause.clone());
             if !matches!(
                 cause,
@@ -1751,9 +1783,10 @@ pub(crate) fn first_invalid_ty_cause<'db>(
         db,
         first: None,
         reportable: None,
+        pending: None,
     };
     visitor.visit_ty(ty);
-    visitor.reportable.or(visitor.first)
+    visitor.reportable.or(visitor.first).or(visitor.pending)
 }
 
 /// The first failure among deferred const terms whose captures are fully
@@ -1766,14 +1799,15 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     struct GroundConstDemand<'db> {
         seen: FxHashSet<TyId<'db>>,
         db: &'db dyn HirAnalysisDb,
-        cause: Option<InvalidCause<'db>>,
+        definite: Option<InvalidCause<'db>>,
+        pending: Option<InvalidCause<'db>>,
     }
     impl<'db> TyVisitor<'db> for GroundConstDemand<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
         }
         fn visit_ty(&mut self, ty: TyId<'db>) {
-            if self.cause.is_some() || !self.seen.insert(ty) {
+            if self.definite.is_some() || !self.seen.insert(ty) {
                 return;
             }
             let (head, args) = ty.decompose_ty_app(self.db);
@@ -1800,8 +1834,15 @@ pub(crate) fn demanded_ground_const_cause<'db>(
                 )
                 && ty_is_fully_ground(self.db, ty)
             {
-                self.cause =
-                    first_invalid_ty_cause(self.db, const_ty.evaluate(self.db, None).ty(self.db));
+                if let Some(cause) =
+                    first_invalid_ty_cause(self.db, const_ty.evaluate(self.db, None).ty(self.db))
+                {
+                    if matches!(cause, InvalidCause::PendingDependency(..)) {
+                        self.pending.get_or_insert(cause);
+                    } else {
+                        self.definite = Some(cause);
+                    }
+                }
                 return;
             }
             walk_ty(self, ty);
@@ -1811,10 +1852,11 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     let mut visitor = GroundConstDemand {
         seen: FxHashSet::default(),
         db,
-        cause: None,
+        definite: None,
+        pending: None,
     };
     visitor.visit_ty(ty);
-    visitor.cause
+    visitor.definite.or(visitor.pending)
 }
 
 /// The diagnostic that `error`, which completing the arguments of `trait_`

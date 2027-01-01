@@ -470,13 +470,27 @@ fn observe_closed_request<'db>(db: &'db dyn HirAnalysisDb, _ingot: Ingot<'db>, s
     }
 }
 
+/// A closed-interface diagnostic associated with the generation request that produced it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct ClosedInterfaceIssue {
+    pub request: Option<RequestKey>,
+    pub diag: FrozenGenerationDiag,
+}
+
+fn resolve_slot_key(db: &dyn HirAnalysisDb, slot: RequestSlot) -> Option<RequestKey> {
+    match slot.kind {
+        RequestKind::Module => resolve_module_slot(db, slot, Stage::InterfaceInput).map(|(k, _)| k),
+        RequestKind::Derive => resolve_derive_slot(db, slot, Stage::InterfaceInput).map(|(k, _)| k),
+    }
+}
+
 // Only recheck requests with a matching generated constant.
 fn changed_method_fallback<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     slot: RequestSlot,
     constants: &FxHashSet<String>,
-) -> Option<FrozenGenerationDiag> {
+) -> Option<ClosedInterfaceIssue> {
     let observed = match slot.kind {
         RequestKind::Module => eval_module_request::accumulated::<MethodFallback>(db, ingot, slot),
         RequestKind::Derive => {
@@ -507,17 +521,17 @@ fn changed_method_fallback<'db>(
     if sites.is_empty() {
         return None;
     }
-    let key = match slot.kind {
-        RequestKind::Module => resolve_module_slot(db, slot, Stage::InterfaceInput)?.0,
-        RequestKind::Derive => resolve_derive_slot(db, slot, Stage::InterfaceInput)?.0,
-    };
-    Some(FrozenGenerationDiag {
-        is_pending_dependency: true,
-        ..plain_diag(
-            &key,
-            "generation depends on a method lookup changed by a generated associated constant"
-                .into(),
-        )
+    let key = resolve_slot_key(db, slot)?;
+    Some(ClosedInterfaceIssue {
+        request: Some(key.clone()),
+        diag: FrozenGenerationDiag {
+            is_pending_dependency: true,
+            ..plain_diag(
+                &key,
+                "generation depends on a method lookup changed by a generated associated constant"
+                    .into(),
+            )
+        },
     })
 }
 
@@ -526,7 +540,7 @@ fn changed_method_fallback<'db>(
 pub fn ingot_closed_interface_check<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
-) -> Vec<FrozenGenerationDiag> {
+) -> Vec<ClosedInterfaceIssue> {
     if !ingot_interface_ok(db, ingot) {
         return Vec::new();
     }
@@ -538,13 +552,16 @@ pub fn ingot_closed_interface_check<'db>(
             continue;
         };
         let sg = top_mod.scope_graph(db);
-        for (range, err) in &sg.generation_errors {
-            diags.push(FrozenGenerationDiag {
-                message: err.clone(),
-                file: file_url.clone(),
-                range: *range,
-                is_pending_dependency: false,
-                secondary_labels: Vec::new(),
+        for (request, range, err) in &sg.generation_errors {
+            diags.push(ClosedInterfaceIssue {
+                request: request.clone(),
+                diag: FrozenGenerationDiag {
+                    message: err.clone(),
+                    file: file_url.clone(),
+                    range: *range,
+                    is_pending_dependency: false,
+                    secondary_labels: Vec::new(),
+                },
             });
         }
         for item in sg.items_dfs() {
@@ -558,7 +575,10 @@ pub fn ingot_closed_interface_check<'db>(
                 && let Some(key) = mod_.generate_request_key(db)
             {
                 if let Some(err) = validate_generated_module_locality(db, mod_, item) {
-                    diags.push(plain_diag(key, err));
+                    diags.push(ClosedInterfaceIssue {
+                        request: Some(key.clone()),
+                        diag: plain_diag(key, err),
+                    });
                 } else if let ItemKind::ImplTrait(imp) = item
                     && let Some(inst) = imp.trait_inst(db)
                 {
@@ -626,26 +646,60 @@ pub fn ingot_generation_diagnostics<'db>(
     if !has_generation_requests(db, view) {
         return Vec::new();
     }
-    let mut iface_diags = Vec::new();
-    for &top_mod in view.all_modules_at(db) {
-        let file = top_mod.file(db);
-        for &slot in file_generation_requests(db, file) {
-            if let Some(issue) = interface_issue(db, ingot, slot) {
-                iface_diags.push(issue.clone());
+    let has_iface_issue = view.all_modules_at(db).iter().any(|&top_mod| {
+        file_generation_requests(db, top_mod.file(db))
+            .iter()
+            .any(|&slot| interface_issue(db, ingot, slot).is_some())
+    });
+    if has_iface_issue {
+        let mut diags = Vec::new();
+        for &top_mod in view.all_modules_at(db) {
+            let file = top_mod.file(db);
+            for &slot in file_generation_requests(db, file) {
+                if let Some(issue) = interface_issue(db, ingot, slot) {
+                    diags.push(issue.clone());
+                } else if slot.kind == RequestKind::Derive
+                    && let Err(issue) = eval_derive_body(db, ingot, slot)
+                {
+                    diags.push(issue.clone());
+                }
             }
         }
-    }
-    if !iface_diags.is_empty() {
-        return iface_diags;
+        return diags;
     }
 
-    let closed_diags = ingot_closed_interface_check(db, ingot);
-    if !closed_diags.is_empty() {
-        return closed_diags
-            .iter()
-            .cloned()
-            .map(GenerationDiag::from)
-            .collect();
+    let closed_issues = ingot_closed_interface_check(db, ingot);
+    if !closed_issues.is_empty() {
+        let mut emitted = vec![false; closed_issues.len()];
+        let mut diags = Vec::new();
+        for &top_mod in view.all_modules_at(db) {
+            let file = top_mod.file(db);
+            for &slot in file_generation_requests(db, file) {
+                let slot_key = resolve_slot_key(db, slot);
+                let mut matched_closed = false;
+                if let Some(key) = slot_key.as_ref() {
+                    for (idx, issue) in closed_issues.iter().enumerate() {
+                        if !emitted[idx] && issue.request.as_ref() == Some(key) {
+                            diags.push(GenerationDiag::from(issue.diag.clone()));
+                            emitted[idx] = true;
+                            matched_closed = true;
+                        }
+                    }
+                }
+                if !matched_closed
+                    && slot.kind == RequestKind::Derive
+                    && let Err(issue) = eval_derive_body(db, ingot, slot)
+                {
+                    diags.push(issue.clone());
+                }
+            }
+        }
+        for (idx, issue) in closed_issues.iter().enumerate() {
+            if !emitted[idx] {
+                diags.push(GenerationDiag::from(issue.diag.clone()));
+            }
+        }
+        return diags;
     }
 
     let mut body_diags = Vec::new();
