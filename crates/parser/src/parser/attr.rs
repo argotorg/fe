@@ -254,6 +254,9 @@ impl super::Parse for AttrArgValueScope {
                 parser.bump();
                 Ok(())
             }
+            Some(SyntaxKind::Dollar) if parser.at_quote_hole() => {
+                parser.parse(super::expr_atom::QuoteHoleExprScope::default())
+            }
             _ => parser.error_and_recover("attribute value must be an ident or literal value"),
         }
     }

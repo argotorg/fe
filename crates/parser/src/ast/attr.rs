@@ -306,4 +306,46 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn quote_hole_in_attr_arg_value() {
+        let (_, ok_errors) = crate::parse_source_file(
+            "fn make() {\n    quote {\n        #[cfg(target = ${t})]\n        pub fn f() {}\n    }\n}\n",
+            RecoveryMode::Recover,
+        );
+        assert!(ok_errors.is_empty(), "{ok_errors:?}");
+
+        let (_, outside_errors) = crate::parse_source_file(
+            "#[cfg(target = ${t})]\npub fn f() {}\n",
+            RecoveryMode::Recover,
+        );
+        assert!(
+            outside_errors.iter().any(|e| e
+                .msg()
+                .contains("attribute value must be an ident or literal")),
+            "{outside_errors:?}"
+        );
+
+        let (_, spread_errors) = crate::parse_source_file(
+            "fn make() {\n    quote {\n        #[cfg(target = ${..t})]\n        pub fn f() {}\n    }\n}\n",
+            RecoveryMode::Recover,
+        );
+        assert!(
+            spread_errors
+                .iter()
+                .any(|e| e.msg().contains("only allowed as an element of a list")),
+            "{spread_errors:?}"
+        );
+
+        let (_, no_brace_errors) = crate::parse_source_file(
+            "fn make() {\n    quote {\n        #[cfg(target = $t)]\n        pub fn f() {}\n    }\n}\n",
+            RecoveryMode::Recover,
+        );
+        assert!(
+            no_brace_errors
+                .iter()
+                .any(|e| e.msg().contains("must be followed by `{`")),
+            "{no_brace_errors:?}"
+        );
+    }
 }
