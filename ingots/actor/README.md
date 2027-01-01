@@ -31,6 +31,24 @@ The [tests](tests/document/src/tests.fe) use an editor through both entry
 points. Closing it rejects edits and prevents writes. Its text remains
 readable, and the other editor can still save.
 
+## Borrow data when the request runs
+
+The [word readers](tests/words/src/lib.fe) share a slice. The request owns
+an index. The handler borrows the words through its effect row, so the
+slice need only live for the call.
+
+```fe
+with (data.as_slice()) {
+    assert!(direct(mut first, pending).unwrap() == 11)
+    assert!(direct(mut second, At { index: 0 }).unwrap() == 7)
+}
+```
+
+Each call borrows its own reader mutably. Neither reader can write to
+the shared slice. When the calls finish, the caller can update the vector.
+A scheduler can keep the index while it waits, then lend the data when
+it calls the handler.
+
 ## When the caller returns before the reply
 
 The [mailbox](tests/mailbox/README.md) uses the same editor. Acceptance
