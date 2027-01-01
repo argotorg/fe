@@ -1,11 +1,12 @@
 use core::codec::CodecError
+use core::codec::offsets::OffsetError
 use core::marker::Copy
 use core::ops::Eq
 
-/// Pure, target-neutral Solidity ABI codec errors.
+/// Solidity value errors and the underlying byte or offset error.
 pub enum SolError {
-    /// Framing, cursor, sink, or canonical offset-table error from `core::codec`.
     Codec(CodecError),
+    Offsets(OffsetError),
     /// Boolean word was neither `0` nor `1`.
     InvalidBool { pub word: u256 },
     /// Scalar word had non-canonical padding or sign-extension bits.
@@ -36,6 +37,7 @@ impl Eq for SolError {
     const fn eq(self, _ other: Self) -> bool {
         match (self, other) {
             (SolError::Codec(a), SolError::Codec(b)) => a == b,
+            (SolError::Offsets(a), SolError::Offsets(b)) => a == b,
             (SolError::InvalidBool { word: a }, SolError::InvalidBool { word: b }) => a == b,
             (SolError::NonCanonical { word: a }, SolError::NonCanonical { word: b }) => a == b,
             (SolError::InvalidOffset { offset: a }, SolError::InvalidOffset { offset: b }) => a

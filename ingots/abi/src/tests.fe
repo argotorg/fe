@@ -1,4 +1,5 @@
 use core::{AsBytes, keccak}
+use core::codec::offsets::{OffsetError, Offsets}
 use core::codec::{
     ArraySink,
     BoundedSink,
@@ -7,7 +8,6 @@ use core::codec::{
     ByteSink,
     CodecError,
     CountingSink,
-    HeadScan,
     align_up,
     u256_to_be_bytes,
     write_be_u256,
@@ -176,8 +176,8 @@ fn test_core_codec_additions_align_zeros_skip_headscan() {
         Result::Err(_) => core::panic(),
     }
 
-    // HeadScan: valid monotonic offsets starting at head_size=64, scope=160
-    let hs0 = HeadScan::new(64, 160)
+    // Offsets: valid monotonic offsets starting at head_size=64, scope=160
+    let hs0 = Offsets::new(64, 160)
     let hs1 = match hs0.step(64) {
         Result::Ok(h) => h,
         Result::Err(_) => core::panic(),
@@ -189,18 +189,18 @@ fn test_core_codec_additions_align_zeros_skip_headscan() {
     assert!(hs2.count() == 2 && hs2.last_offset() == 96)
     assert_ok_eq(hs2.finish(), 96)
 
-    // HeadScan faults: FirstOffset, OffsetUnordered, OffsetPastScope
+    // Offsets faults: FirstOffset, OffsetUnordered, OffsetPastScope
     assert_err_eq(
         hs0.step(96),
-        CodecError::FirstOffset { expected: 64, actual: 96 },
+        OffsetError::FirstOffset { expected: 64, actual: 96 },
     )
     assert_err_eq(
         hs2.step(64),
-        CodecError::OffsetUnordered { prev: 96, next: 64 },
+        OffsetError::OffsetUnordered { prev: 96, next: 64 },
     )
     assert_err_eq(
         hs2.step(200),
-        CodecError::OffsetPastScope { offset: 200, scope: 160 },
+        OffsetError::OffsetPastScope { offset: 200, scope: 160 },
     )
 }
 
@@ -451,7 +451,7 @@ fn test_field_bounds_and_error_order() {
     wire[127] = 17
     assert_err_eq(
         DynamicEnvelope::decode_canonical(ByteCursor::new(wire)),
-        SolError::from_codec(CodecError::OffsetUnordered { prev: 96, next: 95 }),
+        SolError::Offsets(OffsetError::OffsetUnordered { prev: 96, next: 95 }),
     )
     assert_err_eq(
         DynamicEnvelope::decode_permissive(ByteCursor::new(wire)),
@@ -665,7 +665,7 @@ fn test_derived_empty_generic_and_dynamic_policy_split() {
     // decode_canonical REJECTS with FirstOffset { expected: 96, actual: 101 }
     assert_err_eq(
         decode_sol_canonical<DynamicEnvelope, [u8; 192]>(perm_buf),
-        SolError::from_codec(CodecError::FirstOffset { expected: 96, actual: 101 }),
+        SolError::Offsets(OffsetError::FirstOffset { expected: 96, actual: 101 }),
     )
 
     // Dirty padding on canonical SolDynBytes rejected

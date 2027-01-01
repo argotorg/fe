@@ -1,4 +1,5 @@
-use core::codec::{ByteSink, HeadScan, write_be_u256}
+use core::codec::offsets::Offsets
+use core::codec::{ByteSink, write_be_u256}
 use core::derive::{Derive, complete_field_count, field_requirements}
 use core::marker::{Copy, Droppable}
 use core::meta::{
@@ -68,7 +69,9 @@ pub fn sol_encode_head_init<K: ByteSink>(_ sink: own K, _ head_size: usize) -> R
 pub fn sol_encode_head_field<T: SolEncode, K: ByteSink>(
     _ acc: own Result<SolError, (K, usize)>,
     _ val: T,
-) -> Result<SolError, (K, usize)> {
+) -> Result<SolError, (K, usize)>
+uses K::E
+{
     let (s, cur_offset) = match acc {
         Result::Ok(v) => v,
         Result::Err(e) => {
@@ -107,7 +110,9 @@ pub fn sol_encode_finish_head<K: ByteSink>(_ acc: own Result<SolError, (K, usize
 pub fn sol_encode_tail_field<T: SolEncode, K: ByteSink>(
     _ acc: own Result<SolError, K>,
     _ val: T,
-) -> Result<SolError, K> {
+) -> Result<SolError, K>
+uses K::E
+{
     let s = match acc {
         Result::Ok(v) => v,
         Result::Err(e) => {
@@ -141,7 +146,7 @@ pub fn sol_decode_perm_field<T: SolDecode, S: SolInput>(
 }
 
 /// The head scan carries positions only. The input stays with the caller.
-pub struct SolCanonHeadState { at: usize, scan: HeadScan }
+pub struct SolCanonHeadState { at: usize, scan: Offsets }
 
 pub fn sol_decode_canon_init<S: SolInput>(
     _ span: SolSpan<S>,
@@ -151,7 +156,7 @@ pub fn sol_decode_canon_init<S: SolInput>(
     match span.require(head_size, fixed) {
         Result::Err(e) => Result::Err(e),
         Result::Ok(()) => Result::Ok(
-            SolCanonHeadState { at: 0, scan: HeadScan::new(head_size, span.len()) },
+            SolCanonHeadState { at: 0, scan: Offsets::new(head_size, span.len()) },
         ),
     }
 }
@@ -178,7 +183,7 @@ pub fn sol_decode_canon_step<T: SolLayout, S: SolInput>(
     }
     match scan.step(off) {
         Result::Ok(next) => Result::Ok(SolCanonHeadState { at: at + WORD_BYTES, scan: next }),
-        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        Result::Err(e) => Result::Err(SolError::Offsets(e)),
     }
 }
 
@@ -194,7 +199,7 @@ pub fn sol_decode_canon_finish(_ acc: own Result<SolError, SolCanonHeadState>) -
     }
     match state.scan.finish() {
         Result::Ok(_) => Result::Ok(()),
-        Result::Err(e) => Result::Err(SolError::from_codec(e)),
+        Result::Err(e) => Result::Err(SolError::Offsets(e)),
     }
 }
 
@@ -533,7 +538,9 @@ impl Derive<trait SolEncode> for SolProduct {
                             fn encode_to<K: ?Droppable + ByteSink>(self, _ sink: own K) -> Result<
                                 SolError,
                                 K,
-                            > {
+                            >
+                            uses K::E
+                            {
                                 let ${pat} = self
                                 let ${sp} = sink
                                 ${steps}
