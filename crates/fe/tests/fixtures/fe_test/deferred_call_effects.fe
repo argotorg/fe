@@ -103,7 +103,7 @@ fn with_in_closure() -> u256 {
 }
 
 // A row the call forwards is a component of the closure's row.
-fn row_in_closure<F: Fn(R) -> u256>(_ f: own F) -> u256 uses F::E {
+fn row_in_closure<F: Droppable + Fn(R) -> u256>(_ f: own F) -> u256 uses F::E {
     let g = || {
         let x = 5
         let r = W { v: x }.apply(f)
@@ -115,7 +115,7 @@ fn row_in_closure<F: Fn(R) -> u256>(_ f: own F) -> u256 uses F::E {
 
 // Resolved after `g` is checked, `apply` forwards `g`'s `F::E` component,
 // not `late_row_in_closure`'s own row.
-fn late_row_in_closure<F: Fn(R) -> u256>(_ f: own F, _ f2: own F) -> u256 uses (F::E, log: Log) {
+fn late_row_in_closure<F: Droppable + Fn(R) -> u256>(_ f: own F, _ f2: own F) -> u256 uses (F::E, log: Log) {
     let x = 5
     let g = || {
         let d = log.n * 100 + direct(f2)

@@ -1,0 +1,38 @@
+use actor::{Handles, Request, direct}
+use core::ptr::{MemSlice, MemVec}
+
+// Only the index travels with the request. The caller lends the words
+// while the handler runs, and can change the vector after the call.
+struct At { index: usize }
+impl Request for At {
+    type Reply = Option<u32>
+}
+
+struct Reader {}
+impl Handles<At> for Reader {
+    uses E = (words: MemSlice<u32>)
+
+    fn handle(mut self, _ request: own At) -> Option<u32> uses E {
+        words.get(request.index)
+    }
+}
+
+#[test]
+fn readers_borrow_the_data_for_one_call() {
+    var first = Reader {}
+    var second = Reader {}
+    let pending = At { index: 1 }
+
+    var data = MemVec<u32>::with_capacity(2)
+    data.push(7)
+    data.push(11)
+    with (data.as_slice()) {
+        assert!(direct(mut first, pending).unwrap() == 11)
+        assert!(direct(mut second, At { index: 0 }).unwrap() == 7)
+        assert!(direct(mut second, At { index: 2 }).is_none())
+    }
+    data.set(1, 23)
+    with (data.as_slice()) {
+        assert!(direct(mut first, At { index: 1 }).unwrap() == 23)
+    }
+}

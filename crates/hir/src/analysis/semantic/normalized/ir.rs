@@ -111,6 +111,7 @@ impl<'db> NormalizedBody<'db> {
             NStatementKind::Store { .. }
             | NStatementKind::End { .. }
             | NStatementKind::Drop { .. }
+            | NStatementKind::OpenCarry { .. }
             | NStatementKind::CheckIndex { .. } => None,
         }
     }
@@ -330,7 +331,8 @@ impl<'db> NormalizedBody<'db> {
                     } => *value == target,
                     NStatementKind::Drop {
                         target: NDropTarget::Place(place),
-                    } => place_uses_target(place),
+                    }
+                    | NStatementKind::OpenCarry { place } => place_uses_target(place),
                     NStatementKind::CheckIndex { index, .. } => *index == NIndex::Value(target),
                 };
                 if used {
@@ -396,6 +398,8 @@ pub enum NRootKind<'db> {
     LocalSlot {
         binding: Option<LocalBinding<'db>>,
     },
+    /// The same entry index as `NValueDefinition::EntryParam` for an input
+    /// that needs an addressable slot.
     ParamPlace {
         param: u32,
     },
@@ -778,6 +782,10 @@ pub enum NStatementKind<'db> {
     CheckIndex {
         index: NIndex,
         array: TyId<'db>,
+    },
+    /// Checks an owned pattern's opening and consumes its nominal responsibility.
+    OpenCarry {
+        place: NPlace<'db>,
     },
     /// Destroys what `target` still owns (`SStmtKind::Drop`).
     Drop {

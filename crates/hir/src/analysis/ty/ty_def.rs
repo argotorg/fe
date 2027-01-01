@@ -2028,6 +2028,8 @@ pub struct ClosureTy<'db> {
     pub parent_args: Vec<TyId<'db>>,
     /// Environment field types, one per captured binding, in capture order.
     pub captures: Vec<TyId<'db>>,
+    #[returns(copy)]
+    pub(crate) call_kind: ClosureCallKind<'db>,
     /// The parameters' shapes: each an owned value, a view or `mut`
     /// access, or a product of parts.
     pub params: Vec<Shape<'db>>,
@@ -2036,6 +2038,15 @@ pub struct ClosureTy<'db> {
     /// The effects the body uses that its own `with` blocks do not provide:
     /// its row `E`, which the caller of each call provides.
     pub effects: Vec<RowComponent<'db>>,
+}
+
+/// The environment may require consumption at the closure's definition, even
+/// if a later substitution would make all its captures disposable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum ClosureCallKind<'db> {
+    Reusable,
+    Once,
+    Inferred(PredicateListId<'db>),
 }
 
 impl<'db> ClosureTy<'db> {
@@ -2151,6 +2162,8 @@ pub enum InvalidCause<'db> {
         max: usize,
         given: usize,
     },
+
+    CarryConstruction(TyId<'db>, AdtRef<'db>),
 
     InvalidConstParamTy,
 
@@ -2515,6 +2528,9 @@ impl InvalidCause<'_> {
                     .unwrap_or_else(|| res.kind_name().into())
             ),
             InvalidCause::ViewPart { view } => format!("ViewPart({})", view.pretty_print(db)),
+            InvalidCause::CarryConstruction(ty, _) => {
+                format!("CarryConstruction({})", ty.pretty_print(db))
+            }
             InvalidCause::NotFullyApplied
             | InvalidCause::ModeNotType
             | InvalidCause::ModeArgNotShape

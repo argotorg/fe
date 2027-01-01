@@ -1,0 +1,6 @@
+[ingot]
+name = "words"
+version = "0.1.0"
+
+[dependencies]
+actor = { path = "../.." }

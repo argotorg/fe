@@ -104,6 +104,7 @@ pub(super) fn lower_error_struct<'db>(
         generic_params,
         where_clause,
         fields_hir,
+        ast.carry_token().is_some(),
     );
 
     // Generate trait impls only when the struct is well-formed

@@ -39,7 +39,7 @@ pub fn verify_semantic_body<'db>(body: &SemanticBody<'db>) -> Result<(), Semanti
                         return Err(SemanticVerifyError::MissingSemanticLocal(src.value));
                     }
                 }
-                SStmtKind::Drop { place } => {
+                SStmtKind::Drop { place } | SStmtKind::OpenCarry { place } => {
                     if body.local(place.local).is_none() {
                         return Err(SemanticVerifyError::MissingSemanticLocal(place.local));
                     }

@@ -13,7 +13,7 @@ use super::default::Default
 use super::hash::{Hash, fold_hash}
 use super::intrinsic::size_of
 use super::iter::{Collection, Driver}
-use super::marker::Copy
+use super::marker::{Copy, Droppable}
 use super::mem::{needs_drop, replace}
 use super::num::IntDowncast
 use super::ops::{Drop, Eq, Index}
@@ -49,7 +49,7 @@ const MAX_ENTRIES: usize = MAX_ALLOCATION / 8
 /// slots: past that, the map moves its entries to fresh slots, doubling them
 /// unless the entries would fill at most half, which drops every tombstone.
 /// Keys hash with `FoldHasher`, which does not resist keys chosen to collide.
-pub struct HashMap<K, V> {
+pub struct HashMap<K: Droppable, V: Droppable> {
     // A slot's key and value are initialized exactly when its control byte
     // is full.
     unsafe ctrl: MemArray<u8>,
@@ -65,7 +65,7 @@ struct Search {
     slot: usize,
 }
 
-impl<K, V> HashMap<K, V> {
+impl<K: Droppable, V: Droppable> HashMap<K, V> {
     /// An empty map, which allocates nothing until its first insertion.
     pub fn new() -> Self {
         // No slots, so nothing is initialized.
@@ -248,7 +248,7 @@ impl<K, V> HashMap<K, V> {
     }
 }
 
-impl<K: Hash + Eq, V> HashMap<K, V> {
+impl<K: Hash + Eq + Droppable, V: Droppable> HashMap<K, V> {
     /// Inserts `key` with `value` and returns `None`, or, when the map has
     /// the key, replaces its value, keeping the key it has, and returns the
     /// old value. Reverts with `Panic(0x41)` when the map cannot grow.
@@ -373,7 +373,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
 /// `map[key]`: the value of `key`, which the map must have. Panics with
 /// `0x32` when it does not.
-impl<K: Eq<Q>, V, Q: Hash> Index<Q> for HashMap<K, V> {
+impl<K: Eq<Q> + Droppable, V: Droppable, Q: Hash> Index<Q> for HashMap<K, V> {
     type Output = V
 
     fn index(mut? self, _ key: Q) -> mut? V {
@@ -385,13 +385,13 @@ impl<K: Eq<Q>, V, Q: Hash> Index<Q> for HashMap<K, V> {
     }
 }
 
-impl<K, V> Default for HashMap<K, V> {
+impl<K: Droppable, V: Droppable> Default for HashMap<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K, V> Drop for HashMap<K, V> {
+impl<K: Droppable, V: Droppable> Drop for HashMap<K, V> {
     fn drop(own self) {
         // Each entry is destroyed once, then the key and value allocations
         // are freed; the control bytes free their own.
@@ -412,7 +412,7 @@ impl<K, V> Drop for HashMap<K, V> {
 }
 
 /// A map's values; a cursor is a slot.
-impl<K, V> Collection for HashMap<K, V> {
+impl<K: Droppable, V: Droppable> Collection for HashMap<K, V> {
     type Cursor = usize
     type Item = V
 
@@ -441,7 +441,7 @@ pub struct Keys<K, V> {}
 
 impl<K, V> Copy for Keys<K, V> {}
 
-impl<K, V> Driver for Keys<K, V> {
+impl<K: Droppable, V: Droppable> Driver for Keys<K, V> {
     type Base = HashMap<K, V>
     type State = usize
     shape Step = ref K
@@ -471,7 +471,7 @@ pub struct Entries<K, V> {}
 
 impl<K, V> Copy for Entries<K, V> {}
 
-impl<K, V> Driver for Entries<K, V> {
+impl<K: Droppable, V: Droppable> Driver for Entries<K, V> {
     type Base = HashMap<K, V>
     type State = usize
     shape Step = (ref K, mut? V)

@@ -842,6 +842,21 @@ impl<'db> AdtRef<'db> {
         }
     }
 
+    pub fn is_linear(self, db: &'db dyn HirAnalysisDb) -> bool {
+        match self {
+            AdtRef::Enum(enum_) => enum_.is_linear(db),
+            AdtRef::Struct(struct_) => struct_.is_linear(db),
+        }
+    }
+
+    pub(crate) fn permits_construction_from(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+    ) -> bool {
+        !self.is_linear(db) || scope.parent_module(db) == self.scope().parent_module(db)
+    }
+
     /// Returns the semantic ADT definition for this reference.
     /// Thin wrapper over the tracked `lower_adt` query for ergonomic use at call sites.
     pub fn as_adt(self, db: &'db dyn HirAnalysisDb) -> AdtDef<'db> {

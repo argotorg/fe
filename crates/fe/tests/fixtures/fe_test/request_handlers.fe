@@ -1,0 +1,50 @@
+use core::message::{Handles, Request}
+
+struct Read {}
+struct Set { value: u32 }
+struct Cell { value: u32 }
+struct Writes { count: u32 }
+
+impl Request for Read {
+    type Reply = u32
+}
+
+impl Request for Set {
+    type Reply = ()
+}
+
+impl Handles<Read> for Cell {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Read) -> u32 {
+        let Read {} = request
+        self.value
+    }
+}
+
+impl Handles<Set> for Cell {
+    uses E = (writes: mut Writes)
+
+    fn handle(mut self, _ request: own Set) uses E {
+        let Set { value } = request
+        self.value = value
+        writes.count += 1
+    }
+}
+
+fn call<M: Request, A: Handles<M>>(_ target: mut A, _ request: own M) -> M::Reply
+uses <A as Handles<M>>::E
+{
+    <A as Handles<M>>::handle(mut target, request)
+}
+
+#[test]
+fn only_the_write_needs_a_provider() {
+    var cell = Cell { value: 10 }
+    var writes = Writes { count: 0 }
+    assert(call(mut cell, Read {}) == 10)
+    let () = with (writes) {
+        call(mut cell, Set { value: 17 })
+    }
+    assert(call(mut cell, Read {}) == 17 && writes.count == 1)
+}

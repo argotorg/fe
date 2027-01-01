@@ -165,6 +165,7 @@ impl<'db> RuntimeSemanticBody<'db> {
                     }
                     NStatementKind::End { .. }
                     | NStatementKind::Drop { .. }
+                    | NStatementKind::OpenCarry { .. }
                     | NStatementKind::CheckIndex { .. } => {}
                     NStatementKind::Store { destination, .. } => {
                         if self.place_source(destination) == Some(local) {

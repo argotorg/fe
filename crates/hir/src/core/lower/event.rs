@@ -91,6 +91,7 @@ pub(super) fn lower_event_struct<'db>(
         generic_params,
         where_clause,
         fields_hir,
+        ast.carry_token().is_some(),
     );
 
     // Generate `impl Event` only when the struct is well-formed enough to do so.
@@ -485,7 +486,7 @@ fn lower_emit_method<'db>(
                 .push_str(db, "Log"),
         ),
     );
-    let (generic_params, [log_ty]) = builder.type_params_with_trait_bounds([("L", log_trait_ref)]);
+    let (generic_params, [log_ty]) = builder.borrowed_type_params([("L", log_trait_ref)]);
     let log_param_ty = TypeId::new(db, TypeKind::Mode(TypeMode::Mut, Partial::Present(log_ty)));
 
     let self_param = FuncParam {

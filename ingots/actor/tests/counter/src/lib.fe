@@ -1,0 +1,86 @@
+use actor::{Family, Handles}
+
+pub mod Count {
+    use actor::Request
+
+    pub struct Add { pub delta: u32 }
+    pub struct Get {}
+    pub struct Mix { pub a: u32, pub b: u32, pub c: u32 }
+    pub struct Forget { pub ignored: bool }
+    pub struct Zero {}
+    pub struct Overflow { pub delta: u32 }
+
+    impl Request for Add {
+        type Reply = u32
+    }
+    impl Request for Get {
+        type Reply = u32
+    }
+    impl Request for Mix {
+        type Reply = u32
+    }
+    impl Request for Forget {
+        type Reply = ()
+    }
+    impl Request for Zero {
+        type Reply = (u32, u32)
+    }
+    impl Request for Overflow {
+        type Reply = u32
+    }
+
+    pub type Family = (Add, Get, Mix, Forget, Zero, Overflow)
+}
+
+pub mod service with (Family<Count::Family>)
+
+pub struct Counter {}
+pub struct State { pub value: u32, pub marker: u32 }
+
+impl Handles<Count::Add> for Counter {
+    uses E = (state: mut State)
+    fn handle(mut self, _ request: own Count::Add) -> u32 uses E {
+        state.value += request.delta
+        state.value
+    }
+}
+
+impl Handles<Count::Get> for Counter {
+    uses E = (state: State)
+    fn handle(mut self, _ request: own Count::Get) -> u32 uses E {
+        state.value
+    }
+}
+
+impl Handles<Count::Mix> for Counter {
+    uses E = (state: mut State)
+    fn handle(mut self, _ request: own Count::Mix) -> u32 uses E {
+        state.value += request.a * 100 + request.b * 10 + request.c
+        state.value
+    }
+}
+
+impl Handles<Count::Forget> for Counter {
+    uses E = (state: State)
+    fn handle(mut self, _ request: own Count::Forget) uses E {
+        let Count::Forget { ignored: _ } = request
+    }
+}
+
+impl Handles<Count::Zero> for Counter {
+    uses E = (state: State)
+    fn handle(mut self, _ request: own Count::Zero) -> (u32, u32)
+    uses E
+    {
+        (9, state.marker)
+    }
+}
+
+impl Handles<Count::Overflow> for Counter {
+    uses E = (state: mut State)
+    fn handle(mut self, _ request: own Count::Overflow) -> u32 uses E {
+        state.value = 99
+        state.value += request.delta
+        state.value
+    }
+}
