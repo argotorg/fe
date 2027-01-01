@@ -784,7 +784,7 @@ pub(crate) fn eval_msg_variant_selector<'db>(
 
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
     let selector_const = impl_
-        .hir_impl_trait(db)
+        .as_hir_impl_trait(db)?
         .hir_consts(db)
         .iter()
         .find(|c| c.name.to_opt() == Some(selector_name))?;

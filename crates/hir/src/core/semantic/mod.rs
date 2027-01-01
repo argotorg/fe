@@ -3087,7 +3087,12 @@ pub(crate) fn get_variant_selector_info<'db>(
     };
 
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
-    let hir_impl = impl_.hir_impl_trait(db);
+    let Some(hir_impl) = impl_.as_hir_impl_trait(db) else {
+        return VariantSelectorInfo {
+            value: None,
+            signature: None,
+        };
+    };
     let Some(selector_const) = hir_impl
         .hir_consts(db)
         .iter()
@@ -4762,7 +4767,7 @@ pub(crate) enum ImplTraitLowerError<'db> {
     ParseError,
     TraitRef(TraitRefLowerError<'db>),
     Conflict {
-        primary: ImplTrait<'db>,
+        primary: crate::analysis::ty::diagnostics::TraitImplConflictPrimary<'db>,
         conflict: ImplTrait<'db>,
     },
 }
@@ -4861,8 +4866,24 @@ impl<'db> ImplTrait<'db> {
 
         // Conflict check
         let trait_ = implementor.trait_(db);
-        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot_view(db), trait_.def(db)) {
-            let cand_impl_trait = cand_view.hir_impl_trait(db);
+        let candidates = impls_for_trait_def(db, self.top_mod(db).ingot_view(db), trait_.def(db));
+        for &cand_view in candidates {
+            if let ImplementorOrigin::VirtualContract(contract) = cand_view.origin(db)
+                && does_impl_trait_conflict(db, cand_view, implementor)
+            {
+                return Err(ImplTraitLowerError::Conflict {
+                    primary:
+                        crate::analysis::ty::diagnostics::TraitImplConflictPrimary::VirtualContract(
+                            contract,
+                        ),
+                    conflict: self,
+                });
+            }
+        }
+        for &cand_view in candidates {
+            let ImplementorOrigin::Hir(cand_impl_trait) = cand_view.origin(db) else {
+                continue;
+            };
             if cand_impl_trait == self {
                 continue;
             }
@@ -4870,7 +4891,9 @@ impl<'db> ImplTrait<'db> {
                 && !Self::impl_trait_conflict_is_sealed_marker_disjoint(db, cand_impl_trait, self)
             {
                 return Err(ImplTraitLowerError::Conflict {
-                    primary: cand_impl_trait,
+                    primary: crate::analysis::ty::diagnostics::TraitImplConflictPrimary::ImplTrait(
+                        cand_impl_trait,
+                    ),
                     conflict: self,
                 });
             }
@@ -5318,7 +5341,7 @@ impl<'db> ImplTrait<'db> {
         use crate::analysis::name_resolution::{
             ExpectedPathKind, PathResErrorKind, diagnostics::PathResDiag,
         };
-        use crate::analysis::ty::diagnostics::TraitLowerDiag;
+        use crate::analysis::ty::diagnostics::{TraitImplConflictPrimary, TraitLowerDiag};
 
         // First check the written implementor type. A visibility error leaves
         // the target type usable for lowering and later impl checks; any other
@@ -5412,30 +5435,49 @@ impl<'db> ImplTrait<'db> {
                         }
                     },
                     ImplTraitLowerError::Conflict { primary, conflict } => {
-                        let local_impls = self.top_mod(db).ingot(db).all_impl_traits(db);
-                        let primary_idx = local_impls.iter().position(|&item| item == primary);
-                        let conflict_idx = local_impls.iter().position(|&item| item == conflict);
-                        // An implementor type whose bounds don't hold may
-                        // resolve through an impl that doesn't apply, so it
-                        // conflicts with nothing.
-                        let ill_formed = [primary, conflict].into_iter().any(|impl_| {
+                        let impl_is_ill_formed = |impl_: ImplTrait<'db>| {
                             impl_.type_ref(db).to_opt().is_some_and(|hir_ty| {
                                 written_type_bounds(db, impl_.into()).is_ill_formed(hir_ty)
                             })
-                        });
-                        if !ill_formed
-                            && !matches!(
-                                (primary_idx, conflict_idx),
-                                (Some(primary_idx), Some(conflict_idx)) if primary_idx > conflict_idx
-                            )
-                        {
-                            diags.push(
-                                TraitLowerDiag::ConflictTraitImpl {
-                                    primary,
-                                    conflict_with: conflict,
+                        };
+                        match primary {
+                            TraitImplConflictPrimary::ImplTrait(primary_impl) => {
+                                let local_impls = self.top_mod(db).ingot(db).all_impl_traits(db);
+                                let primary_idx =
+                                    local_impls.iter().position(|&item| item == primary_impl);
+                                let conflict_idx =
+                                    local_impls.iter().position(|&item| item == conflict);
+                                // An implementor type whose bounds don't hold may
+                                // resolve through an impl that doesn't apply, so it
+                                // conflicts with nothing.
+                                let ill_formed =
+                                    [primary_impl, conflict].into_iter().any(impl_is_ill_formed);
+                                if !ill_formed
+                                    && !matches!(
+                                        (primary_idx, conflict_idx),
+                                        (Some(primary_idx), Some(conflict_idx)) if primary_idx > conflict_idx
+                                    )
+                                {
+                                    diags.push(
+                                        TraitLowerDiag::ConflictTraitImpl {
+                                            primary,
+                                            conflict_with: conflict,
+                                        }
+                                        .into(),
+                                    );
                                 }
-                                .into(),
-                            );
+                            }
+                            TraitImplConflictPrimary::VirtualContract(_) => {
+                                if !impl_is_ill_formed(conflict) {
+                                    diags.push(
+                                        TraitLowerDiag::ConflictTraitImpl {
+                                            primary,
+                                            conflict_with: conflict,
+                                        }
+                                        .into(),
+                                    );
+                                }
+                            }
                         }
                     }
                 }

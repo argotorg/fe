@@ -1068,25 +1068,13 @@ impl<'db> ImplementorId<'db> {
         }
     }
 
-    pub(crate) fn hir_impl_trait(self, db: &'db dyn HirAnalysisDb) -> ImplTrait<'db> {
+    pub(crate) fn as_hir_impl_trait(self, db: &'db dyn HirAnalysisDb) -> Option<ImplTrait<'db>> {
         match self.origin(db) {
-            ImplementorOrigin::Hir(impl_trait) => impl_trait,
-            ImplementorOrigin::VirtualContract(contract) => panic!(
-                "requested HIR impl-trait for virtual implementor (contract={})",
-                contract
-                    .name(db)
-                    .to_opt()
-                    .map_or_else(|| "<unknown>".to_string(), |n| n.data(db).to_string())
-            ),
-            ImplementorOrigin::Assumption => {
-                panic!("requested HIR impl-trait for assumption-based implementor")
-            }
-            ImplementorOrigin::Callable => {
-                panic!("requested HIR impl-trait for a callable value's builtin implementor")
-            }
-            ImplementorOrigin::Structural => {
-                panic!("requested HIR impl-trait for a structural builtin implementor")
-            }
+            ImplementorOrigin::Hir(impl_trait) => Some(impl_trait),
+            ImplementorOrigin::VirtualContract(_)
+            | ImplementorOrigin::Assumption
+            | ImplementorOrigin::Callable
+            | ImplementorOrigin::Structural => None,
         }
     }
 
@@ -1203,9 +1191,9 @@ impl<'db> ImplementorId<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Vec<TyDiagCollection<'db>> {
-        if !matches!(self.origin(db), ImplementorOrigin::Hir(_)) {
+        let Some(hir_impl) = self.as_hir_impl_trait(db) else {
             return Vec::new();
-        }
+        };
         let mut diags = vec![];
         let impl_methods = self.methods(db);
         let hir_trait = self.trait_def(db);
@@ -1229,7 +1217,7 @@ impl<'db> ImplementorId<'db> {
             let Some(trait_m) = trait_methods.get(name) else {
                 diags.push(
                     ImplDiag::MethodNotDefinedInTrait {
-                        primary: self.hir_impl_trait(db).span().trait_ref().into(),
+                        primary: hir_impl.span().trait_ref().into(),
                         method_name: *name,
                         trait_: hir_trait,
                     }
@@ -1271,7 +1259,7 @@ impl<'db> ImplementorId<'db> {
         {
             diags.push(
                 ImplDiag::PartialMutImpl {
-                    primary: self.hir_impl_trait(db).span().trait_ref().into(),
+                    primary: hir_impl.span().trait_ref().into(),
                     given,
                     missing,
                 }
@@ -1282,7 +1270,7 @@ impl<'db> ImplementorId<'db> {
         if !required_methods.is_empty() {
             diags.push(
                 ImplDiag::NotAllTraitItemsImplemented {
-                    primary: self.hir_impl_trait(db).span().ty().into(),
+                    primary: hir_impl.span().ty().into(),
                     not_implemented: required_methods.into_iter().collect(),
                 }
                 .into(),
