@@ -42,8 +42,8 @@ use crate::analysis::ty::{
         resolve_core_range_types, resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path,
     },
     diagnostics::{
-        BodyDiag, FuncBodyDiag, MarkerPosition, MustUseSubject, MutabilityFix, ReadOnlyProvider,
-        TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
+        BodyDiag, EffectDiagKey, FuncBodyDiag, MarkerPosition, MustUseSubject, MutabilityFix,
+        ReadOnlyProvider, TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
     },
     effects::{
         EffectKeyKind, EffectPatternKey, EffectQuery, EffectRequirementDecl, EffectWitness,
@@ -62,7 +62,10 @@ use crate::analysis::ty::{
             instantiate_trait_pattern_in_with_bindings,
         },
         normalize_effect_identity_trait, place_effect_provider_param_index_map,
-        rows::{RowExpansion, RowKey, RowPath, expand_rows},
+        rows::{
+            RowExpansion, RowKey, RowPath, expand_rows, row_needs_qualification,
+            row_qualify_assoc_tys,
+        },
         stored_value_contains_implicit_layout_params, stored_value_contains_out_of_scope_params,
     },
     fold::{TyFoldable as _, TyFolder},
@@ -1009,13 +1012,8 @@ impl<'db> TyChecker<'db> {
                 SemanticEffectRequirementKey::Type(self.table.fold_ty(self.db, key.carrier))
             }
             EffectPatternKey::Trait(key) => SemanticEffectRequirementKey::Trait(
-                TraitKeySchema {
-                    def: key.def,
-                    args_no_self: key.args_no_self.clone(),
-                    assoc_bindings: key.assoc_bindings.clone(),
-                }
-                .into_trait_inst(self.db)
-                .fold_with(self.db, &mut self.table),
+                key.to_trait_inst(self.db)
+                    .fold_with(self.db, &mut self.table),
             ),
         };
         let has_var = match &key {
@@ -3464,7 +3462,7 @@ impl<'db> TyChecker<'db> {
             effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode());
         let in_drop = self.env.in_drop();
         let diag_start = self.diags.len();
-        use crate::analysis::ty::{diagnostics::MissingEffectSite, effects::EffectRequirementKey};
+        use crate::analysis::ty::diagnostics::MissingEffectSite;
         let db = self.db;
         let site = match self.env.owner() {
             BodyOwner::Const(_) => MissingEffectSite::Const,
@@ -3488,25 +3486,6 @@ impl<'db> TyChecker<'db> {
                 } else {
                     ModeMarker::None
                 };
-                let missing = || BodyDiag::MissingEffect {
-                    primary: call_span.clone(),
-                    func,
-                    key: key_ty,
-                    mode,
-                    site,
-                    compile_time_only: match &req.key {
-                        EffectRequirementKey::Type(key) => {
-                            key.carrier.is_core_compile_time_root(db)
-                        }
-                        EffectRequirementKey::Trait(key) => {
-                            crate::analysis::ty::corelib::resolve_core_trait(
-                                db,
-                                func.scope(),
-                                &["reflect", "Reflect"],
-                            ) == Some(key.def)
-                        }
-                    },
-                };
                 // A `mut?` call at `ref` may be raised, so its missing effect is
                 // reported once its mode is final.
                 let defer = call
@@ -3520,11 +3499,31 @@ impl<'db> TyChecker<'db> {
                     .flatten();
                 let provider_var = provider_arg_idx_for_param
                     .and_then(|idx| callable.generic_args().get(idx).copied());
-                let Some(query) = build_effect_query_for_call(this, callable, req) else {
+                let Some(query) = build_effect_query_for_call(this, callable, req, path.is_some())
+                else {
                     if let Some(provider_var) = provider_var {
                         failed_provider_vars.push(provider_var);
                     }
                     return;
+                };
+                let diag_key = EffectDiagKey::from_pattern(
+                    db,
+                    key_ty,
+                    &query.key,
+                    this.env.scope(),
+                    this.env.assumptions(),
+                );
+                let compile_time_only =
+                    diag_key.is_compile_time_only(db, func).unwrap_or_else(|| {
+                        EffectDiagKey::pattern_is_compile_time_only(db, func, &query.key)
+                    });
+                let missing = || BodyDiag::MissingEffect {
+                    primary: call_span.clone(),
+                    func,
+                    key: Box::new(diag_key),
+                    mode,
+                    site,
+                    compile_time_only,
                 };
                 requested += 1;
 
@@ -3552,7 +3551,12 @@ impl<'db> TyChecker<'db> {
                         }
 
                         if req.required_mut
-                            && !this.require_mut_provider(call_span.clone(), func, key_ty, provider)
+                            && !this.require_mut_provider(
+                                call_span.clone(),
+                                func,
+                                diag_key,
+                                provider,
+                            )
                         {
                             if let Some(provider_var) = provider_var {
                                 failed_provider_vars.push(provider_var);
@@ -3565,7 +3569,7 @@ impl<'db> TyChecker<'db> {
                             && path.is_none()
                         {
                             this.effect_providers
-                                .insert((call, req.binding_idx), provider);
+                                .insert((call, req.binding_idx), (provider, diag_key));
                         }
                         let arg = match provider.origin {
                             EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
@@ -3590,7 +3594,7 @@ impl<'db> TyChecker<'db> {
                                 this.push_diag(BodyDiag::EffectProviderMismatch {
                                     primary: call_span.clone(),
                                     func,
-                                    key: key_ty,
+                                    key: Box::new(diag_key),
                                     expected: existing_provider,
                                     given,
                                     provided_span: Some(provider.origin.span(this.db, this.body())),
@@ -3681,7 +3685,7 @@ impl<'db> TyChecker<'db> {
                             Some(closure) => BodyDiag::LateClosureEffect {
                                 primary: call_span.clone(),
                                 func,
-                                key: key_ty,
+                                key: Box::new(diag_key),
                                 is_mut: req.required_mut,
                                 closure: closure.expr.span(this.body()).into(),
                                 literal: call.and_then(|call| this.deferred_literal_label(call)),
@@ -3697,7 +3701,7 @@ impl<'db> TyChecker<'db> {
                         this.push_diag(BodyDiag::AmbiguousEffect {
                             primary: call_span.clone(),
                             func,
-                            key: key_ty,
+                            key: Box::new(diag_key),
                         });
                     }
                 }
@@ -3779,22 +3783,47 @@ impl<'db> TyChecker<'db> {
                     .iter()
                     .any(|key| failed_provider_keys.contains(key)) => {}
                 None if self.env.late_closure().is_none() && self.ambiguous_row_candidate(row) => {}
-                None => self.push_diag(match self.env.late_closure() {
-                    Some(closure) => BodyDiag::LateClosureEffect {
-                        primary: call_span.clone(),
-                        func,
-                        key: requirement.binding_ty,
-                        is_mut: requirement.is_mut,
-                        closure: closure.expr.span(self.body()).into(),
-                        literal: call.and_then(|call| self.deferred_literal_label(call)),
-                    },
-                    None => BodyDiag::MissingRow {
-                        primary: call_span.clone(),
-                        func,
+                None => {
+                    let qualified = row_needs_qualification(
+                        self.db,
                         row,
-                        in_drop: self.env.in_drop(),
-                    },
-                }),
+                        self.env.scope(),
+                        self.env.assumptions(),
+                    );
+                    let qualify_assoc_tys = row_qualify_assoc_tys(
+                        self.db,
+                        row,
+                        qualified,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                    );
+                    self.push_diag(match self.env.late_closure() {
+                        Some(closure) => BodyDiag::LateClosureEffect {
+                            primary: call_span.clone(),
+                            func,
+                            key: Box::new(EffectDiagKey::from_row(
+                                self.db,
+                                requirement.binding_ty,
+                                row,
+                                qualified,
+                                qualify_assoc_tys,
+                                self.env.scope(),
+                            )),
+                            is_mut: requirement.is_mut,
+                            closure: closure.expr.span(self.body()).into(),
+                            literal: call.and_then(|call| self.deferred_literal_label(call)),
+                        },
+                        None => BodyDiag::MissingRow {
+                            primary: call_span.clone(),
+                            func,
+                            row,
+                            qualified,
+                            qualify_assoc_tys,
+                            scope: self.env.scope(),
+                            site,
+                        },
+                    })
+                }
             }
         }
         // Each requested effect contributes one argument or an error.
@@ -4067,7 +4096,7 @@ impl<'db> TyChecker<'db> {
         &mut self,
         span: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTyId<'db>,
+        key: EffectDiagKey<'db>,
         provider: ProvidedEffect<'db>,
     ) -> bool {
         if let Some(LocalBinding::EffectParam {
@@ -4080,7 +4109,7 @@ impl<'db> TyChecker<'db> {
             self.push_diag(BodyDiag::LateClosureEffect {
                 primary: span,
                 func,
-                key,
+                key: Box::new(key),
                 is_mut: true,
                 closure: closure.expr.span(self.body()).into(),
                 literal: None,
@@ -4091,7 +4120,7 @@ impl<'db> TyChecker<'db> {
             self.push_diag(BodyDiag::EffectMutabilityMismatch {
                 primary: span,
                 func,
-                key,
+                key: Box::new(key),
                 provided_span: Some(provider.origin.span(self.db, self.body())),
                 read_only: provider
                     .binding()

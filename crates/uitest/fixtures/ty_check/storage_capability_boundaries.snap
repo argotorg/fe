@@ -1,6 +1,5 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 27
 expression: diags
 input_file: fixtures/ty_check/storage_capability_boundaries.fe
 ---
@@ -37,8 +36,8 @@ error[8-0036]: missing effect `RawStorage` required by `at`
 18 │     unsafe { StorageMap<u256, u256>::at(0).get(1) }
    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `at` requires effect `RawStorage` to be in scope
    │
-   = require it in this function's signature with `uses (storage: RawStorage)`, so that its callers provide it
-   = or provide it to a block of this function with `with (RawStorage = value) { .. }`
+   = require `RawStorage` in the enclosing `uses` clause
+   = or provide `RawStorage` locally in a `with` block
 
 error[8-0037]: effect `RawStorage` must be mutable when calling `storage_at`
    ┌─ storage_capability_boundaries.fe:42:14

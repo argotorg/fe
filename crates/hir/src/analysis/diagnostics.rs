@@ -3922,6 +3922,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     .name(db)
                     .to_opt().map_or_else(|| "<unknown>".to_string(), |n| n.data(db).to_string());
                 let key_str = key.pretty_print(db);
+                let mode_key = format!("{}{key_str}", mode.prefix());
 
                 CompleteDiagnostic {
                     severity,
@@ -3939,18 +3940,30 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                                 "type-level constant expressions cannot inherit effects from the enclosing item".to_string(),
                             ];
                             if *compile_time_only {
-                                notes.push(format!(
-                                    "compute the value in a named constant with `const NAME: ... uses ({key_str}) = ...` and use `NAME` here"
-                                ));
+                                notes.push(if *mode == ModeMarker::None {
+                                    format!(
+                                        "compute the value in a named constant requesting `{key_str}` in `uses` and use that constant here"
+                                    )
+                                } else {
+                                    "compile-time root effects cannot be requested mutably on a `const` item"
+                                        .to_string()
+                                });
                             }
                             notes
                         }
                         MissingEffectSite::Const if *compile_time_only => vec![
                             format!("only the compile-time root can provide `{key_str}`"),
-                            format!("request it on this constant with `uses ({key_str})` before `=`"),
+                            if *mode == ModeMarker::None {
+                                format!(
+                                    "request `{key_str}` in this constant's `uses` clause before `=`"
+                                )
+                            } else {
+                                "compile-time root effects cannot be requested mutably on a `const` item"
+                                    .to_string()
+                            },
                         ],
                         MissingEffectSite::Const => vec![format!(
-                            "provide a local `{key_str}` in the constant initializer with `with (provider) {{ .. }}`"
+                            "provide `{mode_key}` locally in the constant initializer with a `with` block"
                         )],
                         MissingEffectSite::ModGenerate => vec![
                             "generated module expressions only receive compile-time root effects (`Reflect`, `Assets`, or `CompileTime`)".to_string(),
@@ -3958,10 +3971,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ],
                         MissingEffectSite::Function if *compile_time_only => vec![
                             format!("only the compile-time root can provide `{key_str}`"),
-                            format!(
-                                "require it in this function's signature with `uses {}`",
-                                effect_clause(db, *func, *key, *mode)
-                            ),
+                            format!("require `{mode_key}` in the enclosing `uses` clause"),
                         ],
                         MissingEffectSite::Drop => {
                             let mut notes = vec![
@@ -3970,19 +3980,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             ];
                             if !compile_time_only {
                                 notes.push(format!(
-                                    "provide it to a block of this `drop` with `with ({key_str} = value) {{ .. }}`"
+                                    "provide `{mode_key}` locally inside this `drop` with a `with` block"
                                 ));
                             }
                             notes
                         }
                         MissingEffectSite::Function => vec![
-                            format!(
-                                "require it in this function's signature with `uses {}`, so that its callers provide it",
-                                effect_clause(db, *func, *key, *mode)
-                            ),
-                            format!(
-                                "or provide it to a block of this function with `with ({key_str} = value) {{ .. }}`"
-                            ),
+                            format!("require `{mode_key}` in the enclosing `uses` clause"),
+                            format!("or provide `{mode_key}` locally in a `with` block"),
                         ],
                     },
                     error_code,
@@ -3993,16 +3998,24 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 primary,
                 func,
                 row,
-                in_drop,
+                qualified,
+                qualify_assoc_tys,
+                scope,
+                site,
             } => {
+                use crate::analysis::ty::diagnostics::MissingEffectSite;
+                use crate::analysis::ty::ty_def::TyPrintOptions;
                 let func_name = func
                     .name(db)
                     .to_opt()
                     .map_or_else(|| "<unknown>".to_string(), |n| n.data(db).to_string());
-                let row = format!(
-                    "{}::{}",
-                    row.inst.self_ty(db).pretty_print(db),
-                    row.name(db).map_or("<row>", |name| name.data(db))
+                let row = row.pretty_print_with(
+                    db,
+                    *qualified,
+                    TyPrintOptions {
+                        qualify_assoc_tys: *qualify_assoc_tys,
+                        scope: Some(*scope),
+                    },
                 );
                 CompleteDiagnostic {
                     severity,
@@ -4012,13 +4025,26 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         message: format!("`{func_name}` requires the row `{row}`"),
                         span: primary.resolve(db),
                     }],
-                    notes: vec![if *in_drop {
-                        "a `drop` declares no effects: it runs where no call is written, so nothing provides a row whose implementation is not known here"
-                            .to_string()
-                    } else {
-                        format!(
-                            "a row whose implementation is not known here is forwarded: require it via `uses {row}`"
-                        )
+                    notes: vec![match site {
+                        MissingEffectSite::AnonConst => {
+                            "type-level constant expressions cannot inherit effects from the enclosing item"
+                                .to_string()
+                        }
+                        MissingEffectSite::ModGenerate => {
+                            "generated module expressions only receive compile-time root effects (`Reflect`, `Assets`, or `CompileTime`) and cannot forward an abstract effect row"
+                                .to_string()
+                        }
+                        MissingEffectSite::Const => {
+                            "a `const` item receives its effects from the compile-time root and cannot forward an abstract effect row"
+                                .to_string()
+                        }
+                        MissingEffectSite::Drop => {
+                            "a `drop` declares no effects: it runs where no call is written, so nothing provides a row whose implementation is not known here"
+                                .to_string()
+                        }
+                        MissingEffectSite::Function => format!(
+                            "a row whose implementation is not known here is forwarded: require `{row}` in the enclosing `uses` clause"
+                        ),
                     }],
                     error_code,
                 }
@@ -4040,9 +4066,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: primary.resolve(db),
                     }],
-                    notes: vec![format!(
-                        "choose its provider with `with ({key_str} = value) {{ .. }}`"
-                    )],
+                    notes: vec![format!("choose a single provider for `{key_str}`")],
                     error_code,
                 }
             }
@@ -8201,27 +8225,773 @@ fn split_read_labels<'db>(
     })
 }
 
-/// The `uses` entry naming `func`'s effect keyed `key`, at the mode `mode` a
-/// call needs it.
-fn effect_clause<'db>(
-    db: &'db dyn HirAnalysisDb,
-    func: crate::hir_def::Func<'db>,
-    key: crate::hir_def::TypeId<'db>,
-    mode: ModeMarker,
-) -> String {
-    let key_str = key.pretty_print(db);
-    func.effects(db)
-        .data(db)
-        .iter()
-        .find(|param| param.key_ty.to_opt() == Some(key))
-        .map_or_else(
-            || key_str.clone(),
-            |param| {
-                let name = param
-                    .name
-                    .map(|name| format!("{}: ", name.data(db)))
-                    .unwrap_or_default();
-                format!("({name}{}{key_str})", mode.prefix())
-            },
-        )
+#[cfg(test)]
+mod tests {
+    use super::DiagnosticVoucher;
+    use crate::analysis::ty::{
+        diagnostics::{BodyDiag, EffectDiagKey, MissingEffectSite},
+        effects::rows::RowKey,
+        trait_def::TraitInstId,
+        ty_def::{InvalidCause, TyId},
+        ty_lower::collect_generic_params,
+    };
+    use crate::hir_def::{ItemKind, ModeMarker};
+    use crate::test_db::HirAnalysisTestDb;
+    use camino::Utf8PathBuf;
+    use common::indexmap::IndexMap;
+
+    #[test]
+    fn effect_provider_mismatch_prints_instantiated_trait_key() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("effect_provider_mismatch_key.fe"),
+            r#"
+pub trait TraitStore<B> {
+    fn flush(mut self)
+}
+fn callee<B>() uses (s: TraitStore<B>) {}
+fn caller<A>() {
+    callee<A>()
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let mut trait_def = None;
+        let mut callee = None;
+        let mut caller = None;
+        for item in top_mod.children_non_nested(&db) {
+            match item {
+                ItemKind::Trait(t)
+                    if t.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "TraitStore") =>
+                {
+                    trait_def = Some(t);
+                }
+                ItemKind::Func(f)
+                    if f.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "callee") =>
+                {
+                    callee = Some(f);
+                }
+                ItemKind::Func(f)
+                    if f.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "caller") =>
+                {
+                    caller = Some(f);
+                }
+                _ => {}
+            }
+        }
+        let trait_def = trait_def.unwrap();
+        let callee = callee.unwrap();
+        let caller = caller.unwrap();
+        let caller_a = collect_generic_params(&db, caller.into()).params(&db)[0];
+        let hir = callee.effects(&db).data(&db)[0].key_ty.to_opt().unwrap();
+        let inst = TraitInstId::new(
+            &db,
+            trait_def,
+            vec![TyId::invalid(&db, InvalidCause::Other), caller_a],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let span: crate::span::DynLazySpan<'_> = caller.span().name().into();
+        let diag = BodyDiag::EffectProviderMismatch {
+            primary: span.clone(),
+            func: callee,
+            key: Box::new(EffectDiagKey::Trait {
+                hir,
+                inst,
+                qualify_assoc_tys: false,
+                scope: caller.scope(),
+            }),
+            expected: TyId::u8(&db),
+            given: TyId::u256(&db),
+            provided_span: Some(span),
+        };
+        let complete = diag.to_complete(&db);
+        assert_eq!(
+            complete.message,
+            "effect provider mismatch for `TraitStore<A>` when calling `callee`"
+        );
+        assert_eq!(
+            complete.sub_diagnostics[0].message,
+            "expected effect provider `u8`, found `u256` for `TraitStore<A>`"
+        );
+        assert_eq!(
+            complete.sub_diagnostics[1].message,
+            "effect `TraitStore<A>` is provided here"
+        );
+        assert_eq!(
+            EffectDiagKey::written(hir).pretty_print(&db),
+            "TraitStore<B>"
+        );
+    }
+
+    #[test]
+    fn missing_row_formats_qualified_and_const_sites() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("missing_row_sites.fe"),
+            r#"
+pub trait Handles<M> {
+    uses E
+}
+pub struct Blur {}
+fn callee<A: Handles<Blur>>() uses (<A as Handles<Blur>>::E) {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let mut handles = None;
+        let mut blur = None;
+        let mut callee = None;
+        for item in top_mod.children_non_nested(&db) {
+            match item {
+                ItemKind::Trait(t)
+                    if t.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "Handles") =>
+                {
+                    handles = Some(t);
+                }
+                ItemKind::Struct(s)
+                    if s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Blur") =>
+                {
+                    blur = Some(s);
+                }
+                ItemKind::Func(f)
+                    if f.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "callee") =>
+                {
+                    callee = Some(f);
+                }
+                _ => {}
+            }
+        }
+        let handles = handles.unwrap();
+        let blur = blur.unwrap();
+        let callee = callee.unwrap();
+        let caller_a = collect_generic_params(&db, callee.into()).params(&db)[0];
+        let blur_ty = TyId::adt(&db, crate::core::adt_lower::lower_adt(&db, blur.into()));
+        let inst = TraitInstId::new(
+            &db,
+            handles,
+            vec![caller_a, blur_ty],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let row = RowKey { inst, row: 0 };
+        let span: crate::span::DynLazySpan<'_> = callee.span().name().into();
+
+        let qualified_fn = BodyDiag::MissingRow {
+            primary: span.clone(),
+            func: callee,
+            row,
+            qualified: true,
+            qualify_assoc_tys: false,
+            scope: callee.scope(),
+            site: MissingEffectSite::Function,
+        }
+        .to_complete(&db);
+        assert_eq!(
+            qualified_fn.message,
+            "missing effect row `<A as Handles<Blur>>::E` required by `callee`"
+        );
+        assert_eq!(
+            qualified_fn.notes,
+            vec![
+                "a row whose implementation is not known here is forwarded: require `<A as Handles<Blur>>::E` in the enclosing `uses` clause"
+            ]
+        );
+
+        let unqualified_const = BodyDiag::MissingRow {
+            primary: span.clone(),
+            func: callee,
+            row,
+            qualified: false,
+            qualify_assoc_tys: false,
+            scope: callee.scope(),
+            site: MissingEffectSite::Const,
+        }
+        .to_complete(&db);
+        assert_eq!(
+            unqualified_const.message,
+            "missing effect row `A::E` required by `callee`"
+        );
+        assert_eq!(
+            unqualified_const.notes,
+            vec![
+                "a `const` item receives its effects from the compile-time root and cannot forward an abstract effect row"
+            ]
+        );
+
+        let anon_const = BodyDiag::MissingRow {
+            primary: span.clone(),
+            func: callee,
+            row,
+            qualified: true,
+            qualify_assoc_tys: false,
+            scope: callee.scope(),
+            site: MissingEffectSite::AnonConst,
+        }
+        .to_complete(&db);
+        assert_eq!(
+            anon_const.notes,
+            vec!["type-level constant expressions cannot inherit effects from the enclosing item"]
+        );
+
+        let mut assoc_db = HirAnalysisTestDb::default();
+        let assoc_file = assoc_db.new_stand_alone(
+            Utf8PathBuf::from("missing_row_assoc_qual.fe"),
+            r#"
+pub trait Bump {
+    uses E
+}
+pub trait Left {
+    type Inner: Bump
+}
+fn need_left<H: Left>() uses (<H as Left>::Inner::E) {}
+"#,
+        );
+        let (assoc_mod, _) = assoc_db.top_mod(assoc_file);
+        let mut bump = None;
+        let mut left = None;
+        let mut need_left = None;
+        for item in assoc_mod.children_non_nested(&assoc_db) {
+            match item {
+                ItemKind::Trait(t)
+                    if t.name(&assoc_db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&assoc_db) == "Bump") =>
+                {
+                    bump = Some(t);
+                }
+                ItemKind::Trait(t)
+                    if t.name(&assoc_db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&assoc_db) == "Left") =>
+                {
+                    left = Some(t);
+                }
+                ItemKind::Func(f)
+                    if f.name(&assoc_db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&assoc_db) == "need_left") =>
+                {
+                    need_left = Some(f);
+                }
+                _ => {}
+            }
+        }
+        let bump = bump.unwrap();
+        let left = left.unwrap();
+        let need_left = need_left.unwrap();
+        let h_ty = collect_generic_params(&assoc_db, need_left.into()).params(&assoc_db)[0];
+        let left_ref = crate::analysis::ty::trait_def::TraitRefId::new(&assoc_db, left, vec![h_ty]);
+        let inner_name = crate::hir_def::IdentId::new(&assoc_db, "Inner".to_string());
+        let inner_ty = TyId::assoc_ty(&assoc_db, left_ref, inner_name);
+        let bump_inst = TraitInstId::new(
+            &assoc_db,
+            bump,
+            vec![inner_ty],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let assoc_row = RowKey {
+            inst: bump_inst,
+            row: 0,
+        };
+        let assoc_span: crate::span::DynLazySpan<'_> = need_left.span().name().into();
+        let assoc_diag = BodyDiag::MissingRow {
+            primary: assoc_span,
+            func: need_left,
+            row: assoc_row,
+            qualified: false,
+            qualify_assoc_tys: true,
+            scope: need_left.scope(),
+            site: MissingEffectSite::Function,
+        }
+        .to_complete(&assoc_db);
+        assert_eq!(
+            assoc_diag.message,
+            "missing effect row `<H as Left>::Inner::E` required by `need_left`"
+        );
+    }
+
+    #[test]
+    fn cross_ingot_effect_diag_distinguishes_same_named_traits() {
+        use common::{
+            InputDb,
+            dependencies::{DependencyAlias, DependencyArguments},
+        };
+        use url::Url;
+
+        let mut db = HirAnalysisTestDb::default();
+        let alpha_url = Url::parse("file:///alpha/").unwrap();
+        let beta_url = Url::parse("file:///beta/").unwrap();
+        let app_url = Url::parse("file:///app/").unwrap();
+
+        db.workspace().touch(
+            &mut db,
+            alpha_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"alpha\"\nversion = \"0.1.0\"\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            alpha_url.join("src/lib.fe").unwrap(),
+            Some("pub trait Store<T> {}\npub fn read_alpha<T>() uses (s: Store<T>) {}\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            beta_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"beta\"\nversion = \"0.1.0\"\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            beta_url.join("src/lib.fe").unwrap(),
+            Some("pub trait Store<T> {}\npub fn read_beta<T>() uses (s: Store<T>) {}\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            app_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n".into()),
+        );
+        let app_lib = db.workspace().touch(
+            &mut db,
+            app_url.join("src/lib.fe").unwrap(),
+            Some(
+                r#"
+fn caller<A>() {
+    alpha::read_alpha<A>()
+    beta::read_beta<A>()
+}
+"#
+                .into(),
+            ),
+        );
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &app_url,
+            &alpha_url,
+            DependencyAlias::new("alpha"),
+            DependencyArguments::default(),
+        );
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &app_url,
+            &beta_url,
+            DependencyAlias::new("beta"),
+            DependencyArguments::default(),
+        );
+
+        let (app_mod, _) = db.top_mod(app_lib);
+        use crate::analysis::analysis_pass::ModuleAnalysisPass;
+        let diags = crate::analysis::analysis_pass::ParsingPass {}.run_on_module(&db, app_mod);
+        assert!(
+            diags.is_empty(),
+            "unexpected parse diags: {:?}",
+            diags
+                .iter()
+                .map(|d| d.to_complete(&db).message)
+                .collect::<Vec<_>>()
+        );
+        let body_diags = crate::analysis::ty::ty_check::check_func_body(
+            &db,
+            app_mod
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    ItemKind::Func(f) => Some(f),
+                    _ => None,
+                })
+                .unwrap(),
+        );
+        let messages: Vec<String> = body_diags
+            .0
+            .iter()
+            .map(|d| d.to_complete(&db).message)
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("missing effect `alpha::Store<A>`")),
+            "expected alpha::Store<A>, got {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("missing effect `beta::Store<A>`")),
+            "expected beta::Store<A>, got {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| m.contains("lib::Store<A>")),
+            "unexpected lib::Store<A> fallback in {messages:?}"
+        );
+    }
+
+    #[test]
+    fn const_expr_invocation_on_impl_and_impl_trait_keeps_owner() {
+        use crate::analysis::semantic::{
+            EffectProviderSubst, GenericSubst, ImplEnv, SemanticInstanceKey,
+        };
+        use crate::analysis::ty::const_expr::{ConstExpr, ConstExprId, ConstInvocation};
+        use crate::analysis::ty::const_ty::{ConstTyData, ConstTyId};
+        use crate::analysis::ty::evidence::EvidenceList;
+        use crate::analysis::ty::ty_check::BodyOwner;
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("const_expr_invocation_owner.fe"),
+            r#"
+struct Bucket<const K: usize> {}
+struct ImplLeft {}
+struct GenericImplLeft<T> {}
+trait Marker {
+    const fn width<const N: usize>() -> usize
+}
+
+impl ImplLeft {
+    pub const fn width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+impl<T> GenericImplLeft<T> {
+    pub const fn width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+impl Marker for ImplLeft {
+    const fn width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+fn caller<A, const M: usize>() uses (b: Bucket<0>) {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let mut bucket = None;
+        let mut caller = None;
+        let mut impl_width = None;
+        let mut generic_impl_width = None;
+        let mut trait_impl_width = None;
+
+        for item in top_mod.children_non_nested(&db) {
+            match item {
+                ItemKind::Struct(s)
+                    if s.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "Bucket") =>
+                {
+                    bucket = Some(s);
+                }
+                ItemKind::Func(f)
+                    if f.name(&db)
+                        .to_opt()
+                        .is_some_and(|n| n.data(&db) == "caller") =>
+                {
+                    caller = Some(f);
+                }
+                ItemKind::Impl(impl_) => {
+                    let ty_name = impl_.ty(&db).pretty_print(&db).to_string();
+                    for func in impl_.funcs(&db) {
+                        if func
+                            .name(&db)
+                            .to_opt()
+                            .is_some_and(|n| n.data(&db) == "width")
+                        {
+                            if ty_name == "ImplLeft" {
+                                impl_width = Some(func);
+                            } else {
+                                generic_impl_width = Some(func);
+                            }
+                        }
+                    }
+                }
+                ItemKind::ImplTrait(impl_trait) => {
+                    for func in impl_trait.methods(&db) {
+                        if func
+                            .name(&db)
+                            .to_opt()
+                            .is_some_and(|n| n.data(&db) == "width")
+                        {
+                            trait_impl_width = Some(func);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let bucket_ty = TyId::adt(&db, bucket.unwrap().as_adt(&db));
+        let caller = caller.unwrap();
+        let caller_params = collect_generic_params(&db, caller.into()).params(&db);
+        let caller_a = caller_params[0];
+        let caller_m = caller_params[1];
+        let hir = caller.effects(&db).data(&db)[0].key_ty.to_opt().unwrap();
+        let span: crate::span::DynLazySpan<'_> = caller.span().name().into();
+
+        let render = |func: crate::hir_def::Func<'_>, args: Vec<TyId<'_>>| {
+            let key = SemanticInstanceKey::of(
+                &db,
+                BodyOwner::Func(func, None),
+                GenericSubst::for_owner(&db, func.into(), args),
+                EffectProviderSubst::empty(&db),
+                ImplEnv::empty(&db, func.scope()),
+                EvidenceList::none(&db),
+            );
+            let inv = ConstInvocation::new(&db, key, Vec::new());
+            let expr = ConstExprId::new(&db, ConstExpr::Invocation(inv));
+            let const_ty = ConstTyId::new(&db, ConstTyData::Abstract(expr, TyId::usize(&db)));
+            let carrier = TyId::app(&db, bucket_ty, TyId::const_ty(&db, const_ty));
+            let diag = BodyDiag::MissingEffect {
+                primary: span.clone(),
+                func,
+                key: Box::new(EffectDiagKey::Type {
+                    hir,
+                    carrier,
+                    qualify_assoc_tys: false,
+                    scope: caller.scope(),
+                }),
+                mode: ModeMarker::None,
+                site: MissingEffectSite::Function,
+                compile_time_only: false,
+            };
+            diag.to_complete(&db).message
+        };
+
+        let impl_msg = render(impl_width.unwrap(), vec![caller_m]);
+        assert!(
+            impl_msg.contains("Bucket<ImplLeft::width<const M: usize>()>"),
+            "unexpected impl message: {impl_msg}"
+        );
+
+        let generic_msg = render(generic_impl_width.unwrap(), vec![caller_a, caller_m]);
+        assert!(
+            generic_msg.contains("Bucket<GenericImplLeft<A>::width<const M: usize>()>"),
+            "unexpected generic impl message: {generic_msg}"
+        );
+
+        let trait_impl_msg = render(trait_impl_width.unwrap(), vec![caller_m]);
+        assert!(
+            trait_impl_msg.contains("Bucket<<ImplLeft as Marker>::width<const M: usize>()>"),
+            "unexpected impl trait message: {trait_impl_msg}"
+        );
+    }
+
+    #[test]
+    fn cross_ingot_effect_diag_distinguishes_transitive_and_unlinked_same_named_ingots() {
+        use common::{
+            InputDb,
+            dependencies::{DependencyAlias, DependencyArguments},
+        };
+        use url::Url;
+
+        let mut db = HirAnalysisTestDb::default();
+        let common_a_url = Url::parse("file:///vendor-a/common/").unwrap();
+        let common_b_url = Url::parse("file:///vendor-b/common/").unwrap();
+        let alpha_url = Url::parse("file:///alpha/").unwrap();
+        let beta_url = Url::parse("file:///beta/").unwrap();
+        let unlinked_a_url = Url::parse("file:///unlinked-a/common/").unwrap();
+        let unlinked_b_url = Url::parse("file:///unlinked-b/common/").unwrap();
+        let app_url = Url::parse("file:///app/").unwrap();
+
+        for (url, name) in [
+            (&common_a_url, "common"),
+            (&common_b_url, "common"),
+            (&unlinked_a_url, "common"),
+            (&unlinked_b_url, "common"),
+        ] {
+            db.workspace().touch(
+                &mut db,
+                url.join("fe.toml").unwrap(),
+                Some(format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n")),
+            );
+            db.workspace().touch(
+                &mut db,
+                url.join("src/lib.fe").unwrap(),
+                Some("pub trait Store<T> {}\n".into()),
+            );
+        }
+
+        db.workspace().touch(
+            &mut db,
+            alpha_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"alpha\"\nversion = \"0.1.0\"\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            alpha_url.join("src/lib.fe").unwrap(),
+            Some("pub fn read_alpha<T>() uses (s: common::Store<T>) {}\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            beta_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"beta\"\nversion = \"0.1.0\"\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            beta_url.join("src/lib.fe").unwrap(),
+            Some("pub fn read_beta<T>() uses (s: common::Store<T>) {}\n".into()),
+        );
+        db.workspace().touch(
+            &mut db,
+            app_url.join("fe.toml").unwrap(),
+            Some("[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n".into()),
+        );
+        let app_lib = db.workspace().touch(
+            &mut db,
+            app_url.join("src/lib.fe").unwrap(),
+            Some(
+                r#"
+fn caller<A>() {
+    alpha::read_alpha<A>()
+    beta::read_beta<A>()
+}
+"#
+                .into(),
+            ),
+        );
+
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &alpha_url,
+            &common_a_url,
+            DependencyAlias::new("common"),
+            DependencyArguments::default(),
+        );
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &beta_url,
+            &common_b_url,
+            DependencyAlias::new("common"),
+            DependencyArguments::default(),
+        );
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &app_url,
+            &alpha_url,
+            DependencyAlias::new("alpha"),
+            DependencyArguments::default(),
+        );
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &app_url,
+            &beta_url,
+            DependencyAlias::new("beta"),
+            DependencyArguments::default(),
+        );
+
+        let (app_mod, _) = db.top_mod(app_lib);
+        use crate::analysis::analysis_pass::ModuleAnalysisPass;
+        let diags = crate::analysis::analysis_pass::ParsingPass {}.run_on_module(&db, app_mod);
+        assert!(
+            diags.is_empty(),
+            "unexpected parse diags: {:?}",
+            diags
+                .iter()
+                .map(|d| d.to_complete(&db).message)
+                .collect::<Vec<_>>()
+        );
+        let caller = app_mod
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Func(f) => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let body_diags = crate::analysis::ty::ty_check::check_func_body(&db, caller);
+        let messages: Vec<String> = body_diags
+            .0
+            .iter()
+            .map(|d| d.to_complete(&db).message)
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("missing effect `alpha->common::Store<A>`")),
+            "expected alpha->common::Store<A>, got {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("missing effect `beta->common::Store<A>`")),
+            "expected beta->common::Store<A>, got {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| m.contains("`common::Store<A>`")),
+            "unexpected ambiguous common::Store<A> in {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| m.contains("lib::Store<A>")),
+            "unexpected lib::Store<A> fallback in {messages:?}"
+        );
+
+        let caller_a = collect_generic_params(&db, caller.into()).params(&db)[0];
+        let alpha_lib = db
+            .workspace()
+            .get(&db, &alpha_url.join("src/lib.fe").unwrap())
+            .unwrap();
+        let (alpha_mod, _) = db.top_mod(alpha_lib);
+        let hir = alpha_mod
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Func(f) => f.effects(&db).data(&db)[0].key_ty.to_opt(),
+                _ => None,
+            })
+            .unwrap();
+
+        let render_unlinked = |url: &Url| {
+            let file = db
+                .workspace()
+                .get(&db, &url.join("src/lib.fe").unwrap())
+                .unwrap();
+            let (top_mod, _) = db.top_mod(file);
+            let trait_def = top_mod
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    ItemKind::Trait(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            let inst = TraitInstId::new(
+                &db,
+                trait_def,
+                vec![TyId::invalid(&db, InvalidCause::Other), caller_a],
+                IndexMap::new(),
+                ModeMarker::None,
+            );
+            EffectDiagKey::Trait {
+                hir,
+                inst,
+                qualify_assoc_tys: false,
+                scope: caller.scope(),
+            }
+            .pretty_print(&db)
+        };
+        assert_eq!(
+            render_unlinked(&unlinked_a_url),
+            "common@0.1.0 (file:///unlinked-a/common)::Store<A>"
+        );
+        assert_eq!(
+            render_unlinked(&unlinked_b_url),
+            "common@0.1.0 (file:///unlinked-b/common)::Store<A>"
+        );
+    }
 }

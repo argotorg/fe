@@ -188,7 +188,7 @@ pub fn check_func_body<'db>(
                         == FuncBodyDiag::Body(BodyDiag::MissingEffect {
                             primary: primary.clone(),
                             func: *callee,
-                            key: *key,
+                            key: key.clone(),
                             mode: ModeMarker::None,
                             site: *site,
                             compile_time_only: *compile_time_only,
@@ -2058,7 +2058,8 @@ pub struct TyChecker<'db> {
     /// The provider each effect of a `mut?` call at `ref` resolved to, by the
     /// call and the effect's binding index, which a raise to `mut` requires
     /// mutable as resolution does.
-    effect_providers: FxHashMap<(ExprId, u32), ProvidedEffect<'db>>,
+    effect_providers:
+        FxHashMap<(ExprId, u32), (ProvidedEffect<'db>, super::diagnostics::EffectDiagKey<'db>)>,
     /// The unsafe split whose `mut` binding is asking its accesses for
     /// `mut`, which the errors that asks for name.
     split_demand: Option<ExprId>,
@@ -9140,7 +9141,61 @@ impl<'db> TyCheckerFinalizer<'db> {
         for (_, _, diag) in std::mem::take(&mut checker.missing_effects) {
             checker.push_diag(diag);
         }
-        let mut prober = env::Prober::new(&mut checker.table, checker.env.scope());
+        let scope = checker.env.scope();
+        let mut prober = env::Prober::new(&mut checker.table, scope);
+        for diag in &mut checker.diags {
+            if let FuncBodyDiag::Body(body_diag) = diag {
+                match body_diag {
+                    BodyDiag::MissingEffect {
+                        func,
+                        key,
+                        compile_time_only,
+                        ..
+                    } => {
+                        **key = key.fold_and_normalize(checker.db, &mut prober, assumptions);
+                        if let Some(is_ct) = key.is_compile_time_only(checker.db, *func) {
+                            *compile_time_only = is_ct;
+                        }
+                    }
+                    BodyDiag::AmbiguousEffect { key, .. }
+                    | BodyDiag::EffectMutabilityMismatch { key, .. }
+                    | BodyDiag::LateClosureEffect { key, .. }
+                    | BodyDiag::EffectProviderMismatch { key, .. } => {
+                        **key = key.fold_and_normalize(checker.db, &mut prober, assumptions);
+                    }
+                    BodyDiag::MissingRow {
+                        row,
+                        qualified,
+                        qualify_assoc_tys,
+                        scope: diag_scope,
+                        ..
+                    } => {
+                        let inst = row.inst.fold_with(checker.db, &mut prober);
+                        row.inst = super::effects::normalize_effect_identity_trait(
+                            checker.db,
+                            inst,
+                            *diag_scope,
+                            assumptions,
+                            None,
+                        );
+                        *qualified = super::effects::rows::row_needs_qualification(
+                            checker.db,
+                            *row,
+                            *diag_scope,
+                            assumptions,
+                        );
+                        *qualify_assoc_tys = super::effects::rows::row_qualify_assoc_tys(
+                            checker.db,
+                            *row,
+                            *qualified,
+                            *diag_scope,
+                            assumptions,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
         let path_bounds = checker
             .env
             .take_path_bounds()

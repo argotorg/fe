@@ -1,6 +1,5 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 27
 expression: diags
 input_file: fixtures/ty_check/acceptance.fe
 ---
@@ -28,8 +27,8 @@ error[8-0036]: missing effect `Key` required by `start`
 63 │     for x in xs.by(d) {
    │              ^^ `start` requires effect `Key` to be in scope
    │
-   = require it in this function's signature with `uses Key`, so that its callers provide it
-   = or provide it to a block of this function with `with (Key = value) { .. }`
+   = require `Key` in the enclosing `uses` clause
+   = or provide `Key` locally in a `with` block
 
 error[8-0036]: missing effect `Key` required by `has`
    ┌─ acceptance.fe:63:14
@@ -37,8 +36,8 @@ error[8-0036]: missing effect `Key` required by `has`
 63 │     for x in xs.by(d) {
    │              ^^ `has` requires effect `Key` to be in scope
    │
-   = require it in this function's signature with `uses Key`, so that its callers provide it
-   = or provide it to a block of this function with `with (Key = value) { .. }`
+   = require `Key` in the enclosing `uses` clause
+   = or provide `Key` locally in a `with` block
 
 error[8-0036]: missing effect `Key` required by `next`
    ┌─ acceptance.fe:63:14
@@ -46,8 +45,8 @@ error[8-0036]: missing effect `Key` required by `next`
 63 │     for x in xs.by(d) {
    │              ^^ `next` requires effect `Key` to be in scope
    │
-   = require it in this function's signature with `uses Key`, so that its callers provide it
-   = or provide it to a block of this function with `with (Key = value) { .. }`
+   = require `Key` in the enclosing `uses` clause
+   = or provide `Key` locally in a `with` block
 
 error[8-0036]: missing effect `Key` required by `at`
    ┌─ acceptance.fe:63:14
@@ -55,8 +54,8 @@ error[8-0036]: missing effect `Key` required by `at`
 63 │     for x in xs.by(d) {
    │              ^^ `at` requires effect `Key` to be in scope
    │
-   = require it in this function's signature with `uses Key`, so that its callers provide it
-   = or provide it to a block of this function with `with (Key = value) { .. }`
+   = require `Key` in the enclosing `uses` clause
+   = or provide `Key` locally in a `with` block
 
 error[8-0105]: this call instantiates its callee at the `#[view]` type `Span`
     ┌─ acceptance.fe:106:5

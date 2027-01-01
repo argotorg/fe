@@ -1,9 +1,14 @@
 use super::{
     adt_def::AdtCycleMember,
-    effects::rows::RowKey,
+    effects::{
+        EffectPatternKey, normalize_effect_identity_trait, normalize_effect_identity_ty,
+        rows::{RowKey, has_ambiguous_assoc_ty, row_needs_qualification, row_qualify_assoc_tys},
+    },
+    fold::{TyFoldable, TyFolder},
     provider::AddressSpace,
     shape::Shape,
     trait_def::TraitInstId,
+    trait_resolution::PredicateListId,
     ty_check::{RecordLike, TraitOps},
     ty_def::{BorrowKind, ConstAbort, Kind, TyData, TyId},
 };
@@ -13,7 +18,7 @@ use crate::{analysis::name_resolution::diagnostics::PathResDiag, hir_def::ItemKi
 use crate::{analysis::ty::ty_check::EffectParamOwner, span::DynLazySpan};
 use crate::{
     analysis::{HirAnalysisDb, semantic::SemanticDiagnosticId},
-    hir_def::Trait,
+    hir_def::{Trait, scope_graph::ScopeId},
 };
 use crate::{
     core::hir_def::{
@@ -670,6 +675,263 @@ pub enum MissingEffectSite {
     Function,
 }
 
+/// Caller-instantiated effect key carried by call-site diagnostics, falling
+/// back to the callee's written syntax node when invalid or unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum EffectDiagKey<'db> {
+    Type {
+        hir: HirTypeId<'db>,
+        carrier: TyId<'db>,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    },
+    Trait {
+        hir: HirTypeId<'db>,
+        inst: TraitInstId<'db>,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    },
+    Row {
+        hir: HirTypeId<'db>,
+        row: RowKey<'db>,
+        qualified: bool,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    },
+    Written(HirTypeId<'db>),
+}
+
+impl<'db> EffectDiagKey<'db> {
+    pub fn written(hir: HirTypeId<'db>) -> Self {
+        Self::Written(hir)
+    }
+
+    pub fn from_pattern(
+        db: &'db dyn HirAnalysisDb,
+        hir: HirTypeId<'db>,
+        pattern: &EffectPatternKey<'db>,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> Self {
+        match pattern {
+            EffectPatternKey::Type(key) => {
+                if key.carrier.has_invalid(db) {
+                    Self::Written(hir)
+                } else {
+                    Self::Type {
+                        hir,
+                        carrier: key.carrier,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(
+                            db,
+                            &key.carrier,
+                            scope,
+                            assumptions,
+                        ),
+                        scope,
+                    }
+                }
+            }
+            EffectPatternKey::Trait(key) => {
+                let inst = key.to_trait_inst(db);
+                if trait_key_has_invalid(db, inst) {
+                    Self::Written(hir)
+                } else {
+                    Self::Trait {
+                        hir,
+                        inst,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(db, &inst, scope, assumptions),
+                        scope,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn from_row(
+        db: &'db dyn HirAnalysisDb,
+        hir: HirTypeId<'db>,
+        row: RowKey<'db>,
+        qualified: bool,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    ) -> Self {
+        if row.inst.self_ty(db).has_invalid(db)
+            || trait_key_has_invalid(db, row.inst)
+            || row.name(db).is_none()
+        {
+            Self::Written(hir)
+        } else {
+            Self::Row {
+                hir,
+                row,
+                qualified,
+                qualify_assoc_tys,
+                scope,
+            }
+        }
+    }
+
+    pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
+        use super::ty_def::TyPrintOptions;
+        match self {
+            Self::Type {
+                carrier,
+                qualify_assoc_tys,
+                scope,
+                ..
+            } => carrier.pretty_print_with_opts(
+                db,
+                TyPrintOptions {
+                    qualify_assoc_tys,
+                    scope: Some(scope),
+                },
+            ),
+            Self::Trait {
+                inst,
+                qualify_assoc_tys,
+                scope,
+                ..
+            } => inst.pretty_print_with_opts(
+                db,
+                false,
+                TyPrintOptions {
+                    qualify_assoc_tys,
+                    scope: Some(scope),
+                },
+            ),
+            Self::Row {
+                row,
+                qualified,
+                qualify_assoc_tys,
+                scope,
+                ..
+            } => row.pretty_print_with(
+                db,
+                qualified,
+                TyPrintOptions {
+                    qualify_assoc_tys,
+                    scope: Some(scope),
+                },
+            ),
+            Self::Written(hir) => hir.pretty_print(db),
+        }
+    }
+
+    pub fn is_compile_time_only(self, db: &'db dyn HirAnalysisDb, func: Func<'db>) -> Option<bool> {
+        match self {
+            Self::Type { carrier, .. } => Some(carrier.is_core_compile_time_root(db)),
+            Self::Trait { inst, .. } => {
+                Some(is_compile_time_only_trait(db, func.scope(), inst.def(db)))
+            }
+            Self::Row { .. } => Some(false),
+            Self::Written(_) => None,
+        }
+    }
+
+    pub fn pattern_is_compile_time_only(
+        db: &'db dyn HirAnalysisDb,
+        func: Func<'db>,
+        pattern: &EffectPatternKey<'db>,
+    ) -> bool {
+        match pattern {
+            EffectPatternKey::Type(key) => key.carrier.is_core_compile_time_root(db),
+            EffectPatternKey::Trait(key) => is_compile_time_only_trait(db, func.scope(), key.def),
+        }
+    }
+
+    pub fn fold_and_normalize<F: TyFolder<'db>>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        folder: &mut F,
+        assumptions: PredicateListId<'db>,
+    ) -> Self {
+        match self {
+            Self::Type {
+                hir,
+                carrier,
+                scope,
+                ..
+            } => {
+                let carrier = carrier.fold_with(db, folder);
+                let carrier = normalize_effect_identity_ty(db, carrier, scope, assumptions, None);
+                if carrier.has_invalid(db) {
+                    Self::Written(hir)
+                } else {
+                    Self::Type {
+                        hir,
+                        carrier,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(db, &carrier, scope, assumptions),
+                        scope,
+                    }
+                }
+            }
+            Self::Trait {
+                hir, inst, scope, ..
+            } => {
+                let inst = inst.fold_with(db, folder);
+                let inst = normalize_effect_identity_trait(db, inst, scope, assumptions, None);
+                if trait_key_has_invalid(db, inst) {
+                    Self::Written(hir)
+                } else {
+                    Self::Trait {
+                        hir,
+                        inst,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(db, &inst, scope, assumptions),
+                        scope,
+                    }
+                }
+            }
+            Self::Row {
+                hir, row, scope, ..
+            } => {
+                let inst = row.inst.fold_with(db, folder);
+                let inst = normalize_effect_identity_trait(db, inst, scope, assumptions, None);
+                if inst.self_ty(db).has_invalid(db)
+                    || trait_key_has_invalid(db, inst)
+                    || row.name(db).is_none()
+                {
+                    Self::Written(hir)
+                } else {
+                    let row = RowKey { inst, row: row.row };
+                    let qualified = row_needs_qualification(db, row, scope, assumptions);
+                    let qualify_assoc_tys =
+                        row_qualify_assoc_tys(db, row, qualified, scope, assumptions);
+                    Self::Row {
+                        hir,
+                        row,
+                        qualified,
+                        qualify_assoc_tys,
+                        scope,
+                    }
+                }
+            }
+            Self::Written(hir) => Self::Written(hir),
+        }
+    }
+}
+
+fn is_compile_time_only_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    def: Trait<'db>,
+) -> bool {
+    use crate::analysis::ty::corelib::resolve_core_trait;
+    let def = Some(def);
+    resolve_core_trait(db, scope, &["reflect", "Reflect"]) == def
+        || resolve_core_trait(db, scope, &["asset", "Assets"]) == def
+}
+
+/// Checks only the trait arguments and associated type bindings of a trait
+/// effect key: `args[0]` (`Self`) is intentionally populated with an invalid
+/// sentinel by `TraitKeySchema::into_trait_inst`.
+fn trait_key_has_invalid<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> bool {
+    inst.args(db)[1..].iter().any(|ty| ty.has_invalid(db))
+        || inst
+            .assoc_type_bindings(db)
+            .values()
+            .any(|ty| ty.has_invalid(db))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum BodyDiag<'db> {
     TypeMismatch {
@@ -792,12 +1054,11 @@ pub enum BodyDiag<'db> {
     },
 
     /// A call's missing effect, which the call needs at `mode`: `mut?` when
-    /// each body of a `mut?` caller needs it at its own mode. `in_drop`: the
-    /// caller is a `drop`, which declares no effects.
+    /// each body of a `mut?` caller needs it at its own mode.
     MissingEffect {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         mode: ModeMarker,
         site: MissingEffectSite,
         compile_time_only: bool,
@@ -808,19 +1069,22 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
         row: RowKey<'db>,
-        in_drop: bool,
+        qualified: bool,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+        site: MissingEffectSite,
     },
 
     AmbiguousEffect {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
     },
 
     EffectMutabilityMismatch {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         provided_span: Option<DynLazySpan<'db>>,
         /// The `mut?` choice that leaves the provider read-only, if one does.
         read_only: Option<ReadOnlyProvider<'db>>,
@@ -834,7 +1098,7 @@ pub enum BodyDiag<'db> {
     LateClosureEffect {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         is_mut: bool,
         closure: DynLazySpan<'db>,
         /// Where the string literal the call waits on is written, if it does.
@@ -853,7 +1117,7 @@ pub enum BodyDiag<'db> {
     EffectProviderMismatch {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         expected: TyId<'db>,
         given: TyId<'db>,
         provided_span: Option<DynLazySpan<'db>>,

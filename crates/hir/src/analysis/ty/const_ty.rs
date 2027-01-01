@@ -4,8 +4,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 
 use crate::core::hir_def::{
-    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait, IntegerId, LitKind,
-    Partial, PathId, Stmt, UnOp,
+    BinOp, Body, Const, Expr, ExprId, GenericArg, GenericArgListId, GenericParamOwner, IdentId,
+    ImplTrait, IntegerId, LitKind, Partial, PathId, Stmt, UnOp,
 };
 use salsa::SalsaValue;
 
@@ -37,7 +37,7 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb, revealed_const_fault_with_span},
-    name_resolution::{PathRes, resolve_path},
+    name_resolution::{PathRes, method_selection::MethodCandidate, resolve_path},
     semantic::{
         BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, EvalFailure,
         EvalOutcome, GenericSubst, ImplEnv, PrimitiveFault, SConst, SemConstId, SemConstScalar,
@@ -340,7 +340,11 @@ impl<'db> LoweringContext<'db> {
     }
 }
 
-fn pretty_print_const_arg<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> String {
+fn pretty_print_const_arg<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    opts: super::ty_def::TyPrintOptions<'db>,
+) -> String {
     match ty.data(db) {
         TyData::ConstTy(const_ty) if matches!(const_ty.data(db), ConstTyData::TyParam(param, _) if param.is_normal()) =>
         {
@@ -349,7 +353,7 @@ fn pretty_print_const_arg<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Str
             };
             param.name.data(db).to_string()
         }
-        _ => ty.pretty_print(db).to_string(),
+        _ => ty.pretty_print_with_opts(db, opts),
     }
 }
 
@@ -357,6 +361,7 @@ fn generic_const_param_display_map<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     generic_args: &[TyId<'db>],
+    opts: super::ty_def::TyPrintOptions<'db>,
 ) -> FxHashMap<IdentId<'db>, String> {
     if generic_args.is_empty() {
         return FxHashMap::default();
@@ -383,7 +388,7 @@ fn generic_const_param_display_map<'db>(
             };
             generic_args
                 .get(idx)
-                .map(|arg| (param.name, pretty_print_const_arg(db, *arg)))
+                .map(|arg| (param.name, pretty_print_const_arg(db, *arg, opts)))
         })
         .collect()
 }
@@ -393,11 +398,15 @@ fn pretty_print_const_body_expr<'db>(
     body: Body<'db>,
     expr_id: crate::hir_def::ExprId,
     generic_param_display: &FxHashMap<IdentId<'db>, String>,
+    capture: &ConstCaptureEnv<'db>,
+    opts: super::ty_def::TyPrintOptions<'db>,
 ) -> Option<String> {
     ConstBodyExprPrinter {
         db,
         body,
         generic_param_display,
+        capture,
+        opts,
     }
     .pretty_print(expr_id)
 }
@@ -406,9 +415,27 @@ struct ConstBodyExprPrinter<'a, 'db> {
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     generic_param_display: &'a FxHashMap<IdentId<'db>, String>,
+    capture: &'a ConstCaptureEnv<'db>,
+    opts: super::ty_def::TyPrintOptions<'db>,
 }
 
 impl<'a, 'db> ConstBodyExprPrinter<'a, 'db> {
+    fn diag_opts(&self) -> super::ty_def::TyPrintOptions<'db> {
+        super::ty_def::TyPrintOptions {
+            qualify_assoc_tys: true,
+            scope: self.opts.scope,
+        }
+    }
+
+    fn subst<T: super::fold::TyFoldable<'db> + Copy>(&self, value: T) -> T {
+        match self.capture {
+            ConstCaptureEnv::Bound(subst) => {
+                substitute_complete(self.db, value, subst).unwrap_or(value)
+            }
+            ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => value,
+        }
+    }
+
     fn pretty_print(&self, expr_id: crate::hir_def::ExprId) -> Option<String> {
         let Partial::Present(expr) = expr_id.data(self.db, self.body) else {
             return None;
@@ -431,11 +458,24 @@ impl<'a, 'db> ConstBodyExprPrinter<'a, 'db> {
                 Some(format!("({lhs} {} {rhs})", op.pretty_print()))
             }
             Expr::Un(expr, op) => Some(pretty_print_un_op(*op, self.pretty_print(*expr)?)),
-            Expr::Cast(expr, to) => Some(format!(
-                "({} as {})",
-                self.pretty_print(*expr)?,
-                to.to_opt()?.pretty_print(self.db)
-            )),
+            Expr::Cast(expr, to) => {
+                let inner = self.pretty_print(*expr)?;
+                let to_hir = to.to_opt()?;
+                let to_str = if self.opts.scope.is_some() {
+                    let opts = self.diag_opts();
+                    let assumptions = const_body_assumptions(self.db, self.body.scope());
+                    let to_ty = super::ty_lower::lower_hir_ty(
+                        self.db,
+                        to_hir,
+                        self.body.scope(),
+                        assumptions,
+                    );
+                    self.subst(to_ty).pretty_print_with_opts(self.db, opts)
+                } else {
+                    to_hir.pretty_print(self.db)
+                };
+                Some(format!("({inner} as {to_str})"))
+            }
             Expr::Block(stmts, _) if stmts.len() == 1 => match stmts[0].data(self.db, self.body) {
                 Partial::Present(Stmt::Expr(tail_expr)) => self.pretty_print(*tail_expr),
                 Partial::Present(_) | Partial::Absent => None,
@@ -449,11 +489,230 @@ impl<'a, 'db> ConstBodyExprPrinter<'a, 'db> {
             && let Some(ident) = path.as_ident(self.db)
             && let Some(replacement) = self.generic_param_display.get(&ident)
         {
-            replacement.clone()
-        } else {
-            path.pretty_print(self.db)
+            return replacement.clone();
+        }
+        if self.opts.scope.is_none() {
+            return path.pretty_print(self.db);
+        }
+        let opts = self.diag_opts();
+        let assumptions = const_body_assumptions(self.db, self.body.scope());
+        let Ok(res) = resolve_path(self.db, path, self.body.scope(), assumptions, true) else {
+            return path.pretty_print(self.db);
+        };
+        match res {
+            PathRes::Method(recv_ty, cand) => {
+                let recv_ty = self.subst(recv_ty);
+                let name = cand.name(self.db);
+                let owner = match &cand {
+                    MethodCandidate::InherentMethod(m) => Some(m.def.generic_owner()),
+                    MethodCandidate::TraitMethod(tc) | MethodCandidate::NeedsConfirmation(tc) => {
+                        Some(tc.method.into())
+                    }
+                };
+                let generic_args =
+                    self.pretty_print_generic_args(path.generic_args(self.db), owner, assumptions);
+                match cand {
+                    MethodCandidate::InherentMethod(_) => format!(
+                        "{}::{}{generic_args}",
+                        recv_ty.pretty_print_with_opts(self.db, opts),
+                        name.data(self.db)
+                    ),
+                    MethodCandidate::TraitMethod(tc) | MethodCandidate::NeedsConfirmation(tc) => {
+                        let inst = self.subst(tc.inst.value);
+                        format!(
+                            "<{} as {}>::{}{generic_args}",
+                            recv_ty.pretty_print_with_opts(self.db, opts),
+                            inst.pretty_print_with_opts(self.db, false, opts),
+                            name.data(self.db)
+                        )
+                    }
+                }
+            }
+            PathRes::Func(func_ty) => {
+                let func_ty = self.subst(func_ty);
+                let (base, args) = func_ty.decompose_ty_app(self.db);
+                if let TyData::TyBase(TyBase::Func(func_def)) = base.data(self.db)
+                    && let Some(name) = func_def.name(self.db)
+                {
+                    let params = func_def.params(self.db);
+                    let visible: Vec<TyId<'db>> = args
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter_map(|(idx, arg)| {
+                            let is_hidden = params.get(idx).is_some_and(|param_ty| {
+                                matches!(
+                                    param_ty.data(self.db),
+                                    TyData::TyParam(param) if param.is_effect_provider()
+                                )
+                            });
+                            (!is_hidden).then_some(arg)
+                        })
+                        .collect();
+                    let (qualified, consumed) = super::ty_def::callable_display_name(
+                        self.db,
+                        func_def.scope(),
+                        name,
+                        &visible,
+                        opts,
+                    );
+                    let explicit_args = self.pretty_print_generic_args(
+                        path.generic_args(self.db),
+                        Some(func_def.generic_owner()),
+                        assumptions,
+                    );
+                    let generic_args = if !explicit_args.is_empty() {
+                        explicit_args
+                    } else {
+                        let tail: Vec<String> = visible[consumed..]
+                            .iter()
+                            .map(|arg| pretty_print_const_arg(self.db, *arg, opts))
+                            .collect();
+                        format_generic_arg_list(&tail)
+                    };
+                    format!("{qualified}{generic_args}")
+                } else {
+                    path.pretty_print(self.db)
+                }
+            }
+            PathRes::TraitMethod(inst, func) => {
+                let inst = self.subst(inst);
+                let args = self.pretty_print_generic_args(
+                    path.generic_args(self.db),
+                    Some(func.into()),
+                    assumptions,
+                );
+                let name = func
+                    .name(self.db)
+                    .to_opt()
+                    .map_or("<fn>", |n| n.data(self.db));
+                format!(
+                    "<{} as {}>::{name}{args}",
+                    inst.self_ty(self.db).pretty_print_with_opts(self.db, opts),
+                    inst.pretty_print_with_opts(self.db, false, opts)
+                )
+            }
+            PathRes::Const(const_def, _) => {
+                if let Some(name) = const_def.name(self.db).to_opt() {
+                    super::ty_def::item_display_name(self.db, const_def.scope(), name, opts)
+                } else {
+                    path.pretty_print(self.db)
+                }
+            }
+            PathRes::InherentConst(recv_ty, _, name) => format!(
+                "{}::{}",
+                self.subst(recv_ty).pretty_print_with_opts(self.db, opts),
+                name.data(self.db)
+            ),
+            PathRes::TraitConst(recv_ty, inst, name) => {
+                let recv_str = self.subst(recv_ty).pretty_print_with_opts(self.db, opts);
+                let inst = self.subst(inst);
+                format!(
+                    "<{recv_str} as {}>::{}",
+                    inst.pretty_print_with_opts(self.db, false, opts),
+                    name.data(self.db)
+                )
+            }
+            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+                self.subst(ty).pretty_print_with_opts(self.db, opts)
+            }
+            PathRes::EnumVariant(v) => format!(
+                "{}::{}",
+                self.subst(v.ty).pretty_print_with_opts(self.db, opts),
+                v.variant.name(self.db).unwrap_or("_")
+            ),
+            PathRes::Trait(inst) => self
+                .subst(inst)
+                .pretty_print_with_opts(self.db, false, opts),
+            PathRes::Mod(_) | PathRes::FuncParam(..) => path.pretty_print(self.db),
         }
     }
+
+    fn pretty_print_generic_args(
+        &self,
+        args: GenericArgListId<'db>,
+        owner: Option<GenericParamOwner<'db>>,
+        assumptions: PredicateListId<'db>,
+    ) -> String {
+        if !args.is_given(self.db) || args.is_empty(self.db) {
+            return String::new();
+        }
+        let opts = self.diag_opts();
+        let lowered = super::ty_lower::lower_generic_arg_list(
+            self.db,
+            args,
+            owner,
+            self.body.scope(),
+            assumptions,
+            &LoweringContext::new(),
+        );
+        let rendered: Vec<String> = args
+            .data(self.db)
+            .iter()
+            .zip(lowered)
+            .map(|(arg, lowered_ty)| match arg {
+                GenericArg::Type(t) => {
+                    if !t.ty.is_present() {
+                        "<missing>".to_string()
+                    } else {
+                        pretty_print_const_arg(self.db, self.subst(lowered_ty), opts)
+                    }
+                }
+                GenericArg::Const(c) => ConstTyId::unevaluated(
+                    self.db,
+                    c.value,
+                    None,
+                    None,
+                    self.capture.clone(),
+                    UnevaluatedConstPolicy::Evaluate,
+                )
+                .pretty_print_with_mode_and_opts(
+                    self.db,
+                    TypePrintMode::Symbolic,
+                    opts,
+                ),
+                GenericArg::AssocType(a) => {
+                    let name = a
+                        .name
+                        .to_opt()
+                        .map_or_else(|| "<missing>".to_string(), |n| n.data(self.db).to_string());
+                    let mode = a
+                        .mode
+                        .map_or_else(String::new, |mode| format!("<{}>", mode.keyword()));
+                    let ty = a.ty.to_opt().map_or_else(
+                        || "<missing>".to_string(),
+                        |hir_ty| {
+                            let ty = super::ty_lower::lower_hir_ty(
+                                self.db,
+                                hir_ty,
+                                self.body.scope(),
+                                assumptions,
+                            );
+                            self.subst(ty).pretty_print_with_opts(self.db, opts)
+                        },
+                    );
+                    format!("{name}{mode} = {ty}")
+                }
+                GenericArg::Mode(mode) => mode.keyword().to_string(),
+                GenericArg::Infer => "_".to_string(),
+                GenericArg::Kind(kind) => kind
+                    .clone()
+                    .to_opt()
+                    .map_or_else(|| "<missing>".to_string(), |k| k.pretty_print()),
+            })
+            .collect();
+        format_generic_arg_list(&rendered)
+    }
+}
+
+fn format_generic_arg_list(args: &[String]) -> String {
+    if args.is_empty() {
+        return String::new();
+    }
+    let inner = args.join(", ");
+    let lead = if inner.starts_with('<') { " " } else { "" };
+    let trail = if inner.ends_with('>') { " " } else { "" };
+    format!("<{lead}{inner}{trail}>")
 }
 
 /// Optional scalar reduction. A reached fault remains in the original term
@@ -3440,37 +3699,58 @@ impl<'db> ConstTyId<'db> {
     }
 
     pub fn pretty_print_with_mode(self, db: &'db dyn HirAnalysisDb, mode: TypePrintMode) -> String {
+        self.pretty_print_with_mode_and_opts(db, mode, super::ty_def::TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_mode_and_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mode: TypePrintMode,
+        opts: super::ty_def::TyPrintOptions<'db>,
+    ) -> String {
         if matches!(mode, TypePrintMode::Concrete)
             && let Some(env) = const_canon_env(db, self)
         {
             let concretized =
                 canonicalize_const_ty_for_mode(db, self, env, ConstCanonMode::Display);
             if concretized != self {
-                return concretized.pretty_print_with_mode(db, TypePrintMode::Symbolic);
+                return concretized.pretty_print_with_mode_and_opts(
+                    db,
+                    TypePrintMode::Symbolic,
+                    opts,
+                );
             }
         }
-        self.pretty_print_symbolic(db)
+        self.pretty_print_symbolic_with_opts(db, opts)
     }
 
     pub fn pretty_print_concrete(self, db: &'db dyn HirAnalysisDb) -> String {
         self.pretty_print_with_mode(db, TypePrintMode::Concrete)
     }
 
-    fn pretty_print_symbolic(self, db: &'db dyn HirAnalysisDb) -> String {
+    fn pretty_print_symbolic_with_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        opts: super::ty_def::TyPrintOptions<'db>,
+    ) -> String {
         match &self.data(db) {
             ConstTyData::TyVar(var, _) => var.pretty_print(),
             ConstTyData::TyParam(param, ty) => {
-                format!("const {}: {}", param.pretty_print(db), ty.pretty_print(db))
+                format!(
+                    "const {}: {}",
+                    param.pretty_print(db),
+                    ty.pretty_print_with_opts(db, opts)
+                )
             }
-            ConstTyData::Value(value) => value.value().pretty_print(db),
-            ConstTyData::Description(value) => value.pretty_print(db),
+            ConstTyData::Value(value) => value.value().pretty_print_with_opts(db, opts),
+            ConstTyData::Description(value) => value.pretty_print_with_opts(db, opts),
             ConstTyData::Invalid(_) => "<invalid>".to_string(),
             ConstTyData::Computation { description, .. } => match description.repr() {
-                ConstRepr::Value(value) => value.value().pretty_print(db),
-                ConstRepr::Term(term) => term.pretty_print_symbolic(db),
+                ConstRepr::Value(value) => value.value().pretty_print_with_opts(db, opts),
+                ConstRepr::Term(term) => term.pretty_print_symbolic_with_opts(db, opts),
                 ConstRepr::Deferred(_) => "<deferred>".to_string(),
             },
-            ConstTyData::Abstract(expr, _) => expr.pretty_print(db),
+            ConstTyData::Abstract(expr, _) => expr.pretty_print_with_opts(db, opts),
             ConstTyData::UnEvaluated {
                 body,
                 ty,
@@ -3481,7 +3761,10 @@ impl<'db> ConstTyId<'db> {
                 if let Some(const_def) = const_def
                     && let Some(name) = const_def.name(db).to_opt()
                 {
-                    return format!("const {}", name.data(db));
+                    return format!(
+                        "const {}",
+                        super::ty_def::item_display_name(db, const_def.scope(), name, opts)
+                    );
                 }
 
                 let expr = body.expr(db);
@@ -3493,23 +3776,25 @@ impl<'db> ConstTyId<'db> {
                     db,
                     *body,
                     expr,
-                    &generic_const_param_display_map(db, *body, generic_args),
+                    &generic_const_param_display_map(db, *body, generic_args, opts),
+                    capture,
+                    opts,
                 ) {
                     return rendered;
                 }
 
                 let fallback = self.evaluate(db, *ty);
                 if fallback != self {
-                    return fallback.pretty_print(db);
+                    return fallback.pretty_print_with_mode_and_opts(
+                        db,
+                        TypePrintMode::Concrete,
+                        opts,
+                    );
                 }
 
                 "const value".into()
             }
         }
-    }
-
-    pub(super) fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
-        self.pretty_print_with_mode(db, TypePrintMode::Concrete)
     }
 
     pub fn evaluate(self, db: &'db dyn HirAnalysisDb, expected_ty: Option<TyId<'db>>) -> Self {

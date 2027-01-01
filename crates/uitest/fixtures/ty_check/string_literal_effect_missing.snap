@@ -9,5 +9,5 @@ error[8-0036]: missing effect `Log` required by `apply`
 24 │     apply(|| "ab".note())
    │     ^^^^^^^^^^^^^^^^^^^^^ `apply` requires effect `Log` to be in scope
    │
-   = require it in this function's signature with `uses Log`, so that its callers provide it
-   = or provide it to a block of this function with `with (Log = value) { .. }`
+   = require `Log` in the enclosing `uses` clause
+   = or provide `Log` locally in a `with` block

@@ -114,27 +114,39 @@ impl<'db> ConstExprId<'db> {
     }
 
     pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
+        self.pretty_print_with_opts(db, crate::analysis::ty::ty_def::TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        opts: crate::analysis::ty::ty_def::TyPrintOptions<'db>,
+    ) -> String {
         match self.data(db) {
-            ConstExpr::Invocation(invocation) => pretty_print_const_fn_call(db, invocation),
+            ConstExpr::Invocation(invocation) => pretty_print_const_fn_call(db, invocation, opts),
             ConstExpr::ArithBinOp { op, lhs, rhs } => {
                 format!(
                     "({} {} {})",
-                    lhs.pretty_print(db),
+                    lhs.pretty_print_with_opts(db, opts),
                     op.bin_op().pretty_print(),
-                    rhs.pretty_print(db)
+                    rhs.pretty_print_with_opts(db, opts)
                 )
             }
             ConstExpr::UnOp { op, expr } => {
-                pretty_print_un_op(op.un_op(), expr.pretty_print(db).to_string())
+                pretty_print_un_op(op.un_op(), expr.pretty_print_with_opts(db, opts))
             }
             ConstExpr::Cast { expr, to } => {
-                format!("({} as {})", expr.pretty_print(db), to.pretty_print(db))
+                format!(
+                    "({} as {})",
+                    expr.pretty_print_with_opts(db, opts),
+                    to.pretty_print_with_opts(db, opts)
+                )
             }
             ConstExpr::Compare { op, lhs, rhs } => format!(
                 "({} {} {})",
-                lhs.pretty_print(db),
+                lhs.pretty_print_with_opts(db, opts),
                 op.symbol(),
-                rhs.pretty_print(db)
+                rhs.pretty_print_with_opts(db, opts)
             ),
             ConstExpr::Select {
                 cond,
@@ -142,26 +154,52 @@ impl<'db> ConstExprId<'db> {
                 otherwise,
             } => format!(
                 "(if {} {{ {} }} else {{ {} }})",
-                cond.pretty_print(db),
-                then.pretty_print(db),
-                otherwise.pretty_print(db)
+                cond.pretty_print_with_opts(db, opts),
+                then.pretty_print_with_opts(db, opts),
+                otherwise.pretty_print_with_opts(db, opts)
             ),
             ConstExpr::ArrayRepeat { value, len } => {
-                format!("[{}; {}]", value.pretty_print(db), len.pretty_print(db))
+                format!(
+                    "[{}; {}]",
+                    value.pretty_print_with_opts(db, opts),
+                    len.pretty_print_with_opts(db, opts)
+                )
             }
             ConstExpr::ArrayIndex { array, index } => {
-                format!("{}[{}]", array.pretty_print(db), index.pretty_print(db))
+                format!(
+                    "{}[{}]",
+                    array.pretty_print_with_opts(db, opts),
+                    index.pretty_print_with_opts(db, opts)
+                )
             }
-            ConstExpr::Field { value, index } => format!("{}.{index}", value.pretty_print(db)),
+            ConstExpr::Field { value, index } => {
+                format!("{}.{index}", value.pretty_print_with_opts(db, opts))
+            }
             ConstExpr::TraitConst(assoc) => {
                 let inst = assoc.inst();
                 let name = assoc.name();
-                format!("{}::{}", inst.self_ty(db).pretty_print(db), name.data(db))
+                let self_ty = inst.self_ty(db).pretty_print_with_opts(db, opts);
+                if opts.qualify_assoc_tys {
+                    format!(
+                        "<{self_ty} as {}>::{}",
+                        inst.pretty_print_with_opts(
+                            db,
+                            false,
+                            crate::analysis::ty::ty_def::TyPrintOptions {
+                                qualify_assoc_tys: true,
+                                scope: opts.scope,
+                            },
+                        ),
+                        name.data(db)
+                    )
+                } else {
+                    format!("{self_ty}::{}", name.data(db))
+                }
             }
             ConstExpr::InherentConst(use_) => {
                 format!(
                     "{}::{}",
-                    use_.receiver_ty().pretty_print(db),
+                    use_.receiver_ty().pretty_print_with_opts(db, opts),
                     use_.name().data(db)
                 )
             }
@@ -172,25 +210,32 @@ impl<'db> ConstExprId<'db> {
 fn pretty_print_const_fn_call<'db>(
     db: &'db dyn HirAnalysisDb,
     invocation: &ConstInvocation<'db>,
+    opts: crate::analysis::ty::ty_def::TyPrintOptions<'db>,
 ) -> String {
-    let name = match invocation.key.owner(db) {
-        BodyOwner::Func(func, _) => func
-            .name(db)
-            .to_opt()
-            .map_or("<unknown>", |n| n.data(db).as_str()),
-        _ => "<constant>",
+    let raw_generic_args = invocation.key.subst(db).generic_args(db);
+    let (name, consumed) = match invocation.key.owner(db) {
+        BodyOwner::Func(func, _) => func.name(db).to_opt().map_or_else(
+            || ("<unknown>".to_string(), 0),
+            |n| {
+                crate::analysis::ty::ty_def::callable_display_name(
+                    db,
+                    func.scope(),
+                    n,
+                    raw_generic_args,
+                    opts,
+                )
+            },
+        ),
+        _ => ("<constant>".to_string(), 0),
     };
-    let generic_args = invocation
-        .key
-        .subst(db)
-        .generic_args(db)
+    let generic_args = raw_generic_args[consumed..]
         .iter()
-        .map(|arg| arg.pretty_print(db).to_string())
+        .map(|arg| arg.pretty_print_with_opts(db, opts))
         .collect::<Vec<_>>();
     let args = invocation
         .args
         .iter()
-        .map(|arg| arg.pretty_print(db).to_string())
+        .map(|arg| arg.pretty_print_with_opts(db, opts))
         .collect::<Vec<_>>();
 
     format!(
