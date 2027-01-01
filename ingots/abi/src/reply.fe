@@ -1,0 +1,20 @@
+use core::codec::ReplyBuffer
+use core::contracts::ContractHost
+use core::ptr::MemBuffer
+use core::result::Result
+use ingot::error::SolError
+use ingot::layout::{SolEncode, encode_sol_return_to, sol_return_len}
+
+/// Size and encode a complete reply. The sink checks the committed length
+/// even when a handwritten encoder reports an inconsistent size.
+pub fn encode_reply<T: SolEncode>(_ value: T) -> Result<SolError, MemBuffer> {
+    encode_sol_return_to(value, ReplyBuffer::new(sol_return_len(value)))
+}
+
+/// Publish a complete answer or end the call without returning a partial one.
+pub fn return_reply<H: ContractHost, T: SolEncode>(_ host: H, _ value: T) -> ! {
+    match encode_reply(value) {
+        Result::Ok(bytes) => host.return_bytes(data: bytes.span()),
+        Result::Err(_) => host.abort(),
+    }
+}

@@ -1,0 +1,793 @@
+use core::codec::offsets::Offsets
+use core::codec::{ByteSink, write_be_u256}
+use core::derive::{Derive, complete_field_count, field_requirements}
+use core::marker::{Copy, Droppable}
+use core::meta::{
+    BindMode,
+    Code,
+    DiagSite,
+    Expr,
+    Init,
+    Item,
+    ParamBinding,
+    Pat,
+    PatScope,
+    Stmts,
+    Ty,
+    Where,
+    append,
+    bind_locals,
+    bind_param,
+    construct,
+    empty,
+    fail,
+    ident_eq,
+    ident_of,
+    init,
+    with_type_pat,
+}
+use core::reflect::{
+    AttrValueKind,
+    Reflect,
+    TypeKind,
+    attr_arg_count,
+    attr_name,
+    attr_value_kind,
+    field,
+    field_attr,
+    field_attr_count,
+    field_ty,
+    kind_of,
+}
+use core::result::Result
+use ingot::error::SolError
+use ingot::layout::{
+    SolCompat,
+    SolDecode,
+    SolEncode,
+    SolInput,
+    SolSpan,
+    SolLayout,
+    WORD_BYTES,
+    checked_add_len,
+    field_head_size,
+}
+
+// ============================================================================
+// Pure runtime helpers called by derived Solidity ABI implementations
+// ============================================================================
+
+/// Starts a two-pass Solidity ABI struct encode.
+pub fn sol_encode_head_init<K: ByteSink>(_ sink: own K, _ head_size: usize) -> Result<
+    SolError,
+    (K, usize),
+> {
+    Result::Ok((sink, head_size))
+}
+
+/// Encodes one field's head entry (inline fixed bytes or 32-byte BE offset).
+pub fn sol_encode_head_field<T: SolEncode, K: ByteSink>(
+    _ acc: own Result<SolError, (K, usize)>,
+    _ val: T,
+) -> Result<SolError, (K, usize)>
+uses K::E
+{
+    let (s, cur_offset) = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    if T::IS_FIXED {
+        return match val.encode_to(s) {
+            Result::Ok(next) => Result::Ok((next, cur_offset)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    let next = match write_be_u256(s, cur_offset as u256) {
+        Result::Ok(n) => n,
+        Result::Err(e) => {
+            return Result::Err(SolError::from_codec(e))
+        },
+    }
+    let flen = val.encoded_len()
+    let next_off = checked_add_len(cur_offset, flen)
+    Result::Ok((next, next_off))
+}
+
+/// Drops the running offset after Pass 1 completes.
+pub fn sol_encode_finish_head<K: ByteSink>(_ acc: own Result<SolError, (K, usize)>) -> Result<
+    SolError,
+    K,
+> {
+    match acc {
+        Result::Ok((s, _off)) => Result::Ok(s),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+/// Encodes one dynamic field's tail payload (no-op for fixed fields).
+pub fn sol_encode_tail_field<T: SolEncode, K: ByteSink>(
+    _ acc: own Result<SolError, K>,
+    _ val: T,
+) -> Result<SolError, K>
+uses K::E
+{
+    let s = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    if T::IS_FIXED {
+        Result::Ok(s)
+    } else {
+        val.encode_to(s)
+    }
+}
+
+/// A permissive dynamic field can read to the end of the current tuple.
+pub fn sol_decode_perm_field<T: SolDecode, S: SolInput>(
+    _ input: S,
+    _ span: SolSpan<S>,
+    _ at: usize,
+) -> Result<SolError, T> {
+    if T::IS_FIXED {
+        return input.permissive<T>(span, at, T::HEAD_SIZE)
+    }
+    let start = match input.offset_at(span, at) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    let size = span.len() - start
+    input.permissive<T>(span, start, size)
+}
+
+/// The head scan carries positions only. The input stays with the caller.
+pub struct SolCanonHeadState { at: usize, scan: Offsets }
+
+pub fn sol_decode_canon_init<S: SolInput>(
+    _ span: SolSpan<S>,
+    _ fixed: bool,
+    _ head_size: usize,
+) -> Result<SolError, SolCanonHeadState> {
+    match span.require(head_size, fixed) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(()) => Result::Ok(
+            SolCanonHeadState { at: 0, scan: Offsets::new(head_size, span.len()) },
+        ),
+    }
+}
+
+pub fn sol_decode_canon_step<T: SolLayout, S: SolInput>(
+    _ input: S,
+    _ span: SolSpan<S>,
+    _ acc: own Result<SolError, SolCanonHeadState>,
+) -> Result<SolError, SolCanonHeadState> {
+    let SolCanonHeadState { at, scan } = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    if T::IS_FIXED {
+        return Result::Ok(SolCanonHeadState { at: at + T::HEAD_SIZE, scan })
+    }
+    let off = match input.offset_at(span, at) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    match scan.step(off) {
+        Result::Ok(next) => Result::Ok(SolCanonHeadState { at: at + WORD_BYTES, scan: next }),
+        Result::Err(e) => Result::Err(SolError::Offsets(e)),
+    }
+}
+
+pub fn sol_decode_canon_finish(_ acc: own Result<SolError, SolCanonHeadState>) -> Result<
+    SolError,
+    (),
+> {
+    let state = match acc {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    match state.scan.finish() {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(SolError::Offsets(e)),
+    }
+}
+
+/// In reverse order the next dynamic field supplies the end of this one.
+pub fn sol_decode_canon_rev_step<T: SolDecode, S: SolInput>(
+    _ input: S,
+    _ span: SolSpan<S>,
+    _ state: (usize, usize),
+) -> Result<SolError, (T, (usize, usize))> {
+    let (head_end, next_end) = state
+    let head = head_end - field_head_size<T>()
+    if T::IS_FIXED {
+        return match input.canonical<T>(span, head, T::HEAD_SIZE) {
+            Result::Ok(v) => Result::Ok((v, (head, next_end))),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+    let start = match input.offset_at(span, head) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            return Result::Err(e)
+        },
+    }
+    match input.canonical<T>(span, start, next_end - start) {
+        Result::Ok(v) => Result::Ok((v, (head, start))),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+/// Validates Solidity field attributes (`#[indexed]`, `#[payable]`) on `subject`,
+/// reporting located diagnostics at the offending attribute span via `DiagSite::Attr`.
+pub fn validate_sol_field_attrs(_ subject: Type) uses (Reflect) {
+    let indexed_id = ident_of([105, 110, 100, 101, 120, 101, 100]) // "indexed"
+    let payable_id = ident_of([112, 97, 121, 97, 98, 108, 101]) // "payable"
+    let n = complete_field_count(subject)
+    var indexed_count: usize = 0
+    var i: usize = 0
+    while i < n {
+        let f = field(subject, i)
+        let ac = field_attr_count(f)
+        var field_indexed = false
+        var a_idx: usize = 0
+        while a_idx < ac {
+            let a = field_attr(f, a_idx)
+            let name = attr_name(a)
+            if ident_eq(name, indexed_id) {
+                if field_indexed {
+                    fail(
+                        DiagSite::Attr(a),
+                        [
+                            100,
+                            117,
+                            112,
+                            108,
+                            105,
+                            99,
+                            97,
+                            116,
+                            101,
+                            32,
+                            35,
+                            91,
+                            105,
+                            110,
+                            100,
+                            101,
+                            120,
+                            101,
+                            100,
+                            93,
+                            32,
+                            97,
+                            116,
+                            116,
+                            114,
+                            105,
+                            98,
+                            117,
+                            116,
+                            101,
+                        ], // "duplicate #[indexed] attribute"
+                    )
+                }
+                if attr_arg_count(a) > 0 || attr_value_kind(a) != AttrValueKind::None {
+                    fail(
+                        DiagSite::Attr(a),
+                        [
+                            35,
+                            91,
+                            105,
+                            110,
+                            100,
+                            101,
+                            120,
+                            101,
+                            100,
+                            93,
+                            32,
+                            116,
+                            97,
+                            107,
+                            101,
+                            115,
+                            32,
+                            110,
+                            111,
+                            32,
+                            97,
+                            114,
+                            103,
+                            117,
+                            109,
+                            101,
+                            110,
+                            116,
+                            115,
+                        ], // "#[indexed] takes no arguments"
+                    )
+                }
+                field_indexed = true
+                indexed_count += 1
+                if indexed_count > 3 {
+                    fail(
+                        DiagSite::Attr(a),
+                        [
+                            97,
+                            116,
+                            32,
+                            109,
+                            111,
+                            115,
+                            116,
+                            32,
+                            51,
+                            32,
+                            35,
+                            91,
+                            105,
+                            110,
+                            100,
+                            101,
+                            120,
+                            101,
+                            100,
+                            93,
+                            32,
+                            102,
+                            105,
+                            101,
+                            108,
+                            100,
+                            115,
+                        ], // "at most 3 #[indexed] fields"
+                    )
+                }
+            } else if ident_eq(name, payable_id) {
+                fail(
+                    DiagSite::Attr(a),
+                    [
+                        35,
+                        91,
+                        112,
+                        97,
+                        121,
+                        97,
+                        98,
+                        108,
+                        101,
+                        93,
+                        32,
+                        105,
+                        115,
+                        32,
+                        110,
+                        111,
+                        116,
+                        32,
+                        118,
+                        97,
+                        108,
+                        105,
+                        100,
+                        32,
+                        111,
+                        110,
+                        32,
+                        102,
+                        105,
+                        101,
+                        108,
+                        100,
+                        115,
+                    ], // "#[payable] is not valid on fields"
+                )
+            }
+            a_idx += 1
+        }
+        i += 1
+    }
+}
+
+// ============================================================================
+// Pure-Fe Solidity ABI Derive providers
+// ============================================================================
+
+/// Derives ordinary Solidity product traits for structs and tuples. `SolDecode` emits
+/// permissive and canonical decoders; `SolCompat` checks field attributes and signatures.
+/// Opt in explicitly per trait: `impl SolLayout for Header with (SolProduct)` and
+/// `impl SolEncode for Header with (SolProduct)`.
+pub struct SolProduct {}
+impl Copy for SolProduct {}
+
+impl Derive<trait SolLayout> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolLayout })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        let is_tuple: Code<Expr> = if kind_of(subject) == TypeKind::Tuple {
+            quote { true }
+        } else {
+            quote { false }
+        }
+        var is_fixed_expr: Code<Expr> = quote { true }
+        var head_size_expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < n {
+            let ft = field_ty(field(subject, i))
+            is_fixed_expr = quote { (${is_fixed_expr}) && <${ft} as SolLayout>::IS_FIXED }
+            head_size_expr = quote { (${head_size_expr}) + field_head_size<${ft}>() }
+            i += 1
+        }
+        quote {
+            const IS_FIXED: bool = ${is_fixed_expr}
+            const HEAD_SIZE: usize = ${head_size_expr}
+            const FIXED_SIZE: usize = if (${is_fixed_expr}) {
+                ${head_size_expr}
+            } else {
+                0
+            }
+            const IS_PARAM_LIST: bool = ${is_tuple}
+        }
+    }
+}
+
+impl Derive<trait SolEncode> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolEncode })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        let len_method: Code<Item> = with_type_pat<Item>(
+            subject,
+            BindMode::Ref,
+            |pat: Code<Pat>, scope: PatScope| {
+                var total_expr: Code<Expr> = quote { <Self as SolLayout>::HEAD_SIZE }
+                var i: usize = 0
+                while i < n {
+                    let f = field(subject, i)
+                    let ft = field_ty(f)
+                    let fv = scope.field(f)
+                    total_expr = quote {
+                        checked_add_len(
+                            ${total_expr},
+                            if <${ft} as SolLayout>::IS_FIXED {
+                                0
+                            } else {
+                                <${ft} as SolEncode>::encoded_len(${fv})
+                            },
+                        )
+                    }
+                    i += 1
+                }
+                quote {
+                    fn encoded_len(self) -> usize {
+                        let ${pat} = self
+                        ${total_expr}
+                    }
+                }
+            },
+        )
+
+        let enc_method: Code<Item> = with_type_pat<Item>(
+            subject,
+            BindMode::Ref,
+            |pat: Code<Pat>, scope: PatScope| {
+                bind_param<Item>(
+                    ident_of([115]),
+                    |sb: ParamBinding| {
+                        let sp = sb.pattern()
+                        let sv = sb.value()
+                        let labels = [ident_of("head"), ident_of("tail")]
+                        let steps = bind_locals<2>(
+                            labels,
+                            |bs: [ParamBinding; 2]| {
+                                let hp = bs[0].pattern()
+                                let head = bs[0].value()
+                                let tp = bs[1].pattern()
+                                let tail = bs[1].value()
+                                var heads = empty<Stmts>()
+                                var tails = empty<Stmts>()
+                                var i: usize = 0
+                                while i < n {
+                                    let value = scope.field(field(subject, i))
+                                    heads = append<Stmts>(
+                                        heads,
+                                        quote stmts {
+                                            ${head} = sol_encode_head_field(${head}, ${value})
+                                        },
+                                    )
+                                    tails = append<Stmts>(
+                                        tails,
+                                        quote stmts {
+                                            ${tail} = sol_encode_tail_field(${tail}, ${value})
+                                        },
+                                    )
+                                    i += 1
+                                }
+                                quote stmts {
+                                    var ${hp} = sol_encode_head_init(
+                                        ${sv},
+                                        <Self as SolLayout>::HEAD_SIZE,
+                                    )
+                                    ${heads}
+                                    var ${tp} = sol_encode_finish_head(${head})
+                                    ${tails}
+                                    return ${tail}
+                                }
+                            },
+                        )
+                        // The receiving package may require Droppable by default.
+                        // Keep the same sink types as the SolEncode declaration.
+                        quote {
+                            fn encode_to<K: ?Droppable + ByteSink>(self, _ sink: own K) -> Result<
+                                SolError,
+                                K,
+                            >
+                            uses K::E
+                            {
+                                let ${pat} = self
+                                let ${sp} = sink
+                                ${steps}
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        append<Item>(len_method, enc_method)
+    }
+}
+
+/// Emit a reverse pass in batches of eight, four, two or one fields.
+/// Each field needs one binding for its value. The running offsets have
+/// the same type throughout the pass and share one mutable local.
+fn build_canon_pass2_rev(
+    _ subject: Type,
+    _ end: usize,
+    _ cursor: Code<Expr>,
+    _ window: Code<Expr>,
+    _ offsets: Code<Expr>,
+    _ tail: Code<Init>,
+) -> Code<Stmts>
+uses (Reflect)
+{
+    if end >= 8 {
+        return decode_chunk<8>(subject, end, cursor, window, offsets, tail)
+    }
+    if end >= 4 {
+        return decode_chunk<4>(subject, end, cursor, window, offsets, tail)
+    }
+    if end >= 2 {
+        return decode_chunk<2>(subject, end, cursor, window, offsets, tail)
+    }
+    if end == 1 {
+        return decode_chunk<1>(subject, end, cursor, window, offsets, tail)
+    }
+    let ctor = construct(subject, tail)
+    quote stmts {
+        let value = ${ctor}
+        return Result::Ok(value)
+    }
+}
+
+fn decode_chunk<const N: usize>(
+    _ subject: Type,
+    _ end: usize,
+    _ cursor: Code<Expr>,
+    _ window: Code<Expr>,
+    _ offsets: Code<Expr>,
+    _ tail: Code<Init>,
+) -> Code<Stmts>
+uses (Reflect)
+where N > 0
+{
+    let label = ident_of("field")
+    bind_locals<N>(
+        [label; N],
+        |bindings: [ParamBinding; N]| {
+            var stmts = empty<Stmts>()
+            var inits = tail
+            var i: usize = 0
+            while i < N {
+                let ft = field_ty(field(subject, end - 1 - i))
+                let pat = bindings[i].pattern()
+                let step: Code<Stmts> = quote stmts {
+                    let ${pat} = match sol_decode_canon_rev_step<${ft}, _>(
+                        ${cursor},
+                        ${window},
+                        ${offsets},
+                    ) {
+                        Result::Ok((value, next)) => {
+                            ${offsets} = next
+                            value
+                        },
+                        Result::Err(e) => {
+                            return Result::Err(e)
+                        },
+                    }
+                }
+                stmts = append<Stmts>(stmts, step)
+                // The reads run in reverse order. The constructor uses source order.
+                inits = append<Init>(init(bindings[i].value()), inits)
+                i += 1
+            }
+            let rest = build_canon_pass2_rev(subject, end - N, cursor, window, offsets, inits)
+            append<Stmts>(stmts, rest)
+        },
+    )
+}
+
+impl Derive<trait SolDecode> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolDecode })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let n = complete_field_count(subject)
+        if n == 0 {
+            let ctor = construct(subject, empty<Init>())
+            return quote {
+                fn read_permissive<S: SolInput>(_ input: S, _ span: SolSpan<S>) -> Result<
+                    SolError,
+                    Self,
+                > {
+                    Result::Ok(${ctor})
+                }
+                fn read_canonical<S: SolInput>(_ input: S, _ span: SolSpan<S>) -> Result<
+                    SolError,
+                    Self,
+                > {
+                    match span.require(0, true) {
+                        Result::Ok(()) => Result::Ok(${ctor}),
+                        Result::Err(e) => Result::Err(e),
+                    }
+                }
+            }
+        }
+
+        let perm_method = bind_locals<3>(
+            [ident_of("input"), ident_of("offset"), ident_of("span")],
+            |bs: [ParamBinding; 3]| {
+                let reader = bs[0].value()
+                let window = bs[2].value()
+                let offset = bs[1].value()
+                var inits = empty<Init>()
+                var i: usize = 0
+                while i < n {
+                    let ft = field_ty(field(subject, i))
+                    let value: Code<
+                        Expr,
+                    > = quote {
+                        match sol_decode_perm_field<${ft}, _>(${reader}, ${window}, ${offset}) {
+                            Result::Ok(v) => {
+                                ${offset} = checked_add_len(${offset}, field_head_size<${ft}>())
+                                v
+                            },
+                            Result::Err(e) => { return Result::Err(e) },
+                        }
+                    }
+                    inits = append<Init>(inits, init(value))
+                    i += 1
+                }
+                let ctor = construct(subject, inits)
+                quote stmts {
+                    let ${bs[0].pattern()} = ref input
+                    let ${bs[2].pattern()} = span
+                    match ${window}.require(<Self as SolLayout>::HEAD_SIZE, false) {
+                        Result::Ok(()) => {},
+                        Result::Err(e) => {
+                            return Result::Err(e)
+                        },
+                    }
+                    var ${bs[1].pattern()}: usize = 0
+                    return Result::Ok(${ctor})
+                }
+            },
+        )
+
+        let canon_method = bind_locals<3>(
+            [ident_of("input"), ident_of("offsets"), ident_of("span")],
+            |bs: [ParamBinding; 3]| {
+                let reader = bs[0].value()
+                let window = bs[2].value()
+                let offsets = bs[1].value()
+                var head: Code<
+                    Expr,
+                > = quote {
+                    sol_decode_canon_init(
+                        ${window}, <Self as SolLayout>::IS_FIXED, <Self as SolLayout>::HEAD_SIZE,
+                    )
+                }
+                var i: usize = 0
+                while i < n {
+                    let ft = field_ty(field(subject, i))
+                    head = quote { sol_decode_canon_step<${ft}, _>(${reader}, ${window}, ${head}) }
+                    i += 1
+                }
+                let read = build_canon_pass2_rev(subject, n, reader, window, offsets, empty<Init>())
+                quote stmts {
+                    let ${bs[0].pattern()} = ref input
+                    let ${bs[2].pattern()} = span
+                    match sol_decode_canon_finish(${head}) {
+                        Result::Ok(()) => {},
+                        Result::Err(e) => {
+                            return Result::Err(e)
+                        },
+                    }
+                    var ${bs[1].pattern()} = (<Self as SolLayout>::HEAD_SIZE, ${window}.len())
+                    ${read}
+                }
+            },
+        )
+        quote {
+            fn read_permissive<S: SolInput>(_ input: S, _ span: SolSpan<S>) -> Result<
+                SolError,
+                Self,
+            > {
+                ${perm_method}
+            }
+
+            fn read_canonical<S: SolInput>(_ input: S, _ span: SolSpan<S>) -> Result<
+                SolError,
+                Self,
+            > {
+                ${canon_method}
+            }
+        }
+    }
+}
+
+/// Builds the signature and its byte representation together. Each subtree
+/// writes to the same checked byte writer through the tuple AsBytes impl.
+/// A balanced split keeps the nesting logarithmic for wide records.
+fn signature_fields(_ subject: Type, _ first: usize, _ count: usize) -> (Code<Ty>, Code<Expr>)
+uses (Reflect)
+{
+    if count == 1 {
+        let ft = field_ty(field(subject, first))
+        return (quote type { <${ft} as SolCompat>::S }, quote { <${ft} as SolCompat>::SOL_TYPE })
+    }
+    let half = count / 2
+    let (lt, lv) = signature_fields(subject, first, half)
+    let (rt, rv) = signature_fields(subject, first + half, count - half)
+    (quote type { (${lt}, u8, ${rt}) }, quote { (${lv}, b',', ${rv}) })
+}
+
+impl Derive<trait SolCompat> for SolProduct {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        field_requirements(subject, |ft: Type| quote { where ${ft}: SolCompat })
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        validate_sol_field_attrs(subject)
+        let n = complete_field_count(subject)
+        if n == 0 {
+            return quote {
+                type S = String<2>
+                const SOL_TYPE: Self::S = "()"
+            }
+        }
+        let (types, values) = signature_fields(subject, 0, n)
+        quote {
+            type S = (u8, ${types}, u8)
+            const SOL_TYPE: Self::S = (b'(', ${values}, b')')
+        }
+    }
+}

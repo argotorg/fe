@@ -1,0 +1,7 @@
+[ingot]
+name = "actor_reply"
+version = "0.1.0"
+
+[dependencies]
+abi = { path = "../.." }
+actor = { path = "../../../actor" }

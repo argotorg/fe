@@ -1,5 +1,5 @@
 use core::intrinsic::clear
-use core::marker::{Clearable, Pinned, Transient}
+use core::marker::{Clearable, Droppable, Pinned, Transient}
 use core::{ptr, size_of}
 use core::abi::{
     Abi,
@@ -163,15 +163,15 @@ pub use core::ptr::{CalldataPtr, StorPtr, TStorPtr}
 /// cell's number on, taking as many numbers as it has words, and the layout
 /// keeps them apart from other transient state. `slot.value` is the value's
 /// place.
-pub struct TSlot<T> {
+pub struct TSlot<T: Droppable> {
     pub value: T,
 }
 
-impl<T> Pinned for TSlot<T> {
+impl<T: Droppable> Pinned for TSlot<T> {
     type Space = Transient
 }
 
-impl<T> TSlot<T> {
+impl<T: Droppable> TSlot<T> {
     /// Reads the value.
     pub fn read(self) -> T
         where T: Copy
@@ -348,7 +348,7 @@ pub trait Log: EvmCapabilitySeal {
 /// contracts.
 pub trait Contract {
     /// Constructor argument tuple, ABI-encodable under the default ABI.
-    type InitArgs: Encode<Sol>
+    type InitArgs: Encode<Sol> + Droppable
 
     /// Offset of this contract's initcode within the current artifact.
     fn init_code_offset() -> u256
@@ -401,7 +401,7 @@ pub trait Create: EvmCapabilitySeal {
 
 #[inline(always)]
 pub fn encode_abi_payload<T>(_ value: own T) -> MemBuffer
-    where T: Encode<Sol> + AbiSize
+    where T: Encode<Sol> + AbiSize + Droppable
 {
     encode_alloc<Sol, T>(value)
 }
@@ -780,7 +780,7 @@ pub trait Call: EvmCapabilitySeal {
         value: Wei,
         message: own M,
     ) -> CallOutcome
-    where M: MsgVariant<Sol> + Encode<Sol>
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         var ret = MemBuffer::empty()
@@ -790,7 +790,7 @@ pub trait Call: EvmCapabilitySeal {
 
     /// Perform a typed `STATICCALL` without bubbling failure.
     fn try_static<M>(self, addr: own Address, gas: u256, message: own M) -> CallOutcome
-    where M: MsgVariant<Sol> + Encode<Sol>
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         var ret = MemBuffer::empty()
@@ -819,7 +819,7 @@ pub trait Call: EvmCapabilitySeal {
         message: own M,
         ret: mut MemBuffer,
     ) -> RawCallOutcome
-    where M: MsgVariant<Sol> + Encode<Sol>
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         self.raw_call(addr, gas, value, args: args.span(), ret: mut ret)
@@ -834,7 +834,7 @@ pub trait Call: EvmCapabilitySeal {
         message: own M,
         ret: mut MemBuffer,
     ) -> RawCallOutcome
-    where M: MsgVariant<Sol> + Encode<Sol>
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         self.raw_staticcall(addr, gas, args: args.span(), ret: mut ret)
@@ -842,7 +842,7 @@ pub trait Call: EvmCapabilitySeal {
 
     /// Perform a typed `DELEGATECALL` without bubbling failure.
     fn try_delegate<M>(mut self, addr: own Address, gas: u256, message: own M) -> CallOutcome
-    where M: MsgVariant<Sol> + Encode<Sol>
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         var ret = MemBuffer::empty()
@@ -851,7 +851,7 @@ pub trait Call: EvmCapabilitySeal {
     }
 
     fn call<M>(mut self, addr: own Address, gas: u256, value: Wei, message: own M) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable, M::Return: Decode<Sol> + AbiSize
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         let ret = typed_return_buffer<M::Return>()
@@ -885,7 +885,7 @@ pub trait Call: EvmCapabilitySeal {
         message: own M,
         default: own M::Return,
     ) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable, M::Return: Decode<Sol> + AbiSize + Droppable
     {
         let outcome = self.try_call(addr, gas, value, message)
         if outcome.success() && outcome.returndata_len() == 0 {
@@ -895,7 +895,7 @@ pub trait Call: EvmCapabilitySeal {
     }
 
     fn static<M>(self, addr: own Address, gas: u256, message: own M) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable, M::Return: Decode<Sol> + AbiSize
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         let ret = typed_return_buffer<M::Return>()
@@ -913,7 +913,7 @@ pub trait Call: EvmCapabilitySeal {
     }
 
     fn delegate<M>(mut self, addr: own Address, gas: u256, message: own M) -> M::Return
-    where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    where M: MsgVariant<Sol> + Encode<Sol> + Droppable, M::Return: Decode<Sol> + AbiSize
     {
         let args = encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
         let ret = typed_return_buffer<M::Return>()
@@ -936,7 +936,7 @@ impl Address {
     ///
     /// Forwards all available gas and sends no value. Reverts on failure.
     pub fn call<M>(self, _ message: own M) -> M::Return
-    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol> + Droppable, M::Return: Decode<Sol> + AbiSize
     {
         call.call(addr: self, gas: ops::gas(), value: Wei::zero(), message)
     }
@@ -945,7 +945,7 @@ impl Address {
     ///
     /// Forwards all available gas. Bubbles the callee's revert data on failure.
     pub fn static<M>(self, _ message: own M) -> M::Return
-    uses (call: Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    uses (call: Call) where M: MsgVariant<Sol> + Encode<Sol> + Droppable, M::Return: Decode<Sol> + AbiSize
     {
         call.static(addr: self, gas: ops::gas(), message)
     }
@@ -953,7 +953,7 @@ impl Address {
     /// Call this address with a typed message and preserve success or revert
     /// returndata for inspection.
     pub fn try_call<M>(self, _ message: own M) -> CallOutcome
-    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol>
+    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol> + Droppable
     {
         call.try_call(addr: self, gas: ops::gas(), value: Wei::zero(), message)
     }
@@ -961,7 +961,7 @@ impl Address {
     /// `STATICCALL` this address with a typed message and preserve success or
     /// revert returndata for inspection.
     pub fn try_static<M>(self, _ message: own M) -> CallOutcome
-    uses (call: Call) where M: MsgVariant<Sol> + Encode<Sol>
+    uses (call: Call) where M: MsgVariant<Sol> + Encode<Sol> + Droppable
     {
         call.try_static(addr: self, gas: ops::gas(), message)
     }
@@ -973,7 +973,7 @@ impl Address {
     /// non-empty returndata is decoded strictly; see `Call::call_with_default`
     /// for the no-code-at-address caveat.
     pub fn call_with_default<M>(self, _ message: own M, default: own M::Return) -> M::Return
-    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol>, M::Return: Decode<Sol> + AbiSize
+    uses (call: mut Call) where M: MsgVariant<Sol> + Encode<Sol> + Droppable, M::Return: Decode<Sol> + AbiSize + Droppable
     {
         call.call_with_default(addr: self, gas: ops::gas(), value: Wei::zero(), message, default)
     }
@@ -1280,7 +1280,7 @@ impl Create for Evm {}
 #[arithmetic(unchecked)]
 #[inline(always)]
 fn encode_calldata<M>(_ selector: u32, _ message: own M) -> MemBuffer
-where M: Encode<Sol>
+where M: Encode<Sol> + Droppable
 {
     let selector_size = size_of<Sol::Selector>()
     let payload_size = abi_payload_size(message)
@@ -1304,7 +1304,7 @@ where M: Encode<Sol>
 /// ABI-encode a message (4-byte selector + payload) into freshly allocated
 /// memory without performing a call.
 pub fn encode_msg_calldata<M>(_ message: own M) -> MemBuffer
-where M: MsgVariant<Sol> + Encode<Sol>
+where M: MsgVariant<Sol> + Encode<Sol> + Droppable
 {
     encode_calldata(<M as MsgVariant<Sol>>::SELECTOR, message)
 }
@@ -1333,7 +1333,7 @@ pub fn bubble_last_revert() -> ! {
 /// descriptive error instead of an empty revert. The returndata is read
 /// directly from the EVM; the current returndata must be the failed call's.
 pub fn bubble_revert_or<E>(_ error: own E) -> !
-    where E: ErrorVariant<Sol> + Encode<Sol>
+    where E: ErrorVariant<Sol> + Encode<Sol> + Droppable
 {
     if ops::returndatasize() == 0 {
         revert_error(error)
@@ -1383,7 +1383,7 @@ pub const fn assert(_ b: own bool) {
 /// Encodes the given value using Solidity ABI encoding and reverts
 /// with the encoded bytes as revert data.
 pub fn revert<T>(_ value: own T) -> !
-    where T: Encode<Sol> + AbiSize
+    where T: Encode<Sol> + AbiSize + Droppable
 {
     let result = encode_single_root_alloc<Sol, T>(value)
     unsafe { ops::revert(offset: result.ptr(), len: result.len() as u256) }
@@ -1398,7 +1398,7 @@ pub fn revert<T>(_ value: own T) -> !
 /// type is smaller than a copy of the encoding at every call site.
 #[inline(never)]
 pub fn revert_error<T>(_ error: own T) -> !
-    where T: ErrorVariant<Sol> + Encode<Sol>
+    where T: ErrorVariant<Sol> + Encode<Sol> + Droppable
 {
     let buffer = encode_error(error)
     unsafe { ops::revert(offset: buffer.ptr(), len: buffer.len() as u256) }
@@ -1412,7 +1412,7 @@ pub fn revert_error<T>(_ error: own T) -> !
 /// must be cheap, for example after a call that may burn all forwarded gas
 /// and leave only the retained 1/64 for the failure path.
 pub fn encode_error<T>(_ error: own T) -> MemBuffer
-    where T: ErrorVariant<Sol> + Encode<Sol>
+    where T: ErrorVariant<Sol> + Encode<Sol> + Droppable
 {
     encode_calldata(<T as ErrorVariant<Sol>>::SELECTOR, error)
 }
@@ -1470,7 +1470,7 @@ impl ContractHost for Evm {
     }
 
     fn return_value<A: Abi, T>(mut self, _ value: own T) -> !
-        where T: Encode<A> + AbiSize
+        where T: Encode<A> + AbiSize + Droppable
     {
         if !T::IS_DYNAMIC {
             // Each fresh buffer is zeroed, and only the encoding writes it.

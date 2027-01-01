@@ -468,9 +468,9 @@ impl super::Parse for TypeBoundScope {
             if self.disallow_trait_bound {
                 return parser.error_and_recover("trait bounds are not allowed here");
             }
-            // The modes the bound grants a trait's `mut?` methods at:
-            // `mut Index<usize>`, or the item's mode with `mut? Collection`.
-            if !parser.bump_if(SyntaxKind::MutKw) {
+            // A default bound suppression (`?Droppable`) or the modes the
+            // bound grants a trait's `mut?` methods at.
+            if !parser.bump_if(SyntaxKind::Question) && !parser.bump_if(SyntaxKind::MutKw) {
                 parser.bump_if(SyntaxKind::MaybeMutKw);
             }
             parser.parse_or_recover(TraitRefScope::default())
@@ -565,8 +565,8 @@ impl super::Parse for TraitRefScope {
         let expected = |parser: &Parser<S>| {
             ParseError::expected(&[SyntaxKind::TraitRef], None, parser.end_of_prev_token)
         };
-        // `Fn` and `FnMut` are keywords only before a parameter list.
-        if (parser.is_ident("Fn") || parser.is_ident("FnMut"))
+        // `Fn`, `FnMut`, and `FnOnce` are keywords only before a parameter list.
+        if (parser.is_ident("Fn") || parser.is_ident("FnMut") || parser.is_ident("FnOnce"))
             && parser.peek_n_non_trivia(2).as_slice() == [SyntaxKind::Ident, SyntaxKind::LParen]
         {
             return parser

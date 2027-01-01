@@ -9,26 +9,44 @@
 /// These traits are designed for types of kind `* -> *`, such as `Option`
 /// or partially applied types like `Result<E>`.
 
+use ingot::marker::Droppable
+
 /// A callable value taking the parameters its shape `A` lists:
 /// `Fn(own T, U) -> R` is `Fn<(own T, U), Out = R>`, and `-> _` leaves
-/// `Out` open. A call `f(x)` of a callable value runs its `Fn` `call`, or
-/// its `FnMut` `call_mut`. Closures and function items implement both traits
-/// at the shape of their own parameters. `uses E` is the row of effects a
-/// call runs: those a closure's body uses, or a function's own.
-pub trait Fn<shape A> {
+/// `Out` open. A direct call prefers `call`, then `call_mut`, then
+/// `call_once`. Function items and reusable closures implement all three
+/// traits at the shape of their parameters. `uses E` is the row of effects
+/// a call runs.
+pub trait Fn<shape A>
+    where Self: ?Droppable
+{
     uses E
-    type Out
+    type Out: ?Droppable
 
     fn call(self, ..A) -> Self::Out uses E
 }
 
 /// A callable value whose call may mutate it: `FnMut(own T, U) -> R` is
 /// `FnMut<(own T, U), Out = R>`.
-pub trait FnMut<shape A> {
+pub trait FnMut<shape A>
+    where Self: ?Droppable
+{
     uses E
-    type Out
+    type Out: ?Droppable
 
     fn call_mut(mut self, ..A) -> Self::Out uses E
+}
+
+/// A callable value whose call consumes it. `FnOnce(own T, U) -> R` is
+/// `FnOnce<(own T, U), Out = R>`. A closure whose captured environment
+/// requires consumption implements only this callable trait.
+pub trait FnOnce<shape A>
+    where Self: ?Droppable
+{
+    uses E
+    type Out: ?Droppable
+
+    fn call_once(own self, ..A) -> Self::Out uses E
 }
 
 /// A type constructor that can be mapped over.
@@ -44,7 +62,11 @@ pub trait Applicative: Functor
 {
     fn pure<T>(_ value: own T) -> Self<T>
 
-    fn ap<T, U, F: Fn(own T) -> U>(self: own Self<F>, _ value: own Self<T>) -> Self<U> uses F::E
+    fn ap<T: Droppable, U, F: Droppable + Fn(own T) -> U>(
+        self: own Self<F>,
+        _ value: own Self<T>,
+    ) -> Self<U> uses F::E
+        where Self<T>: Droppable
 }
 
 /// A monad in the sense of functional programming.

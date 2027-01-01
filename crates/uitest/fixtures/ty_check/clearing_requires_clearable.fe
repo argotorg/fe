@@ -39,11 +39,11 @@ pub contract C {
     }
 }
 
-fn wipe<V: Clearable>(_ m: mut StorageMap<u256, V>, _ k: u256) {
+fn wipe<V: Clearable + Droppable>(_ m: mut StorageMap<u256, V>, _ k: u256) {
     m.remove(k)
 }
 
 // Rejected: nothing says `V` is clearable.
-fn wipe_any<V>(_ m: mut StorageMap<u256, V>, _ k: u256) {
+fn wipe_any<V: Droppable>(_ m: mut StorageMap<u256, V>, _ k: u256) {
     m.remove(k)
 }

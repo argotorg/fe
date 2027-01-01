@@ -1,0 +1,108 @@
+use core::abi::{AbiFrame, AbiSize, Encode}
+use core::contracts::ContractHost
+use core::ops::Drop
+use core::ptr::{self, MemSpan}
+use std::abi::Sol
+use std::evm::{Call, Create, Evm}
+
+// A static value remains in the host when the terminal return runs.
+struct Static {}
+
+impl AbiSize for Static {
+    const IS_DYNAMIC: bool = false
+    const HEAD_SIZE: u256 = 32
+}
+
+impl Encode<Sol> for Static {
+    fn encode(self, _ out: AbiFrame) {
+        out.store_word(at: 0, value: 7)
+    }
+}
+
+impl Drop for Static {
+    fn drop(own self) {
+        core::panic()
+    }
+}
+
+pub contract StaticReply uses (host: mut Evm) {
+    recv {
+        _ uses (mut host) {
+            host.return_value<Sol, Static>(Static {})
+        }
+    }
+}
+
+#[test]
+fn a_fixed_answer_lives_until_the_terminal_return() uses (evm: mut Evm) {
+    let target = evm.create2<StaticReply>(value: Wei::zero(), args: (), salt: 1)
+    let result = evm
+        .try_call_raw(
+            addr: target,
+            gas: 100000,
+            value: Wei::zero(),
+            args: MemSpan::empty(),
+        )
+    assert!(result.success())
+    assert!(result.returndata_len() == 32)
+    assert!(result.returndata().read_word(0) == 7)
+}
+
+// The payload always occupies one word. Its contents record when sizing runs.
+struct Dynamic { queries: *u256 }
+
+impl AbiSize for Dynamic {
+    const IS_DYNAMIC: bool = true
+    const HEAD_SIZE: u256 = 32
+
+    fn payload_size(self) -> u256 {
+        unsafe {
+            *self.queries += 1
+        }
+        32
+    }
+}
+
+impl Encode<Sol> for Dynamic {
+    fn encode(self, _ out: AbiFrame) {
+        out.store_word(at: 0, value: unsafe { *self.queries })
+    }
+}
+
+impl Drop for Dynamic {
+    fn drop(own self) {
+        unsafe {
+            ptr::dealloc(self.queries)
+        }
+    }
+}
+
+pub contract DynamicReply uses (host: mut Evm) {
+    recv {
+        _ uses (mut host) {
+            let queries = ptr::alloc<u256>()
+            unsafe {
+                *queries = 0
+            }
+            host.return_value<Sol, Dynamic>(Dynamic { queries })
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_answer_is_sized_for_allocation_and_for_its_field()
+uses (evm: mut Evm)
+{
+    let target = evm.create2<DynamicReply>(value: Wei::zero(), args: (), salt: 2)
+    let result = evm
+        .try_call_raw(
+            addr: target,
+            gas: 100000,
+            value: Wei::zero(),
+            args: MemSpan::empty(),
+        )
+    assert!(result.success())
+    assert!(result.returndata_len() == 64)
+    assert!(result.returndata().read_word(0) == 32)
+    assert!(result.returndata().read_word(32) == 2)
+}

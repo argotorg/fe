@@ -174,12 +174,22 @@ error[6-0003]: trait bound is not satisfied
    │
 66 │     IndirectRecursiveReturn {} -> IndirectRecursive,
    │                                   ^^^^^^^^^^^^^^^^^ `IndirectRecursive` doesn't implement `Decode<Sol>`
+   │
+   ┌─ src/message.fe:9:18
+   │
+ 9 │     type Return: Decode<A>
+   │                  --------- required by this associated type bound
 
 error[6-0003]: trait bound is not satisfied
    ┌─ msg_fixed_bytes_abi_width.fe:69:30
    │
 69 │     ReturnTupleDivZero {} -> (u256, DivBytes<0>),
    │                              ^^^^^^^^^^^^^^^^^^^ `(u256, DivBytes<0>)` doesn't implement `Decode<Sol>`
+   │
+   ┌─ src/message.fe:9:18
+   │
+ 9 │     type Return: Decode<A>
+   │                  --------- required by this associated type bound
 
 error[8-0171]: unsupported ABI parameter type in contract `init`
     ┌─ msg_fixed_bytes_abi_width.fe:102:15

@@ -1,4 +1,5 @@
 use super::abi::{Abi, AbiSize, ByteInput, Decode, Encode, encode_return_alloc}
+use super::marker::Droppable
 use super::ptr::MemSpan
 
 /// Host interface required by compiler-generated contract entrypoints.
@@ -6,7 +7,7 @@ use super::ptr::MemSpan
 /// This trait is implemented by the target's root effect type (e.g. `std::evm::effects::Evm`).
 pub trait ContractHost {
     /// ABI input source (e.g. EVM calldata).
-    type Input: ByteInput
+    type Input: ByteInput + Droppable
 
     /// ABI input source for contract initialization (e.g. constructor args).
     type InitInput: ByteInput
@@ -37,7 +38,7 @@ pub trait ContractHost {
     }
 
     fn return_value<A: Abi, T>(mut self, _ value: own T) -> !
-        where T: Encode<A> + AbiSize
+        where T: Encode<A> + AbiSize + Droppable
     {
         let out = encode_return_alloc<A, T>(value)
         self.return_bytes(data: out.span())

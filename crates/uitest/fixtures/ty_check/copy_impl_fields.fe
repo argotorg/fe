@@ -12,7 +12,7 @@ struct Gen<T> {
     x: T,
 }
 
-impl<T> Copy for Gen<T> {}
+impl<T: Droppable> Copy for Gen<T> {}
 
 // Accepted: the bound makes the field `Copy`.
 struct Bounded<T> {

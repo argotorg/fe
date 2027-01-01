@@ -1,0 +1,156 @@
+use ingot::marker::Copy
+use ingot::ops::Eq
+use ingot::result::Result
+
+/// The caller supplies the first offset and end of the enclosing range.
+/// Adjacent offsets may be equal, representing an empty field.
+pub enum OffsetError {
+    /// First variable offset did not equal the composite head size.
+    FirstOffset {
+        pub expected: usize,
+        pub actual: usize,
+    },
+    /// Consecutive variable offsets were not monotonically non-decreasing.
+    OffsetUnordered {
+        pub prev: usize,
+        pub next: usize,
+    },
+    /// Variable offset pointed past the enclosing scope boundary.
+    OffsetPastScope {
+        pub offset: usize,
+        pub scope: usize,
+    },
+}
+
+impl Copy for OffsetError {}
+
+impl Eq for OffsetError {
+    const fn eq(self, _ other: Self) -> bool {
+        match (self, other) {
+            (
+                OffsetError::FirstOffset { expected: x1, actual: a1 },
+                OffsetError::FirstOffset { expected: x2, actual: a2 },
+            ) => x1 == x2 && a1 == a2,
+            (
+                OffsetError::OffsetUnordered { prev: p1, next: n1 },
+                OffsetError::OffsetUnordered { prev: p2, next: n2 },
+            ) => p1 == p2 && n1 == n2,
+            (
+                OffsetError::OffsetPastScope { offset: o1, scope: s1 },
+                OffsetError::OffsetPastScope { offset: o2, scope: s2 },
+            ) => o1 == o2 && s1 == s2,
+            _ => false,
+        }
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub const fn validate_first_offset(
+    _ first: usize,
+    _ head_size: usize,
+    _ scope_len: usize,
+) -> Result<OffsetError, ()> {
+    if first != head_size {
+        return Result::Err(
+            OffsetError::FirstOffset { expected: head_size, actual: first },
+        )
+    }
+    if first > scope_len {
+        return Result::Err(
+            OffsetError::OffsetPastScope { offset: first, scope: scope_len },
+        )
+    }
+    Result::Ok(())
+}
+
+pub const fn validate_offset_step(_ prev: usize, _ next: usize, _ scope_len: usize) -> Result<
+    OffsetError,
+    (),
+> {
+    if next < prev {
+        return Result::Err(OffsetError::OffsetUnordered { prev, next })
+    }
+    if next > scope_len {
+        return Result::Err(
+            OffsetError::OffsetPastScope { offset: next, scope: scope_len },
+        )
+    }
+    Result::Ok(())
+}
+
+pub const fn validate_offset_table<const N: usize>(
+    _ offsets: [usize; N],
+    _ head_size: usize,
+    _ scope_len: usize,
+) -> Result<OffsetError, ()> {
+    var table = Offsets::new(head_size, scope_len)
+    for i in 0 .. N {
+        table = match table.step(offsets[i]) {
+            Result::Ok(next) => next,
+            Result::Err(e) => {
+                return Result::Err(e)
+            },
+        }
+    }
+    match table.finish() {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+/// Check a table one offset at a time, without storing the table.
+pub struct Offsets { expected_head: usize, prev: usize, scope: usize, seen: usize }
+
+impl Copy for Offsets {}
+
+impl Offsets {
+    pub const fn new(_ head_size: usize, _ scope: usize) -> Self {
+        Self { expected_head: head_size, prev: head_size, scope, seen: 0 }
+    }
+
+    pub const fn step(self, _ offset: usize) -> Result<OffsetError, Self> {
+        if self.seen == 0 {
+            match validate_first_offset(offset, self.expected_head, self.scope) {
+                Result::Ok(()) => {},
+                Result::Err(e) => {
+                    return Result::Err(e)
+                },
+            }
+        } else {
+            match validate_offset_step(self.prev, offset, self.scope) {
+                Result::Ok(()) => {},
+                Result::Err(e) => {
+                    return Result::Err(e)
+                },
+            }
+        }
+        Result::Ok(
+            Self {
+                expected_head: self.expected_head,
+                prev: offset,
+                scope: self.scope,
+                seen: self.seen + 1,
+            },
+        )
+    }
+
+    pub const fn finish(self) -> Result<OffsetError, usize> {
+        if self.seen == 0 && self.expected_head > self.scope {
+            return Result::Err(
+                OffsetError::OffsetPastScope { offset: self.expected_head, scope: self.scope },
+            )
+        }
+        Result::Ok(self.prev)
+    }
+
+    pub const fn count(self) -> usize {
+        self.seen
+    }
+
+    pub const fn last_offset(self) -> usize {
+        self.prev
+    }
+}

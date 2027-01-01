@@ -279,6 +279,92 @@ fn f() {
 }
 
 #[test]
+fn generated_actors_use_the_receiving_ingots_defaults() {
+    const REQUIRED: &str = "#![default_bounds(core::marker::Droppable)]";
+    const EMPTY: &str = "#![default_bounds()]";
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    for name in ["provider", "host"] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        let mut manifest = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if name == "host" {
+            manifest.push_str("\n[dependencies]\nprovider = { path = \"../provider\" }\n");
+        }
+        fs::write(root.join(name).join("fe.toml"), manifest).unwrap();
+    }
+
+    let (version, status) = run_fe_main(&["--version"]);
+    assert_eq!(status, 0, "{version}");
+    println!("{version}");
+    let check = |provider: &str, host: &str, bound: &str, body: &str, expected: Option<&str>| {
+        let items = format!(
+            r#"
+pub struct Echo {{}}
+fn forward<T{bound}>(_ message: own T) -> T {{ message }}
+impl core::message::Handles<Parcel> for Echo {{
+    uses E = ()
+    fn handle(mut self, _ message: own Parcel) -> Parcel {{ {body} }}
+}}
+"#
+        );
+        let generator = format!(
+            r#"{provider}
+use core::meta::{{Code, Generate, Item}}
+use core::reflect::Reflect
+
+pub carry struct Parcel {{ pub id: u32 }}
+impl Parcel {{ pub fn new(_ id: u32) -> Self {{ Self {{ id }} }} }}
+impl core::message::Request for Parcel {{ type Reply = Parcel }}
+
+pub struct MakeEcho {{}}
+impl Generate for MakeEcho {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        quote {{ {items} }}
+    }}
+}}
+"#
+        );
+        let recipient = format!(
+            r#"{host}
+pub mod generated with (provider::MakeEcho)
+pub mod written {{
+    use provider::Parcel
+    {items}
+}}
+"#
+        );
+        fs::write(root.join("provider/src/lib.fe"), generator).unwrap();
+        fs::write(root.join("host/src/lib.fe"), recipient).unwrap();
+        let (output, status) = run_fe_check(root.join("host").to_str().unwrap());
+        println!("provider {provider}, recipient {host}, forward<T{bound}>, {body}");
+        assert_eq!(status, i32::from(expected.is_some()), "{output}");
+        if let Some(diagnostic) = expected {
+            // One error in the expansion and one in the handwritten implementation.
+            assert_eq!(output.matches("error[").count(), 2, "{output}");
+            assert_eq!(output.matches(diagnostic).count(), 2, "{output}");
+        }
+    };
+
+    // Change only the receiving header. Changing the provider next must not
+    // relax the new bound on the host's forwarder.
+    let relay = "forward(message)";
+    let bound = Some("doesn't implement `Droppable`");
+    check(REQUIRED, EMPTY, "", relay, None);
+    check(REQUIRED, REQUIRED, "", relay, bound);
+    check(EMPTY, REQUIRED, "", relay, bound);
+    check(EMPTY, REQUIRED, ": ?Droppable", relay, None);
+
+    // A public field permits reading it. Only the provider may construct or
+    // open the carried message. Returning a fresh one still loses the original.
+    for (provider, host) in [(REQUIRED, EMPTY), (EMPTY, REQUIRED)] {
+        let reject = |body, code| check(provider, host, "", body, Some(code));
+        reject("Parcel { id: 0 }", "8-0171");
+        reject("Parcel::new(0)", "16-0020");
+        reject("let Parcel { id } = message\nParcel::new(id)", "16-0021");
+    }
+}
+
+#[test]
 fn test_cli_check_ingot_nested_in_its_dependency() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();
@@ -4176,6 +4262,54 @@ fn test_tree_output(fixture: Fixture<&str>) {
     snap_test!(output, snapshot_path.to_str().unwrap());
 }
 
+fn assert_ingot_tests_run(path: &Path) {
+    let (output, status) = run_fe_main_in_dir(&["test", "--jobs", "1", "."], path);
+    assert_eq!(status, 0, "fe test failed in {}:\n{output}", path.display());
+    assert!(
+        output.lines().any(|line| line.starts_with("PASS ")),
+        "no tests ran in {}:\n{output}",
+        path.display()
+    );
+}
+
+#[test]
+fn mailbox_rejects_a_ticket_from_the_other_batch() {
+    let client =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/tests/mailbox/reject");
+    let (output, status) = run_fe_main_in_dir(&["check", "."], &client);
+    assert_eq!(status, 1, "{output}");
+    assert_eq!(output.matches("error[8-0000]").count(), 2, "{output}");
+    for batch in ["B", "C"] {
+        let expected = format!("expected `Ticket<{batch}, Save>`");
+        assert!(output.contains(&expected), "{output}");
+    }
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/../../ingots/actor/tests",
+    glob: "*/fe.toml",
+)]
+fn test_actor_example(fixture: Fixture<&str>) {
+    assert_ingot_tests_run(Path::new(fixture.path()).parent().unwrap());
+}
+
+#[test]
+fn test_solidity_codecs() {
+    assert_ingot_tests_run(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi"));
+}
+
+#[test]
+fn test_actor_reply_bytes() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi/tests/actor_reply");
+    assert_ingot_tests_run(&path);
+}
+
+#[test]
+fn test_solidity_word_codec() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi/tests/word_codec");
+    assert_ingot_tests_run(&path);
+}
+
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/tests/fixtures/fe_test",
     glob: "*.fe",
@@ -4337,6 +4471,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "reentrancy_mutex",
     "reentrancy_mutex_storage_map",
     "reentrancy_tstor_ptr",
+    "return_observations",
     "revert_helpers",
     "root_effect_projection_key",
     "runtime_handle_preservation",

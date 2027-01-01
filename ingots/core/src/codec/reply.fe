@@ -1,0 +1,78 @@
+use ingot::codec::{ByteSink, CodecError}
+use ingot::ptr::{MemBuffer, MemSpan}
+use ingot::result::Result
+
+/// An obligation to finish a reply of exactly `limit` bytes or abort it.
+/// Spare capacity never counts as output. Each successful append extends
+/// the committed prefix by the number of bytes supplied.
+pub carry struct ReplyBuffer { bytes: MemBuffer, limit: usize }
+
+impl ReplyBuffer {
+    pub fn new(_ limit: usize) -> Self {
+        Self { bytes: MemBuffer::with_capacity(limit), limit }
+    }
+
+    fn fits(self, _ n: usize) -> bool {
+        n <= self.limit - self.bytes.len()
+    }
+
+    /// A refused append leaves the caller's prefix intact.
+    pub fn try_append(mut self, _ source: MemSpan) -> bool {
+        if !self.fits(source.len()) {
+            return false
+        }
+        let at = self.bytes.len()
+        self.bytes.copy_from(dest_offset: at, source)
+        true
+    }
+}
+
+impl ByteSink for ReplyBuffer {
+    uses E = ()
+    type Output = MemBuffer
+
+    fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self> {
+        if !self.fits(N) {
+            self.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var next = self
+        for byte in bytes {
+            next.bytes.push(byte)
+        }
+        Result::Ok(next)
+    }
+
+    fn write_span(own self, _ source: MemSpan) -> Result<CodecError, Self> {
+        var next = self
+        if !next.try_append(source) {
+            next.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        Result::Ok(next)
+    }
+
+    fn write_be_u256(own self, _ word: u256) -> Result<CodecError, Self> {
+        if !self.fits(32) {
+            self.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var next = self
+        let at = next.bytes.len()
+        next.bytes.write_word(offset: at, value: word)
+        Result::Ok(next)
+    }
+
+    fn finish(own self) -> Result<CodecError, MemBuffer> {
+        let ReplyBuffer { bytes, limit } = self
+        let written = bytes.len()
+        if written != limit {
+            return Result::Err(CodecError::Underflow { written, expected: limit })
+        }
+        Result::Ok(bytes)
+    }
+
+    fn abort(own self) {
+        let ReplyBuffer { bytes: _, limit: _ } = self
+    }
+}

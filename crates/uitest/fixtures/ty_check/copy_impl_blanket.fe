@@ -19,4 +19,4 @@ struct Window {
 impl Mark for Window {}
 
 // Rejected.
-impl<T: Mark> Copy for T {}
+impl<T: Mark + Droppable> Copy for T {}

@@ -35,7 +35,7 @@ fn through_view_param<T>(p: ref T) -> u256 {
     with (p) { read<T>() }
 }
 
-fn through_own_param<T>(p: own T) -> u256 {
+fn through_own_param<T: Droppable>(p: own T) -> u256 {
     let a = with (p) { read<T>() }
     var q = p
     a + with (q) { write<T>() }

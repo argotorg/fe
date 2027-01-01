@@ -199,6 +199,7 @@ impl<'db> TyFoldable<'db> for TyId<'db> {
                         closure.def(db),
                         parent_args,
                         captures,
+                        closure.call_kind(db),
                         params,
                         ret_ty,
                         effects,

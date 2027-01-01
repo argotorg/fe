@@ -1,5 +1,6 @@
-use ingot::meta::{Code, Item, Where, empty}
-use ingot::reflect::Reflect
+use ingot::functional::Fn
+use ingot::meta::{Code, DiagSite, Item, Where, append, empty, fail}
+use ingot::reflect::{Reflect, all_fields_visible, field, field_count, field_ty}
 
 /// Compile-time derivation protocol for `impl<...> Tr for T with (Provider)`.
 ///
@@ -22,4 +23,32 @@ pub trait Derive<kind K, P: K -> Constraint> {
     fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
         empty<Item>()
     }
+}
+
+/// Returns the number of fields in a fully accessible struct or tuple.
+/// A partial view cannot be used to describe the layout of the whole record.
+pub fn complete_field_count(_ subject: Type) -> usize uses (Reflect) {
+    if !all_fields_visible(subject) {
+        fail(
+            DiagSite::Type(subject),
+            "derivation requires access to every field of the record",
+        )
+    }
+    field_count(subject)
+}
+
+/// Emits a predicate fragment for each field type, in declaration order.
+/// Empty records yield no predicates. The caller decides whether to allow them.
+pub fn field_requirements<F: Fn(Type) -> Code<Where>>(_ subject: Type, _ emit: F) -> Code<Where>
+uses (Reflect, F::E)
+{
+    let n = complete_field_count(subject)
+    var predicates = empty<Where>()
+    var i: usize = 0
+    while i < n {
+        let ty = field_ty(field(subject, i))
+        predicates = append<Where>(predicates, emit(ty))
+        i += 1
+    }
+    predicates
 }
