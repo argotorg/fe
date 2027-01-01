@@ -844,6 +844,12 @@ fe test [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--
 - `--report-dir <dir>` writes one `.tar.gz` report per input suite into `<dir>` (useful with globs).
 - `--report-failed-only` only writes per-suite reports for failing suites (requires `--report-dir`).
 
+For EVM tests, each suite’s `artifacts/` directory describes the tests selected by
+`--filter` across all modules. `runtime_package.txt` contains the runtime MIR.
+`sonatina_ir.txt` and `sonatina_ir_optimized.txt` contain the IR before optimization
+and at the selected optimization level. `sonatina/test_selectors.txt` maps calldata
+selectors to the tests they run.
+
 Optimization flags:
 
 - Optimization is controlled by `--optimize <level>` / `-O <level>`.

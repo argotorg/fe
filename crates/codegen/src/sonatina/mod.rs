@@ -2061,7 +2061,16 @@ pub fn validate_module_sonatina_ir(
     top_mod: TopLevelMod<'_>,
 ) -> Result<String, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
-    compile_runtime_package_sonatina(db, &package)?;
+    validate_runtime_package_sonatina_ir(db, &package)
+}
+
+/// Verify the unoptimized Sonatina IR of this package, including in release builds.
+pub fn validate_runtime_package_sonatina_ir(
+    db: &DriverDataBase,
+    package: &RuntimePackage<'_>,
+) -> Result<String, LowerError> {
+    let module = compile_runtime_package_sonatina(db, package)?;
+    ensure_module_sonatina_ir_valid(&module)?;
     Ok("ok\n".to_string())
 }
 
@@ -2147,6 +2156,16 @@ pub fn emit_test_suite_sonatina(
     filter: Option<&str>,
 ) -> Result<Option<TestSuiteOutput>, LowerError> {
     let package = build_test_runtime_package(db, top_mods, filter)?;
+    emit_test_package_sonatina(db, package, opt_level, options)
+}
+
+/// Compile the selected test package used for IR emission and reporting.
+pub fn emit_test_package_sonatina(
+    db: &DriverDataBase,
+    package: RuntimePackage<'_>,
+    opt_level: OptLevel,
+    options: SonatinaTestOptions,
+) -> Result<Option<TestSuiteOutput>, LowerError> {
     let Some(&object) = package.root_objects(db).first() else {
         return Ok(None);
     };

@@ -5757,6 +5757,68 @@ fn test_cli_test_emit_ir_and_rmir_writes_artifacts() {
 }
 
 #[test]
+fn test_cli_test_report_uses_the_filtered_test_package() {
+    let tests = "#[test]\nfn selected() {}\n\n#[test]\nfn ignored() { assert!(false) }\n";
+    for input in ["suite.fe", "suite"] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let mut args = vec!["test", input, "--filter", "selected", "--report"];
+        if input == "suite.fe" {
+            fs::write(root.join(input), tests).unwrap();
+        } else {
+            // The selected test lives outside the root module. The contract is unused.
+            fs::create_dir_all(root.join("suite/src")).unwrap();
+            fs::write(
+                root.join("suite/fe.toml"),
+                "[ingot]\nname = \"suite\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(root.join("suite/src/lib.fe"), "pub contract Unrelated {}").unwrap();
+            fs::write(root.join("suite/src/checks.fe"), tests).unwrap();
+            args.extend(["--emit", "ir,rmir", "-O2"]);
+        }
+        let (output, status) = run_fe_main_in_dir(&args, root);
+        assert_eq!(status, 0, "{output}");
+        assert!(output.contains("1 passed; 0 failed"), "{output}");
+        let unpack = Command::new("tar")
+            .current_dir(root)
+            .args(["-xzf", "fe-test-report.tar.gz"])
+            .output()
+            .unwrap();
+        assert!(unpack.status.success(), "{unpack:?}");
+        let artifacts = root.join("fe-test-report/passed/suite/artifacts");
+        let read = |file: &str| {
+            fs::read_to_string(artifacts.join(file))
+                .unwrap_or_else(|err| panic!("missing {file} for {input}: {err}"))
+        };
+        let unoptimized = read("sonatina_ir.txt");
+        let optimized = read("sonatina_ir_optimized.txt");
+        for ir in [&unoptimized, &optimized] {
+            assert!(ir.contains("object @test_suite"), "{ir}");
+            assert!(!ir.contains("Unrelated"), "{ir}");
+        }
+        let rmir = read("runtime_package.txt");
+        assert!(
+            rmir.contains("selected") && !rmir.contains("ignored"),
+            "{rmir}"
+        );
+        assert_eq!(read("sonatina_validate.txt"), "ok\n");
+        assert_eq!(read("sonatina/test_selectors.txt"), "0x00000000 selected\n");
+        if input == "suite" {
+            let out = root.join("suite/out");
+            assert_eq!(
+                optimized,
+                fs::read_to_string(out.join("suite.test.sona")).unwrap()
+            );
+            assert_eq!(
+                rmir,
+                fs::read_to_string(out.join("suite.test.rmir")).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn test_cli_test_single_input_suite_setup_failure_surfaces_error_status() {
     let temp = tempdir().expect("tempdir");
     let invalid = temp.path().join("not_a_fe_input.txt");

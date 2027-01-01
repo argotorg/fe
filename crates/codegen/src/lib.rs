@@ -18,8 +18,8 @@ pub use sonatina::{
     emit_ingot_sonatina_ir, emit_ingot_sonatina_ir_optimized, emit_module_sonatina_bytecode,
     emit_module_sonatina_bytecode_with_observability, emit_module_sonatina_ir,
     emit_module_sonatina_ir_optimized, emit_runtime_package_sonatina_ir,
-    emit_runtime_package_sonatina_ir_optimized, emit_test_suite_sonatina,
-    validate_module_sonatina_ir,
+    emit_runtime_package_sonatina_ir_optimized, emit_test_package_sonatina,
+    emit_test_suite_sonatina, validate_module_sonatina_ir, validate_runtime_package_sonatina_ir,
 };
 #[cfg(feature = "cranelift")]
 pub use sonatina::{
