@@ -20,15 +20,18 @@ use core::meta::{
 use core::reflect::{self, Reflect}
 use core::result::Result
 
-/// One selected alternative of a sum. A miss returns the whole input.
+/// One selected alternative of a sum. Selecting an injected part must
+/// return that part. Injecting any hit must reconstruct the original
+/// case. A miss must return the whole input unchanged.
 pub trait Route {
-    type Part
-    type Whole
+    type Part: ?Droppable
+    type Whole: ?Droppable
     fn inject(_ value: own Self::Part) -> Self::Whole
     fn select(_ value: own Self::Whole) -> Result<Self::Whole, Self::Part>
 }
 
-/// Lift a route through a second one. An inner miss must restore the outer case.
+/// Lift a route through a second one. On an inner miss, the outer
+/// route's second law restores the original case and its whole payload.
 pub struct Through<A, B> {}
 impl<A: Route, B: Route<Part = A::Whole>> Route for Through<A, B> {
     type Part = A::Part
@@ -50,8 +53,8 @@ impl<A: Route, B: Route<Part = A::Whole>> Route for Through<A, B> {
 }
 
 /// Generate a route for each variant with one tuple payload.
-pub struct Routes<T> {}
-impl<T> Generate for Routes<T> {
+pub struct Routes<T: ?Droppable> {}
+impl<T: ?Droppable> Generate for Routes<T> {
     fn generate() -> Code<Item> uses (Reflect) {
         let owner: Type = T
         if reflect::kind_of(owner) != reflect::TypeKind::Enum {

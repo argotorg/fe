@@ -1,0 +1,44 @@
+use actor::{Direct, Family, Handles, Request, Send}
+
+pub struct Number {}
+pub struct Next {}
+impl Request for Number {
+    type Reply = u32
+}
+impl Request for Next {
+    type Reply = u32
+}
+pub mod service with (Family<(Number, Next)>)
+
+carry struct Permit { number: u32 }
+struct Reader { permit: Permit }
+
+impl Handles<Number> for Reader {
+    uses E = ()
+    fn handle(mut self, _ request: own Number) -> u32 {
+        self.permit.number
+    }
+}
+impl Handles<Next> for Reader {
+    uses E = ()
+    fn handle(mut self, _ request: own Next) -> u32 {
+        self.permit.number + 1
+    }
+}
+
+fn settle(_ client: own Direct<Reader>) -> u32 {
+    let Direct { actor } = client
+    let Reader { permit } = actor
+    let Permit { number } = permit
+    number
+}
+
+#[test]
+fn connecting_transfers_the_original_permit() {
+    var plain = Direct { actor: Reader { permit: Permit { number: 17 } } }
+    var connected = service::connect(Reader { permit: Permit { number: 23 } })
+    assert(plain.send(Number {}) == 17)
+    assert(connected.send(Next {}) == 24)
+    assert(settle(connected) == 23)
+    assert(settle(plain) == 17)
+}

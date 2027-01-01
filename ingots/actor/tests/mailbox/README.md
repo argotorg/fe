@@ -16,10 +16,17 @@ let Closed {} = replies.take(close)
 assert(replies.take(a).written)
 ```
 
-The [looper](src/mail.fe) accepts three posts and returns a fourth
-message unconsumed. Every accepted request travels with its own reply
+The [looper](src/mail.fe) batches commands for the editor chosen at
+drain time. It accepts three posts and returns a fourth message unconsumed.
+Every accepted request travels with its own reply
 port. Draining serves each delivery once in posting order. The handler
 is the same one used for a direct call.
+
+This is a command batch. The caller of `drain` chooses the editor for
+every command in it. A post reserves a slot without addressing an editor.
+Only saves and closes go into this batch. Their replies can be discarded.
+The one-slot deposit example below keeps the account with the queue and
+requires a decision about the answer.
 
 A batch supplies an abstract type `B` to `run`. A `Ticket<B, M>` can
 retrieve only the reply to `M` in that batch. The compiler rejects
@@ -59,4 +66,16 @@ out of order. Reusing a closed account is a type error. The example
 assumes orderly local shutdown. It makes no guarantee about crashes
 or whether an executor ever runs a job.
 
-Run `fe test ingots/actor/tests/mailbox` from the repository root.
+## Who owns a receipt until it is claimed?
+
+The [external client](../claim/src/lib.fe) posts a deposit to a one-slot
+inbox. A second post returns the second deposit intact. Draining the
+inbox moves the first permit into a stored receipt. The claim itself
+owns that receipt, so taking it consumes the claim.
+
+Closing before service returns the deposit. Closing after service
+returns the receipt for settlement. The [rejected client](../claim/reject/src/lib.fe)
+drops a claim, forgets a receipt or tries to settle it twice.
+
+Run `fe test ingots/actor/tests/mailbox ingots/actor/tests/claim` from
+the repository root.

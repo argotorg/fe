@@ -1,22 +1,25 @@
 use ingot::{Handles, Request}
 
 /// Borrow an actor and return the reply that belongs to this request.
-pub fn direct<M: Request, A: Handles<M>>(_ target: mut A, _ request: own M) -> M::Reply
+pub fn direct<M: Request + ?Droppable, A: Handles<M> + ?Droppable>(
+    _ target: mut A,
+    _ request: own M,
+) -> M::Reply
 uses <A as Handles<M>>::E
 {
     <A as Handles<M>>::handle(mut target, request)
 }
 
 /// Synchronous typed request sender.
-pub trait Send<M: Request> {
+pub trait Send<M: Request + ?Droppable> where Self: ?Droppable {
     uses E
     fn send(mut self, _ message: own M) -> M::Reply uses E
 }
 
-/// Direct in-process handle wrapping an actor `A`.
-pub struct Direct<A> { pub actor: A }
+/// A local handle that exposes the actor and every operation it supports.
+pub struct Direct<A: ?Droppable> { pub actor: A }
 
-impl<A, M: Request> Send<M> for Direct<A> where A: Handles<M> {
+impl<A: ?Droppable, M: Request + ?Droppable> Send<M> for Direct<A> where A: Handles<M> {
     uses E = <A as Handles<M>>::E
 
     fn send(mut self, _ message: own M) -> M::Reply uses E {

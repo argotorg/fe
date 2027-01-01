@@ -13,7 +13,7 @@ fn admitted<B, M: Request>(_ result: own Result<M, Ticket<B, M>>) -> Ticket<B, M
     }
 }
 
-struct Saves {}
+struct Saves { swapped: bool }
 
 impl Batch<()> for Saves {
     uses E = ()
@@ -21,7 +21,8 @@ impl Batch<()> for Saves {
     fn run<B>(own self, _ queue: own Looper<B>) {
         var queue = queue
         var editor = Editor { text: one(65), open: true }
-        var store = Store { last: one(88), writes: 0 }
+        var other = Editor { text: one(88), open: true }
+        var store = Store { last: one(66), writes: 0 }
         let a = admitted(queue.post(Doc::Save {}))
         let c = admitted(queue.post(Doc::Close {}))
         let b = admitted(queue.post(Doc::Save {}))
@@ -29,23 +30,31 @@ impl Batch<()> for Saves {
             Result::Err(Doc::Save {}) => {},
             Result::Ok(_) => core::panic(),
         }
-        assert(editor.open && store.writes == 0)
+        assert(editor.open && other.open && store.writes == 0)
         var replies = with (store) {
-            queue.drain(mut editor)
+            if self.swapped {
+                queue.drain(mut other)
+            } else {
+                queue.drain(mut editor)
+            }
         }
         // Read in a different order. A FIFO of answers would give B the wrong result.
         assert(!replies.take(b).written)
         let Closed {} = replies.take(c)
         assert(replies.take(a).written)
-        assert(
-            !editor.open && store.writes == 1 && store.last.bytes[0] == 65,
-        )
+        assert(store.writes == 1)
+        if self.swapped {
+            assert(editor.open && !other.open && store.last.bytes[0] == 88)
+        } else {
+            assert(!editor.open && other.open && store.last.bytes[0] == 65)
+        }
     }
 }
 
 #[test]
 fn queued_saves_reach_their_original_callers() {
-    with_batch(Saves {})
+    with_batch(Saves { swapped: false })
+    with_batch(Saves { swapped: true })
 }
 
 struct TwoEditors {}

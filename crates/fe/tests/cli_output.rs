@@ -4262,14 +4262,96 @@ fn test_tree_output(fixture: Fixture<&str>) {
     snap_test!(output, snapshot_path.to_str().unwrap());
 }
 
-fn assert_ingot_tests_run(path: &Path) {
-    let (output, status) = run_fe_main_in_dir(&["test", "--jobs", "1", "."], path);
-    assert_eq!(status, 0, "fe test failed in {}:\n{output}", path.display());
+fn assert_ingot_tests_run(path: &Path, expected: &[&str]) {
     assert!(
-        output.lines().any(|line| line.starts_with("PASS ")),
-        "no tests ran in {}:\n{output}",
+        !expected.is_empty(),
+        "no expected tests specified for {}",
         path.display()
     );
+    let (output, status) = run_fe_main_in_dir(&["test", "--jobs", "1", "."], path);
+    assert_eq!(status, 0, "fe test failed in {}:\n{output}", path.display());
+    for &name in expected {
+        let ran = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("PASS  ["))
+            .filter_map(|line| line.split_once("] "))
+            .any(|(_, test_name)| test_name == name);
+        assert!(
+            ran,
+            "missing passing test {name} in {}:\n{output}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn family_connect_transfers_an_actor_under_both_defaults() {
+    const DEFAULTS: [&str; 2] = [
+        "#![default_bounds()]",
+        "#![default_bounds(core::marker::Droppable)]",
+    ];
+    let temp = tempdir().unwrap();
+    let actor = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor");
+    let provider = temp.path().join("actor");
+    let host = temp.path().join("host");
+    fs::create_dir_all(provider.join("src")).unwrap();
+    fs::create_dir_all(host.join("src")).unwrap();
+    fs::copy(actor.join("fe.toml"), provider.join("fe.toml")).unwrap();
+    for module in ["src/direct.fe", "src/family.fe", "src/route.fe"] {
+        fs::copy(actor.join(module), provider.join(module)).unwrap();
+    }
+    fs::write(
+        host.join("fe.toml"),
+        "[ingot]\nname = \"host\"\nversion = \"0.1.0\"\n\n[dependencies]\nactor = { path = \"../actor\" }\n",
+    ).unwrap();
+    let library = fs::read_to_string(actor.join("src/lib.fe")).unwrap();
+    let client = include_str!("fixtures/actor_family_defaults.fe");
+    for generator in DEFAULTS {
+        fs::write(
+            provider.join("src/lib.fe"),
+            format!("{generator}\n{library}"),
+        )
+        .unwrap();
+        for recipient in DEFAULTS {
+            fs::write(host.join("src/lib.fe"), format!("{recipient}\n{client}")).unwrap();
+            assert_ingot_tests_run(&host, &["connecting_transfers_the_original_permit"]);
+        }
+    }
+
+    // Both ingots now use the strict default. Change only the copied connector.
+    let family_path = provider.join("src/family.fe");
+    let family = fs::read_to_string(&family_path).unwrap();
+    let relaxed = "pub fn connect<A: ?Droppable>(";
+    assert_eq!(family.matches(relaxed).count(), 1);
+    fs::write(&family_path, family.replace(relaxed, "pub fn connect<A>(")).unwrap();
+    let (output, status) = run_fe_main_in_dir(&["check", "."], &host);
+    assert_eq!(status, 1, "{output}");
+    assert_eq!(output.matches("error[").count(), 1, "{output}");
+    for detail in [
+        "error[6-0003]",
+        "service::connect(Reader",
+        "`Reader` doesn't implement `Droppable`",
+    ] {
+        assert!(output.contains(detail), "{output}");
+    }
+}
+
+#[test]
+fn a_claim_and_its_receipt_must_be_settled_once() {
+    let client =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/tests/claim/reject");
+    let (output, status) = run_fe_main_in_dir(&["check", "."], &client);
+    assert_eq!(status, 1, "{output}");
+    assert_eq!(output.matches("error[").count(), 3, "{output}");
+    assert_eq!(output.matches("error[16-0020]").count(), 2, "{output}");
+    assert!(output.contains("error[16-0002]"), "{output}");
+    for detail in [
+        "value of type `Receipt` must be consumed",
+        "`claim` of type `Claim` must be consumed",
+        "cannot use a value after it was moved",
+    ] {
+        assert!(output.contains(detail), "{output}");
+    }
 }
 
 #[test]
@@ -4278,10 +4360,77 @@ fn mailbox_rejects_a_ticket_from_the_other_batch() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/tests/mailbox/reject");
     let (output, status) = run_fe_main_in_dir(&["check", "."], &client);
     assert_eq!(status, 1, "{output}");
-    assert_eq!(output.matches("error[8-0000]").count(), 2, "{output}");
+    assert_eq!(output.matches("error[").count(), 3, "{output}");
+    assert_eq!(output.matches("error[8-0000]").count(), 3, "{output}");
+    assert!(
+        output.contains("replies.take<Doc::Save>(self.ticket)"),
+        "{output}"
+    );
     for batch in ["B", "C"] {
         let expected = format!("expected `Ticket<{batch}, Save>`");
         assert!(output.contains(&expected), "{output}");
+    }
+}
+
+const ACTOR_EXAMPLES: &[(&str, &[&str])] = &[
+    (
+        "claim",
+        &[
+            "a_full_inbox_returns_the_second_deposit_and_keeps_the_first",
+            "closing_before_service_returns_the_deposit",
+            "closing_after_service_returns_the_unclaimed_receipt",
+        ],
+    ),
+    (
+        "counter",
+        &[
+            "a_local_client_can_use_the_entire_family",
+            "forwarding_preserves_argument_order_and_the_selected_state",
+        ],
+    ),
+    (
+        "document",
+        &[
+            "reader_needs_only_get_text",
+            "direct_and_forwarded_calls_share_one_editor",
+            "only_the_saved_editor_writes",
+        ],
+    ),
+    (
+        "mailbox",
+        &[
+            "rejection_returns_the_carried_request",
+            "a_delivery_keeps_the_carried_input_and_reply",
+            "a_missed_route_keeps_the_request_and_then_the_reply",
+            "closing_two_accounts_returns_only_the_unprocessed_permits",
+            "a_closure_can_take_responsibility_for_an_accepted_call",
+            "a_queued_mix_uses_the_state_supplied_at_service",
+            "swapping_two_pending_saves_breaks_caller_correlation",
+            "queued_saves_reach_their_original_callers",
+            "two_queues_have_distinct_tickets_even_at_slot_zero",
+        ],
+    ),
+    (
+        "routes",
+        &[
+            "a_miss_preserves_the_whole_request_and_its_destination",
+            "each_route_names_an_actual_case",
+            "a_reply_can_be_sent_to_another_receiver",
+        ],
+    ),
+    ("words", &["readers_borrow_the_data_for_one_call"]),
+];
+
+#[test]
+fn test_actor_example_manifests() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/tests");
+    for &(directory, _) in ACTOR_EXAMPLES {
+        let manifest = root.join(directory).join("fe.toml");
+        assert!(
+            manifest.is_file(),
+            "missing actor example manifest at {}",
+            manifest.display()
+        );
     }
 }
 
@@ -4290,7 +4439,13 @@ fn mailbox_rejects_a_ticket_from_the_other_batch() {
     glob: "*/fe.toml",
 )]
 fn test_actor_example(fixture: Fixture<&str>) {
-    assert_ingot_tests_run(Path::new(fixture.path()).parent().unwrap());
+    let path = Path::new(fixture.path()).parent().unwrap();
+    let directory = path.file_name().and_then(|name| name.to_str());
+    let expected = ACTOR_EXAMPLES
+        .iter()
+        .find_map(|&(name, tests)| (directory == Some(name)).then_some(tests))
+        .unwrap_or_else(|| panic!("unknown actor example at {}", path.display()));
+    assert_ingot_tests_run(path, expected);
 }
 
 #[dir_test(

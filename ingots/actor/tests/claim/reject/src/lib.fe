@@ -1,0 +1,13 @@
+use mailbox::mail::Claim
+
+fn forget(_ claim: own Claim) {
+    claim.take()
+}
+
+fn twice(_ claim: own Claim) {
+    let receipt = claim.take()
+    receipt.settle()
+    receipt.settle()
+}
+
+fn abandon(_ claim: own Claim) {}

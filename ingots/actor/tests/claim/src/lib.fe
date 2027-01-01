@@ -1,0 +1,31 @@
+use mailbox::mail::{Inbox, deposit, inbox}
+
+fn posted() -> Inbox {
+    let (queue, accepted) = inbox(10).post(deposit(4, 31))
+    match accepted {
+        Result::Ok(()) => queue,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+#[test]
+fn a_full_inbox_returns_the_second_deposit_and_keeps_the_first() {
+    let (queue, rejected) = posted().post(deposit(7, 42))
+    let (amount, id) = rejected.unwrap_err().cancel()
+    assert(amount == 7 && id == 42)
+    let claim = queue.drain().unwrap()
+    let (balance, first) = claim.take().settle()
+    assert(balance == 14 && first == 31)
+}
+
+#[test]
+fn closing_before_service_returns_the_deposit() {
+    let (amount, id) = posted().close().unwrap().cancel()
+    assert(amount == 4 && id == 31)
+}
+
+#[test]
+fn closing_after_service_returns_the_unclaimed_receipt() {
+    let (balance, id) = posted().drain().unwrap().close().settle()
+    assert(balance == 14 && id == 31)
+}

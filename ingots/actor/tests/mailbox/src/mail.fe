@@ -6,7 +6,7 @@ use document::{Closed, Doc, Editor, SaveResult, Store}
 // One side can observe this call. Only the other side can answer it.
 pub struct Ticket<B, M: Request> { slot: usize }
 carry struct Pending<M: Request> { slot: usize }
-pub carry struct Delivery<M: Request> { request: M, pending: Pending<M> }
+carry struct Delivery<M: Request> { request: M, pending: Pending<M> }
 // Computing a reply leaves the service responsible for putting it in the caller's slot.
 carry struct Answer<M: Request> { pending: Pending<M>, reply: M::Reply }
 
@@ -107,7 +107,8 @@ pub fn with_batch<R, F: Batch<R>>(_ task: own F) -> R uses F::E {
     )
 }
 
-// One bounded FIFO batch. Admission ends when the looper drains it.
+/// A FIFO batch of at most three commands. The drainer supplies the editor.
+/// Only requests with disposable answers enter this queue.
 pub struct Looper<B> { first: Option<Mail>, second: Option<Mail>, third: Option<Mail>, next: usize }
 
 impl<B> Looper<B> {
@@ -156,10 +157,10 @@ uses (store: mut Store)
 // The library traits also accept an operation whose input and answer each
 // carry an obligation. Neither can disappear inside a generic adapter.
 carry struct Permit { id: u32 }
-carry struct Deposit { amount: u32, permit: Permit }
-carry struct Receipt { balance: u32, permit: Permit }
+pub carry struct Deposit { amount: u32, permit: Permit }
+pub carry struct Receipt { balance: u32, permit: Permit }
 
-fn deposit(_ amount: u32, _ id: u32) -> Deposit {
+pub fn deposit(_ amount: u32, _ id: u32) -> Deposit {
     Deposit { amount, permit: Permit { id } }
 }
 
@@ -173,6 +174,7 @@ impl Handles<Deposit> for Account {
 
     fn handle(mut self, _ request: own Deposit) -> Receipt {
         let Deposit { amount, permit } = request
+        // The caller must ensure this sum fits in u32.
         self.balance += amount
         Receipt { balance: self.balance, permit }
     }
@@ -377,4 +379,67 @@ fn swapping_two_pending_saves_breaks_caller_correlation() {
     assert(replies.take(b).written)
     let Closed {} = replies.take(c)
     assert(!replies.take(a).written)
+}
+
+// One slot needs no ticket. Until service the inbox owns the deposit.
+// After service the claim owns the only receipt.
+pub struct Inbox { account: Account, waiting: Option<Deposit> }
+pub struct Claim { receipt: Receipt }
+
+/// Open a one-slot inbox. The starting balance plus the amount of the
+/// deposit serviced by `drain` must fit in `u32`.
+pub fn inbox(_ balance: u32) -> Inbox {
+    Inbox { account: Account { balance }, waiting: Option::None }
+}
+
+impl Inbox {
+    pub fn post(own self, _ request: own Deposit) -> (Inbox, Result<Deposit, ()>) {
+        let Inbox { account, waiting } = self
+        match waiting {
+            Option::None => (Inbox { account, waiting: Option::Some(request) }, Result::Ok(())),
+            Option::Some(first) => (
+                Inbox { account, waiting: Option::Some(first) },
+                Result::Err(request),
+            ),
+        }
+    }
+
+    pub fn close(own self) -> Option<Deposit> {
+        let Inbox { account: _, waiting } = self
+        waiting
+    }
+
+    pub fn drain(own self) -> Option<Claim> {
+        let Inbox { account, waiting } = self
+        var target = account
+        match waiting {
+            Option::None => Option::None,
+            Option::Some(request) => Option::Some(Claim { receipt: direct(mut target, request) }),
+        }
+    }
+}
+
+impl Claim {
+    pub fn take(own self) -> Receipt {
+        let Claim { receipt } = self
+        receipt
+    }
+
+    pub fn close(own self) -> Receipt {
+        self.take()
+    }
+}
+
+impl Deposit {
+    pub fn cancel(own self) -> (u32, u32) {
+        let Deposit { amount, permit: Permit { id } } = self
+        (amount, id)
+    }
+}
+
+impl Receipt {
+    pub fn settle(own self) -> (u32, u32) {
+        let Receipt { balance, permit: Permit { id } } = self
+        (balance, id)
+    }
 }

@@ -1,5 +1,5 @@
-use document::Doc
-use mailbox::{Replies, Ticket}
+use document::{Doc, Editor, Store, Text}
+use mailbox::{Batch, Looper, Replies, Ticket, with_batch}
 
 // Both saves can occupy slot zero. Only the batch distinguishes their tickets.
 fn crossed<B, C>(
@@ -10,4 +10,44 @@ fn crossed<B, C>(
 ) {
     first.take<Doc::Save>(b)
     second.take<Doc::Save>(a)
+}
+
+// Use the public API to open two actual batches. The matching calls in
+// two_queues_have_distinct_tickets_even_at_slot_zero use matching tickets.
+struct Outer {}
+struct Inner<B> { ticket: Ticket<B, Doc::Save> }
+
+impl Batch<()> for Outer {
+    uses E = ()
+    fn run<B>(own self, _ queue: own Looper<B>) {
+        var out = queue
+        let ticket = out.post(Doc::Save {}).unwrap()
+        with_batch(Inner { ticket })
+        let text = Text { bytes: [1, 0, 0, 0], len: 1 }
+        var editor = Editor { text, open: true }
+        var store = Store { last: text, writes: 0 }
+        let _ = with (store) {
+            out.drain(mut editor)
+        }
+    }
+}
+
+impl<B> Batch<()> for Inner<B> {
+    uses E = ()
+    fn run<C>(own self, _ queue: own Looper<C>) {
+        var inner = queue
+        let local = inner.post(Doc::Save {}).unwrap()
+        let text = Text { bytes: [2, 0, 0, 0], len: 1 }
+        var editor = Editor { text, open: true }
+        var store = Store { last: text, writes: 0 }
+        var replies = with (store) {
+            inner.drain(mut editor)
+        }
+        replies.take<Doc::Save>(self.ticket)
+        let _ = replies.take(local)
+    }
+}
+
+fn nested() {
+    with_batch(Outer {})
 }

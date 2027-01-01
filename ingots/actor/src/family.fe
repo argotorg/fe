@@ -26,10 +26,14 @@ uses (Reflect, F::E)
     result
 }
 
-/// Only a server offering the whole family needs all the handler bounds.
-pub struct Family<Requests> {}
+/// A connector checks that one actor supports the whole family.
+/// It returns an unrestricted `Direct`: callers can also reach other
+/// operations the actor implements. Use a separate client with a private
+/// field and selected methods for a restricted endpoint. Omit generic
+/// forwarding and conversion back to `Direct` from that client.
+pub struct Family<Requests: ?Droppable> {}
 
-impl<Requests> Generate for Family<Requests> {
+impl<Requests: ?Droppable> Generate for Family<Requests> {
     fn generate() -> Code<Item> uses (Reflect) {
         let handlers = fold_requests(
             Requests,
@@ -39,7 +43,7 @@ impl<Requests> Generate for Family<Requests> {
             },
         )
         quote {
-            pub fn connect<A>(_ target: own A) -> Direct<A> where ${..handlers} {
+            pub fn connect<A: ?Droppable>(_ target: own A) -> Direct<A> where ${..handlers} {
                 Direct { actor: target }
             }
         }

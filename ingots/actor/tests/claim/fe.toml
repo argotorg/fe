@@ -1,0 +1,6 @@
+[ingot]
+name = "claim"
+version = "0.1.0"
+
+[dependencies]
+mailbox = { path = "../mailbox" }
