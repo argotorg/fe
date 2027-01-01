@@ -607,6 +607,7 @@ async fn mock_lsp_scenarios() {
     scenario_incomplete_attribute_is_reported_and_editing_continues(&mut client, &uri).await;
     scenario_contract_analysis_reports_errors(&mut client, &uri).await;
     scenario_payable_attr_reports_errors(&mut client, &uri).await;
+    scenario_import_attr_reports_errors(&mut client, &uri).await;
     scenario_errors_reported_after_panic_recovery(&mut client, &uri).await;
     scenario_unhandled_notifications_do_not_warn(&mut client).await;
 
@@ -920,6 +921,26 @@ pub contract BadPayable {
         "expected error 12-0002 (invalid #[payable] form) — \
          AttrMisusePass must be registered in initialize_analysis_pass(); \
          got: {:?}",
+        client.diagnostics_for_uri(uri),
+    );
+}
+
+/// Verify `#[import(...)]` misuse diagnostics flow through the LSP.
+async fn scenario_import_attr_reports_errors(client: &mut MockLspClient, uri: &Url) {
+    client.clear_diagnostics();
+    client.did_change(
+        uri,
+        875,
+        r#"#[import(name = "fillRect")]
+extern {
+    pub fn fill_rect(_ ctx: u32)
+}"#,
+    );
+
+    let found = client.wait_for_diagnostic_code(uri, "12-0002").await;
+    assert!(
+        found,
+        "expected error 12-0002 (invalid #[import] form on extern block); got: {:?}",
         client.diagnostics_for_uri(uri),
     );
 }

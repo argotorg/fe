@@ -188,7 +188,7 @@ fn render_raw_symbol(symbol: &str, variant_suffix: &str) -> String {
     render_symbol(vec![symbol.to_string()], variant_suffix)
 }
 
-fn sanitize_ident_segment(value: &str) -> String {
+pub(crate) fn sanitize_ident_segment(value: &str) -> String {
     let sanitized = value
         .chars()
         .map(|ch| {

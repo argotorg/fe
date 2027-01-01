@@ -561,7 +561,7 @@ where
                     Partial::Present(spec.params),
                     effects,
                     spec.ret_ty,
-                    (spec.modifiers, None),
+                    (spec.modifiers, None, None),
                     Some(body),
                     this.top_mod(),
                     this.origin(),

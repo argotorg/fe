@@ -1111,7 +1111,7 @@ impl<'db> FileLowerCtxt<'db> {
                     functions.insert(name, Some(PendingInterface { func: f, frame }));
                 } else {
                     functions.insert(name, None);
-                    Func::lower_ast_impl(ctxt, f, false, declaration);
+                    Func::lower_ast_impl(ctxt, f, false, declaration, None);
                 }
             }
             if let Some(def) = ty {

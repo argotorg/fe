@@ -381,6 +381,21 @@ fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
     }
 
     #[test]
+    fn import_attributes_on_extern_blocks_and_functions() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        for source in [
+            "#[import(module = \"Canvas2D\")]\nextern {\n    #[import(name = \"fillRect\")]\n    pub fn fill_rect(_ ctx: u32, _ x: u32)\n}\n",
+            "fn make() {\n    quote {\n        #[import(module = ${mod_name})]\n        extern {\n            #[import(name = ${fn_name})]\n            pub fn f(_ x: u32)\n        }\n    }\n}\n",
+            "fn make() {\n    quote {\n        #[cfg(target = ${target})]\n        pub fn f() -> u32 { 1 }\n    }\n}\n",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        }
+    }
+
+    #[test]
     fn test_can_load_grammar() {
         let language = super::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();

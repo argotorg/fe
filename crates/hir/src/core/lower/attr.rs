@@ -105,6 +105,11 @@ pub(super) enum AttrForm {
     },
     /// One expression argument: `#[slot(BASE + 1)]`, `#[slot(BASE)]`.
     SingleExpr,
+    /// `#[import(module = "...")]` on `extern` blocks, or with optional
+    /// `name = "..."` on `extern` functions.
+    Import {
+        allow_name: bool,
+    },
 }
 
 impl AttrForm {
@@ -144,8 +149,102 @@ impl AttrForm {
                         }]
                     )
             }
+            // `validate_attr_rules` owns the entire `#[import(...)]` form check
+            // (including rejecting `unsafe(..)`) on both `extern` blocks and
+            // `extern fn`.
+            Self::Import { allow_name } => {
+                parse_import_attr_spec(attr, allow_name, false).is_some()
+            }
         }
     }
+}
+
+pub(super) struct ParsedImportAttr {
+    pub module: Option<String>,
+    pub name: Option<String>,
+}
+
+fn attr_arg_string_value(arg: &AstAttrArgSpec) -> Option<String> {
+    match (&arg.resolved, &arg.value) {
+        (Some(ResolvedAttrArgValue::String(text)), _) => Some(text.clone()),
+        (Some(_), _) => None,
+        (None, Some(ast::AttrArgValueKind::Lit(lit))) => match lit.kind() {
+            ast::LitKind::String(value) => value.value().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_import_attr_spec(
+    spec: &AstAttrSpec,
+    allow_name: bool,
+    allow_unsafe: bool,
+) -> Option<ParsedImportAttr> {
+    if (!allow_unsafe && spec.is_unsafe)
+        || spec.value.is_some()
+        || !spec.has_args
+        || spec.args.is_empty()
+    {
+        return None;
+    }
+    let mut module = None;
+    let mut name = None;
+    for arg in &spec.args {
+        let key = arg.key.as_deref()?;
+        let value = attr_arg_string_value(arg)?;
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "module" => {
+                if module.replace(value).is_some() {
+                    return None;
+                }
+            }
+            "name" if allow_name => {
+                if name.replace(value).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    (module.is_some() || name.is_some()).then_some(ParsedImportAttr { module, name })
+}
+
+pub(super) fn lower_extern_block_import_module<'db>(
+    ctxt: &FileLowerCtxt<'db>,
+    attrs: Option<ast::AttrList>,
+) -> Option<StringId<'db>> {
+    let specs = named_attr_specs(Some(ctxt), attrs, "import");
+    let [spec] = specs.as_slice() else {
+        return None;
+    };
+    let parsed = parse_import_attr_spec(spec, false, false)?;
+    parsed.module.map(|m| StringId::new(ctxt.db(), m))
+}
+
+pub(super) fn lower_extern_func_import<'db>(
+    ctxt: &FileLowerCtxt<'db>,
+    attrs: Option<ast::AttrList>,
+) -> Option<crate::hir_def::ExternImport<'db>> {
+    let db = ctxt.db();
+    let block_module = ctxt.extern_import_module;
+    let specs = named_attr_specs(Some(ctxt), attrs, "import");
+    if specs.is_empty() {
+        return block_module.map(|module| crate::hir_def::ExternImport {
+            module: Some(module),
+            name: None,
+        });
+    }
+    let [spec] = specs.as_slice() else {
+        return None;
+    };
+    let parsed = parse_import_attr_spec(spec, true, false)?;
+    let module = parsed.module.map(|m| StringId::new(db, m)).or(block_module);
+    let name = parsed.name.map(|n| StringId::new(db, n));
+    (module.is_some() || name.is_some()).then_some(crate::hir_def::ExternImport { module, name })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -533,15 +632,7 @@ pub(super) fn cfg_spec_holds(db: &dyn HirDb, spec: &AstAttrSpec) -> Option<bool>
         return None;
     };
     let key = arg.key.as_deref()?;
-    let value = match (&arg.resolved, &arg.value) {
-        (Some(ResolvedAttrArgValue::String(text)), _) => text.clone(),
-        (Some(_), _) => return None,
-        (None, Some(ast::AttrArgValueKind::Lit(lit))) => match lit.kind() {
-            ast::LitKind::String(value) => value.value().ok()?,
-            _ => return None,
-        },
-        _ => return None,
-    };
+    let value = attr_arg_string_value(arg)?;
     CfgPredicate::parse(key, &value).map(|p| p.holds(machine, platform))
 }
 
@@ -681,7 +772,7 @@ impl<'db> NormalAttr<'db> {
         source_idx: usize,
     ) -> Self {
         let is_unsafe = ast.is_unsafe();
-        if is_unsafe && !ast.is_named("export") {
+        if is_unsafe && !ast.is_named("export") && !ast.is_named("import") {
             report_attr_misuse(
                 ctxt,
                 ast.syntax().text_range(),

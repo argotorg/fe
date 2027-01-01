@@ -1221,3 +1221,66 @@ pub fn steal() -> Code<Item> uses (Assets) {
         "expected foreign-ingot denial, got:\n{formatted}"
     );
 }
+
+#[test]
+fn import_attr_accepts_asset_string_lit_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("spec.txt"), "Canvas2D:fillRect").unwrap();
+    std::fs::write(
+        dir.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\nassets = [\"spec.txt\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.fe"),
+        r#"
+use core::asset::{find_byte, len, open, string_lit_from}
+
+pub mod api = {
+    let a = open("spec.txt")
+    let n = len(a)
+    let sep = find_byte(a, 0, n, 58)
+    let mod_lit = string_lit_from(a, 0, sep)
+    let name_lit = string_lit_from(a, sep + 1, n)
+    quote {
+        #[import(module = ${mod_lit})]
+        extern {
+            #[import(name = ${name_lit})]
+            pub fn fill_rect(_ ctx: u32, _ x: u32)
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut db = DriverDataBase::default();
+    let root = Url::from_directory_path(dir).unwrap();
+    assert!(!fe_driver::init_ingot(&mut db, &root));
+    let ingot = db.workspace().containing_ingot(&db, root.clone()).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(
+        !diags.has_errors(&db),
+        "expected no errors:\n{}",
+        diags.format_diags(&db)
+    );
+    let lib_file = db
+        .workspace()
+        .get(&db, &root.join("src/lib.fe").unwrap())
+        .unwrap();
+    let top_mod = db.top_mod(lib_file);
+    let func = top_mod
+        .all_funcs(&db)
+        .iter()
+        .copied()
+        .find(|f| {
+            f.name(&db)
+                .to_opt()
+                .is_some_and(|n| n.data(&db) == "fill_rect")
+        })
+        .expect("generated fill_rect");
+    let imp = func.extern_import(&db).expect("extern_import");
+    assert_eq!(imp.module.map(|s| s.data(&db).as_str()), Some("Canvas2D"));
+    assert_eq!(imp.name.map(|s| s.data(&db).as_str()), Some("fillRect"));
+}

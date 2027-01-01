@@ -275,6 +275,8 @@ pub(super) struct FileLowerCtxt<'db> {
     pub(super) scoped_bindings: Vec<generated::ActiveScopedBinding>,
     pub(super) next_quote_id: usize,
     pub(super) active_derive_header_range: Option<parser::TextRange>,
+    /// Default import module from the enclosing `#[import(module = "...")] extern { ... }` block.
+    pub(super) extern_import_module: Option<StringId<'db>>,
 }
 
 impl<'db> FileLowerCtxt<'db> {
@@ -295,6 +297,7 @@ impl<'db> FileLowerCtxt<'db> {
             scoped_bindings: Vec::new(),
             next_quote_id: 1,
             active_derive_header_range: None,
+            extern_import_module: None,
         }
     }
 
@@ -315,6 +318,7 @@ impl<'db> FileLowerCtxt<'db> {
             scoped_bindings: Vec::new(),
             next_quote_id: 1,
             active_derive_header_range: None,
+            extern_import_module: None,
         }
     }
 

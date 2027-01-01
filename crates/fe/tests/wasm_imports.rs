@@ -1775,3 +1775,456 @@ fn the_example_builds_and_runs_against_a_host() {
     assert_eq!(running.call(&non_negative, &[5]), Got::Value(5));
     assert_eq!(running.call(&non_negative, &[-1]), Got::Abort(1));
 }
+
+#[test]
+fn namespaced_wasm_imports_work_across_modules_and_deduplicate() {
+    let source = r#"
+mod gfx {
+    #[import(module = "Canvas2D")]
+    extern {
+        #[import(name = "clearRect")]
+        pub fn clear_rect(_ ctx: u32, _ x: u32, _ y: u32, _ w: u32, _ h: u32)
+
+        #[import(name = "fillRect")]
+        pub fn fill_rect(_ ctx: u32, _ x: u32, _ y: u32, _ w: u32, _ h: u32)
+
+        #[import(name = "fillRect")]
+        pub fn fill_rect_dup(_ ctx: u32, _ x: u32, _ y: u32, _ w: u32, _ h: u32)
+
+        #[import(name = "get:width")]
+        pub fn get_width_prop(_ ctx: u32) -> u32
+
+        #[import(name = "get_width")]
+        pub fn get_width_fn(_ ctx: u32) -> u32
+
+        pub fn release(_ ctx: u32)
+        pub fn free(_ ctx: u32)
+        pub fn render(_ ctx: u32) -> u32
+        pub fn unused_dead(_ ctx: u32)
+    }
+}
+
+mod audio {
+    #[import(module = "AudioNode")]
+    extern {
+        pub fn release(_ node: u32)
+    }
+}
+
+extern {
+    #[import(name = "free")]
+    pub fn host_free(_ id: u32)
+
+    #[import(module = "env", name = "env_log")]
+    pub fn write_env_log(_ v: u32)
+
+    pub fn env_log(_ v: u32)
+}
+
+#[import(module = "custom")]
+extern {
+    pub fn __fe_custom(_ x: u32) -> u32
+}
+
+#[import(module = "wasi_snapshot_preview1")]
+extern {
+    pub fn fd_write(_ fd: u32, _ iovs: u32, _ iovs_len: u32, _ nwritten: u32) -> u32
+}
+
+pub mod dom = {
+    let mod_name = "DomMod"
+    let fn_name = "tickCount"
+    quote {
+        #[import(module = ${mod_name})]
+        extern {
+            #[import(name = ${fn_name})]
+            pub fn tick_count(_ h: u32) -> u32
+        }
+    }
+}
+
+#[unsafe(export)]
+pub fn render(_ ctx: u32) -> u32 {
+    unsafe {
+        if false {
+            gfx::unused_dead(ctx)
+        }
+        gfx::clear_rect(ctx, 0, 0, 100, 50)
+        gfx::fill_rect(ctx, 1, 2, 3, 4)
+        gfx::fill_rect_dup(ctx, 5, 6, 7, 8)
+        let w1 = gfx::get_width_prop(ctx)
+        let w2 = gfx::get_width_fn(ctx)
+        let r = dom::tick_count(ctx) + __fe_custom(10) + fd_write(1, 0, 0, 0)
+        let buf: core::ptr::MemArray<u8> = core::ptr::MemArray::new_zeroed(16)
+        let _p = buf.ptr()
+        gfx::free(ctx)
+        host_free(ctx + 1)
+        write_env_log(w1)
+        env_log(w2)
+        audio::release(ctx)
+        gfx::release(ctx)
+        gfx::render(ctx) + r + w1 + w2
+    }
+}
+"#;
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("namespaced.fe");
+    fs::write(&path, source).unwrap();
+    for level in ["0", "2"] {
+        let bytes = build_wasm(&path, level, &temp.path().join(format!("out{level}")));
+        let module = Module::new(engine(), &bytes).unwrap();
+        let imports = import_section(&module);
+        for expected in [
+            ("AudioNode", "release", "i32->"),
+            ("Canvas2D", "clearRect", "i32,i32,i32,i32,i32->"),
+            ("Canvas2D", "fillRect", "i32,i32,i32,i32,i32->"),
+            ("Canvas2D", "free", "i32->"),
+            ("Canvas2D", "get:width", "i32->i32"),
+            ("Canvas2D", "get_width", "i32->i32"),
+            ("Canvas2D", "release", "i32->"),
+            ("Canvas2D", "render", "i32->i32"),
+            ("DomMod", "tickCount", "i32->i32"),
+            ("custom", "__fe_custom", "i32->i32"),
+            ("env", "env_log", "i32->"),
+            ("env", "free", "i32->"),
+            ("wasi_snapshot_preview1", "fd_write", "i32,i32,i32,i32->i32"),
+        ] {
+            let pair = (
+                expected.0.to_string(),
+                expected.1.to_string(),
+                expected.2.to_string(),
+            );
+            assert_eq!(
+                imports.iter().filter(|i| **i == pair).count(),
+                1,
+                "O{level}: expected exactly one {pair:?} in {imports:#?}"
+            );
+        }
+        if level == "2" {
+            assert!(
+                imports.iter().all(|(_, n, _)| n != "unused_dead"),
+                "O{level}: unused_dead should be pruned: {imports:#?}"
+            );
+        }
+
+        let mut store = Store::new(engine(), State::default());
+        let mut linker = Linker::new(engine());
+        define_revert(&mut linker);
+        linker
+            .func_wrap("Canvas2D", "unused_dead", |_: Caller<'_, State>, _: i32| {})
+            .unwrap();
+        linker
+            .func_wrap(
+                "Canvas2D",
+                "clearRect",
+                |mut c: Caller<'_, State>, a: i32, b: i32, d: i32, e: i32, f: i32| {
+                    c.data_mut().trace.push(ev(
+                        "Canvas2D::clearRect",
+                        &[a.into(), b.into(), d.into(), e.into(), f.into()],
+                    ));
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "Canvas2D",
+                "fillRect",
+                |mut c: Caller<'_, State>, a: i32, b: i32, d: i32, e: i32, f: i32| {
+                    c.data_mut().trace.push(ev(
+                        "Canvas2D::fillRect",
+                        &[a.into(), b.into(), d.into(), e.into(), f.into()],
+                    ));
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "Canvas2D",
+                "get:width",
+                |_: Caller<'_, State>, _: i32| -> i32 { 3 },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "Canvas2D",
+                "get_width",
+                |_: Caller<'_, State>, _: i32| -> i32 { 7 },
+            )
+            .unwrap();
+        linker
+            .func_wrap("Canvas2D", "release", |mut c: Caller<'_, State>, a: i32| {
+                c.data_mut()
+                    .trace
+                    .push(ev("Canvas2D::release", &[a.into()]));
+            })
+            .unwrap();
+        linker
+            .func_wrap("Canvas2D", "free", |mut c: Caller<'_, State>, a: i32| {
+                c.data_mut().trace.push(ev("Canvas2D::free", &[a.into()]));
+            })
+            .unwrap();
+        linker
+            .func_wrap(
+                "Canvas2D",
+                "render",
+                |_: Caller<'_, State>, a: i32| -> i32 { a + 100 },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "AudioNode",
+                "release",
+                |mut c: Caller<'_, State>, a: i32| {
+                    c.data_mut()
+                        .trace
+                        .push(ev("AudioNode::release", &[a.into()]));
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap("env", "free", |mut c: Caller<'_, State>, a: i32| {
+                c.data_mut().trace.push(ev("env::free", &[a.into()]));
+            })
+            .unwrap();
+        linker
+            .func_wrap("env", "env_log", |mut c: Caller<'_, State>, a: i32| {
+                c.data_mut().trace.push(ev("env::env_log", &[a.into()]));
+            })
+            .unwrap();
+        linker
+            .func_wrap(
+                "custom",
+                "__fe_custom",
+                |_: Caller<'_, State>, a: i32| -> i32 { a * 2 },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "wasi_snapshot_preview1",
+                "fd_write",
+                |_: Caller<'_, State>, _: i32, _: i32, _: i32, _: i32| -> i32 { 5 },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "DomMod",
+                "tickCount",
+                |_: Caller<'_, State>, a: i32| -> i32 { a + 1 },
+            )
+            .unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let func = instance
+            .get_typed_func::<i32, i32>(&mut store, "render")
+            .unwrap();
+        // render(1) = 101, tickCount(1) = 2, __fe_custom(10) = 20, fd_write = 5, w1 = 3, w2 = 7
+        assert_eq!(func.call(&mut store, 1).unwrap(), 138, "O{level}");
+        assert_eq!(
+            store.data().trace,
+            vec![
+                ev("Canvas2D::clearRect", &[1, 0, 0, 100, 50]),
+                ev("Canvas2D::fillRect", &[1, 1, 2, 3, 4]),
+                ev("Canvas2D::fillRect", &[1, 5, 6, 7, 8]),
+                ev("Canvas2D::free", &[1]),
+                ev("env::free", &[2]),
+                ev("env::env_log", &[3]),
+                ev("env::env_log", &[7]),
+                ev("AudioNode::release", &[1]),
+                ev("Canvas2D::release", &[1]),
+            ],
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn namespaced_wasm_import_errors_and_reserved_prefix_rules() {
+    // Conflicting signatures on the same `(module, name)` report `(module, name)`
+    // and never leak internal `wasm_import__` IR symbols.
+    let conflict = build_error(
+        r#"
+#[import(module = "Canvas2D")]
+extern {
+    #[import(name = "fillRect")]
+    pub fn a(_ x: u32)
+    #[import(name = "fillRect")]
+    pub fn b(_ x: u64)
+}
+#[unsafe(export)]
+pub fn run() {
+    unsafe {
+        a(1)
+        b(2)
+    }
+}
+"#,
+    );
+    assert!(
+        conflict.contains(r#"conflicting `extern` declarations of ("Canvas2D", "fillRect"):"#)
+            && !conflict.contains("wasm_import__"),
+        "{conflict}"
+    );
+
+    // Reserved `__fe_` prefix applies in `"env"` (default or explicit).
+    let sneak_default = build_error(
+        "extern {\n    #[import(name = \"__fe_bad\")]\n    fn sneak()\n}\n#[unsafe(export)]\npub fn run() { unsafe { sneak() } }\n",
+    );
+    assert!(
+        sneak_default.contains("extern symbol `__fe_bad` is reserved"),
+        "{sneak_default}"
+    );
+    let sneak_env = build_error(
+        "#[import(module = \"env\")]\nextern { fn __fe_bad() }\n#[unsafe(export)]\npub fn run() { unsafe { __fe_bad() } }\n",
+    );
+    assert!(
+        sneak_env.contains("extern symbol `__fe_bad` is reserved"),
+        "{sneak_env}"
+    );
+
+    // Non-`"env"` `__fe_*` imports must NOT bypass the scalar ABI check.
+    let ptr_bypass = build_error(
+        "use core::ptr::MemArray\n#[import(module = \"custom\")]\nextern { fn __fe_ptr(_ p: *u8) }\n#[unsafe(export)]\npub fn run() {\n    let a: MemArray<u8> = MemArray::new_zeroed(4)\n    unsafe { __fe_ptr(a.ptr()) }\n}\n",
+    );
+    assert!(
+        ptr_bypass.contains("cannot import `__fe_ptr` from the WebAssembly host")
+            && ptr_bypass.contains("is a pointer into Fe memory"),
+        "{ptr_bypass}"
+    );
+
+    // Export collision policy applies consistently to explicit `"env"` imports too.
+    let explicit_env_export_conflict = build_error(
+        r#"
+mod host {
+    extern {
+        #[import(module = "env", name = "foo")]
+        pub fn call()
+    }
+}
+#[unsafe(export)]
+pub fn foo() {
+    unsafe { host::call() }
+}
+"#,
+    );
+    assert!(
+        explicit_env_export_conflict.contains("cannot export `foo`")
+            && explicit_env_export_conflict.contains("imports an `extern` function of that name"),
+        "{explicit_env_export_conflict}"
+    );
+}
+
+#[test]
+fn non_core_runtime_routine_names_deduplicate_as_env_host_imports() {
+    let source = r#"
+extern {
+    fn memcpy(_ x: u32)
+    #[import(name = "memcpy")]
+    fn copy(_ x: u32)
+
+    fn free(_ x: u32)
+    #[import(module = "env", name = "free")]
+    fn release(_ x: u32)
+}
+
+#[unsafe(export)]
+pub fn run(_ x: u32) {
+    unsafe {
+        let buf: core::ptr::MemArray<u8> = core::ptr::MemArray::new_zeroed(8)
+        let _p = buf.ptr()
+        memcpy(x)
+        copy(x + 1)
+        free(x + 2)
+        release(x + 3)
+    }
+}
+"#;
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("rt_names.fe");
+    fs::write(&path, source).unwrap();
+    let bytes = build_wasm(&path, "0", &temp.path().join("out"));
+    let module = Module::new(engine(), &bytes).unwrap();
+    let imports = import_section(&module);
+    for expected in [("env", "memcpy", "i32->"), ("env", "free", "i32->")] {
+        let pair = (
+            expected.0.to_string(),
+            expected.1.to_string(),
+            expected.2.to_string(),
+        );
+        assert_eq!(
+            imports.iter().filter(|i| **i == pair).count(),
+            1,
+            "expected exactly one {pair:?} in {imports:#?}"
+        );
+    }
+    let mut store = Store::new(engine(), State::default());
+    let mut linker = Linker::new(engine());
+    define_revert(&mut linker);
+    linker
+        .func_wrap("env", "memcpy", |mut c: Caller<'_, State>, a: i32| {
+            c.data_mut().trace.push(ev("env::memcpy", &[a.into()]));
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "free", |mut c: Caller<'_, State>, a: i32| {
+            c.data_mut().trace.push(ev("env::free", &[a.into()]));
+        })
+        .unwrap();
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, ()>(&mut store, "run")
+        .unwrap()
+        .call(&mut store, 10)
+        .unwrap();
+    assert_eq!(
+        store.data().trace,
+        vec![
+            ev("env::memcpy", &[10]),
+            ev("env::memcpy", &[11]),
+            ev("env::free", &[12]),
+            ev("env::free", &[13]),
+        ]
+    );
+}
+
+#[test]
+fn namespaced_wasm_import_overrides_work_in_test_modules() {
+    use common::{InputDb, compilation::Target};
+    use salsa::Setter;
+
+    let mut db = driver::DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Wasm);
+    let url = url::Url::parse("file:///wasm_test_import_override.fe").unwrap();
+    let file = db.workspace().touch(
+        &mut db,
+        url,
+        Some(
+            r#"
+#[import(module = "Canvas2D")]
+extern {
+    #[import(name = "fillRect")]
+    fn fill_rect(_ ctx: u32, _ x: u32)
+}
+
+#[test]
+fn calls_namespaced_import() {
+    unsafe { fill_rect(1, 2) }
+}
+"#
+            .to_string(),
+        ),
+    );
+    let top_mod = db.top_mod(file);
+    let tests = mir::collect_test_funcs(&db, &[top_mod], None);
+    assert_eq!(tests.len(), 1);
+    let built = codegen::emit_test_wasm(&db, &tests, codegen::OptLevel::O0, false)
+        .expect("single-test wasm module should build with namespaced import");
+    let module = Module::new(engine(), &built.wasm).unwrap();
+    let imports = import_section(&module);
+    assert!(
+        imports
+            .iter()
+            .any(|(m, n, s)| m == "Canvas2D" && n == "fillRect" && s == "i32,i32->"),
+        "expected Canvas2D::fillRect in test wasm imports: {imports:?}"
+    );
+}

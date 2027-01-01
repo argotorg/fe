@@ -280,3 +280,37 @@ fn scalar_splice_after_import() {
         2
     );
 }
+
+#[test]
+fn import_attr_parses_on_extern_blocks_and_fns() {
+    let src = r#"
+#[import(module = "Canvas2D")]
+extern {
+    #[import(name = "fillRect")]
+    pub fn fill_rect(_ ctx: u32, _ x: u32)
+    pub fn release(_ ctx: u32)
+}
+
+#[import(module = "Empty")]
+extern {}
+
+fn make() {
+    let _ = quote {
+        #[import(module = ${mod_name})]
+        extern {
+            #[import(name = ${fn_name})]
+            pub fn call(_ x: u32)
+        }
+    }
+}
+"#;
+    let root = parse_ok(src);
+    assert_eq!(
+        root.descendants()
+            .filter(|n| n.kind() == SyntaxKind::Extern)
+            .count(),
+        3
+    );
+    assert!(has_kind(&root, SyntaxKind::Attr));
+    assert!(has_kind(&root, SyntaxKind::QuoteHoleExpr));
+}

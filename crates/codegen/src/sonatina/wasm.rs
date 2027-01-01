@@ -128,7 +128,7 @@ pub fn emit_module_wasm_artifacts(
         .filter(|export| !export.needs_adapter())
         .map(|export| (export.instance, export.name.as_str()))
         .collect::<Vec<_>>();
-    let module = lower_runtime::compile_wasm_package_sonatina(
+    let (module, import_overrides) = lower_runtime::compile_wasm_package_sonatina(
         db,
         &package,
         &isa,
@@ -136,7 +136,7 @@ pub fn emit_module_wasm_artifacts(
         &adapters,
     )?;
     remove_unreachable_functions(&module);
-    let mut backend = WasmBackend::new();
+    let mut backend = WasmBackend::new().with_import_overrides(import_overrides);
     if let Some(bytes) = stack_size {
         backend = backend.with_stack_size(bytes);
     }

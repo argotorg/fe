@@ -11,7 +11,7 @@ use parser::ast;
 use super::{
     AttrListId, Body, CompBinOp, EffectParamListId, FuncParamListId, FuncParamName,
     GenericParamListId, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, Partial, Pat, PatId,
-    TupleTypeId, TypeBound, TypeId, UseAlias, WhereClauseId,
+    StringId, TupleTypeId, TypeBound, TypeId, UseAlias, WhereClauseId,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use crate::{
@@ -709,6 +709,14 @@ impl<'db> Mod<'db> {
     }
 }
 
+/// Explicit external import binding declared by `#[import(...)]` on an
+/// `extern` block or `extern` function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ExternImport<'db> {
+    pub module: Option<StringId<'db>>,
+    pub name: Option<StringId<'db>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct FuncModifiers {
     pub vis: Visibility,
@@ -753,7 +761,11 @@ pub struct Func<'db> {
     #[returns(copy)]
     pub(crate) ret_type_ref: Option<TypeId<'db>>,
     #[returns(copy)]
-    pub(in crate::core) header: (FuncModifiers, Option<DerivedSignature<'db>>),
+    pub(in crate::core) header: (
+        FuncModifiers,
+        Option<DerivedSignature<'db>>,
+        Option<ExternImport<'db>>,
+    ),
     /// The body when it is lowered with the module: a generated body, or one
     /// that declares items. Other bodies are lowered on demand.
     #[returns(copy)]
@@ -773,6 +785,12 @@ impl<'db> Func<'db> {
 
     pub(in crate::core) fn modifiers(self, db: &dyn HirDb) -> FuncModifiers {
         self.header(db).0
+    }
+
+    /// Explicit `#[import(...)]` binding for an `extern` function (combining
+    /// any enclosing `extern` block's `module` with the function's attribute).
+    pub fn extern_import(self, db: &'db dyn HirDb) -> Option<ExternImport<'db>> {
+        self.header(db).2
     }
 
     pub fn span(self) -> LazyFuncSpan<'db> {

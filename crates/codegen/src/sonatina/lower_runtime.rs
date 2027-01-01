@@ -11,6 +11,7 @@ pub(super) use host_state::finalize_panic_state_accessors;
 use memory_reference::{MemoryReference, ReferentLayout};
 pub(super) use native_panic::NativePanics;
 use native_panic::{COMPILER_SYMBOL_PREFIX, NativePanic};
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem;
@@ -90,7 +91,9 @@ use sonatina_ir::{
 use sonatina_triple::Architecture;
 
 use super::LowerError;
-use crate::function_symbols::{FunctionSymbolInput, assign_function_symbols};
+use crate::function_symbols::{
+    FunctionSymbolInput, assign_function_symbols, sanitize_ident_segment,
+};
 
 // Sonatina's EVM calling convention can carry at most 16 arguments.
 const MAX_DIRECT_CALL_ARGS: usize = 16;
@@ -282,6 +285,7 @@ where
         panics,
         &[],
     )
+    .map(|(module, functions, _)| (module, functions))
 }
 
 /// An exported function whose parameters or result are not all scalars. The
@@ -295,8 +299,16 @@ pub(super) struct WasmAdapter<'db> {
     pub(super) result: WasmResultShape,
 }
 
+pub(super) type WasmImportOverrides = BTreeMap<String, (String, String)>;
+type LoweredModule<'db> = (
+    Module,
+    FxHashMap<RuntimeInstance<'db>, FuncRef>,
+    WasmImportOverrides,
+);
+
 /// Lowers the package, and adds the wrapper of each adapter. `exports` are the
 /// exports of the boundary's own signature, public under their names.
+/// Also returns the per-symbol WebAssembly `(module, name)` import overrides.
 #[cfg(feature = "wasm")]
 pub(super) fn compile_wasm_package_sonatina<'db, I>(
     db: &'db DriverDataBase,
@@ -304,12 +316,12 @@ pub(super) fn compile_wasm_package_sonatina<'db, I>(
     isa: &I,
     exports: &[(RuntimeInstance<'db>, &str)],
     adapters: &[WasmAdapter<'db>],
-) -> Result<Module, LowerError>
+) -> Result<(Module, WasmImportOverrides), LowerError>
 where
     I: Isa,
     I::InstSet: LoweringInstSet,
 {
-    let (module, functions) = compile_package_with_adapters(
+    let (module, functions, import_overrides) = compile_package_with_adapters(
         db,
         package,
         isa,
@@ -325,7 +337,22 @@ where
             .ok_or_else(|| LowerError::Internal("wasm export was not lowered".into()))?;
         module.ctx.update_func_linkage(func, Linkage::Public);
     }
-    Ok(module)
+    Ok((module, import_overrides))
+}
+
+#[cfg(feature = "wasm")]
+pub(super) fn compile_wasm_runtime_package_sonatina_for_isa<'db, I>(
+    db: &'db DriverDataBase,
+    package: &RuntimePackage<'db>,
+    isa: &I,
+    fixed_symbols: &[(RuntimeInstance<'db>, &str)],
+    panics: NativePanics,
+) -> Result<LoweredModule<'db>, LowerError>
+where
+    I: Isa,
+    I::InstSet: LoweringInstSet,
+{
+    compile_package_with_adapters(db, package, isa, false, fixed_symbols, panics, &[])
 }
 
 fn compile_package_with_adapters<'db, I>(
@@ -336,7 +363,7 @@ fn compile_package_with_adapters<'db, I>(
     fixed_symbols: &[(RuntimeInstance<'db>, &str)],
     panics: NativePanics,
     adapters: &[WasmAdapter<'db>],
-) -> Result<(Module, FxHashMap<RuntimeInstance<'db>, FuncRef>), LowerError>
+) -> Result<LoweredModule<'db>, LowerError>
 where
     I: Isa,
     I::InstSet: LoweringInstSet,
@@ -369,6 +396,8 @@ struct ModuleLowerer<'db, 'a, I: 'static> {
     package: &'a RuntimePackage<'db>,
     func_map: FxHashMap<mir::RuntimeInstance<'db>, FuncRef>,
     func_symbols: FxHashMap<mir::RuntimeInstance<'db>, String>,
+    wasm_import_overrides: WasmImportOverrides,
+    host_state_accessors: FxHashMap<mir::RuntimeInstance<'db>, HostState>,
     argument_packs: FxHashMap<mir::RuntimeInstance<'db>, Type>,
     section_membership: FxHashMap<mir::RuntimeInstance<'db>, Vec<mir::RuntimeSectionRef>>,
     type_cache: FxHashMap<LayoutId<'db>, Type>,
@@ -441,18 +470,32 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                 )));
             }
         }
-        let mut func_symbols = assign_sonatina_function_symbols(db, package, fixed_symbols);
-        // Sonatina merges functions declared under one name, so on WebAssembly
-        // an import of an export's name would replace it.
-        for (instance, symbol) in exported() {
-            if wasm
-                && func_symbols
-                    .iter()
-                    .any(|(other, other_symbol)| *other != instance && other_symbol == symbol)
-            {
-                return Err(LowerError::Unsupported(format!(
-                    "cannot export `{symbol}`: the module imports an `extern` function of that name"
-                )));
+        let (mut func_symbols, wasm_import_overrides) =
+            assign_sonatina_function_symbols(db, package, fixed_symbols, adapters, wasm);
+        // On WebAssembly, reject exporting any name that matches an `"env"`
+        // host import, regardless of whether the import was written bare or
+        // with `#[import(...)]`. Non-`"env"` namespaces coexist with exports.
+        if wasm {
+            let env_host_imports: FxHashSet<String> = package
+                .functions(db)
+                .iter()
+                .copied()
+                .filter(|function| function.linkage(db) == RuntimeLinkage::External)
+                .filter_map(|function| {
+                    let target = extern_import_target(db, function)?;
+                    if is_wasm_builtin_runtime_routine(db, function, &target) {
+                        return None;
+                    }
+                    let module = target.explicit_module.as_deref().unwrap_or("env");
+                    (module == "env").then_some(target.effective_name)
+                })
+                .collect();
+            for (_, symbol) in exported() {
+                if env_host_imports.contains(symbol) {
+                    return Err(LowerError::Unsupported(format!(
+                        "cannot export `{symbol}`: the module imports an `extern` function of that name"
+                    )));
+                }
             }
         }
         // An adapted export moves to a symbol of its own, so that the wrapper
@@ -468,6 +511,8 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             func_map: FxHashMap::default(),
             argument_packs: FxHashMap::default(),
             func_symbols,
+            wasm_import_overrides,
+            host_state_accessors: FxHashMap::default(),
             section_membership: compute_section_membership(db, package),
             type_cache: FxHashMap::default(),
             layout_names: FxHashMap::default(),
@@ -595,8 +640,12 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         Ok(())
     }
 
-    fn finish(self) -> (Module, FxHashMap<RuntimeInstance<'db>, FuncRef>) {
-        (self.builder.build(), self.func_map)
+    fn finish(self) -> LoweredModule<'db> {
+        (
+            self.builder.build(),
+            self.func_map,
+            self.wasm_import_overrides,
+        )
     }
 
     fn inst_set(&self) -> &'static I {
@@ -683,6 +732,14 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             .unwrap_or(&[])
     }
 
+    fn format_symbol_for_diagnostic(&self, symbol: &str) -> String {
+        if let Some((module, name)) = self.wasm_import_overrides.get(symbol) {
+            format!("({module:?}, {name:?})")
+        } else {
+            format!("`{symbol}`")
+        }
+    }
+
     fn declare_functions(&mut self) -> Result<(), LowerError> {
         let db = self.db;
         // A symbol has one function, so an `extern` declaration of an exported
@@ -704,8 +761,9 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                 self.builder.declare_function(signature).map_err(|err| {
                     match declared.get(&symbol).filter(|_| external) {
                         Some(&(first, first_external)) => LowerError::Unsupported(format!(
-                            "conflicting {}declarations of `{symbol}`: {} and {}",
+                            "conflicting {}declarations of {}: {} and {}",
                             if first_external { "`extern` " } else { "" },
+                            self.format_symbol_for_diagnostic(&symbol),
                             describe_extern(db, first),
                             describe_extern(db, function),
                         )),
@@ -723,36 +781,81 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         let instance = function.instance(self.db);
         let (mut args, ret) = self.signature_tys(instance)?;
         let symbol = self.function_symbol(instance);
-        // The compiler defines the host state accessors that `std::env` declares
-        // privately up front. Only core declares its other compiler symbols
-        // (`core::rt`'s panic buffer accessors are synthesized after DCE).
-        let host_state = HostState::from_accessor(&symbol).filter(|_| self.is_native_target());
+        let import_target = (function.linkage(self.db) == RuntimeLinkage::External)
+            .then(|| extern_import_target(self.db, function))
+            .flatten();
+        if !self.is_wasm_target()
+            && let Some(target) = &import_target
+            && let Some(module) = &target.explicit_module
+        {
+            return Err(LowerError::Unsupported(format!(
+                "extern function {} specifies `#[import(module = {module:?})]`, which is only supported on WebAssembly",
+                describe_extern(self.db, function),
+            )));
+        }
+        let effective_module = import_target
+            .as_ref()
+            .and_then(|target| target.explicit_module.as_deref())
+            .unwrap_or("env");
+        let effective_name = import_target
+            .as_ref()
+            .map_or(symbol.as_str(), |target| target.effective_name.as_str());
+        let is_bare_import = import_target.as_ref().is_none_or(|target| target.is_bare);
+        // The compiler defines the host state accessors that `std::env` and
+        // `std::process` declare privately up front. Only bare declarations
+        // matching the expected Fe signature (checked before native pointer
+        // lowering erases pointer depth) are recognized; aliases via
+        // `#[import(name = "...")]` or wrong signatures are rejected as
+        // reserved `__fe_` symbols.
+        let host_state = (function.linkage(self.db) == RuntimeLinkage::External
+            && self.is_native_target()
+            && !self.is_wasm_target()
+            && is_bare_import)
+            .then(|| HostState::from_accessor(effective_name))
+            .flatten()
+            .filter(|state| {
+                semantic_func(self.db, function)
+                    .is_some_and(|func| state.matches_fe_signature(self.db, func))
+            });
+        if let Some(state) = host_state {
+            self.host_state_accessors.insert(instance, state);
+        }
+        let check_reserved = !self.is_wasm_target() || effective_module == "env";
         if function.linkage(self.db) == RuntimeLinkage::External
-            && symbol.starts_with(COMPILER_SYMBOL_PREFIX)
+            && check_reserved
+            && effective_name.starts_with(COMPILER_SYMBOL_PREFIX)
             && host_state.is_none()
             && semantic_func(self.db, function).is_none_or(|func| {
                 func.top_mod(self.db).ingot(self.db).kind(self.db) != IngotKind::Core
             })
         {
             return Err(LowerError::Unsupported(format!(
-                "extern symbol `{symbol}` is reserved: symbols starting with `{COMPILER_SYMBOL_PREFIX}` are the compiler's"
+                "extern symbol `{effective_name}` is reserved: symbols starting with `{COMPILER_SYMBOL_PREFIX}` are the compiler's"
             )));
         }
         if function.linkage(self.db) == RuntimeLinkage::External {
-            if self.is_wasm_target() && !WASM_RUNTIME_ROUTINES.contains(&symbol.as_str()) {
+            let is_wasm_runtime_routine = import_target
+                .as_ref()
+                .is_some_and(|target| is_wasm_builtin_runtime_routine(self.db, function, target));
+            if self.is_wasm_target() && !is_wasm_runtime_routine {
                 // The host sees `bool` and narrow integers as an `i32` holding
                 // the zero-extended value. The package builder has already
                 // named any other type.
-                // The compiler's own imports also pass addresses, as an `i32`.
-                let address = |ty: &Type| {
-                    symbol.starts_with(COMPILER_SYMBOL_PREFIX) && ty.is_pointer(&self.builder.ctx)
-                };
+                // Only the compiler's own `"env"` imports also pass addresses, as an `i32`.
+                let is_compiler_env_import = effective_module == "env"
+                    && effective_name.starts_with(COMPILER_SYMBOL_PREFIX)
+                    && semantic_func(self.db, function).is_none_or(|func| {
+                        func.top_mod(self.db).ingot(self.db).kind(self.db) == IngotKind::Core
+                    });
+                let address =
+                    |ty: &Type| is_compiler_env_import && ty.is_pointer(&self.builder.ctx);
                 if args.iter().chain(ret.iter()).any(|ty| {
                     !matches!(ty, Type::I1 | Type::I8 | Type::I16 | Type::I32 | Type::I64)
                         && !address(ty)
                 }) {
                     return Err(LowerError::Unsupported(format!(
-                        "extern function `{symbol}` requires bool and integer ABI values of at most 64 bits on WebAssembly"
+                        "extern function {} requires bool and integer ABI values of at most 64 bits on WebAssembly",
+                        self.format_symbol_for_diagnostic(&symbol),
                     )));
                 }
             } else if !self.is_native_target()
@@ -762,7 +865,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                     .any(|ty| !is_c_abi_value(ty, &self.builder.ctx))
             {
                 return Err(LowerError::Unsupported(format!(
-                    "extern function `{symbol}` requires a native target and i32/i64 or raw-pointer ABI values"
+                    "extern function `{effective_name}` requires a native target and i32/i64 or raw-pointer ABI values"
                 )));
             }
         }
@@ -1056,12 +1159,9 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         for &function in self.package.functions(self.db) {
             if function.linkage(self.db) == RuntimeLinkage::External {
                 let instance = function.instance(self.db);
-                if self.is_native_target() {
-                    let symbol = self.function_symbol(instance);
-                    if let Some(state) = HostState::from_accessor(&symbol) {
-                        let func = self.func_ref(instance)?;
-                        self.define_host_state_accessor(func, state)?;
-                    }
+                if let Some(&state) = self.host_state_accessors.get(&instance) {
+                    let func = self.func_ref(instance)?;
+                    self.define_host_state_accessor(func, state)?;
                 }
                 continue;
             }
@@ -1349,12 +1449,126 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
     }
 }
 
+struct ExternImportTarget {
+    explicit_module: Option<String>,
+    effective_name: String,
+    is_bare: bool,
+}
+
+fn extern_import_target<'db>(
+    db: &'db DriverDataBase,
+    function: RuntimeFunction<'db>,
+) -> Option<ExternImportTarget> {
+    let func = semantic_func(db, function)?;
+    if !func.is_extern(db) {
+        return None;
+    }
+    let fe_name = func.name(db).to_opt()?.data(db).to_string();
+    let imp = func.extern_import(db);
+    let explicit_module = imp.and_then(|i| i.module).map(|s| s.data(db).to_string());
+    let explicit_name = imp.and_then(|i| i.name).map(|s| s.data(db).to_string());
+    let is_bare = explicit_module.is_none() && explicit_name.is_none();
+    let effective_name = explicit_name.unwrap_or(fe_name);
+    Some(ExternImportTarget {
+        explicit_module,
+        effective_name,
+        is_bare,
+    })
+}
+
+fn is_wasm_builtin_runtime_routine<'db>(
+    db: &'db DriverDataBase,
+    function: RuntimeFunction<'db>,
+    target: &ExternImportTarget,
+) -> bool {
+    target.is_bare
+        && WASM_RUNTIME_ROUTINES.contains(&target.effective_name.as_str())
+        && semantic_func(db, function)
+            .is_some_and(|func| func.top_mod(db).ingot(db).kind(db) == IngotKind::Core)
+}
+
 fn assign_sonatina_function_symbols<'db>(
     db: &'db DriverDataBase,
     package: &RuntimePackage<'db>,
     fixed_symbols: &[(RuntimeInstance<'db>, &str)],
-) -> FxHashMap<mir::RuntimeInstance<'db>, String> {
+    adapters: &[WasmAdapter<'db>],
+    wasm: bool,
+) -> (
+    FxHashMap<mir::RuntimeInstance<'db>, String>,
+    WasmImportOverrides,
+) {
     let functions = package.functions(db);
+    let mut wasm_import_overrides = BTreeMap::new();
+    let mut wasm_import_symbols: FxHashMap<RuntimeInstance<'db>, String> = FxHashMap::default();
+
+    if wasm {
+        // Reserve built-in runtime routine names, exported names, adapter
+        // names, and any bare `"env"` import names before picking synthetic
+        // IR symbols for explicit `#[import(...)]` declarations.
+        let mut reserved: FxHashSet<String> = WASM_RUNTIME_ROUTINES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        for (_, sym) in fixed_symbols {
+            reserved.insert((*sym).to_string());
+        }
+        for adapter in adapters {
+            reserved.insert(adapter.name.clone());
+            reserved.insert(format!("{}$export", adapter.name));
+        }
+
+        // Group Wasm host imports by resolved `(module, name)`.
+        let mut groups: BTreeMap<(String, String), (bool, Vec<RuntimeInstance<'db>>)> =
+            BTreeMap::new();
+        for &function in functions {
+            if function.linkage(db) != RuntimeLinkage::External {
+                continue;
+            }
+            let Some(target) = extern_import_target(db, function) else {
+                continue;
+            };
+            if is_wasm_builtin_runtime_routine(db, function, &target) {
+                continue;
+            }
+            let module = target.explicit_module.unwrap_or_else(|| "env".to_string());
+            let key = (module, target.effective_name);
+            let entry = groups.entry(key).or_insert((false, Vec::new()));
+            entry.0 |= target.is_bare;
+            entry.1.push(function.instance(db));
+        }
+
+        for ((module, name), (any_bare, _)) in &groups {
+            if module == "env" && *any_bare && !WASM_RUNTIME_ROUTINES.contains(&name.as_str()) {
+                reserved.insert(name.clone());
+            }
+        }
+
+        for ((module, name), (any_bare, instances)) in groups {
+            let symbol =
+                if module == "env" && any_bare && !WASM_RUNTIME_ROUTINES.contains(&name.as_str()) {
+                    name
+                } else {
+                    let base = format!(
+                        "wasm_import__{}__{}",
+                        sanitize_ident_segment(&module),
+                        sanitize_ident_segment(&name)
+                    );
+                    let mut candidate = base.clone();
+                    let mut suffix = 1u32;
+                    while reserved.contains(&candidate) {
+                        candidate = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    reserved.insert(candidate.clone());
+                    wasm_import_overrides.insert(candidate.clone(), (module, name));
+                    candidate
+                };
+            for instance in instances {
+                wasm_import_symbols.insert(instance, symbol.clone());
+            }
+        }
+    }
+
     let inputs = functions
         .iter()
         .map(|function| FunctionSymbolInput {
@@ -1363,33 +1577,34 @@ fn assign_sonatina_function_symbols<'db>(
                 .iter()
                 .find(|(instance, _)| *instance == function.instance(db))
                 .map(|(_, symbol)| symbol.to_string())
+                .or_else(|| wasm_import_symbols.get(&function.instance(db)).cloned())
                 .or_else(|| {
                     let semantic = function.instance(db).key(db).semantic(db)?;
                     let BodyOwner::Func(func, _) = semantic.key(db).owner(db) else {
                         return None;
                     };
-                    // A host calls an exported function and resolves an
-                    // extern one by its source name.
-                    (func.is_extern(db) || function.linkage(db) == RuntimeLinkage::Internal).then(
-                        || {
-                            func.name(db)
-                                .to_opt()
-                                .expect("function name")
-                                .data(db)
-                                .to_string()
-                        },
-                    )
+                    if func.is_extern(db) {
+                        return extern_import_target(db, *function).map(|t| t.effective_name);
+                    }
+                    (function.linkage(db) == RuntimeLinkage::Internal).then(|| {
+                        func.name(db)
+                            .to_opt()
+                            .expect("function name")
+                            .data(db)
+                            .to_string()
+                    })
                 }),
             fallback_symbol: function.symbol(db).clone(),
             variant_suffix: String::new(),
             disambiguator: mir::runtime_instance_symbol_key(db, function.instance(db)),
         })
         .collect::<Vec<_>>();
-    functions
+    let symbols = functions
         .iter()
         .zip(assign_function_symbols(db, &inputs))
         .map(|(function, symbol)| (function.instance(db), symbol))
-        .collect()
+        .collect();
+    (symbols, wasm_import_overrides)
 }
 
 /// The function `function` lowers, unless it is synthetic or another body.
