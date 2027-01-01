@@ -408,6 +408,82 @@ impl<'db> Func<'db> {
         .collect()
     }
 
+    /// Runtime entries, exported functions, and non-`core`/`std` `extern`
+    /// function signatures cannot pass or return compile-time-only types on
+    /// any target.
+    pub fn diags_foreign_compile_time_types(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let is_foreign_extern = self.is_extern(db)
+            && !matches!(
+                self.top_mod(db).ingot(db).kind(db),
+                IngotKind::Core | IngotKind::Std
+            );
+        let is_exported = self.is_exported(db);
+        let is_runtime_entry =
+            self.is_main_entry(db) || self.is_test(db) || self.is_manual_contract_root(db);
+        if !is_foreign_extern && !is_exported && !is_runtime_entry {
+            return Vec::new();
+        }
+        let (param_pos, ret_pos) = if is_exported {
+            (
+                "an exported function parameter",
+                "an exported function return type",
+            )
+        } else if is_runtime_entry {
+            (
+                "a runtime function parameter",
+                "a runtime function return type",
+            )
+        } else {
+            (
+                "an `extern` function parameter",
+                "an `extern` function return type",
+            )
+        };
+        use crate::analysis::ty::adt_def::RuntimeShape;
+        let assumptions = self.assumptions(db);
+        let scope = self.scope();
+        let mut diags = Vec::new();
+        for (idx, param) in self.params(db).enumerate() {
+            let ty = ty::normalize::normalize_ty(db, param.ty(db), scope, assumptions);
+            if ty.has_invalid(db) {
+                continue;
+            }
+            let shape = ty.runtime_shape(db, assumptions);
+            if shape != RuntimeShape::Representable {
+                diags.push(
+                    TyLowerDiag::CompileTimeOnlyType {
+                        shape,
+                        span: self.span().params().param(idx).ty().into(),
+                        ty,
+                        position: param_pos,
+                    }
+                    .into(),
+                );
+            }
+        }
+        if self.has_explicit_return_ty(db) {
+            let ret = ty::normalize::normalize_ty(db, self.return_ty(db), scope, assumptions);
+            if !ret.has_invalid(db) {
+                let shape = ret.runtime_shape(db, assumptions);
+                if shape != RuntimeShape::Representable {
+                    diags.push(
+                        TyLowerDiag::CompileTimeOnlyType {
+                            shape,
+                            span: self.span().ret_ty().into(),
+                            ty: ret,
+                            position: ret_pos,
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        diags
+    }
+
     /// A variadic `extern` function is a C function that native code calls
     /// as it is declared: without generic arguments or effects, and not at
     /// compile time. Each fixed parameter takes one C integer register, and
@@ -417,6 +493,20 @@ impl<'db> Func<'db> {
         if !self.is_variadic(db) {
             return Vec::new();
         }
+        use crate::analysis::ty::adt_def::RuntimeShape;
+        let is_non_builtin = !matches!(
+            self.top_mod(db).ingot(db).kind(db),
+            IngotKind::Core | IngotKind::Std
+        );
+        let assumptions = self.assumptions(db);
+        let scope = self.scope();
+        let reported_ct_only = |ty: TyId<'db>| {
+            is_non_builtin && {
+                let normalized = ty::normalize::normalize_ty(db, ty, scope, assumptions);
+                !normalized.has_invalid(db)
+                    && normalized.runtime_shape(db, assumptions) != RuntimeShape::Representable
+            }
+        };
         // A generic parameter is reported as such.
         let no_c_form =
             |ty: TyId<'db>| !(ty.has_invalid(db) || ty.has_param(db) || is_c_scalar(db, ty));
@@ -434,13 +524,19 @@ impl<'db> Func<'db> {
             .enumerate()
             .filter_map(|(idx, param)| {
                 let ty = param.ty(db);
+                if reported_ct_only(ty) {
+                    return None;
+                }
                 let mutable = param.mode_at(db, None) == FuncParamMode::Mut;
                 (mutable || no_c_form(ty))
                     .then(|| c_abi(self.span().params().param(idx).ty().into(), ty, mutable))
             })
             .chain(
-                (no_c_form(ret) && ret != TyId::unit(db) && !ret.is_never(db))
-                    .then(|| c_abi(self.span().ret_ty().into(), ret, false)),
+                (!reported_ct_only(ret)
+                    && no_c_form(ret)
+                    && ret != TyId::unit(db)
+                    && !ret.is_never(db))
+                .then(|| c_abi(self.span().ret_ty().into(), ret, false)),
             );
         [
             (db.compilation_settings().target(db) != Target::Native).then(|| {
@@ -472,12 +568,21 @@ impl<'db> Func<'db> {
         if db.compilation_settings().target(db) != Target::Native {
             return Vec::new();
         }
+        use crate::analysis::ty::adt_def::RuntimeShape;
+        let assumptions = self.assumptions(db);
+        let scope = self.scope();
+        let is_ct_only = |ty: TyId<'db>| {
+            let normalized = ty::normalize::normalize_ty(db, ty, scope, assumptions);
+            !normalized.has_invalid(db)
+                && normalized.runtime_shape(db, assumptions) != RuntimeShape::Representable
+        };
         let ret = self.return_ty(db);
         let mut diags = Vec::new();
         if self.is_main_entry(db)
             && ret != TyId::unit(db)
             && ret.as_prim(db) != Some(PrimTy::I32)
             && !ret.has_invalid(db)
+            && !is_ct_only(ret)
         {
             diags.push(
                 TyLowerDiag::InvalidMainReturn {
@@ -508,11 +613,14 @@ impl<'db> Func<'db> {
         };
         diags.extend(self.params(db).enumerate().filter_map(|(idx, param)| {
             let ty = param.ty(db);
+            if is_ct_only(ty) {
+                return None;
+            }
             let mutable = param.mode_at(db, None) == FuncParamMode::Mut;
             (mutable || !has_c_form(db, ty))
                 .then(|| invalid(self.span().params().param(idx).ty().into(), ty, mutable))
         }));
-        if !(has_c_form(db, ret) || ret.is_never(db)) {
+        if !is_ct_only(ret) && !(has_c_form(db, ret) || ret.is_never(db)) {
             diags.push(invalid(self.span().ret_ty().into(), ret, false));
         }
         diags
@@ -2374,9 +2482,7 @@ impl<'db> VariantView<'db> {
             );
             let shape = normalized_ty.runtime_shape(db, assumptions);
             use crate::analysis::ty::adt_def::RuntimeShape;
-            if shape != RuntimeShape::Representable
-                && !(shape == RuntimeShape::CompileTimeOnly && enum_.is_core_diag_site(db))
-            {
+            if shape == RuntimeShape::LimitExceeded {
                 out.push(
                     TyLowerDiag::CompileTimeOnlyType {
                         shape,
@@ -2942,6 +3048,7 @@ impl<'db> Diagnosable<'db> for Func<'db> {
         out.extend(self.diags_return(db));
         out.extend(self.diags_effects(db));
         out.extend(self.diags_export(db));
+        out.extend(self.diags_foreign_compile_time_types(db));
         out.extend(self.diags_native_signature(db));
         out.extend(self.diags_variadic(db));
         out.extend(self.diags_view_types(db));

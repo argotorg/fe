@@ -13,7 +13,7 @@ use crate::analysis::ty::adt_def::{
     AdtRef, ConcreteTypeView, instantiate_adt_field_source_for_concrete_demand,
 };
 use crate::analysis::ty::corelib::{resolve_core_trait, resolve_lib_type_path};
-use crate::analysis::ty::diagnostics::FuncBodyDiag;
+use crate::analysis::ty::diagnostics::{FuncBodyDiag, TyDiagCollection, TyLowerDiag};
 use crate::analysis::ty::normalize::normalize_ty;
 use crate::analysis::ty::trait_def::TraitInstId;
 use crate::analysis::ty::trait_resolution::{
@@ -166,7 +166,10 @@ fn field_abi_failures<'db>(
         .map(|ty| ty.instantiate_identity())
         .enumerate()
         .filter_map(|(idx, field_ty)| {
-            if field_ty.has_invalid(db) {
+            if field_ty.has_invalid(db)
+                || field_ty.runtime_shape(db, PredicateListId::empty_list(db))
+                    != crate::analysis::ty::adt_def::RuntimeShape::Representable
+            {
                 return Some((idx, field_ty, FieldAbiFailure::ReportedElsewhere));
             }
             let source = instantiate_adt_field_source_for_concrete_demand(db, adt, 0, idx, &[]);
@@ -215,12 +218,34 @@ fn field_abi_failures<'db>(
 }
 
 /// Whether the generated impls of the msg variant `struct_` go undiagnosed,
-/// because its fields are reported instead.
+/// because its fields or return type are reported instead.
 pub(crate) fn msg_variant_reported_at_source<'db>(
     db: &'db dyn HirAnalysisDb,
     struct_: Struct<'db>,
 ) -> bool {
-    !field_abi_failures(db, struct_).is_empty()
+    if !field_abi_failures(db, struct_).is_empty() {
+        return true;
+    }
+    let Some(crate::hir_def::scope_graph::ScopeId::Item(ItemKind::Mod(msg_mod))) =
+        struct_.scope().parent(db)
+    else {
+        return false;
+    };
+    let Some((impl_trait, hir_ret_ty, _)) = msg_variant_return_hir_ty(db, msg_mod, struct_) else {
+        return false;
+    };
+    let scope = impl_trait.scope();
+    let assumptions = PredicateListId::empty_list(db);
+    let ret_ty = normalize_ty(
+        db,
+        lower_hir_ty(db, hir_ret_ty, scope, assumptions),
+        scope,
+        assumptions,
+    );
+    !ret_ty.has_invalid(db)
+        && ret_ty != TyId::unit(db)
+        && ret_ty.runtime_shape(db, assumptions)
+            != crate::analysis::ty::adt_def::RuntimeShape::Representable
 }
 
 fn check_variant_field_abi_requirements<'db>(
@@ -294,6 +319,19 @@ fn check_variant_return_abi_requirements<'db>(
         assumptions,
     );
     if ret_ty.has_invalid(db) || ret_ty == TyId::unit(db) {
+        return;
+    }
+    let shape = ret_ty.runtime_shape(db, assumptions);
+    if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+        ty_diags.push(
+            TyDiagCollection::from(TyLowerDiag::CompileTimeOnlyType {
+                shape,
+                span: impl_trait.span().associated_type(assoc_idx).ty().into(),
+                ty: ret_ty,
+                position: "a `msg` return type",
+            })
+            .into(),
+        );
         return;
     }
     let source_ret_ty = normalize_ty(

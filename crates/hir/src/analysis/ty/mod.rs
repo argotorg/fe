@@ -529,8 +529,11 @@ pub(crate) fn abi_struct_field_checks<'db>(
                 continue;
             };
             let field_ty = lower_hir_ty(db, hir_ty, scope, assumptions);
-            // Invalid types are reported on their own.
-            if field_ty.has_invalid(db) {
+            // Invalid or compile-time-only types are reported on their own.
+            if field_ty.has_invalid(db)
+                || field_ty.runtime_shape(db, assumptions)
+                    != crate::analysis::ty::adt_def::RuntimeShape::Representable
+            {
                 reported_at_source = true;
                 continue;
             }

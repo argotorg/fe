@@ -412,6 +412,11 @@ fn semantic_field_type_errors<'db>(
             }
 
             let resolved_ty = lower_hir_ty(db, hir_ty, scope, assumptions);
+            if resolved_ty.runtime_shape(db, assumptions)
+                != crate::analysis::ty::adt_def::RuntimeShape::Representable
+            {
+                continue;
+            }
             // Only a type with an ABI encoding lacks just its Solidity name;
             // the generated code reports types that cannot be encoded.
             let kind = if resolved_ty.is_tuple(db) {

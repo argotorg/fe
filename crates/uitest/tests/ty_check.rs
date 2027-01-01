@@ -774,13 +774,17 @@ fn check() { let _ = ONE }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn user_meta_diag_site_rejects_compile_time_payload() {
-    let source = "enum DiagSite { Type(Type), }";
+fn user_meta_diag_site_allows_decl_and_rejects_boundaries() {
+    let decl_only = "enum DiagSite { Type(Type), }";
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/meta.fe");
-    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
-    assert_eq!(
-        errors,
-        ["error[3-0099]: `Type` is a compile-time-only type"]
+    let errors = error_headlines(&mut DriverDataBase::default(), path, decl_only);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let leaked = "enum DiagSite { Type(Type), }\nconst LEAK: DiagSite = DiagSite::Type(u8)";
+    let leaked_errors = error_headlines(&mut DriverDataBase::default(), path, leaked);
+    assert!(
+        leaked_errors.contains(&"error[3-0099]: `DiagSite` is a compile-time-only type".into()),
+        "{leaked_errors:?}"
     );
 }
 

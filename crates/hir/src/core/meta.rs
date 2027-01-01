@@ -3313,6 +3313,17 @@ pub fn resolve_derive_provider<'db>(
     if subject_ty.has_invalid(db) {
         return Err("could not resolve derived `impl` target type".into());
     }
+    let subject_shape = subject_ty.runtime_shape(db, assumptions);
+    if let Some(reason) = subject_shape.type_value_error() {
+        let primary_range = impl_trait_ast_node(db, impl_trait)
+            .and_then(|node| node.ty())
+            .map(|ty| ty.syntax().text_range());
+        return Err(HookEvalError::Located {
+            message: format!("`{}`: {reason}", subject_ty.pretty_print(db)),
+            primary_range,
+            secondary_labels: Vec::new(),
+        });
+    }
     let Some(hir_trait_ref) = impl_trait.hir_trait_ref(db).to_opt() else {
         return Err("derived `impl` is missing a trait reference".into());
     };
