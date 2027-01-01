@@ -1173,15 +1173,6 @@ pub struct Enum<'db> {
 }
 
 impl<'db> Enum<'db> {
-    pub(crate) fn is_core_diag_site(self, db: &'db dyn crate::analysis::HirAnalysisDb) -> bool {
-        self.top_mod(db).ingot(db).kind(db) == common::ingot::IngotKind::Core
-            && self.top_mod(db).name(db).data(db) == "meta"
-            && self
-                .name(db)
-                .to_opt()
-                .is_some_and(|name| name.data(db) == "DiagSite")
-    }
-
     pub fn span(self) -> LazyEnumSpan<'db> {
         LazyEnumSpan::new(self)
     }

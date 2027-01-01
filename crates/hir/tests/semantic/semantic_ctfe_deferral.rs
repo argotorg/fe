@@ -1619,7 +1619,16 @@ const fn invoke() -> usize { core::reflect::__reflect_type_attr_count(Thing) }
 "#,
     );
     let (module, _) = db.top_mod(file);
-    db.assert_no_diags(module);
+    let diags = db.run_on_top_mod(module);
+    let codes: Vec<_> = diags
+        .iter()
+        .map(|diag| diag.to_complete(&db).error_code.to_string())
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["3-0099"],
+        "a non-core extern taking `Type` should report only the compile-time-only type error"
+    );
     let owner = BodyOwner::Func(function(&db, module, "invoke"), None);
     let outcome =
         eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));

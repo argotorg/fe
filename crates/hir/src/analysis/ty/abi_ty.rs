@@ -155,6 +155,22 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
         ));
     }
 
+    match ty.runtime_shape(db, PredicateListId::empty_list(db)) {
+        crate::analysis::ty::adt_def::RuntimeShape::Representable => {}
+        crate::analysis::ty::adt_def::RuntimeShape::CompileTimeOnly => {
+            return Err(AbiTypeError::unsupported(format!(
+                "compile-time-only type `{}` is not a valid ABI type",
+                ty.pretty_print(db)
+            )));
+        }
+        crate::analysis::ty::adt_def::RuntimeShape::LimitExceeded => {
+            return Err(AbiTypeError::unsupported(format!(
+                "runtime shape traversal limit exceeded for `{}`",
+                ty.pretty_print(db)
+            )));
+        }
+    }
+
     if ty.is_tuple(db) {
         let components = ty.field_types(db);
         let source_components = source.field_types(db);

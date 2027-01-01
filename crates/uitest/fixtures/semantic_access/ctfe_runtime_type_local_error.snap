@@ -1,8 +1,21 @@
 ---
 source: crates/uitest/tests/semantic_access.rs
+assertion_line: 19
 expression: "diagnostics(db, fixture.path(), fixture.content())"
 input_file: fixtures/semantic_access/ctfe_runtime_type_local_error.fe
 ---
+error[3-0099]: `Type` is a compile-time-only type
+  ┌─ ctfe_runtime_type_local_error.fe:1:15
+  │
+1 │ fn id<T>(_ x: own T) -> T {
+  │               ^^^^^ a compile-time-only type cannot be a runtime function parameter
+
+error[3-0099]: `Type` is a compile-time-only type
+  ┌─ ctfe_runtime_type_local_error.fe:1:25
+  │
+1 │ fn id<T>(_ x: own T) -> T {
+  │                         ^ a compile-time-only type cannot be a runtime function return type
+
 error[3-0099]: `Type` is a compile-time-only type
   ┌─ ctfe_runtime_type_local_error.fe:1:27
   │

@@ -1189,9 +1189,96 @@ fn emit_runtime_type_diags<'db>(
     use crate::analysis::ty::diagnostics::TyLowerDiag;
     use crate::analysis::ty::ty_check::LocalBinding;
     use crate::analysis::ty::ty_def::TyId;
+    use crate::hir_def::CallableDef;
     use crate::span::DynLazySpan;
 
     let owner = instance.key(db).owner(db);
+    if let BodyOwner::Func(func, _) = owner
+        && !func.is_extern(db)
+    {
+        let is_exported = func.is_exported(db);
+        let decl_checked = is_exported
+            || func.is_main_entry(db)
+            || func.is_test(db)
+            || func.is_manual_contract_root(db);
+        let (param_pos, ret_pos) = if is_exported {
+            (
+                "an exported function parameter",
+                "an exported function return type",
+            )
+        } else {
+            (
+                "a runtime function parameter",
+                "a runtime function return type",
+            )
+        };
+        let decl_assumptions = func.assumptions(db);
+        let scope = func.scope();
+        let decl_already_diagnosed = |raw_ty: TyId<'db>| {
+            if !decl_checked {
+                return false;
+            }
+            let decl_ty =
+                crate::analysis::ty::normalize::normalize_ty(db, raw_ty, scope, decl_assumptions);
+            !decl_ty.has_invalid(db)
+                && decl_ty.runtime_shape(db, decl_assumptions)
+                    != crate::analysis::ty::adt_def::RuntimeShape::Representable
+        };
+        let args = instance.key(db).subst(db).generic_args(db);
+        let assumptions = instance.assumptions(db);
+        let callable = CallableDef::Func(func);
+        for (idx, (param, param_ty)) in func.params(db).zip(callable.arg_tys(db).iter()).enumerate()
+        {
+            let ty = if args.is_empty() {
+                param_ty.instantiate_identity()
+            } else {
+                param_ty.instantiate(db, args)
+            };
+            let ty = crate::analysis::ty::normalize::normalize_ty(db, ty, scope, assumptions);
+            if ty.has_invalid(db) {
+                continue;
+            }
+            let shape = ty.runtime_shape(db, assumptions);
+            if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable
+                && !decl_already_diagnosed(param.ty(db))
+            {
+                let span = if param.is_self_param(db) {
+                    param.span().into()
+                } else {
+                    func.span().params().param(idx).ty().into()
+                };
+                diags.push(Box::new(TyLowerDiag::CompileTimeOnlyType {
+                    shape,
+                    span,
+                    ty,
+                    position: param_pos,
+                }));
+            }
+        }
+        let ret_ty = if args.is_empty() {
+            callable.ret_ty(db).instantiate_identity()
+        } else {
+            callable.ret_ty(db).instantiate(db, args)
+        };
+        let ret_ty = crate::analysis::ty::normalize::normalize_ty(db, ret_ty, scope, assumptions);
+        if !ret_ty.has_invalid(db) {
+            let shape = ret_ty.runtime_shape(db, assumptions);
+            if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable
+                && !(func.has_explicit_return_ty(db) && decl_already_diagnosed(func.return_ty(db)))
+            {
+                diags.push(Box::new(TyLowerDiag::CompileTimeOnlyType {
+                    shape,
+                    span: if func.has_explicit_return_ty(db) {
+                        func.span().ret_ty().into()
+                    } else {
+                        func.span().name().into()
+                    },
+                    ty: ret_ty,
+                    position: ret_pos,
+                }));
+            }
+        }
+    }
     let Some(body) = owner.body(db) else {
         return;
     };

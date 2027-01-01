@@ -6606,12 +6606,23 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
-        let is_core_meta_carrier_struct = matches!(self.parent, FieldParent::Struct(s)
-            if s.top_mod(db).ingot(db).kind(db) == common::ingot::IngotKind::Core
-                && s.top_mod(db).name(db).data(db) == "meta");
+        let requires_runtime_field = match self.parent {
+            FieldParent::Contract(_) => true,
+            FieldParent::Struct(s) => matches!(
+                s.origin(db),
+                crate::span::HirOrigin::Desugared(
+                    crate::span::DesugaredOrigin::AbiStruct(_)
+                        | crate::span::DesugaredOrigin::Event(_)
+                        | crate::span::DesugaredOrigin::Error(_)
+                        | crate::span::DesugaredOrigin::Msg(_)
+                )
+            ),
+            FieldParent::Variant(_) => false,
+        };
         let shape = normalized_ty.runtime_shape(db, constraints_for(db, owner_item));
-        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable
-            && !is_core_meta_carrier_struct
+        if shape == crate::analysis::ty::adt_def::RuntimeShape::LimitExceeded
+            || (requires_runtime_field
+                && shape != crate::analysis::ty::adt_def::RuntimeShape::Representable)
         {
             out.push(
                 TyLowerDiag::CompileTimeOnlyType {

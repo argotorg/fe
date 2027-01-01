@@ -1,5 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage1_errors.fe
 ---
@@ -19,12 +20,6 @@ error[3-0073]: recursive constant definition
     │
 240 │         __reflect_size_of(t)
     │         -------------------- this constant requires its own value
-
-error[3-0099]: `CompileTime` is a compile-time-only type
-   ┌─ ctfe_reflect_stage1_errors.fe:27:13
-   │
-27 │     pub ct: CompileTime,
-   │             ^^^^^^^^^^^ a compile-time-only type cannot be a field
 
 error[6-0002]: not all trait methods are implemented
    ┌─ ctfe_reflect_stage1_errors.fe:32:18

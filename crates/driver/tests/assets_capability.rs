@@ -409,6 +409,10 @@ use core::asset::Asset
 pub struct Leak {
     pub handle: Asset,
 }
+
+pub fn main() -> Leak {
+    loop {}
+}
 "#,
         ),
         (
@@ -464,6 +468,10 @@ pub mod m with (HoleLeak)
             diags.has_errors(&db),
             "case `{case_name}` must reject Asset escape"
         );
+        if case_name == "runtime_struct_field" {
+            let errors = diags.format_diags(&db);
+            assert!(errors.contains("error[3-0099]"), "{errors}");
+        }
     }
 }
 
@@ -750,6 +758,9 @@ use core::asset::Asset
 pub enum Leak {
     A(Asset),
 }
+pub fn main() -> Leak {
+    loop {}
+}
 "#,
         ),
         (
@@ -838,6 +849,10 @@ pub mod m with (KwGen)
                 errors.contains("may only use compile-time root effects"),
                 "{errors}"
             );
+        }
+        if case_name == "enum_asset_runtime" {
+            let errors = diags.format_diags(&db);
+            assert!(errors.contains("error[3-0099]"), "{errors}");
         }
     }
 

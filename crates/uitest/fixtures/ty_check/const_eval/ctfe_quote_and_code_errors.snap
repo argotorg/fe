@@ -1,5 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_quote_and_code_errors.fe
 ---
@@ -173,59 +174,11 @@ error[3-0099]: `Attr` is a compile-time-only type
 36 │ const LEAK_ATTR: Attr uses (Reflect) = type_attr(Point, 0)
    │                  ^^^^ a compile-time-only type cannot be the type of a `const`
 
-error[3-0099]: `Code<Expr>` is a compile-time-only type
-   ┌─ ctfe_quote_and_code_errors.fe:40:12
-   │
-40 │     pub c: Code<Expr>,
-   │            ^^^^^^^^^^ a compile-time-only type cannot be a field
-
-error[3-0099]: `Ident` is a compile-time-only type
-   ┌─ ctfe_quote_and_code_errors.fe:41:12
-   │
-41 │     pub i: Ident,
-   │            ^^^^^ a compile-time-only type cannot be a field
-
-error[3-0099]: `Field` is a compile-time-only type
-   ┌─ ctfe_quote_and_code_errors.fe:42:12
-   │
-42 │     pub f: Field,
-   │            ^^^^^ a compile-time-only type cannot be a field
-
-error[3-0099]: `Variant` is a compile-time-only type
-   ┌─ ctfe_quote_and_code_errors.fe:43:12
-   │
-43 │     pub v: Variant,
-   │            ^^^^^^^ a compile-time-only type cannot be a field
-
-error[3-0099]: `Attr` is a compile-time-only type
-   ┌─ ctfe_quote_and_code_errors.fe:44:12
-   │
-44 │     pub a: Attr,
-   │            ^^^^ a compile-time-only type cannot be a field
-
-error[3-0099]: `ParamBinding` is a compile-time-only type
-   ┌─ ctfe_quote_and_code_errors.fe:45:12
-   │
-45 │     pub b: ParamBinding,
-   │            ^^^^^^^^^^^^ a compile-time-only type cannot be a field
-
-error[3-0099]: `PatScope` is a compile-time-only type
-   ┌─ ctfe_quote_and_code_errors.fe:46:12
-   │
-46 │     pub s: PatScope,
-   │            ^^^^^^^^ a compile-time-only type cannot be a field
-
 error[3-0099]: `DiagSite` is a compile-time-only type
     ┌─ ctfe_quote_and_code_errors.fe:224:18
     │
 224 │ const LEAK_SITE: DiagSite = DiagSite::Call
     │                  ^^^^^^^^ a compile-time-only type cannot be the type of a `const`
-
-error[3-0099]: `DiagSite` is a compile-time-only type
-    ┌─ ctfe_quote_and_code_errors.fe:226:15
-    │
-226 │     pub site: DiagSite,
-    │               ^^^^^^^^ a compile-time-only type cannot be a field
 
 error[6-0003]: trait bound is not satisfied
     ┌─ ctfe_quote_and_code_errors.fe:198:27
