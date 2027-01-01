@@ -1881,10 +1881,16 @@ impl<'db> BodyDiag<'db> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TraitImplConflictPrimary<'db> {
+    ImplTrait(ImplTrait<'db>),
+    VirtualContract(crate::hir_def::Contract<'db>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TraitLowerDiag<'db> {
     ConflictTraitImpl {
-        primary: ImplTrait<'db>,
+        primary: TraitImplConflictPrimary<'db>,
         conflict_with: ImplTrait<'db>,
     },
     ExternalTraitForExternalType(ImplTrait<'db>),

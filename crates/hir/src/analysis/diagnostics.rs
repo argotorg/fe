@@ -15,8 +15,8 @@ use crate::analysis::{
         diagnostics::{
             BodyDiag, CallConstraintDiagInfo, ContractFieldLayoutIssue, DefConflictError,
             ExportIssue, FuncBodyDiag, ImplDiag, KindParamIssue, MarkerPosition, MustUseSubject,
-            MutabilityFix, ReadOnlyProvider, RevealedBy, TraitConstraintDiag, TraitLowerDiag,
-            TyDiagCollection, TyLowerDiag, VariadicIssue,
+            MutabilityFix, ReadOnlyProvider, RevealedBy, TraitConstraintDiag,
+            TraitImplConflictPrimary, TraitLowerDiag, TyDiagCollection, TyLowerDiag, VariadicIssue,
         },
         trait_def::TraitInstId,
         ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
@@ -6882,23 +6882,45 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
             Self::ConflictTraitImpl {
                 primary,
                 conflict_with,
-            } => CompleteDiagnostic {
-                severity: Severity::Error,
-                message: "conflicting trait implementations".to_string(),
-                sub_diagnostics: vec![
-                    SubDiagnostic {
-                        style: LabelStyle::Primary,
-                        message: "this trait implementation".to_string(),
-                        span: primary.span().ty().resolve(db),
-                    },
-                    SubDiagnostic {
-                        style: LabelStyle::Secondary,
-                        message: "conflicts with this trait implementation".to_string(),
-                        span: conflict_with.span().ty().resolve(db),
-                    },
-                ],
-                notes: vec![],
-                error_code,
+            } => match primary {
+                TraitImplConflictPrimary::ImplTrait(primary) => CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: "conflicting trait implementations".to_string(),
+                    sub_diagnostics: vec![
+                        SubDiagnostic {
+                            style: LabelStyle::Primary,
+                            message: "this trait implementation".to_string(),
+                            span: primary.span().ty().resolve(db),
+                        },
+                        SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "conflicts with this trait implementation".to_string(),
+                            span: conflict_with.span().ty().resolve(db),
+                        },
+                    ],
+                    notes: vec![],
+                    error_code,
+                },
+                TraitImplConflictPrimary::VirtualContract(contract) => CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: "conflicting trait implementations".to_string(),
+                    sub_diagnostics: vec![
+                        SubDiagnostic {
+                            style: LabelStyle::Primary,
+                            message: "this trait implementation".to_string(),
+                            span: conflict_with.span().ty().resolve(db),
+                        },
+                        SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message:
+                                "conflicts with the implicit `Contract` implementation for this contract"
+                                    .to_string(),
+                            span: contract.span().name().resolve(db),
+                        },
+                    ],
+                    notes: vec![],
+                    error_code,
+                },
             },
 
             Self::CyclicSuperTraits(traits) => {

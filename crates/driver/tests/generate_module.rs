@@ -10050,3 +10050,51 @@ pub mod checked with (RunCheck)
     );
     assert_eq!(codes, vec!["19-0000"], "{formatted}");
 }
+
+#[test]
+fn generated_contract_handles_manual_contract_impls_without_panicking() {
+    let source = |manual_target: &str| {
+        format!(
+            r#"
+use core::meta::{{Code, Generate, Item}}
+use core::reflect::Reflect
+use std::evm::Contract
+
+struct DeclGen {{}}
+impl Generate for DeclGen {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        quote {{ pub contract Declared {{}} }}
+    }}
+}}
+
+pub mod generated with (DeclGen)
+
+pub struct Image {{}}
+
+impl Contract for {manual_target} {{
+    type InitArgs = ()
+    fn init_code_offset() -> u256 {{ 0 }}
+    fn init_code_len() -> u256 {{ 0 }}
+}}
+"#
+        )
+    };
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) =
+        collect_all_diags(&mut db, "gen_contract_other_impl_ok", &source("Image"));
+    assert!(codes.is_empty(), "{formatted}");
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(
+        &mut db,
+        "gen_contract_dup_impl_err",
+        &source("generated::Declared"),
+    );
+    assert_eq!(codes, vec!["5-0001"], "{formatted}");
+    assert!(
+        formatted
+            .contains("conflicts with the implicit `Contract` implementation for this contract"),
+        "{formatted}"
+    );
+}
