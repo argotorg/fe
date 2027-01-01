@@ -5,7 +5,12 @@
 // parameter). Values of non-`Copy` types are moved (consumed) implicitly when
 // used in an owned context.
 
-pub trait Copy {}
+/// A value may leave its last owned place without an explicit transfer.
+/// The compiler derives this permission from all owned components.
+/// Running a custom cleanup is specified separately by `Drop`.
+pub trait Droppable {}
+
+pub trait Copy: Droppable {}
 
 /// A `Copy` type a view parameter takes by copy, a *snapshot*: a scalar or a
 /// handle, such as `Address` or `CallData`, whose copy is all a

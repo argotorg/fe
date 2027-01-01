@@ -5,7 +5,7 @@ use core::abi::load_word
 struct Boxed { v: u256 }
 
 // Reads memory so constant folding never removes the calls.
-fn take<T>(_ value: own T) -> u256 {
+fn take<T: Droppable>(_ value: own T) -> u256 {
     let buffer = core::ptr::alloc_bytes(32)
     unsafe { load_word(buffer) }
 }

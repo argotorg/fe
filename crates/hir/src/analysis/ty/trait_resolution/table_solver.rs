@@ -39,6 +39,7 @@ use crate::analysis::{
             ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
             const_ty_or_abstract_from_assoc_const_use,
         },
+        disposal::{droppable_implementor, impl_disposal_premise, is_disposal_goal},
         fold::{TyFoldable, TyFolder},
         normalize::PROJECTION_WORK_LIMIT,
         shape::Shape,
@@ -1139,6 +1140,7 @@ pub(crate) enum TargetSolutionStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) enum TargetSolutionMatch<'db> {
     Equal,
+    Unchanged,
     NotEqual(Option<super::super::canonical::KindRefinements<'db>>),
 }
 
@@ -1156,6 +1158,8 @@ enum Clause<'db> {
     /// The compiler's `Clearable` implementation for the goal's self type
     /// (`ty::clearable`), proved through its component types.
     Clearable,
+    /// The compiler's structural disposal rule with its component goals.
+    Droppable,
     /// Structural Copy for callable values and type values.
     StructuralCopy,
     /// The compiler's `LaneCodec<T>` implementation for std's Solidity codec
@@ -1496,6 +1500,11 @@ struct ImplPremises<'db> {
 
 #[derive(Clone)]
 enum Branch<'db> {
+    ImplDisposal {
+        table: PersistentUnificationTable<'db>,
+        root_goal: TraitInstId<'db>,
+        selected_impl: ImplementorId<'db>,
+    },
     TraitSubgoals {
         table: PersistentUnificationTable<'db>,
         root_goal: TraitInstId<'db>,
@@ -2056,6 +2065,11 @@ impl<'db> TraitResolutionContext<'db> {
         if let Some(reason) = super::super::visitor::pending_reason(db, goal) {
             return Err(reason);
         }
+        // New impls cannot change the structural permission. The goal's
+        // arguments above and its component obligations can still be pending.
+        if is_disposal_goal(db, goal) {
+            return Ok(clauses);
+        }
         let modules = crate::core::meta_pending::collect_pending_mods(db, self.origin_ingot);
         if modules.is_empty() {
             return Ok(clauses);
@@ -2407,6 +2421,28 @@ impl<'db> TraitResolutionContext<'db> {
     fn finish_trait_branch(
         &self,
         parent: &Key<'db>,
+        table: PersistentUnificationTable<'db>,
+        root_goal: TraitInstId<'db>,
+        selected_impl: ImplementorId<'db>,
+    ) -> ContextTransition<Self> {
+        // Check the matched declaration, after the caller's own obligations
+        // have succeeded. Its proof cannot refine any of the caller's types.
+        if let Some(query) = impl_disposal_premise(self.db, selected_impl) {
+            return Transition::Suspend {
+                goal: SolverGoal::Trait(query),
+                state: Branch::ImplDisposal {
+                    table,
+                    root_goal,
+                    selected_impl,
+                },
+            };
+        }
+        self.publish_trait_answer(parent, table, root_goal, selected_impl)
+    }
+
+    fn publish_trait_answer(
+        &self,
+        parent: &Key<'db>,
         mut table: PersistentUnificationTable<'db>,
         root_goal: TraitInstId<'db>,
         selected_impl: ImplementorId<'db>,
@@ -2419,6 +2455,7 @@ impl<'db> TraitResolutionContext<'db> {
             let equal = Canonical::new(self.db, answer.value.inst) == target.inst;
             match target.relation {
                 TargetSolutionMatch::Equal => equal,
+                TargetSolutionMatch::Unchanged => answer.proves_unchanged(target.inst.value()),
                 TargetSolutionMatch::NotEqual(refinements) => {
                     !equal || answer.refinements != refinements
                 }
@@ -3453,28 +3490,35 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     clauses.push(Clause::NormalizeGoalProjection(assoc));
                 }
 
-                let (primary, secondary) = TraitSolveCx::search_ingots_for_trait_inst_with_origin(
-                    self.db,
-                    self.origin_ingot,
-                    structural_goal,
-                );
-                let implementors = impls_for_trait_in_ingots(
-                    self.db,
-                    primary,
-                    secondary,
-                    Canonical::new(self.db, structural_goal),
-                );
                 let goal_is_mut = structural_goal.is_mut(self.db);
-                clauses.extend(
-                    implementors
-                        .iter()
-                        .copied()
-                        .filter(|&impl_| {
-                            impl_header_may_match(self.db, impl_, structural_goal)
-                                && (!goal_is_mut || impl_.gives_mut(self.db))
-                        })
-                        .map(Clause::Implementor),
-                );
+                // A manual or generated impl must never become evidence, even
+                // while its separate declaration diagnostic is still pending.
+                if is_disposal_goal(self.db, structural_goal) {
+                    clauses.push(Clause::Droppable);
+                } else {
+                    let (primary, secondary) =
+                        TraitSolveCx::search_ingots_for_trait_inst_with_origin(
+                            self.db,
+                            self.origin_ingot,
+                            structural_goal,
+                        );
+                    let implementors = impls_for_trait_in_ingots(
+                        self.db,
+                        primary,
+                        secondary,
+                        Canonical::new(self.db, structural_goal),
+                    );
+                    clauses.extend(
+                        implementors
+                            .iter()
+                            .copied()
+                            .filter(|&impl_| {
+                                impl_header_may_match(self.db, impl_, structural_goal)
+                                    && (!goal_is_mut || impl_.gives_mut(self.db))
+                            })
+                            .map(Clause::Implementor),
+                    );
+                }
                 if callable_implementor(self.db, structural_goal).is_some() {
                     clauses.push(Clause::Callable);
                 }
@@ -3848,8 +3892,15 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             vec![(candidate, structural_goal)],
                         ))
                     }
-                    Clause::Clearable | Clause::StructuralCopy => {
-                        let implementor = if matches!(clause, Clause::Clearable) {
+                    Clause::Clearable | Clause::Droppable | Clause::StructuralCopy => {
+                        let implementor = if matches!(clause, Clause::Droppable) {
+                            droppable_implementor(
+                                self.db,
+                                structural_goal,
+                                scope,
+                                query.assumptions,
+                            )
+                        } else if matches!(clause, Clause::Clearable) {
                             clearable_implementor(self.db, structural_goal)
                         } else {
                             structural_copy_implementor(self.db, structural_goal)
@@ -4107,6 +4158,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     | Clause::AssocTyBound(_)
                     | Clause::Callable
                     | Clause::Clearable
+                    | Clause::Droppable
                     | Clause::StructuralCopy
                     | Clause::SolCodec
                     | Clause::NormalizeEitherSide(_) => unreachable!(),
@@ -4165,6 +4217,19 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
             });
         }
         let transition = match branch {
+            Branch::ImplDisposal {
+                mut table,
+                root_goal,
+                selected_impl,
+            } => match answer {
+                SolverAnswer::Trait(TraitAnswer::Solved(_)) => {
+                    self.publish_trait_answer(parent, table, root_goal, selected_impl)
+                }
+                SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => {
+                    self.answer_trait_undecided(parent, &mut table, root_goal)
+                }
+                _ => unreachable!("the declaration premise is a trait goal"),
+            },
             Branch::TraitSubgoals {
                 mut table,
                 root_goal,

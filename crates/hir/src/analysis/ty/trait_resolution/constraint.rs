@@ -172,10 +172,11 @@ pub(crate) fn collect_func_decl_constraints<'db>(
                 .filter(|(_, source)| {
                     include_parent
                         || match source {
-                            PredicateSource::GenericParamBound { owner, .. } => {
+                            PredicateSource::GenericParam { owner, .. }
+                            | PredicateSource::Default { owner, .. } => {
                                 *owner == GenericParamOwner::Func(hir_func)
                             }
-                            PredicateSource::WherePredicateBound { owner, .. } => {
+                            PredicateSource::WherePredicate { owner, .. } => {
                                 *owner == WhereClauseOwner::Func(hir_func)
                             }
                         }
@@ -275,12 +276,19 @@ fn collect_func_def_constraints_cycle_initial<'db>(
 /// written bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) enum PredicateSource<'db> {
-    GenericParamBound {
+    /// The binder is implicit for a trait's Self. The other location is the
+    /// Fe source of the default, possibly in a different ingot.
+    Default {
+        owner: GenericParamOwner<'db>,
+        ast_idx: Option<usize>,
+        origin: crate::analysis::ty::ownership::DefaultBound<'db>,
+    },
+    GenericParam {
         owner: GenericParamOwner<'db>,
         ast_idx: usize,
         bound_idx: usize,
     },
-    WherePredicateBound {
+    WherePredicate {
         owner: WhereClauseOwner<'db>,
         pred_idx: usize,
         bound_idx: usize,
@@ -382,6 +390,27 @@ fn collect_decl_constraint_pairs_impl<'db>(
     let mut deferred: Vec<Deferred<'db>> = Vec::new();
     let owner_scope = owner.scope();
 
+    // Elaborate defaults on declarations only. The resulting predicates
+    // follow the same substitution and deduplication path as written bounds.
+    let mut all_predicates: IndexMap<TraitInstId<'db>, PredicateSource<'db>> =
+        initial.iter().copied().collect();
+    let mut add_default = |ty, ast_idx, name, bounds| {
+        if let Some(origin) =
+            crate::analysis::ty::ownership::parameter_default(db, owner, ty, name, bounds)
+        {
+            let inst = TraitInstId::new_simple(db, origin.marker, vec![ty]);
+            all_predicates
+                .entry(inst)
+                .or_insert(PredicateSource::Default {
+                    owner,
+                    ast_idx,
+                    origin,
+                });
+        }
+    };
+    if let GenericParamOwner::Trait(trait_) = owner {
+        add_default(trait_.self_param(db), None, None, &[]);
+    }
     // Generic parameter bounds
     let param_set = collect_generic_params(db, owner);
     for view in owner.params(db) {
@@ -391,6 +420,12 @@ fn collect_decl_constraint_pairs_impl<'db>(
         let Some(ty) = param_set.param_by_original_idx(db, view.idx) else {
             continue;
         };
+        add_default(
+            ty,
+            Some(view.idx),
+            hir_param.name.to_opt(),
+            &hir_param.bounds,
+        );
         for (bound_idx, bound) in hir_param.bounds.iter().enumerate() {
             if let TypeBound::Trait(trait_ref, mode) = bound {
                 deferred.push(Deferred {
@@ -398,7 +433,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
                     trait_ref: *trait_ref,
                     mode: *mode,
                     scope: owner_scope,
-                    source: PredicateSource::GenericParamBound {
+                    source: PredicateSource::GenericParam {
                         owner,
                         ast_idx: view.ast_idx,
                         bound_idx,
@@ -435,7 +470,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
                         trait_ref,
                         mode,
                         scope: owner_scope,
-                        source: PredicateSource::WherePredicateBound {
+                        source: PredicateSource::WherePredicate {
                             owner: w_owner,
                             pred_idx,
                             bound_idx,
@@ -445,9 +480,6 @@ fn collect_decl_constraint_pairs_impl<'db>(
             }
         }
     }
-
-    let mut all_predicates: IndexMap<TraitInstId<'db>, PredicateSource<'db>> =
-        initial.iter().copied().collect();
 
     let mut saw_pending = None;
     // fixed-point iteration over deferred predicates
@@ -459,7 +491,10 @@ fn collect_decl_constraint_pairs_impl<'db>(
         deferred.retain(|p| {
             match try_resolve_type_bound(db, p, assumptions, lowering_cx, &mut saw_pending) {
                 Some(inst) => {
-                    all_predicates.entry(inst).or_insert(p.source);
+                    let source = all_predicates.entry(inst).or_insert(p.source);
+                    if matches!(source, PredicateSource::Default { .. }) {
+                        *source = p.source;
+                    }
                     false
                 }
                 None => true,

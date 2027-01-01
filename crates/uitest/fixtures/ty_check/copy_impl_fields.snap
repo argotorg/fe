@@ -13,10 +13,10 @@ error[6-0031]: `W` cannot be `Copy`
   = a copy copies every field, so two copies of a field that owns memory would be two owners of it; a generic field needs a `Copy` bound on the implementation
 
 error[6-0031]: `Gen<T>` cannot be `Copy`
-   ┌─ copy_impl_fields.fe:15:18
+   ┌─ copy_impl_fields.fe:15:29
    │
-15 │ impl<T> Copy for Gen<T> {}
-   │                  ^^^^^^ `Gen<T>` has a field of type `T`, which is not `Copy`
+15 │ impl<T: Droppable> Copy for Gen<T> {}
+   │                             ^^^^^^ `Gen<T>` has a field of type `T`, which is not `Copy`
    │
    = a copy copies every field, so two copies of a field that owns memory would be two owners of it; a generic field needs a `Copy` bound on the implementation
 

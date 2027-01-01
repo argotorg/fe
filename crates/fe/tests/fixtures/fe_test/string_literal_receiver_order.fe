@@ -73,10 +73,10 @@ impl Conv for DynString {
     }
 }
 
-fn width<T: W>(_ t: own T) -> u256 {
+fn width<T: W + Droppable>(_ t: own T) -> u256 {
     t.w()
 }
-fn kind_of<T: Kind>(_ x: own T) -> usize {
+fn kind_of<T: Kind + Droppable>(_ x: own T) -> usize {
     x.kind()
 }
 
@@ -620,7 +620,7 @@ impl<T: Drop> KD for T {
         1000
     }
 }
-fn kd_of<T: KD>(_ x: own T) -> usize {
+fn kd_of<T: KD + Droppable>(_ x: own T) -> usize {
     x.kd()
 }
 trait KC {
@@ -644,7 +644,7 @@ impl K4 for DynString {
         1000
     }
 }
-fn k4_of<T: K4>(_ x: own T) -> usize {
+fn k4_of<T: K4 + Droppable>(_ x: own T) -> usize {
     x.k4()
 }
 trait Only4OrDyn {
@@ -673,7 +673,7 @@ impl Size4OrDyn for DynString {
         1000
     }
 }
-fn size_tag_of<T: Size4OrDyn>(_ x: own T) -> usize {
+fn size_tag_of<T: Size4OrDyn + Droppable>(_ x: own T) -> usize {
     x.size_tag()
 }
 

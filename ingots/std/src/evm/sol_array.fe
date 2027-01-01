@@ -21,7 +21,7 @@
 use core::abi::{AbiFrame, AbiSize, Encode, store_word}
 use ingot::abi::DynArray
 use core::iter::{Bidirectional, Collection}
-use core::marker::{Clearable, Pinned, Storage}
+use core::marker::{Clearable, Droppable, Pinned, Storage}
 use core::ops::{LaneCodec, Location, StateIndex, WrappingAdd, WrappingSub, clear_storage}
 use core::ptr
 use ingot::abi::{Sol, StaticAbiElement}
@@ -33,7 +33,7 @@ use super::sol_slot::{SolPacked, field_mask}
 // Solidity refuses to `push` onto a storage array of 2**64 - 1 elements.
 const MAX_LEN: u256 = 0xffffffffffffffff
 
-pub struct SolArray<T> {
+pub struct SolArray<T: Droppable> {
     len: u256,
 }
 
@@ -57,11 +57,11 @@ impl<T: SolPacked> LaneCodec<T> for SolLanes {
     }
 }
 
-impl<T> Pinned for SolArray<T> {
+impl<T: Droppable> Pinned for SolArray<T> {
     type Space = Storage
 }
 
-unsafe impl<T> StateIndex for SolArray<T> {
+unsafe impl<T: Droppable> StateIndex for SolArray<T> {
     type Key = u256
     type Entry = T
     type Lanes = SolLanes
@@ -74,7 +74,7 @@ unsafe impl<T> StateIndex for SolArray<T> {
     }
 }
 
-impl<T> SolArray<T> {
+impl<T: Droppable> SolArray<T> {
     /// The array whose length is stored at `slot`.
     ///
     /// The caller must ensure that nothing the compiler allocates, such as a
@@ -177,7 +177,7 @@ impl<T> SolArray<T> {
     }
 }
 
-impl<T> Collection for SolArray<T> {
+impl<T: Droppable> Collection for SolArray<T> {
     type Cursor = u256
     type Item = T
 
@@ -201,7 +201,7 @@ impl<T> Collection for SolArray<T> {
     }
 }
 
-impl<T> Bidirectional for SolArray<T> {
+impl<T: Droppable> Bidirectional for SolArray<T> {
     fn last(self) -> u256 {
         self.len.wrapping_sub(1)
     }

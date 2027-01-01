@@ -383,7 +383,7 @@ impl<'db> LazyTraitRefSpan<'db> {
     }
 
     /// The trait's name: its path's last segment, or a callable shape's
-    /// `Fn` or `FnMut`.
+    /// `Fn`, `FnMut`, or `FnOnce`.
     pub fn name(mut self) -> LazySpanAtom<'db> {
         fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
             origin.map(|node| {

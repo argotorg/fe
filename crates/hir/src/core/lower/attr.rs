@@ -305,12 +305,110 @@ pub(super) fn named_attr_specs(
         .collect()
 }
 
+/// A header is read from the source module, before resolving a trait or running a
+/// provider. An explicit empty list must stay distinct from a missing header.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub(crate) struct DefaultBounds {
+    pub(crate) header: TextRange,
+    pub(crate) marker: Option<TextRange>,
+}
+
+pub(super) fn read_default_bounds(attr: &ast::NormalAttr, in_core: bool) -> Option<DefaultBounds> {
+    if attr.is_unsafe() || attr.value().is_some() {
+        return None;
+    }
+    let args = attr.args()?;
+    let mut entries = args.iter();
+    let marker = if let Some(arg) = entries.next() {
+        if arg.value().is_some() {
+            return None;
+        }
+        let path = arg.key()?;
+        let mut segments = path.segments();
+        for expected in [
+            if in_core { "ingot" } else { "core" },
+            "marker",
+            "Droppable",
+        ] {
+            let segment = segments.next()?;
+            if segment.generic_args().is_some() || segment.ident()?.text() != expected {
+                return None;
+            }
+        }
+        if segments.next().is_some() || entries.next().is_some() {
+            return None;
+        }
+        Some(path.syntax().text_range())
+    } else {
+        None
+    };
+    Some(DefaultBounds {
+        header: attr.syntax().text_range(),
+        marker,
+    })
+}
+
+fn validate_default_bounds(
+    ctxt: &mut FileLowerCtxt<'_>,
+    attrs: &ast::AttrList,
+    target: &AttrTarget,
+) {
+    use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
+
+    for (index, attr) in attrs.normal_attrs_named("default_bounds").enumerate() {
+        let db = ctxt.db();
+        let module = ctxt.top_mod();
+        let ingot = module.ingot(db);
+        let in_core = is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core);
+        let root = module.ingot_view(db).root_mod_at(db);
+        let file_header = attrs
+            .syntax()
+            .parent()
+            .and_then(ast::ItemList::cast)
+            .and_then(|items| items.syntax().parent())
+            .and_then(ast::Root::cast)
+            .is_some();
+        let is_prelude =
+            in_core && module.name(db).data(db) == "prelude" && module.parent(db) == Some(root);
+        let kind = if !file_header
+            || ctxt.generated_origin.is_some()
+            || (module != root && !is_prelude)
+        {
+            AttrMisuseErrorKind::UnsupportedTarget {
+                supported_targets: "the ingot root or the builtin core prelude, as an inner attribute",
+            }
+        } else if index > 0 {
+            AttrMisuseErrorKind::Duplicate
+        } else if read_default_bounds(&attr, in_core).is_none() {
+            AttrMisuseErrorKind::InvalidForm {
+                expected_form: if in_core {
+                    "`#![default_bounds()]` or `#![default_bounds(ingot::marker::Droppable)]`"
+                } else {
+                    "`#![default_bounds()]` or `#![default_bounds(core::marker::Droppable)]`"
+                },
+            }
+        } else {
+            continue;
+        };
+        report_attr_misuse(
+            ctxt,
+            attr.syntax().text_range(),
+            "default_bounds".into(),
+            target.clone(),
+            kind,
+        );
+    }
+}
+
 pub(super) fn validate_attr_rules<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
     target: AttrTarget,
     rules: &[AttrRule],
 ) {
+    if let Some(attrs) = &attrs {
+        validate_default_bounds(ctxt, attrs, &target);
+    }
     for rule in rules {
         let specs = named_attr_specs(Some(ctxt), attrs.clone(), rule.name);
         if specs.is_empty() {

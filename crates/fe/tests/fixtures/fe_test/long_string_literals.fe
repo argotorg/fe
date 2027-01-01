@@ -45,7 +45,7 @@ fn holds(_ text: DynString, len: usize, hash: u256) -> bool {
 }
 
 /// The hash of `value`'s ABI encoding.
-fn encoding_hash<T: Encode<Sol> + AbiSize>(_ value: own T) -> u256 {
+fn encoding_hash<T: Encode<Sol> + AbiSize + Droppable>(_ value: own T) -> u256 {
     keccak256(encode_alloc<Sol, T>(value).span())
 }
 

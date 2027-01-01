@@ -7,7 +7,7 @@ struct Log { n: u256 }
 
 trait Tr {
     uses E
-    type Cursor
+    type Cursor: Droppable
 
     fn start(self) -> Self::Cursor uses E
 }

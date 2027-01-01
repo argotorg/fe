@@ -4,7 +4,7 @@ use std::abi::DynString
 use std::text
 
 // Each part in brackets, to compare whole traversals at once.
-fn bracketed<D: core::iter::Driver<Base = MemSpan, Step<ref> = ref MemSpan>>(
+fn bracketed<D: core::iter::Driver<Base = MemSpan, Step<ref> = ref MemSpan> + Droppable>(
     _ s: MemSpan,
     _ parts: own D,
 ) -> MemBuffer

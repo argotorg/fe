@@ -3,6 +3,9 @@ trait Driver {
     shape Step
 
     fn at(mut? self) -> Self::Step
+    // The implementation knows which parts this step owns.
+    fn consume(_ s: Self::Step<ref>)
+    fn consume_mut(_ s: Self::Step<mut>)
 }
 
 struct Pair {
@@ -16,10 +19,12 @@ impl Driver for Pair {
     fn at(mut? self) -> (mut? u256, mut? u256) {
         (mut? self.a, mut? self.b)
     }
+
+    fn consume(_ s: Self::Step<ref>) {}
+    fn consume_mut(_ s: Self::Step<mut>) {}
 }
 
-
-fn take<D: Driver>(_ s: D::Step<ref>) {}
+fn take<D: Driver>(_ s: D::Step<ref>) { D::consume(s) }
 
 fn twice<D: Driver>(_ s: D::Step<ref>) {
     take<D>(s)
@@ -35,7 +40,7 @@ fn once<D: Driver>(_ s: D::Step<ref>, _ c: bool) {
     }
 }
 
-fn set<D: mut Driver>(_ s: D::Step<mut>) {}
+fn set<D: mut Driver>(_ s: D::Step<mut>) { D::consume_mut(s) }
 
 // A concrete caller passes the parts its impl's shape lists, which must be
 // disjoint.
@@ -66,7 +71,7 @@ fn closure_twice<D: Driver>(_ d: D) {
     f(d.at())
 }
 
-fn sink<D: mut Driver>(_ s: D::Step<ref>, _ d: mut D) {}
+fn sink<D: mut Driver>(_ s: D::Step<ref>, _ d: mut D) { D::consume(s) }
 
 // A step passed on keeps its grant through the call: `d.at()` views `d`
 // while `mut d` is passed.

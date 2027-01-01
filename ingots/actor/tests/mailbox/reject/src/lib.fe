@@ -1,0 +1,13 @@
+use document::Doc
+use mailbox::{Replies, Ticket}
+
+// Both saves can occupy slot zero. Only the batch distinguishes their tickets.
+fn crossed<B, C>(
+    _ first: mut Replies<B>,
+    _ second: mut Replies<C>,
+    _ a: own Ticket<B, Doc::Save>,
+    _ b: own Ticket<C, Doc::Save>,
+) {
+    first.take<Doc::Save>(b)
+    second.take<Doc::Save>(a)
+}

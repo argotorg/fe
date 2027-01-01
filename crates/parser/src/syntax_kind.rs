@@ -221,6 +221,8 @@ pub enum SyntaxKind {
     /// `struct`
     #[token("struct")]
     StructKw,
+    /// Contextual `carry` modifier. The lexer emits an identifier.
+    CarryKw,
     /// `enum`
     #[token("enum")]
     EnumKw,
@@ -759,6 +761,7 @@ impl SyntaxKind {
             SyntaxKind::SelfKw => "`self`",
             SyntaxKind::SelfTypeKw => "`Self`",
             SyntaxKind::StructKw => "`struct`",
+            SyntaxKind::CarryKw => "`carry`",
             SyntaxKind::EnumKw => "`enum`",
             SyntaxKind::TraitKw => "`trait`",
             SyntaxKind::ImplKw => "`impl`",
@@ -1006,6 +1009,7 @@ impl SyntaxKind {
                 | SyntaxKind::SelfKw
                 | SyntaxKind::SelfTypeKw
                 | SyntaxKind::StructKw
+                | SyntaxKind::CarryKw
                 | SyntaxKind::EnumKw
                 | SyntaxKind::TraitKw
                 | SyntaxKind::ImplKw

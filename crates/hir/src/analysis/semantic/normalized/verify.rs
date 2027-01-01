@@ -188,7 +188,8 @@ pub fn verify_normalized_body<'db>(
                 // Destroying an immutable binding's value is no mutation.
                 NStatementKind::Drop {
                     target: NDropTarget::Place(place),
-                } => verify_place(db, body, place)?,
+                }
+                | NStatementKind::OpenCarry { place } => verify_place(db, body, place)?,
                 NStatementKind::CheckIndex { index, array } => {
                     let indexed = NDataPath::new([NDataProjection::Index(*index)]);
                     project_path_ty(db, body.owner, &body.values, *array, &indexed)?;
@@ -1148,7 +1149,8 @@ fn verify_value_dominance(body: &NormalizedBody<'_>) -> Result<(), NormalizedBod
                 } => uses.push(*access),
                 NStatementKind::Drop {
                     target: NDropTarget::Place(place),
-                } => uses.extend(body.place_values(place)),
+                }
+                | NStatementKind::OpenCarry { place } => uses.extend(body.place_values(place)),
                 NStatementKind::CheckIndex { index, .. } => {
                     if let NIndex::Value(value) = index {
                         uses.push(*value);

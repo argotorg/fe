@@ -25,7 +25,7 @@ impl<T> Pinned for Slots<T> {
     type Space = Storage
 }
 
-unsafe impl<T> StateIndex for Slots<T> {
+unsafe impl<T: Droppable> StateIndex for Slots<T> {
     type Key = u256
     type Entry = T
 

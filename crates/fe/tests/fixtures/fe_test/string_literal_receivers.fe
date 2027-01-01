@@ -70,13 +70,13 @@ impl Conv for DynString {
     }
 }
 
-fn kind_of<T: Kind>(_ x: own T) -> usize {
+fn kind_of<T: Kind + Droppable>(_ x: own T) -> usize {
     x.kind()
 }
-fn kind_of_d<T: KindD>(_ x: own T) -> usize {
+fn kind_of_d<T: KindD + Droppable>(_ x: own T) -> usize {
     x.kind_d()
 }
-fn kind_of_i<T: KindI>(_ x: own T) -> usize {
+fn kind_of_i<T: KindI + Droppable>(_ x: own T) -> usize {
     x.kind_i()
 }
 

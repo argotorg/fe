@@ -69,6 +69,6 @@ fn touch_entry<C: StateIndex>(_ c: mut C, _ key: C::Key) {
 
 // Accepted: an entry of a map whose key type is still generic, reached
 // through a generic collection parameter.
-fn touch_map<K: StorageKey + Copy, V>(_ m: mut StorageMap<K, V>, _ key: K) {
+fn touch_map<K: StorageKey + Copy, V: Droppable>(_ m: mut StorageMap<K, V>, _ key: K) {
     touch_entry(mut m, key)
 }

@@ -1,0 +1,25 @@
+use ingot::{Handles, Request}
+
+/// Borrow an actor and return the reply that belongs to this request.
+pub fn direct<M: Request, A: Handles<M>>(_ target: mut A, _ request: own M) -> M::Reply
+uses <A as Handles<M>>::E
+{
+    <A as Handles<M>>::handle(mut target, request)
+}
+
+/// Synchronous typed request sender.
+pub trait Send<M: Request> {
+    uses E
+    fn send(mut self, _ message: own M) -> M::Reply uses E
+}
+
+/// Direct in-process handle wrapping an actor `A`.
+pub struct Direct<A> { pub actor: A }
+
+impl<A, M: Request> Send<M> for Direct<A> where A: Handles<M> {
+    uses E = <A as Handles<M>>::E
+
+    fn send(mut self, _ message: own M) -> M::Reply uses E {
+        direct(mut self.actor, message)
+    }
+}

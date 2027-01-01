@@ -1,0 +1,104 @@
+use core::meta::{
+    Arm,
+    BindMode,
+    Code,
+    DiagSite,
+    Generate,
+    Item,
+    ParamBinding,
+    Pat,
+    PatScope,
+    append,
+    bind_param,
+    construct_variant,
+    empty,
+    fail,
+    ident_of,
+    init,
+    with_variant_pat,
+}
+use core::reflect::{self, Reflect}
+use core::result::Result
+
+/// One selected alternative of a sum. A miss returns the whole input.
+pub trait Route {
+    type Part
+    type Whole
+    fn inject(_ value: own Self::Part) -> Self::Whole
+    fn select(_ value: own Self::Whole) -> Result<Self::Whole, Self::Part>
+}
+
+/// Lift a route through a second one. An inner miss must restore the outer case.
+pub struct Through<A, B> {}
+impl<A: Route, B: Route<Part = A::Whole>> Route for Through<A, B> {
+    type Part = A::Part
+    type Whole = B::Whole
+
+    fn inject(_ value: own A::Part) -> B::Whole {
+        B::inject(A::inject(value))
+    }
+
+    fn select(_ value: own B::Whole) -> Result<B::Whole, A::Part> {
+        match B::select(value) {
+            Result::Err(other) => Result::Err(other),
+            Result::Ok(inner) => match A::select(inner) {
+                Result::Ok(part) => Result::Ok(part),
+                Result::Err(other) => Result::Err(B::inject(other)),
+            },
+        }
+    }
+}
+
+/// Generate a route for each variant with one tuple payload.
+pub struct Routes<T> {}
+impl<T> Generate for Routes<T> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let owner: Type = T
+        if reflect::kind_of(owner) != reflect::TypeKind::Enum {
+            fail(DiagSite::Type(owner), "routes require an enum")
+        }
+        var routes = empty<Item>()
+        for i in 0 .. reflect::variant_count(owner) {
+            let v = reflect::variant(owner, i)
+            if !reflect::is_tuple_variant(v) || reflect::variant_field_count(v) != 1 {
+                fail(DiagSite::Variant(v), "expected one tuple field")
+            }
+            let name = reflect::variant_name(v)
+            let field = reflect::variant_field(v, 0)
+            let part = reflect::field_ty(field)
+            let arm = with_variant_pat<Arm>(
+                v,
+                BindMode::Own,
+                |pat: Code<Pat>, scope: PatScope| {
+                    let item = scope.field(field)
+                    quote { ${pat} => Result::Ok(${item}), }
+                },
+            )
+            let route = bind_param<Item>(
+                ident_of("value"),
+                |arg: ParamBinding| {
+                    let wrapped = construct_variant(v, init(arg.value()))
+                    quote {
+                        pub struct ${name} {}
+                        impl Route for ${name} {
+                            type Part = ${part}
+                            type Whole = ${owner}
+                            fn inject(_ value: own ${part}) -> ${owner} {
+                                let ${arg.pattern()} = value
+                                ${wrapped}
+                            }
+                            fn select(_ value: own ${owner}) -> Result<${owner}, ${part}> {
+                                match value {
+                                ${arm}
+                                other => Result::Err(other),
+                            }
+                            }
+                        }
+                    }
+                },
+            )
+            routes = append(routes, route)
+        }
+        routes
+    }
+}

@@ -65,7 +65,10 @@ impl<'db> NStatementKind<'db> {
             // The access checker gives a drop its own meaning: it consumes
             // whatever is initialized, which no operand access describes. An
             // index check reads a `usize`, which accesses no memory.
-            Self::End { .. } | Self::Drop { .. } | Self::CheckIndex { .. } => {}
+            Self::End { .. }
+            | Self::Drop { .. }
+            | Self::OpenCarry { .. }
+            | Self::CheckIndex { .. } => {}
             Self::Store { destination, value } => {
                 accesses.push(OperationAccess::operand(db, body, *value));
                 accesses.push(OperationAccess {

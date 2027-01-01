@@ -10,12 +10,12 @@ impl Drop for Buf {
 }
 
 // Accepted: each parameter of the type, once.
-struct Pair<T, U> {
+struct Pair<T: Droppable, U: Droppable> {
     a: T,
     b: U,
 }
 
-impl<T, U> Drop for Pair<T, U> {
+impl<T: Droppable, U: Droppable> Drop for Pair<T, U> {
     fn drop(own self) {}
 }
 
@@ -29,19 +29,19 @@ impl Drop for Wrap<u8> {
 }
 
 // Rejected: the same parameter twice covers only `Same<T, T>`.
-struct Same<T, U> {
+struct Same<T: Droppable, U: Droppable> {
     a: T,
     b: U,
 }
 
-impl<T> Drop for Same<T, T> {
+impl<T: Droppable> Drop for Same<T, T> {
     fn drop(own self) {}
 }
 
-trait Marker {}
+trait Marker: Droppable {}
 
 // Rejected: a bound `Bounded` does not declare.
-struct Bounded<T> {
+struct Bounded<T: Droppable> {
     t: T,
 }
 
@@ -71,13 +71,13 @@ impl Drop for Copied {
 
 // Rejected: `Conditional<u64>` is `Copy`, and a `Copy` value is never
 // destroyed directly, but an owner holding one would destroy each copy.
-struct Conditional<T> {
+struct Conditional<T: Droppable> {
     x: T,
 }
 
 impl<T: Copy> Copy for Conditional<T> {}
 
-impl<T> Drop for Conditional<T> {
+impl<T: Droppable> Drop for Conditional<T> {
     fn drop(own self) {}
 }
 
@@ -106,22 +106,22 @@ impl Drop for CopiedEffectful {
 }
 
 // Rejected: an effect row names effects too.
-struct OnDrop<F: Fn() -> ()> {
+struct OnDrop<F: Droppable + Fn() -> ()> {
     f: F,
 }
 
-impl<F: Fn() -> ()> Drop for OnDrop<F> {
+impl<F: Droppable + Fn() -> ()> Drop for OnDrop<F> {
     fn drop(own self) uses F::E {
         (self.f)()
     }
 }
 
 // Rejected: a field's effect row has nothing to provide it in a drop.
-struct Guard<F: Fn() -> ()> {
+struct Guard<F: Droppable + Fn() -> ()> {
     f: F,
 }
 
-impl<F: Fn() -> ()> Drop for Guard<F> {
+impl<F: Droppable + Fn() -> ()> Drop for Guard<F> {
     fn drop(own self) {
         (self.f)()
     }
