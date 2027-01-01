@@ -3371,10 +3371,27 @@ fn keep_beta() {
             .output()
             .unwrap();
         assert!(!result.status.success(), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("3 passed; 1 failed"),
-            "{result:?}"
-        );
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.contains("3 passed; 1 failed"), "{stdout}");
+        assert!(stdout.contains("alpha::same_name"), "{stdout}");
+        assert!(stdout.contains("beta::same_name"), "{stdout}");
+        let filtered = Command::new(env!("CARGO_BIN_EXE_fe"))
+            .args([
+                "test",
+                "--backend",
+                "native",
+                "--filter",
+                "alpha::same_name",
+                "-O",
+                level,
+            ])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(filtered.status.success(), "{filtered:?}");
+        let stdout = String::from_utf8_lossy(&filtered.stdout);
+        assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
+        assert!(stdout.contains("alpha::same_name"), "{stdout}");
 
         let report = root.join(format!("report-{level}.tar.gz"));
         let result = Command::new(env!("CARGO_BIN_EXE_fe"))

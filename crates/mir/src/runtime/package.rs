@@ -436,14 +436,44 @@ pub struct TestFunc<'db> {
     pub name: String,
 }
 
-/// The `#[test]` functions of `top_mods` whose names contain `filter`, in the
-/// order of the modules and of the functions in each.
+impl<'db> TestFunc<'db> {
+    /// The path below the root module, independent of the input file name.
+    pub fn path(&self, db: &'db dyn MirDb) -> String {
+        let scope = self.func.scope();
+        let path = scope.pretty_path(db).or_else(|| {
+            // An impl has no name in the scope graph. Include its type and,
+            // for trait methods, the trait that defines the method.
+            let owner = if let Some(impl_) = self.func.containing_impl(db) {
+                impl_.target_type_name(db)?
+            } else {
+                let impl_ = self.func.containing_impl_trait(db)?;
+                let ty = impl_.target_type_name(db)?;
+                let trait_name = impl_.trait_name(db)?;
+                format!("<{ty} as {trait_name}>")
+            };
+            let module = scope.parent_module(db)?.pretty_path(db)?;
+            let name = func_display_name(db, self.func);
+            Some(format!("{module}::{owner}::{name}"))
+        });
+        let Some(path) = path else {
+            return func_display_name(db, self.func);
+        };
+        path.split_once("::")
+            .map_or(path.as_str(), |(_, path)| path)
+            .to_owned()
+    }
+}
+
+/// Select tests in module and function order. A bare filter is a substring
+/// of the function name. A qualified filter selects an exact test path.
 pub fn collect_test_funcs<'db>(
     db: &'db dyn MirDb,
     top_mods: &[TopLevelMod<'db>],
     filter: Option<&str>,
 ) -> Vec<TestFunc<'db>> {
     let mut tests = Vec::new();
+    let mut counts = FxHashMap::default();
+    let path_filter = filter.filter(|s| s.contains("::"));
     for &module in top_mods {
         for &func in module.all_funcs(db) {
             if func.top_mod(db) != module || !func.is_test(db) {
@@ -453,16 +483,41 @@ pub fn collect_test_funcs<'db>(
             let name = func
                 .name(db)
                 .to_opt()
-                .map(|name| name.data(db).to_string())
-                .unwrap_or_else(|| "<anonymous>".to_string());
-            if let Some(filter) = filter
-                && !name.contains(filter)
-            {
+                .map_or("<anonymous>", |name| name.data(db).as_str());
+            if path_filter.is_none() && filter.is_some_and(|s| !name.contains(s)) {
                 continue;
             }
-            tests.push(TestFunc { func, name });
+            *counts.entry(name).or_insert(0) += 1;
+            tests.push(TestFunc {
+                func,
+                name: name.to_owned(),
+            });
         }
     }
+
+    // Count before selecting a path so rerunning a single failure preserves
+    // the name printed by the unfiltered run.
+    tests.retain_mut(|test| {
+        let ambiguous = counts[test.name.as_str()] > 1;
+        if !ambiguous && path_filter.is_none() {
+            return true;
+        }
+        let path = test.path(db);
+        if let Some(filter) = path_filter
+            && filter != path
+            && filter.strip_prefix("ingot::") != Some(path.as_str())
+        {
+            return false;
+        }
+        if ambiguous {
+            test.name = if path.contains("::") {
+                path
+            } else {
+                format!("ingot::{path}")
+            };
+        }
+        true
+    });
     tests
 }
 

@@ -2137,8 +2137,8 @@ fn emit_ingot_sonatina_bytecode_with_options(
     Ok(outputs)
 }
 
-/// Compile the tests of `top_mods` whose names contain `filter` into one
-/// object, or `None` when there is no such test.
+/// Compile the tests selected by `filter` into one object, or `None` when no
+/// test matches. See [mir::collect_test_funcs] for the selection rules.
 pub fn emit_test_suite_sonatina(
     db: &DriverDataBase,
     top_mods: &[TopLevelMod<'_>],

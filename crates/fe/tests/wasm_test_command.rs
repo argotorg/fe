@@ -65,7 +65,7 @@ fn results(output: &Output) -> BTreeMap<String, bool> {
                 "FAIL" => false,
                 _ => return None,
             };
-            let name = line.split_whitespace().last()?;
+            let name = line.split_once(']')?.1.trim();
             Some((name.to_string(), passed))
         })
         .collect()
@@ -504,6 +504,12 @@ fn emit_ir_writes_the_ir_of_each_test() {
     .unwrap();
     let output = fe_test("wasm", "1", &["--emit", "ir"], &source);
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(
+        results(&output),
+        expected(&["ingot::first", "inner::first", "second"], &[]),
+    );
+    let filtered = fe_test("wasm", "1", &["--filter", "inner::first"], &source);
+    assert_eq!(results(&filtered), expected(&["inner::first"], &[]));
     // A test's file names its path, so tests of one name in two modules do
     // not share a file.
     for test in ["first", "second", "inner.first"] {
@@ -511,6 +517,52 @@ fn emit_ir_writes_the_ir_of_each_test() {
         let text = fs::read_to_string(&ir).unwrap_or_else(|err| panic!("{}: {err}", ir.display()));
         assert!(text.contains("func"), "{text}");
     }
+}
+
+#[test]
+fn tests_in_impls_have_distinct_paths_and_ir_files() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("methods.fe");
+    fs::write(
+        &source,
+        r#"
+struct Alpha {}
+struct Beta {}
+trait Check { fn same() }
+
+impl Alpha {
+    #[test]
+    fn same() {}
+}
+impl Beta {
+    #[test]
+    fn same() {}
+}
+impl Check for Beta {
+    #[test]
+    fn same() { assert!(false) }
+}
+"#,
+    )
+    .unwrap();
+    let output = fe_test("wasm", "1", &["--emit", "ir"], &source);
+    let failing = "<Beta as Check>::same";
+    assert_eq!(
+        results(&output),
+        expected(&["Alpha::same", "Beta::same"], &[failing]),
+        "{}",
+        stdout(&output),
+    );
+    let out = temp.path().join("out");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    for name in ["Alpha", "Beta"] {
+        assert!(
+            out.join(format!("methods.wasm.{name}.same.test.sona"))
+                .is_file()
+        );
+    }
+    let filtered = fe_test("wasm", "1", &["--filter", failing], &source);
+    assert_eq!(results(&filtered), expected(&[], &[failing]));
 }
 
 #[test]

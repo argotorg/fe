@@ -636,7 +636,7 @@ impl TestDebugOptions {
 
     fn evm_trace_options_for_test(
         &self,
-        test_suite: Option<&str>,
+        suite_key: &str,
         test_name: &str,
     ) -> Result<Option<EvmTraceOptions>, String> {
         if !self.trace_evm {
@@ -651,19 +651,10 @@ impl TestDebugOptions {
         };
 
         if let Some(dir) = &self.debug_dir {
-            let mut file = String::new();
-            if let Some(suite) = test_suite {
-                let suite = sanitize_filename(suite);
-                if !suite.is_empty() {
-                    file.push_str(&suite);
-                    file.push_str("__");
-                }
-            }
-            file.push_str(&sanitize_filename(test_name));
-            if file.is_empty() {
-                file = "test".to_string();
-            }
-            let path = dir.join(format!("{file}.evm_trace.txt"));
+            // A dot cannot occur in the suite key. Underscores can occur
+            // on both sides of the separator, including in pairs.
+            let name = test_file_name(test_name);
+            let path = dir.join(format!("{suite_key}.{name}.evm_trace.txt"));
             truncate_file(&path)?;
             options.out_path = Some(path.into_std_path_buf());
             options.write_stderr = false;
@@ -2159,7 +2150,7 @@ fn prepare_evm_tests(
     let mut results = Vec::new();
     let mut single_jobs = Vec::new();
     for test in compiled.tests {
-        let evm_trace = match debug.evm_trace_options_for_test(Some(suite), &test.name) {
+        let evm_trace = match debug.evm_trace_options_for_test(suite_key, &test.name) {
             Ok(value) => value,
             Err(err) => {
                 write_case_status_line(output, false, Duration::ZERO, &test.name);
@@ -2283,12 +2274,32 @@ fn write_case_status_line(output: &mut String, passed: bool, elapsed: Duration, 
 }
 
 fn test_emit_stem(suite_key: &str) -> String {
-    let stem = sanitize_filename(suite_key);
-    if stem.is_empty() {
+    // The suite name was sanitized before build_suite_plans added a suffix.
+    // Replacing its hyphen with '_' would merge e.g. foo-2 and foo_2.
+    if suite_key.is_empty() {
         "tests".to_string()
     } else {
-        stem
+        suite_key.to_owned()
     }
+}
+
+/// Keep path separators distinct from underscores in identifiers. Associated
+/// tests can also contain type syntax such as `<T as Trait>`.
+fn test_file_name(path: &str) -> String {
+    let mut name = String::with_capacity(path.len());
+    for (i, segment) in path.split("::").enumerate() {
+        if i != 0 {
+            name.push('.');
+        }
+        for byte in segment.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                name.push(char::from(byte));
+            } else {
+                let _ = write!(name, "%{byte:02X}");
+            }
+        }
+    }
+    name
 }
 
 fn write_test_emit_artifact(

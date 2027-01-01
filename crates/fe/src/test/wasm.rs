@@ -32,7 +32,7 @@ use tempfile::{Builder, TempDir};
 use super::{
     CompiledTest, SingleTestJob, SuitePreparation, TestEmitSelection, TestLimits, TestOutcome,
     TestResult, default_test_emit_dir, revert_mismatch, suite_error_result, test_emit_stem,
-    write_case_status_line, write_test_emit_artifact,
+    test_file_name, write_case_status_line, write_test_emit_artifact,
 };
 use crate::{dependency_diagnostics::CompileError, report::panic_payload_to_string};
 
@@ -365,14 +365,10 @@ pub(super) fn prepare_tests(
         if let (Some(out_dir), Some(ir), [test]) = (&out_dir, &module.ir, group) {
             // Tests of two modules may share a name, so the file names the
             // test's path below the root module, `inner.first`.
-            let path = test.func.scope().pretty_path(db).unwrap_or_default();
-            let path = path
-                .split_once("::")
-                .map_or(path.as_str(), |(_, path)| path);
             let stem = format!(
                 "{}.wasm.{}",
                 test_emit_stem(suite_key),
-                path.replace("::", ".")
+                test_file_name(&test.path(db))
             );
             if let Err(err) = write_test_emit_artifact(out_dir, &stem, "sona", ir, output) {
                 return setup_error(err);

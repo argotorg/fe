@@ -468,7 +468,7 @@ pub enum Command {
         /// This requires targeting a workspace root path.
         #[arg(short = 'i', long = "ingot", value_name = "INGOT")]
         ingot: Option<String>,
-        /// Optional filter pattern for test names.
+        /// Match part of a test name or an exact path such as math::identity.
         #[arg(short, long)]
         filter: Option<String>,
         /// Number of suites to run in parallel (0 = auto).
