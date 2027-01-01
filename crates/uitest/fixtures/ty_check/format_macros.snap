@@ -41,8 +41,8 @@ error[8-0036]: missing effect `Stdout` required by `print_buffer`
 18 │     println!("hi")
    │     ^^^^^^^^^^^^^^ `print_buffer` requires effect `Stdout` to be in scope
    │
-   = require it in this function's signature with `uses (out: mut Stdout)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Stdout = value) { .. }`
+   = require `mut Stdout` in the enclosing `uses` clause
+   = or provide `mut Stdout` locally in a `with` block
 
 error[8-0066]: mutable borrow requires a mutable place
    ┌─ format_macros.fe:49:14

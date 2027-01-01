@@ -353,30 +353,52 @@ impl<'db> Shape<'db> {
     /// Prints a product parameter's shape, whose owned parts are written
     /// `own`: a part without a mode is a `ref` access.
     pub fn pretty_print_product(&self, db: &'db dyn HirAnalysisDb) -> String {
+        self.pretty_print_product_with_opts(db, super::ty_def::TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_product_with_opts(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        opts: super::ty_def::TyPrintOptions<'db>,
+    ) -> String {
         match self {
-            Self::Owned(ty) => format!("own {}", ty.pretty_print(db)),
+            Self::Owned(ty) => {
+                format!("own {}", ty.pretty_print_with_opts(db, opts))
+            }
             Self::Tuple(elems) => format!(
                 "({})",
                 elems
                     .iter()
-                    .map(|elem| elem.pretty_print_product(db))
+                    .map(|elem| elem.pretty_print_product_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            _ => self.pretty_print(db),
+            _ => self.pretty_print_with_opts(db, opts),
         }
     }
 
     pub fn pretty_print(&self, db: &'db dyn HirAnalysisDb) -> String {
+        self.pretty_print_with_opts(db, super::ty_def::TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_opts(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        opts: super::ty_def::TyPrintOptions<'db>,
+    ) -> String {
         match self {
-            Self::Owned(ty) => ty.pretty_print(db).to_string(),
-            Self::Access(BorrowKind::Ref, ty) => format!("ref {}", ty.pretty_print(db)),
-            Self::Access(BorrowKind::Mut, ty) => format!("mut {}", ty.pretty_print(db)),
+            Self::Owned(ty) => ty.pretty_print_with_opts(db, opts),
+            Self::Access(BorrowKind::Ref, ty) => {
+                format!("ref {}", ty.pretty_print_with_opts(db, opts))
+            }
+            Self::Access(BorrowKind::Mut, ty) => {
+                format!("mut {}", ty.pretty_print_with_opts(db, opts))
+            }
             Self::Tuple(elems) => format!(
                 "({})",
                 elems
                     .iter()
-                    .map(|elem| elem.pretty_print(db))
+                    .map(|elem| elem.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -389,16 +411,16 @@ impl<'db> Shape<'db> {
                     .enumerate()
                     .map(|(idx, ty_arg)| {
                         if idx == *arg {
-                            payload.pretty_print(db)
+                            payload.pretty_print_with_opts(db, opts)
                         } else {
-                            ty_arg.pretty_print(db).to_string()
+                            ty_arg.pretty_print_with_opts(db, opts)
                         }
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("{}<{args}>", base.pretty_print(db))
+                format!("{}<{args}>", base.pretty_print_with_opts(db, opts))
             }
-            Self::Opaque(term) => term.pretty_print(db).to_string(),
+            Self::Opaque(term) => term.pretty_print_with_opts(db, opts),
         }
     }
 

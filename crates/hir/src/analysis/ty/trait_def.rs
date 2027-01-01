@@ -31,7 +31,7 @@ use super::{
         TraitSolveCx, constraint::collect_candidate_constraints, is_goal_satisfiable,
         normalize_trait_inst_preserving_validity,
     },
-    ty_def::{BorrowKind, ShapeMode, TyBase, TyData, TyId},
+    ty_def::{BorrowKind, ShapeMode, TyBase, TyData, TyId, TyPrintOptions, item_display_name},
     ty_lower::{CompleteSubst, ParamBasis, ParamDomainId, ParamKey, PartialSubst, param_schema},
     unify::UnificationTable,
     visitor::{TyVisitable, TyVisitor},
@@ -1570,11 +1570,20 @@ impl<'db> TraitInstId<'db> {
         )
     }
 
-    pub fn pretty_print(self, db: &dyn HirAnalysisDb, as_pred: bool) -> String {
+    pub fn pretty_print(self, db: &'db dyn HirAnalysisDb, as_pred: bool) -> String {
+        self.pretty_print_with_opts(db, as_pred, TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        as_pred: bool,
+        opts: TyPrintOptions<'db>,
+    ) -> String {
         if as_pred {
-            let inst = self.pretty_print(db, false);
-            let self_ty = self.self_ty(db);
-            format!("{}: {}", self_ty.pretty_print(db), inst)
+            let inst = self.pretty_print_with_opts(db, false, opts);
+            let self_ty = self.self_ty(db).pretty_print_with_opts(db, opts);
+            format!("{self_ty}: {inst}")
         } else if let Some(callable) = CallableTrait::of(db, self.def(db))
             && let Some(params) = callable_params(db, self)
         {
@@ -1586,37 +1595,38 @@ impl<'db> TraitInstId<'db> {
             let params: Vec<_> = params
                 .iter()
                 .map(|param| match param {
-                    Shape::Access(BorrowKind::Ref, ty) => ty.pretty_print(db).to_string(),
-                    _ => param.pretty_print_product(db),
+                    Shape::Access(BorrowKind::Ref, ty) => ty.pretty_print_with_opts(db, opts),
+                    _ => param.pretty_print_product_with_opts(db, opts),
                 })
                 .collect();
             let name = if callable.mut_receiver { "FnMut" } else { "Fn" };
             let ret = match ret {
                 Some(ret) if ret == TyId::unit(db) => String::new(),
-                Some(ret) => format!(" -> {}", ret.pretty_print(db)),
+                Some(ret) => format!(" -> {}", ret.pretty_print_with_opts(db, opts)),
                 None => " -> _".to_string(),
             };
             format!("{name}({}){ret}", params.join(", "))
         } else {
             let mut s = self.mode(db).prefix().to_string();
-            s.push_str(
-                self.def(db)
-                    .name(db)
-                    .to_opt()
-                    .map_or("<unknown>", |n| n.data(db).as_str()),
-            );
+            match self.def(db).name(db).to_opt() {
+                Some(name) => s.push_str(&item_display_name(db, self.def(db).scope(), name, opts)),
+                None => s.push_str("<unknown>"),
+            }
 
-            let mut args = self.args(db).iter().map(|ty| ty.pretty_print(db));
+            let mut args = self
+                .args(db)
+                .iter()
+                .map(|ty| ty.pretty_print_with_opts(db, opts));
             // Skip the first type parameter since it's the implementor type.
             args.next();
 
             let mut has_generics = false;
             if let Some(first) = args.next() {
                 s.push('<');
-                s.push_str(first);
+                s.push_str(&first);
                 for arg in args {
                     s.push_str(", ");
-                    s.push_str(arg);
+                    s.push_str(&arg);
                 }
                 has_generics = true;
             }
@@ -1637,7 +1647,7 @@ impl<'db> TraitInstId<'db> {
                     first_assoc = false;
                     s.push_str(&binding.pretty_print(db));
                     s.push_str(" = ");
-                    s.push_str(ty.pretty_print(db));
+                    s.push_str(&ty.pretty_print_with_opts(db, opts));
                 }
                 has_generics = true;
             }

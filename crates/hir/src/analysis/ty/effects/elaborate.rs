@@ -53,14 +53,19 @@ pub fn build_effect_query_for_call<'db>(
     tc: &mut TyChecker<'db>,
     callable: &Callable<'db>,
     req: &EffectRequirementDecl<'db>,
+    already_instantiated: bool,
 ) -> Option<EffectQuery<'db>> {
     // Call queries are pattern keys: they may carry existential slots for omitted
     // explicit args, but `Precise` queries must not retain
     // ordinary unresolved inference, projections, or invalid state after construction.
     let key = match &req.key {
         EffectRequirementKey::Type(schema) => {
-            let carrier = instantiate_type_effect_key(tc.db, schema.carrier, callable)
-                .fold_with(tc.db, &mut tc.table);
+            let carrier = if already_instantiated {
+                schema.carrier
+            } else {
+                instantiate_type_effect_key(tc.db, schema.carrier, callable)
+            }
+            .fold_with(tc.db, &mut tc.table);
             let carrier = normalize_effect_identity_ty(
                 tc.db,
                 carrier,
@@ -71,11 +76,12 @@ pub fn build_effect_query_for_call<'db>(
             EffectPatternKey::Type(type_pattern_key_from_carrier(tc.db, carrier, []))
         }
         EffectRequirementKey::Trait(schema) => {
-            let key = instantiate_trait_effect_key(
-                tc.db,
-                schema.clone().into_trait_inst(tc.db),
-                callable,
-            )
+            let key = schema.clone().into_trait_inst(tc.db);
+            let key = if already_instantiated {
+                key
+            } else {
+                instantiate_trait_effect_key(tc.db, key, callable)
+            }
             .fold_with(tc.db, &mut tc.table);
             let key = normalize_effect_identity_trait(
                 tc.db,

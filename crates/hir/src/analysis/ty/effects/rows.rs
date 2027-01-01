@@ -16,11 +16,19 @@ use crate::{
         ty::{
             binder::Binder,
             closure::{CallableTrait, CallableValue},
-            effects::resolve_effect_key,
+            const_expr::ConstExpr,
+            const_ty::{ConstTyData, ConstTyId},
+            effects::{normalize_effect_identity_trait, resolve_effect_key},
             fold::{TyFoldable, TyFolder},
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
-            trait_resolution::{PredicateListId, Selection, TraitSolveCx},
-            visitor::{TyVisitable, TyVisitor},
+            trait_resolution::{
+                PredicateListId, Selection, TraitSolveCx,
+                constraint::{
+                    AssocItemPathRes, canonical_row_inst, resolve_unqualified_assoc_item,
+                },
+            },
+            ty_def::{AssocTy, TyData},
+            visitor::{TyVisitable, TyVisitor, walk_assoc_ty, walk_const_ty},
         },
     },
     core::semantic::{EffectRequirement, EffectRequirementKey, constraints_for},
@@ -38,6 +46,221 @@ impl<'db> RowKey<'db> {
     pub fn name(self, db: &'db dyn HirAnalysisDb) -> Option<IdentId<'db>> {
         self.inst.def(db).rows(db)[self.row as usize].name.to_opt()
     }
+
+    pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
+        self.pretty_print_with(
+            db,
+            false,
+            crate::analysis::ty::ty_def::TyPrintOptions::default(),
+        )
+    }
+
+    pub(crate) fn pretty_print_with(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        qualified: bool,
+        opts: crate::analysis::ty::ty_def::TyPrintOptions<'db>,
+    ) -> String {
+        let self_ty = self.inst.self_ty(db).pretty_print_with_opts(db, opts);
+        let name = self.name(db).map_or("<row>", |name| name.data(db));
+        if qualified {
+            let trait_str = self.inst.pretty_print_with_opts(db, false, opts);
+            format!("<{self_ty} as {trait_str}>::{name}")
+        } else {
+            format!("{self_ty}::{name}")
+        }
+    }
+}
+
+/// Whether any associated-type projection inside `value` fails to resolve
+/// uniquely back to its defining trait when printed unqualified.
+pub(crate) fn has_ambiguous_assoc_ty<'db, T: TyVisitable<'db>>(
+    db: &'db dyn HirAnalysisDb,
+    value: &T,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+        found: bool,
+    }
+
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_assoc_ty(&mut self, assoc_ty: &AssocTy<'db>) {
+            if self.found {
+                return;
+            }
+            let self_ty = assoc_ty.trait_.self_ty(self.db);
+            let is_self_path =
+                matches!(self_ty.data(self.db), TyData::TyParam(param) if param.is_trait_self());
+            let target_inst = normalize_effect_identity_trait(
+                self.db,
+                canonical_row_inst(self.db, assoc_ty.trait_.as_predicate(self.db)),
+                self.scope,
+                self.assumptions,
+                None,
+            );
+            let res = resolve_unqualified_assoc_item(
+                self.db,
+                self_ty,
+                assoc_ty.name,
+                self.scope,
+                self.assumptions,
+                None,
+                is_self_path,
+                |trait_def, ident| {
+                    trait_def
+                        .assoc_types(self.db)
+                        .position(|t| t.name(self.db) == Some(ident))
+                },
+            );
+            if !matches!(
+                res,
+                AssocItemPathRes::Found(found_inst, _)
+                    if normalize_effect_identity_trait(
+                        self.db,
+                        canonical_row_inst(self.db, found_inst),
+                        self.scope,
+                        self.assumptions,
+                        None,
+                    ) == target_inst
+            ) {
+                self.found = true;
+                return;
+            }
+            walk_assoc_ty(self, assoc_ty);
+        }
+
+        fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if self.found {
+                return;
+            }
+            if let ConstTyData::Abstract(expr, _) = const_ty.data(self.db)
+                && let ConstExpr::TraitConst(assoc) = expr.data(self.db)
+            {
+                let inst = assoc.inst();
+                let self_ty = inst.self_ty(self.db);
+                let is_self_path = matches!(
+                    self_ty.data(self.db),
+                    TyData::TyParam(param) if param.is_trait_self()
+                );
+                let target_inst = normalize_effect_identity_trait(
+                    self.db,
+                    canonical_row_inst(self.db, inst),
+                    self.scope,
+                    self.assumptions,
+                    None,
+                );
+                let res = resolve_unqualified_assoc_item(
+                    self.db,
+                    self_ty,
+                    assoc.name(),
+                    self.scope,
+                    self.assumptions,
+                    None,
+                    is_self_path,
+                    |trait_def, ident| {
+                        trait_def
+                            .assoc_consts(self.db)
+                            .position(|c| c.name(self.db) == Some(ident))
+                    },
+                );
+                if !matches!(
+                    res,
+                    AssocItemPathRes::Found(found_inst, _)
+                        if normalize_effect_identity_trait(
+                            self.db,
+                            canonical_row_inst(self.db, found_inst),
+                            self.scope,
+                            self.assumptions,
+                            None,
+                        ) == target_inst
+                ) {
+                    self.found = true;
+                    return;
+                }
+            }
+            walk_const_ty(self, const_ty);
+        }
+    }
+
+    let mut finder = Finder {
+        db,
+        scope,
+        assumptions,
+        found: false,
+    };
+    value.visit_with(&mut finder);
+    finder.found
+}
+
+/// Whether printing `row` needs associated-type projections qualified.
+pub(crate) fn row_qualify_assoc_tys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    row: RowKey<'db>,
+    qualified: bool,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    if qualified {
+        has_ambiguous_assoc_ty(db, &row.inst, scope, assumptions)
+    } else {
+        has_ambiguous_assoc_ty(db, &row.inst.self_ty(db), scope, assumptions)
+    }
+}
+
+/// Whether naming `row` unqualified (`T::E`) fails to resolve uniquely back to `row`.
+pub(crate) fn row_needs_qualification<'db>(
+    db: &'db dyn HirAnalysisDb,
+    row: RowKey<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    let Some(name) = row.name(db) else {
+        return false;
+    };
+    let self_ty = row.inst.self_ty(db);
+    let is_self_path = matches!(self_ty.data(db), TyData::TyParam(param) if param.is_trait_self());
+    let target_inst = normalize_effect_identity_trait(
+        db,
+        canonical_row_inst(db, row.inst),
+        scope,
+        assumptions,
+        None,
+    );
+    let res = resolve_unqualified_assoc_item(
+        db,
+        self_ty,
+        name,
+        scope,
+        assumptions,
+        None,
+        is_self_path,
+        |trait_def, ident| {
+            trait_def
+                .rows(db)
+                .iter()
+                .position(|r| r.name.to_opt() == Some(ident))
+        },
+    );
+    !matches!(
+        res,
+        AssocItemPathRes::Found(found_inst, found_row)
+            if normalize_effect_identity_trait(
+                db,
+                canonical_row_inst(db, found_inst),
+                scope,
+                assumptions,
+                None,
+            ) == target_inst
+                && found_row == row.row as usize
+    )
 }
 
 impl<'db> TyVisitable<'db> for RowKey<'db> {

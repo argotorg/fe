@@ -1,0 +1,782 @@
+// Call-site effect diagnostics print the caller-instantiated, normalized
+// effect key instead of the callee's out-of-scope type parameters.
+pub struct Mapping<B> {}
+pub struct Upload<B> { limit: usize }
+
+impl<B> Upload<B> {
+    pub fn unmap(own self) uses (dest: mut Mapping<B>) {
+        let Upload { limit: _ } = self
+    }
+}
+
+// Intake case: unrelated `Mapping<Other>` is rejected and every occurrence
+// names `Mapping<A>`, never the callee's `Mapping<B>`.
+fn cross_abort<A, Other>(_ dest: mut Mapping<Other>, _ writer: own Upload<A>) {
+    with (dest) {
+        writer.unmap()
+    }
+}
+
+// Positive companion: providing `Mapping<A>` satisfies `writer.unmap()`.
+fn matched_unmap<A>(_ dest: mut Mapping<A>, _ writer: own Upload<A>) {
+    with (dest) {
+        writer.unmap()
+    }
+}
+
+// Generic free function with distinct parameter names, concrete type, and
+// nested tuple argument.
+fn need_map<B>() uses (dest: mut Mapping<B>) {}
+
+fn call_free<A, Other>() {
+    need_map<A>()
+    need_map<u256>()
+    need_map<(A, Other)>()
+}
+
+// Const generic effect keys.
+pub struct Bucket<const M: usize> {}
+
+fn need_bucket<const M: usize>() uses (b: Bucket<M>) {}
+fn need_bucket_plus_one<const M: usize>() uses (b: Bucket<{ M + 1 }>) {}
+
+fn call_const<const K: usize>() {
+    need_bucket<K>()
+    need_bucket<4>()
+    need_bucket_plus_one<K>()
+    need_bucket_plus_one<4>()
+}
+
+fn call_const_ok<const K: usize>() uses (b: Bucket<K>, b2: Bucket<{ K + 1 }>) {
+    need_bucket<K>()
+    need_bucket_plus_one<K>()
+}
+
+// Trait method with `Self` and associated type.
+pub struct Table<E> {}
+
+pub trait Store {
+    type Entry
+    fn save(self) uses (db: mut Table<Self::Entry>)
+}
+
+pub struct MyStore {}
+
+impl Store for MyStore {
+    type Entry = u256
+    fn save(self) uses (db: mut Table<u256>) {}
+}
+
+fn call_trait_assoc<T: Store>(_ s: T, _ m: MyStore) {
+    s.save()
+    m.save()
+}
+
+// Generic trait-keyed effect: missing (8-0036) and immutable provider (8-0037).
+pub trait TraitStore<B> {
+    fn flush(mut self)
+}
+
+pub struct Dev {}
+
+impl<B> TraitStore<B> for Dev {
+    fn flush(mut self) {}
+}
+
+fn need_trait_store<B>() uses (s: mut TraitStore<B>) {}
+
+fn missing_trait_store<A>() {
+    need_trait_store<A>()
+}
+
+fn immut_trait_store<A>(_ dev: Dev) {
+    with (TraitStore<A> = dev) {
+        need_trait_store<A>()
+    }
+}
+
+// Raised `mut?` call (8-0037) and `mut?` caller merging (8-0036).
+pub struct Cell<B> { value: B }
+
+fn slot<B>() -> mut? B uses (c: mut? Cell<B>) {
+    mut? c.value
+}
+
+fn raise_mut_cell<A>(_ c: Cell<A>, _ v: A) {
+    with (c) {
+        slot<A>() = v
+    }
+}
+
+fn raise_mut_cell_nested<A>(_ outer: mut Cell<A>, _ inner: Cell<A>, _ v: A) {
+    with (outer) {
+        with (inner) {
+            slot<A>() = v
+        }
+    }
+}
+
+fn maybe_mut_missing<A>(_ x: mut? Cell<A>) -> mut? A {
+    slot<A>()
+}
+
+// Generic argument inferred only after the call site (folded in finalizer).
+fn read_mapped<B>() -> B uses (m: Mapping<B>) {
+    loop {}
+}
+
+fn infer_later<A>() -> A {
+    let x = read_mapped()
+    let y: A = x
+    y
+}
+
+// Ordinary `MissingRow` (8-0106) with later-inferred `Self`.
+trait HasRow {
+    uses E
+    fn go(self) -> Self uses E
+}
+
+fn run_row<H: HasRow>() -> H uses H::E {
+    loop {}
+}
+
+fn infer_row_later<H: HasRow>() -> H {
+    let x = run_row()
+    let y: H = x
+    y
+}
+
+// Expanded row component from a generic impl, plus self-recursive generic row
+// call with swapped parameters (must not double-instantiate the component).
+trait Counter {
+    uses E
+    fn bump(mut self) uses E
+}
+
+struct StoreCounter<B> {}
+
+impl<B> Counter for StoreCounter<B> {
+    uses E = (dest: mut Mapping<B>)
+    fn bump(mut self) uses E {}
+}
+
+fn bump<C: Counter>(_ c: mut C) uses C::E {
+    c.bump()
+}
+
+fn call_expanded_row<A>(_ sc: mut StoreCounter<A>) {
+    bump(mut sc)
+}
+
+fn recur<A, B: Counter>(_ a: A, _ b: mut B) uses B::E {
+    var next = StoreCounter<A> {}
+    recur<u256, StoreCounter<A>>(0, mut next)
+}
+
+fn recur_ok_inner<B, C: Counter>(_ c: mut C) uses C::E {}
+
+fn recur_ok<A>(_ sc: mut StoreCounter<A>) uses (dest: mut Mapping<A>) {
+    recur_ok_inner<u256, StoreCounter<A>>(mut sc)
+}
+
+// Ambiguous effect (8-0040) on a generic callee with instantiated key.
+fn need_read_map<B>() uses (m: Mapping<B>) {}
+
+fn ambig_mapped<A>(_ first: Mapping<A>, _ second: Mapping<A>) {
+    with (first, second) {
+        need_read_map<A>()
+    }
+}
+
+fn disambiguated_generic_call(_ a: Mapping<u8>, _ b: Mapping<u16>) {
+    with (Mapping<u8> = a, Mapping<u16> = b) {
+        need_read_map<u8>()
+    }
+}
+
+fn unresolved_missing() {
+    need_read_map()
+}
+
+// Late closure effect (8-0151) for a generic effect key and a forwarded row.
+struct LateW<T> { v: T }
+
+trait LateNote {
+    fn note<B>(self) uses (m: Mapping<B>)
+}
+
+impl LateNote for LateW<u256> {
+    fn note<B>(self) uses (m: Mapping<B>) {}
+}
+
+impl LateNote for LateW<u8> {
+    fn note<B>(self) uses (m: Mapping<B>) {}
+}
+
+fn late_generic_effect<A>(_ m: Mapping<A>) {
+    let x = 5
+    let g = || {
+        LateW { v: x }.note<A>()
+    }
+    let y: u256 = x
+    g()
+}
+
+struct R {}
+
+trait LateApply {
+    fn apply<G: Fn(R) -> u256>(self, _ g: G) -> u256 uses G::E
+}
+
+impl LateApply for LateW<u256> {
+    fn apply<G: Fn(R) -> u256>(self, _ g: G) -> u256 uses G::E {
+        g(R {})
+    }
+}
+
+impl LateApply for LateW<u8> {
+    fn apply<G: Fn(R) -> u256>(self, _ g: G) -> u256 uses G::E {
+        0
+    }
+}
+
+fn late_row<F: Fn(R) -> u256>(_ f: own F) -> u256 uses F::E {
+    let x = 5
+    let g = || LateW { v: x }.apply(f)
+    let y: u256 = x
+    g()
+}
+
+// `MissingEffectSite::{Drop, Const, AnonConst}` with generic effect keys.
+struct Guard<A> { value: A }
+
+impl<A> core::ops::Drop for Guard<A> {
+    fn drop(own self) {
+        let Guard { value: _ } = self
+        need_map<A>()
+    }
+}
+
+trait Compute: Copy {
+    type Item
+    const fn compute(self) -> Self::Item
+}
+
+const fn need_compute<T>() -> T uses (ev: Compute<Item = T>) {
+    ev.compute()
+}
+
+const BAD_CONST: u256 = need_compute<u256>()
+
+fn anon_const_arr(_ xs: [u8; need_compute<usize>()]) {}
+
+// Qualified missing rows when multiple bounds define `E`, including a
+// trait-keyed effect binding and a late closure effect.
+pub trait Request {
+    type Reply
+}
+
+pub trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ m: own M) -> M::Reply uses E
+}
+
+pub struct Blur {
+    pub radius: u32,
+}
+
+pub struct Threshold {
+    pub level: u32,
+}
+
+impl Request for Blur {
+    type Reply = u32
+}
+
+impl Request for Threshold {
+    type Reply = bool
+}
+
+fn missing_both_rows<A>(_ a: mut A) -> u32
+where
+    A: Handles<Blur> + Handles<Threshold>,
+{
+    let b = a.handle(Blur { radius: 3 })
+    if a.handle(Threshold { level: 9 }) { b + 1 } else { b }
+}
+
+pub trait Dual: Handles<Blur> + Handles<Threshold> {}
+
+fn missing_dual_binding_rows() -> u32 uses (stage: mut Dual) {
+    let b = stage.handle(Blur { radius: 3 })
+    if stage.handle(Threshold { level: 9 }) { b + 1 } else { b }
+}
+
+trait LateHandle {
+    fn go<A: Handles<Blur> + Handles<Threshold>>(self) -> u32
+    uses (<A as Handles<Blur>>::E)
+}
+
+impl LateHandle for LateW<u256> {
+    fn go<A: Handles<Blur> + Handles<Threshold>>(self) -> u32
+    uses (<A as Handles<Blur>>::E)
+    {
+        0
+    }
+}
+
+impl LateHandle for LateW<u8> {
+    fn go<A: Handles<Blur> + Handles<Threshold>>(self) -> u32
+    uses (<A as Handles<Blur>>::E)
+    {
+        0
+    }
+}
+
+fn late_qualified_row<A: Handles<Blur> + Handles<Threshold>>() -> u32 {
+    let x = 5
+    let g = || LateW { v: x }.go<A>()
+    let y: u256 = x
+    g()
+}
+
+// `MissingRow` in anonymous and named constant contexts.
+trait ConstRow {
+    uses E
+}
+
+struct RowOne {}
+struct RowTwo {}
+
+impl ConstRow for RowOne {}
+impl ConstRow for RowTwo {}
+
+const fn width<H: ConstRow>() -> usize uses H::E {
+    1
+}
+
+fn anon_const_row<A: ConstRow>(_ xs: [u8; width<A>()]) {}
+
+const BAD_CONST_ROW: usize = width()
+
+// Ambiguous associated-type projections distinguish their defining traits
+// across rows, combined ambiguous rows, type effects, and trait effects.
+trait Bump {
+    uses E
+}
+
+trait Left {
+    type Inner: Bump
+}
+
+trait Right {
+    type Inner: Bump
+}
+
+fn left_row<H: Left>() uses H::Inner::E {}
+fn right_row<H: Right>() uses H::Inner::E {}
+
+fn both_assoc_rows<H: Left + Right>() {
+    left_row<H>()
+    right_row<H>()
+}
+
+fn both_assoc_rows_ok<H: Left + Right>()
+uses (<H as Left>::Inner::E, <H as Right>::Inner::E)
+{
+    left_row<H>()
+    right_row<H>()
+}
+
+trait LeftDual {
+    type Inner: Handles<Blur> + Handles<Threshold>
+}
+
+trait RightDual {
+    type Inner: Handles<Blur> + Handles<Threshold>
+}
+
+fn left_dual_row<H: LeftDual>() uses (<<H as LeftDual>::Inner as Handles<Blur>>::E) {}
+fn right_dual_row<H: RightDual>() uses (<<H as RightDual>::Inner as Handles<Blur>>::E) {}
+
+fn both_dual_assoc_rows<H: LeftDual + RightDual>() {
+    left_dual_row<H>()
+    right_dual_row<H>()
+}
+
+fn left_table<H: Left>() uses (t: mut Table<H::Inner>) {}
+fn right_table<H: Right>() uses (t: mut Table<H::Inner>) {}
+
+fn both_assoc_tables<H: Left + Right>() {
+    left_table<H>()
+    right_table<H>()
+}
+
+fn left_trait_store<H: Left>() uses (s: mut TraitStore<H::Inner>) {}
+fn right_trait_store<H: Right>() uses (s: mut TraitStore<H::Inner>) {}
+
+fn both_assoc_trait_stores<H: Left + Right>() {
+    left_trait_store<H>()
+    right_trait_store<H>()
+}
+
+// Callable parameter shapes preserve qualification for non-reference params.
+fn need_fn_left<H: Left, F: Fn(own <H as Left>::Inner) -> u256>() uses F::E {}
+fn need_fn_right<H: Right, F: Fn(own <H as Right>::Inner) -> u256>() uses F::E {}
+
+fn both_callable_shapes<H, F>()
+where
+    H: Left + Right,
+    F: Fn(own <H as Left>::Inner) -> u256 + Fn(own <H as Right>::Inner) -> u256,
+{
+    need_fn_left<H, F>()
+    need_fn_right<H, F>()
+}
+
+// Symbolic associated constants preserve qualification on ambiguous receivers.
+trait Width {
+    const N: usize
+}
+
+trait LeftWidth {
+    type Inner: Width
+}
+
+trait RightWidth {
+    type Inner: Width
+}
+
+fn left_bucket<H: LeftWidth>() uses (b: Bucket<H::Inner::N>) {}
+fn right_bucket<H: RightWidth>() uses (b: Bucket<H::Inner::N>) {}
+
+fn both_assoc_const_buckets<H: LeftWidth + RightWidth>() {
+    left_bucket<H>()
+    right_bucket<H>()
+}
+
+trait ConstLeft {
+    const N: usize
+}
+
+trait ConstRight {
+    const N: usize
+}
+
+fn left_direct_bucket<H: ConstLeft>() uses (b: Bucket<H::N>) {}
+fn right_direct_bucket<H: ConstRight>() uses (b: Bucket<H::N>) {}
+
+fn both_direct_const_buckets<H: ConstLeft + ConstRight>() {
+    left_direct_bucket<H>()
+    right_direct_bucket<H>()
+}
+
+// Same-named traits, types, associated-type rows, and multi-bound rows from
+// distinct modules keep their distinguishing module paths.
+mod mod_left {
+    pub trait ModStore<T> {}
+    pub struct ModCell<T> {}
+    pub trait ModBump {
+        uses E
+    }
+    pub trait ModAssoc {
+        type Inner: ModBump
+    }
+    pub trait ModRow {
+        uses E
+    }
+}
+
+mod mod_right {
+    pub trait ModStore<T> {}
+    pub struct ModCell<T> {}
+    pub trait ModBump {
+        uses E
+    }
+    pub trait ModAssoc {
+        type Inner: ModBump
+    }
+    pub trait ModRow {
+        uses E
+    }
+}
+
+fn read_mod_left<B>() uses (s: mod_left::ModStore<B>) {}
+fn read_mod_right<B>() uses (s: mod_right::ModStore<B>) {}
+
+fn both_mod_stores<A>() {
+    read_mod_left<A>()
+    read_mod_right<A>()
+}
+
+fn read_mod_cell_left<B>() uses (c: mod_left::ModCell<B>) {}
+fn read_mod_cell_right<B>() uses (c: mod_right::ModCell<B>) {}
+
+fn both_mod_cells<A>() {
+    read_mod_cell_left<A>()
+    read_mod_cell_right<A>()
+}
+
+fn read_mod_assoc_left<H: mod_left::ModAssoc>() uses (<H as mod_left::ModAssoc>::Inner::E) {}
+fn read_mod_assoc_right<H: mod_right::ModAssoc>() uses (<H as mod_right::ModAssoc>::Inner::E) {}
+
+fn both_mod_assoc_rows<H: mod_left::ModAssoc + mod_right::ModAssoc>() {
+    read_mod_assoc_left<H>()
+    read_mod_assoc_right<H>()
+}
+
+fn read_mod_row_left<A: mod_left::ModRow>() uses (<A as mod_left::ModRow>::E) {}
+fn read_mod_row_right<A: mod_right::ModRow>() uses (<A as mod_right::ModRow>::E) {}
+
+fn both_mod_rows<A: mod_left::ModRow + mod_right::ModRow>() {
+    read_mod_row_left<A>()
+    read_mod_row_right<A>()
+}
+
+// Nested imports shadow outer bindings; finalization preserves each call's
+// lexical scope so the displayed key never resolves to the wrong binding.
+mod nested_shadow_test {
+    use super::mod_left::ModRow
+    use super::mod_left::ModStore
+    use super::mod_right
+
+    fn need_shadow_store<T>() uses (s: ModStore<T>) {}
+    fn need_shadow_store_val<T>(_: T) uses (s: ModStore<T>) {}
+    fn need_shadow_row<A: ModRow>() uses (<A as ModRow>::E) {}
+    fn need_u8(_: u8) {}
+
+    fn no_shadow<A>() {
+        need_shadow_store<A>()
+    }
+
+    fn shadow_explicit_direct<A>() {
+        {
+            use mod_right::ModStore
+            need_shadow_store<A>()
+        }
+    }
+
+    fn shadow_explicit_deferred() {
+        let x = 0
+        {
+            use mod_right::ModStore
+            need_shadow_store_val(x)
+        }
+        need_u8(x)
+    }
+
+    fn shadow_glob<A>() {
+        {
+            use mod_right::*
+            need_shadow_store<A>()
+        }
+    }
+
+    fn shadow_missing_row<A: ModRow + mod_right::ModRow>() {
+        {
+            use mod_right::ModRow
+            need_shadow_row<A>()
+        }
+    }
+}
+
+// A same-named inner module shadows the top-level child, so shortening
+// `mod_left::ModStore` would resolve to the wrong module.
+mod shadowed_parent {
+    mod mod_left {}
+
+    fn caller<A>() {
+        super::read_mod_left<A>()
+    }
+}
+
+// Same-named inherent const functions in unnamed `impl` blocks retain their
+// semantic owner in symbolic constant expressions.
+struct ImplLeft {}
+struct ImplRight {}
+struct GenericImplLeft<T> {}
+struct GenericImplRight<T> {}
+
+impl ImplLeft {
+    pub fn tag() {}
+    pub const fn width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+impl ImplRight {
+    pub fn tag() {}
+    pub const fn width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i + 1
+    }
+}
+
+impl<T> GenericImplLeft<T> {
+    pub fn tag() {}
+    pub const fn width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+impl<T> GenericImplRight<T> {
+    pub fn tag() {}
+    pub const fn width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i + 1
+    }
+}
+
+fn need_impl_left<const N: usize>() uses (b: Bucket<ImplLeft::width<N>()>) {}
+fn need_impl_right<const N: usize>() uses (b: Bucket<ImplRight::width<N>()>) {}
+
+fn both_impl_const_fns<const M: usize>() {
+    need_impl_left<M>()
+    need_impl_right<M>()
+}
+
+fn need_generic_impl_left<T, const N: usize>() uses (b: Bucket<GenericImplLeft<T>::width<N>()>) {}
+fn need_generic_impl_right<T, const N: usize>() uses (b: Bucket<GenericImplRight<T>::width<N>()>) {}
+
+fn both_generic_impl_const_fns<A, const M: usize>() {
+    need_generic_impl_left<A, M>()
+    need_generic_impl_right<A, M>()
+}
+
+struct FnStore<F> {}
+
+fn need_fn_item_store<F>(_: F) uses (s: FnStore<F>) {}
+
+fn both_impl_fn_items<A>() {
+    need_fn_item_store(ImplLeft::tag)
+    need_fn_item_store(ImplRight::tag)
+    need_fn_item_store(GenericImplLeft<A>::tag)
+    need_fn_item_store(GenericImplRight<A>::tag)
+}
+
+// Free const functions in unevaluated expressions preserve both module
+// qualification and explicit caller-substituted generic arguments.
+mod free_left {
+    pub const fn free_width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+mod free_right {
+    pub const fn free_width<const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i + 1
+    }
+}
+
+fn need_free_combined_left<const N: usize>()
+uses (b: Bucket<{ free_left::free_width<N>() + ImplLeft::width<N>() }>) {}
+
+fn need_free_combined_right<const N: usize>()
+uses (b: Bucket<{ free_right::free_width<N>() + ImplRight::width<N>() }>) {}
+
+fn both_free_combined_const_fns<const M: usize>() {
+    need_free_combined_left<M>()
+    need_free_combined_right<M>()
+}
+
+// Unevaluated associated constants and associated types retain trait
+// qualification on multi-bound generic callers.
+fn need_uneval_assoc_const_left<H: ConstLeft>() uses (b: Bucket<ImplLeft::width<H::N>()>) {}
+fn need_uneval_assoc_const_right<H: ConstRight>() uses (b: Bucket<ImplLeft::width<H::N>()>) {}
+
+fn both_uneval_assoc_consts<H: ConstLeft + ConstRight>() {
+    need_uneval_assoc_const_left<H>()
+    need_uneval_assoc_const_right<H>()
+}
+
+fn need_uneval_assoc_ty_left<H: Left, const N: usize>()
+uses (b: Bucket<GenericImplLeft<H::Inner>::width<N>()>) {}
+
+fn need_uneval_assoc_ty_right<H: Right, const N: usize>()
+uses (b: Bucket<GenericImplLeft<H::Inner>::width<N>()>) {}
+
+fn both_uneval_assoc_tys<H: Left + Right, const M: usize>() {
+    need_uneval_assoc_ty_left<H, M>()
+    need_uneval_assoc_ty_right<H, M>()
+}
+
+// Shift operators inside generic arguments are preserved intact without
+// inserting spaces between `<<` or `>>`.
+fn need_shift_left<const N: usize>() uses (b: Bucket<ImplLeft::width<{ N << 1 }>()>) {}
+fn need_shift_right<const N: usize>() uses (b: Bucket<ImplLeft::width<{ N >> 1 }>()>) {}
+fn need_assoc_shift_left<H: ConstLeft>() uses (b: Bucket<ImplLeft::width<{ H::N << 1 }>()>) {}
+fn need_assoc_shift_right<H: ConstRight>() uses (b: Bucket<ImplLeft::width<{ H::N >> 1 }>()>) {}
+
+fn both_shift_generic_args<H: ConstLeft + ConstRight, const M: usize>() {
+    need_shift_left<M>()
+    need_shift_right<M>()
+    need_assoc_shift_left<H>()
+    need_assoc_shift_right<H>()
+}
+
+// Explicit unit enum-variant const generic arguments lower in generic-arg
+// position and stay distinct alongside caller-substituted const parameters.
+enum Color {
+    Red,
+    Blue,
+}
+
+impl ImplLeft {
+    pub const fn colored_width<const C: Color, const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+mod colored_free {
+    use super::Color
+
+    pub const fn colored_width<const C: Color, const N: usize>() -> usize {
+        var i: usize = 0
+        while i < N {
+            i = i + 1
+        }
+        i
+    }
+}
+
+fn need_colored_impl_red<const N: usize>() uses (b: Bucket<ImplLeft::colored_width<Color::Red, N>()>) {}
+fn need_colored_impl_blue<const N: usize>() uses (b: Bucket<ImplLeft::colored_width<Color::Blue, N>()>) {}
+
+fn need_colored_free_red<const N: usize>()
+uses (b: Bucket<{ colored_free::colored_width<Color::Red, N>() + ImplLeft::width<N>() }>) {}
+
+fn need_colored_free_blue<const N: usize>()
+uses (b: Bucket<{ colored_free::colored_width<Color::Blue, N>() + ImplLeft::width<N>() }>) {}
+
+fn both_colored_const_fns<const M: usize>() {
+    need_colored_impl_red<M>()
+    need_colored_impl_blue<M>()
+    need_colored_free_red<M>()
+    need_colored_free_blue<M>()
+}

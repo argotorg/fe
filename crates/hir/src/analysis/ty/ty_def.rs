@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use super::{
     adt_def::{AdtDef, Pin, instantiate_adt_field_shape},
+    binder::Binder,
     const_ty::{
         ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext, TypePrintMode,
         UnevaluatedConstPolicy, const_ty_from_sem_const, demand_concrete_array_length,
@@ -37,7 +38,7 @@ use super::{
     trait_def::{AssocBinding, TraitInstId, TraitRefId},
     trait_lower::{TraitArgError, complete_trait_args},
     trait_resolution::PredicateListId,
-    ty_lower::collect_generic_params,
+    ty_lower::{CompleteSubst, collect_generic_params},
     unify::{InferenceKey, UnificationTable},
     visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
 };
@@ -48,6 +49,265 @@ use crate::analysis::{
     ty::{adt_def::AdtRef, provider::AddressSpace, ty_error::emit_invalid_ty_error},
 };
 use crate::hir_def::CallableDef;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct TyPrintOptions<'db> {
+    pub qualify_assoc_tys: bool,
+    pub scope: Option<ScopeId<'db>>,
+}
+
+pub(crate) fn item_display_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item_scope: ScopeId<'db>,
+    short_name: IdentId<'db>,
+    opts: TyPrintOptions<'db>,
+) -> String {
+    use crate::analysis::name_resolution::{
+        EarlyNameQueryId, NameDomain, NameResKind, QueryDirective, resolve_query,
+    };
+    let Some(caller_scope) = opts.scope else {
+        return short_name.data(db).to_string();
+    };
+    let query = EarlyNameQueryId::new(db, short_name, caller_scope, QueryDirective::new());
+    if let Ok(res) = resolve_query(db, query).pick(NameDomain::from_scope(db, item_scope))
+        && res.kind == NameResKind::Scope(item_scope)
+        && res.is_visible(db, caller_scope)
+    {
+        return short_name.data(db).to_string();
+    }
+    if matches!(
+        item_scope.parent(db),
+        Some(ScopeId::Item(ItemKind::Impl(_) | ItemKind::ImplTrait(_)))
+    ) {
+        return callable_display_name(db, item_scope, short_name, &[], opts).0;
+    }
+    let Some(full) = item_scope.pretty_path(db) else {
+        return short_name.data(db).to_string();
+    };
+    let item_ingot = item_scope.ingot(db);
+    let caller_ingot = caller_scope.ingot(db);
+    if item_ingot != caller_ingot {
+        if let Some(ingot_name) = foreign_ingot_name(db, item_ingot, caller_scope) {
+            return qualify_foreign_path(&full, &ingot_name);
+        }
+        return full;
+    }
+    if item_scope.top_mod(db) == caller_scope.top_mod(db) {
+        let top_mod = caller_scope.top_mod(db);
+        let prefix = format!("{}::", top_mod.name(db).data(db));
+        if let Some(rel) = full.strip_prefix(&prefix)
+            && rel.contains("::")
+            && let Some(top_child) = direct_child_under(db, item_scope, top_mod.scope())
+            && let Some(child_name) = top_child.name(db)
+        {
+            let child_query =
+                EarlyNameQueryId::new(db, child_name, caller_scope, QueryDirective::new());
+            if let Ok(res) =
+                resolve_query(db, child_query).pick(NameDomain::from_scope(db, top_child))
+                && res.kind == NameResKind::Scope(top_child)
+                && res.is_visible(db, caller_scope)
+            {
+                return rel.to_string();
+            }
+        }
+    }
+    if let Some(rest) = full.strip_prefix("lib::") {
+        format!("ingot::{rest}")
+    } else {
+        full
+    }
+}
+
+pub(crate) fn callable_display_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item_scope: ScopeId<'db>,
+    short_name: IdentId<'db>,
+    generic_args: &[TyId<'db>],
+    opts: TyPrintOptions<'db>,
+) -> (String, usize) {
+    if opts.scope.is_none() {
+        return (short_name.data(db).to_string(), 0);
+    }
+    let Some(parent) = item_scope.parent(db) else {
+        return (item_display_name(db, item_scope, short_name, opts), 0);
+    };
+    let (owner, impl_ty, trait_inst): (
+        GenericParamOwner<'db>,
+        TyId<'db>,
+        Option<TraitInstId<'db>>,
+    ) = match parent {
+        ScopeId::Item(ItemKind::Impl(impl_)) => (impl_.into(), impl_.ty(db), None),
+        ScopeId::Item(ItemKind::ImplTrait(impl_trait)) => (
+            impl_trait.into(),
+            impl_trait.ty(db),
+            impl_trait.trait_inst(db),
+        ),
+        _ => return (item_display_name(db, item_scope, short_name, opts), 0),
+    };
+    let owner_len = collect_generic_params(db, owner).params(db).len();
+    let (self_ty, trait_inst, consumed) = if generic_args.len() >= owner_len
+        && let Ok(subst) = CompleteSubst::for_owner(db, owner, generic_args[..owner_len].to_vec())
+    {
+        let inst_ty = Binder::bind(owner, impl_ty)
+            .instantiate_subst(db, &subst)
+            .unwrap_or(impl_ty);
+        let inst_trait = trait_inst.map(|ti| {
+            Binder::bind(owner, ti)
+                .instantiate_subst(db, &subst)
+                .unwrap_or(ti)
+        });
+        (inst_ty, inst_trait, owner_len)
+    } else {
+        (impl_ty, trait_inst, 0)
+    };
+    let self_str = self_ty.pretty_print_with_opts(db, opts);
+    let short = short_name.data(db);
+    let qualified = match trait_inst {
+        Some(ti) => format!(
+            "<{self_str} as {}>::{short}",
+            ti.pretty_print_with_opts(db, false, opts)
+        ),
+        None => format!("{self_str}::{short}"),
+    };
+    (qualified, consumed)
+}
+
+fn direct_child_under<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut scope: ScopeId<'db>,
+    ancestor: ScopeId<'db>,
+) -> Option<ScopeId<'db>> {
+    while let Some(parent) = scope.parent(db) {
+        if parent == ancestor {
+            return Some(scope);
+        }
+        scope = parent;
+    }
+    None
+}
+
+fn foreign_ingot_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item_ingot: Ingot<'db>,
+    caller_scope: ScopeId<'db>,
+) -> Option<String> {
+    let mut direct: Vec<(String, Ingot<'db>)> = caller_scope
+        .top_mod(db)
+        .ingot_view(db)
+        .resolved_external_ingots_at(db)
+        .iter()
+        .map(|(alias, dep)| (alias.data(db).to_string(), dep.ingot(db)))
+        .collect();
+    direct.sort_by(|(a_alias, a_ingot), (b_alias, b_ingot)| {
+        a_alias
+            .cmp(b_alias)
+            .then_with(|| a_ingot.base(db).as_str().cmp(b_ingot.base(db).as_str()))
+    });
+    if let Some((alias, _)) = direct.iter().find(|(_, dep)| *dep == item_ingot) {
+        let count = direct.iter().filter(|(a, _)| a == alias).count();
+        return Some(if count == 1 {
+            alias.clone()
+        } else {
+            disambiguated_ingot_label(db, Some(alias), item_ingot)
+        });
+    }
+    if common::stdlib::is_embedded_builtin(item_ingot.base(db)) {
+        match item_ingot.kind(db) {
+            IngotKind::Core => return Some("core".to_string()),
+            IngotKind::Std => return Some("std".to_string()),
+            _ => {}
+        }
+    }
+    let mut visited = FxHashSet::default();
+    visited.insert(caller_scope.ingot(db));
+    let mut queue = std::collections::VecDeque::new();
+    for (alias, dep) in &direct {
+        if visited.insert(*dep) {
+            let count = direct.iter().filter(|(a, _)| a == alias).count();
+            let edge = if count == 1 {
+                alias.clone()
+            } else {
+                disambiguated_ingot_label(db, Some(alias), *dep)
+            };
+            queue.push_back((*dep, vec![edge]));
+        }
+    }
+    while let Some((cur, chain)) = queue.pop_front() {
+        let mut deps: Vec<(String, Ingot<'db>)> = cur
+            .dependencies(db)
+            .iter()
+            .filter_map(|(alias, url)| {
+                db.workspace()
+                    .containing_ingot(db, url.clone())
+                    .map(|dep| (alias.to_string(), dep))
+            })
+            .collect();
+        deps.sort_by(|(a_alias, a_ingot), (b_alias, b_ingot)| {
+            a_alias
+                .cmp(b_alias)
+                .then_with(|| a_ingot.base(db).as_str().cmp(b_ingot.base(db).as_str()))
+        });
+        for (alias, dep) in &deps {
+            let count = deps.iter().filter(|(a, _)| a == alias).count();
+            let edge = if count == 1 {
+                alias.clone()
+            } else {
+                disambiguated_ingot_label(db, Some(alias), *dep)
+            };
+            if *dep == item_ingot {
+                let mut full_chain = chain.clone();
+                full_chain.push(edge);
+                return Some(full_chain.join("->"));
+            }
+            if visited.insert(*dep) {
+                let mut next_chain = chain.clone();
+                next_chain.push(edge);
+                queue.push_back((*dep, next_chain));
+            }
+        }
+    }
+    let meta_name = item_ingot
+        .config(db)
+        .as_ref()
+        .and_then(|c| c.metadata.name.as_ref())
+        .map(ToString::to_string);
+    Some(disambiguated_ingot_label(
+        db,
+        meta_name.as_deref(),
+        item_ingot,
+    ))
+}
+
+fn disambiguated_ingot_label<'db>(
+    db: &'db dyn HirAnalysisDb,
+    name: Option<&str>,
+    ingot: Ingot<'db>,
+) -> String {
+    let base = ingot.base(db).as_str().trim_end_matches('/');
+    let version = ingot
+        .config(db)
+        .as_ref()
+        .and_then(|c| c.metadata.version.as_ref())
+        .map(ToString::to_string);
+    match (name, version) {
+        (Some(n), Some(v)) => format!("{n}@{v} ({base})"),
+        (Some(n), None) => format!("{n} ({base})"),
+        (None, Some(v)) => format!("{base}@{v}"),
+        (None, None) => base.to_string(),
+    }
+}
+
+fn qualify_foreign_path(full: &str, ingot_name: &str) -> String {
+    if full == "lib" {
+        ingot_name.to_string()
+    } else if let Some(rest) = full.strip_prefix("lib::") {
+        format!("{ingot_name}::{rest}")
+    } else if full == ingot_name || full.starts_with(&format!("{ingot_name}::")) {
+        full.to_string()
+    } else {
+        format!("{ingot_name}::{full}")
+    }
+}
 
 /// Status of a generic argument check before it is embedded in a type.
 pub(crate) enum ArgumentFailure<'db> {
@@ -463,37 +723,68 @@ impl<'db> TyId<'db> {
 
     #[salsa::tracked]
     pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
-        self.pretty_print_with_mode(db, TypePrintMode::Concrete)
+        self.pretty_print_inner(db, TypePrintMode::Concrete, TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        opts: TyPrintOptions<'db>,
+    ) -> String {
+        self.pretty_print_inner(db, TypePrintMode::Concrete, opts)
     }
 
     pub fn pretty_print_with_mode(self, db: &'db dyn HirAnalysisDb, mode: TypePrintMode) -> String {
+        self.pretty_print_inner(db, mode, TyPrintOptions::default())
+    }
+
+    fn pretty_print_inner(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mode: TypePrintMode,
+        opts: TyPrintOptions<'db>,
+    ) -> String {
         match self.data(db) {
             TyData::TyVar(var) => var.pretty_print(),
             TyData::TyParam(param) => param.pretty_print(db),
             TyData::AssocTy(assoc_ty) => {
-                let self_ty = assoc_ty.trait_.self_ty(db);
+                let self_ty = assoc_ty
+                    .trait_
+                    .self_ty(db)
+                    .pretty_print_inner(db, mode, opts);
                 let shape_mode = match assoc_ty.mode {
                     Some(ShapeMode::Ref) => "<ref>",
                     Some(ShapeMode::Mut) => "<mut>",
                     Some(ShapeMode::Inherit) | None => "",
                 };
-                format!(
-                    "{}::{}{shape_mode}",
-                    self_ty.pretty_print_with_mode(db, mode),
-                    assoc_ty.name.data(db)
-                )
+                if opts.qualify_assoc_tys {
+                    format!(
+                        "<{self_ty} as {}>::{}{shape_mode}",
+                        assoc_ty.trait_.as_predicate(db).pretty_print_with_opts(
+                            db,
+                            false,
+                            TyPrintOptions {
+                                qualify_assoc_tys: true,
+                                scope: opts.scope,
+                            },
+                        ),
+                        assoc_ty.name.data(db)
+                    )
+                } else {
+                    format!("{self_ty}::{}{shape_mode}", assoc_ty.name.data(db))
+                }
             }
             TyData::QualifiedTy(trait_inst) => {
                 format!(
                     "<{} as {}>",
-                    trait_inst.self_ty(db).pretty_print_with_mode(db, mode),
-                    trait_inst.pretty_print(db, false)
+                    trait_inst.self_ty(db).pretty_print_inner(db, mode, opts),
+                    trait_inst.pretty_print_with_opts(db, false, opts)
                 )
             }
-            TyData::TyApp(_, _) => pretty_print_ty_app(db, self, mode),
-            TyData::TyBase(base) => base.pretty_print(db),
-            TyData::ConstTy(const_ty) => const_ty.pretty_print_with_mode(db, mode),
-            TyData::TypeEval(eval) => eval.pretty_print_with_mode(db, mode),
+            TyData::TyApp(_, _) => pretty_print_ty_app(db, self, mode, opts),
+            TyData::TyBase(base) => base.pretty_print_with_opts(db, opts),
+            TyData::ConstTy(const_ty) => const_ty.pretty_print_with_mode_and_opts(db, mode, opts),
+            TyData::TypeEval(eval) => eval.pretty_print_inner(db, mode, opts),
             TyData::Never => "!".to_string(),
             TyData::Invalid(cause) => format!("invalid({})", cause.pretty_print(db)),
         }
@@ -1969,21 +2260,32 @@ pub enum TypeEvalArg<'db> {
 
 impl<'db> TypeEvalId<'db> {
     pub fn pretty_print_with_mode(self, db: &'db dyn HirAnalysisDb, mode: TypePrintMode) -> String {
+        self.pretty_print_inner(db, mode, TyPrintOptions::default())
+    }
+
+    fn pretty_print_inner(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mode: TypePrintMode,
+        opts: TyPrintOptions<'db>,
+    ) -> String {
         match self.data(db) {
             TypeEvalData::Call {
                 callee,
                 generic_args,
                 args,
             } => {
-                let name = callee
-                    .name(db)
-                    .map_or_else(|| "<fn>".to_string(), |n| n.data(db).to_string());
-                let generics = if generic_args.is_empty() {
+                let (name, consumed) = callee.name(db).map_or_else(
+                    || ("<fn>".to_string(), 0),
+                    |n| callable_display_name(db, callee.scope(), n, generic_args, opts),
+                );
+                let visible_generics = &generic_args[consumed..];
+                let generics = if visible_generics.is_empty() {
                     String::new()
                 } else {
-                    let g = generic_args
+                    let g = visible_generics
                         .iter()
-                        .map(|ty| ty.pretty_print_with_mode(db, mode))
+                        .map(|ty| ty.pretty_print_inner(db, mode, opts))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("<{g}>")
@@ -1991,8 +2293,8 @@ impl<'db> TypeEvalId<'db> {
                 let arg_str = args
                     .iter()
                     .map(|arg| match arg {
-                        TypeEvalArg::Type(ty) => ty.pretty_print_with_mode(db, mode),
-                        TypeEvalArg::Const(c) => c.pretty_print_with_mode(db, mode),
+                        TypeEvalArg::Type(ty) => ty.pretty_print_inner(db, mode, opts),
+                        TypeEvalArg::Const(c) => c.pretty_print_with_mode_and_opts(db, mode, opts),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -2040,16 +2342,27 @@ pub struct ClosureTy<'db> {
 
 impl<'db> ClosureTy<'db> {
     pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
+        self.pretty_print_with_opts(db, TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        opts: TyPrintOptions<'db>,
+    ) -> String {
         let params = self
             .params(db)
             .iter()
             .map(|param| match param {
-                Shape::Access(BorrowKind::Ref, ty) => ty.pretty_print(db).to_string(),
-                _ => param.pretty_print_product(db),
+                Shape::Access(BorrowKind::Ref, ty) => ty.pretty_print_with_opts(db, opts),
+                _ => param.pretty_print_product_with_opts(db, opts),
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("|{params}| -> {}", self.ret_ty(db).pretty_print(db))
+        format!(
+            "|{params}| -> {}",
+            self.ret_ty(db).pretty_print_with_opts(db, opts)
+        )
     }
 }
 
@@ -3952,7 +4265,11 @@ impl<'db> TyBase<'db> {
         Self::Prim(PrimTy::Tuple(n))
     }
 
-    fn pretty_print(&self, db: &dyn HirAnalysisDb) -> String {
+    fn pretty_print_with_opts(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        opts: TyPrintOptions<'db>,
+    ) -> String {
         match self {
             Self::Prim(prim) => match prim {
                 PrimTy::Bool => "bool",
@@ -3984,22 +4301,25 @@ impl<'db> TyBase<'db> {
             }
             .to_string(),
 
-            Self::Adt(adt) => adt
-                .name(db)
-                .map_or_else(|| "<unknown>".to_string(), |i| i.data(db).to_string()),
+            Self::Adt(adt) => adt.name(db).map_or_else(
+                || "<unknown>".to_string(),
+                |name| item_display_name(db, adt.scope(db), name, opts),
+            ),
 
-            Self::Contract(contract) => contract
-                .name(db)
-                .to_opt()
-                .map_or_else(|| "<unknown>".to_string(), |i| i.data(db).to_string()),
+            Self::Contract(contract) => contract.name(db).to_opt().map_or_else(
+                || "<unknown>".to_string(),
+                |name| item_display_name(db, contract.scope(), name, opts),
+            ),
 
             Self::Func(func) => format!(
                 "fn {}",
-                func.name(db)
-                    .map_or_else(|| "<unknown>".to_string(), |n| n.data(db).to_string())
+                func.name(db).map_or_else(
+                    || "<unknown>".to_string(),
+                    |name| callable_display_name(db, func.scope(), name, &[], opts).0,
+                )
             ),
 
-            Self::Closure(closure) => closure.pretty_print(db),
+            Self::Closure(closure) => closure.pretty_print_with_opts(db, opts),
 
             Self::Shape(ShapeCon::Owned) => "own".to_string(),
             Self::Shape(ShapeCon::Access(BorrowKind::Ref)) => "ref".to_string(),
@@ -4009,7 +4329,14 @@ impl<'db> TyBase<'db> {
             Self::Shape(ShapeCon::Carrier) => "carrier".to_string(),
             Self::Shape(ShapeCon::Params(_)) => "()".to_string(),
 
-            Self::TraitFamily(family) => family.render(db, &family.display_name(db), &[]),
+            Self::TraitFamily(family) => {
+                let trait_ = family.trait_(db);
+                let name = trait_.name(db).to_opt().map_or_else(
+                    || family.display_name(db),
+                    |ident| item_display_name(db, trait_.scope(), ident, opts),
+                );
+                family.render(db, &name, &[])
+            }
             Self::TypeVal(kind_id) => {
                 let kind = kind_id.kind(db);
                 if *kind == Kind::Star {
@@ -4386,6 +4713,7 @@ fn pretty_print_ty_app<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     mode: TypePrintMode,
+    opts: TyPrintOptions<'db>,
 ) -> String {
     use PrimTy::*;
     use TyBase::*;
@@ -4398,42 +4726,47 @@ fn pretty_print_ty_app<'db>(
         TyData::TyBase(TraitFamily(family)) => {
             let filled: Vec<_> = args
                 .iter()
-                .map(|arg| arg.pretty_print_with_mode(db, mode).to_string())
+                .map(|arg| arg.pretty_print_inner(db, mode, opts))
                 .collect();
-            family.render(db, &family.display_name(db), &filled)
+            let trait_ = family.trait_(db);
+            let name = trait_.name(db).to_opt().map_or_else(
+                || family.display_name(db),
+                |ident| item_display_name(db, trait_.scope(), ident, opts),
+            );
+            family.render(db, &name, &filled)
         }
 
         TyData::TyBase(Prim(BorrowMut)) => {
             let Some(inner) = args.first() else {
                 return "mut <missing>".to_string();
             };
-            format!("mut {}", inner.pretty_print_with_mode(db, mode))
+            format!("mut {}", inner.pretty_print_inner(db, mode, opts))
         }
 
         TyData::TyBase(Prim(BorrowRef)) => {
             let Some(inner) = args.first() else {
                 return "ref <missing>".to_string();
             };
-            format!("ref {}", inner.pretty_print_with_mode(db, mode))
+            format!("ref {}", inner.pretty_print_inner(db, mode, opts))
         }
 
         TyData::TyBase(Prim(View)) => {
             let Some(inner) = args.first() else {
                 return "<missing>".to_string();
             };
-            inner.pretty_print_with_mode(db, mode)
+            inner.pretty_print_inner(db, mode, opts)
         }
 
         TyData::TyBase(Prim(Ptr(AddressSpace::Memory))) => {
             let Some(inner) = args.first() else {
                 return "*<missing>".to_string();
             };
-            format!("*{}", inner.pretty_print_with_mode(db, mode))
+            format!("*{}", inner.pretty_print_inner(db, mode, opts))
         }
 
         TyData::TyBase(Prim(Array)) => {
-            let elem_ty = args[0].pretty_print_with_mode(db, mode);
-            let len = args[1].pretty_print_with_mode(db, mode);
+            let elem_ty = args[0].pretty_print_inner(db, mode, opts);
+            let len = args[1].pretty_print_inner(db, mode, opts);
             format!("[{elem_ty}; {len}]")
         }
 
@@ -4446,7 +4779,7 @@ fn pretty_print_ty_app<'db>(
             format!(
                 "{} {}",
                 base.pretty_print(db),
-                inner.pretty_print_with_mode(db, mode)
+                inner.pretty_print_inner(db, mode, opts)
             )
         }
 
@@ -4454,14 +4787,14 @@ fn pretty_print_ty_app<'db>(
         TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) => {
             args.first().map_or_else(
                 || base.pretty_print(db).clone(),
-                |shape| shape.pretty_print_with_mode(db, mode).to_string(),
+                |shape| shape.pretty_print_inner(db, mode, opts),
             )
         }
 
         TyData::TyBase(TyBase::Shape(ShapeCon::Params(_))) => format!(
             "({})",
             args.iter()
-                .map(|arg| arg.pretty_print_with_mode(db, mode))
+                .map(|arg| arg.pretty_print_inner(db, mode, opts))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -4470,10 +4803,10 @@ fn pretty_print_ty_app<'db>(
             let mut args = args.iter();
             let mut s = ("(").to_string();
             if let Some(first) = args.next() {
-                s.push_str(&first.pretty_print_with_mode(db, mode));
+                s.push_str(&first.pretty_print_inner(db, mode, opts));
                 for arg in args {
                     s.push_str(", ");
-                    s.push_str(&arg.pretty_print_with_mode(db, mode));
+                    s.push_str(&arg.pretty_print_inner(db, mode, opts));
                 }
             }
             s.push(')');
@@ -4481,12 +4814,11 @@ fn pretty_print_ty_app<'db>(
         }
 
         _ => {
-            let mut s = (base.pretty_print(db)).to_string();
-
-            let args_to_print: Vec<TyId<'db>> = match base.data(db) {
+            let (mut s, args_to_print) = match base.data(db) {
                 TyData::TyBase(Func(func_def)) => {
                     let params = func_def.params(db);
-                    args.iter()
+                    let visible: Vec<TyId<'db>> = args
+                        .iter()
                         .copied()
                         .enumerate()
                         .filter_map(|(idx, arg)| {
@@ -4498,18 +4830,23 @@ fn pretty_print_ty_app<'db>(
                             });
                             (!is_hidden).then_some(arg)
                         })
-                        .collect()
+                        .collect();
+                    let (name, consumed) = func_def.name(db).map_or_else(
+                        || ("<unknown>".to_string(), 0),
+                        |n| callable_display_name(db, func_def.scope(), n, &visible, opts),
+                    );
+                    (format!("fn {name}"), visible[consumed..].to_vec())
                 }
-                _ => args.clone(),
+                _ => (base.pretty_print_inner(db, mode, opts), args.clone()),
             };
 
             let mut args_iter = args_to_print.iter();
             if let Some(first) = args_iter.next() {
                 s.push('<');
-                s.push_str(&first.pretty_print_with_mode(db, mode));
+                s.push_str(&first.pretty_print_inner(db, mode, opts));
                 for arg in args_iter {
                     s.push_str(", ");
-                    s.push_str(&arg.pretty_print_with_mode(db, mode));
+                    s.push_str(&arg.pretty_print_inner(db, mode, opts));
                 }
                 s.push('>');
             }

@@ -1494,15 +1494,16 @@ impl<'db> TyCheckEnv<'db> {
     /// Where a call checked now is: see `CallSite`.
     pub(super) fn call_site(&self) -> CallSite<'db> {
         CallSite {
+            scope: self.scope(),
             frames: self.effect_env.with_frames(),
             closure: self.closure_stack.last().map(|active| active.def),
         }
     }
 
     /// Resolves what follows at `site`, a deferred call's, until
-    /// `leave_call_site`: under its `with` blocks, in its closure's body. A
-    /// closure already checked gives its finished environment, whose row is
-    /// fixed.
+    /// `leave_call_site`: under its lexical scope, its `with` blocks, and in
+    /// its closure's body. A closure already checked gives its finished
+    /// environment, whose row is fixed.
     pub(super) fn enter_call_site(&mut self, site: &CallSite<'db>) {
         debug_assert!(
             site.closure.is_some() || self.closure_stack.is_empty(),
@@ -1521,11 +1522,14 @@ impl<'db> TyCheckEnv<'db> {
             let enclosing = std::mem::replace(&mut self.effect_env, env);
             self.late_closure = Some((def, enclosing));
         }
+        self.var_env
+            .push(BlockEnv::new(site.scope, self.var_env.len(), false));
         self.effect_env.reopen_with_frames(site.frames.clone());
     }
 
     pub(super) fn leave_call_site(&mut self) {
         self.effect_env.close_with_frames();
+        self.var_env.pop().unwrap();
         if let Some((def, enclosing)) = self.late_closure.take() {
             let env = std::mem::replace(&mut self.effect_env, enclosing);
             self.closure_envs.insert(def.expr, env);
@@ -3025,10 +3029,11 @@ pub(super) enum PendingEffectsTarget {
 }
 
 /// Where a call is checked, for one resolved later to take its effects
-/// there: the frames of the `with` blocks it is under, and the closure whose
-/// body it is in.
+/// there: its lexical scope, the frames of the `with` blocks it is under,
+/// and the closure whose body it is in.
 #[derive(Debug, Clone)]
 pub(super) struct CallSite<'db> {
+    scope: ScopeId<'db>,
     frames: Vec<keyed_effect_env::EffectFrame<'db>>,
     pub closure: Option<ClosureDef<'db>>,
 }

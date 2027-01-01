@@ -32,9 +32,17 @@ pub struct SemConstId<'db> {
 
 impl<'db> SemConstId<'db> {
     pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
+        self.pretty_print_with_opts(db, crate::analysis::ty::ty_def::TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        opts: crate::analysis::ty::ty_def::TyPrintOptions<'db>,
+    ) -> String {
         match self.value(db) {
             SemConstValue::Unit => "()".to_string(),
-            SemConstValue::Type(ty) => ty.represented.pretty_print(db).to_string(),
+            SemConstValue::Type(ty) => ty.represented.pretty_print_with_opts(db, opts),
             SemConstValue::Scalar { value, .. } => match value {
                 SemConstScalar::Bool(value) => value.to_string(),
                 SemConstScalar::Int { value } => value.to_string(),
@@ -46,11 +54,15 @@ impl<'db> SemConstId<'db> {
                     format!("0x{hex}")
                 }
             },
-            SemConstValue::Description(term) => term.pretty_print_concrete(db),
+            SemConstValue::Description(term) => term.pretty_print_with_mode_and_opts(
+                db,
+                crate::analysis::ty::const_ty::TypePrintMode::Concrete,
+                opts,
+            ),
             SemConstValue::Tuple { elems, .. } => {
                 let elems = elems
                     .iter()
-                    .map(|elem| elem.pretty_print(db))
+                    .map(|elem| elem.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>();
                 if elems.len() == 1 {
                     format!("({},)", elems[0])
@@ -61,15 +73,15 @@ impl<'db> SemConstId<'db> {
             SemConstValue::Struct { ty, fields } => {
                 let fields = fields
                     .iter()
-                    .map(|field| field.pretty_print(db))
+                    .map(|field| field.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("{}({fields})", ty.pretty_print(db))
+                format!("{}({fields})", ty.pretty_print_with_opts(db, opts))
             }
             SemConstValue::Array { elems, .. } => {
                 let elems = elems
                     .iter()
-                    .map(|elem| elem.pretty_print(db))
+                    .map(|elem| elem.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("[{elems}]")
@@ -86,16 +98,19 @@ impl<'db> SemConstId<'db> {
                     .map_or_else(|| "<unknown>".to_string(), |name| name.data(db).to_string());
                 let fields = fields
                     .iter()
-                    .map(|field| field.pretty_print(db))
+                    .map(|field| field.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let ty_str = ty.pretty_print_with_opts(db, opts);
                 if fields.is_empty() {
-                    format!("{}::{variant_name}", ty.pretty_print(db))
+                    format!("{ty_str}::{variant_name}")
                 } else {
-                    format!("{}::{variant_name}({fields})", ty.pretty_print(db))
+                    format!("{ty_str}::{variant_name}({fields})")
                 }
             }
-            SemConstValue::Meta { ty, .. } => format!("<meta:{}>", ty.pretty_print(db)),
+            SemConstValue::Meta { ty, .. } => {
+                format!("<meta:{}>", ty.pretty_print_with_opts(db, opts))
+            }
         }
     }
 }

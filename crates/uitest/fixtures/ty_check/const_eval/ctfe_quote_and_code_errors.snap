@@ -1,6 +1,5 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_quote_and_code_errors.fe
 ---
@@ -252,7 +251,7 @@ error[8-0036]: missing effect `Reflect` required by `field_count`
    │                           ^^^^^^^^^^^^^^^^^^ `field_count` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = request it on this constant with `uses (Reflect)` before `=`
+   = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `construct`
    ┌─ ctfe_quote_and_code_errors.fe:94:13
@@ -261,7 +260,7 @@ error[8-0036]: missing effect `Reflect` required by `construct`
    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `construct` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = request it on this constant with `uses (Reflect)` before `=`
+   = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `with_type_pat`
     ┌─ ctfe_quote_and_code_errors.fe:99:13
@@ -273,7 +272,7 @@ error[8-0036]: missing effect `Reflect` required by `with_type_pat`
     │ ╰──────^ `with_type_pat` requires effect `Reflect` to be in scope
     │
     = only the compile-time root can provide `Reflect`
-    = request it on this constant with `uses (Reflect)` before `=`
+    = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `construct_variant`
     ┌─ ctfe_quote_and_code_errors.fe:202:13
@@ -282,7 +281,7 @@ error[8-0036]: missing effect `Reflect` required by `construct_variant`
     │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `construct_variant` requires effect `Reflect` to be in scope
     │
     = only the compile-time root can provide `Reflect`
-    = require it in this function's signature with `uses (Reflect)`
+    = require `Reflect` in the enclosing `uses` clause
 
 error[8-0036]: missing effect `Reflect` required by `with_variant_pat`
     ┌─ ctfe_quote_and_code_errors.fe:203:5
@@ -293,4 +292,4 @@ error[8-0036]: missing effect `Reflect` required by `with_variant_pat`
     │ ╰──────^ `with_variant_pat` requires effect `Reflect` to be in scope
     │
     = only the compile-time root can provide `Reflect`
-    = require it in this function's signature with `uses (Reflect)`
+    = require `Reflect` in the enclosing `uses` clause

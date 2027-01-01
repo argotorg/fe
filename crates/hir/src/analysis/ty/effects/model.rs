@@ -225,6 +225,17 @@ impl<'db> TraitKeySchema<'db> {
     }
 }
 
+impl<'db> TraitPatternKey<'db> {
+    pub fn to_trait_inst(&self, db: &'db dyn HirAnalysisDb) -> TraitInstId<'db> {
+        TraitKeySchema {
+            def: self.def,
+            args_no_self: self.args_no_self.clone(),
+            assoc_bindings: self.assoc_bindings.clone(),
+        }
+        .into_trait_inst(db)
+    }
+}
+
 impl<'db> PatternSlots<'db> {
     pub fn empty() -> Self {
         Self {

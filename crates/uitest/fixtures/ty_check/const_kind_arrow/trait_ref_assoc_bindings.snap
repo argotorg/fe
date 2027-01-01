@@ -105,8 +105,8 @@ error[8-0036]: missing effect `Fft<Out = Opt>` required by `use_fft_opt`
 25 │         use_fft_opt()
    │         ^^^^^^^^^^^^^ `use_fft_opt` requires effect `Fft<Out = Opt>` to be in scope
    │
-   = require it in this function's signature with `uses (e: Fft<Out = Opt>)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Fft<Out = Opt> = value) { .. }`
+   = require `Fft<Out = Opt>` in the enclosing `uses` clause
+   = or provide `Fft<Out = Opt>` locally in a `with` block
 
 error[8-0036]: missing effect `Fft<Out = Opt>` required by `use_fft_opt`
    ┌─ trait_ref_assoc_bindings.fe:31:9
@@ -114,8 +114,8 @@ error[8-0036]: missing effect `Fft<Out = Opt>` required by `use_fft_opt`
 31 │         use_fft_opt()
    │         ^^^^^^^^^^^^^ `use_fft_opt` requires effect `Fft<Out = Opt>` to be in scope
    │
-   = require it in this function's signature with `uses (e: Fft<Out = Opt>)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Fft<Out = Opt> = value) { .. }`
+   = require `Fft<Out = Opt>` in the enclosing `uses` clause
+   = or provide `Fft<Out = Opt>` locally in a `with` block
 
 error[8-0075]: keyed effect binding `Fft<Out = String>` requires `S` to implement `Fft`
    ┌─ trait_ref_assoc_bindings.fe:24:31

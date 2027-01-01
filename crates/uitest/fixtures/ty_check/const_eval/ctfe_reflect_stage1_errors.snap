@@ -1,6 +1,5 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage1_errors.fe
 ---
@@ -40,7 +39,7 @@ error[8-0036]: missing effect `Reflect` required by `type_eq`
   │                      ^^^^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
   │
   = only the compile-time root can provide `Reflect`
-  = request it on this constant with `uses (Reflect)` before `=`
+  = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `size_of`
   ┌─ ctfe_reflect_stage1_errors.fe:9:25
@@ -49,7 +48,7 @@ error[8-0036]: missing effect `Reflect` required by `size_of`
   │                         ^^^^^^^^^^^^^ `size_of` requires effect `Reflect` to be in scope
   │
   = only the compile-time root can provide `Reflect`
-  = request it on this constant with `uses (Reflect)` before `=`
+  = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `kind_of`
    ┌─ ctfe_reflect_stage1_errors.fe:10:28
@@ -58,7 +57,7 @@ error[8-0036]: missing effect `Reflect` required by `kind_of`
    │                            ^^^^^^^^^^^^^ `kind_of` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = request it on this constant with `uses (Reflect)` before `=`
+   = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `reflect_helper`
    ┌─ ctfe_reflect_stage1_errors.fe:13:27
@@ -67,7 +66,7 @@ error[8-0036]: missing effect `Reflect` required by `reflect_helper`
    │                           ^^^^^^^^^^^^^^^^^^^^ `reflect_helper` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = request it on this constant with `uses (Reflect)` before `=`
+   = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `type_eq`
    ┌─ ctfe_reflect_stage1_errors.fe:17:5
@@ -76,7 +75,7 @@ error[8-0036]: missing effect `Reflect` required by `type_eq`
    │     ^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = require it in this function's signature with `uses (r: Reflect)`
+   = require `Reflect` in the enclosing `uses` clause
 
 error[8-0036]: missing effect `Reflect` required by `size_of`
    ┌─ ctfe_reflect_stage1_errors.fe:21:28
@@ -85,7 +84,7 @@ error[8-0036]: missing effect `Reflect` required by `size_of`
    │                            ^^^^^^^^^^^ `size_of` requires effect `Reflect` to be in scope
    │
    = type-level constant expressions cannot inherit effects from the enclosing item
-   = compute the value in a named constant with `const NAME: ... uses (Reflect) = ...` and use `NAME` here
+   = compute the value in a named constant requesting `Reflect` in `uses` and use that constant here
 
 error[8-0153]: unsupported entry effect
    ┌─ ctfe_reflect_stage1_errors.fe:45:31

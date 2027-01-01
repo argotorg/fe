@@ -36,8 +36,8 @@ error[8-0036]: missing effect `Send<Blur>` required by `client`
 199 │     client()
     │     ^^^^^^^^ `client` requires effect `Send<Blur>` to be in scope
     │
-    = require it in this function's signature with `uses (stage: mut Send<Blur>)`, so that its callers provide it
-    = or provide it to a block of this function with `with (Send<Blur> = value) { .. }`
+    = require `mut Send<Blur>` in the enclosing `uses` clause
+    = or provide `mut Send<Blur>` locally in a `with` block
 
 error[8-0040]: multiple effect candidates found
     ┌─ effect_row_composition.fe:205:5
@@ -45,7 +45,7 @@ error[8-0040]: multiple effect candidates found
 205 │     stage.handle(Blur { radius: 1 })
     │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ effect `Frame` is ambiguous when calling `handle`
     │
-    = choose its provider with `with (Frame = value) { .. }`
+    = choose a single provider for `Frame`
 
 error[8-0106]: missing effect row `stage::E` required by `send`
     ┌─ effect_row_composition.fe:177:5
@@ -53,7 +53,7 @@ error[8-0106]: missing effect row `stage::E` required by `send`
 177 │     stage.send(Blur { radius: 4 })
     │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `send` requires the row `stage::E`
     │
-    = a row whose implementation is not known here is forwarded: require it via `uses stage::E`
+    = a row whose implementation is not known here is forwarded: require `stage::E` in the enclosing `uses` clause
 
 error[8-0165]: ambiguous effect row
     ┌─ effect_row_composition.fe:109:51

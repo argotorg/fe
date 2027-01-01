@@ -279,7 +279,7 @@ fn effect_blanket_provider() {
     assert_eq!(
         errors,
         [
-            "error[8-0036]: missing effect `Access<H>` required by `read`",
+            "error[8-0036]: missing effect `Access<u32>` required by `read`",
             "error[8-0075]: keyed effect binding `Access<u32>` requires `bool` to implement `Access<u32>`",
         ]
     );

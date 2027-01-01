@@ -16,6 +16,6 @@ error[8-0040]: multiple effect candidates found
    ┌─ effect_ambiguous_generic.fe:14:9
    │
 14 │         needs_storage()
-   │         ^^^^^^^^^^^^^^^ effect `Storage<T>` is ambiguous when calling `needs_storage`
+   │         ^^^^^^^^^^^^^^^ effect `Storage<_>` is ambiguous when calling `needs_storage`
    │
-   = choose its provider with `with (Storage<T> = value) { .. }`
+   = choose a single provider for `Storage<_>`

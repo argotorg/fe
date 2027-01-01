@@ -389,12 +389,13 @@ impl<'db> TyChecker<'db> {
                     && mut_at_mut(binding_idx)
                 {
                     arg.required_mut = true;
-                    raised.push((binding_idx, arg.key));
+                    raised.push(binding_idx);
                 }
             }
         }
-        for (binding_idx, key) in raised {
-            if let Some(&provider) = self.effect_providers.get(&(expr, binding_idx)) {
+        for binding_idx in raised {
+            if let Some((provider, key)) = self.effect_providers.get(&(expr, binding_idx)).cloned()
+            {
                 self.require_mut_provider(span.clone(), func, key, provider);
             }
         }

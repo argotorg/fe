@@ -541,7 +541,10 @@ pub(crate) enum AssocItemPathRes<'db> {
     NotFound,
 }
 
-fn canonical_row_inst<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> TraitInstId<'db> {
+pub(crate) fn canonical_row_inst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+) -> TraitInstId<'db> {
     TraitInstId::new(
         db,
         inst.def(db),
@@ -692,7 +695,34 @@ pub(crate) fn resolve_assoc_item_path<'db>(
             }
         }
     };
-    if path.parent(db).is_none_or(|parent| parent.is_self_ty(db))
+    resolve_unqualified_assoc_item(
+        db,
+        self_ty,
+        name,
+        scope,
+        assumptions,
+        extra_bounds,
+        path.parent(db).is_none_or(|parent| parent.is_self_ty(db)),
+        item,
+    )
+}
+
+/// Resolve an unqualified associated item `name` on `self_ty` from the
+/// enclosing trait/impl, `extra_bounds`, `assumptions`, and implied associated
+/// type supertrait bounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_unqualified_assoc_item<'db>(
+    db: &'db dyn HirAnalysisDb,
+    self_ty: TyId<'db>,
+    name: IdentId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    extra_bounds: Option<PredicateListId<'db>>,
+    is_self_path: bool,
+    item: impl Fn(Trait<'db>, IdentId<'db>) -> Option<usize>,
+) -> AssocItemPathRes<'db> {
+    let own = enclosing_trait_inst(db, scope);
+    if is_self_path
         && let Some(own_inst) = own
         && own_inst.self_ty(db) == self_ty
         && let Some(idx) = item(own_inst.def(db), name)
@@ -702,7 +732,7 @@ pub(crate) fn resolve_assoc_item_path<'db>(
     let own_inst = own;
     let own = own.map(|inst| PredicateListId::new(db, vec![inst]).extend_all_bounds(db));
     let bounds = assumptions.extend_all_bounds(db);
-    let lists = if path.parent(db).is_none_or(|parent| parent.is_self_ty(db)) {
+    let lists = if is_self_path {
         [own, Some(bounds), None]
     } else {
         [extra_bounds, Some(bounds), own]

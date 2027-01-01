@@ -61,7 +61,7 @@ error[8-0036]: missing effect `Reflect` required by `field_count`
    │                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `field_count` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = request it on this constant with `uses (Reflect)` before `=`
+   = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `type_eq`
    ┌─ ctfe_reflect_stage2_errors.fe:25:22
@@ -70,7 +70,7 @@ error[8-0036]: missing effect `Reflect` required by `type_eq`
    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = request it on this constant with `uses (Reflect)` before `=`
+   = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0036]: missing effect `Reflect` required by `field_type`
    ┌─ ctfe_reflect_stage2_errors.fe:25:30
@@ -79,7 +79,7 @@ error[8-0036]: missing effect `Reflect` required by `field_type`
    │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `field_type` requires effect `Reflect` to be in scope
    │
    = only the compile-time root can provide `Reflect`
-   = request it on this constant with `uses (Reflect)` before `=`
+   = request `Reflect` in this constant's `uses` clause before `=`
 
 error[8-0166]: mutable effect in a `const` item
    ┌─ ctfe_reflect_stage2_errors.fe:18:35
