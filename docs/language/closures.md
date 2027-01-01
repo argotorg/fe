@@ -31,12 +31,13 @@ fn fold<A, F: FnMut(own A, Self::Item) -> A>(self, _ init: own A, _ f: mut F) ->
 ```
 
 `Fn(own A, B) -> R` is the core trait `Fn<(own A, B), Out = R>`, whose
-`call(self, ..A)` views the callable; `FnMut(..)` is `FnMut<(..)>`, whose
-`call_mut(mut self, ..A)` mutates it. The trait's argument is the shape of
+`call(self, ..A)` views the callable. `FnMut` uses `call_mut(mut self, ..A)`
+to borrow it mutably. `FnOnce` uses `call_once(own self, ..A)` to take it by
+value. The trait's argument is the shape of
 the parameter list, of kind `shape`, and `..A` spreads it into the method's
-parameters. `-> _` leaves `Out` open, as `Fn(A, B) -> _`. A closure
-implements `Fn` and `FnMut` at the shape of its own parameters, with `Out`
-its result.
+parameters. `-> _` leaves `Out` open, as `Fn(A, B) -> _`. Every closure
+implements `FnOnce` at the shape of its own parameters. Its result is
+`Out`. A reusable closure also implements `Fn` and `FnMut`.
 
 A trait of your own can take a parameter list the same way:
 
@@ -70,13 +71,11 @@ may be passed to a `mut` parameter directly.
 
 ## Calls
 
-A callable value is called like a function, `f(x)`. The call runs the
-value's `Fn` `call`, or `call_mut` when only an `FnMut` bound is
-known, which takes `f` as `mut`. This calls a closure, a parameter bound by
-`Fn` or `FnMut`, and a value of any type that implements one; another method
-named `call` does not make a type callable. `f.call(x)` and `f.call_mut(x)`
-name the methods explicitly. A field holding a
-callable is called as `(h.f)(x)`, since `h.f(x)` calls a method `f`.
+A call such as `f(x)` tries `Fn::call`, then `FnMut::call_mut`, then
+`FnOnce::call_once`. The last choice takes ownership of `f`. You can also
+name the method explicitly, as in `f.call_once(x)`. A method named
+`call` alone does not make a type callable. To call a field, use
+`(h.f)(x)`. Writing `h.f(x)` calls a method named `f`.
 
 ```fe
 let add = |a: u256, b: u256| a + b
@@ -89,27 +88,55 @@ fn apply<F: Fn(u256) -> u256>(_ f: F, _ x: u256) -> u256 uses F::E {
 
 ## Functions as callable values
 
-A function item implements `Fn` and `FnMut` at the shape of its parameters
-too, so a
-named function, associated function or trait method can be passed where a
-closure can: `xs.fold(0, add)` with `fn add(_ acc: own u256, _ x: u256) ->
-u256`. Its row is the function's own effects. A generic function's arguments
+A function item implements all three traits. A named function, associated
+function or trait method can be passed where a closure can. For example,
+`xs.fold(0, add)` accepts `fn add(_ acc: own u256, _ x: u256) -> u256`. Its row is the function's own effects. A generic function's arguments
 are inferred from the bound, as in `apply(identity, 9)`. An `unsafe fn`, a
 projection (every `mut?` function is one), a function with a spread, and a
 variant constructor are not callable values.
 
 ## Captures
 
-A closure captures what its body uses from the enclosing body by copy, for
-`Copy` values, or by move. The captures are the closure's own, and read-only:
-writing to one, taking `mut` access to it, or moving a non-`Copy` capture out
-of the body is an error. A closure cannot capture an access (a view
-parameter, a `ref` or `mut` binding) of a non-`Copy` value; pass the value as
-a parameter instead. A named parameter of a known product shape is captured
-the same way, as a tuple of its parts' values. A closure implements `Copy`
-when every value it captures implements `Copy`, and a function item always
-implements `Copy`. Thread state through parameters and results:
-`fold(init, |acc, x| acc + x)`.
+Creating a closure copies each captured `Copy` value and moves each other
+value into the closure. What the body does with those values determines
+how the closure can be called.
+
+```fe
+struct Parcel { id: u256 }
+
+fn inspect(_ parcel: own Parcel) -> u256 {
+    let read = || parcel.id
+    read() + read()
+}
+
+fn deliver(_ parcel: own Parcel) -> Parcel {
+    let take = || parcel
+    take()
+}
+```
+
+Both closures own a parcel. Reading its number copies a `u256`, so
+`read` can run twice. Returning the parcel moves it out of `take`.
+A second call would use a moved value. Moving a field that cannot be
+copied has the same effect.
+
+The expression `({ parcel }).id` first moves the parcel into a temporary,
+so a closure that evaluates it can run only once. An operator that views
+both operands, such as `==` for a parcel implementing `Eq`, can compare
+the captured parcel repeatedly.
+
+Whether a callback may be skipped depends on whether its environment
+can be discarded. A closure holding a carried ticket needs an owned call
+or a transfer on each normal exit. Its body must account for the ticket.
+A closure holding just an ordinary parcel may be discarded, even when it
+can only be called once.
+
+Captures are immutable. A closure can capture a view parameter or a
+`ref` or `mut` binding only by copying its value. A parameter of known
+product shape contributes its parts as a tuple. A reusable closure
+implements `Copy` when all its captures do. A function item always
+implements `Copy`. Pass changing state as an argument and return the new
+state, as in `fold(init, |acc, x| acc + x)`.
 
 ## Effects
 

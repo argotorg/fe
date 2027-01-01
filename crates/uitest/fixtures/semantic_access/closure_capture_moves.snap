@@ -1,23 +1,57 @@
 ---
 source: crates/uitest/tests/semantic_access.rs
-assertion_line: 25
-expression: diags
+assertion_line: 19
+expression: "diagnostics(db, fixture.path(), fixture.content())"
 input_file: fixtures/semantic_access/closure_capture_moves.fe
 ---
-error[16-0002]: move conflict in `fn <closure>`
-   ┌─ closure_capture_moves.fe:17:25
+error[6-0003]: trait bound is not satisfied
+   ┌─ closure_capture_moves.fe:17:8
    │
 17 │     xs.any(|_x| consume(a) == 1)
-   │                         ^ cannot move out of a closure's captures, which each call of the closure only views
+   │        ^^^              - moving a captured value here makes this closure callable only once
+   │        │
+   │        `|u256| -> bool` doesn't implement `Fn(u256) -> bool`
+   │
+   ┌─ src/iter.fe:87:15
+   │
+87 │     fn any<P: Fn(Self::Item) -> bool>(self, _ p: P) -> bool uses (E, P::E) {
+   │               ---------------------- required by this bound on `any`
 
-error[16-0002]: move conflict in `fn <closure>`
-   ┌─ closure_capture_moves.fe:23:27
+error[6-0003]: trait bound is not satisfied
+   ┌─ closure_capture_moves.fe:23:8
    │
 23 │     xs.any(|_x| consume({ a }) == 1)
-   │                           ^ cannot move out of a closure's captures, which each call of the closure only views
+   │        ^^^                - moving a captured value here makes this closure callable only once
+   │        │
+   │        `|u256| -> bool` doesn't implement `Fn(u256) -> bool`
+   │
+   ┌─ src/iter.fe:87:15
+   │
+87 │     fn any<P: Fn(Self::Item) -> bool>(self, _ p: P) -> bool uses (E, P::E) {
+   │               ---------------------- required by this bound on `any`
 
-error[16-0002]: move conflict in `fn <closure>`
-   ┌─ closure_capture_moves.fe:29:24
+error[6-0003]: trait bound is not satisfied
+   ┌─ closure_capture_moves.fe:29:8
    │
 29 │     xs.any(|_x| xs.any(|_y| consume(a) == 1))
-   │                        ^^^^^^^^^^^^^^^^^^^^ cannot move out of a closure's captures, which each call of the closure only views
+   │        ^^^             -------------------- moving a captured value here makes this closure callable only once
+   │        │
+   │        `|u256| -> bool` doesn't implement `Fn(u256) -> bool`
+   │
+   ┌─ src/iter.fe:87:15
+   │
+87 │     fn any<P: Fn(Self::Item) -> bool>(self, _ p: P) -> bool uses (E, P::E) {
+   │               ---------------------- required by this bound on `any`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ closure_capture_moves.fe:29:20
+   │
+29 │     xs.any(|_x| xs.any(|_y| consume(a) == 1))
+   │                    ^^^              - moving a captured value here makes this closure callable only once
+   │                    │
+   │                    `|u256| -> bool` doesn't implement `Fn(u256) -> bool`
+   │
+   ┌─ src/iter.fe:87:15
+   │
+87 │     fn any<P: Fn(Self::Item) -> bool>(self, _ p: P) -> bool uses (E, P::E) {
+   │               ---------------------- required by this bound on `any`

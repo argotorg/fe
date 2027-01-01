@@ -1,9 +1,12 @@
 // Closures are values of their captures, copied or moved in, and implement
 // the callable shape of their parameter modes; unannotated parameters take
 // their modes and types from the shape the callee expects.
+use core::abi::DynString
+use core::functional::{Fn, FnMut}
 use core::iter::{Collection, FromProducer}
+use core::ops::{Add, Drop, Eq, Index}
 use core::option::Option
-use core::ptr::MemArray
+use core::ptr::{self, MemArray}
 
 struct Account { balance: u256 }
 
@@ -23,17 +26,21 @@ fn folds_and_predicates() {
     assert!(!xs.any(|x| x == offset))
     assert!(xs.count(|x| x % 2 == 0) == 2)
     match xs.find(|x| x > 2) {
-        Option::Some(i) => assert!(i == 2)
-        Option::None => assert!(false)
+        Option::Some(i) => assert!(i == 2),
+        Option::None => assert!(false),
     }
 }
 
 #[test]
 fn non_copy_accumulator_and_items() {
     let accounts = [Account { balance: 5 }, Account { balance: 7 }]
-    let totals = accounts.fold(Totals { sum: 0, count: 0 }, |acc, account| {
-        Totals { sum: acc.sum + account.balance, count: acc.count + 1 }
-    })
+    let totals = accounts
+        .fold(
+            Totals { sum: 0, count: 0 },
+            |acc, account| {
+                Totals { sum: acc.sum + account.balance, count: acc.count + 1 }
+            },
+        )
     assert!(totals.sum == 12 && totals.count == 2)
 }
 
@@ -65,19 +72,19 @@ fn direct_generic_and_nested_calls() {
 #[test]
 fn control_flow_in_bodies() {
     let xs: [u256; 4] = [1, 2, 3, 4]
-    let r = xs.fold(0, |acc, x| {
-        if x == 3 {
-            return acc
-        }
-        var i = 0
-        while true {
-            i += 1
-            if i == x {
-                break
-            }
-        }
-        acc + i
-    })
+    let r = xs
+        .fold(
+            0,
+            |acc, x| {
+                if x == 3 { return acc }
+                var i = 0
+                while true {
+                    i += 1
+                    if i == x { break }
+                }
+                acc + i
+            },
+        )
     assert!(r == 7)
 }
 
@@ -105,7 +112,7 @@ fn collect_and_chains() {
 }
 
 fn copy_call_twice<F: Copy + Fn(u256) -> u256>(_ f: own F, _ a: u256, _ b: u256) -> u256
-    uses F::E
+uses F::E
 {
     let f1 = f
     let f2 = f
@@ -116,7 +123,9 @@ fn add_offset(_ x: u256) -> u256 {
     x + 10
 }
 
-fn through_copy<F: Copy + Fn(u256) -> u256>(_ rest: F) -> u256 uses F::E {
+fn through_copy<F: Copy + Fn(u256) -> u256>(_ rest: F) -> u256
+uses F::E
+{
     apply(|x: u256| rest(x), 41)
 }
 
@@ -127,4 +136,334 @@ fn callable_copy_runtime() {
     assert!(copy_call_twice(f, 1, 2) == 9)
     assert!(copy_call_twice(add_offset, 1, 2) == 23)
     assert!(through_copy(|n: u256| n + 1) == 42)
+}
+
+// A disposal bound on T does not imply that each call can copy it.
+fn return_once<T: Droppable>(_ item: own T) -> T {
+    let take = || item
+    take()
+}
+
+fn call_once<T: ?Droppable, F: ?Droppable + FnOnce() -> T>(_ f: own F) -> T
+uses F::E
+{
+    f()
+}
+
+#[test]
+fn captured_values_move_once_and_borrow_repeatedly() {
+    let account = return_once(Account { balance: 41 })
+    let read = || account.balance
+    assert!(read() + read() == 82)
+
+    let pair = (Account { balance: 7 }, Account { balance: 13 })
+    let selected = call_once(|| pair.1)
+    assert!(selected.balance == 13)
+}
+
+impl Eq for Account {
+    fn eq(self, _ other: Account) -> bool { self.balance == other.balance }
+}
+
+impl Add for Account {
+    type Output = u256
+
+    fn add(own self, _ other: own Account) -> u256 { self.balance + other.balance }
+}
+
+struct AccountBalances { balance: u256 }
+impl Copy for AccountBalances {}
+
+impl Index<Account> for AccountBalances {
+    type Output = u256
+
+    fn index(self, _ key: Account) -> ref u256 {
+        assert(key.balance == 4)
+        ref self.balance
+    }
+}
+
+#[test]
+fn comparison_borrows_both_operands_on_repeated_calls() {
+    let account = Account { balance: 4 }
+    let equal = || account == account
+    assert(equal() && equal())
+}
+
+#[test]
+fn indexing_borrows_its_key_on_repeated_calls() {
+    let key = Account { balance: 4 }
+    let balances = AccountBalances { balance: 7 }
+    let lookup = || {
+        let balance: u256 = balances[key]
+        balance
+    }
+    assert(lookup() + lookup() == 14)
+}
+
+#[test]
+fn owned_operands_and_block_temporaries_allow_one_call() {
+    let left = Account { balance: 4 }
+    let right = Account { balance: 7 }
+    let add = || left + right
+    assert(add() == 11)
+
+    let account = Account { balance: 7 }
+    let field = || ({ account }).balance
+    assert(field() == 7)
+
+    let accounts = [Account { balance: 13 }]
+    let index = || ({ accounts })[0]
+    let selected = index()
+    assert(selected.balance == 13)
+}
+
+fn inferred_short_string() -> DynString {
+    let text = "hi"
+    let take = || text
+    take()
+}
+
+fn inferred_long_string() -> DynString {
+    let text = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let take = || text
+    take()
+}
+
+fn repeated_inline_string() -> (String<2>, String<2>) {
+    let text = "hi"
+    let read = || text
+    (read(), read())
+}
+
+fn repeated_inline_string_call() -> (String<2>, String<2>) {
+    let text = "hi"
+    let read = || text
+    (read.call(), read.call())
+}
+
+fn repeated_inline_string_call_mut() -> (String<2>, String<2>) {
+    let text = "hi"
+    var read = || text
+    (read.call_mut(), read.call_mut())
+}
+
+#[test]
+fn inferred_literal_capture_follows_the_result_type() {
+    let short = inferred_short_string()
+    assert(short.span().len() == 2)
+    let long = inferred_long_string()
+    assert(long.span().len() == 36)
+
+    let pairs = [
+        repeated_inline_string(),
+        repeated_inline_string_call(),
+        repeated_inline_string_call_mut(),
+    ]
+    for pair in pairs {
+        assert(pair.0.len() == 2)
+        assert(pair.1.len() == 2)
+    }
+}
+
+trait Measure<T> {
+    fn measure(self, _ text: T) -> u256
+}
+
+impl<const N: usize> Measure<String<N>> for Account {
+    fn measure(self, _ text: String<N>) -> u256 { self.balance + N as u256 }
+}
+
+impl Measure<DynString> for Account {
+    fn measure(self, _ text: DynString) -> u256 { self.balance }
+}
+
+#[test]
+fn deferred_method_borrows_its_receiver() {
+    let account = Account { balance: 7 }
+    let measure = || account.measure("ab")
+    assert(measure() + measure() == 18)
+
+    let account = Account { balance: 10 }
+    let measure = || account.measure("ab")
+    assert(measure.call() == 12)
+    assert(measure.call() == 12)
+
+    let account = Account { balance: 12 }
+    var measure = || account.measure("ab")
+    assert(measure.call_mut() == 14)
+    assert(measure.call_mut() == 14)
+}
+
+struct MeasurementLog { count: u256 }
+
+fn record_measurement() uses (log: mut MeasurementLog) {
+    log.count += 1
+}
+
+#[test]
+fn deferred_closure_calls_use_the_local_provider() {
+    let account = Account { balance: 7 }
+    var measure = || {
+        record_measurement()
+        account.measure("ab")
+    }
+    var log = MeasurementLog { count: 0 }
+    with (MeasurementLog = mut log) {
+        assert(measure.call_mut() == 9)
+        assert(measure.call_mut() == 9)
+    }
+    assert(log.count == 2)
+}
+
+mod delayed_callback {
+    use core::abi::DynString
+    use core::functional::{Fn, FnOnce}
+
+    struct Item { id: u256 }
+
+    trait Inspect {
+        fn call<F: Fn(Item) -> u256>(self, _ callback: F) -> u256 uses F::E
+    }
+
+    impl<T> Inspect for T {
+        fn call<F: Fn(Item) -> u256>(self, _ callback: F) -> u256 uses F::E {
+            callback(Item { id: 7 })
+        }
+    }
+
+    pub fn exercise(_ offset: u256) -> DynString {
+        let outer = || {
+            let text = "hi"
+            let read = || text
+            let result: u256 = read.call(|item| item.id + offset)
+            assert(result == 12)
+            read.call_once()
+        }
+        outer()
+    }
+}
+
+#[test]
+fn delayed_callback_uses_its_transitive_capture() {
+    let text = delayed_callback::exercise(5)
+    assert(text.span().len() == 2)
+}
+
+struct Counted {
+    counter: *u256,
+    id: u256,
+}
+
+impl Drop for Counted {
+    fn drop(own self) {
+        unsafe { *self.counter += 1 }
+    }
+}
+
+fn new_counter() -> *u256 {
+    let counter = ptr::alloc<u256>()
+    unsafe { *counter = 0 }
+    counter
+}
+
+fn count(_ counter: *u256) -> u256 {
+    unsafe { *counter }
+}
+
+fn inspect(_ value: Counted) -> u256 {
+    value.id
+}
+
+#[test]
+fn uncalled_closure_drops_capture_at_scope_exit() {
+    let counter = new_counter()
+    {
+        let item = Counted { counter, id: 7 }
+        let _uncalled = || item
+        assert(count(counter) == 0)
+    }
+    assert(count(counter) == 1)
+    unsafe { ptr::dealloc(counter) }
+}
+
+#[test]
+fn nested_closure_views_capture_twice_before_destroying_it() {
+    let counter = new_counter()
+    let item = Counted { counter, id: 7 }
+    let outer = || {
+        let inner = || inspect(item)
+        assert(count(counter) == 0)
+        let first = inner()
+        assert(count(counter) == 0)
+        let second = inner()
+        assert(count(counter) == 0)
+        first + second
+    }
+    assert(count(counter) == 0)
+    assert(outer() == 14)
+    assert(count(counter) == 1)
+    unsafe { ptr::dealloc(counter) }
+}
+
+struct Pair {
+    outgoing: Counted,
+    remaining: Counted,
+}
+
+fn take_field(_ pair: own Pair, _ early: bool) -> Counted {
+    let take = || {
+        if early {
+            return pair.outgoing
+        }
+        pair.outgoing
+    }
+    take()
+}
+
+fn check_partial_move(_ early: bool) {
+    let outgoing_counter = new_counter()
+    let remaining_counter = new_counter()
+    {
+        let pair = Pair {
+            outgoing: Counted { counter: outgoing_counter, id: 7 },
+            remaining: Counted { counter: remaining_counter, id: 13 },
+        }
+        assert(count(outgoing_counter) == 0)
+        assert(count(remaining_counter) == 0)
+        let outgoing = take_field(pair, early)
+        assert(inspect(outgoing) == 7)
+        assert(count(outgoing_counter) == 0)
+        assert(count(remaining_counter) == 1)
+    }
+    assert(count(outgoing_counter) == 1)
+    assert(count(remaining_counter) == 1)
+    unsafe {
+        ptr::dealloc(outgoing_counter)
+        ptr::dealloc(remaining_counter)
+    }
+}
+
+#[test]
+fn partial_move_destroys_remaining_field_on_early_return() {
+    check_partial_move(true)
+}
+
+#[test]
+fn partial_move_destroys_remaining_field_on_fallthrough() {
+    check_partial_move(false)
+}
+
+carry struct PendingReply { slot: u256 }
+
+mod forwarding = quote {
+    pub fn relay<T: ?Droppable>(_ value: own T) -> T { value }
+}
+
+#[test]
+fn closure_forwards_a_pending_reply_through_a_generated_function() {
+    let reply = PendingReply { slot: 37 }
+    let send = || forwarding::relay(reply)
+    let PendingReply { slot } = send()
+    assert(slot == 37)
 }

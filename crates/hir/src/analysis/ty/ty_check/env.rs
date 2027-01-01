@@ -1,15 +1,17 @@
 use crate::{
-    analysis::place::{Place, is_grant_place_expr, is_pointer_place_expr},
+    analysis::place::{
+        Place, PlaceBase, PlaceProjection, is_grant_place_expr, is_pointer_place_expr,
+    },
     hir_def::{
-        Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, Mod, ModeMarker, Partial,
-        Pat, PatId, Stmt, StmtId, TypeId as HirTypeId, scope_graph::ScopeId,
+        BinOp, Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, Mod, ModeMarker,
+        Partial, Pat, PatId, Stmt, StmtId, TypeId as HirTypeId, UnOp, scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
 
 use crate::hir_def::CallableDef;
 use crate::hir_def::params::{FuncParam, FuncParamMode};
-use common::indexmap::IndexMap;
+use common::indexmap::{IndexMap, IndexSet};
 use cranelift_entity::{PrimaryMap, SecondaryMap};
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -54,8 +56,8 @@ use crate::analysis::{
             PredicateListId, TraitSolveCx, constraint::collect_func_effect_provider_constraints,
         },
         ty_def::{
-            BorrowKind, ClosureDef, ClosureTy, InvalidCause, StringFallback, TyData, TyId,
-            TyVarSort,
+            BorrowKind, ClosureCallKind, ClosureDef, ClosureTy, InvalidCause, Kind, StringFallback,
+            TyData, TyId, TyVarSort,
         },
         ty_lower::lower_hir_ty,
         unify::UnificationTable,
@@ -173,6 +175,10 @@ pub(crate) struct TyCheckEnv<'db> {
     binding_block_idx: FxHashMap<LocalBinding<'db>, usize>,
     /// The closures whose bodies are being checked, innermost last.
     closure_stack: Vec<ActiveClosure<'db>>,
+    /// One lexical parent and one capture record per unfinished closure.
+    /// Leaving the lexical scope does not change how a capture is recorded.
+    capture_states: FxHashMap<ExprId, CaptureState<'db>>,
+    pub(super) finalized_closures: FxHashMap<ClosureDef<'db>, ClosureTy<'db>>,
     closure_expectations: FxHashMap<ExprId, ClosureExpectation<'db>>,
     /// Accesses closures capture whose types were not yet known, with the
     /// path that captures each, to check once types are known.
@@ -277,17 +283,87 @@ pub struct ClosureCapture<'db> {
     pub ty: TyId<'db>,
 }
 
+/// A site and the type of the value it takes from the environment.
+type CaptureValues<'db> = IndexSet<(ExprId, TyId<'db>)>;
+
+struct CaptureUse {
+    expr: ExprId,
+    /// Immediate projection and tuple parents, then the first consumer.
+    parents: Vec<ExprId>,
+}
+
+pub(super) struct PendingCaptureUse<'db> {
+    pub site: ExprId,
+    pub ty: TyId<'db>,
+    pub call: ExprId,
+    pub argument: usize,
+    pub tuple_path: Vec<usize>,
+}
+
+/// An ordinary tuple value materializes its elements, even if the call
+/// subsequently views that tuple. Only a product parameter's tuple shape
+/// supplies separate operand modes for its elements.
+pub(super) fn operand_shape<'db>(
+    mut shape: &Shape<'db>,
+    tuple_path: &[usize],
+    actual_ty: TyId<'db>,
+) -> Shape<'db> {
+    for &index in tuple_path {
+        let Shape::Tuple(parts) = shape else {
+            return Shape::Owned(actual_ty);
+        };
+        let Some(part) = parts.get(index) else {
+            return Shape::Owned(actual_ty);
+        };
+        shape = part;
+    }
+    shape.clone()
+}
+
 struct ActiveClosure<'db> {
     def: ClosureDef<'db>,
-    /// The block that contains the closure expression: bindings registered
-    /// in it or an outer block are captures.
-    boundary_block_idx: usize,
     /// The enclosing body's effect environment, which the closure's body
     /// does not see: what it uses of it are the closure's row's components.
     enclosing_effects: keyed_effect_env::EffectEnv<'db>,
+    enclosing_late_closure: Option<(ClosureDef<'db>, keyed_effect_env::EffectEnv<'db>)>,
     effects: Vec<ResolvedEffectBindingInfo<'db>>,
     params: Vec<LocalBinding<'db>>,
+}
+
+/// The same capture state follows a closure from lexical checking through
+/// the last call whose argument types depend on method selection.
+#[derive(Default)]
+struct CaptureState<'db> {
+    parent: Option<ExprId>,
+    /// Set at lexical exit if unchecked arguments can still add captures.
+    initial: Option<ClosureTy<'db>>,
+    boundary_block_idx: usize,
+    open_callbacks: usize,
+    deferred: Vec<(ExprId, TyId<'db>, TyId<'db>)>,
     captures: IndexMap<LocalBinding<'db>, TyId<'db>>,
+    capture_uses: Vec<CaptureUse>,
+    /// Components bound by value and whole bindings taken by nested closures.
+    capture_values: CaptureValues<'db>,
+}
+
+impl<'db> ClosureTy<'db> {
+    fn with_captures(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        captures: Vec<TyId<'db>>,
+        kind: ClosureCallKind<'db>,
+    ) -> Self {
+        Self::new(
+            db,
+            self.def(db),
+            self.parent_args(db).clone(),
+            captures,
+            kind,
+            self.params(db).clone(),
+            self.ret_ty(db),
+            self.effects(db).clone(),
+        )
+    }
 }
 
 /// The callable shape a closure literal is expected to implement, from the
@@ -365,6 +441,8 @@ impl<'db> TyCheckEnv<'db> {
             var_env: vec![BlockEnv::new(owner_scope, 0, true)],
             binding_block_idx: FxHashMap::default(),
             closure_stack: Vec::new(),
+            capture_states: FxHashMap::default(),
+            finalized_closures: FxHashMap::default(),
             closure_expectations: FxHashMap::default(),
             access_captures: Vec::new(),
             closure_effects: FxHashMap::default(),
@@ -732,7 +810,7 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    fn param_site_quote_frame(&self, site: ParamSite<'db>) -> Option<usize> {
+    pub(super) fn param_site_quote_frame(&self, site: ParamSite<'db>) -> Option<usize> {
         match site {
             ParamSite::Func(func) => func.scope().data(self.db).quote_frame_id,
             ParamSite::ContractInit(contract) => contract.scope().data(self.db).quote_frame_id,
@@ -1307,16 +1385,21 @@ impl<'db> TyCheckEnv<'db> {
     /// Starts checking the body of a closure whose expression is in the
     /// current block. Its parameters are registered in a new scope.
     pub(super) fn enter_closure(&mut self, def: ClosureDef<'db>) {
+        let state = CaptureState {
+            parent: self.capture_owner(),
+            boundary_block_idx: self.current_block_idx(),
+            ..Default::default()
+        };
+        self.capture_states.insert(def.expr, state);
         self.closure_stack.push(ActiveClosure {
             def,
-            boundary_block_idx: self.current_block_idx(),
+            enclosing_late_closure: self.late_closure.take(),
             enclosing_effects: std::mem::replace(
                 &mut self.effect_env,
                 keyed_effect_env::EffectEnv::new(),
             ),
             effects: Vec::new(),
             params: Vec::new(),
-            captures: IndexMap::new(),
         });
         self.enter_lexical_scope();
     }
@@ -1338,20 +1421,182 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    /// Ends checking the innermost closure's body, with its parameters and
-    /// captures. Moving a capture out of the closure's environment, in its
-    /// body or into a closure nested in it, is recorded to be reported if
-    /// the value is not `Copy`.
-    pub(super) fn leave_closure(
-        &mut self,
-        expr: ExprId,
-    ) -> (ClosureInfo<'db>, Vec<RowComponent<'db>>) {
+    pub(super) fn record_capture_place(&mut self, expr: ExprId) {
+        let Some(owner) = self.capture_owner() else {
+            return;
+        };
+        let mut parents = Vec::new();
+        let mut child = expr;
+        for &parent in self.expr_stack.iter().rev().skip(1) {
+            if parent == owner {
+                break;
+            }
+            parents.push(parent);
+            match parent.data(self.db, self.body) {
+                Partial::Present(Expr::Field(base, _) | Expr::Bin(base, _, BinOp::Index))
+                    if *base == child => {}
+                Partial::Present(Expr::Tuple(elems)) if elems.contains(&child) => {}
+                _ => break,
+            }
+            child = parent;
+        }
+        self.capture_state_mut(owner)
+            .capture_uses
+            .push(CaptureUse { expr, parents });
+    }
+
+    pub(super) fn record_pattern_value(&mut self, source: ExprId, ty: TyId<'db>) {
+        let Some(place) = self.expr_place(source) else {
+            return;
+        };
+        let PlaceBase::Binding(binding) = place.base;
+        if let Some(owner) = self.capture_owner()
+            && self
+                .capture_state_mut(owner)
+                .captures
+                .contains_key(&binding)
+            && !place
+                .projections
+                .iter()
+                .any(|step| matches!(step, PlaceProjection::Deref { .. }))
+        {
+            self.capture_state_mut(owner)
+                .capture_values
+                .insert((source, ty));
+        }
+    }
+
+    /// Finds the longest typed projection into the captured binding. A
+    /// projection's call result and a block's value are separate places.
+    fn capture_projection(&self, base: ExprId, parent: ExprId) -> bool {
+        if !matches!(
+            self.expr_data(parent),
+            Partial::Present(Expr::Field(operand, _) | Expr::Bin(operand, _, BinOp::Index))
+                if *operand == base
+        ) || self.semantic_expr_lowering.contains_key(&parent)
+        {
+            return false;
+        }
+        let (Some(base), Some(parent)) = (self.expr_place(base), self.expr_place(parent)) else {
+            return false;
+        };
+        parent.base == base.base
+            && parent.projections.starts_with(&base.projections)
+            && !parent.projections[base.projections.len()..]
+                .iter()
+                .any(|projection| matches!(projection, PlaceProjection::Deref { .. }))
+    }
+
+    fn capture_value_use(
+        &self,
+        capture: CaptureUse,
+        table: &mut UnificationTable<'db>,
+        values: &mut CaptureValues<'db>,
+        pending: &mut Vec<PendingCaptureUse<'db>>,
+    ) {
+        let mut site = capture.expr;
+        let mut parents = capture.parents.into_iter().peekable();
+        while let Some(&parent) = parents.peek() {
+            if !self.capture_projection(site, parent) {
+                break;
+            }
+            site = parent;
+            parents.next();
+        }
+        if self.is_matched_place(site) {
+            return;
+        }
+
+        let ty = self.typed_expr_ty(site);
+        // Only actual grant forwarding counts here. A consumed mark on the
+        // tail of an ordinary block does not change the tail's value read.
+        if self.is_consumed_access(site)
+            && self
+                .typed_expr(site)
+                .and_then(|prop| prop.shape)
+                .is_some_and(|shape| shape.has_access())
+        {
+            return;
+        }
+
+        let mut operand = site;
+        let mut tuple_path = Vec::new();
+        for call in parents {
+            let Partial::Present(data) = self.expr_data(call) else {
+                break;
+            };
+            match data {
+                Expr::Un(inner, UnOp::Ref | UnOp::Mut | UnOp::MaybeMut)
+                    if *inner == operand && self.is_consumed_access(operand) =>
+                {
+                    return;
+                }
+                Expr::Tuple(elems) => {
+                    let Some(index) = elems.iter().position(|&elem| elem == operand) else {
+                        break;
+                    };
+                    tuple_path.push(index);
+                    operand = call;
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(argument) = super::call_like_expr_args(data, self.is_value_call(call))
+                .and_then(|args| args.iter().position(|&arg| arg == operand))
+            else {
+                break;
+            };
+            tuple_path.reverse();
+            if let Some(callable) = self.callable_expr(call) {
+                let params = callable
+                    .params_resolving(self.db, |spread| {
+                        normalize_ty(
+                            self.db,
+                            spread.fold_with(self.db, table),
+                            self.scope(),
+                            self.assumptions(),
+                        )
+                    })
+                    .unwrap_or_else(|pending| pending.prefix);
+                if let Some(param) = params.get(argument) {
+                    let shape = param.shape.clone().fold_with(self.db, table);
+                    if matches!(
+                        operand_shape(&shape, &tuple_path, ty).param_mode(),
+                        Some(FuncParamMode::View | FuncParamMode::Mut)
+                    ) {
+                        return;
+                    }
+                }
+            } else if self.deferred.iter().any(|task| match task {
+                DeferredTask::Method(method) => method.expr == call,
+                DeferredTask::ClosureCall { expr, .. } => *expr == call,
+                _ => false,
+            }) {
+                pending.push(PendingCaptureUse {
+                    site,
+                    ty,
+                    call,
+                    argument,
+                    tuple_path,
+                });
+                return;
+            }
+            break;
+        }
+        values.insert((site, ty));
+    }
+
+    /// A nested closure builds its own environment from whole bindings.
+    /// In the body itself a place used as a view contributes no value read.
+    /// A pattern contributes only the components it takes by value.
+    fn leave_closure(&mut self, expr: ExprId) -> (CaptureState<'db>, Vec<RowComponent<'db>>) {
         self.leave_scope();
         let active = self
             .closure_stack
             .pop()
             .expect("closure stack is non-empty");
         let env = std::mem::replace(&mut self.effect_env, active.enclosing_effects);
+        self.late_closure = active.enclosing_late_closure;
         self.closure_envs.insert(expr, env);
         let effects = active
             .effects
@@ -1364,15 +1609,16 @@ impl<'db> TyCheckEnv<'db> {
             })
             .collect();
         self.closure_effects.insert(expr, active.effects);
-        let info = ClosureInfo {
+        self.closure_infos[expr] = Some(ClosureInfo {
             params: active.params,
-            captures: active
-                .captures
-                .into_iter()
-                .map(|(binding, ty)| ClosureCapture { binding, ty })
-                .collect(),
-        };
-        (info, effects)
+            captures: Vec::new(),
+        });
+        (
+            self.capture_states
+                .remove(&expr)
+                .expect("active closure has capture state"),
+            effects,
+        )
     }
 
     /// The component of the innermost closure's row keyed by `key`, added
@@ -1495,7 +1741,31 @@ impl<'db> TyCheckEnv<'db> {
     pub(super) fn call_site(&self) -> CallSite<'db> {
         CallSite {
             frames: self.effect_env.with_frames(),
-            closure: self.closure_stack.last().map(|active| active.def),
+            closure: self
+                .late_closure()
+                .or_else(|| self.closure_stack.last().map(|active| active.def)),
+            arguments: None,
+        }
+    }
+
+    /// A callback checked after lookup can refer to locals whose block
+    /// has ended or whose names have since been shadowed.
+    pub(super) fn save_argument_scopes(&mut self, site: &mut CallSite<'db>) {
+        debug_assert!(site.arguments.is_none());
+        let mut owner = site.closure.map(|def| def.expr);
+        while let Some(expr) = owner {
+            let state = self.capture_state_mut(expr);
+            state.open_callbacks += 1;
+            owner = state.parent;
+        }
+        site.arguments = Some(DeferredArguments {
+            scopes: self.var_env.clone(),
+        });
+    }
+
+    pub(super) fn swap_argument_scopes(&mut self, site: &mut CallSite<'db>) {
+        if let Some(arguments) = &mut site.arguments {
+            std::mem::swap(&mut arguments.scopes, &mut self.var_env);
         }
     }
 
@@ -1520,6 +1790,9 @@ impl<'db> TyCheckEnv<'db> {
                 .expect("a checked closure keeps its effect environment");
             let enclosing = std::mem::replace(&mut self.effect_env, env);
             self.late_closure = Some((def, enclosing));
+            // A closure-local pass handles only its active definition. A
+            // completed definition is resumed from the body-wide pass.
+            debug_assert!(self.closure_stack.is_empty());
         }
         self.effect_env.reopen_with_frames(site.frames.clone());
     }
@@ -1559,26 +1832,48 @@ impl<'db> TyCheckEnv<'db> {
         std::mem::take(&mut self.access_captures)
     }
 
-    /// Whether `binding`, used in the innermost closure being checked, is
-    /// one of its captures.
-    pub(super) fn binding_is_capture(&self, binding: LocalBinding<'db>) -> bool {
-        self.closure_stack.last().is_some_and(|active| {
-            self.binding_block_idx
-                .get(&binding)
-                .is_some_and(|&idx| idx <= active.boundary_block_idx)
-        })
+    fn capture_owner(&self) -> Option<ExprId> {
+        self.closure_stack
+            .last()
+            .map(|active| active.def.expr)
+            .or_else(|| self.late_closure().map(|def| def.expr))
     }
 
-    /// Records `binding`, of type `ty`, as a capture of every closure being
-    /// checked that it is outside of.
+    fn capture_state_mut(&mut self, expr: ExprId) -> &mut CaptureState<'db> {
+        self.capture_states
+            .get_mut(&expr)
+            .expect("an unchecked argument keeps its ancestors open")
+    }
+
+    pub(super) fn binding_is_capture(&self, binding: LocalBinding<'db>) -> bool {
+        let owner = self
+            .capture_owner()
+            .and_then(|expr| self.capture_states.get(&expr));
+        self.binding_block_idx
+            .get(&binding)
+            .zip(owner)
+            .is_some_and(|(&idx, state)| idx <= state.boundary_block_idx)
+    }
+
     pub(super) fn record_capture(&mut self, binding: LocalBinding<'db>, ty: TyId<'db>) {
-        let Some(&binding_block_idx) = self.binding_block_idx.get(&binding) else {
+        let Some(&idx) = self.binding_block_idx.get(&binding) else {
             return;
         };
-        for active in &mut self.closure_stack {
-            if binding_block_idx <= active.boundary_block_idx {
-                active.captures.entry(binding).or_insert(ty);
+        // Constructing a child transfers a whole binding, even if the
+        // child uses only one field. Stop at the closure defining it.
+        let mut owner = self.capture_owner();
+        let mut child = None;
+        while let Some(expr) = owner {
+            let state = self.capture_state_mut(expr);
+            if idx > state.boundary_block_idx {
+                break;
             }
+            state.captures.entry(binding).or_insert(ty);
+            if let Some(child) = child {
+                state.capture_values.insert((child, ty));
+            }
+            child = Some(expr);
+            owner = state.parent;
         }
     }
 
@@ -1595,10 +1890,6 @@ impl<'db> TyCheckEnv<'db> {
         expr: ExprId,
     ) -> Option<ClosureExpectation<'db>> {
         self.closure_expectations.remove(&expr)
-    }
-
-    pub(super) fn register_closure_info(&mut self, expr: ExprId, info: ClosureInfo<'db>) {
-        self.closure_infos[expr] = Some(info);
     }
 
     pub(super) fn enter_loop(&mut self, stmt: StmtId) {
@@ -1741,6 +2032,10 @@ impl<'db> TyCheckEnv<'db> {
         self.deferred.push(DeferredTask::Method(pending))
     }
 
+    pub(super) fn register_pending_closure_call(&mut self, expr: ExprId, site: CallSite<'db>) {
+        self.deferred.push(DeferredTask::ClosureCall { expr, site });
+    }
+
     /// The goals of the trait obligations that still wait.
     pub(super) fn pending_obligation_goals(&self) -> Vec<TraitInstId<'db>> {
         self.deferred
@@ -1811,8 +2106,10 @@ impl<'db> TyCheckEnv<'db> {
 
     /// Whether a method call in `closure`'s body waits to resolve.
     pub(super) fn has_pending_method_in(&self, closure: ClosureDef<'db>) -> bool {
-        self.deferred.iter().any(|task| {
-            matches!(task, DeferredTask::Method(pending) if pending.site.closure == Some(closure))
+        self.deferred.iter().any(|task| match task {
+            DeferredTask::Method(pending) => pending.site.closure == Some(closure),
+            DeferredTask::ClosureCall { site, .. } => site.closure == Some(closure),
+            _ => false,
         })
     }
 
@@ -1847,7 +2144,8 @@ impl<'db> TyCheckEnv<'db> {
     /// the unification table.
     ///
     pub(super) fn finish(mut self, table: &mut UnificationTable<'db>) -> TypedBody<'db> {
-        let mut prober = Prober::new(table, self.scope());
+        let mut prober = Prober::new(table, self.scope(), &self.finalized_closures);
+        prober.finalizing = true;
 
         self.expr_ty
             .values_mut()
@@ -2034,6 +2332,168 @@ impl<'db> TyCheckEnv<'db> {
 }
 
 impl<'db> TyChecker<'db> {
+    pub(super) fn leave_closure(
+        &mut self,
+        def: ClosureDef<'db>,
+        params: Vec<Shape<'db>>,
+        ret: TyId<'db>,
+    ) -> ClosureTy<'db> {
+        let (mut state, effects) = self.env.leave_closure(def.expr);
+        let parent_args = match self.env.owner() {
+            BodyOwner::Func(func, _) => CallableDef::Func(func).params(self.db).to_vec(),
+            _ => Vec::new(),
+        };
+        let (captures, kind) = self.closure_captures(def, &mut state, self.env.assumptions());
+        let initial = ClosureTy::new(
+            self.db,
+            def,
+            parent_args,
+            captures,
+            kind,
+            params,
+            ret,
+            effects,
+        );
+        if state.open_callbacks != 0 {
+            state.initial = Some(initial);
+            self.env.capture_states.insert(def.expr, state);
+        }
+        initial
+    }
+
+    fn closure_captures(
+        &mut self,
+        def: ClosureDef<'db>,
+        state: &mut CaptureState<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> (Vec<TyId<'db>>, ClosureCallKind<'db>) {
+        let db = self.db;
+        let mut pending = Vec::new();
+        for capture in state.capture_uses.drain(..) {
+            self.env.capture_value_use(
+                capture,
+                &mut self.table,
+                &mut state.capture_values,
+                &mut pending,
+            );
+        }
+        // An operand's mode can settle independently of the capture list.
+        for operand in pending {
+            let shape = self.table.new_var(TyVarSort::General, &Kind::Shape);
+            state.deferred.push((operand.site, operand.ty, shape));
+            self.capture_operands
+                .entry(operand.call)
+                .or_default()
+                .push((operand, shape));
+        }
+        let mut prober = Prober::inference(
+            &mut self.table,
+            def.body.scope(),
+            &self.env.finalized_closures,
+        );
+        let captures = state
+            .captures
+            .values()
+            .map(|ty| ty.fold_with(db, &mut prober))
+            .collect::<Vec<_>>();
+        let kind = if state.open_callbacks != 0 {
+            ClosureCallKind::Inferred {
+                captures_open: Some(self.fresh_ty()),
+                assumptions,
+                reads: Vec::new(),
+                pending_disposal: Vec::new(),
+                requires_owned: false,
+            }
+        } else {
+            let info = self.env.closure_infos[def.expr]
+                .as_mut()
+                .expect("closure has left lexical scope");
+            info.captures = state
+                .captures
+                .iter()
+                .map(|(&binding, &ty)| ClosureCapture { binding, ty })
+                .collect();
+            let deferred = state
+                .deferred
+                .drain(..)
+                .map(|(site, ty, shape)| {
+                    (
+                        site,
+                        ty.fold_with(db, &mut prober),
+                        shape.fold_with(db, &mut prober),
+                    )
+                })
+                .collect();
+            let values = state
+                .capture_values
+                .iter()
+                .map(|&(site, ty)| (site, ty.fold_with(db, &mut prober)));
+            ClosureCallKind::classify(
+                db,
+                def.body.scope(),
+                assumptions,
+                &captures,
+                values,
+                deferred,
+            )
+        };
+        (captures, kind)
+    }
+
+    pub(super) fn complete_arguments(&mut self, site: CallSite<'db>) {
+        if site.arguments.is_none() {
+            return;
+        }
+        let mut owner = site.closure.map(|def| def.expr);
+        while let Some(expr) = owner {
+            let state = self.env.capture_state_mut(expr);
+            owner = state.parent;
+            state.open_callbacks -= 1;
+            if state.open_callbacks == 0 && state.initial.is_some() {
+                let state = self.env.capture_states.remove(&expr).unwrap();
+                self.finalize_closure(state);
+            }
+        }
+    }
+
+    fn finalize_closure(&mut self, mut state: CaptureState<'db>) {
+        let initial = state
+            .initial
+            .take()
+            .expect("only a completed body can be finalized");
+        let db = self.db;
+        let def = initial.def(db);
+        let ClosureCallKind::Inferred {
+            captures_open: Some(gate),
+            assumptions,
+            ..
+        } = *initial.call_kind(db)
+        else {
+            unreachable!("only open closures wait for argument checking")
+        };
+        let (captures, kind) = self.closure_captures(def, &mut state, assumptions);
+        let finalized = initial.with_captures(db, captures, kind);
+        self.env.finalized_closures.insert(def, finalized);
+        self.equate_ty(gate, TyId::unit(db), def.expr.span(def.body).into());
+    }
+
+    /// An unresolved call will receive its own diagnostic. Do not expose its
+    /// private inference term in the typed body used for error recovery.
+    pub(super) fn close_unresolved_captures(&mut self) {
+        debug_assert!(self.env.closure_stack.is_empty());
+        let mut remaining: Vec<_> = self
+            .env
+            .capture_states
+            .drain()
+            .map(|(_, state)| state)
+            .collect();
+        remaining.sort_by_key(|state| std::cmp::Reverse(state.boundary_block_idx));
+        for mut state in remaining {
+            state.open_callbacks = 0;
+            self.finalize_closure(state);
+        }
+    }
+
     pub(super) fn seed_effect_witnesses(&mut self) {
         match self.env.owner {
             BodyOwner::Func(func, mode) => self.seed_func_effect_witnesses(func, mode),
@@ -2252,11 +2712,19 @@ impl<'db> TyChecker<'db> {
     }
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct BlockEnv<'db> {
     pub(super) scope: ScopeId<'db>,
     pub(super) owns_scope: bool,
     pub(super) vars: FxHashMap<IdentId<'db>, Vec<(Option<usize>, LocalBinding<'db>)>>,
     idx: usize,
+}
+
+pub(super) fn compatible_frames(reference: Option<usize>, binding: Option<usize>) -> bool {
+    match (reference, binding) {
+        (Some(r), Some(b)) => r == b,
+        _ => true,
+    }
 }
 
 impl<'db> BlockEnv<'db> {
@@ -2276,11 +2744,7 @@ impl<'db> BlockEnv<'db> {
             .iter()
             .rev()
             .find_map(|&(bind_frame, binding)| {
-                let compatible = match (ref_frame, bind_frame) {
-                    (Some(r), Some(b)) => r == b,
-                    _ => true,
-                };
-                compatible.then_some(binding)
+                compatible_frames(ref_frame, bind_frame).then_some(binding)
             })
     }
 
@@ -2941,14 +3405,35 @@ impl<'db> LocalBinding<'db> {
 }
 
 pub(super) struct Prober<'db, 'a> {
+    finalized: &'a FxHashMap<ClosureDef<'db>, ClosureTy<'db>>,
+    fallback: bool,
+    finalizing: bool,
     pending: Option<crate::analysis::ty::trait_resolution::PendingReason>,
     table: &'a mut UnificationTable<'db>,
     scope: ScopeId<'db>,
 }
 
 impl<'db, 'a> Prober<'db, 'a> {
-    pub(super) fn new(table: &'a mut UnificationTable<'db>, scope: ScopeId<'db>) -> Self {
+    pub(super) fn inference(
+        table: &'a mut UnificationTable<'db>,
+        scope: ScopeId<'db>,
+        finalized: &'a FxHashMap<ClosureDef<'db>, ClosureTy<'db>>,
+    ) -> Self {
         Self {
+            fallback: false,
+            ..Self::new(table, scope, finalized)
+        }
+    }
+
+    pub(super) fn new(
+        table: &'a mut UnificationTable<'db>,
+        scope: ScopeId<'db>,
+        finalized: &'a FxHashMap<ClosureDef<'db>, ClosureTy<'db>>,
+    ) -> Self {
+        Self {
+            finalized,
+            fallback: true,
+            finalizing: false,
             table,
             scope,
             pending: None,
@@ -2973,7 +3458,24 @@ pub(super) fn string_literal_default_ty<'db>(
 
 impl<'db> TyFolder<'db> for Prober<'db, '_> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-        let ty = self.table.fold_ty(db, ty);
+        let mut ty = self.table.fold_ty(db, ty);
+        // The gate may already fold to unit in a stale copy. Replace the
+        // entire closure by definition before folding its completed fields.
+        if !self.finalized.is_empty()
+            && let TyData::TyBase(crate::analysis::ty::ty_def::TyBase::Closure(closure)) =
+                ty.data(db)
+            && closure.call_kind(db).captures_open()
+            && let Some(&complete) = self.finalized.get(&closure.def(db))
+        {
+            ty = TyId::closure(db, complete);
+        }
+        if !self.fallback {
+            return if self.finalized.is_empty() {
+                ty
+            } else {
+                ty.super_fold_with(db, self)
+            };
+        }
         if let TyData::Invalid(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(
             reason,
             _,
@@ -2989,7 +3491,21 @@ impl<'db> TyFolder<'db> for Prober<'db, '_> {
             return TyId::const_ty(db, len);
         }
         let TyData::TyVar(var) = ty.data(db) else {
-            return ty.super_fold_with(db, self);
+            let folded = ty.super_fold_with(db, self);
+            // During inference both sides of unification need the same
+            // pending terms. Once the body is complete, keep its decision
+            // even if specialization would make a generic read copyable.
+            if self.finalizing
+                && let Some(closure) = folded.as_closure(db)
+                && matches!(closure.call_kind(db), ClosureCallKind::Inferred { .. })
+                && let Some(kind) = ClosureCallKind::resolved(db, closure)
+            {
+                return TyId::closure(
+                    db,
+                    closure.with_captures(db, closure.captures(db).clone(), kind),
+                );
+            }
+            return folded;
         };
 
         // A variable only `!` has met is `!`.
@@ -3037,6 +3553,13 @@ pub(super) enum PendingEffectsTarget {
 pub(super) struct CallSite<'db> {
     frames: Vec<keyed_effect_env::EffectFrame<'db>>,
     pub closure: Option<ClosureDef<'db>>,
+    arguments: Option<DeferredArguments<'db>>,
+}
+
+/// Unchecked arguments use the names visible at the original call.
+#[derive(Debug, Clone)]
+struct DeferredArguments<'db> {
+    scopes: Vec<BlockEnv<'db>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3062,6 +3585,7 @@ pub(super) struct PendingNegation {
 pub(super) enum DeferredTask<'db> {
     Obligation(TraitObligation<'db>),
     Method(PendingMethod<'db>),
+    ClosureCall { expr: ExprId, site: CallSite<'db> },
     Effects(PendingEffects<'db>),
     Negation(PendingNegation),
     TypeEquality(TypeEquality<'db>),

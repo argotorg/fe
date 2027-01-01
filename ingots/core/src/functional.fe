@@ -1,7 +1,7 @@
 /// Core functional abstractions built around higher-kinded types.
 ///
 /// This module defines:
-/// - `Fn<shape A>` and `FnMut<shape A>`: callable values.
+/// - `Fn<shape A>`, `FnMut<shape A>` and `FnOnce<shape A>` for callable values.
 /// - `Functor`: type constructors that can be mapped over.
 /// - `Applicative`: type constructors that support `pure` and `<*>`.
 /// - `Monad`: type constructors that support `bind`/`flat_map`.
@@ -38,8 +38,8 @@ pub trait FnMut<shape A>
 }
 
 /// A callable value whose call consumes it. `FnOnce(own T, U) -> R` is
-/// `FnOnce<(own T, U), Out = R>`. A closure whose captured environment
-/// requires consumption implements only this callable trait.
+/// `FnOnce<(own T, U), Out = R>`. A closure that moves a value out of its
+/// environment or has a carried obligation implements only this callable trait.
 pub trait FnOnce<shape A>
     where Self: ?Droppable
 {

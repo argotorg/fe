@@ -22,7 +22,9 @@ use super::{
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
     trait_resolution::PredicateListId,
     ty_check::{BodyOwner, EffectParamSite, infer_body},
-    ty_def::{ClosureCallKind, ClosureDef, ClosureTy, TyBase, TyData, TyId, TyVarSort},
+    ty_def::{
+        ClosureCallKind, ClosureDef, ClosureTy, PendingCaptureRead, TyBase, TyData, TyId, TyVarSort,
+    },
 };
 use crate::{
     analysis::HirAnalysisDb,
@@ -91,34 +93,167 @@ impl<'db> ClosureCallKind<'db> {
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
         captures: &[TyId<'db>],
+        values: impl Iterator<Item = (ExprId, TyId<'db>)>,
+        deferred: Vec<(ExprId, TyId<'db>, TyId<'db>)>,
     ) -> Self {
-        let mut kind = Self::Reusable;
-        for &ty in captures {
-            if literal_capture(db, ty) {
-                continue;
-            }
-            if ty.has_var(db) {
-                kind = Self::Inferred(assumptions);
-            } else if ty_discard_status(db, scope, assumptions, ty).may_be_linear() {
-                return Self::Once;
+        let mut reads = Vec::new();
+        for (site, ty) in values {
+            match copy_status(db, scope, assumptions, ty) {
+                Some(true) => {}
+                Some(false) => return Self::Moves(site),
+                None => reads.push(PendingCaptureRead {
+                    site,
+                    ty,
+                    shape: None,
+                    copy: None,
+                }),
             }
         }
-        kind
+        reads.extend(
+            deferred
+                .into_iter()
+                .map(|(site, ty, shape)| PendingCaptureRead {
+                    site,
+                    ty,
+                    shape: Some(shape),
+                    copy: copy_status(db, scope, assumptions, ty),
+                }),
+        );
+
+        let mut requires_owned = false;
+        let mut pending_disposal = Vec::new();
+        for (index, &ty) in captures.iter().enumerate() {
+            match capture_disposal(db, scope, assumptions, ty) {
+                Some(true) => {}
+                Some(false) => requires_owned = true,
+                None => pending_disposal.push(index),
+            }
+        }
+        if !reads.is_empty() || !pending_disposal.is_empty() {
+            Self::Inferred {
+                captures_open: None,
+                assumptions,
+                reads,
+                pending_disposal,
+                requires_owned,
+            }
+        } else if requires_owned {
+            Self::Once
+        } else {
+            Self::Reusable
+        }
     }
 
-    fn is_reusable(db: &'db dyn HirAnalysisDb, closure: ClosureTy<'db>) -> bool {
-        match closure.call_kind(db) {
-            Self::Reusable => true,
-            Self::Once => false,
-            Self::Inferred(assumptions) => {
-                let scope = closure.def(db).body.scope();
-                closure.captures(db).iter().all(|&ty| {
-                    literal_capture(db, ty)
-                        || !ty_discard_status(db, scope, assumptions, ty).may_be_linear()
-                })
+    pub(crate) fn captures_open(&self) -> bool {
+        matches!(
+            self,
+            Self::Inferred {
+                captures_open: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(super) fn pending_types(&self) -> impl Iterator<Item = TyId<'db>> + '_ {
+        let (open, reads) = match self {
+            Self::Inferred {
+                captures_open,
+                reads,
+                ..
+            } => (*captures_open, reads.as_slice()),
+            Self::Once | Self::Moves(_) | Self::Reusable => (None, &[][..]),
+        };
+        open.into_iter().chain(
+            reads
+                .iter()
+                .flat_map(|read| [Some(read.ty), read.shape].into_iter().flatten()),
+        )
+    }
+
+    pub(crate) fn resolved(db: &'db dyn HirAnalysisDb, closure: ClosureTy<'db>) -> Option<Self> {
+        let kind = closure.call_kind(db);
+        if kind.captures_open() {
+            return None;
+        }
+        let Self::Inferred {
+            assumptions,
+            reads,
+            pending_disposal,
+            requires_owned,
+            ..
+        } = kind
+        else {
+            return Some(kind.clone());
+        };
+
+        let scope = closure.def(db).body.scope();
+        let mut pending = false;
+        for &PendingCaptureRead {
+            site,
+            ty,
+            shape,
+            copy,
+        } in reads
+        {
+            if let Some(shape) = shape {
+                match shape.as_shape_part(db).param_mode() {
+                    Some(FuncParamMode::View | FuncParamMode::Mut) => continue,
+                    Some(FuncParamMode::Own) => {}
+                    None => {
+                        pending = true;
+                        continue;
+                    }
+                }
+            }
+            match copy.or_else(|| copy_status(db, scope, *assumptions, ty)) {
+                Some(true) => {}
+                Some(false) => return Some(Self::Moves(site)),
+                None => pending = true,
             }
         }
+
+        let mut requires_owned = *requires_owned;
+        for &index in pending_disposal {
+            let ty = closure.captures(db)[index];
+            match capture_disposal(db, scope, *assumptions, ty) {
+                Some(true) => {}
+                Some(false) => requires_owned = true,
+                None => pending = true,
+            }
+        }
+        if pending {
+            None
+        } else if requires_owned {
+            Some(Self::Once)
+        } else {
+            Some(Self::Reusable)
+        }
     }
+}
+
+fn copy_status<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> Option<bool> {
+    if ty.is_integral_var(db) {
+        return Some(true);
+    }
+    (!(ty.has_var(db) || ty.has_pending(db))).then(|| super::ty_is_copy(db, scope, ty, assumptions))
+}
+
+fn capture_disposal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> Option<bool> {
+    if literal_capture(db, ty) {
+        return Some(true);
+    }
+    (!(ty.has_var(db) || ty.has_pending(db)))
+        .then(|| !ty_discard_status(db, scope, assumptions, ty).may_be_linear())
 }
 
 // Inference variables for literals range only over disposable types. This
@@ -219,12 +354,21 @@ impl<'db> CallableValue<'db> {
         }
     }
 
+    /// Whether this value supports the trait, if capture inference has settled.
+    pub(crate) fn eligibility(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        callable: CallableTrait,
+    ) -> Option<bool> {
+        match (self, callable) {
+            (_, CallableTrait::FnOnce) | (Self::Func(..), _) => Some(true),
+            (Self::Closure(closure), _) => ClosureCallKind::resolved(db, closure)
+                .map(|kind| matches!(kind, ClosureCallKind::Reusable)),
+        }
+    }
+
     pub(crate) fn supports(self, db: &'db dyn HirAnalysisDb, callable: CallableTrait) -> bool {
-        callable == CallableTrait::FnOnce
-            || match self {
-                Self::Closure(closure) => ClosureCallKind::is_reusable(db, closure),
-                Self::Func(..) => true,
-            }
+        self.eligibility(db, callable) == Some(true)
     }
 
     /// The instance of `trait_` the value implements, if `trait_` is a
@@ -239,13 +383,22 @@ impl<'db> CallableValue<'db> {
         if !self.supports(db, CallableTrait::of(db, trait_)?) {
             return None;
         }
-        Some(TraitInstId::new(
+        Some(self.callable_shape(db, self_ty, trait_))
+    }
+
+    fn callable_shape(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        self_ty: TyId<'db>,
+        trait_: Trait<'db>,
+    ) -> TraitInstId<'db> {
+        TraitInstId::new(
             db,
             trait_,
             vec![self_ty, TyId::params_shape(db, &self.params(db))],
             IndexMap::from_iter([(AssocBinding::of(out_ident(db)), self.ret_ty(db))]),
             ModeMarker::None,
-        ))
+        )
     }
 }
 
@@ -262,8 +415,9 @@ pub(crate) fn func_item_callable_inst<'db>(
     value.callable_inst(db, self_ty, goal.def(db))
 }
 
-/// The callable trait instances a value of type `ty` implements.
-pub(crate) fn callable_insts<'db>(
+/// Candidate callable trait instances for method lookup. A pending capture
+/// supplies the signature while the trait obligation waits for eligibility.
+pub(crate) fn callable_method_candidates<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
 ) -> Vec<TraitInstId<'db>> {
@@ -278,7 +432,8 @@ pub(crate) fn callable_insts<'db>(
     .into_iter()
     .filter_map(|callable| {
         let trait_ = callable.trait_(db, value.scope(db))?;
-        value.callable_inst(db, ty, trait_)
+        (value.eligibility(db, callable) != Some(false))
+            .then(|| value.callable_shape(db, ty, trait_))
     })
     .collect()
 }
@@ -314,7 +469,7 @@ pub(crate) fn structural_copy_implementor<'db>(
     let components = match CallableValue::of(db, goal.self_ty(db)) {
         Some(CallableValue::Func(..)) => Vec::new(),
         None if goal.self_ty(db).is_type_val(db).is_some() => Vec::new(),
-        Some(CallableValue::Closure(closure)) if ClosureCallKind::is_reusable(db, closure) => {
+        Some(value @ CallableValue::Closure(closure)) if value.supports(db, CallableTrait::Fn) => {
             closure
                 .captures(db)
                 .iter()

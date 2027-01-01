@@ -165,7 +165,9 @@ pub(crate) fn owned_parts<'db>(
                 .filter(|arg| matches!(arg.kind(db), Kind::Star))
                 .collect(),
         )),
-        TyData::TyBase(TyBase::Closure(closure)) => Some(Product(closure.captures(db).to_vec())),
+        TyData::TyBase(TyBase::Closure(closure)) if !closure.call_kind(db).captures_open() => {
+            Some(Product(closure.captures(db).to_vec()))
+        }
         TyData::TyBase(TyBase::Adt(adt)) if args.len() == adt.params(db).len() => {
             let mut variants = adt.fields(db).iter().map(|variant| {
                 variant

@@ -130,7 +130,7 @@ use crate::analysis::semantic::{
     describe_const_computation, eval_body_owner_const, eval_const_instance,
     reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
-use crate::analysis::ty::ty_def::{ClosureDef, ClosureTy, TyBase, TyData};
+use crate::analysis::ty::ty_def::{ClosureCallKind, ClosureDef, ClosureTy, TyBase, TyData};
 use crate::analysis::ty::{
     closure::{CallableTrait, CallableValue},
     const_ty::{
@@ -1397,7 +1397,7 @@ pub fn check_body<'db>(
 pub(super) enum AccessBinding {
     /// A place matched by component: a `ref` or `mut` binding opens that
     /// access on its component's path, and the others take its value.
-    Place,
+    Place(ExprId),
     /// A single name bound to an access its initializer names (`ref p`,
     /// `mut p`): the binding is that access.
     Named,
@@ -2072,6 +2072,8 @@ pub struct TyChecker<'db> {
     string_literal_spans: Vec<(TyId<'db>, DynLazySpan<'db>)>,
     /// The calls on an open string literal that wait for its type.
     deferred_literal_calls: Vec<expr::DeferredLiteralCall<'db>>,
+    /// Capture reads waiting on a call's selected parameter shapes.
+    capture_operands: FxHashMap<ExprId, Vec<(env::PendingCaptureUse<'db>, TyId<'db>)>>,
     /// What the arithmetic operators written in the body do on overflow, by
     /// its arithmetic mode. They wrap in unchecked code.
     overflow: Overflow,
@@ -2224,7 +2226,7 @@ impl<'db> TyChecker<'db> {
     /// inferred where they were captured.
     fn check_access_captures(&mut self) {
         for (expr, binding, ty) in self.env.take_access_captures() {
-            let ty = ty.fold_with(self.db, &mut self.table);
+            let ty = self.probe_pending(ty, false);
             let ty = self.normalize_ty(ty);
             if !ty.has_var(self.db) && !ty.has_invalid(self.db) && !self.ty_is_copy(ty) {
                 self.env.reject_expr_for_lowering(expr);
@@ -2884,11 +2886,25 @@ impl<'db> TyChecker<'db> {
             .any(|key| key.0 as usize >= self.table.len())
     }
 
+    /// Refresh a stored inference result, including closures whose argument
+    /// checking has finished since it was stored. Literal defaults apply only
+    /// after the ordinary fixed-point pass stops making progress.
+    fn probe_pending<T: TyFoldable<'db>>(&mut self, value: T, fallback: bool) -> T {
+        let scope = self.env.scope();
+        let finalized = &self.env.finalized_closures;
+        let mut prober = if fallback {
+            env::Prober::new(&mut self.table, scope, finalized)
+        } else {
+            env::Prober::inference(&mut self.table, scope, finalized)
+        };
+        value.fold_with(self.db, &mut prober)
+    }
+
     pub(super) fn normalize_trait_goal(&mut self, goal: TraitInstId<'db>) -> TraitInstId<'db> {
         let db = self.db;
         let scope = self.env.scope();
         let assumptions = self.env.assumptions();
-        let goal = goal.fold_with(db, &mut self.table);
+        let goal = self.probe_pending(goal, false);
         let args: Vec<_> = goal
             .args(db)
             .iter()
@@ -3045,8 +3061,7 @@ impl<'db> TyChecker<'db> {
             // discharged as "not concrete" below, silently suppressing the
             // diagnostic and letting the error surface as an ICE in later
             // lowering stages.
-            let mut prober = env::Prober::new(&mut self.table, scope);
-            obligation.goal = obligation.goal.fold_with(db, &mut prober);
+            obligation.goal = self.probe_pending(obligation.goal, true);
         }
 
         obligation.goal = self.normalize_trait_goal(obligation.goal);
@@ -3202,7 +3217,11 @@ impl<'db> TyChecker<'db> {
 
     fn process_type_equality(&mut self, mut equality: env::TypeEquality<'db>) -> bool {
         if self.final_pass {
-            let mut prober = env::Prober::new(&mut self.table, self.env.scope());
+            let mut prober = env::Prober::new(
+                &mut self.table,
+                self.env.scope(),
+                &self.env.finalized_closures,
+            );
             equality.actual = equality.actual.fold_with(self.db, &mut prober);
             equality.expected = equality.expected.fold_with(self.db, &mut prober);
         }
@@ -3269,8 +3288,7 @@ impl<'db> TyChecker<'db> {
         }
         let db = self.db;
         let body = self.env.body();
-        let scope = self.env.scope();
-
+        self.close_unresolved_captures();
         // Final trait solving can still bind types after literal fallback.
         // Check retained equalities after those constraints have settled.
         self.final_pass = true;
@@ -3287,8 +3305,8 @@ impl<'db> TyChecker<'db> {
                     let Some(expr_prop) = self.env.typed_expr(pending.expr) else {
                         continue;
                     };
-                    let [expr_ty, recv_ty] = [expr_prop.ty, pending.recv_ty]
-                        .map(|ty| ty.fold_with(db, &mut env::Prober::new(&mut self.table, scope)));
+                    let [expr_ty, recv_ty] =
+                        [expr_prop.ty, pending.recv_ty].map(|ty| self.probe_pending(ty, true));
                     if expr_ty.has_invalid(db) {
                         continue;
                     }
@@ -3354,6 +3372,15 @@ impl<'db> TyChecker<'db> {
                         self.push_diag(diag);
                     }
                 }
+                env::DeferredTask::ClosureCall { expr, .. } => {
+                    if !self
+                        .diags
+                        .iter()
+                        .any(|diag| diag.severity() == Severity::Error)
+                    {
+                        self.push_diag(BodyDiag::TypeMustBeKnown(expr.span(body).into()));
+                    }
+                }
                 env::DeferredTask::Negation(pending) => {
                     self.check_pending_negation(pending);
                 }
@@ -3364,6 +3391,33 @@ impl<'db> TyChecker<'db> {
         }
         for equality in equalities {
             self.process_type_equality(equality);
+        }
+    }
+
+    /// Supply the same argument modes to capture inference as to the call
+    /// itself, including the parts of a product parameter.
+    fn resolve_capture_operands(&mut self, expr: ExprId) {
+        let Some(operands) = self.capture_operands.remove(&expr) else {
+            return;
+        };
+        let Some(callable) = self.env.callable_expr(expr).cloned() else {
+            // A rejected call has its own diagnostic.
+            return;
+        };
+        let Some(params) = self.call_params(&callable, expr.span(self.body()).into()) else {
+            return;
+        };
+        for (operand, term) in operands {
+            let Some(param) = params.get(operand.argument) else {
+                // Arity errors are diagnosed by check_args.
+                continue;
+            };
+            let shape = env::operand_shape(&param.shape, &operand.tuple_path, operand.ty);
+            self.equate_ty(
+                term,
+                TyId::shape_term(self.db, &shape),
+                operand.site.span(self.body()).into(),
+            );
         }
     }
 
@@ -3378,8 +3432,6 @@ impl<'db> TyChecker<'db> {
     fn resolve_pending(&mut self, closure: Option<ClosureDef<'db>>) {
         let db = self.db;
         let body = self.env.body();
-        let scope = self.env.scope();
-
         // Fixed-point pass over deferred tasks.
         let mut fallback = false;
         let mut progressed = true;
@@ -3410,6 +3462,47 @@ impl<'db> TyChecker<'db> {
                             }
                         }
                     }
+                    env::DeferredTask::ClosureCall { expr, mut site } => {
+                        if closure.is_some() && site.closure != closure {
+                            self.env.register_pending_closure_call(expr, site);
+                            continue;
+                        }
+                        let Some((callee, _, args)) = pending_call_parts(db, body, &self.env, expr)
+                        else {
+                            unreachable!("a deferred closure invocation has a receiver")
+                        };
+                        let mut prop = self.env.typed_expr(callee).expect("checked closure callee");
+                        prop.ty = self.probe_pending(prop.ty, fallback);
+                        if let Some(ty) = prop.ty.as_closure(db)
+                            && ClosureCallKind::resolved(db, ty).is_none()
+                        {
+                            self.env.register_pending_closure_call(expr, site);
+                            continue;
+                        }
+                        self.env.enter_call_site(&site);
+                        if self.env.is_value_call(expr) {
+                            self.check_value_call(expr, callee, prop, args, true);
+                        } else {
+                            let Partial::Present(data) = self.env.expr_data(expr) else {
+                                unreachable!("a deferred method has a call expression")
+                            };
+                            let expected = self.env.typed_expr(expr).expect("deferred result").ty;
+                            self.env.swap_argument_scopes(&mut site);
+                            self.env.enter_expr(expr);
+                            let result = self.check_method_call(expr, data, expected, Some(prop));
+                            self.env.leave_expr();
+                            self.env.swap_argument_scopes(&mut site);
+                            let actual = result.ty;
+                            self.unify_ty(Typeable::Expr(expr, result), actual, expected);
+                        }
+                        self.env.leave_call_site();
+                        self.complete_arguments(site);
+                        // Lookup can hand off to ordinary overload resolution.
+                        if self.env.callable_expr(expr).is_some() {
+                            self.resolve_capture_operands(expr);
+                        }
+                        progressed = true;
+                    }
                     env::DeferredTask::Method(pending)
                         if closure.is_some() && pending.site.closure != closure =>
                     {
@@ -3424,13 +3517,8 @@ impl<'db> TyChecker<'db> {
                         let Some(expr_prop) = self.env.typed_expr(pending.expr) else {
                             continue;
                         };
-                        let [expr_ty, recv_ty] = [expr_prop.ty, pending.recv_ty].map(|ty| {
-                            if fallback {
-                                ty.fold_with(db, &mut env::Prober::new(&mut self.table, scope))
-                            } else {
-                                ty.fold_with(db, &mut self.table)
-                            }
-                        });
+                        let [expr_ty, recv_ty] = [expr_prop.ty, pending.recv_ty]
+                            .map(|ty| self.probe_pending(ty, fallback));
                         if expr_ty.has_invalid(db) {
                             self.env.register_pending_method(pending);
                             continue;
@@ -3449,6 +3537,7 @@ impl<'db> TyChecker<'db> {
                                     parts,
                                 );
                                 self.env.leave_call_site();
+                                self.resolve_capture_operands(pending.expr);
                             }
 
                             progressed = true;
@@ -3531,7 +3620,7 @@ impl<'db> TyChecker<'db> {
         {
             return;
         }
-        let inst = candidate.inst;
+        let inst = self.probe_pending(candidate.inst, false);
 
         let func_ty = self.instantiate_trait_method_to_term(candidate.method, recv_ty, inst);
 
@@ -3836,7 +3925,7 @@ impl<'db> TyChecker<'db> {
             {
                 return Viability::Incompatible;
             }
-            let inst = candidate.inst;
+            let inst = self.probe_pending(candidate.inst, false);
             let inst_self = self.table.instantiate_to_term(inst.self_ty(db));
             if self.table.unify(inst_self, recv_ty).is_err() {
                 return rejection(inst_self, recv_ty);
@@ -3914,27 +4003,29 @@ impl<'db> TyChecker<'db> {
                 return Viability::Incompatible;
             }
 
-            let Some(receiver_prop) = self.env.typed_expr(receiver) else {
-                return Viability::Incompatible;
-            };
             let mut all_arg_tys = Vec::with_capacity(arity);
-            all_arg_tys.push(receiver_prop.ty);
-            for arg in call_args.iter() {
-                let Some(prop) = self.env.typed_expr(arg.expr) else {
-                    return Viability::Incompatible;
-                };
-                all_arg_tys.push(prop.ty);
-            }
-
-            for (&given, param) in all_arg_tys.iter().zip(&params) {
+            let operands = std::iter::once(receiver).chain(call_args.iter().map(|arg| arg.expr));
+            for (operand, param) in operands.zip(&params) {
                 let expected = normalize_ty(
                     db,
                     param.shape.erased_ty(db).fold_with(db, &mut self.table),
                     scope,
                     assumptions,
                 );
-                let given =
-                    normalize_ty(db, given.fold_with(db, &mut self.table), scope, assumptions);
+                // A literal can be probed against a parameter without typing
+                // it. A callback awaiting its parameter types rules nothing out.
+                let given = match self.env.typed_expr(operand) {
+                    Some(prop) => prop.ty,
+                    None => {
+                        let Some(ty) = self.override_argument_ty(&callable, operand, expected)
+                        else {
+                            continue;
+                        };
+                        ty
+                    }
+                };
+                all_arg_tys.push(given);
+                let given = normalize_ty(db, self.probe_pending(given, false), scope, assumptions);
                 if !self.probe_method_types(given, expected) {
                     return rejection(given, expected);
                 }
@@ -3950,6 +4041,7 @@ impl<'db> TyChecker<'db> {
                 scope,
                 assumptions,
             );
+            // Only a fixed result can outlive this probe's inference table.
             fixed_ret_ty = (!ret_ty.has_var(db)).then_some(ret_ty);
 
             match (self.probe_method_types(expr_ty, ret_ty), pending_spread) {
@@ -4010,6 +4102,7 @@ impl<'db> TyChecker<'db> {
             final_pass: false,
             string_literal_spans: Vec::new(),
             deferred_literal_calls: Vec::new(),
+            capture_operands: FxHashMap::default(),
             overflow: env.owner().scope().arithmetic_mode(db).into(),
             direct_type_quote_hole: None,
             reflected_type_input: None,
@@ -4353,7 +4446,7 @@ impl<'db> TyChecker<'db> {
                 .binding
                 .is_some_and(|binding| self.env.param_product(&binding).is_some());
         let binding = if self.env.is_matched_place(source) {
-            AccessBinding::Place
+            AccessBinding::Place(source)
         } else if product {
             AccessBinding::Param
         } else if single_name && self.is_named_access(source) {
@@ -4788,6 +4881,9 @@ impl<'db> TyChecker<'db> {
                 let ty = ty.fold_with(self.db, &mut self.table);
                 let marker = self.binding_marker(pat, *marker);
                 let Some(access) = self.binding_access_kind(pat, ty, marker, kind, binding) else {
+                    if let AccessBinding::Place(source) = binding {
+                        self.env.record_pattern_value(source, ty);
+                    }
                     if kind == BorrowKind::Mut && marker == BindingMarker::Plain {
                         self.mutable_sources.insert(pat);
                     }
@@ -4852,11 +4948,11 @@ impl<'db> TyChecker<'db> {
                 });
                 Some(BorrowKind::Ref)
             }
-            (AccessBinding::Place, BindingMarker::Mut) => Some(BorrowKind::Mut),
-            (AccessBinding::Place, BindingMarker::Plain) if !ty.has_value_reading(self.db) => {
+            (AccessBinding::Place(_), BindingMarker::Mut) => Some(BorrowKind::Mut),
+            (AccessBinding::Place(_), BindingMarker::Plain) if !ty.has_value_reading(self.db) => {
                 Some(BorrowKind::Ref)
             }
-            (AccessBinding::Place, _) => None,
+            (AccessBinding::Place(_), _) => None,
             (AccessBinding::Named, BindingMarker::Var) => {
                 self.push_diag(BodyDiag::VarOfAccess { primary: primary() });
                 None
@@ -9122,14 +9218,17 @@ impl<'db> TyCheckerFinalizer<'db> {
         for (_, _, diag) in std::mem::take(&mut checker.missing_effects) {
             checker.push_diag(diag);
         }
-        let mut prober = env::Prober::new(&mut checker.table, checker.env.scope());
-        let path_bounds = checker
-            .env
-            .take_path_bounds()
+        let bounds = checker.env.take_path_bounds();
+        let mut path_formed_types = checker.env.take_path_formed_types();
+        let mut prober = env::Prober::new(
+            &mut checker.table,
+            checker.env.scope(),
+            &checker.env.finalized_closures,
+        );
+        let path_bounds = bounds
             .into_iter()
             .map(|(site, bound)| (site, bound.fold_with(checker.db, &mut prober)))
             .collect();
-        let mut path_formed_types = checker.env.take_path_formed_types();
         path_formed_types.retain(|_, entry| {
             entry.types.retain_mut(|receiver| {
                 *receiver = receiver.fold_with(checker.db, &mut prober);

@@ -2028,7 +2028,6 @@ pub struct ClosureTy<'db> {
     pub parent_args: Vec<TyId<'db>>,
     /// Environment field types, one per captured binding, in capture order.
     pub captures: Vec<TyId<'db>>,
-    #[returns(copy)]
     pub(crate) call_kind: ClosureCallKind<'db>,
     /// The parameters' shapes: each an owned value, a view or `mut`
     /// access, or a product of parts.
@@ -2040,13 +2039,33 @@ pub struct ClosureTy<'db> {
     pub effects: Vec<RowComponent<'db>>,
 }
 
-/// The environment may require consumption at the closure's definition, even
-/// if a later substitution would make all its captures disposable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+/// A move in the body or an obligation in the environment requires an
+/// owned call at the definition, even when a later instantiation can copy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum ClosureCallKind<'db> {
     Reusable,
     Once,
-    Inferred(PredicateListId<'db>),
+    Moves(ExprId),
+    Inferred {
+        /// An inference term for a closure whose capture list is still open.
+        captures_open: Option<TyId<'db>>,
+        assumptions: PredicateListId<'db>,
+        reads: Vec<PendingCaptureRead<'db>>,
+        /// Capture indices whose disposal depends on inference.
+        pending_disposal: Vec<usize>,
+        /// A capture already required an owned call at the definition.
+        requires_owned: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct PendingCaptureRead<'db> {
+    pub(crate) site: ExprId,
+    pub(crate) ty: TyId<'db>,
+    /// A deferred operand still needs its parameter's shape.
+    pub(crate) shape: Option<TyId<'db>>,
+    /// A Copy decision already made at the definition for a deferred operand.
+    pub(crate) copy: Option<bool>,
 }
 
 impl<'db> ClosureTy<'db> {
