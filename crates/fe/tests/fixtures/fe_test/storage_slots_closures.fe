@@ -3,7 +3,7 @@
 use core::intrinsic::storage_slots
 use std::evm::{Evm, RawStorage, read_storage_word, storage_at}
 
-fn slots<F>(_ f: own F) -> u256 {
+fn slots<F: Droppable>(_ f: own F) -> u256 {
     storage_slots<F>()
 }
 
@@ -26,7 +26,7 @@ struct Probe<T> {
     end: u256,
 }
 
-fn place<F>(_ f: own F) -> u256 uses (storage: mut RawStorage) {
+fn place<F: Droppable>(_ f: own F) -> u256 uses (storage: mut RawStorage) {
     let probe = unsafe { mut storage_at<Probe<F>>(0x40) }
     probe.f = f
     probe.end = 0xee

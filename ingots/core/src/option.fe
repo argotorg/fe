@@ -1,4 +1,5 @@
 use ingot::Default
+use ingot::marker::Droppable
 use ingot::Eq
 use ingot::Fn
 use ingot::Functor
@@ -43,7 +44,7 @@ impl<T> Option<T> {
         }
     }
 
-    pub fn ok_or<E>(own self, _ err: own E) -> Result<E, T> {
+    pub fn ok_or<E: Droppable>(own self, _ err: own E) -> Result<E, T> {
         match self {
             Self::Some(value) => Result::Ok(value)
             Self::None => Result::Err(err)
@@ -64,7 +65,7 @@ impl<T> Option<T> {
         }
     }
 
-    pub fn unwrap_or(own self, default: own T) -> T {
+    pub fn unwrap_or(own self, default: own T) -> T where T: Droppable {
         match self {
             Self::Some(x) => x
             Self::None => default
@@ -125,7 +126,12 @@ impl Applicative for Option {
         Option::Some(value)
     }
 
-    fn ap<T, U, F: Fn(own T) -> U>(self: own Self<F>, _ value: own Self<T>) -> Self<U> uses F::E {
+    fn ap<T: Droppable, U, F: Droppable + Fn(own T) -> U>(
+        self: own Self<F>,
+        _ value: own Self<T>,
+    ) -> Self<U> uses F::E
+        where Self<T>: Droppable
+    {
         match (self, value) {
             (Option::Some(func), Option::Some(arg)) => Option::Some(func(arg))
             _ => Option::None

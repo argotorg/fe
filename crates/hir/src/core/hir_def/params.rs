@@ -459,6 +459,9 @@ pub enum TypeBound<'db> {
     /// A trait bound, with the modes it grants the trait's `mut?` methods
     /// at.
     Trait(TraitRefId<'db>, ModeMarker),
+    /// A relaxed default bound such as `?Droppable`, opting a type parameter out
+    /// of the compiler's implicit default trait bound.
+    Relaxed(TraitRefId<'db>),
     Kind(Partial<KindBound>),
 }
 

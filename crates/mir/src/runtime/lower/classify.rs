@@ -1329,6 +1329,7 @@ fn local_disallows_const_ref_storage(body: &RuntimeSemanticBody<'_>, local: SLoc
             .any(|statement| match &statement.kind {
                 NStatementKind::End { .. }
                 | NStatementKind::Drop { .. }
+                | NStatementKind::OpenCarry { .. }
                 | NStatementKind::CheckIndex { .. } => false,
                 NStatementKind::Store { destination, .. } => mutable_place_uses_local(destination),
                 NStatementKind::Define {

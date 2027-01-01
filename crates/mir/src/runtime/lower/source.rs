@@ -423,6 +423,7 @@ fn normalized_value_place<'db>(
                 | NStatementKind::Store { .. }
                 | NStatementKind::End { .. }
                 | NStatementKind::Drop { .. }
+                | NStatementKind::OpenCarry { .. }
                 | NStatementKind::CheckIndex { .. } => None,
             },
             NValueDefinition::EntryParam { .. } | NValueDefinition::BlockParam { .. } => None,
@@ -474,6 +475,7 @@ pub(super) fn local_read_places_extractable_from_value(
                 | NStatementKind::Store { .. }
                 | NStatementKind::End { .. }
                 | NStatementKind::Drop { .. }
+                | NStatementKind::OpenCarry { .. }
                 | NStatementKind::CheckIndex { .. } => true,
             })
     })

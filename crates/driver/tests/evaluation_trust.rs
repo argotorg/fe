@@ -102,11 +102,7 @@ pub fn ordinary(_ x: own Value) {{ <Value as core::ops::Drop>::drop(x) }}
     }
 }
 
-#[test]
-fn a_dependency_uses_its_own_drop_trait_before_its_workspace_is_checked() {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("library");
-    let app = temp.path().join("app");
+fn write_drop_workspace(workspace: &Path) {
     write(
         &workspace.join("fe.toml"),
         "[workspace]\nname = \"library\"\nversion = \"0.1.0\"\nmembers = [\"core\", \"dep\"]\n",
@@ -121,6 +117,47 @@ fn a_dependency_uses_its_own_drop_trait_before_its_workspace_is_checked() {
         &workspace.join("core/src/lib.fe"),
         "pub mod prelude {}\npub mod ops { pub trait Drop { fn drop(own self) } }\n",
     );
+    write(
+        &workspace.join("core/src/marker.fe"),
+        "pub trait Droppable {}\n",
+    );
+}
+
+// Checking the library makes its disposal marker available. It must not
+// change which destructor runs or which package needs permission.
+fn assert_dependency_drop(diags: &str, missing_marker: bool) {
+    assert_eq!(
+        diags
+            .matches("error[16-0015]: call reaches unsafe code in `dep`")
+            .count(),
+        1,
+        "{diags}"
+    );
+    assert_eq!(
+        diags.matches("error[").count(),
+        1 + usize::from(missing_marker),
+        "{diags}"
+    );
+    if missing_marker {
+        assert!(
+            diags.contains(
+                "error[16-0020]: value requiring explicit consumption discarded in `fn drop`"
+            ),
+            "{diags}"
+        );
+        assert!(
+            diags.contains("the builtin disposal marker is unavailable"),
+            "{diags}"
+        );
+    }
+}
+
+#[test]
+fn a_dependency_uses_its_own_drop_trait_before_its_workspace_is_checked() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("library");
+    let app = temp.path().join("app");
+    write_drop_workspace(&workspace);
     write(
         &workspace.join("dep/src/lib.fe"),
         r#"
@@ -155,11 +192,7 @@ pub fn release(_ token: own Token) {}
         // Checking the dependency workspace changes its permission to
         // provide builtins, but cannot change which destructor runs.
         let diags = trust_diagnostics(&db, ingot(&app));
-        assert_eq!(diags.matches("error[").count(), 1, "{diags}");
-        assert!(
-            diags.contains("error[16-0015]: call reaches unsafe code in `dep`"),
-            "{diags}"
-        );
+        assert_dependency_drop(&diags, !check_workspace);
     }
 }
 

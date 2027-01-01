@@ -14,6 +14,7 @@ trait Driver {
     shape Step
 
     fn at(mut? self) -> Self::Step
+    fn consume(_ s: Self::Step<ref>)
 }
 
 fn apply<F: Fn(u32) -> u32>(_ f: F) -> u32 uses F::E {
@@ -21,12 +22,12 @@ fn apply<F: Fn(u32) -> u32>(_ f: F) -> u32 uses F::E {
 }
 
 // View-mode non-Copy callable parameter wrapped in a closure.
-fn through<F: Fn(u32) -> u32>(_ rest: F) -> u32 uses F::E {
+fn through<F: Droppable + Fn(u32) -> u32>(_ rest: F) -> u32 uses F::E {
     apply(|x: u32| rest(x))
 }
 
 // Explicit `ref` callable parameter wrapped in a closure.
-fn through_ref<F: Fn(u32) -> u32>(_ rest: ref F) -> u32 uses F::E {
+fn through_ref<F: Droppable + Fn(u32) -> u32>(_ rest: ref F) -> u32 uses F::E {
     apply(|x: u32| rest(x))
 }
 
@@ -51,7 +52,7 @@ fn deferred_access_capture() -> u32 {
 }
 
 // Opaque shape capture must diagnose without cascading semantic errors.
-fn pass_opaque<D: Driver>(_ s: D::Step<ref>) {}
+fn pass_opaque<D: Driver>(_ s: D::Step<ref>) { D::consume(s) }
 
 fn capture_opaque<D: Driver>(_ s: D::Step<ref>) {
     let f = || pass_opaque<D>(s)

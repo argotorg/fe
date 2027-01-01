@@ -2384,7 +2384,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 callees.extend(destructors);
             }
             NStatementKind::End { .. } => unreachable!(),
-            NStatementKind::CheckIndex { .. } => {}
+            NStatementKind::OpenCarry { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
 }

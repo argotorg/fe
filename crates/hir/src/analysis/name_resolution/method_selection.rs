@@ -14,7 +14,7 @@ use crate::analysis::{
     ty::{
         binder::Binder,
         canonical::{Canonical, Canonicalized, Solution},
-        closure::{CallableTrait, callable_insts},
+        closure::{CallableTrait, CallableValue, callable_method_candidates},
         fold::TyFoldable as _,
         method_table::{MethodProbe, ProbedMethod, collect_methods, probe_method_with_pending},
         normalize::normalize_from_assumptions,
@@ -151,10 +151,8 @@ pub(crate) fn select_method_candidate<'db>(
     )
 }
 
-/// Selects the method a call `f(..)` of the value `receiver` runs: `call`
-/// of a core callable trait whose receiver is `self`, else `call_mut`
-/// of one whose receiver is `mut self`. Other methods named `call` do not
-/// make a type callable.
+/// Selects a core callable method for `f(..)`, preferring a view receiver,
+/// then a mutable receiver, then an owned receiver.
 pub(crate) fn select_callable_value_method<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
@@ -173,12 +171,13 @@ pub(crate) fn select_callable_value_method<'db>(
             |_, _| true,
         )
     };
-    match select(CallableTrait {
-        mut_receiver: false,
-    }) {
-        Err(MethodSelectionError::NotFound) => select(CallableTrait { mut_receiver: true }),
-        selected => selected,
+    for callable in [CallableTrait::Fn, CallableTrait::FnMut] {
+        let selected = select(callable);
+        if !matches!(selected, Err(MethodSelectionError::NotFound)) {
+            return selected;
+        }
     }
+    select(CallableTrait::FnOnce)
 }
 
 pub(crate) fn select_filtered_method<'db>(
@@ -444,10 +443,9 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
 
     fn assemble_trait_method_candidates(&mut self) {
         let scope_view = self.scope.ingot_view(self.db);
-        // Callable values implement their callable traits without HIR impls.
-        // The shapes are built from the canonical receiver, whose variables
-        // are the ones a candidate's check seeds its table with.
-        for inst in callable_insts(self.db, self.receiver.canonical().value()) {
+        // Intrinsic callable signatures use the canonical receiver's variables.
+        // The candidate check asks the trait solver to confirm eligibility.
+        for inst in callable_method_candidates(self.db, self.receiver.canonical().value()) {
             self.insert_assumption_trait_method_cand(inst);
         }
 
@@ -895,6 +893,26 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             .map(|cand| (cand, self.check_trait_cand(cand)))
             .collect();
         let checked = self.prune_inapplicable_trait_checks(checked);
+        // A pending callable mode can change which competing methods exist
+        // and whether a trait must be visible. Resolve the receiver's mode
+        // before applying visibility. The expression checker retries then.
+        if self.filter == TraitFilter::Any
+            && checked.len() > 1
+            && checked.iter().any(|(candidate, _)| {
+                let AssembledTraitMethodCand::Assumption { inst, .. } = *candidate else {
+                    return false;
+                };
+                let Some(callable) = CallableTrait::of(self.db, inst.def(self.db)) else {
+                    return false;
+                };
+                CallableValue::of(self.db, inst.self_ty(self.db))
+                    .is_some_and(|value| value.eligibility(self.db, callable).is_none())
+            })
+        {
+            return Err(MethodSelectionError::PendingClosureReceiver(
+                self.collect_checked_trait_methods(checked),
+            ));
+        }
         let visible = |(cand, _): &(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)| {
             in_scope(cand.trait_def(self.db))
         };
@@ -1070,6 +1088,13 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 .map(|cand| (cand, self.check_trait_cand(cand)))
                 .collect(),
         );
+        self.collect_checked_trait_methods(checked)
+    }
+
+    fn collect_checked_trait_methods(
+        &self,
+        checked: Vec<(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)>,
+    ) -> AmbiguousTraitMethods<'db> {
         let mut selected = IndexMap::default();
         let mut pending = IndexMap::default();
         let mut diagnostic_traits = ThinVec::new();
@@ -1358,15 +1383,16 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
     }
 
     fn available_traits(&self) -> IndexSet<Trait<'db>> {
-        // A callable value's shapes are intrinsic to its type.
-        let shapes = callable_insts(self.db, self.receiver.canonical().value());
+        // An intrinsic callable candidate makes its trait visible for lookup.
+        let callable_methods =
+            callable_method_candidates(self.db, self.receiver.canonical().value());
         traits_available_for_selection(
             self.db,
             self.scope,
             self.assumptions
                 .implied_trait_defs(self.db)
                 .into_iter()
-                .chain(shapes.iter().map(|inst| inst.def(self.db)))
+                .chain(callable_methods.iter().map(|inst| inst.def(self.db)))
                 // Projection bounds assembled on demand also bring their methods into scope.
                 .chain(self.candidates.traits.iter().filter_map(|cand| match cand {
                     AssembledTraitMethodCand::Assumption { inst, .. } => Some(inst.def(self.db)),
@@ -1386,6 +1412,7 @@ pub enum MethodSelectionError<'db> {
     InvisibleInherentMethod(CallableDef<'db>),
     InvisibleTraitMethod(ThinVec<Trait<'db>>),
     ReceiverTypeMustBeKnown,
+    PendingClosureReceiver(AmbiguousTraitMethods<'db>),
 }
 
 #[derive(Default)]

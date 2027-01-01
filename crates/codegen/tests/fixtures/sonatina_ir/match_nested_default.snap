@@ -40,10 +40,12 @@ func private %deeply_nested_wildcard(v0.@layout_2) -> i8 {
         br_table v8 block5 (0.enumtag(@layout_1) block4);
 
     block4:
-        enum.assert_variant v7 #variant_0;
-        v11.@layout_0 = enum.extract v7 #variant_0 0.i256;
-        v12.enumtag(@layout_0) = enum.tag v11;
-        br_table v12 block7 (0.enumtag(@layout_0) block6);
+        enum.assert_variant v0 #variant_0;
+        v11.@layout_1 = enum.extract v0 #variant_0 0.i256;
+        enum.assert_variant v11 #variant_0;
+        v12.@layout_0 = enum.extract v11 #variant_0 0.i256;
+        v13.enumtag(@layout_0) = enum.tag v12;
+        br_table v13 block7 (0.enumtag(@layout_0) block6);
 
     block5:
         jump block2;

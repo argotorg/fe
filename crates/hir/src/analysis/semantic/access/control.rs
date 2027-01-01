@@ -107,7 +107,8 @@ impl<'db> Uninhabited<'_, 'db> {
             } => self.value(*value),
             NStatementKind::Drop {
                 target: NDropTarget::Place(place),
-            } => self.place(place),
+            }
+            | NStatementKind::OpenCarry { place } => self.place(place),
             NStatementKind::CheckIndex { .. } => false,
         }
     }

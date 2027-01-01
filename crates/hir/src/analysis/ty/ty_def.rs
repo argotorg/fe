@@ -2028,6 +2028,7 @@ pub struct ClosureTy<'db> {
     pub parent_args: Vec<TyId<'db>>,
     /// Environment field types, one per captured binding, in capture order.
     pub captures: Vec<TyId<'db>>,
+    pub(crate) call_kind: ClosureCallKind<'db>,
     /// The parameters' shapes: each an owned value, a view or `mut`
     /// access, or a product of parts.
     pub params: Vec<Shape<'db>>,
@@ -2036,6 +2037,35 @@ pub struct ClosureTy<'db> {
     /// The effects the body uses that its own `with` blocks do not provide:
     /// its row `E`, which the caller of each call provides.
     pub effects: Vec<RowComponent<'db>>,
+}
+
+/// A move in the body or an obligation in the environment requires an
+/// owned call at the definition, even when a later instantiation can copy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub enum ClosureCallKind<'db> {
+    Reusable,
+    Once,
+    Moves(ExprId),
+    Inferred {
+        /// An inference term for a closure whose capture list is still open.
+        captures_open: Option<TyId<'db>>,
+        assumptions: PredicateListId<'db>,
+        reads: Vec<PendingCaptureRead<'db>>,
+        /// Capture indices whose disposal depends on inference.
+        pending_disposal: Vec<usize>,
+        /// A capture already required an owned call at the definition.
+        requires_owned: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct PendingCaptureRead<'db> {
+    pub(crate) site: ExprId,
+    pub(crate) ty: TyId<'db>,
+    /// A deferred operand still needs its parameter's shape.
+    pub(crate) shape: Option<TyId<'db>>,
+    /// A Copy decision already made at the definition for a deferred operand.
+    pub(crate) copy: Option<bool>,
 }
 
 impl<'db> ClosureTy<'db> {
@@ -2151,6 +2181,8 @@ pub enum InvalidCause<'db> {
         max: usize,
         given: usize,
     },
+
+    CarryConstruction(TyId<'db>, AdtRef<'db>),
 
     InvalidConstParamTy,
 
@@ -2515,6 +2547,9 @@ impl InvalidCause<'_> {
                     .unwrap_or_else(|| res.kind_name().into())
             ),
             InvalidCause::ViewPart { view } => format!("ViewPart({})", view.pretty_print(db)),
+            InvalidCause::CarryConstruction(ty, _) => {
+                format!("CarryConstruction({})", ty.pretty_print(db))
+            }
             InvalidCause::NotFullyApplied
             | InvalidCause::ModeNotType
             | InvalidCause::ModeArgNotShape

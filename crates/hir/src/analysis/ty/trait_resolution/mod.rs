@@ -663,7 +663,26 @@ pub(crate) fn goal_query_has_solution<'db>(
     )
 }
 
-pub(crate) fn goal_query_has_no_distinct_solution<'db>(
+/// Ask for the original goal with its inference variables unchanged. A
+/// bounded list of answers may contain only more specific instances.
+pub(crate) fn goal_query_has_unchanged_solution<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    query: &CanonicalGoalQuery<'db>,
+) -> bool {
+    matches!(
+        query_has_solution(
+            db,
+            solve_cx.origin_view(),
+            query.canonical(),
+            Canonical::new(db, query.goal()),
+            TargetSolutionMatch::Unchanged,
+        ),
+        TargetSolutionStatus::Found
+    )
+}
+
+fn goal_query_has_no_distinct_solution<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
@@ -1835,6 +1854,12 @@ pub struct TraitGoalSolution<'db> {
     pub(crate) implementor: ImplementorId<'db>,
 }
 
+impl<'db> Solution<'db, TraitGoalSolution<'db>> {
+    pub(super) fn proves_unchanged(&self, goal: TraitInstId<'db>) -> bool {
+        self.refinements.is_none() && self.value.inst == goal
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TraitSolveCompletion {
     /// The complete least-fixpoint answer set was computed.
@@ -1857,6 +1882,33 @@ pub enum TraitSolveCompletion {
 }
 
 impl TraitSolveCompletion {
+    /// Several proofs can establish the very same trait instance. The
+    /// solver counts proof identities, while inference and disposal need
+    /// the resulting instances. Only a saturated search for a different
+    /// instance may complete a truncated answer set.
+    pub(crate) fn covers_projected_answers<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        solve_cx: TraitSolveCx<'db>,
+        query: &CanonicalGoalQuery<'db>,
+        answers: &IndexSet<Solution<'db, TraitGoalSolution<'db>>>,
+    ) -> bool {
+        if self.is_saturated() {
+            return true;
+        }
+        if !self.hit_root_answer_limit() {
+            return false;
+        }
+        let project = |answer: &Solution<'db, TraitGoalSolution<'db>>| {
+            (Canonical::new(db, answer.value.inst), answer.refinements)
+        };
+        let Some(first) = answers.first().map(project) else {
+            return false;
+        };
+        answers.iter().all(|answer| project(answer) == first)
+            && goal_query_has_no_distinct_solution(db, solve_cx, query, first)
+    }
+
     pub fn is_saturated(self) -> bool {
         matches!(self, Self::Saturated)
     }
@@ -3724,6 +3776,52 @@ fn probe<T>() {}
         assert!(
             matches!(solve.select_impl(&db, goal), Selection::Ambiguous(implementors) if implementors.len() == 2)
         );
+    }
+
+    #[test]
+    fn integer_disposal_does_not_depend_on_width_specific_assumptions() {
+        use crate::analysis::ty::{
+            disposal::{Disposal, ty_discard_status},
+            ownership::marker,
+        };
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "integer_disposal.fe".into(),
+            "carry struct Ticket {}\nfn probe() {}",
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let scope = find_func(&db, top_mod, "probe").scope();
+        let marker = marker(&db, scope).unwrap();
+        let mut table = UnificationTable::new(&db);
+        let integer = table.new_var(TyVarSort::Integral, &Kind::Star);
+        let unknown = table.new_var(TyVarSort::General, &Kind::Star);
+        let ticket = named_struct_ty(&db, top_mod, "Ticket");
+        let pair = |ty| TyId::tuple_with_elems(&db, &[ty, TyId::u256(&db)]);
+        let bound = |ty| TraitInstId::new_simple(&db, marker, vec![pair(ty)]);
+        let narrow = bound(TyId::u8(&db));
+        let wide = bound(TyId::u256(&db));
+        for assumptions in [vec![], vec![narrow, wide], vec![wide, narrow]] {
+            let env = PredicateListId::new(&db, assumptions);
+            assert_eq!(
+                ty_discard_status(&db, scope, env, pair(integer)),
+                Disposal::Proven
+            );
+            assert_eq!(
+                ty_discard_status(&db, scope, env, pair(unknown)),
+                Disposal::Unresolved
+            );
+        }
+
+        // Evidence for two widths does not cover an unknown width. In
+        // particular it cannot discharge the second field's obligation.
+        let carried = |ty| TyId::tuple_with_elems(&db, &[ty, ticket]);
+        let specialized = |ty| TraitInstId::new_simple(&db, marker, vec![carried(ty)]);
+        let env = PredicateListId::new(
+            &db,
+            vec![specialized(TyId::u8(&db)), specialized(TyId::u256(&db))],
+        );
+        assert!(ty_discard_status(&db, scope, env, carried(integer)).may_be_linear());
     }
 
     #[test]

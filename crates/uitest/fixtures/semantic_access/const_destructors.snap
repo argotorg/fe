@@ -22,7 +22,7 @@ error[16-0017]: compile-time destructor in `fn holder_id`
    │ ╰─^ destroying `Holder` may run a `Drop` implementation, which compile-time code cannot
 
 error[16-0017]: compile-time destructor in `fn discard`
-   ┌─ const_destructors.fe:32:37
+   ┌─ const_destructors.fe:32:48
    │
-32 │ const fn discard<T>(_ value: own T) {}
-   │                                     ^^ destroying `T` may run a `Drop` implementation, which compile-time code cannot
+32 │ const fn discard<T: Droppable>(_ value: own T) {}
+   │                                                ^^ destroying `T` may run a `Drop` implementation, which compile-time code cannot

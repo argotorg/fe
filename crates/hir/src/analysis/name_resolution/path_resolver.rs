@@ -305,7 +305,8 @@ impl<'db> PathResError<'db> {
                 MethodSelectionError::InvisibleTraitMethod(traits) => {
                     format!("Trait is not in scope; {} candidate(s).", traits.len())
                 }
-                MethodSelectionError::ReceiverTypeMustBeKnown => {
+                MethodSelectionError::ReceiverTypeMustBeKnown
+                | MethodSelectionError::PendingClosureReceiver(_) => {
                     "Receiver type must be known".to_string()
                 }
             },
@@ -529,7 +530,10 @@ impl<'db> PathResError<'db> {
             }
 
             PathResErrorKind::MethodSelection(err) => match err {
-                MethodSelectionError::ReceiverTypeMustBeKnown => PathResDiag::TypeMustBeKnown(span),
+                MethodSelectionError::ReceiverTypeMustBeKnown
+                | MethodSelectionError::PendingClosureReceiver(_) => {
+                    PathResDiag::TypeMustBeKnown(span)
+                }
                 MethodSelectionError::AmbiguousInherentMethod(candidates) => {
                     PathResDiag::AmbiguousInherentMethod {
                         primary: span,

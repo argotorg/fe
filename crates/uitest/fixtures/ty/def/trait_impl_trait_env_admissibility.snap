@@ -30,6 +30,9 @@ error[6-0003]: trait bound is not satisfied
 error[6-0003]: trait bound is not satisfied
    ┌─ trait_impl_trait_env_admissibility.fe:50:17
    │
+44 │     type Item: Hashable
+   │                -------- required by this associated type bound
+   ·
 50 │     type Item = U
    │                 ^ `U` doesn't implement `Hashable`
 

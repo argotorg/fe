@@ -220,12 +220,16 @@ where
         TraitRefId::new(db, Partial::Present(path))
     }
 
-    /// A generated generic parameter, named so that it cannot shadow a user
-    /// type spelled `name` in the generated signature or body.
-    pub(super) fn type_params_with_trait_bounds<const N: usize>(
+    /// Decoder, byte input and log parameters are borrowed. Spell out their
+    /// opt-out just as in Fe so an impl never demands more than its trait
+    /// when the receiving ingot requires disposal by default.
+    pub(super) fn borrowed_type_params<const N: usize>(
         &self,
         params: [(&str, TraitRefId<'db>); N],
     ) -> (GenericParamListId<'db>, [TypeId<'db>; N]) {
+        let marker = self.path_from_root(self.roots.core, &["marker", "Droppable"]);
+        let relaxed = TraitRefId::new(self.db(), Partial::Present(marker));
+        // Keep generated binders distinct from user types with the same name.
         let idents = params.map(|(name, bound)| (self.generated_ident(name), bound));
         let list = GenericParamListId::new(
             self.db(),
@@ -234,7 +238,10 @@ where
                 .map(|&(ident, bound)| {
                     GenericParam::Type(TypeGenericParam {
                         name: Partial::Present(ident),
-                        bounds: vec![TypeBound::Trait(bound, ModeMarker::None)],
+                        bounds: vec![
+                            TypeBound::Trait(bound, ModeMarker::None),
+                            TypeBound::Relaxed(relaxed),
+                        ],
                         default_ty: None,
                     })
                 })
@@ -377,6 +384,7 @@ where
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn struct_item(
         &mut self,
         name: Partial<IdentId<'db>>,
@@ -385,6 +393,7 @@ where
         generic_params: GenericParamListId<'db>,
         where_clause: WhereClauseId<'db>,
         fields: FieldDefListId<'db>,
+        is_linear: bool,
     ) -> Struct<'db> {
         self.with_item_scope(TrackedItemVariant::Struct(name), |this, id| {
             Struct::new(
@@ -397,6 +406,7 @@ where
                 where_clause,
                 fields,
                 false,
+                is_linear,
                 this.top_mod(),
                 this.origin(),
             )
@@ -417,6 +427,7 @@ where
             self.empty_generic_params(),
             self.empty_where_clause(),
             fields,
+            false,
         )
     }
 

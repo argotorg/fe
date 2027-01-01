@@ -1,5 +1,5 @@
-// A closure captures by copy or move, reads its captures only, and is
-// called with the shape its callee expects.
+// A closure captures by copy or move. Its captures are immutable.
+// Each argument must match the mode the callee expects.
 use core::iter::Collection
 
 struct Account { balance: u256 }

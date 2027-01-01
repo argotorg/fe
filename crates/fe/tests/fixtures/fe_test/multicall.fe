@@ -61,7 +61,7 @@ pub contract Box uses (ctx: Ctx, call: mut Call) {
 }
 
 fn entry<M>(_ message: own M) -> Bytes
-where M: MsgVariant<Sol> + Encode<Sol>
+where M: MsgVariant<Sol> + Encode<Sol> + Droppable
 {
     Bytes::from_payload(source: encode_msg_calldata(message).span())
 }

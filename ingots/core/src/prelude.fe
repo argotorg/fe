@@ -1,7 +1,10 @@
+#![default_bounds()]
+
 pub use super::{
     clone::Clone,
     default::Default,
-    marker::{Copy, Snapshot},
+    functional::FnOnce,
+    marker::{Copy, Droppable, Snapshot},
     error::ErrorVariant,
     map::HashMap,
     message::MsgVariant,

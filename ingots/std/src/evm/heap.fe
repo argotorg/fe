@@ -26,7 +26,7 @@
 //!
 //! Heap updates visit `O(log n)` elements. Each element is read or written
 //! in full, so storage accesses also scale with its native storage footprint.
-use core::marker::Clearable
+use core::marker::{Clearable, Droppable}
 use core::ops::{Eq, Ord}
 use super::effects::{RawStorage, revert_error, storage_at}
 use super::storage_map::StorageMap
@@ -76,9 +76,9 @@ impl<T: Ord> Ord for Reverse<T> {
 /// A min-heap of `T` in storage: `root` and `pop` return the smallest
 /// element. Like any storage collection it lives at its storage place, and
 /// its operations reach its items through `self`.
-pub struct StorageHeap<T> { len: u256, items: StorageMap<u256, T> }
+pub struct StorageHeap<T: Droppable> { len: u256, items: StorageMap<u256, T> }
 
-impl<T> StorageHeap<T> {
+impl<T: Droppable> StorageHeap<T> {
     /// The heap whose length is stored at `slot`.
     ///
     /// The caller must ensure that nothing the compiler allocates, such as a

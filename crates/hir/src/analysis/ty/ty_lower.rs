@@ -36,10 +36,10 @@ use super::{
     visitor::TyVisitor,
 };
 use crate::analysis::name_resolution::{
-    NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
-    resolve_ident_to_bucket, resolve_path, resolve_path_with_minter, resolve_type_path_definition,
-    resolve_type_position_path_with_minter, resolve_valid_trait_path,
-    traits_in_scope::declared_super_traits,
+    NameDomain, NameResKind, PathRes, ResolvedVariant, TypePosition,
+    path_resolver::PathResolutionResult, resolve_ident_to_bucket, resolve_path,
+    resolve_path_with_minter, resolve_type_path_definition, resolve_type_position_path_with_minter,
+    resolve_valid_trait_path, traits_in_scope::declared_super_traits,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -950,15 +950,7 @@ pub(crate) fn lower_const_body_path<'db>(
                 _ => return None,
             },
             Ok(PathRes::EnumVariant(variant)) if variant.ty.is_unit_variant_only_enum(db) => {
-                const_ty_from_sem_const(
-                    db,
-                    enum_const(
-                        db,
-                        variant.ty,
-                        VariantIndex(variant.variant.idx),
-                        Box::new([]),
-                    ),
-                )
+                lower_const_unit_variant(db, body.scope(), variant)
             }
             _ => return None,
         },
@@ -1224,19 +1216,30 @@ fn lower_non_type_path_resolution<'db>(
         PathRes::EnumVariant(variant)
             if position == TypePosition::GenericArg && variant.ty.is_unit_variant_only_enum(db) =>
         {
-            let const_ty = const_ty_from_sem_const(
-                db,
-                enum_const(
-                    db,
-                    variant.ty,
-                    VariantIndex(variant.variant.idx),
-                    Box::new([]),
-                ),
-            );
-            TyId::const_ty(db, const_ty)
+            TyId::const_ty(db, lower_const_unit_variant(db, scope, variant))
         }
         res => TyId::invalid(db, InvalidCause::NotAType(res)),
     }
+}
+
+fn lower_const_unit_variant<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    variant: ResolvedVariant<'db>,
+) -> ConstTyId<'db> {
+    let adt = super::adt_def::AdtRef::Enum(variant.variant.enum_);
+    if !adt.permits_construction_from(db, scope) {
+        return ConstTyId::invalid(db, InvalidCause::CarryConstruction(variant.ty, adt));
+    }
+    const_ty_from_sem_const(
+        db,
+        enum_const(
+            db,
+            variant.ty,
+            VariantIndex(variant.variant.idx),
+            Box::new([]),
+        ),
+    )
 }
 
 fn lower_hir_ty_cycle_initial<'db>(
