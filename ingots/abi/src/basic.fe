@@ -1,5 +1,6 @@
+use core::codec::offsets::Offsets
 use core::{AsBytes, ByteWriter}
-use core::codec::{ByteCursor, ByteSeq, ByteSink, HeadScan, write_be_u256}
+use core::codec::{ByteCursor, ByteSeq, ByteSink, write_be_u256}
 use core::marker::{Copy, Droppable}
 use core::num::{IntDowncast, IntWord}
 use core::option::Option
@@ -70,7 +71,9 @@ fn read_integer<T: IntWord, S: SolInput>(
     }
 }
 
-fn write_word<K: ByteSink>(_ sink: own K, _ word: u256) -> Result<SolError, K> {
+fn write_word<K: ByteSink>(_ sink: own K, _ word: u256) -> Result<SolError, K>
+uses K::E
+{
     match write_be_u256(sink, word) {
         Result::Ok(s) => Result::Ok(s),
         Result::Err(e) => Result::Err(SolError::from_codec(e)),
@@ -107,7 +110,9 @@ impl SolEncode for () {
         0
     }
 
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         Result::Ok(sink)
     }
 }
@@ -141,7 +146,9 @@ impl SolEncode for bool {
         WORD_BYTES
     }
 
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, if self { 1 } else { 0 })
     }
 }
@@ -197,7 +204,9 @@ impl SolEncode for u8 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self as u256)
     }
 }
@@ -224,7 +233,9 @@ impl SolEncode for u16 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self as u256)
     }
 }
@@ -251,7 +262,9 @@ impl SolEncode for u32 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self as u256)
     }
 }
@@ -278,7 +291,9 @@ impl SolEncode for u64 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self as u256)
     }
 }
@@ -305,7 +320,9 @@ impl SolEncode for u128 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self as u256)
     }
 }
@@ -332,7 +349,9 @@ impl SolEncode for u256 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self)
     }
 }
@@ -359,7 +378,9 @@ impl SolEncode for usize {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self as u256)
     }
 }
@@ -388,7 +409,9 @@ impl SolEncode for i8 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self.downcast_unchecked())
     }
 }
@@ -415,7 +438,9 @@ impl SolEncode for i16 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self.downcast_unchecked())
     }
 }
@@ -442,7 +467,9 @@ impl SolEncode for i32 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self.downcast_unchecked())
     }
 }
@@ -469,7 +496,9 @@ impl SolEncode for i64 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self.downcast_unchecked())
     }
 }
@@ -496,7 +525,9 @@ impl SolEncode for i128 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self.downcast_unchecked())
     }
 }
@@ -523,7 +554,9 @@ impl SolEncode for i256 {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self.downcast_unchecked())
     }
 }
@@ -550,7 +583,9 @@ impl SolEncode for isize {
     fn encoded_len(self) -> usize {
         WORD_BYTES
     }
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         write_word(sink, self.downcast_unchecked())
     }
 }
@@ -601,7 +636,9 @@ impl<T: SolEncode + Copy, const N: usize> SolEncode for [T; N] {
         total
     }
 
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         if N == 0 {
             return Result::Ok(sink)
         }
@@ -692,7 +729,7 @@ impl<T: SolDecode + Copy + core::Default, const N: usize> SolDecode for [T; N] {
 
         // Check the whole head before decoding any element. Read the offsets
         // again in source order so errors in earlier elements still come first.
-        var scan = HeadScan::new(Self::HEAD_SIZE, span.len())
+        var scan = Offsets::new(Self::HEAD_SIZE, span.len())
         var i: usize = 0
         while i < N {
             let off = match input.offset_at(span, i * WORD_BYTES) {
@@ -704,7 +741,7 @@ impl<T: SolDecode + Copy + core::Default, const N: usize> SolDecode for [T; N] {
             scan = match scan.step(off) {
                 Result::Ok(s) => s,
                 Result::Err(e) => {
-                    return Result::Err(SolError::from_codec(e))
+                    return Result::Err(SolError::Offsets(e))
                 },
             }
             i += 1
@@ -712,7 +749,7 @@ impl<T: SolDecode + Copy + core::Default, const N: usize> SolDecode for [T; N] {
         match scan.finish() {
             Result::Ok(_) => {},
             Result::Err(e) => {
-                return Result::Err(SolError::from_codec(e))
+                return Result::Err(SolError::Offsets(e))
             },
         }
         var start = match input.offset_at(span, 0) {

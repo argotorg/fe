@@ -4,10 +4,12 @@ use core::default::Default
 use core::marker::{Copy, Droppable}
 use core::num::IntDowncast
 use core::ops::Eq
+use core::ptr::MemSpan
 use core::result::Result
 use ingot::error::SolError
 use ingot::layout::{
     bounds,
+    full_span,
     MAX_SOL_OFFSET,
     SolCompat,
     SolDecode,
@@ -95,7 +97,9 @@ impl SolEncode for SolAddress {
         WORD_BYTES
     }
 
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         if self.inner >> 160 != 0 {
             sink.abort()
             return Result::Err(SolError::NonCanonical { word: self.inner })
@@ -200,7 +204,9 @@ impl<const N: usize> SolEncode for SolFixedBytes<N> {
         WORD_BYTES
     }
 
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         let w = match self.word() {
             Result::Ok(v) => v,
             Result::Err(e) => {
@@ -284,7 +290,9 @@ fn encode_dyn_bytes_body<const MAX: usize, K: ByteSink>(
     _ data: [u8; MAX],
     _ len: usize,
     _ sink: own K,
-) -> Result<SolError, K> {
+) -> Result<SolError, K>
+uses K::E
+{
     let padded = match align_up(len, WORD_BYTES) {
         Result::Ok(v) => v,
         Result::Err(e) => {
@@ -367,6 +375,25 @@ fn bytes_len<S: SolInput>(
     Result::Ok(len)
 }
 
+fn borrow_bytes(_ body: MemSpan, _ canonical: bool) -> Result<SolError, ref MemSpan> {
+    match bytes_len(body, full_span(body), MAX_SOL_OFFSET, canonical) {
+        Result::Ok(len) => Result::Ok(ref body.slice(offset: WORD_BYTES, len: len)),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+/// Borrow just the payload of a bytes body starting at its length word.
+/// Accept omitted padding and trailing bytes, as for permissive decoding.
+pub fn borrow_bytes_permissive(_ body: MemSpan) -> Result<SolError, ref MemSpan> {
+    borrow_bytes(body, false)
+}
+
+/// Require exact framing and zero padding before lending the payload.
+/// The returned slice stays borrowed from the original allocation.
+pub fn borrow_bytes_canonical(_ body: MemSpan) -> Result<SolError, ref MemSpan> {
+    borrow_bytes(body, true)
+}
+
 fn bytes_view<S: ByteSeq + Droppable>(_ cursor: own ByteCursor<S>, _ canonical: bool) -> Result<
     SolError,
     ByteCursor<S>,
@@ -436,7 +463,9 @@ impl<const MAX: usize> SolEncode for SolDynBytes<MAX> {
         checked_add_len(WORD_BYTES, padded)
     }
 
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         encode_dyn_bytes_body(self.data, self.len, sink)
     }
 }
@@ -581,7 +610,9 @@ impl<const MAX: usize> SolEncode for SolDynString<MAX> {
         checked_add_len(WORD_BYTES, padded)
     }
 
-    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K> {
+    fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
+    {
         encode_dyn_bytes_body(self.data, self.len, sink)
     }
 }

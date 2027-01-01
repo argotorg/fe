@@ -1,6 +1,6 @@
 use core::AsBytes
 use core::codec::{ByteCursor, ByteSeq, ByteSink, CodecError}
-use core::marker::{Copy, Droppable}
+use core::marker::Copy
 use core::num::IntDowncast
 use core::ops::CheckedAdd
 use core::option::Option
@@ -48,18 +48,18 @@ pub trait SolLayout {
     const IS_PARAM_LIST: bool
 }
 
-/// Canonical Solidity ABI encoder into any `core::codec::ByteSink`.
+/// The destination supplies the effects needed to encode the value.
 pub trait SolEncode: SolLayout {
     fn encoded_len(self) -> usize
     fn encode_to<K: ByteSink>(self, _ sink: own K) -> Result<SolError, K>
+    uses K::E
 }
 
 /// Solidity ABI decoder with explicit offset-table policy separation:
 /// - `decode_permissive`: matches `solc` calldata decoding (allows gaps,
 ///   unaligned offsets, absent zero padding, and trailing bytes while keeping
 ///   scalar canonicality strict).
-/// - `decode_canonical`: enforces strict canonical framing (`HeadScan`
-///   contiguous monotonic offsets, zero padding, and exact cursor exhaustion).
+/// - `decode_canonical`: enforces strict canonical framing (monotone offsets, zero padding, and exact cursor exhaustion).
 pub trait SolDecode: SolLayout {
     /// Borrow one source and pass only the positions to each child decoder.
     fn read_permissive<I: SolInput>(_ input: I, _ span: SolSpan<I>) -> Result<SolError, Self>
@@ -79,6 +79,10 @@ pub trait SolDecode: SolLayout {
 pub struct SolSpan<I> { start: usize, len: usize }
 impl<I> Copy for SolSpan<I> {}
 
+pub(ingot) fn full_span<S: ByteSeq>(_ src: S) -> SolSpan<S> {
+    SolSpan { start: 0, len: src.byte_len() }
+}
+
 pub(ingot) fn bounds<S: ByteSeq>(_ cursor: ByteCursor<S>) -> SolSpan<ByteCursor<S>> {
     SolSpan { start: cursor.position(), len: cursor.remaining() }
 }
@@ -86,6 +90,13 @@ pub(ingot) fn bounds<S: ByteSeq>(_ cursor: ByteCursor<S>) -> SolSpan<ByteCursor<
 impl<I> SolSpan<I> {
     pub fn len(self) -> usize {
         self.len
+    }
+
+    fn fits(self, _ end: usize, _ at: usize, _ width: usize) -> bool {
+        self.start <= end
+            && self.len <= end - self.start
+            && at <= self.len
+            && width <= self.len - at
     }
 
     pub fn require(self, _ size: usize, _ exact: bool) -> Result<SolError, ()> {
@@ -161,9 +172,27 @@ pub trait SolInput {
     }
 }
 
+// Pass a borrowed source straight to the decoder. A range can originate
+// from another source of the same type, so check it against this one too.
+impl<S: ByteSeq> SolInput for S {
+    fn byte_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u8> {
+        if !span.fits(self.byte_len(), at, 1) {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        Result::Ok(<S as ByteSeq>::byte_at(self, span.start + at))
+    }
+
+    fn word_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u256> {
+        if !span.fits(self.byte_len(), at, WORD_BYTES) {
+            return Result::Err(SolError::from_codec(CodecError::Truncated))
+        }
+        Result::Ok(self.be_uint_at<32>(span.start + at))
+    }
+}
+
 impl<S: ByteSeq> SolInput for ByteCursor<S> {
     fn byte_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u8> {
-        if at >= span.len || span.start < self.position() {
+        if span.start < self.position() || !span.fits(self.end(), at, 1) {
             return Result::Err(SolError::from_codec(CodecError::Truncated))
         }
         match self.peek_at(span.start - self.position() + at) {
@@ -173,7 +202,7 @@ impl<S: ByteSeq> SolInput for ByteCursor<S> {
     }
 
     fn word_at(self, _ span: SolSpan<Self>, _ at: usize) -> Result<SolError, u256> {
-        if at > span.len || WORD_BYTES > span.len - at || span.start < self.position() {
+        if span.start < self.position() || !span.fits(self.end(), at, WORD_BYTES) {
             return Result::Err(SolError::from_codec(CodecError::Truncated))
         }
         match self.peek_be_uint_at<32>(span.start - self.position() + at) {
@@ -208,7 +237,9 @@ pub fn sol_return_len<T: SolEncode>(_ value: T) -> usize {
 pub fn encode_sol_return_to<T: SolEncode, K: ByteSink>(_ value: T, _ sink: own K) -> Result<
     SolError,
     K::Output,
-> {
+>
+uses K::E
+{
     let offset = return_offset<T>()
     if offset == 0 {
         return encode_sol_to(value, sink)
@@ -223,7 +254,9 @@ pub fn encode_sol_return_to<T: SolEncode, K: ByteSink>(_ value: T, _ sink: own K
 pub fn encode_sol_to<T: SolEncode, K: ByteSink>(_ val: T, _ sink: own K) -> Result<
     SolError,
     K::Output,
-> {
+>
+uses K::E
+{
     let s1 = match val.encode_to(sink) {
         Result::Ok(s) => s,
         Result::Err(e) => {
@@ -237,19 +270,13 @@ pub fn encode_sol_to<T: SolEncode, K: ByteSink>(_ val: T, _ sink: own K) -> Resu
 }
 
 /// Decodes `T` from `src` under the permissive (`solc`-compatible) policy.
-pub fn decode_sol_permissive<T: SolDecode, S: ByteSeq + Droppable>(_ src: own S) -> Result<
-    SolError,
-    T,
-> {
-    T::decode_permissive(ByteCursor::new(src))
+pub fn decode_sol_permissive<T: SolDecode, S: ByteSeq>(_ src: S) -> Result<SolError, T> {
+    T::read_permissive(src, full_span(src))
 }
 
 /// Decodes `T` from `src` under the strict canonical policy.
-pub fn decode_sol_canonical<T: SolDecode, S: ByteSeq + Droppable>(_ src: own S) -> Result<
-    SolError,
-    T,
-> {
-    T::decode_canonical(ByteCursor::new(src))
+pub fn decode_sol_canonical<T: SolDecode, S: ByteSeq>(_ src: S) -> Result<SolError, T> {
+    T::read_canonical(src, full_span(src))
 }
 
 /// Returns the head width occupied by a field of type `T` inside an enclosing
