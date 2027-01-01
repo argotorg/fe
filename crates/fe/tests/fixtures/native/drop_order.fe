@@ -326,11 +326,11 @@ struct Wrap<T> {
     value: T,
 }
 
-struct Guard<F> {
+struct Guard<F: Droppable> {
     f: F,
 }
 
-impl<F> Drop for Guard<F> {
+impl<F: Droppable> Drop for Guard<F> {
     fn drop(own self) {
         put(103)
     }
@@ -408,7 +408,7 @@ fn deferred_order() {
     first = noisy(97)
 }
 
-fn generic<T>(_ value: own T, _ keep: bool) -> Option<T> {
+fn generic<T: Droppable>(_ value: own T, _ keep: bool) -> Option<T> {
     if keep { Option::Some(value) } else { Option::None }
 }
 

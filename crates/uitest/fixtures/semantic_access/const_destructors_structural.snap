@@ -17,7 +17,7 @@ error[16-0017]: compile-time destructor in `fn drop_generic_token_array`
    │                                                                        ^^ destroying `[Token; const N: usize]` may run a `Drop` implementation, which compile-time code cannot
 
 error[16-0017]: compile-time destructor in `fn drop_generic_wrapper`
-   ┌─ const_destructors_structural.fe:57:63
+   ┌─ const_destructors_structural.fe:57:87
    │
-57 │ const fn drop_generic_wrapper<F: HasOut>(_ w: own Wrapper<F>) {}
-   │                                                               ^^ destroying `Wrapper<F>` may run a `Drop` implementation, which compile-time code cannot
+57 │ const fn drop_generic_wrapper<F: HasOut>(_ w: own Wrapper<F>) where F::Out: Droppable {}
+   │                                                                                       ^^ destroying `Wrapper<F>` may run a `Drop` implementation, which compile-time code cannot

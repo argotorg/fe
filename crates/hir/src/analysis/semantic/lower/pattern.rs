@@ -78,6 +78,7 @@ struct DecisionTreeProjectionCache<'db> {
     place: Option<(SPlace<'db>, Option<AddressSpace>, TyId<'db>)>,
     /// Whether the matched place's tests read its value (`inspected`).
     inspected: bool,
+    selected: Vec<(ProjectionPath<'db>, ConstructorKind<'db>)>,
 }
 
 fn assigned_pattern_child_carrier_ty<'db>(
@@ -160,6 +161,7 @@ impl<'db> DecisionTreeProjectionCache<'db> {
             carrier_tys: vec![(ProjectionPath::default(), root_ty)],
             place,
             inspected,
+            selected: Vec::new(),
         };
         for root in roots {
             cache.collect_pattern_carrier_tys(
@@ -358,6 +360,19 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
     pub(super) fn bind_pattern(&mut self, pat: PatId, source: PatternSource<'db>) {
         let root = self.validated_root(pat);
+        let (place, ty) = match &source {
+            PatternSource::Value(value) => (SPlace::new(value.value), value.carrier_ty.0),
+            PatternSource::Place { place, ty, .. } => (place.clone(), *ty),
+        };
+        if self.may_be_linear(ty) && self.pattern_has_alternatives(root) {
+            let success = self.new_block();
+            let impossible = self.new_block();
+            self.lower_pattern_branch(pat, source, success, impossible);
+            self.set_synthetic_terminator(impossible, STerminatorKind::Unreachable);
+            self.switch_to(success);
+            return;
+        }
+        self.open_pattern(pat, root, place, ty, &ProjectionPath::default(), &[]);
         match source {
             PatternSource::Value(value) => self.bind_validated_pattern(root, value),
             PatternSource::Place {
@@ -366,6 +381,16 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 provider,
                 ..
             } => self.bind_validated_pattern_place(root, place, provider, ty),
+        }
+    }
+
+    fn pattern_has_alternatives(&self, pat: ValidatedPatId) -> bool {
+        match self.typed_body.pattern_store().node(pat).kind() {
+            ValidatedPatKind::Or(_) => true,
+            ValidatedPatKind::Constructor { fields, .. } => fields
+                .iter()
+                .any(|&field| self.pattern_has_alternatives(field)),
+            ValidatedPatKind::Wildcard { .. } => false,
         }
     }
 
@@ -727,6 +752,105 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         }
     }
 
+    fn validated_pat_has_access_binding(&self, pat: ValidatedPatId) -> bool {
+        let store = self.typed_body.pattern_store();
+        match store.node(pat).kind() {
+            ValidatedPatKind::Wildcard {
+                binding: Some(binding),
+            } => matches!(
+                self.typed_body.pat_binding_mode(binding.representative_pat),
+                Some(PatBindingMode::Access { .. })
+            ),
+            ValidatedPatKind::Wildcard { binding: None } => false,
+            ValidatedPatKind::Constructor { fields, .. } => fields
+                .iter()
+                .any(|&field| self.validated_pat_has_access_binding(field)),
+            ValidatedPatKind::Or(pats) => pats
+                .iter()
+                .any(|&inner| self.validated_pat_has_access_binding(inner)),
+        }
+    }
+
+    /// Marks explicit constructors on the selected pattern, before moving
+    /// its bindings. Tests and wildcard arms cannot open a shell.
+    fn open_pattern(
+        &mut self,
+        origin: PatId,
+        pat: ValidatedPatId,
+        place: SPlace<'db>,
+        ty: TyId<'db>,
+        path: &ProjectionPath<'db>,
+        selected: &[(ProjectionPath<'db>, ConstructorKind<'db>)],
+    ) {
+        if ty.as_capability(self.db).is_some()
+            || place
+                .path
+                .iter()
+                .any(|step| matches!(step, crate::projection::Projection::Deref))
+        {
+            return;
+        }
+        let store = self.typed_body.pattern_store();
+        match store.node(pat).kind() {
+            ValidatedPatKind::Wildcard { .. } => {}
+            ValidatedPatKind::Or(alternatives) => {
+                if let Some(&matched) = alternatives
+                    .iter()
+                    .find(|&&alternative| pattern_matches_path(store, alternative, path, selected))
+                {
+                    self.open_pattern(origin, matched, place, ty, path, selected);
+                }
+            }
+            ValidatedPatKind::Constructor { ctor, fields } => {
+                if matches!(ctor, ConstructorKind::Literal(..)) {
+                    return;
+                }
+                let ty = normalize_ty(self.db, ty, self.body.scope(), self.assumptions);
+                if ty
+                    .adt_def(self.db)
+                    .is_some_and(|adt| adt.adt_ref(self.db).is_linear(self.db))
+                    && !self.validated_pat_has_access_binding(pat)
+                {
+                    self.push_stmt(
+                        SemOrigin::Pat(origin),
+                        SStmtKind::OpenCarry {
+                            place: place.clone(),
+                        },
+                    );
+                }
+                for (idx, &field) in fields.iter().enumerate() {
+                    let (projection, projection_step) = pattern_child_projection(*ctor, idx);
+                    let mut child = place.clone();
+                    child.path.push(semantic_projection(&projection));
+                    let mut child_path = path.clone();
+                    child_path.push(projection);
+                    let ty = project_pattern_child_source_ty(self.db, ty, projection_step);
+                    self.open_pattern(origin, field, child, ty, &child_path, selected);
+                }
+            }
+        }
+    }
+
+    fn open_leaf_pattern(&mut self, pat: PatId, projections: &DecisionTreeProjectionCache<'db>) {
+        let (place, ty) = match &projections.place {
+            Some((place, _, ty)) => (place.clone(), *ty),
+            None => {
+                let value = projections
+                    .get(&ProjectionPath::default())
+                    .expect("root occurrence");
+                (SPlace::new(value.value), value.carrier_ty.0)
+            }
+        };
+        self.open_pattern(
+            pat,
+            self.validated_root(pat),
+            place,
+            ty,
+            &ProjectionPath::default(),
+            &projections.selected,
+        );
+    }
+
     /// Binds `pat` to the component `place`: its access for a `ref` or `mut`
     /// binding, or its value.
     fn bind_place_component(
@@ -812,8 +936,9 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 } => {
                     let bindings = self.binding_locals.clone();
                     self.push_drop_scope(true);
-                    self.bind_decision_tree_leaf(leaf, projections);
                     let arm = &arms[leaf.arm_index];
+                    self.open_leaf_pattern(arm.pat, projections);
+                    self.bind_decision_tree_leaf(leaf, projections);
                     let arm_value = self.lower_expr(arm.body);
                     let falls = !self.is_terminated(self.current);
                     if falls {
@@ -836,9 +961,10 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     then_bb,
                     else_bb,
                     bind,
-                    ..
+                    pat,
                 } => {
                     if leaf.arm_index == 0 {
+                        self.open_leaf_pattern(pat, projections);
                         if bind {
                             self.bind_decision_tree_leaf(leaf, projections);
                         }
@@ -988,9 +1114,14 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         }
 
         let mut join_reachable = false;
-        for (_, subtree, block) in case_blocks {
+        for (case, subtree, block) in case_blocks {
             self.switch_to(block);
             let mut subtree_projections = projections.clone();
+            if let Case::Constructor(ctor) = case {
+                subtree_projections
+                    .selected
+                    .push((switch.occurrence.clone(), *ctor));
+            }
             join_reachable |= self.lower_decision_tree(subtree, &mut subtree_projections, target);
         }
         join_reachable
@@ -1040,26 +1171,29 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         if let Some(value) = projections.get(path) {
             return value;
         }
-        // A test of what an inspected place's access reaches reads only that,
-        // through a read access on its path.
+        // Inspect the tested component at its original place. Projecting
+        // a non-Copy payload out of a temporary inspection would move it
+        // into a second owner. Bindings take it only on the selected edge.
         if projections.inspected
             && let Some((place, _, ty)) = projections.place.clone()
-            && let (place, ty, true) = pattern_place_component(self.db, place, ty, path)
         {
-            let ty = TyId::borrow_ref_of(self.db, ty);
-            let value = self.emit_expr_with_origin(
-                origin,
-                ty,
-                SExpr::Borrow {
-                    place,
-                    kind: BorrowKind::Ref,
-                    provider: None,
-                },
-            );
+            let (place, ty, behind_access) = pattern_place_component(self.db, place, ty, path);
+            let (ty, read) = if behind_access {
+                (
+                    TyId::borrow_ref_of(self.db, ty),
+                    SExpr::Borrow {
+                        place,
+                        kind: BorrowKind::Ref,
+                        provider: None,
+                    },
+                )
+            } else {
+                (ty, SExpr::InspectPlace { place })
+            };
+            let value = self.emit_expr_with_origin(origin, ty, read);
             return self.owned_pattern_value(value, ty);
         }
-        // A test reads a matched place through a read access of it, which
-        // its last test closes, or reads an inspected place's value.
+        // A borrowed match reuses one access until the last test.
         if projections.entries.is_empty()
             && let Some((place, provider, _)) = projections.place.clone()
         {
@@ -1067,14 +1201,10 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             let carrier_ty = projections
                 .carrier_ty(&root_path)
                 .expect("a matched place has a root carrier type");
-            let read = if projections.inspected {
-                SExpr::InspectPlace { place }
-            } else {
-                SExpr::Borrow {
-                    place,
-                    kind: BorrowKind::Ref,
-                    provider,
-                }
+            let read = SExpr::Borrow {
+                place,
+                kind: BorrowKind::Ref,
+                provider,
             };
             let value = self.emit_expr_with_origin(origin, carrier_ty, read);
             projections.insert(
@@ -1291,6 +1421,55 @@ fn through_access<'db>(
     }
     *ty = target;
     true
+}
+
+fn pattern_child_projection<'db>(
+    constructor: ConstructorKind<'db>,
+    field_idx: usize,
+) -> (Projection<'db>, PatternProjectionStep<'db>) {
+    match constructor {
+        ConstructorKind::Variant(variant, enum_ty) => (
+            Projection::VariantField {
+                variant,
+                enum_ty,
+                field_idx,
+            },
+            PatternProjectionStep::VariantField { variant, field_idx },
+        ),
+        ConstructorKind::Type(_) => (
+            Projection::Field(field_idx),
+            PatternProjectionStep::Field(field_idx),
+        ),
+        ConstructorKind::Literal(..) => unreachable!("literal pattern has no children"),
+    }
+}
+
+/// Selects an or-pattern alternative using the constructors already tested
+/// on the route to its match leaf.
+fn pattern_matches_path<'db>(
+    store: &PatternStore<'db>,
+    pat: ValidatedPatId,
+    path: &ProjectionPath<'db>,
+    selected: &[(ProjectionPath<'db>, ConstructorKind<'db>)],
+) -> bool {
+    match store.node(pat).kind() {
+        ValidatedPatKind::Wildcard { .. } => true,
+        ValidatedPatKind::Or(pats) => pats
+            .iter()
+            .any(|&pat| pattern_matches_path(store, pat, path, selected)),
+        ValidatedPatKind::Constructor { ctor, fields } => {
+            (matches!(ctor, ConstructorKind::Type(_))
+                || selected
+                    .iter()
+                    .any(|(tested, matched)| tested == path && matched == ctor))
+                && fields.iter().enumerate().all(|(idx, &field)| {
+                    let (projection, _) = pattern_child_projection(*ctor, idx);
+                    let mut child = path.clone();
+                    child.push(projection);
+                    pattern_matches_path(store, field, &child, selected)
+                })
+        }
+    }
 }
 
 /// A decision-tree path step as a place's projection.

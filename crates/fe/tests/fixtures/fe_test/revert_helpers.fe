@@ -226,7 +226,7 @@ fn test_revert_empty_and_revert_bytes() uses (evm: mut Evm, call: mut Call) {
 
 fn forward<M>(_ forwarder: Address, _ target: Address, _ inner: own M) -> CallOutcome
 uses (call: mut Call)
-where M: MsgVariant<Sol> + Encode<Sol>
+where M: MsgVariant<Sol> + Encode<Sol> + Droppable
 {
     let data = std::evm::encode_msg_calldata(inner)
     forwarder
@@ -424,7 +424,7 @@ uses (evm: mut Evm, call: mut Call)
 
 fn raw_call_mock<M>(_ mock: Address, _ message: own M) -> bool
 uses (evm: mut Evm)
-where M: MsgVariant<Sol> + Encode<Sol>
+where M: MsgVariant<Sol> + Encode<Sol> + Droppable
 {
     let data = std::evm::encode_msg_calldata(message)
     var ret = ptr::MemBuffer::empty()

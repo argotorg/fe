@@ -1,11 +1,114 @@
 # Destruction and memory owners
 
-Every owned value is destroyed exactly once, when its owner gives it up. No
-call is written for it: the compiler inserts each destruction where the
-value's lifetime ends, and a type that holds a resource releases it in its
-`core::ops::Drop` implementation.
+An owned value can move to another owner, be consumed explicitly or be
+destroyed when its lifetime ends. Fe checks whether it may be left for
+automatic destruction. A type can also supply a cleanup function to run
+at that point.
+
+## When an operation needs an answer
+
+A carried value must be accounted for on every normally returning path.
+Write `carry` on the same line as `struct` or `enum`.
+For example, an accepted call may leave the service responsible for a reply
+even after it has computed the result.
+
+```fe
+pub carry struct Pending { slot: usize }
+
+impl Pending {
+    pub fn finish(own self, _ answer: u32) -> (usize, u32) {
+        let Pending { slot } = self
+        (slot, answer)
+    }
+}
+
+fn relay<T>(_ value: own T) -> T { value }
+```
+
+With the [current prelude](../../ingots/core/src/prelude.fe), `relay` can
+transfer a `Pending`. Its new owner still owes the reply. Calling `finish`
+twice would reuse a moved value. Returning early without passing it on,
+overwriting it or discarding it with `_` would lose the obligation.
+
+Only the defining module can construct a `Pending` or open one with an
+owned pattern. Opening consumes the enclosing obligation. Each carried
+field must still be accounted for. An ordinary struct or enum containing
+a carried value inherits the obligation through that field.
+
+A carried enum follows the same rule. An owning pattern opens the selected
+variant and transfers responsibility for its payload.
+
+```fe
+carry enum Reply { Waiting, Ready(Pending) }
+
+fn settle(_ reply: own Reply) {
+    match reply {
+        Reply::Ready(pending) => { let Pending { slot: _ } = pending }
+        Reply::Waiting => ()
+    }
+}
+```
+
+Replacing the last pattern with `_` selects the same arm but leaves
+the enum itself unconsumed. Writing `Reply::Ready(_)` would lose the pending
+reply inside it.
+
+Fe checks how the value is used. The service must still put the answer in
+the right slot. The check promises neither eventual service nor cleanup
+after a panic.
+
+## Which generic functions can discard a value?
+
+`Droppable` grants permission to leave a value behind. Fe derives this
+permission from the owned parts of an ordinary value. A `carry struct`
+does not have it, even when all of its fields do. Both `Copy` and `Drop`
+require `Droppable`.
+
+```fe
+fn discard<T: Droppable>(_ unused: own T) {}
+fn transfer<T: ?Droppable>(_ value: own T) -> T { value }
+```
+
+A handwritten header at the root of an ingot sets the bounds for new
+type parameters throughout that ingot. The header replaces the core
+prelude's choice. Both the shipped core and its prelude use
+`#![default_bounds()]`, which adds no requirements. A nested module
+cannot replace the header.
+
+```fe
+#![default_bounds(core::marker::Droppable, core::marker::Clearable)]
+use core::marker::Clearable
+
+fn relay<T: ?Droppable + ?Clearable>(_ value: own T) -> T { value }
+fn keep_clear<T: ?Droppable>(_ value: own T) -> T { value }
+```
+
+Here an unqualified type parameter requires both permissions. The first
+function can transfer a carried value. The second still requires a type
+that can be cleared by zeroing. Each `?Trait` removes only that implicit
+bound on the declared parameter. It is harmless if the default is absent.
+It gives no permission to discard, copy or clear a value. An explicit
+`Copy` bound still implies `Droppable`. Writing a bound and its relaxation
+together on one parameter is an error.
+
+Defaults also apply to a trait's `Self` and associated type outputs of
+ordinary type kind. They skip constants, shapes, type constructors and
+the defining `Self` of eligible markers. Only public, safe, empty traits
+declared directly in the selected core marker module qualify. Use their
+full paths in the header and name each once. Core itself uses
+`ingot::marker` paths. A local namesake cannot supply a default.
+
+A caller or re-export uses the bounds of the original declaration.
+Generator helpers keep their own bounds. Emitted declarations follow
+the receiving ingot's choices, just like handwritten ones. Generated
+code cannot set the header. A replacement core library must be both
+an authorized workspace builtin and trusted by the consuming build root.
+A dependency's `allow_unsafe` grant alone cannot designate it as core or
+change another ingot's policy.
 
 ## When values are destroyed
+
+These rules apply to values that may be left for automatic destruction.
 
 - A binding is destroyed at the end of the block that binds it, after the
   bindings declared after it. A `var` declared without a value belongs to
@@ -54,8 +157,9 @@ A value that moved is not destroyed where it moved from, and a partial move
 destroys only the fields left behind. Where a value moved on some paths
 only, a flag decides at run time.
 
-`core::mem::drop(x)` ends a value's lifetime early, and `core::mem::forget(x)`
-gives it up without destroying it, which leaks what it owns but is safe.
+Both `core::mem::drop(x)` and `core::mem::forget(x)` require `Droppable`.
+The first ends a value's lifetime early. The second skips destruction
+and can leak resources.
 
 Destroying a value runs its type's `drop`, if the type implements `Drop`,
 then destroys its fields in declaration order: an enum's are those of the
@@ -96,7 +200,9 @@ out without leaving a record. Raw memory is outside ownership, so unsafe code
 that fills uninitialized slots writes them through raw places
 (`*array.ptr_at(i) = v`), not through `array[i] = v`, which would destroy
 the slot's previous, uninitialized contents. `core::ptr::drop_in_place(p)`
-destroys the value at `p`.
+destroys the value at `p`. Both `drop_in_place` and `drop_in_place_n`
+require `T: Droppable`. A raw pointer grants no permission to discard a
+carried value.
 
 ## Memory owners
 
@@ -111,7 +217,12 @@ allocation when destroyed:
 | `MemVec<T>` | a growable array of elements |
 | `Box<T>` | one value in its own allocation |
 
-`MemArray`, `MemVec` and `Box` also destroy the elements they hold.
+`MemArray`, `MemVec` and `Box` destroy the elements they hold and require
+`T: Droppable`. A `HashMap` requires both its keys and its values to be
+`Droppable`. For example, a `Box<Pending>` would let automatic cleanup lose
+the reply, so Fe rejects it. A struct can hold `Pending` directly and pass
+the obligation to its next owner.
+
 `MemSlice<T>` and `MemSpan` are views of an owner's memory and own nothing.
 
 A request above `2**64 - 1` bytes reverts with `Panic(0x41)`, as

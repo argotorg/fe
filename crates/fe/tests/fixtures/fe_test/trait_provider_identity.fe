@@ -16,7 +16,7 @@ impl Tick for Counter {
 fn next() -> i32 uses (tick: mut Tick) { tick.next() }
 fn peek() -> i32 uses (tick: Tick) { tick.peek() }
 fn forwarded() -> i32 uses (tick: mut Tick) { next() + next() }
-fn generic<T: Tick>(var _ value: own T) -> i32 {
+fn generic<T: Tick + Droppable>(var _ value: own T) -> i32 {
     with (Tick = value) { forwarded() }
 }
 

@@ -22,7 +22,7 @@ use smallvec::SmallVec;
 use super::{
     DropElaboration, DropFlagPoint, DropFlagUpdate, DropPart, DropStep,
     domain::{Alias, Domains, keys_may_share},
-    place::{AbsPlace, Base, Path, Step, path_of, paths_overlap},
+    place::{AbsPlace, Base, Path, Step, may_contain, may_replace, path_of, paths_overlap},
     refine::provisional_result_spaces,
     space::{PathSpace, PlaceStep},
 };
@@ -45,8 +45,8 @@ use crate::{
             normalized::{
                 NBlockId, NDataPath, NDataProjection, NDropTarget, NEffectArg, NExpr, NOperand,
                 NPlace, NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind,
-                NStructuralPath, NTerminatorKind, NValueDefinition, NValueId, NormalizedBody,
-                ReadMode, access::AccessTarget,
+                NStructuralPath, NSuccessor, NTerminatorKind, NValueDefinition, NValueId,
+                NormalizedBody, ReadMode, access::AccessTarget,
             },
         },
         ty::{
@@ -55,11 +55,12 @@ use crate::{
                 MemoryAccessKind, bounded_by_sealed_capabilities, effect_key_state_access,
                 external_call_state_access, is_sealed_evm_capability,
             },
+            disposal::{Disposal, OwnedParts, owned_parts, ty_discard_status},
             drop_glue::{DestructorStatus, adt_drop_impl, implements_drop, ty_destructor_status},
             provider::{AddressSpace, provider_semantics},
             shape::Shape,
             trait_resolution::PredicateListId,
-            ty_check::{BindingAccess, BodyOwner, EffectArg, LocalBinding, infer_body},
+            ty_check::{BindingAccess, BodyOwner, EffectArg, LocalBinding, ParamSite, infer_body},
             ty_def::{BorrowKind, CapabilityKind, ShapeMode, TyData, TyId},
             ty_is_snapshot,
         },
@@ -103,9 +104,12 @@ pub(super) struct Token<'db> {
     pub regions: Vec<AbsPlace>,
     /// The tokens this one was derived through, which authorize it.
     parents: TokenSet,
+    /// Exact parent and relative projection of a reborrow. Unlike regions,
+    /// this never identifies two independent evaluations of a dynamic index.
+    referent: Option<(MoveKey, Path)>,
     origin: SemOrigin<'db>,
-    /// An access of a zero-sized place protects no data.
-    zero_sized: bool,
+    /// The access protects neither storage nor a logical obligation.
+    inert: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -126,6 +130,42 @@ struct State {
     moved: BTreeSet<(MoveKey, Path)>,
     /// The entries of `moved` moved on every path, which a drop skips.
     definitely_moved: BTreeSet<(MoveKey, Path)>,
+    /// Paths with no live responsibility on any incoming edge. Runtime
+    /// drop flags still use `definitely_moved`, independently of enum tests.
+    unavailable: BTreeSet<(MoveKey, Path)>,
+    /// Shells opened on at least one incoming edge.
+    possibly_opened: BTreeSet<(MoveKey, Path)>,
+    /// Shells opened or unavailable on every incoming edge.
+    ended_shells: BTreeSet<(MoveKey, Path)>,
+}
+
+fn covers(entries: &BTreeSet<(MoveKey, Path)>, key: MoveKey, path: &Path) -> bool {
+    (0..=path.len()).any(|len| entries.contains(&(key, path[..len].iter().copied().collect())))
+}
+
+/// Transfer a whole value's nested variant facts. An unavailable source
+/// container itself is never information about the value reaching a new
+/// owner. A whole-value move separately rejects holes in the source.
+fn unavailable_transferred(
+    entries: &BTreeSet<(MoveKey, Path)>,
+    from: MoveKey,
+    prefix: &Path,
+    to: MoveKey,
+    destination: &Path,
+) -> Vec<(MoveKey, Path)> {
+    entries
+        .range((from, prefix.clone())..)
+        .take_while(|(key, path)| *key == from && path.starts_with(prefix))
+        .filter_map(|(_, path)| {
+            let suffix = path.strip_prefix(prefix.as_slice())?;
+            if suffix.is_empty() {
+                return None;
+            }
+            let mut path = destination.clone();
+            path.extend(suffix.iter().copied());
+            Some((to, path))
+        })
+        .collect()
 }
 
 impl State {
@@ -134,28 +174,66 @@ impl State {
             self.open.len(),
             self.moved.len(),
             self.definitely_moved.len(),
+            self.possibly_opened.len(),
         );
         self.open.extend(other.open.iter().copied());
         self.moved.extend(other.moved.iter().cloned());
         self.definitely_moved
             .retain(|entry| other.definitely_moved.contains(entry));
-        before
-            != (
-                self.open.len(),
-                self.moved.len(),
-                self.definitely_moved.len(),
-            )
+        self.possibly_opened
+            .extend(other.possibly_opened.iter().cloned());
+
+        // A field can be dead on both edges for different reasons. In
+        // particular, a move of its enclosing place covers the field too.
+        let unavailable: BTreeSet<_> = self
+            .unavailable
+            .union(&other.unavailable)
+            .filter(|(key, path)| {
+                covers(&self.unavailable, *key, path) && covers(&other.unavailable, *key, path)
+            })
+            .cloned()
+            .collect();
+        let ended_shells: BTreeSet<_> = self
+            .ended_shells
+            .union(&other.ended_shells)
+            .filter(|entry @ (key, path)| {
+                (self.ended_shells.contains(*entry) || covers(&self.unavailable, *key, path))
+                    && (other.ended_shells.contains(*entry)
+                        || covers(&other.unavailable, *key, path))
+            })
+            .cloned()
+            .collect();
+        let changed = self.unavailable != unavailable || self.ended_shells != ended_shells;
+        self.unavailable = unavailable;
+        self.ended_shells = ended_shells;
+        changed
+            || before
+                != (
+                    self.open.len(),
+                    self.moved.len(),
+                    self.definitely_moved.len(),
+                    self.possibly_opened.len(),
+                )
     }
 
     fn record_move(&mut self, entry: (MoveKey, Path)) {
+        self.unavailable.insert(entry.clone());
         self.definitely_moved.insert(entry.clone());
         self.moved.insert(entry);
+    }
+
+    fn transfer_unavailable(&mut self, from: (MoveKey, Path), to: (MoveKey, Path)) {
+        let transferred = unavailable_transferred(&self.unavailable, from.0, &from.1, to.0, &to.1);
+        self.unavailable.extend(transferred);
     }
 
     /// Initializes the entries `initialized` selects.
     fn initialize(&mut self, initialized: impl Fn(&(MoveKey, Path)) -> bool) {
         self.moved.retain(|entry| !initialized(entry));
         self.definitely_moved.retain(|entry| !initialized(entry));
+        self.unavailable.retain(|entry| !initialized(entry));
+        self.possibly_opened.retain(|entry| !initialized(entry));
+        self.ended_shells.retain(|entry| !initialized(entry));
     }
 }
 
@@ -331,8 +409,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
             mode,
             regions: Vec::new(),
             parents: TokenSet::new(),
+            referent: None,
             origin,
-            zero_sized: false,
+            inert: false,
         }
     }
 
@@ -342,10 +421,10 @@ impl<'a, 'db> Analysis<'a, 'db> {
         self.instance.param_space(self.db, param)
     }
 
-    /// Whether a place of `ty` holds nothing: a zero-sized type, or a sealed
-    /// std EVM capability, whose only implementor is zero-sized.
+    /// A place without storage can still own a carried value or require cleanup.
+    /// Sealed EVM capabilities have a single inert implementation.
     fn holds_nothing(&self, ty: TyId<'db>) -> bool {
-        ty.is_zero_sized(self.db)
+        (ty.is_zero_sized(self.db) && !self.may_be_linear(ty) && !self.owns_drop_glue(ty))
             || is_sealed_evm_capability(self.db, self.scope, self.assumptions, ty)
     }
 
@@ -367,7 +446,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 };
                 let mut input = self.new_token(TokenKind::Input, mode, origin);
                 input.regions.push(AbsPlace::new(Base::Param(param)));
-                input.zero_sized = self.holds_nothing(target);
+                input.inert = self.holds_nothing(target);
                 self.token(value_id, Site::Open, input)
             } else {
                 // An effect handle names its provider's domain.
@@ -747,6 +826,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
         match &statement.kind {
             NStatementKind::End { .. }
             | NStatementKind::Drop { .. }
+            | NStatementKind::OpenCarry { .. }
             | NStatementKind::CheckIndex { .. } => {}
             NStatementKind::Store { destination, value } => {
                 let held = self.values[value.value.index()].clone();
@@ -780,7 +860,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
         }
         for successor in self.body.blocks[block.index()].terminator.kind.successors() {
             let target = &self.body.blocks[successor.block.index()];
-            for (param, arg) in target.params.iter().zip(&successor.args) {
+            for (param, arg) in target.params.iter().zip(successor.args.iter()) {
                 let held = self.values[arg.value.index()].clone();
                 self.union(*param, held, changed);
             }
@@ -906,10 +986,27 @@ impl<'a, 'db> Analysis<'a, 'db> {
     ) -> Held {
         let resolved = self.resolve(place);
         let mut access = self.new_token(TokenKind::Access, mode, origin);
-        access.zero_sized = self.holds_nothing(place.ty);
+        access.inert = self.holds_nothing(place.ty);
+        // A dynamic projection selects a fresh place once. The access
+        // itself then anchors all further static projections of that place.
+        let path = self.path(&place.path);
+        let referent = if path.contains(&Step::Index(None)) {
+            None
+        } else {
+            match place.base {
+                NPlaceBase::Root(root) if self.root_domain[root.index()].is_none() => {
+                    Some((MoveKey::Root(root.index() as u32), path))
+                }
+                NPlaceBase::CapabilityTarget { carrier } => {
+                    self.carrier_key(carrier).map(|key| (key, path))
+                }
+                _ => None,
+            }
+        };
         let id = self.token(result, Site::Open, access);
         let token = &mut self.tokens[id as usize];
         token.regions = resolved.regions;
+        token.referent = referent;
         token.parents = resolved.direct;
         Held::from([(id, Path::new())])
     }
@@ -944,9 +1041,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 .iter()
                 .flat_map(|token| self.tokens[*token as usize].regions.clone())
                 .collect();
-            let zero_sized = direct
+            let inert = direct
                 .iter()
-                .all(|token| self.tokens[*token as usize].zero_sized);
+                .all(|token| self.tokens[*token as usize].inert);
             let id = self.token(
                 result,
                 Site::Arg(position),
@@ -955,7 +1052,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             let token = &mut self.tokens[id as usize];
             token.regions = regions;
             token.parents = direct;
-            token.zero_sized = zero_sized;
+            token.inert = inert;
             reservations.push(id);
         }
         let mut footprints: Vec<_> = args
@@ -1224,11 +1321,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
 
     /// The state on entry to `block`, after its parameters are (re)defined.
     fn block_entry(&self, block: NBlockId) -> Option<State> {
-        let mut state = self.entry[block.index()].clone()?;
-        for param in &self.body.blocks[block.index()].params {
-            state.initialize(|(key, _)| *key == MoveKey::Value(*param));
-        }
-        Some(state)
+        self.entry[block.index()].clone()
     }
 
     /// The statements of `block` that can execute.
@@ -1281,20 +1374,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
         }
         let mut changed = false;
         let kind = &self.body.blocks[block.index()].terminator.kind;
-        let mut moved = state.clone();
-        if let Some(access) = kind.access(self.db, self.body)
-            && let AccessTarget::Value { operand, .. } = access.target
-            && access.kind == MemoryAccessKind::Move
-        {
-            moved.record_move((MoveKey::Value(operand.value), Path::new()));
-        }
-        for successor in kind.successors() {
-            let mut edge = moved.clone();
-            for arg in &successor.args {
-                if arg.mode == ReadMode::Move {
-                    edge.record_move((MoveKey::Value(arg.value), Path::new()));
-                }
-            }
+        let moved = self.after_terminator(kind, state);
+        for (index, successor) in kind.successors().into_iter().enumerate() {
+            let edge = self.successor_state(kind, index, successor, &moved);
             match &mut self.entry[successor.block.index()] {
                 Some(existing) => changed |= existing.join(&edge),
                 slot @ None => {
@@ -1304,6 +1386,190 @@ impl<'a, 'db> Analysis<'a, 'db> {
             }
         }
         changed
+    }
+
+    fn after_terminator(&self, kind: &NTerminatorKind<'db>, state: &State) -> State {
+        let mut moved = state.clone();
+        if let Some(access) = kind.access(self.db, self.body)
+            && let AccessTarget::Value { operand, .. } = access.target
+            && access.kind == MemoryAccessKind::Move
+        {
+            moved.record_move((MoveKey::Value(operand.value), Path::new()));
+        }
+        moved
+    }
+
+    fn successor_state(
+        &self,
+        kind: &NTerminatorKind<'db>,
+        index: usize,
+        successor: &NSuccessor,
+        moved: &State,
+    ) -> State {
+        let mut edge = moved.clone();
+        for arg in &successor.args {
+            if arg.mode == ReadMode::Move {
+                edge.record_move((MoveKey::Value(arg.value), Path::new()));
+            }
+        }
+        self.narrow_enum_edge(kind, index, &mut edge);
+        let params = &self.body.blocks[successor.block.index()].params;
+        let source = &edge.unavailable;
+        let incoming: Vec<_> = params
+            .iter()
+            .zip(successor.args.iter())
+            .flat_map(|(&param, arg)| {
+                unavailable_transferred(
+                    source,
+                    MoveKey::Value(arg.value),
+                    &Path::new(),
+                    MoveKey::Value(param),
+                    &Path::new(),
+                )
+            })
+            .collect();
+        for param in params {
+            edge.initialize(|(key, _)| *key == MoveKey::Value(*param));
+        }
+        edge.unavailable.extend(incoming);
+        edge
+    }
+
+    /// Resolves `value` back to the tracked `(MoveKey, Path)` it was loaded
+    /// from, if any.
+    fn value_place_key_path(&self, value: NValueId) -> Option<(MoveKey, Path)> {
+        match self.body.defining_expr(value) {
+            Some((
+                _,
+                NExpr::Load {
+                    place,
+                    mode: ReadMode::Read,
+                }
+                | NExpr::Borrow { place, .. }
+                | NExpr::MakeView { place, .. },
+            )) => self.place_key_path(place),
+            Some((_, NExpr::Forward { src })) if src.mode == ReadMode::Read => {
+                self.value_place_key_path(src.value)
+            }
+            Some((_, NExpr::ProjectValue { value, path })) if value.mode == ReadMode::Read => {
+                let (key, mut parent) = self.value_place_key_path(value.value)?;
+                parent.extend(self.path(&path.0));
+                Some((key, parent))
+            }
+            _ => Some((MoveKey::Value(value), Path::new())),
+        }
+    }
+
+    fn place_key_path(&self, place: &NPlace<'db>) -> Option<(MoveKey, Path)> {
+        let mut suffix = self.path(&place.path);
+        match place.base {
+            NPlaceBase::Root(root) if self.root_domain[root.index()].is_none() => {
+                Some((MoveKey::Root(root.index() as u32), suffix))
+            }
+            NPlaceBase::Root(_) | NPlaceBase::Deref { .. } => None,
+            NPlaceBase::CapabilityTarget { carrier } => {
+                if let Some(key) = self.carrier_key(carrier) {
+                    return Some((key, suffix));
+                }
+                let (key, mut base_path) = self.value_place_key_path(carrier)?;
+                base_path.append(&mut suffix);
+                Some((key, base_path))
+            }
+        }
+    }
+
+    /// Variant observations belong to a place, not to the temporary access
+    /// used to reach it. Only a single stable referent supplies that identity.
+    /// Moves and restoration still belong to the access that made the hole.
+    fn variant_owner(&self, key: MoveKey, path: Path) -> (MoveKey, Path) {
+        let mut owner = key;
+        let mut prefixes = Vec::new();
+        while let MoveKey::Access(id) = owner {
+            let Some((parent, prefix)) = &self.tokens[id as usize].referent else {
+                break;
+            };
+            // Flow across a loop can refer back to the same access site.
+            // A cycle proves no definite identity beyond this access.
+            if prefixes.len() == self.tokens.len() {
+                return (key, path);
+            }
+            prefixes.push(prefix);
+            owner = *parent;
+        }
+        if prefixes.is_empty() {
+            return (key, path);
+        }
+        let mut full = Path::new();
+        for prefix in prefixes.into_iter().rev() {
+            full.extend_from_slice(prefix);
+        }
+        full.extend(path);
+        (owner, full)
+    }
+
+    /// Tag tests exclude payloads on their own edge. Only an explicit
+    /// owning pattern can end the shell of a carried enum.
+    fn narrow_enum_edge(&self, kind: &NTerminatorKind<'db>, index: usize, edge: &mut State) {
+        match kind {
+            NTerminatorKind::MatchEnum {
+                value,
+                enum_ty,
+                cases,
+                ..
+            } => {
+                let inactive = |variant| match cases.get(index) {
+                    Some((selected, _)) => variant != *selected,
+                    None => cases.iter().any(|(listed, _)| variant == *listed),
+                };
+                self.exclude_variants(value.value, *enum_ty, &inactive, edge);
+            }
+            NTerminatorKind::Branch { cond, .. } => {
+                let Some((_, NExpr::IsEnumVariant { value, variant })) =
+                    self.body.defining_expr(cond.value)
+                else {
+                    return;
+                };
+                let inactive = |candidate| (candidate != *variant) == (index == 0);
+                self.exclude_variants(
+                    value.value,
+                    self.body.values[value.value.index()].ty,
+                    &inactive,
+                    edge,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn exclude_variants(
+        &self,
+        value: NValueId,
+        ty: TyId<'db>,
+        inactive: &dyn Fn(VariantIndex) -> bool,
+        edge: &mut State,
+    ) {
+        let ty = ty.as_capability(self.db).map_or(ty, |(_, target)| target);
+        if !self.may_be_linear(ty) {
+            return;
+        }
+        let Some((key, path)) = self.value_place_key_path(value) else {
+            return;
+        };
+        let (key, path) = self.variant_owner(key, path);
+        // Unknown indices can overlap, but they are not identities. A tag
+        // read through one must never prove a payload absent at another.
+        if path.contains(&Step::Index(None)) {
+            return;
+        }
+        for (step, _) in drop_components(self.db, self.instance, ty) {
+            if let Step::Variant { variant, .. } = step
+                && inactive(VariantIndex(variant))
+            {
+                let mut component = path.clone();
+                component.push(step);
+                edge.unavailable.insert((key, component));
+            }
+        }
     }
 
     // --- checks -----------------------------------------------------------
@@ -1359,6 +1625,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             NStatementKind::Store { .. }
             | NStatementKind::End { .. }
             | NStatementKind::Drop { .. }
+            | NStatementKind::OpenCarry { .. }
             | NStatementKind::CheckIndex { .. } => {}
         }
         match unknown {
@@ -1724,8 +1991,14 @@ impl<'a, 'db> Analysis<'a, 'db> {
             }
         }
         match &statement.kind {
-            NStatementKind::Store { destination, .. } => {
+            NStatementKind::Store { destination, value } => {
                 let path = self.path(&destination.path);
+                if !matches!(destination.base, NPlaceBase::Root(_))
+                    || path.contains(&Step::Index(None))
+                {
+                    let destination = self.resolve(destination);
+                    self.forget_variant_facts(state, &destination.regions);
+                }
                 let key = match destination.base {
                     NPlaceBase::Root(root) => Some(MoveKey::Root(root.index() as u32)),
                     NPlaceBase::CapabilityTarget { carrier } => self.carrier_key(carrier),
@@ -1737,16 +2010,24 @@ impl<'a, 'db> Analysis<'a, 'db> {
                     state.initialize(|(moved, moved_path)| {
                         *moved == key && moved_path.starts_with(&path)
                     });
+                    state.transfer_unavailable(
+                        (MoveKey::Value(value.value), Path::new()),
+                        self.variant_owner(key, path),
+                    );
                 }
             }
             NStatementKind::Define { result, expr } => {
                 state.initialize(|(key, _)| *key == MoveKey::Value(*result));
+                self.transfer_value_facts(*result, expr, state);
                 // A value forwarded by copy is handed on when it owns
                 // something to destroy: two owners would destroy it twice. An
                 // inspection reads it in place.
                 if let NExpr::Forward { src } = expr
                     && src.mode == ReadMode::Copy
-                    && self.owns_drop_glue(self.body.values[src.value.index()].ty)
+                    && {
+                        let ty = self.body.values[src.value.index()].ty;
+                        self.owns_drop_glue(ty) || self.may_be_linear(ty)
+                    }
                 {
                     let moved = (MoveKey::Value(src.value), Path::new());
                     self.moved_at.entry(moved.clone()).or_insert(origin);
@@ -1789,6 +2070,10 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 }
                 state.open.extend(opened);
             }
+            NStatementKind::OpenCarry { place } => {
+                let result = self.open_carry(place, state, origin);
+                self.report(result)?;
+            }
             NStatementKind::Drop { target } => {
                 let result = self.drop_target(statement.id, target, state, origin);
                 self.report(result)?;
@@ -1798,25 +2083,80 @@ impl<'a, 'db> Analysis<'a, 'db> {
         Ok(())
     }
 
+    fn transfer_value_facts(&self, result: NValueId, expr: &NExpr<'db>, state: &mut State) {
+        let destination = MoveKey::Value(result);
+        let target = (destination, Path::new());
+        match expr {
+            NExpr::Forward { src } => {
+                state.transfer_unavailable((MoveKey::Value(src.value), Path::new()), target)
+            }
+            NExpr::Load { place, .. } => {
+                if let Some((key, path)) = self.place_key_path(place) {
+                    state.transfer_unavailable(self.variant_owner(key, path), target);
+                }
+            }
+            NExpr::ProjectValue { value, path } => {
+                state.transfer_unavailable(
+                    (MoveKey::Value(value.value), self.path(&path.0)),
+                    target,
+                );
+            }
+            NExpr::EnumMake {
+                enum_ty,
+                variant,
+                fields,
+            } => {
+                let inactive = |candidate| candidate != *variant;
+                self.exclude_variants(result, *enum_ty, &inactive, state);
+                for (field, arg) in fields.iter().enumerate() {
+                    let step = Step::Variant {
+                        variant: variant.0,
+                        field: field as u16,
+                    };
+                    state.transfer_unavailable(
+                        (MoveKey::Value(arg.value), Path::new()),
+                        (destination, std::iter::once(step).collect()),
+                    );
+                }
+            }
+            NExpr::AggregateMake { ty, fields } => {
+                for (field, arg) in fields.iter().enumerate() {
+                    let step = if ty.is_array(self.db) {
+                        Step::Index(Some(field))
+                    } else {
+                        Step::Field(field as u16)
+                    };
+                    state.transfer_unavailable(
+                        (MoveKey::Value(arg.value), Path::new()),
+                        (destination, std::iter::once(step).collect()),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Whether destroying a value of `ty` may run a `Drop` implementation
     /// (or cannot yet be proved trivial).
     fn owns_drop_glue(&self, ty: TyId<'db>) -> bool {
         ty_destructor_status(self.db, self.scope, self.assumptions, ty) != DestructorStatus::Trivial
     }
 
+    /// Checks whether the given path can be moved from or have its shell opened.
     /// A value whose type implements `Drop` is destroyed whole, so no part
     /// of it moves out; its own `drop` destroys `self` field by field, and
     /// never moves it whole. `prefix_ty` is the type after a path prefix of
     /// a length.
-    fn check_drop_move(
+    fn check_move_path(
         &self,
         key: MoveKey,
         prefix_ty: impl Fn(usize) -> Option<TyId<'db>>,
-        len: usize,
+        path: &Path,
+        state: &State,
         origin: SemOrigin<'db>,
     ) -> Result<(), Diag<'db>> {
         let in_own_drop = self.is_drop_self(key);
-        if in_own_drop && len == 0 {
+        if in_own_drop && path.is_empty() {
             return Err(self.diag(
                 SemanticDiagnosticKind::MoveConflict,
                 origin,
@@ -1824,7 +2164,22 @@ impl<'a, 'db> Analysis<'a, 'db> {
             ));
         }
         let skip = usize::from(in_own_drop);
-        for ty in (skip..len).filter_map(prefix_ty) {
+        for (len, ty) in (skip..path.len()).filter_map(|len| Some((len, prefix_ty(len)?))) {
+            let prefix = path[..len].iter().copied().collect();
+            if ty
+                .adt_def(self.db)
+                .is_some_and(|adt| adt.adt_ref(self.db).is_linear(self.db))
+                && !state.ended_shells.contains(&(key, prefix))
+            {
+                return Err(self.diag(
+                    SemanticDiagnosticKind::CarryOpening,
+                    origin,
+                    format!(
+                        "cannot move a field out of carrying type `{}` before opening it with an owning pattern",
+                        ty.pretty_print(self.db),
+                    ),
+                ));
+            }
             if ty
                 .adt_def(self.db)
                 .is_some_and(|adt| adt_drop_impl(self.db, adt.adt_ref(self.db)).is_some())
@@ -1839,6 +2194,14 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 ));
             }
         }
+        // `[*]` names no definite element to restore.
+        if path.contains(&Step::Index(None)) {
+            return Err(self.diag(
+                SemanticDiagnosticKind::MoveConflict,
+                origin,
+                "cannot move out of an element at a dynamic index".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1847,7 +2210,11 @@ impl<'a, 'db> Analysis<'a, 'db> {
         let BodyOwner::Func(func, _) = self.instance.key(self.db).owner(self.db) else {
             return false;
         };
-        let self_param = match key {
+        self.is_first_input(key) && implements_drop(self.db, func)
+    }
+
+    fn is_first_input(&self, key: MoveKey) -> bool {
+        match key {
             MoveKey::Value(value) => matches!(
                 self.body.values[value.index()].definition,
                 NValueDefinition::EntryParam { param: 0 }
@@ -1857,8 +2224,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 NRootKind::ParamPlace { param: 0 }
             ),
             MoveKey::Param(_) | MoveKey::Access(_) => false,
-        };
-        self_param && implements_drop(self.db, func)
+        }
     }
 
     /// Whether `value` owns what it holds, rather than reading a place or
@@ -2131,6 +2497,16 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 let entry = (MoveKey::Value(*value), Path::new());
                 if self.checking {
                     let ty = self.body.values[value.index()].ty;
+                    if self.value_owns(*value) {
+                        self.check_linear_drop(
+                            statement,
+                            Some(entry.0),
+                            &entry.1,
+                            ty,
+                            state,
+                            origin,
+                        )?;
+                    }
                     let parts = if self.value_owns(*value) {
                         self.drop_parts(Some(entry.0), &entry.1, ty, state)
                     } else {
@@ -2165,10 +2541,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
                         .iter()
                         .try_fold(place.ty, |ty, step| {
                             drop_components(self.db, self.instance, ty)
-                                .into_iter()
                                 .find_map(|(component, ty)| (component == *step).then_some(ty))
                         })
-                        .is_none_or(|ty| self.owns_drop_glue(ty))
+                        .is_none_or(|ty| self.owns_drop_glue(ty) || self.may_be_linear(ty))
             })
         {
             return Err(self.moved_diag(
@@ -2178,6 +2553,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             ));
         }
         if self.checking {
+            self.check_linear_drop(statement, key, &path, place.ty, state, origin)?;
             let parts = self.drop_parts(key, &path, place.ty, state);
             self.record_drop(statement, parts, place.ty, origin)?;
         }
@@ -2200,6 +2576,442 @@ impl<'a, 'db> Analysis<'a, 'db> {
             MemoryAccessKind::Write,
             origin,
         )
+    }
+
+    fn open_carry(
+        &mut self,
+        place: &NPlace<'db>,
+        state: &mut State,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), Diag<'db>> {
+        let Some(adt) = place
+            .ty
+            .adt_def(self.db)
+            .map(|adt| adt.adt_ref(self.db))
+            .filter(|adt| adt.is_linear(self.db))
+        else {
+            return Ok(());
+        };
+        if self
+            .instance
+            .key(self.db)
+            .owner(self.db)
+            .scope()
+            .parent_module(self.db)
+            != adt.scope().parent_module(self.db)
+        {
+            let mut diag = self.diag(
+                SemanticDiagnosticKind::CarryOpening,
+                origin,
+                format!(
+                    "a carrying value of type `{}` can only be opened in its defining module",
+                    place.ty.pretty_print(self.db),
+                ),
+            );
+            diag.push_secondary(
+                "carrying type declared here".into(),
+                SemanticDiagnosticSpan::Declaration(adt.scope()),
+            );
+            return Err(diag);
+        }
+        if !matches!(place.base, NPlaceBase::Root(root) if self.root_domain[root.index()].is_none())
+        {
+            return Err(self.diag(
+                SemanticDiagnosticKind::CarryOpening,
+                origin,
+                "only an owned value can be opened by this pattern".into(),
+            ));
+        }
+        self.access_place(place, MemoryAccessKind::Read, state, origin)?;
+        let (key, path) = self
+            .place_key_path(place)
+            .expect("owned place has a move path");
+        self.check_move_path(
+            key,
+            |len| self.body.place_prefix_ty(self.db, place, len),
+            &path,
+            state,
+            origin,
+        )?;
+        let resolved = self.resolve(place);
+        self.check_conflicts(
+            state,
+            &resolved.regions,
+            BorrowKind::Mut,
+            &resolved.authority,
+            &[],
+            MemoryAccessKind::Move,
+            origin,
+        )?;
+        state.possibly_opened.insert((key, path.clone()));
+        state.ended_shells.insert((key, path));
+        Ok(())
+    }
+
+    /// Find a condition that selects the incoming path where this part
+    /// remains live. A join knows whether a value may be live, but need not
+    /// retain diagnostic witnesses in every successful analysis.
+    fn live_branch(
+        &mut self,
+        statement: NStatementId,
+        key: MoveKey,
+        path: &Path,
+    ) -> Option<(SemOrigin<'db>, &'static str)> {
+        let body = self.body;
+        let mut incoming = vec![Vec::new(); body.blocks.len()];
+        let mut site = None;
+        for (i, data) in body.blocks.iter().enumerate() {
+            let block = NBlockId::new(i);
+            if self.entry[i].is_none() {
+                continue;
+            }
+            if data.statements.iter().any(|s| s.id == statement) {
+                site = Some(block);
+            }
+            if !self.diverges(block) {
+                for (index, next) in data.terminator.kind.successors().iter().enumerate() {
+                    incoming[next.block.index()].push((block, index));
+                }
+            }
+        }
+        let mut block = site?;
+        let mut seen = FxHashSet::default();
+        while seen.insert(block) {
+            // Do not trace a value through the block that created it.
+            if let MoveKey::Value(value) = key {
+                match body.values[value.index()].definition {
+                    NValueDefinition::BlockParam { block: def, .. }
+                    | NValueDefinition::Statement { block: def, .. }
+                        if def == block =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            if covers(&self.entry[block.index()].as_ref()?.unavailable, key, path) {
+                return None;
+            }
+            let mut live = None;
+            for &(pred, index) in &incoming[block.index()] {
+                let kind = &body.blocks[pred.index()].terminator.kind;
+                let state = self.run_block(pred)?;
+                let moved = self.after_terminator(kind, &state);
+                let edge = self.successor_state(kind, index, kind.successors()[index], &moved);
+                if covers(&edge.unavailable, key, path)
+                    || edge.ended_shells.contains(&(key, path.clone()))
+                {
+                    continue;
+                }
+                // Several live predecessors give no single condition to blame.
+                if live.replace((pred, index)).is_some() {
+                    return None;
+                }
+            }
+            let (pred, index) = live?;
+            let term = &body.blocks[pred.index()].terminator;
+            match &term.kind {
+                NTerminatorKind::Goto(_) => block = pred,
+                NTerminatorKind::Branch { cond, .. } => {
+                    let origin = operand_origin(*cond, body.values[cond.value.index()].origin);
+                    if !matches!(origin, SemOrigin::Expr(_)) {
+                        return None;
+                    }
+                    let when = if index == 0 { "true" } else { "false" };
+                    return Some((origin, when));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// A normal loss must have positive disposal evidence for each part
+    /// that can still own anything on an incoming path.
+    fn check_linear_drop(
+        &mut self,
+        statement: NStatementId,
+        key: Option<MoveKey>,
+        path: &Path,
+        ty: TyId<'db>,
+        state: &State,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), Diag<'db>> {
+        let residual = key.map_or_else(
+            || {
+                let status = self.disposal(ty);
+                status
+                    .may_be_linear()
+                    .then(|| (path.clone(), ty, false, status))
+            },
+            |key| self.find_linear_drop_part(key, path, ty, state),
+        );
+        let Some((path, ty, conditional, status)) = residual else {
+            return Ok(());
+        };
+        let branch = if matches!(origin, SemOrigin::Body(_) | SemOrigin::Synthetic)
+            && let Some(key) = key
+        {
+            // Replay only the already solved incoming edges, with diagnostics
+            // and recording disabled just as in the fixed-point pass.
+            self.checking = false;
+            let branch = self.live_branch(statement, key, &path);
+            self.checking = true;
+            branch
+        } else {
+            None
+        };
+        let ty_name = ty.pretty_print(self.db);
+        let action = if conditional {
+            "may be unconsumed on some paths"
+        } else {
+            "must be consumed before this exit or overwrite"
+        };
+        let hint = if ty
+            .adt_def(self.db)
+            .is_some_and(|adt| adt.adt_ref(self.db).is_linear(self.db))
+        {
+            "Return it or pass it to an operation that consumes it."
+        } else if ty.has_param(self.db) {
+            "Return it or require `Droppable` if the operation should discard it."
+        } else {
+            "The live remainder does not have a `Droppable` proof."
+        };
+        let interruption = status.interruption();
+        let hint = interruption.as_deref().unwrap_or(hint);
+        let (origin, when) = match branch {
+            Some((guard, value)) => (guard, format!(" when this condition is {value}")),
+            None => {
+                let site = match origin {
+                    SemOrigin::Body(BodyOwner::Closure { def, .. }) => SemOrigin::Expr(def.expr),
+                    _ => origin,
+                };
+                (site, String::new())
+            }
+        };
+        let (subject, source) = self.describe_owned_place(key, &path, origin);
+        let mut diag = self.diag(
+            SemanticDiagnosticKind::CarryValueDropped,
+            origin,
+            format!("{subject} of type `{ty_name}` {action}{when}. {hint}"),
+        );
+        if let Some(source) = source {
+            diag.push_secondary("value originates here".into(), source);
+        }
+        if let Some(adt) = ty.adt_def(self.db).map(|adt| adt.adt_ref(self.db))
+            && adt.is_linear(self.db)
+        {
+            diag.push_secondary(
+                "carrying type declared here".into(),
+                SemanticDiagnosticSpan::Declaration(adt.scope()),
+            );
+        }
+        Err(diag)
+    }
+
+    /// A closure's environment is a parameter in the lowered body. Its first
+    /// projection selects a captured binding in the enclosing source body.
+    fn describe_owned_place(
+        &self,
+        key: Option<MoveKey>,
+        mut path: &[Step],
+        at: SemOrigin<'db>,
+    ) -> (String, Option<SemanticDiagnosticSpan<'db>>) {
+        let (mut binding, mut owner, origin) = match key {
+            Some(MoveKey::Value(id)) => {
+                let value = &self.body.values[id.index()];
+                (value.source, Some(value.ty), value.origin)
+            }
+            Some(MoveKey::Root(id)) => {
+                let root = &self.body.roots[id as usize];
+                let binding = match root.kind {
+                    NRootKind::LocalSlot { binding } => binding,
+                    NRootKind::ParamPlace { param } => self
+                        .instance
+                        .key(self.db)
+                        .typed_body(self.db)
+                        .input_bindings()
+                        .get(param as usize)
+                        .copied(),
+                    _ => None,
+                };
+                (binding, Some(root.ty), root.origin)
+            }
+            _ => (None, None, SemOrigin::Synthetic),
+        };
+        let mut body = self.body.template_owner.body(self.db);
+        if let Some(LocalBinding::Param {
+            site: ParamSite::ClosureEnv(def),
+            ..
+        }) = binding
+        {
+            // The implicit receiver has no source name of its own.
+            binding = None;
+            if let [Step::Field(field), rest @ ..] = path
+                && let Some(capture) = self
+                    .instance
+                    .key(self.db)
+                    .typed_body(self.db)
+                    .closure_info(def.expr)
+                    .and_then(|info| info.captures.get(*field as usize))
+            {
+                binding = Some(capture.binding);
+                body = Some(def.body);
+                owner = Some(capture.ty);
+                path = rest;
+            }
+        }
+        let (name, source) = match (binding, body) {
+            (Some(binding), Some(body)) => {
+                let name = binding.name_in_body(self.db, body);
+                let same = matches!(
+                    (binding, at),
+                    (LocalBinding::Local { pat, .. }, SemOrigin::Pat(site)) if pat == site
+                );
+                let span = (!same).then_some(SemanticDiagnosticSpan::Binding { body, binding });
+                (name, span)
+            }
+            _ => (
+                None,
+                (origin != SemOrigin::Synthetic && origin != at).then(|| self.span(origin)),
+            ),
+        };
+        let mut subject = name.map_or_else(
+            || "value".into(),
+            |name| format!("`{}`", name.data(self.db)),
+        );
+        for &step in path {
+            use std::fmt::Write;
+            match step {
+                Step::Field(field) => {
+                    let named = owner.and_then(|ty| ty.adt_def(self.db)).and_then(|adt| {
+                        let AdtRef::Struct(item) = adt.adt_ref(self.db) else {
+                            return None;
+                        };
+                        item.hir_fields(self.db)
+                            .data(self.db)
+                            .get(field as usize)?
+                            .name
+                            .to_opt()
+                    });
+                    if let Some(name) = named {
+                        let _ = write!(subject, ".{}", name.data(self.db));
+                    } else {
+                        let _ = write!(subject, ".{field}");
+                    }
+                }
+                Step::Variant { variant, field } => {
+                    let view = owner
+                        .and_then(|ty| ty.as_enum(self.db))
+                        .and_then(|item| item.variants(self.db).nth(variant as usize));
+                    if let Some(name) = view.and_then(|v| v.name(self.db)) {
+                        let _ = write!(subject, ".{}", name.data(self.db));
+                    } else {
+                        subject.push_str(".<variant>");
+                    }
+                    if let Some(crate::hir_def::VariantKind::Record(fields)) =
+                        view.map(|v| v.kind(self.db))
+                        && let Some(name) = fields
+                            .data(self.db)
+                            .get(field as usize)
+                            .and_then(|f| f.name.to_opt())
+                    {
+                        let _ = write!(subject, ".{}", name.data(self.db));
+                    } else {
+                        let _ = write!(subject, ".{field}");
+                    }
+                }
+                Step::Index(Some(index)) => {
+                    let _ = write!(subject, "[{index}]");
+                }
+                Step::Index(None) => subject.push_str("[dynamic index]"),
+            }
+            owner = owner.and_then(|ty| match step {
+                Step::Field(idx) => self
+                    .instance
+                    .normalized_field_types(self.db, ty)
+                    .get(idx as usize)
+                    .copied(),
+                Step::Variant { variant, field } => self
+                    .instance
+                    .normalized_enum_variant_field_tys(self.db, ty, VariantIndex(variant))
+                    .get(field as usize)
+                    .copied(),
+                Step::Index(_) => ty.generic_args(self.db).first().copied(),
+            });
+        }
+        (subject, source)
+    }
+
+    fn disposal(&self, ty: TyId<'db>) -> Disposal {
+        ty_discard_status(self.db, self.scope, self.assumptions, ty)
+    }
+
+    fn may_be_linear(&self, ty: TyId<'db>) -> bool {
+        self.disposal(ty).may_be_linear()
+    }
+
+    fn find_linear_drop_part(
+        &self,
+        key: MoveKey,
+        path: &Path,
+        ty: TyId<'db>,
+        state: &State,
+    ) -> Option<(Path, TyId<'db>, bool, Disposal)> {
+        let (owner, full) = self.variant_owner(key, path.clone());
+        if covers(&state.unavailable, key, path)
+            || (owner != key && covers(&state.unavailable, owner, &full))
+        {
+            return None;
+        }
+        let status = self.disposal(ty);
+        if !status.may_be_linear() {
+            return None;
+        }
+
+        let entry = (key, path.clone());
+        // A definitely opened parent contributes no uncertainty to its
+        // children. They each keep their own incoming move information.
+        let conditional = covers(&state.moved, key, path)
+            || (state.possibly_opened.contains(&entry) && !state.ended_shells.contains(&entry));
+        let is_carry = ty
+            .adt_def(self.db)
+            .is_some_and(|adt| adt.adt_ref(self.db).is_linear(self.db));
+        let has_detail = state
+            .unavailable
+            .iter()
+            .chain(&state.ended_shells)
+            .any(|(root, part)| {
+                (*root == key && part.len() > path.len() && part.starts_with(path))
+                    || (*root == owner && part.len() > full.len() && part.starts_with(&full))
+            });
+        // An intact environment has no user-written name. After a definite
+        // denial, identify a remaining capture just as for a partial move.
+        // Keep the original diagnostic if no field explains the denial.
+        let describe_capture = !has_detail
+            && status == Disposal::Denied
+            && path.is_empty()
+            && matches!(self.body.template_owner, BodyOwner::Closure { .. })
+            && self.is_first_input(key);
+        if (is_carry && !state.ended_shells.contains(&entry))
+            || (!is_carry && !has_detail && !describe_capture)
+        {
+            return Some((path.clone(), ty, conditional, status));
+        }
+        let mut components = drop_components(self.db, self.instance, ty).peekable();
+        if components.peek().is_none() && !is_carry {
+            return Some((path.clone(), ty, conditional, status));
+        }
+        for (step, field_ty) in components {
+            let mut field = path.clone();
+            field.push(step);
+            if let Some((field, found, branch, reason)) =
+                self.find_linear_drop_part(key, &field, field_ty, state)
+            {
+                return Some((field, found, conditional || branch, reason));
+            }
+        }
+        describe_capture.then(|| (path.clone(), ty, conditional, status))
     }
 
     /// Records the parts the drop `statement` destroys. Compile-time code
@@ -2265,6 +3077,29 @@ impl<'a, 'db> Analysis<'a, 'db> {
         state.moved.iter().find(|(moved, _)| *moved == key)
     }
 
+    /// A whole use needs every shell it may contain, even at an unknown
+    /// index. A surviving field below the opened shell is still usable.
+    fn check_use_opened(
+        &self,
+        key: MoveKey,
+        path: &Path,
+        origin: SemOrigin<'db>,
+        state: &State,
+    ) -> Result<(), Diag<'db>> {
+        if state
+            .possibly_opened
+            .iter()
+            .any(|(root, opened)| *root == key && may_contain(path, opened))
+        {
+            return Err(self.diag(
+                SemanticDiagnosticKind::MoveConflict,
+                origin,
+                "cannot use a carrying value whole after it has been opened".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reject a use of a possibly moved value, then record its move.
     fn use_value(
         &mut self,
@@ -2278,6 +3113,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             .map(|path| self.path(&path.0))
             .unwrap_or_default();
         let key = MoveKey::Value(operand.value);
+        self.check_use_opened(key, &path, operand_origin(operand, origin), state)?;
         if let Some(found) = state
             .moved
             .iter()
@@ -2296,7 +3132,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 .is_none()
         {
             let body = self.body;
-            self.check_drop_move(
+            self.check_move_path(
                 key,
                 |len| match structural {
                     Some(structural) => {
@@ -2304,7 +3140,8 @@ impl<'a, 'db> Analysis<'a, 'db> {
                     }
                     None => body.value(operand.value).map(|value| value.ty),
                 },
-                path.len(),
+                &path,
+                state,
                 operand_origin(operand, origin),
             )?;
             self.moved_at
@@ -2344,8 +3181,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
             NPlaceBase::Root(_) | NPlaceBase::Deref { .. } => None,
             NPlaceBase::CapabilityTarget { carrier } => self.carrier_key(carrier),
         };
-        // A closure's environment, data parameter 0, holds its captures, and
-        // each call of the closure only views them.
+        // When the call lends the closure environment (input 0), its
+        // captures cannot move through that access. An owned environment
+        // is tracked as a local root or value.
         if kind == MemoryAccessKind::Move
             && matches!(self.body.template_owner, BodyOwner::Closure { .. })
             && resolved
@@ -2356,8 +3194,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             return Err(self.diag(
                 SemanticDiagnosticKind::MoveConflict,
                 origin,
-                "cannot move out of a closure's captures, which each call of the closure only views"
-                    .into(),
+                "cannot move out of a closure's captures through a borrowed receiver".into(),
             ));
         }
         if kind == MemoryAccessKind::Move
@@ -2376,10 +3213,13 @@ impl<'a, 'db> Analysis<'a, 'db> {
             ));
         }
         if let Some(key) = key {
+            if kind != MemoryAccessKind::Write {
+                self.check_use_opened(key, &path, origin, state)?;
+            }
             let found = state.moved.iter().find(|(moved, moved_path)| {
                 *moved == key
                     && if kind == MemoryAccessKind::Write {
-                        moved_path.len() < path.len() && path.starts_with(moved_path)
+                        moved_path.len() < path.len() && may_contain(moved_path, &path)
                     } else {
                         paths_overlap(moved_path, &path)
                     }
@@ -2396,20 +3236,13 @@ impl<'a, 'db> Analysis<'a, 'db> {
             }
             if kind == MemoryAccessKind::Move {
                 let body = self.body;
-                self.check_drop_move(
+                self.check_move_path(
                     key,
                     |len| body.place_prefix_ty(self.db, place, len),
-                    path.len(),
+                    &path,
+                    state,
                     origin,
                 )?;
-                // `[*]` names no definite element to restore.
-                if path.contains(&Step::Index(None)) {
-                    return Err(self.diag(
-                        SemanticDiagnosticKind::MoveConflict,
-                        origin,
-                        "cannot move out of an element at a dynamic index".into(),
-                    ));
-                }
                 // A view's descriptor stays tied to the session that
                 // reserves its owner, so it never leaves a hole.
                 if place.ty.is_view(self.db) {
@@ -2537,11 +3370,25 @@ impl<'a, 'db> Analysis<'a, 'db> {
         kind: MemoryAccessKind,
         origin: SemOrigin<'db>,
     ) -> Result<(), Diag<'db>> {
+        // A grant or reborrow may reach the owner through a different carrier.
+        // Whole writes restore a place and do not need its previous value.
+        if kind != MemoryAccessKind::Write && !state.possibly_opened.is_empty() {
+            for region in regions {
+                if let Base::Root(root) = region.base {
+                    self.check_use_opened(
+                        MoveKey::Root(root.index() as u32),
+                        &region.path,
+                        origin,
+                        state,
+                    )?;
+                }
+            }
+        }
         for token in self.active(state) {
             let data = &self.tokens[token as usize];
             if own.contains(&token)
                 || authority.contains(&token)
-                || data.zero_sized
+                || data.inert
                 || mode == BorrowKind::Ref && data.mode == BorrowKind::Ref
                 || !self.any_overlap(regions, &data.regions)
             {
@@ -2592,7 +3439,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
         siblings: &[TokenId],
     ) -> Result<(), Diag<'db>> {
         let data = &self.tokens[token as usize];
-        if data.zero_sized || data.kind != TokenKind::Reservation {
+        if data.inert || data.kind != TokenKind::Reservation {
             return Ok(());
         }
         let authority = self.ancestors(&data.parents);
@@ -2612,6 +3459,43 @@ impl<'a, 'db> Analysis<'a, 'db> {
         )
     }
 
+    fn forget_variant_facts(&self, state: &mut State, writes: &[AbsPlace]) {
+        state.unavailable.retain(|(key, path)| {
+            if covers(&state.definitely_moved, *key, path) {
+                return true;
+            }
+            // A variant exclusion is stored at the excluded payload. The
+            // discriminant belongs to its parent, even after a transfer or
+            // join. Updating a field cannot replace that discriminant.
+            let owner = match path.split_last() {
+                Some((Step::Variant { .. }, owner)) => owner,
+                // A descendant can be moved on one edge and absent on
+                // another. A replacement of that descendant matters too.
+                _ => path.as_slice(),
+            };
+            let affected = |base, prefix: &[Step]| {
+                writes.iter().any(|write| {
+                    write.base == Base::Raw
+                        || (write.base == base && may_replace(&write.path, prefix, owner))
+                })
+            };
+            !match key {
+                MoveKey::Root(root) => affected(
+                    Base::Root(crate::analysis::semantic::normalized::NRootId::new(
+                        *root as usize,
+                    )),
+                    &[],
+                ),
+                MoveKey::Param(param) => affected(Base::Param(*param), &[]),
+                MoveKey::Access(token) => self.tokens[*token as usize]
+                    .regions
+                    .iter()
+                    .any(|region| affected(region.base, &region.path)),
+                MoveKey::Value(_) => false,
+            }
+        });
+    }
+
     /// A call's interference footprint: its carrier arguments for the call's
     /// duration, its effects, and the state its external executions reach.
     /// `siblings` are the tokens of the earlier components of the call's
@@ -2621,7 +3505,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
         callee: SemanticInstanceKey<'db>,
         args: &[NOperand],
         effect_args: &[NEffectArg<'db>],
-        state: &State,
+        state: &mut State,
         siblings: &[TokenId],
         origin: SemOrigin<'db>,
     ) -> Result<(), Diag<'db>> {
@@ -2678,7 +3562,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             };
             let regions: Vec<AbsPlace> = direct
                 .iter()
-                .filter(|token| !self.tokens[**token as usize].zero_sized)
+                .filter(|token| !self.tokens[**token as usize].inert)
                 .flat_map(|token| self.tokens[*token as usize].regions.clone())
                 .collect();
             let authority = self.ancestors(&direct);
@@ -2695,6 +3579,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
             self.check_conflicts(
                 state, &regions, mode, &authority, siblings, kind, arg_origin,
             )?;
+            if mode == BorrowKind::Mut {
+                self.forget_variant_facts(state, &regions);
+            }
             passed.push((regions, mode, arg_origin));
         }
         let mut footprints: Vec<_> = args
@@ -2719,6 +3606,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
             .iter()
             .chain(effects.iter().map(|(_, footprint)| footprint))
         {
+            if footprint.mode == BorrowKind::Mut {
+                self.forget_variant_facts(state, &footprint.regions);
+            }
             let kind = match footprint.mode {
                 BorrowKind::Mut => MemoryAccessKind::Write,
                 BorrowKind::Ref => MemoryAccessKind::Read,
@@ -3114,42 +4004,42 @@ pub(super) fn drop_components<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     ty: TyId<'db>,
-) -> Vec<(Step, TyId<'db>)> {
-    if let Some(adt) = ty.adt_def(db)
-        && matches!(adt.adt_ref(db), AdtRef::Enum(_))
-    {
-        return (0..adt.fields(db).len() as u16)
-            .flat_map(|variant| {
-                instance
-                    .normalized_enum_variant_field_tys(db, ty, VariantIndex(variant))
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(field, &ty)| {
-                        (
-                            Step::Variant {
-                                variant,
-                                field: field as u16,
-                            },
-                            ty,
-                        )
-                    })
-            })
-            .collect();
+) -> impl Iterator<Item = (Step, TyId<'db>)> {
+    // Residual checking and cleanup need addresses. Preserve variant
+    // identity and enumerate array elements lazily, even for large arrays.
+    let parts = owned_parts(db, instance.normalized_ty(db, ty));
+    let mut fields = Vec::new();
+    match parts {
+        Some(OwnedParts::Array {
+            element,
+            len: Some(len),
+        }) => {
+            let element = instance.normalized_ty(db, element);
+            return either::Either::Left(
+                (0..len).map(move |index| (Step::Index(Some(index)), element)),
+            );
+        }
+        Some(OwnedParts::Product(types)) => {
+            for (field, ty) in types.into_iter().enumerate() {
+                fields.push((Step::Field(field as u16), instance.normalized_ty(db, ty)));
+            }
+        }
+        Some(OwnedParts::Sum(variants)) => {
+            for (variant, types) in variants.into_iter().enumerate() {
+                for (field, ty) in types.into_iter().enumerate() {
+                    fields.push((
+                        Step::Variant {
+                            variant: variant as u16,
+                            field: field as u16,
+                        },
+                        instance.normalized_ty(db, ty),
+                    ));
+                }
+            }
+        }
+        None | Some(OwnedParts::Array { len: None, .. }) => {}
     }
-    if ty.is_array(db)
-        && let Some(len) = ty.array_len(db)
-    {
-        let element = instance.normalized_ty(db, ty.generic_args(db)[0]);
-        return (0..len)
-            .map(|index| (Step::Index(Some(index)), element))
-            .collect();
-    }
-    instance
-        .normalized_field_types(db, ty)
-        .iter()
-        .enumerate()
-        .map(|(field, &ty)| (Step::Field(field as u16), ty))
-        .collect()
+    either::Either::Right(fields.into_iter())
 }
 
 /// The access components of a shape, by their path in its carrier, with

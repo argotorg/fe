@@ -2376,11 +2376,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                             parts.extend(fields.into_iter().map(|&ty| (ty, false)));
                         }
                     } else {
-                        parts.extend(
-                            drop_components(db, instance, ty)
-                                .into_iter()
-                                .map(|(_, ty)| (ty, false)),
-                        );
+                        parts.extend(drop_components(db, instance, ty).map(|(_, ty)| (ty, false)));
                     }
                 }
                 if reads_source && let NDropTarget::Place(place) = target {
@@ -2389,7 +2385,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                 callees.extend(destructors);
             }
             NStatementKind::End { .. } => unreachable!(),
-            NStatementKind::CheckIndex { .. } => {}
+            NStatementKind::OpenCarry { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
 }

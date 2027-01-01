@@ -277,6 +277,7 @@ impl<'a, 'db> DefiniteAssignment<'a, 'db> {
             match &statement.kind {
                 NStatementKind::End { .. }
                 | NStatementKind::Drop { .. }
+                | NStatementKind::OpenCarry { .. }
                 | NStatementKind::CheckIndex { .. } => {}
                 NStatementKind::Store { destination, .. } => {
                     if let Some(target) = self.write_target_of_place(destination) {

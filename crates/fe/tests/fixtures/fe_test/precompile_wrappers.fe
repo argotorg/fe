@@ -115,7 +115,7 @@ fn expect_no_recovery(_ result: Result<PrecompileError, Option<u256>>) {
     }
 }
 
-fn expect_invalid_input<T>(_ result: own Result<PrecompileError, T>) {
+fn expect_invalid_input<T: Droppable>(_ result: own Result<PrecompileError, T>) {
     match result {
         Result::Err(PrecompileError::InvalidInputLength) => (),
         Result::Err(PrecompileError::CallFailed) => assert(false),

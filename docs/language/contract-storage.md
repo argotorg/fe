@@ -71,8 +71,12 @@ collection whose elements live in such a space; `StorageMap::remove(key)`,
 `StorageHeap::pop()` and `SolEnumerableSet::clear()` are built on it.
 
 Only a `core::marker::Clearable` element is cleared: scalars, raw pointers
-and aggregates of clearable types, which the compiler recognizes without an
-`impl`. A value holding a storage collection is not clearable, since its
+and ordinary aggregates of clearable types without `unsafe` fields. The
+compiler recognizes these types without an `impl`. A carried struct or enum
+and any value containing it cannot be cleared. Zeroing the storage would
+lose the obligation to consume it.
+
+A value holding a storage collection is not clearable, since its
 collection's entries lie outside its own slots: removing a map entry whose
 value holds a map is an error, not a shallow `delete` whose old entries
 would reappear. Such a value's scalar fields stay assignable, and its

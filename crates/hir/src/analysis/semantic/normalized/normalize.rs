@@ -321,6 +321,9 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                     SStmtKind::Store { dst, .. } if self.indirection_prefix_len(dst).is_none() => {
                         self.mark_address_root(dst.local, &mut needs_slot);
                     }
+                    SStmtKind::OpenCarry { place } => {
+                        self.mark_address_root(place.local, &mut needs_slot);
+                    }
                     SStmtKind::Store { .. } | SStmtKind::End { .. } | SStmtKind::Drop { .. } => {}
                 }
             }
@@ -379,11 +382,15 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
     fn local_slot_root(&mut self, local: SLocalId) -> NRootId {
         let local_data = &self.raw.locals[local.index()];
         let param = local_data.source.and_then(|binding| match binding {
-            // A product parameter's binding gathers its parts, the body's
-            // inputs: it is a local the body initializes.
-            LocalBinding::Param { idx, .. } if self.raw.entry_locals.contains(&local) => {
-                Some(idx as u32)
-            }
+            // Use the same input order as allocate_entry_values. The closure
+            // environment precedes written parameters and a product may
+            // supply several inputs. Its reassembled local is not an input.
+            LocalBinding::Param { .. } => self
+                .raw
+                .entry_locals
+                .iter()
+                .position(|&entry| entry == local)
+                .map(|index| index as u32),
             _ => None,
         });
         let root = NRootId::new(self.roots.len());
@@ -641,6 +648,17 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                         self.current_values[dst.index()].push(value);
                         pushed.push(*dst);
                     }
+                }
+                SStmtKind::OpenCarry { place } => {
+                    let place = self.normalize_place(raw_block, statement.origin, place)?;
+                    let id = NStatementId::new(self.statement_count);
+                    self.statement_count += 1;
+                    self.blocks[block_index].statements.push(NStatement {
+                        id,
+                        source: Some(statement.id),
+                        origin: statement.origin,
+                        kind: NStatementKind::OpenCarry { place },
+                    });
                 }
                 SStmtKind::Drop { place } => {
                     let target = if place.path.is_empty() && !self.local_has_place(place.local) {
@@ -3123,7 +3141,7 @@ fn block_uses_and_defs(
                         }
                     }
                 }
-                SStmtKind::Drop { place } => {
+                SStmtKind::Drop { place } | SStmtKind::OpenCarry { place } => {
                     for local in place.used_locals() {
                         if !block_defs.contains(&local) {
                             block_uses.insert(local);
@@ -3350,6 +3368,7 @@ fn read_twice(var _ index: own usize, values: [u256; 2]) -> u256 {
                 | NStatementKind::Store { .. }
                 | NStatementKind::End { .. }
                 | NStatementKind::Drop { .. }
+                | NStatementKind::OpenCarry { .. }
                 | NStatementKind::CheckIndex { .. } => None,
             })
             .collect::<Vec<_>>();

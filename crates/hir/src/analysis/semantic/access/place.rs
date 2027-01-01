@@ -126,3 +126,23 @@ impl AbsPlace {
         }
     }
 }
+
+/// An access to the whole of `outer` may include `inner`. A dynamic index
+/// can coincide with a constant one, but a field cannot include its parent.
+pub(super) fn may_contain(outer: &[Step], inner: &[Step]) -> bool {
+    outer.len() <= inner.len() && paths_overlap(outer, inner)
+}
+
+/// A typed write replaces a logical place only by replacing it or an
+/// ancestor. Distinct variants can share storage but never an active field.
+/// `prefix` is the access carrier's path to the observed value.
+pub(super) fn may_replace(write: &[Step], prefix: &[Step], place: &[Step]) -> bool {
+    write.len() <= prefix.len() + place.len()
+        && write.iter().zip(prefix.iter().chain(place)).all(|(a, b)| {
+            a == b
+                || matches!(
+                    (a, b),
+                    (Step::Index(None), Step::Index(_)) | (Step::Index(_), Step::Index(None))
+                )
+        })
+}

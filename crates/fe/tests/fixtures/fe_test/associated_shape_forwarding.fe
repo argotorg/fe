@@ -7,6 +7,7 @@ trait Driver {
     shape Step
 
     fn at(mut? self) -> Self::Step
+    fn consume(_ s: Self::Step<ref>)
 }
 
 struct Pair {
@@ -20,6 +21,8 @@ impl Driver for Pair {
     fn at(mut? self) -> (mut? u256, mut? u256) {
         (mut? self.a, mut? self.b)
     }
+
+    fn consume(_ s: Self::Step<ref>) {}
 }
 
 fn first<D: mut? Driver>(_ d: mut? D) -> D::Step {
@@ -120,7 +123,7 @@ fn first_forwarded<D: mut? Driver>(_ d: mut? D) -> D::Step {
     forward<D>(d.at())
 }
 
-fn each_mut<D: mut Driver, F: FnMut(own usize, D::Step<mut>)>(_ d: mut D, _ f: own F) uses F::E {
+fn each_mut<D: mut Driver, F: Droppable + FnMut(own usize, D::Step<mut>)>(_ d: mut D, _ f: own F) uses F::E {
     var g = f
     g(7, d.at())
 }
@@ -179,6 +182,7 @@ fn apply<D: Driver, F: Fn(D::Step<ref>) -> u256>(_ d: D, _ f: F) -> u256 uses F:
 }
 
 fn first_of<D: Driver>(_ s: D::Step<ref>) -> u256 {
+    D::consume(s)
     7
 }
 

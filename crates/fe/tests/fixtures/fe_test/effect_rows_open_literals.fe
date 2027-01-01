@@ -22,7 +22,7 @@ impl<P: Pat> Act for Inc<P> {
     fn act(self) uses E { count.n += self.p.weight() }
 }
 fn make<P: Pat>(_ p: own P) -> Inc<P> { Inc { p } }
-fn fire<A: Act>(_ a: own A) uses A::E { a.act() }
+fn fire<A: Act + Droppable>(_ a: own A) uses A::E { a.act() }
 fn fire_view<A: Act>(_ a: A) uses A::E { a.act() }
 
 #[test]
@@ -83,7 +83,7 @@ trait Quiet { uses E }
 struct Still<P> { p: P }
 impl<P: Pat> Quiet for Still<P> {}
 fn hush<P: Pat>(_ p: own P) -> Still<P> { Still { p } }
-fn wait<Q: Quiet>(_ q: own Q) uses Q::E {}
+fn wait<Q: Quiet + Droppable>(_ q: own Q) uses Q::E {}
 
 #[test]
 fn a_closure_takes_an_empty_row() {

@@ -2356,7 +2356,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             // Access checking rejects compile-time code whose drops may run a
             // `Drop` implementation, so what a drop here destroys needs none.
-            SStmtKind::Drop { .. } => {}
+            SStmtKind::Drop { .. } | SStmtKind::OpenCarry { .. } => {}
         }
         Ok(())
     }
