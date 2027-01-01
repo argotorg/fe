@@ -24,6 +24,9 @@ enum TokenType {
   KIND_OPEN,
   KIND_CLOSE,
   KIND_STAR,
+  CARRY_KEYWORD,
+  DEFAULT_BOUND_IDENTIFIER,
+  INNER_ATTRIBUTE_END,
 };
 
 typedef struct {
@@ -532,7 +535,7 @@ static bool scan_kind_generic_start(TSLexer *lexer) {
 
 // The compiler requires an Ident token, including contextual names like Fn,
 // but never a wildcard or a reserved word.
-static bool scan_kind_name(TSLexer *lexer) {
+static bool scan_plain_identifier(TSLexer *lexer) {
   if (!is_ident_char(lexer->lookahead) ||
       (lexer->lookahead >= '0' && lexer->lookahead <= '9')) return false;
   static const char *const reserved[] = {
@@ -598,6 +601,25 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
       valid_symbols[GENERIC_OPEN] &&
       valid_symbols[COMPARISON_LT]) {
     return false;
+  }
+
+  // Inner attributes need a line break or EOF, even before a closing brace.
+  if (valid_symbols[INNER_ATTRIBUTE_END]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') skip(lexer);
+    if (lexer->lookahead != ']') return false;
+    advance(lexer);
+    lexer->mark_end(lexer);
+    lexer->result_symbol = INNER_ATTRIBUTE_END;
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') advance(lexer);
+    if (lexer->lookahead == '/') {
+      advance(lexer);
+      if (lexer->lookahead != '/') return false;
+      advance(lexer);
+      // A documentation comment starts the next declaration.
+      return lexer->lookahead != '/';
+    }
+    return lexer->eof(lexer) || lexer->lookahead == '\r' || lexer->lookahead == '\n';
   }
 
   // The grammar marks the boundaries of the parsed quotation body. Its
@@ -694,6 +716,29 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     if (lexer->lookahead == 'q') {
       lexer->result_symbol = QUOTE_KEYWORD;
       return scan_quote_keyword(lexer);
+    }
+  }
+
+  if (valid_symbols[CARRY_KEYWORD]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == 'c') {
+      // Like at_carried_item in the compiler, require a whole struct or enum
+      // keyword later on this line. In other contexts carry is an identifier.
+      if (!scan_word(lexer, "carry")) return false;
+      lexer->mark_end(lexer);
+      advance_kind_space(lexer);
+      // scan_word consumes a matching prefix even on failure.
+      bool carried_item = lexer->lookahead == 's'
+                              ? scan_word(lexer, "struct")
+                              : lexer->lookahead == 'e' && scan_word(lexer, "enum");
+      if (carried_item) {
+        lexer->result_symbol = CARRY_KEYWORD;
+        return true;
+      }
+      return false;
     }
   }
 
@@ -1140,6 +1185,15 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     }
   }
 
+  if (valid_symbols[DEFAULT_BOUND_IDENTIFIER]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') skip(lexer);
+    if (!scan_plain_identifier(lexer)) return false;
+    lexer->mark_end(lexer);
+    lexer->result_symbol = DEFAULT_BOUND_IDENTIFIER;
+    return true;
+  }
+
   if (valid_symbols[KIND_GENERIC_START] || valid_symbols[KIND_ARROW_NAME] ||
       valid_symbols[KIND_NAME] || valid_symbols[KIND_OPEN] ||
       valid_symbols[KIND_CLOSE] || valid_symbols[KIND_STAR]) {
@@ -1157,7 +1211,7 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
       case ')': symbol = KIND_CLOSE; advance(lexer); break;
       case '*': symbol = KIND_STAR; advance(lexer); break;
       default:
-        if (!scan_kind_name(lexer)) return false;
+        if (!scan_plain_identifier(lexer)) return false;
         symbol = KIND_NAME;
     }
     lexer->mark_end(lexer);

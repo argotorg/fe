@@ -87,6 +87,9 @@ impl super::Parse for InnerAttrListScope {
             }
             parser.parse(InnerAttrScope::default())?;
             parser.set_newline_as_trivia(false);
+            if parser.current_kind().is_none() {
+                break;
+            }
             if parser.find(
                 SyntaxKind::Newline,
                 ExpectedKind::Separator {
@@ -155,6 +158,20 @@ impl super::Parse for InnerAttrScope {
         parser.bump_or_recover(SyntaxKind::Not, "expected `!` after `#` in inner attribute")?;
         parser.bump_or_recover(SyntaxKind::LBracket, "expected `[` after `#!`")?;
 
+        if parser.is_ident("default_bounds")
+            && parser.peek_n_non_trivia(2).get(1) != Some(&SyntaxKind::Colon2)
+        {
+            parser.parse(DefaultBoundsPathScope::default())?;
+            if parser.current_kind() != Some(SyntaxKind::LParen) {
+                let proof = parser
+                    .error_msg_on_current_token("expected a parenthesized list of default bounds");
+                parser.try_recover().map_err(|r| r.add_err_proof(proof))?;
+            } else {
+                parser.parse(DefaultBoundsListScope::default())?;
+            }
+            return parser.bump_or_recover(SyntaxKind::RBracket, "expected `]` to close attribute");
+        }
+
         parser.parse_or_recover(PathScope::default())?;
 
         match parser.current_kind() {
@@ -170,6 +187,77 @@ impl super::Parse for InnerAttrScope {
 
         parser.bump_or_recover(SyntaxKind::RBracket, "expected `]` to close attribute")?;
         Ok(())
+    }
+}
+
+// Reuse the attribute list and path node shapes while requiring plain paths,
+// rather than accepting expressions or key-value pairs as a normal attribute
+// would. The compiler validates which paths and source locations are allowed.
+define_scope! { DefaultBoundsListScope, AttrArgList, (Comma, RParen) }
+impl super::Parse for DefaultBoundsListScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.set_newline_as_trivia(true);
+        parse_list(
+            parser,
+            false,
+            SyntaxKind::AttrArgList,
+            (SyntaxKind::LParen, SyntaxKind::RParen),
+            |parser| parser.parse(DefaultBoundArgScope::default()),
+        )
+    }
+}
+
+define_scope! { DefaultBoundArgScope, AttrArg }
+impl super::Parse for DefaultBoundArgScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.parse(DefaultBoundsPathScope::default())?;
+        if !matches!(
+            parser.current_kind(),
+            Some(SyntaxKind::Comma | SyntaxKind::RParen)
+        ) {
+            let proof =
+                parser.error_msg_on_current_token("expected `,` or `)` after a default bound path");
+            // Consume the whole invalid value so a splice cannot close the surrounding quote.
+            if parser.bump_if(SyntaxKind::Eq) {
+                return parser.parse(AttrArgValueScope::default());
+            }
+            parser.try_recover().map_err(|r| r.add_err_proof(proof))?;
+        }
+        Ok(())
+    }
+}
+
+define_scope! { DefaultBoundsPathScope, Path }
+impl super::Parse for DefaultBoundsPathScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.parse(DefaultBoundsPathSegmentScope::new(true))?;
+        while parser.bump_if(SyntaxKind::Colon2) {
+            parser.parse(DefaultBoundsPathSegmentScope::new(false))?;
+        }
+        Ok(())
+    }
+}
+
+define_scope! { DefaultBoundsPathSegmentScope { root: bool }, PathSegment }
+impl super::Parse for DefaultBoundsPathSegmentScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        if parser.bump_if(SyntaxKind::Ident) || (self.root && parser.bump_if(SyntaxKind::IngotKw)) {
+            return Ok(());
+        }
+        let proof =
+            parser.error_msg_on_current_token("expected an identifier in a default bound path");
+        if parser.parse_name_hole()? {
+            return Ok(());
+        }
+        parser.try_recover().map_err(|r| r.add_err_proof(proof))
     }
 }
 

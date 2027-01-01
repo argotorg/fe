@@ -39,8 +39,8 @@ fn token_piece_basic<'a>(
         {
             TokenPiece::new(text)
         }
-        PubKw | UnsafeKw | MutKw | StructKw | ContractKw | EnumKw | TraitKw | MsgKw | ModKw
-        | UseKw | ConstKw | StaticAssertKw | TypeKw | ExternKw => {
+        PubKw | UnsafeKw | MutKw | CarryKw | StructKw | ContractKw | EnumKw | TraitKw | MsgKw
+        | ModKw | UseKw | ConstKw | StaticAssertKw | TypeKw | ExternKw => {
             TokenPiece::new(text).space_after()
         }
         ImplKw => TokenPiece::new(text),
@@ -925,6 +925,11 @@ impl ToDoc for ast::Struct {
 
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
+        let keyword = if self.carry_token().is_some() {
+            "carry struct "
+        } else {
+            "struct "
+        };
 
         let name = declared_name_doc(ctx, self.name(), self.name_hole());
         let generics = generics_doc(self, ctx);
@@ -933,7 +938,7 @@ impl ToDoc for ast::Struct {
         if let Some(fields) = self.fields().filter(|f| f.is_tuple()) {
             return attrs
                 .append(modifier)
-                .append(alloc.text("struct "))
+                .append(alloc.text(keyword))
                 .append(name)
                 .append(generics)
                 .append(fields.to_doc(ctx))
@@ -947,7 +952,7 @@ impl ToDoc for ast::Struct {
 
         attrs
             .append(modifier)
-            .append(alloc.text("struct "))
+            .append(alloc.text(keyword))
             .append(name)
             .append(generics)
             .append(where_clause)
@@ -1329,7 +1334,11 @@ impl ToDoc for ast::Enum {
 
         attrs
             .append(modifier)
-            .append(alloc.text("enum "))
+            .append(alloc.text(if self.carry_token().is_some() {
+                "carry enum "
+            } else {
+                "enum "
+            }))
             .append(name)
             .append(generics)
             .append(where_clause)

@@ -34,6 +34,49 @@ fn test_struct_one_line() {
 }
 
 #[test]
+fn ownership_syntax_formatting_round_trips() {
+    let config = crate::Config::default();
+    for args in [
+        "",
+        "core::marker::Droppable",
+        "ingot::marker::Droppable",
+        "core::marker::Droppable, core::marker::Clearable",
+    ] {
+        let header = format!("#![default_bounds({args})]");
+        let source = format!(
+            "{header}
+
+pub   carry struct carry {{ carry:u256 }}
+carry enum Choice{{First,Second}}
+carry struct Tuple(u256,bool)
+fn carry<T:?Droppable + Copy>(_ carry:own T)->T {{ carry }}
+trait Container where Self:?Droppable {{
+    type Out:?core::marker::Droppable
+}}
+fn generate() {{
+    let _ = quote {{ carry enum Generated{{Only}} }}
+}}
+"
+        );
+        let formatted = crate::format_str(&source, &config).unwrap();
+        assert!(formatted.starts_with(&header), "{formatted}");
+        for expected in [
+            "pub carry struct carry {",
+            "carry: u256",
+            "carry enum Choice",
+            "carry struct Tuple(u256, bool)",
+            "fn carry<T: ?Droppable + Copy>(_ carry: own T) -> T",
+            "Self: ?Droppable",
+            "type Out: ?core::marker::Droppable",
+            "carry enum Generated",
+        ] {
+            assert!(formatted.contains(expected), "{expected}\n{formatted}");
+        }
+        assert_eq!(crate::format_str(&formatted, &config).unwrap(), formatted);
+    }
+}
+
+#[test]
 fn test_struct_with_comments_and_blank_lines() {
     let source = "// before
 

@@ -521,10 +521,14 @@ impl<S: TokenStream> Parser<S> {
 
     /// Bumps the current token and its leading trivias.
     pub fn bump(&mut self) {
-        // Bump leading trivias.
+        self.bump_as(None);
+    }
+
+    /// Bumps the current token, optionally emitting it as a contextual keyword.
+    fn bump_as(&mut self, kind: Option<SyntaxKind>) {
         self.bump_trivias();
 
-        self.bump_raw();
+        self.bump_raw_as(kind);
         self.end_of_prev_token = self.current_pos;
     }
 
@@ -688,12 +692,17 @@ impl<S: TokenStream> Parser<S> {
     /// Bumps the current token and
     /// current branch.
     fn bump_raw(&mut self) {
+        self.bump_raw_as(None);
+    }
+
+    fn bump_raw_as(&mut self, kind: Option<SyntaxKind>) {
         let tok = &self.tokens[self.token_pos];
         self.token_pos += 1;
 
         self.current_pos += rowan::TextSize::of(tok.text());
         if self.dry_run_states.is_empty() {
-            self.builder.token(tok.syntax_kind().into(), tok.text());
+            self.builder
+                .token(kind.unwrap_or_else(|| tok.syntax_kind()).into(), tok.text());
         }
     }
 

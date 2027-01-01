@@ -127,6 +127,13 @@ impl super::Parse for ItemScope {
         let mut checkpoint = attr::parse_attr_list(parser)?;
         let modifiers = parse_item_modifiers(parser, &mut checkpoint);
 
+        if at_carried_item(parser) {
+            if checkpoint.is_none() {
+                checkpoint = Some(parser.checkpoint_after_trivias());
+            }
+            parser.bump_as(Some(CarryKw));
+        }
+
         if modifiers.is_unsafe
             && !is_fn_item_head(parser)
             && !matches!(parser.current_kind(), Some(TraitKw | ImplKw))
@@ -201,6 +208,19 @@ fn quoted_fn_scope<S: TokenStream>(parser: &Parser<S>) -> FuncDefScope {
         }
         _ => FuncDefScope::Normal,
     }
+}
+
+/// `carry` starts an item only before a struct or enum on the same line.
+/// A standalone expression called `carry` may precede a local declaration.
+pub(super) fn at_carried_item<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.is_ident("carry")
+        && parser.dry_run(|parser| {
+            parser.bump();
+            matches!(
+                parser.current_kind_same_line(),
+                Some(SyntaxKind::StructKw | SyntaxKind::EnumKw)
+            )
+        })
 }
 
 fn is_fn_item_head<S: TokenStream>(parser: &mut Parser<S>) -> bool {

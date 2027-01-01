@@ -8,7 +8,9 @@ use super::{
     ErrProof, Parser, Recovery, define_scope,
     expr::{parse_condition_expr, parse_expr, parse_expr_no_struct},
     func::QuotedUsesListScope,
-    item::{ItemScope, MsgVariantListScope, RecvArmListScope, VariantDefListScope},
+    item::{
+        ItemScope, MsgVariantListScope, RecvArmListScope, VariantDefListScope, at_carried_item,
+    },
     param::{ClosureParamListScope, ItemBlock, QuoteParamListScope, parse_where_clause_opt},
     parse_list, parse_pat,
     stmt::parse_stmt,
@@ -158,6 +160,7 @@ impl super::Parse for BlockExprScope {
             // `unsafe {` starts an `unsafe` block, not an `unsafe fn` item.
             if !self.statements_only
                 && (parser.current_kind().is_some_and(SyntaxKind::is_item_head)
+                    || at_carried_item(parser)
                     || (in_quote_body
                         && match parser.current_kind() {
                             Some(SyntaxKind::DocComment) => true,
@@ -908,7 +911,9 @@ fn quote_body_kind<S: TokenStream>(parser: &mut Parser<S>) -> QuoteBodyKind {
                 {
                     return QuoteBodyKind::Items;
                 }
-                Some(SyntaxKind::Ident) if at_quoted_shape(p) => return QuoteBodyKind::Items,
+                Some(SyntaxKind::Ident) if at_carried_item(p) || at_quoted_shape(p) => {
+                    return QuoteBodyKind::Items;
+                }
                 _ => {
                     // A body that starts with a binding marker, `_` or `..` is a
                     // pattern unless a later token makes it an expression, such
@@ -1015,7 +1020,7 @@ fn attributes_precede_item<S: TokenStream>(parser: &mut Parser<S>) -> bool {
         if !skip_attribute_groups(p) {
             return true;
         }
-        p.current_kind().is_some_and(SyntaxKind::is_item_head)
+        (p.current_kind().is_some_and(SyntaxKind::is_item_head) || at_carried_item(p))
             && !matches!(
                 p.peek_n_non_trivia(2).as_slice(),
                 [SyntaxKind::UnsafeKw, SyntaxKind::LBrace]
@@ -1064,7 +1069,7 @@ fn use_opens_a_block<S: TokenStream>(parser: &mut Parser<S>) -> bool {
             Some(SyntaxKind::Dollar) => !at_spread_hole(p),
             None | Some(SyntaxKind::RBrace | SyntaxKind::Pound | SyntaxKind::UsesKw) => false,
             Some(kind) if SyntaxKind::is_item_head(kind) => false,
-            _ => !at_quoted_shape(p),
+            _ => !(at_carried_item(p) || at_quoted_shape(p)),
         }
     })
 }

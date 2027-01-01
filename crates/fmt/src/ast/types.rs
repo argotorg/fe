@@ -868,12 +868,15 @@ impl ToDoc for ast::TypeBound {
         let alloc = &ctx.alloc;
 
         if let Some(trait_bound) = self.trait_bound() {
-            match self.mode_token() {
-                Some(mode) => alloc
+            if self.question_token().is_some() {
+                alloc.text("?").append(trait_bound.to_doc(ctx))
+            } else if let Some(mode) = self.mode_token() {
+                alloc
                     .text(ctx.token(&mode))
                     .append(alloc.text(" "))
-                    .append(trait_bound.to_doc(ctx)),
-                None => trait_bound.to_doc(ctx),
+                    .append(trait_bound.to_doc(ctx))
+            } else {
+                trait_bound.to_doc(ctx)
             }
         } else if let Some(kind_bound) = self.kind_bound() {
             match named_kind_text(self.syntax()) {

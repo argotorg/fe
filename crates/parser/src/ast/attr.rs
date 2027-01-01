@@ -59,6 +59,10 @@ ast_node! {
     SK::Attr,
 }
 impl NormalAttr {
+    pub fn is_inner(&self) -> bool {
+        support::token(self.syntax(), SK::Not).is_some()
+    }
+
     pub fn path(&self) -> Option<Path> {
         support::child(self.syntax())
     }

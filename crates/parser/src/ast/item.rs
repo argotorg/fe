@@ -170,6 +170,11 @@ impl super::WhereClauseOwner for Struct {}
 impl super::AttrListOwner for Struct {}
 impl super::ItemModifierOwner for Struct {}
 impl Struct {
+    /// The contextual modifier on a carried declaration.
+    pub fn carry_token(&self) -> Option<SyntaxToken> {
+        support::token(self.syntax(), SK::CarryKw)
+    }
+
     /// A name splice in this slot inside a quotation.
     pub fn name_hole(&self) -> Option<super::QuoteHole> {
         support::child(self.syntax())
@@ -314,6 +319,11 @@ impl super::WhereClauseOwner for Enum {}
 impl super::AttrListOwner for Enum {}
 impl super::ItemModifierOwner for Enum {}
 impl Enum {
+    /// The contextual modifier on a carried declaration.
+    pub fn carry_token(&self) -> Option<SyntaxToken> {
+        support::token(self.syntax(), SK::CarryKw)
+    }
+
     /// A name splice in this slot inside a quotation.
     pub fn name_hole(&self) -> Option<super::QuoteHole> {
         support::child(self.syntax())

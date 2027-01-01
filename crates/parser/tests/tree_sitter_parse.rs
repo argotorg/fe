@@ -1125,6 +1125,148 @@ fn tree_sitter_parses_kind_generic_params_and_ordinary_kind_params() {
 }
 
 #[test]
+fn tree_sitter_agrees_on_carry_modifiers_and_identifiers() {
+    let source = r#"fn carry(carry: u256) {
+    carry()
+    struct AfterCall {}
+    carry // still an expression
+    enum AfterName { Empty }
+    let _ = carry::make().carry
+    let _ = quote { carry }
+    let _ = quote {
+        carry struct ${name} { carry: u256 }
+        pub carry enum Generated { Empty }
+    }
+}
+pub carry struct Ticket<T: ?core::marker::Droppable + Copy> { carry: T }
+carry enum Choice<T> where T: ?Droppable { Empty }
+"#;
+    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let mut parser = new_parser();
+    let tree = parser.parse(source, None).unwrap();
+    let root = tree.root_node();
+    assert!(!root.has_error(), "{}", root.to_sexp());
+
+    let function = root.named_child(0).unwrap();
+    let body = function.child_by_field_name("body").unwrap();
+    let mut cursor = body.walk();
+    let statements: Vec<_> = body
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra())
+        .collect();
+    assert_eq!(statements[0].kind(), "expression_statement");
+    assert_eq!(
+        statements[0].named_child(0).unwrap().kind(),
+        "call_expression"
+    );
+    assert_eq!(statements[1].kind(), "struct_definition");
+    assert_eq!(statements[1].child(0).unwrap().kind(), "struct");
+    assert_eq!(statements[2].kind(), "expression_statement");
+    assert_eq!(statements[2].named_child(0).unwrap().kind(), "identifier");
+    assert_eq!(statements[3].kind(), "enum_definition");
+    assert_eq!(statements[3].child(0).unwrap().kind(), "enum");
+
+    let structure = root.named_child(1).unwrap();
+    assert_eq!(structure.kind(), "struct_definition");
+    assert_eq!(structure.child(1).unwrap().kind(), "carry");
+    let enumeration = root.named_child(2).unwrap();
+    assert_eq!(enumeration.kind(), "enum_definition");
+    assert_eq!(enumeration.child(0).unwrap().kind(), "carry");
+}
+
+#[test]
+fn tree_sitter_agrees_on_default_bounds_headers() {
+    let mut parser = new_parser();
+    for (source, accepted) in [
+        ("#![default_bounds()]\nfn f() {}", true),
+        ("#![default_bounds()]", true),
+        ("#![default_bounds()]\rfn f() {}", true),
+        ("#![default_bounds()]\r\nfn f() {}", true),
+        ("#![default_bounds()] // comment\rfn f() {}", true),
+        ("#![default_bounds()] /// doc\nfn f() {}", false),
+        ("#![default_bounds()]\n/// doc\nfn f() {}", true),
+        ("#![default_bounds(core::marker::Droppable)] // end", true),
+        ("#![default_bounds()] fn f() {}", false),
+        (
+            "#![default_bounds(core::marker::Droppable)] fn f() {}",
+            false,
+        ),
+        ("#![first] #![second]", false),
+        ("#![first]\n#![second]\nfn f() {}", true),
+        ("mod m { #![first] }", false),
+        (
+            "#![default_bounds(core::marker::Droppable, core::marker::Clearable)]\nfn f<T: ?Droppable + ?Clearable>() {}",
+            true,
+        ),
+        (
+            "#![default_bounds(\n    ingot :: marker :: FnOnce,\n)]\nfn f() {}",
+            true,
+        ),
+        (
+            "mod m {\n    #![default_bounds(core::default_bounds)]\n}",
+            true,
+        ),
+        ("#![default_bounds::tag(42)]\nfn f() {}", true),
+        ("#![default_bounds_extra(42)]\nfn f() {}", true),
+        ("#![other::default_bounds(42)]\nfn f() {}", true),
+        ("#[default_bounds(42)]\nfn default_bounds() {}", true),
+        ("#![default_bounds]\nfn f() {}", false),
+        ("#![default_bounds = true]\nfn f() {}", false),
+        ("#![default_bounds(42)]\nfn f() {}", false),
+        (
+            "#![default_bounds(core::marker::Droppable<T>)]\nfn f() {}",
+            false,
+        ),
+        ("#![default_bounds(core::marker::*)]\nfn f() {}", false),
+        (
+            "#![default_bounds(core::marker::Droppable = true)]\nfn f() {}",
+            false,
+        ),
+        (
+            "#![default_bounds(make_marker()::Droppable)]\nfn f() {}",
+            false,
+        ),
+        ("#![default_bounds(Self::Marker)]\nfn f() {}", false),
+        ("#![default_bounds(core::ingot)]\nfn f() {}", false),
+        ("#![default_bounds(_)]\nfn f() {}", false),
+        ("#![default_bounds(First\nSecond)]\nfn f() {}", false),
+        (
+            "pub mod generated = quote { pub mod nested { #![default_bounds(core::${marker})]\npub const VALUE: u256 = 1\n} }",
+            false,
+        ),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_default_bound_suppression() {
+    let mut parser = new_parser();
+    for (source, accepted) in [
+        ("fn f<T: ?Droppable + Copy>() where T: ?Marker {}", true),
+        ("trait Container { type Out: ?Droppable }", true),
+        ("fn f<F: ?Fn(u8) -> u8>() {}", true),
+        ("fn f<F: FnOnce(own u8) -> u8>() {}", true),
+        ("fn f<F: ?FnOnce(own u8) -> u8>() {}", true),
+        ("struct FnOnce { value: u8 }", true),
+        ("fn f<T: ?>() {}", false),
+        ("fn f<T: ?mut Droppable>() {}", false),
+        ("fn f<T: mut? ?Droppable>() {}", false),
+        ("fn f<T: ?*>() {}", false),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+    }
+}
+
+#[test]
 fn a_named_kind_requires_its_arrow_on_the_same_line() {
     let mut parser = new_parser();
     for (source, accepted) in [
@@ -1235,4 +1377,43 @@ fn kind_binder_requires_contextual_keyword() {
             .is_empty()
     );
     assert!(!parse_errors(&mut new_parser(), source).is_empty());
+}
+
+#[test]
+fn carry_requires_a_complete_item_keyword() {
+    let mut parser = new_parser();
+    for source in [
+        "carry structenum Example {}",
+        "carry struenum Example {}",
+        "carry enumstruct Example {}",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(!errors.is_empty(), "{source}");
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(root.has_error(), "{source}");
+        let first = root.descendant_for_byte_range(0, 5).unwrap();
+        assert_ne!(first.kind(), "carry", "{source}\n{}", root.to_sexp());
+    }
+}
+
+#[test]
+fn callable_bounds_share_the_path_prefix_rules() {
+    let mut parser = new_parser();
+    for name in ["Fn", "FnMut", "FnOnce"] {
+        for prefix in ["", "mut ", "mut? ", "?", "?mut ", "mut? ?"] {
+            let bound = format!("{prefix}{name}(own u256) -> u256");
+            let expected = !matches!(prefix, "?mut " | "mut? ?");
+            for source in [
+                format!("fn f<F: {bound}>() {{}}"),
+                format!("fn f<F>() where F: {bound} {{}}"),
+                format!("trait Item {{ type Out: {bound} }}"),
+            ] {
+                let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+                assert_eq!(errors.is_empty(), expected, "{source}\n{errors:?}");
+                let errors = parse_errors(&mut parser, &source);
+                assert_eq!(errors.is_empty(), expected, "{source}\n{errors:?}");
+            }
+        }
+    }
 }

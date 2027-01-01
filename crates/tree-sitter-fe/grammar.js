@@ -53,6 +53,9 @@ module.exports = grammar({
     $._kind_open,
     $._kind_close,
     $._kind_star,
+    $._carry_keyword,
+    $._default_bound_identifier,
+    $._inner_attribute_end,
   ],
 
   word: $ => $.identifier,
@@ -328,6 +331,7 @@ module.exports = grammar({
     struct_definition: $ => seq(
       optional($.attribute_list),
       optional($.visibility),
+      optional(alias($._carry_keyword, 'carry')),
       'struct',
       field('name', $._quoted_name),
       optional($.generic_param_list),
@@ -379,6 +383,7 @@ module.exports = grammar({
     enum_definition: $ => seq(
       optional($.attribute_list),
       optional($.visibility),
+      optional(alias($._carry_keyword, 'carry')),
       'enum',
       field('name', $._quoted_name),
       optional($.generic_param_list),
@@ -542,7 +547,7 @@ module.exports = grammar({
     // `Fn(own A, B) -> R`: the callable trait of a parameter list; `-> _`
     // leaves the result open
     fn_shape: $ => prec.right(seq(
-      field('name', alias(choice('Fn', 'FnMut'), $.identifier)),
+      field('name', alias(choice('Fn', 'FnMut', 'FnOnce'), $.identifier)),
       field('params', $.tuple_type),
       optional(seq('->', field('return_type', choice($._type, '_')))),
     )),
@@ -733,10 +738,11 @@ module.exports = grammar({
     ),
 
     type_bound: $ => choice(
-      // Trait bound: Path<Args>, with the modes it grants: `mut Index<usize>`
-      prec.right(PREC.PATH + 5, seq(optional(choice('mut', 'mut?')), $.path, optional($.generic_arg_list))),
-      // Callable shape: Fn(own A, B) -> R
-      $.fn_shape,
+      // A trait path and a callable shape take the same bound prefixes.
+      seq(optional(choice('mut', 'mut?', '?')), choice(
+        prec.right(PREC.PATH + 5, seq($.path, optional($.generic_arg_list))),
+        $.fn_shape,
+      )),
       // Kind bound: * -> * -> *, (* -> *) -> *, etc.
       $.kind_bound,
     ),
@@ -1991,7 +1997,7 @@ module.exports = grammar({
     // They serve as ordinary identifiers in other name positions.
     _contextual_identifier: $ => choice(
       $.identifier,
-      alias(choice('Constraint', 'Fn', 'FnMut', 'kind'), $.identifier),
+      alias(choice('Constraint', 'Fn', 'FnMut', 'FnOnce', 'kind'), $.identifier),
     ),
 
     // ==================== ATTRIBUTES ====================
@@ -2009,15 +2015,54 @@ module.exports = grammar({
     // body: #![cfg(target_os = "linux")]
     inner_attribute_list: $ => repeat1($.inner_attribute),
 
-    inner_attribute: $ => seq('#!', '[', $._attribute_body, ']'),
+    inner_attribute: $ => seq('#!', '[', choice(
+      $._default_bounds_header,
+      $._attribute_body,
+      // A qualified path starting with default_bounds is an ordinary attribute.
+      seq(
+        field('name', alias($._qualified_default_bounds_name, $.path)),
+        optional($._attribute_suffix),
+      ),
+    ), alias($._inner_attribute_end, ']')),
+
+    _default_bounds_header: $ => seq(
+      field('name', alias('default_bounds', $.identifier)),
+      alias($._default_bounds_arg_list, $.attribute_arg_list),
+    ),
+
+    _qualified_default_bounds_name: $ => prec.right(seq(
+      alias($._default_bounds_name_segment, $.path_segment),
+      repeat1(prec.right(PREC.PATH + 1, seq('::', $.path_segment))),
+    )),
+
+    _default_bounds_name_segment: $ => alias('default_bounds', $.identifier),
+
+    _default_bounds_arg_list: $ => seq(
+      '(',
+      sepTrailing(alias($._default_bound_arg, $.attribute_arg), ','),
+      ')',
+    ),
+
+    _default_bound_arg: $ => field('key', alias($._default_bound_path, $.path)),
+
+    _default_bound_path: $ => seq(
+      alias($._default_bound_root, $.path_segment),
+      repeat(seq('::', alias($._default_bound_segment, $.path_segment))),
+    ),
+
+    _default_bound_root: $ => choice($._default_bound_segment, 'ingot'),
+
+    _default_bound_segment: $ => alias($._default_bound_identifier, $.identifier),
 
     _attribute_body: $ => seq(
       field('name', choice(prec(2, $.identifier), $.path)),
-      optional(choice(
-        $.attribute_arg_list,
-        // Direct key = value form: #[selector = 0x01] or #[selector = sol("...")]
-        seq(choice('=', ':'), field('value', $._attribute_value)),
-      )),
+      optional($._attribute_suffix),
+    ),
+
+    _attribute_suffix: $ => choice(
+      $.attribute_arg_list,
+      // Direct key = value form: #[selector = 0x01] or #[selector = sol("...")]
+      seq(choice('=', ':'), field('value', $._attribute_value)),
     ),
 
     attribute_arg_list: $ => seq(
@@ -2122,7 +2167,7 @@ module.exports = grammar({
     // tree-sitter to fail to match line comments in certain parser states
     // (e.g., between recv arms, after method chain suppression), resulting
     // in `//` being consumed as two `/` tokens and breaking the parse.
-    line_comment: $ => token(seq('//', /[^\n]*/)),
+    line_comment: $ => token(seq('//', /[^\r\n]*/)),
 
     // Doc comment: /// (higher priority than line_comment)
     doc_comment: $ => token(prec(1, seq('///', /[^\n]*/))),
