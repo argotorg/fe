@@ -20,7 +20,8 @@ use super::{
     trait_def::TraitInstId,
     trait_resolution::{
         GoalSatisfiability, PredicateListId, TraitSolveCx,
-        constraint::collect_func_def_constraints, is_goal_satisfiable,
+        constraint::{collect_func_def_constraints, inherited_constraints},
+        is_goal_satisfiable,
     },
     ty_check::{ConstRef, check_anon_const_body},
     ty_def::{BorrowKind, InvalidCause, Kind, TyData, TyId},
@@ -1269,11 +1270,6 @@ pub(crate) fn normalize_compare_assoc_consts<'db>(
     ty.fold_with(db, &mut folder)
 }
 
-/// Checks if the method constraints are stricter than the trait constraints.
-/// This check is performed by checking if the `impl_method` constraints are
-/// satisfied under the assumptions that is obtained from the `expected_method`
-/// constraints.
-/// Returns `false` if the comparison fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConstraintEntailment {
     Proven,
@@ -1300,6 +1296,9 @@ pub(crate) fn classify_constraint_entailment(
     }
 }
 
+/// Prove the implementation method's requirements from the implementation
+/// header and the instantiated trait contract. A requirement introduced by
+/// the method itself must never serve as its own premise.
 fn compare_constraints<'db>(
     db: &'db dyn HirAnalysisDb,
     (impl_m, impl_mode): (CallableDef<'db>, Option<BorrowKind>),
@@ -1308,34 +1307,34 @@ fn compare_constraints<'db>(
     param_subst: &CompleteSubst<'db>,
     sink: &mut Vec<TyDiagCollection<'db>>,
 ) -> bool {
-    let impl_m_constraints = collect_func_def_constraints(db, impl_m, false)
-        .instantiate_identity()
-        .at_mode(db, impl_mode);
-    let trait_m_constraints = instantiate_trait_method_template(
+    // Every call permitted by the trait must work for this implementation.
+    // Only the implementation header and the instantiated trait contract
+    // are available to normalize and discharge the method's requirements.
+    let header = inherited_constraints(db, impl_m).at_mode(db, impl_mode);
+    let promised = instantiate_trait_method_template(
         db,
-        collect_func_def_constraints(db, trait_m, false),
+        collect_func_def_constraints(db, trait_m, true),
         param_subst,
     )
     .at_mode(db, trait_mode);
-    let compare_assumptions = impl_m_constraints
-        .merge(db, trait_m_constraints)
+    let required = collect_func_def_constraints(db, impl_m, false)
+        .instantiate_identity()
+        .at_mode(db, impl_mode);
+    let context = header.merge(db, promised).extend_all_bounds(db);
+    let normalize = |predicates, from_trait| {
+        normalize_predicates_for_comparison(
+            db,
+            predicates,
+            trait_m.scope(),
+            context,
+            trait_inst,
+            from_trait,
+        )
+    };
+    let given = normalize(header, false)
+        .merge(db, normalize(promised, true))
         .extend_all_bounds(db);
-    let impl_m_constraints = normalize_predicates_for_comparison(
-        db,
-        impl_m_constraints,
-        trait_m.scope(),
-        compare_assumptions,
-        trait_inst,
-        false,
-    );
-    let trait_m_constraints = normalize_predicates_for_comparison(
-        db,
-        trait_m_constraints,
-        trait_m.scope(),
-        compare_assumptions,
-        trait_inst,
-        true,
-    );
+    let required = normalize(required, false);
     // A row's components bound their providers as the row's implementation
     // requires; the trait method's row stands for them.
     let row_providers: Vec<TyId<'db>> = match impl_m {
@@ -1348,7 +1347,7 @@ fn compare_constraints<'db>(
         CallableDef::VariantCtor(_) | CallableDef::StructCtor(_) => Vec::new(),
     };
     let mut unsatisfied_goals = ThinVec::new();
-    for &goal in impl_m_constraints.list(db) {
+    for &goal in required.list(db) {
         if row_providers.contains(&goal.self_ty(db)) {
             continue;
         }
@@ -1357,12 +1356,12 @@ fn compare_constraints<'db>(
         // legitimately produce a concrete goal after substituting the owning
         // impl, and an identical declared trait bound entails itself without
         // requiring trait selection.
-        if trait_m_constraints.list(db).contains(&goal) {
+        if given.list(db).contains(&goal) {
             continue;
         }
         let entailment = classify_constraint_entailment(is_goal_satisfiable(
             db,
-            TraitSolveCx::new(db, trait_m.scope()).with_assumptions(trait_m_constraints),
+            TraitSolveCx::new(db, trait_m.scope()).with_assumptions(given),
             goal,
         ));
         match entailment {
@@ -1395,6 +1394,116 @@ mod tests {
     use camino::Utf8PathBuf;
 
     use crate::test_db::{HirAnalysisTestDb, format_diagnostics};
+
+    #[test]
+    fn contract_accepts_bound_implied_by_owning_impl() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_owning_impl_bound.fe"),
+            r#"
+trait Parent {}
+trait Child: Parent {}
+
+trait Relay<T> {
+    fn relay(value: own T) -> T
+}
+impl<T: Child> Relay<T> for u8 {
+    fn relay(value: own T) -> T where T: Parent {
+        value
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn contract_accepts_entailed_and_repeated_trait_method_bounds() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_entailed_trait_method_bound.fe"),
+            r#"
+trait Parent {}
+trait Child: Parent {}
+
+trait Relay<T> {
+    fn relay(value: own T) -> T where T: Child
+    fn repeat(self, value: own T) -> T where T: Parent
+}
+impl<T> Relay<T> for u8 {
+    fn relay(value: own T) -> T where T: Parent {
+        value
+    }
+    fn repeat(self, value: own T) -> T where T: Parent {
+        value
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn contract_rejects_reverse_supertrait_implication() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_reverse_supertrait.fe"),
+            r#"
+trait Parent {}
+trait Child: Parent {}
+
+trait Relay<T> {
+    fn relay(value: own T) -> T where T: Parent
+}
+impl<T: Parent> Relay<T> for u8 {
+    fn relay(value: own T) -> T where T: Child {
+        value
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(top_mod);
+        let rendered = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics:\n{rendered}");
+        assert!(
+            rendered.contains("method has stricter bounds than trait")
+                && rendered.contains("`T: Child`"),
+            "unexpected diagnostics:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn contract_rejects_unrelated_method_generic_bound() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_unrelated_method_generic.fe"),
+            r#"
+trait Parent {}
+trait Child: Parent {}
+
+trait Relay<T> {
+    fn relay<U>(value: own T, _ other: own U) -> T
+}
+impl<T: Child> Relay<T> for u8 {
+    fn relay<U: Parent>(value: own T, _ other: own U) -> T {
+        value
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(top_mod);
+        let rendered = format_diagnostics(&db, &diags);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics:\n{rendered}");
+        assert!(
+            rendered.contains("method has stricter bounds than trait")
+                && rendered.contains("`U: Parent`"),
+            "unexpected diagnostics:\n{rendered}"
+        );
+    }
 
     #[test]
     fn compare_const_param_substitutes_trait_args() {

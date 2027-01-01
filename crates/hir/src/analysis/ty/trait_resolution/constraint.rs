@@ -161,28 +161,31 @@ pub(crate) fn collect_func_decl_constraints<'db>(
         }
     };
 
-    // A method's own bounds resolve under its parent's, so without the parent
-    // they are the entries of the full list that the method itself declares.
+    let bounds = callable_bounds(db, func.generic_owner());
+    let pairs = if include_parent {
+        &bounds.pairs[..]
+    } else {
+        &bounds.pairs[bounds.inherited..]
+    };
     Binder::bind(
         hir_func.into(),
-        PredicateListId::new(
-            db,
-            collect_func_decl_constraint_pairs(db, func)
-                .into_iter()
-                .filter(|(_, source)| {
-                    include_parent
-                        || match source {
-                            PredicateSource::GenericParamBound { owner, .. } => {
-                                *owner == GenericParamOwner::Func(hir_func)
-                            }
-                            PredicateSource::WherePredicateBound { owner, .. } => {
-                                *owner == WhereClauseOwner::Func(hir_func)
-                            }
-                        }
-                })
-                .map(|(inst, _)| inst)
-                .collect::<Vec<_>>(),
-        ),
+        PredicateListId::new(db, pairs.iter().map(|&(inst, _)| inst).collect::<Vec<_>>()),
+    )
+}
+
+/// The context in which the implementation method is available. A method's
+/// own requirements cannot serve as evidence that it refines the trait.
+pub(crate) fn inherited_constraints<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: CallableDef<'db>,
+) -> PredicateListId<'db> {
+    let bounds = callable_bounds(db, func.generic_owner());
+    PredicateListId::new(
+        db,
+        bounds.pairs[..bounds.inherited]
+            .iter()
+            .map(|&(inst, _)| inst)
+            .collect::<Vec<_>>(),
     )
 }
 
@@ -225,12 +228,10 @@ fn callable_bounds<'db>(db: &'db dyn HirAnalysisDb, owner: GenericParamOwner<'db
         }
         _ => return decl_bounds(db, owner).clone(),
     };
-    let (pairs, pending) =
+    let mut bounds =
         collect_decl_constraint_pairs_impl(db, owner, &parent.pairs, &LoweringContext::new());
-    Bounds {
-        pairs,
-        pending: pending.max(parent.pending),
-    }
+    bounds.pending = bounds.pending.max(parent.pending);
+    bounds
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=collect_func_def_constraints_cycle_initial)]
@@ -322,13 +323,14 @@ pub(crate) fn decl_bounds_pending<'db>(
 
 #[salsa::tracked(cycle_initial=bounds_initial)]
 fn decl_bounds<'db>(db: &'db dyn HirAnalysisDb, owner: GenericParamOwner<'db>) -> Bounds<'db> {
-    let (pairs, pending) =
-        collect_decl_constraint_pairs_impl(db, owner, &[], &LoweringContext::new());
-    Bounds { pairs, pending }
+    collect_decl_constraint_pairs_impl(db, owner, &[], &LoweringContext::new())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, salsa::SalsaValue)]
 struct Bounds<'db> {
+    // The parent contributes a prefix, even after const-use rebasing.
+    // Ownership of a requirement is independent of its diagnostic span.
+    inherited: usize,
     pairs: Vec<(TraitInstId<'db>, PredicateSource<'db>)>,
     pending: Option<super::PendingReason>,
 }
@@ -355,12 +357,12 @@ fn candidate_decl_constraint_pairs<'db>(
         .as_ref()
         .map(|parent| parent.pairs.as_slice())
         .unwrap_or_default();
-    let (pairs, pending) =
+    let mut bounds =
         collect_decl_constraint_pairs_impl(db, owner, initial, &LoweringContext::deferred());
-    Bounds {
-        pairs,
-        pending: pending.or_else(|| parent.and_then(|parent| parent.pending)),
-    }
+    bounds.pending = bounds
+        .pending
+        .or_else(|| parent.and_then(|parent| parent.pending));
+    bounds
 }
 
 pub(crate) fn candidate_bounds_pending<'db>(
@@ -375,10 +377,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
     owner: GenericParamOwner<'db>,
     initial: &[(TraitInstId<'db>, PredicateSource<'db>)],
     lowering_cx: &LoweringContext<'db>,
-) -> (
-    Vec<(TraitInstId<'db>, PredicateSource<'db>)>,
-    Option<super::PendingReason>,
-) {
+) -> Bounds<'db> {
     let mut deferred: Vec<Deferred<'db>> = Vec::new();
     let owner_scope = owner.scope();
 
@@ -480,12 +479,20 @@ fn collect_decl_constraint_pairs_impl<'db>(
     // the list is instantiated.
     let mut rebase = RebaseConstUseEnv::stored(db, all_predicates.keys().copied());
     let mut rebased = IndexMap::new();
-    for (inst, source) in all_predicates {
+    let mut inherited = 0;
+    for (idx, (inst, source)) in all_predicates.into_iter().enumerate() {
         rebased
             .entry(inst.fold_with(db, &mut rebase))
             .or_insert(source);
+        if idx < initial.len() {
+            inherited = rebased.len();
+        }
     }
-    (rebased.into_iter().collect(), saw_pending)
+    Bounds {
+        inherited,
+        pairs: rebased.into_iter().collect(),
+        pending: saw_pending,
+    }
 }
 
 fn collect_constraints_cycle_initial<'db>(
