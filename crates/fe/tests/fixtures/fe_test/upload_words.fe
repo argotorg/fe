@@ -1,0 +1,121 @@
+use core::codec::{ByteSink, CodecError, write_le_u32}
+use core::ptr::MemBuffer
+
+// The mapping owns an obligation to unmap. The device itself only needs
+// to be lent while writing, finishing, or aborting the upload.
+struct Device { bytes: MemBuffer, unmaps: usize, words: usize }
+carry struct Upload { limit: usize }
+carry struct Submitted { len: usize }
+
+impl Upload {
+    fn unmap(own self) uses (device: mut Device) {
+        let Upload { limit: _ } = self
+        device.unmaps += 1
+    }
+}
+
+impl ByteSink for Upload {
+    uses E = (device: mut Device)
+    type Output = Submitted
+
+    fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self>
+    uses E
+    {
+        let at = device.bytes.len()
+        if at > self.limit || N > self.limit - at {
+            self.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        for b in bytes {
+            device.bytes.push(b)
+        }
+        Result::Ok(self)
+    }
+
+    fn write_le_u32(own self, _ value: u32) -> Result<CodecError, Self>
+    uses E
+    {
+        let at = device.bytes.len()
+        if at > self.limit || 4 > self.limit - at {
+            self.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        device.bytes.write_le<u32>(offset: at, value: value)
+        device.words += 1
+        Result::Ok(self)
+    }
+
+    fn finish(own self) -> Result<CodecError, Submitted> uses E {
+        let len = device.bytes.len()
+        self.unmap()
+        Result::Ok(Submitted { len })
+    }
+
+    fn abort(own self) uses E {
+        self.unmap()
+    }
+}
+
+fn device() -> Device {
+    Device { bytes: MemBuffer::with_capacity(64), unmaps: 0, words: 0 }
+}
+
+#[test]
+fn word_upload_preserves_the_effect_and_the_result_obligation() {
+    var host = device()
+    let done = with (host) {
+        let next = match write_le_u32(Upload { limit: 5 }, 0x12345678) {
+            Result::Ok(next) => next,
+            Result::Err(_) => core::panic(),
+        }
+        let last = match next.write_byte(0xff) {
+            Result::Ok(next) => next,
+            Result::Err(_) => core::panic(),
+        }
+        last.finish()
+    }
+    let Submitted { len } = match done {
+        Result::Ok(ticket) => ticket,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(len == 5 && host.unmaps == 1 && host.words == 1)
+    let bytes = host.bytes.span()
+    assert!(bytes[0] == 0x78 && bytes[3] == 0x12 && bytes[4] == 0xff)
+}
+
+#[test]
+fn a_failed_upload_or_an_explicit_abort_unmaps_once() {
+    var host = device()
+    let failed = with (host) {
+        write_le_u32(Upload { limit: 3 }, 11)
+    }
+    match failed {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    assert!(
+        host.bytes.len() == 0 && host.words == 0 && host.unmaps == 1,
+    )
+    with (host) {
+        let mapping = Upload { limit: 4 }
+        mapping.abort()
+    }
+    assert!(host.unmaps == 2)
+}
+
+#[test]
+fn a_streaming_failure_still_closes_the_mapping() {
+    var host = device()
+    var data = MemBuffer::new(2)
+    data.write_be<u16>(offset: 0, value: 0x1020)
+    let failed = with (host) {
+        Upload { limit: 1 }.write_span(data.span())
+    }
+    match failed {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    assert!(
+        host.unmaps == 1 && host.bytes.len() == 1 && host.bytes[0] == 0x10,
+    )
+}
