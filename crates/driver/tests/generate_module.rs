@@ -10098,3 +10098,171 @@ impl Contract for {manual_target} {{
         "{formatted}"
     );
 }
+
+#[test]
+fn quote_splice_in_attr_arg_value_resolves_cfg_and_hir_attrs() {
+    use hir::core::hir_def::{Attr, AttrArgValue, LitKind};
+
+    let source = r#"
+use core::meta::{Code, Expr, Generate, Ident, Item, ident_of}
+use core::reflect::Reflect
+
+struct CfgGen {}
+impl Generate for CfgGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let on_evm: Code<Expr> = quote { "evm" }
+        let on_wasm: Code<Expr> = quote { "wasm" }
+        let via_scalar = "evm"
+        let nested_evm: Code<Expr> = quote { ${via_scalar} }
+        let flag_name: Ident = ident_of("always")
+        quote {
+            #[cfg(target = ${on_evm})]
+            #[inline(${flag_name})]
+            pub fn evm_code_fn() -> u256 { 1 }
+
+            #[cfg(target = ${via_scalar})]
+            pub fn evm_scalar_fn() -> u256 { 2 }
+
+            #[cfg(target = ${nested_evm})]
+            pub fn evm_nested_fn() -> u256 { 4 }
+
+            #[cfg(target = ${on_wasm})]
+            pub fn wasm_only_fn() -> u256 { 3 }
+        }
+    }
+}
+
+pub mod gated with (CfgGen)
+
+static_assert(gated::evm_code_fn() == 1)
+static_assert(gated::evm_scalar_fn() == 2)
+static_assert(gated::evm_nested_fn() == 4)
+"#;
+
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "quote_attr_arg_value_cfg", source);
+    assert!(codes.is_empty(), "{formatted}");
+    let cfg_url = Url::parse("file:///quote_attr_arg_value_cfg.fe").unwrap();
+    let cfg_file = db.workspace().get(&db, &cfg_url).expect("cfg file");
+    let cfg_top = db.top_mod(cfg_file);
+    assert!(
+        cfg_top.all_funcs(&db).iter().all(|f| f
+            .name(&db)
+            .to_opt()
+            .is_none_or(|n| n.data(&db) != "wasm_only_fn")),
+        "wasm_only_fn must be excluded on evm target"
+    );
+
+    // Verify HIR lowers spliced `#[cfg(target = ${code_expr})]` and bare `#[inline(${ident})]`.
+    let url = Url::parse("file:///quote_attr_arg_value_hir.fe").unwrap();
+    let file = db.workspace().touch(
+        &mut db,
+        url,
+        Some(
+            r#"
+use core::meta::{Code, Expr, Generate, Ident, Item, ident_of}
+use core::reflect::Reflect
+
+struct AttrGen {}
+impl Generate for AttrGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let on_evm: Code<Expr> = quote { "evm" }
+        let flag_name: Ident = ident_of("always")
+        quote {
+            #[cfg(target = ${on_evm})]
+            #[inline(${flag_name})]
+            pub fn kept() -> u256 { 1 }
+        }
+    }
+}
+
+pub mod m with (AttrGen)
+"#
+            .to_string(),
+        ),
+    );
+    let top_mod = db.top_mod(file);
+    let kept = top_mod
+        .all_funcs(&db)
+        .iter()
+        .copied()
+        .find(|f| f.name(&db).to_opt().is_some_and(|n| n.data(&db) == "kept"))
+        .expect("kept func");
+    let attrs = hir::hir_def::ItemKind::Func(kept)
+        .attrs(&db)
+        .expect("kept attrs")
+        .data(&db);
+    let saw_cfg_string = attrs.iter().any(|attr| match attr {
+        Attr::Normal(n) => {
+            n.path
+                .to_opt()
+                .is_some_and(|p| p.pretty_print(&db) == "cfg")
+                && n.args.iter().any(|arg| {
+                    arg.key
+                        .to_opt()
+                        .is_some_and(|k| k.pretty_print(&db) == "target")
+                        && matches!(arg.value, Some(AttrArgValue::Lit(LitKind::String(_))))
+                })
+        }
+        Attr::DocComment(_) => false,
+    });
+    let saw_inline_ident = attrs.iter().any(|attr| match attr {
+        Attr::Normal(n) => {
+            n.path
+                .to_opt()
+                .is_some_and(|p| p.pretty_print(&db) == "inline")
+                && n.args.iter().any(|arg| {
+                    arg.key
+                        .to_opt()
+                        .is_some_and(|k| k.pretty_print(&db) == "always")
+                        && arg.value.is_none()
+                })
+        }
+        Attr::DocComment(_) => false,
+    });
+    assert!(saw_cfg_string, "expected lowered String literal on cfg");
+    assert!(saw_inline_ident, "expected lowered ident flag on inline");
+
+    // Non-string and complex-expression splices fail closed in `#[cfg(...)]`.
+    for (name, expr) in [
+        ("quote_attr_bad_bool", "let bad = true"),
+        ("quote_attr_bad_ident", "let bad: Ident = ident_of(\"evm\")"),
+        (
+            "quote_attr_bad_expr",
+            "let bad: Code<Expr> = quote { 1 + 2 }",
+        ),
+        (
+            "quote_attr_bad_multi_stmt",
+            "let bad: Code<Expr> = quote { let _ = 1\n\"evm\" }",
+        ),
+        ("quote_attr_bad_neg", "let bad: Code<Expr> = quote { -1 }"),
+    ] {
+        let bad_src = format!(
+            r#"
+use core::meta::{{Code, Expr, Generate, Ident, Item, ident_of}}
+use core::reflect::Reflect
+
+struct BadGen {{}}
+impl Generate for BadGen {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        {expr}
+        quote {{
+            #[cfg(target = ${{bad}})]
+            pub fn f() -> u256 {{ 0 }}
+        }}
+    }}
+}}
+
+pub mod bad with (BadGen)
+"#
+        );
+        let mut db = DriverDataBase::default();
+        let (codes, formatted) = collect_all_diags(&mut db, name, &bad_src);
+        assert!(
+            codes == vec!["12-0002"]
+                && formatted.contains("invalid `#[cfg]` attribute form")
+                && formatted.contains("expected `#[cfg(target ="),
+            "expected cfg invalid-form diagnostic for {name}, got codes={codes:?}\n{formatted}"
+        );
+    }
+}

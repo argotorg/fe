@@ -135,10 +135,12 @@ impl AttrForm {
                         attr.args.as_slice(),
                         [AstAttrArgSpec {
                             key: Some(_),
-                            value: None
+                            value: None,
+                            ..
                         }] | [AstAttrArgSpec {
                             key: None,
-                            value: Some(ast::AttrArgValueKind::Expr(_))
+                            value: Some(ast::AttrArgValueKind::Expr(_)),
+                            ..
                         }]
                     )
             }
@@ -217,9 +219,33 @@ impl AttrTarget {
 }
 
 #[derive(Debug, Clone)]
+pub(super) enum ResolvedAttrArgValue {
+    Ident(String),
+    String(String),
+    Bool(bool),
+    Int(num_bigint::BigUint),
+    Byte(u8),
+}
+
+impl ResolvedAttrArgValue {
+    fn into_hir<'db>(self, db: &'db dyn HirDb) -> AttrArgValue<'db> {
+        match self {
+            Self::Ident(name) => AttrArgValue::Ident(IdentId::new(db, name)),
+            Self::String(text) => AttrArgValue::Lit(LitKind::String(StringId::new(db, text))),
+            Self::Bool(b) => AttrArgValue::Lit(LitKind::Bool(b)),
+            Self::Int(int) => {
+                AttrArgValue::Lit(LitKind::Int(crate::core::hir_def::IntegerId::new(db, int)))
+            }
+            Self::Byte(b) => AttrArgValue::Lit(LitKind::Byte(b)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct AstAttrArgSpec {
     pub key: Option<String>,
     pub value: Option<ast::AttrArgValueKind>,
+    pub resolved: Option<ResolvedAttrArgValue>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +270,112 @@ fn attr_arg_hole_value(
     ctxt.lookup_quote_hole(hole.syntax().text_range())
 }
 
+fn resolve_frozen_hole_attr_value(
+    db: &dyn HirDb,
+    hole: common::generation::FrozenHoleValue,
+) -> Option<ResolvedAttrArgValue> {
+    use common::generation::{FrozenHoleValue, FrozenScalar};
+    match hole {
+        FrozenHoleValue::Ident(ident) => Some(ResolvedAttrArgValue::Ident(ident.spelling)),
+        FrozenHoleValue::Scalar(FrozenScalar::Bool(b)) => Some(ResolvedAttrArgValue::Bool(b)),
+        FrozenHoleValue::Scalar(FrozenScalar::Text(text)) => {
+            Some(ResolvedAttrArgValue::String(text))
+        }
+        FrozenHoleValue::Scalar(FrozenScalar::Int {
+            negative: false,
+            bytes,
+            ..
+        }) => Some(ResolvedAttrArgValue::Int(
+            num_bigint::BigUint::from_bytes_be(&bytes),
+        )),
+        FrozenHoleValue::Code(code) => resolve_frozen_code_attr_value(db, &code),
+        _ => None,
+    }
+}
+
+fn resolve_frozen_code_attr_value(
+    db: &dyn HirDb,
+    code: &common::generation::FrozenCode,
+) -> Option<ResolvedAttrArgValue> {
+    use common::generation::{FrozenCode, FrozenCodeKind};
+    match code {
+        FrozenCode::StringLiteral(text) => Some(ResolvedAttrArgValue::String(text.clone())),
+        FrozenCode::BindScoped { body, .. } => resolve_frozen_code_attr_value(db, body),
+        FrozenCode::Concat {
+            kind: FrozenCodeKind::Expr,
+            parts,
+        } if parts.len() == 1 => resolve_frozen_code_attr_value(db, &parts[0]),
+        FrozenCode::Template {
+            quote_file,
+            quote_range,
+            holes,
+            ..
+        } => {
+            let file = db.workspace().get(db, quote_file)?;
+            let info = super::generated::quote_template_info(db, file, *quote_range).as_ref()?;
+            let quote_expr =
+                ast::QuoteExpr::cast(parser::SyntaxNode::new_root(info.green.clone()))?;
+            let hole_nodes = crate::core::meta::quote_holes(&quote_expr);
+            if hole_nodes.len() != holes.len() {
+                return None;
+            }
+            let block = quote_expr.block()?;
+            if block.items().next().is_some() {
+                return None;
+            }
+            let mut stmts = block.stmts();
+            let first = stmts.next()?;
+            if stmts.next().is_some() {
+                return None;
+            }
+            let ast::StmtKind::Expr(expr_stmt) = first.kind() else {
+                return None;
+            };
+            let expr = expr_stmt.expr()?;
+            match expr.kind() {
+                ast::ExprKind::QuoteHole(inner_hole) => {
+                    let range = inner_hole.syntax().text_range();
+                    let idx = hole_nodes.iter().position(|n| n.hole_range == range)?;
+                    resolve_frozen_hole_attr_value(db, holes[idx].clone())
+                }
+                ast::ExprKind::Lit(lit) => {
+                    let lit = LitKind::lower_ast_db(db, lit.lit()?)?;
+                    Some(match lit {
+                        LitKind::String(s) => ResolvedAttrArgValue::String(s.data(db).to_string()),
+                        LitKind::Bool(b) => ResolvedAttrArgValue::Bool(b),
+                        LitKind::Int(i) => ResolvedAttrArgValue::Int(i.data(db).clone()),
+                        LitKind::Byte(b) => ResolvedAttrArgValue::Byte(b),
+                    })
+                }
+                ast::ExprKind::Path(path) => single_segment_ident(path.path()?)
+                    .map(|ident| ResolvedAttrArgValue::Ident(ident.text().to_string())),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn single_segment_ident(path: ast::Path) -> Option<parser::SyntaxToken> {
+    let mut segments = path.segments();
+    let segment = segments.next()?;
+    if segments.next().is_some() || segment.generic_args().is_some() {
+        return None;
+    }
+    match segment.kind() {
+        Some(ast::PathSegmentKind::Ident(ident)) => Some(ident),
+        _ => None,
+    }
+}
+
+fn resolve_attr_arg_hole(
+    ctxt: &FileLowerCtxt<'_>,
+    value: &Option<ast::AttrArgValueKind>,
+) -> Option<ResolvedAttrArgValue> {
+    let hole = attr_arg_hole_value(ctxt, value)?;
+    resolve_frozen_hole_attr_value(ctxt.db(), hole)
+}
+
 impl AstAttrSpec {
     pub(super) fn is_bare(&self) -> bool {
         self.value.is_none() && !self.has_args
@@ -262,19 +394,21 @@ impl AstAttrSpec {
                         .map(|arg| {
                             let key = arg.key();
                             let value = arg.value();
+                            let resolved =
+                                ctxt.and_then(|ctxt| resolve_attr_arg_hole(ctxt, &value));
                             if key.is_none()
-                                && let Some(ctxt) = ctxt
-                                && let Some(common::generation::FrozenHoleValue::Ident(ident)) =
-                                    attr_arg_hole_value(ctxt, &value)
+                                && let Some(ResolvedAttrArgValue::Ident(spelling)) = resolved
                             {
                                 return AstAttrArgSpec {
-                                    key: Some(ident.spelling),
+                                    key: Some(spelling),
                                     value: None,
+                                    resolved: None,
                                 };
                             }
                             AstAttrArgSpec {
                                 key: key.map(|key| key.text().to_string()),
                                 value,
+                                resolved,
                             }
                         })
                         .collect()
@@ -390,21 +524,24 @@ pub(super) fn cfg_holds<'db>(
 /// Whether the `cfg` attribute `spec` holds for the compilation's target and
 /// platform, or `None` if it is malformed.
 pub(super) fn cfg_spec_holds(db: &dyn HirDb, spec: &AstAttrSpec) -> Option<bool> {
+    if spec.value.is_some() {
+        return None;
+    }
     let settings = db.compilation_settings();
     let (machine, platform) = (settings.target(db), settings.platform(db));
-    let [
-        AstAttrArgSpec {
-            key: Some(key),
-            value: Some(ast::AttrArgValueKind::Lit(lit)),
+    let [arg] = &spec.args[..] else {
+        return None;
+    };
+    let key = arg.key.as_deref()?;
+    let value = match (&arg.resolved, &arg.value) {
+        (Some(ResolvedAttrArgValue::String(text)), _) => text.clone(),
+        (Some(_), _) => return None,
+        (None, Some(ast::AttrArgValueKind::Lit(lit))) => match lit.kind() {
+            ast::LitKind::String(value) => value.value().ok()?,
+            _ => return None,
         },
-    ] = &spec.args[..]
-    else {
-        return None;
+        _ => return None,
     };
-    let ast::LitKind::String(value) = lit.kind() else {
-        return None;
-    };
-    let value = value.value().ok().filter(|_| spec.value.is_none())?;
     CfgPredicate::parse(key, &value).map(|p| p.holds(machine, platform))
 }
 
@@ -599,13 +736,13 @@ impl<'db> AttrArg<'db> {
         let ast_key = ast.key();
         let ast_value = ast.value();
         if ast_key.is_none()
-            && let Some(common::generation::FrozenHoleValue::Ident(ident)) =
-                attr_arg_hole_value(ctxt, &ast_value)
+            && let Some(ResolvedAttrArgValue::Ident(spelling)) =
+                resolve_attr_arg_hole(ctxt, &ast_value)
         {
             return Self {
                 key: Partial::Present(PathId::from_ident(
                     ctxt.db(),
-                    IdentId::new(ctxt.db(), ident.spelling),
+                    IdentId::new(ctxt.db(), spelling),
                 )),
                 value: None,
                 has_value: false,
@@ -634,48 +771,18 @@ impl<'db> AttrArgValue<'db> {
             Some(ast::AttrArgValueKind::Lit(lit)) => LitKind::lower_ast(ctxt, lit).map(Self::Lit),
             Some(ast::AttrArgValueKind::Expr(expr)) => {
                 let known = match expr.kind() {
-                    ast::ExprKind::QuoteHole(hole) => {
-                        use common::generation::{FrozenHoleValue, FrozenScalar};
-                        match ctxt.lookup_quote_hole(hole.syntax().text_range()) {
-                            Some(FrozenHoleValue::Ident(ident)) => {
-                                Some(Self::Ident(IdentId::new(ctxt.db(), ident.spelling)))
-                            }
-                            Some(FrozenHoleValue::Scalar(FrozenScalar::Bool(b))) => {
-                                Some(Self::Lit(LitKind::Bool(b)))
-                            }
-                            Some(FrozenHoleValue::Scalar(FrozenScalar::Text(text))) => {
-                                Some(Self::Lit(LitKind::String(StringId::new(ctxt.db(), text))))
-                            }
-                            Some(FrozenHoleValue::Scalar(FrozenScalar::Int {
-                                negative: false,
-                                bytes,
-                                ..
-                            })) => Some(Self::Lit(LitKind::Int(
-                                crate::core::hir_def::IntegerId::new(
-                                    ctxt.db(),
-                                    num_bigint::BigUint::from_bytes_be(&bytes),
-                                ),
-                            ))),
-                            _ => None,
-                        }
-                    }
+                    ast::ExprKind::QuoteHole(hole) => ctxt
+                        .lookup_quote_hole(hole.syntax().text_range())
+                        .and_then(|val| resolve_frozen_hole_attr_value(ctxt.db(), val))
+                        .map(|resolved| resolved.into_hir(ctxt.db())),
                     ast::ExprKind::Lit(lit) => lit
                         .lit()
                         .and_then(|lit| LitKind::lower_ast(ctxt, lit))
                         .map(Self::Lit),
-                    ast::ExprKind::Path(path) => path.path().and_then(|path| {
-                        let mut segments = path.segments();
-                        let segment = segments.next()?;
-                        if segments.next().is_some() || segment.generic_args().is_some() {
-                            return None;
-                        }
-                        match segment.kind() {
-                            Some(ast::PathSegmentKind::Ident(ident)) => {
-                                Some(Self::Ident(IdentId::lower_token(ctxt, ident)))
-                            }
-                            _ => None,
-                        }
-                    }),
+                    ast::ExprKind::Path(path) => path
+                        .path()
+                        .and_then(single_segment_ident)
+                        .map(|ident| Self::Ident(IdentId::lower_token(ctxt, ident))),
                     _ => None,
                 };
                 Some(known.unwrap_or_else(|| {

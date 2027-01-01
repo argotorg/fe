@@ -451,3 +451,14 @@ fn kind_binders_keep_comments_before_the_name() {
         assert_eq!(out, format_str(&out, &config).unwrap());
     }
 }
+
+#[test]
+fn quote_hole_attr_arg_value_round_trips() {
+    let config = Config::default();
+    let src = "fn make() {\n    quote {\n        #[cfg(target = ${t})]\n        pub fn f() {}\n    }\n}\n";
+    let out = format_str(src, &config).unwrap();
+    assert!(out.contains("#[cfg(target = ${t})]"), "{out}");
+    let (_, errors) = parse_source_file(&out, RecoveryMode::Recover);
+    assert!(errors.is_empty(), "{out}\n{errors:?}");
+    assert_eq!(out, format_str(&out, &config).unwrap());
+}

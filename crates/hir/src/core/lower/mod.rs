@@ -561,12 +561,16 @@ impl<'db> IdentId<'db> {
 
 impl<'db> LitKind<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Lit) -> Option<Self> {
+        Self::lower_ast_db(ctxt.db(), ast)
+    }
+
+    pub(super) fn lower_ast_db(db: &'db dyn HirDb, ast: ast::Lit) -> Option<Self> {
         Some(match ast.kind() {
-            ast::LitKind::Int(int) => Self::Int(IntegerId::lower_ast(ctxt, int)),
+            ast::LitKind::Int(int) => Self::Int(IntegerId::lower_ast_db(db, int)),
             ast::LitKind::String(string) => {
                 // Parsing diagnosed invalid escapes; recovery must not intern
                 // their source spelling as a valid semantic string.
-                Self::String(StringId::new(ctxt.db(), string.value().ok()?))
+                Self::String(StringId::new(db, string.value().ok()?))
             }
             // Parsing diagnosed invalid byte literals.
             ast::LitKind::Byte(byte) => Self::Byte(byte.value().ok()?),
@@ -581,10 +585,14 @@ impl<'db> LitKind<'db> {
 
 impl<'db> IntegerId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::LitInt) -> Self {
+        Self::lower_ast_db(ctxt.db(), ast)
+    }
+
+    pub(super) fn lower_ast_db(db: &'db dyn HirDb, ast: ast::LitInt) -> Self {
         let text = ast.token().text();
         // Parser ensures that the text is valid pair with a radix and a number.
         if text.len() < 2 {
-            return Self::new(ctxt.db(), BigUint::from_str_radix(text, 10).unwrap());
+            return Self::new(db, BigUint::from_str_radix(text, 10).unwrap());
         }
 
         let int = match &text[0..2] {
@@ -594,7 +602,7 @@ impl<'db> IntegerId<'db> {
             _ => BigUint::from_str_radix(text, 10).unwrap(),
         };
 
-        Self::new(ctxt.db(), int)
+        Self::new(db, int)
     }
 }
 
