@@ -250,3 +250,20 @@ fn settle(_ result: own Result<Remaining, u256>) {{
         "Result::Err(Remaining::First(_)) => core::panic()",
     ));
 }
+
+#[test]
+fn a_compile_time_field_preserves_the_carry_obligation() {
+    let source = r#"
+carry struct Ticket { ty: Type }
+fn issue() -> Ticket { Ticket { ty: u8 } }
+fn redeem(_ ticket: own Ticket) -> Type {
+    let Ticket { ty } = ticket
+    ty
+}
+"#;
+    accepts(&format!("{source}\nfn run() -> Type {{ redeem(issue()) }}"));
+    rejects(
+        &format!("{source}\nfn run() {{ let ticket = issue() }}"),
+        "must be consumed",
+    );
+}

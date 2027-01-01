@@ -840,6 +840,39 @@ fn {method}_{label}_through_two(_ offset: u256) -> DynString {{
 }
 
 #[test]
+fn resumed_callbacks_keep_ancestors_open_for_new_deferred_arguments() {
+    let mut source = CALLBACK_METHODS.to_string();
+    for (binding, method) in [("let", "call"), ("var", "call_mut")] {
+        for (label, annotation) in [("annotated", ": DynString"), ("inferred", "")] {
+            // The outer result constrains the first receiver. The long inner
+            // literal defaults to DynString only at body-wide resolution,
+            // after the first callback has finished checking.
+            source.push_str(&format!(
+                r#"
+fn {method}_{label}(_ offset: u256) -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        {binding} read = || text
+        let first: u256 = read.{method}(|item| {{
+            let inner_text{annotation} = "abcdefghijklmnopqrstuvwxyz0123456789"
+            {binding} inner_read = || inner_text
+            let second: u256 = inner_read.{method}(|nested| nested.id + offset)
+            let saved = inner_read.call_once()
+            item.id + second
+        }})
+        read.call_once()
+    }}
+    outer()
+}}
+"#
+            ));
+        }
+    }
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
 fn delayed_callbacks_keep_non_copy_captures_owned() {
     for annotation in ["", ": DynString"] {
         let mut source = format!("{CALLBACK_METHODS}\nstruct Parcel {{ id: u256 }}\n");

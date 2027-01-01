@@ -1957,10 +1957,90 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::ty::ty_def::{PrimTy, TyBase},
-        hir_def::CallableDef,
+        analysis::ty::{
+            trait_resolution::PredicateListId,
+            ty_def::{ClosureCallKind, ClosureDef, PrimTy, TyBase},
+        },
+        hir_def::{CallableDef, Expr, Partial},
         test_db::{HirAnalysisTestDb, find_func},
     };
+
+    #[test]
+    fn unify_open_and_finalized_closure_captures() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("closure_captures.fe"),
+            "fn f() { let _ = |x: u256| x }",
+        );
+        let (module, _) = db.top_mod(file);
+        let body = find_func(&db, module, "f").body(&db).unwrap();
+        let expr = body
+            .exprs(&db)
+            .iter()
+            .find_map(|(expr, data)| {
+                matches!(data, Partial::Present(Expr::Closure { .. })).then_some(expr)
+            })
+            .unwrap();
+        let def = ClosureDef {
+            body,
+            expr,
+            mode: None,
+        };
+        let closure = |captures, call_kind| {
+            TyId::closure(
+                &db,
+                ClosureTy::new(
+                    &db,
+                    def,
+                    Vec::new(),
+                    captures,
+                    call_kind,
+                    Vec::new(),
+                    TyId::unit(&db),
+                    Vec::new(),
+                ),
+            )
+        };
+        let word = TyId::u256(&db);
+        let boolean = TyId::bool(&db);
+        let finalized = closure(vec![word, boolean], ClosureCallKind::Reusable);
+        for finalized_first in [false, true] {
+            let mut table = UnificationTable::new(&db);
+            let gate = table.new_var(TyVarSort::General, &Kind::Star);
+            let provisional = |captures| {
+                closure(
+                    captures,
+                    ClosureCallKind::Inferred {
+                        captures_open: Some(gate),
+                        assumptions: PredicateListId::empty_list(&db),
+                        reads: Vec::new(),
+                        pending_disposal: Vec::new(),
+                        requires_owned: false,
+                    },
+                )
+            };
+            let capture = table.new_var(TyVarSort::General, &Kind::Star);
+            let mut unify = |open| {
+                if finalized_first {
+                    table.unify(finalized, open)
+                } else {
+                    table.unify(open, finalized)
+                }
+            };
+
+            assert_eq!(unify(provisional(vec![capture])), Ok(()));
+            assert_eq!(
+                unify(provisional(vec![boolean])),
+                Err(UnificationError::TypeMismatch)
+            );
+            assert_eq!(
+                unify(provisional(vec![word, boolean, word])),
+                Err(UnificationError::TypeMismatch)
+            );
+            assert_eq!(capture.fold_with(&db, &mut table), word);
+            assert_eq!(gate.fold_with(&db, &mut table), gate);
+        }
+    }
 
     #[test]
     fn resolve_nested_variables_after_binding_and_rollback() {
