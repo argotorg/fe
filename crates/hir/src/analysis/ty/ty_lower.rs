@@ -216,12 +216,21 @@ impl<'db> super::fold::TyFoldable<'db> for FormedAliasApp<'db> {
     }
 }
 
-fn alias_has_param_bounds<'db>(db: &'db dyn HirAnalysisDb, alias: HirTypeAlias<'db>) -> bool {
-    GenericParamOwner::TypeAlias(alias)
-        .params_list(db)
-        .data(db)
-        .iter()
-        .any(|p| matches!(p, GenericParam::Type(t) if !t.bounds.is_empty()))
+/// An erased application cannot recover its arguments later. Retain it
+/// for every type binder. Header selection and bound resolution belong to
+/// declaration checking and can themselves require lowering a template.
+fn declaration_needs_template_check<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> bool {
+    owner
+        .where_clause_owner()
+        .is_some_and(|item| !item.where_clause(db).predicates(db).is_empty())
+        || owner
+            .params_list(db)
+            .data(db)
+            .iter()
+            .any(|param| matches!(param, GenericParam::Type(_)))
 }
 
 pub(crate) struct LoweredTypePaths<'db> {
@@ -262,22 +271,11 @@ pub(crate) fn ty_needs_template_check<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<
             match ty.data(self.db) {
                 TyData::TyBase(TyBase::Adt(adt)) => {
                     use super::adt_def::AdtRef;
-                    use crate::hir_def::WhereClauseOwner;
-                    let (where_owner, param_owner) = match adt.adt_ref(self.db) {
-                        AdtRef::Struct(s) => {
-                            (WhereClauseOwner::Struct(s), GenericParamOwner::Struct(s))
-                        }
-                        AdtRef::Enum(e) => (WhereClauseOwner::Enum(e), GenericParamOwner::Enum(e)),
+                    let owner = match adt.adt_ref(self.db) {
+                        AdtRef::Struct(s) => GenericParamOwner::Struct(s),
+                        AdtRef::Enum(e) => GenericParamOwner::Enum(e),
                     };
-                    let has_obligations =
-                        !where_owner
-                            .where_clause(self.db)
-                            .predicates(self.db)
-                            .is_empty()
-                            || param_owner.params_list(self.db).data(self.db).iter().any(
-                                |p| matches!(p, GenericParam::Type(t) if !t.bounds.is_empty()),
-                            );
-                    if has_obligations {
+                    if declaration_needs_template_check(self.db, owner) {
                         self.found = true;
                         return;
                     }
@@ -323,7 +321,7 @@ impl<'db> LoweredTypePaths<'db> {
         for (path, res) in self.resolutions {
             res.add_formed_types(db, path, keep, || prefixes.contains(&path), &mut formed);
             if let PathRes::TyAlias(alias, _, Some(args)) = res {
-                if alias_has_param_bounds(db, alias.alias) {
+                if declaration_needs_template_check(db, GenericParamOwner::TypeAlias(alias.alias)) {
                     formed_aliases.push(FormedAliasApp {
                         alias: alias.alias,
                         args: args.clone(),

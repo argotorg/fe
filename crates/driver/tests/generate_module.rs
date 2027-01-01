@@ -10051,6 +10051,163 @@ pub mod checked with (RunCheck)
     assert_eq!(codes, vec!["19-0000"], "{formatted}");
 }
 
+const TEMPLATE_MARKER_HEADER: &str = "#![default_bounds(core::marker::Droppable)]";
+
+const TEMPLATE_MARKER_CASES: [(&str, &str, &str); 2] = [
+    ("implicit", TEMPLATE_MARKER_HEADER, ""),
+    ("explicit", "#![default_bounds()]", ": Droppable"),
+];
+
+fn template_marker_diags(
+    name: &str,
+    header: &str,
+    evidence: &str,
+    declarations: &str,
+    expression: &str,
+) -> (Vec<String>, String) {
+    let source = format!(
+        r#"{header}
+use core::meta::{{Code, Generate, Item, empty}}
+use core::reflect::Reflect
+
+carry struct Ticket {{}}
+
+{evidence}
+{declarations}
+
+struct RunCheck {{}}
+impl Generate for RunCheck {{
+    fn generate() -> Code<Item> uses (Reflect) {{
+        let n: usize = 1
+        let _ = {expression}
+        empty<Item>()
+    }}
+}}
+pub mod checked with (RunCheck)
+"#
+    );
+    collect_all_diags(&mut DriverDataBase::default(), name, &source)
+}
+
+fn assert_template_marker_rejected(name: &str, header: &str, declarations: &str, expression: &str) {
+    let (codes, formatted) = template_marker_diags(name, header, "", declarations, expression);
+    // The written application can also produce a source diagnostic. Require
+    // the evaluator's diagnostic so a source error alone cannot pass the test.
+    assert!(
+        codes.iter().any(|code| code == "8-0090"),
+        "{name}: {formatted}"
+    );
+    assert!(
+        formatted.contains("compile-time type application"),
+        "{name}: {formatted}"
+    );
+}
+
+#[test]
+fn template_marker_direct_erased_alias() {
+    let expression = "Outer<n, Erase<Ticket>>";
+    for (name, header, bound) in TEMPLATE_MARKER_CASES {
+        assert_template_marker_rejected(
+            &format!("template_marker_direct_{name}"),
+            header,
+            &format!("type Erase<T{bound}> = u256\ntype Outer<const N: usize, T> = u256"),
+            expression,
+        );
+    }
+
+    for (name, header, bound) in [
+        ("relaxed", TEMPLATE_MARKER_HEADER, ": ?Droppable"),
+        ("empty_header", "#![default_bounds()]", ""),
+    ] {
+        let declarations =
+            format!("type Erase<T{bound}> = u256\ntype Outer<const N: usize, T> = u256");
+        let (codes, formatted) = template_marker_diags(name, header, "", &declarations, expression);
+        assert!(codes.is_empty(), "{name}: {formatted}");
+    }
+}
+
+#[test]
+fn template_marker_alias_in_omitted_default() {
+    for (name, header, bound) in TEMPLATE_MARKER_CASES {
+        let declarations = format!(
+            "type Erase<T{bound}> = u256\ntype Outer<const N: usize, T = Erase<Ticket>> = u256"
+        );
+        assert_template_marker_rejected(
+            &format!("template_marker_alias_default_{name}"),
+            header,
+            &declarations,
+            "Outer<n>",
+        );
+
+        let (codes, formatted) = template_marker_diags(
+            &format!("template_marker_alias_default_{name}_satisfied"),
+            header,
+            "",
+            &declarations.replace("Erase<Ticket>", "Erase<u256>"),
+            "Outer<n>",
+        );
+        assert!(codes.is_empty(), "{name}: {formatted}");
+    }
+}
+
+#[test]
+fn template_marker_erased_adt_in_omitted_default() {
+    for (name, header, bound) in TEMPLATE_MARKER_CASES {
+        for (kind, body) in [("struct", "{}"), ("enum", "{ Empty }")] {
+            assert_template_marker_rejected(
+                &format!("template_marker_{kind}_{name}"),
+                header,
+                &format!(
+                    r#"
+{kind} NeedsPermission<T{bound}> {body}
+type Erase<T: ?Droppable> = u256
+type Outer<const N: usize, T = Erase<NeedsPermission<Ticket>>> = u256
+"#
+                ),
+                "Outer<n>",
+            );
+        }
+    }
+}
+
+#[test]
+fn template_marker_waits_for_structural_evidence() {
+    // Droppable is structural. The erased alias cannot prove that Payload is
+    // droppable until it knows the type of the field supplied by the derive.
+    let pending = r#"
+use core::derive::Derive
+use core::meta::Where
+
+trait Blocked {}
+trait Provide { type Member: ?Droppable }
+struct Key {}
+struct Payload { member: Key::Member }
+struct Provider {}
+impl Derive<trait Provide> for Provider {
+    fn requires(_ t: Type) -> Code<Where> uses (Reflect) {
+        quote { where Key: Blocked }
+    }
+    fn derive(_ t: Type) -> Code<Item> uses (Reflect) {
+        quote { type Member = u256 }
+    }
+}
+impl Provide for Key with (Provider)
+"#;
+    for (name, header, bound) in TEMPLATE_MARKER_CASES {
+        let declarations =
+            format!("type Erase<T{bound}> = u256\ntype Outer<const N: usize, T> = u256");
+        let (codes, formatted) = template_marker_diags(
+            &format!("template_marker_pending_{name}"),
+            header,
+            pending,
+            &declarations,
+            "Outer<n, Erase<Payload>>",
+        );
+        assert_eq!(codes, vec!["19-0000"], "{name}: {formatted}");
+        assert!(formatted.contains("mod checked"), "{name}: {formatted}");
+    }
+}
+
 #[test]
 fn generated_contract_handles_manual_contract_impls_without_panicking() {
     let source = |manual_target: &str| {
