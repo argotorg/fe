@@ -606,6 +606,7 @@ pub enum RootProviderSiteKind {
 pub enum RootProviderScope<'db> {
     Func(Func<'db>),
     Const(Const<'db>),
+    ModGenerate(crate::hir_def::Mod<'db>),
     Contract(Contract<'db>),
 }
 
@@ -614,6 +615,7 @@ impl<'db> RootProviderScope<'db> {
         match site {
             EffectParamSite::Func(func, _) => Self::Func(func),
             EffectParamSite::Const(const_) => Self::Const(const_),
+            EffectParamSite::ModGenerate(mod_) => Self::ModGenerate(mod_),
             EffectParamSite::Contract(contract)
             | EffectParamSite::ContractInit { contract }
             | EffectParamSite::ContractRecvArm { contract, .. } => Self::Contract(contract),
@@ -648,7 +650,9 @@ pub(crate) fn required_root<'db>(
         EffectParamSite::Contract(_)
         | EffectParamSite::ContractInit { .. }
         | EffectParamSite::ContractRecvArm { .. } => true,
-        EffectParamSite::Const(_) | EffectParamSite::Closure(_) => false,
+        EffectParamSite::Const(_)
+        | EffectParamSite::ModGenerate(_)
+        | EffectParamSite::Closure(_) => false,
     };
     if contract && db.compilation_settings().target(db) != Target::Evm {
         return Err("contracts require the EVM target");
@@ -695,6 +699,9 @@ pub fn registered_root_providers<'db>(
         EffectParamSite::Const(const_) => {
             registered_root_providers_for_const(db, const_).as_slice()
         }
+        EffectParamSite::ModGenerate(mod_) => {
+            registered_root_providers_for_mod_generate(db, mod_).as_slice()
+        }
         EffectParamSite::Closure(_) => &[],
         EffectParamSite::Contract(contract) => {
             registered_root_providers_for_contract(db, contract, RootProviderSiteKind::Contract)
@@ -729,6 +736,15 @@ fn registered_root_providers_for_const<'db>(
     const_: Const<'db>,
 ) -> Vec<RootProviderRegistration<'db>> {
     registered_root_providers_for_scope(db, RootProviderSiteKind::Const, const_.scope())
+}
+
+#[salsa::tracked]
+fn registered_root_providers_for_mod_generate<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: crate::hir_def::Mod<'db>,
+) -> Vec<RootProviderRegistration<'db>> {
+    let parent_scope = mod_.scope().parent(db).unwrap_or_else(|| mod_.scope());
+    registered_root_providers_for_scope(db, RootProviderSiteKind::Const, parent_scope)
 }
 
 #[salsa::tracked]

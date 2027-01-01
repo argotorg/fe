@@ -50,7 +50,7 @@ use crate::{
     hir_def::{
         ArithBinOp, BinOp, BindingMarker, Body, CondId, Const, Contract, ContractRecvArm, Expr,
         ExprId, Func, GenericParam, GenericParamOwner, IntegerId, ItemKind, LitKind,
-        ManualContractRootAttr, Partial, Pat, PatId, PathId, PathKind, StaticAssert,
+        ManualContractRootAttr, Mod, Partial, Pat, PatId, PathId, PathKind, StaticAssert,
         StaticAssertComparison, Stmt, StmtId, StringId, TypeId as HirTyId, TypeKind, UnOp,
         WhereClauseOwner,
     },
@@ -330,6 +330,17 @@ pub(crate) fn const_type_diag<'db>(
         }
         .into(),
     )
+}
+
+#[salsa::tracked]
+pub fn check_mod_generate_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: Mod<'db>,
+) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
+    let Some(body) = mod_.generate_body_item(db) else {
+        return (Vec::new(), TypedBody::empty(db));
+    };
+    check_body(db, BodyOwner::ModGenerate { mod_, body })
 }
 
 #[salsa::tracked]
@@ -1496,6 +1507,7 @@ fn infer_body_query<'db>(
                 typed_body_for_bodyless_func(db, func, mode),
             ),
             BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::ContractInit { .. }
             | BodyOwner::ContractRecvArm { .. }
@@ -2375,6 +2387,7 @@ impl<'db> TyChecker<'db> {
                 }
             }
             BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::ContractRecvArm { .. }
             | BodyOwner::Closure { .. } => {}
@@ -2389,7 +2402,9 @@ impl<'db> TyChecker<'db> {
             BodyOwner::Const(const_) => self
                 .diags
                 .extend_from_slice(&resolve_const_effects(self.db, const_).diags),
-            BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::ModGenerate { .. }
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Closure { .. } => {}
             owner @ BodyOwner::ContractInit { contract } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
             }
@@ -2528,7 +2543,10 @@ impl<'db> TyChecker<'db> {
                 EffectParamOwner::Func(func),
                 EffectParamSite::Func(func, mode),
             ),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {
+            BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Closure { .. } => {
                 unreachable!()
             }
             BodyOwner::ContractInit { contract } => (

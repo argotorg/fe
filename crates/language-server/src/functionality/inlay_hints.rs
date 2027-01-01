@@ -4,9 +4,9 @@ use async_lsp::lsp_types::{InlayHint, InlayHintKind, InlayHintLabel};
 use common::InputDb;
 use driver::DriverDataBase;
 use hir::{
-    analysis::ty::ty_check::check_func_body,
     hir_def::{Body, Expr, FuncParamName, ItemKind, Partial, StmtId, TopLevelMod},
     lower::map_file_to_mod,
+    semantic::reference::typed_body_for_body,
     visitor::prelude::*,
 };
 
@@ -43,9 +43,16 @@ fn collect_hints_from_mod(db: &DriverDataBase, top_mod: TopLevelMod, hints: &mut
     for item in items {
         match item {
             ItemKind::Func(func) => {
-                // Get the typed body for this function
-                let (_, typed_body) = check_func_body(db, func);
-                if let Some(body) = typed_body.body() {
+                if let Some(body) = func.body(db)
+                    && let Some(typed_body) = typed_body_for_body(db, body)
+                {
+                    collect_hints_from_body(db, body, typed_body, hints);
+                }
+            }
+            ItemKind::Mod(mod_) => {
+                if let Some(body) = mod_.generate_body_item(db)
+                    && let Some(typed_body) = typed_body_for_body(db, body)
+                {
                     collect_hints_from_body(db, body, typed_body, hints);
                 }
             }
@@ -158,5 +165,34 @@ mod tests {
             })
             .collect();
         assert_eq!(labels, [": u256", ": |(u256, u256)| -> u256"]);
+    }
+
+    #[test]
+    fn mod_expr_generate_local_has_hint() {
+        let mut db = DriverDataBase::default();
+        let code = r#"fn seed() -> u256 {
+    42
+}
+
+mod generated = {
+    let value = seed()
+    quote { pub const X: u256 = ${value} }
+}
+"#;
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse("file:///mod_expr_generate_hints.fe").unwrap(),
+            Some(code.to_string()),
+        );
+        let mut hints = Vec::new();
+        collect_hints_from_mod(&db, map_file_to_mod(&db, file), &mut hints);
+        let labels: Vec<_> = hints
+            .into_iter()
+            .map(|hint| match hint.label {
+                InlayHintLabel::String(label) => label,
+                InlayHintLabel::LabelParts(_) => panic!("expected a string label"),
+            })
+            .collect();
+        assert_eq!(labels, [": u256"]);
     }
 }

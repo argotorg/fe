@@ -462,3 +462,30 @@ fn quote_hole_attr_arg_value_round_trips() {
     assert!(errors.is_empty(), "{out}\n{errors:?}");
     assert_eq!(out, format_str(&out, &config).unwrap());
 }
+
+#[test]
+fn mod_expr_generate_formats_and_roundtrips() {
+    let config = Config::default();
+    let cases = [
+        (
+            "pub  mod   inline=make_items() // trailing\n",
+            "pub mod inline = make_items() // trailing\n",
+        ),
+        (
+            "pub mod block = {\nlet x = 1\nquote { pub const A: u256 = ${x} }\n}\n",
+            "pub mod block = {\n    let x = 1\n    quote {\n        pub const A: u256 = ${x}\n    }\n}\n",
+        ),
+        (
+            "pub mod commented = // note\n    make_items()\n",
+            "pub mod commented = // note\nmake_items()\n",
+        ),
+    ];
+    for (src, expected) in cases {
+        let out = format_str(src, &config).expect("format should succeed");
+        assert_eq!(out, expected, "source:\n{src}");
+        let second = format_str(&out, &config).expect("reformat should succeed");
+        assert_eq!(out, second, "not idempotent:\n{out}");
+        let (_, errors) = parse_source_file(&out, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{errors:#?}\n{out}");
+    }
+}

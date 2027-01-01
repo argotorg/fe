@@ -252,6 +252,7 @@ pub fn effect_param_site<'db>(owner: BodyOwner<'db>) -> Option<EffectParamSite<'
     match owner {
         BodyOwner::Func(func, mode) => Some(EffectParamSite::Func(func, mode)),
         BodyOwner::Const(const_) => Some(EffectParamSite::Const(const_)),
+        BodyOwner::ModGenerate { mod_, .. } => Some(EffectParamSite::ModGenerate(mod_)),
         BodyOwner::AnonConstBody { .. } => None,
         BodyOwner::Closure { def, .. } => Some(EffectParamSite::Closure(def)),
         BodyOwner::ContractInit { contract } => Some(EffectParamSite::ContractInit { contract }),

@@ -1055,3 +1055,169 @@ pub mod generated with (G)
     );
     assert!(!formatted.contains("step limit"), "{formatted}");
 }
+
+#[test]
+fn mod_expr_generate_assets_incremental_and_security() {
+    // 1. Asset-backed `pub mod dom = ...` with Salsa early-cutoff on unread & no-op edits.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+    std::fs::create_dir_all(pkg_dir.join("data")).unwrap();
+    std::fs::write(
+        pkg_dir.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\nassets = [\"data/spec.txt\", \"data/unused.txt\"]\n",
+    )
+    .unwrap();
+    std::fs::write(pkg_dir.join("data/spec.txt"), "hello!!!").unwrap();
+    std::fs::write(pkg_dir.join("data/unused.txt"), "ignored").unwrap();
+    std::fs::write(
+        pkg_dir.join("src/lib.fe"),
+        r#"
+use core::asset::{len, open}
+
+pub mod dom = {
+    let n: usize = len(open("data/spec.txt"))
+    quote {
+        pub const SPEC_LEN: usize = ${n}
+    }
+}
+
+pub fn read_len() -> usize {
+    dom::SPEC_LEN
+}
+"#,
+    )
+    .unwrap();
+
+    let log = Arc::new(Mutex::new(SalsaQueryLog::default()));
+    let mut db = DriverDataBase::with_salsa_query_log(log.clone());
+    let pkg_url = Url::from_directory_path(&pkg_dir).unwrap();
+    assert!(!fe_driver::init_ingot(&mut db, &pkg_url));
+    let lib_url = Url::from_file_path(pkg_dir.join("src/lib.fe")).unwrap();
+    let used_url = pkg_url.join("data/spec.txt").unwrap();
+    let unused_url = pkg_url.join("data/unused.txt").unwrap();
+    let lib_file = db.workspace().get(&db, &lib_url).expect("lib.fe");
+    let prepared_lib_id = db.top_mod(lib_file).as_id();
+
+    {
+        let ingot = db
+            .workspace()
+            .containing_ingot(&db, pkg_url.clone())
+            .expect("pkg ingot");
+        assert!(ingot_generation_gate(&db, ingot));
+        let diags = db.run_on_top_mod(db.top_mod(lib_file));
+        assert!(
+            !diags.has_errors(&db),
+            "unexpected initial diags:\n{}",
+            diags.format_diags(&db)
+        );
+    }
+
+    // Editing an unread asset must NOT re-execute eval_module_request.
+    clear_log(&log);
+    db.workspace()
+        .update_asset(&mut db, unused_url, Arc::from(b"changed".as_slice()));
+    {
+        let ingot = db
+            .workspace()
+            .containing_ingot(&db, pkg_url.clone())
+            .expect("pkg ingot");
+        assert!(ingot_generation_gate(&db, ingot));
+        assert!(!db.run_on_top_mod(db.top_mod(lib_file)).has_errors(&db));
+    }
+    assert_eq!(will_exec(&log, &db, "eval_module_request"), 0);
+
+    // Same-length edit re-executes eval_module_request and cuts off Prepared scope_graph_impl.
+    clear_log(&log);
+    db.workspace()
+        .update_asset(&mut db, used_url.clone(), Arc::from(b"world!!!".as_slice()));
+    {
+        let ingot = db
+            .workspace()
+            .containing_ingot(&db, pkg_url.clone())
+            .expect("pkg ingot");
+        assert!(ingot_generation_gate(&db, ingot));
+        assert!(!db.run_on_top_mod(db.top_mod(lib_file)).has_errors(&db));
+    }
+    assert!(will_exec(&log, &db, "eval_module_request") >= 1);
+    assert_eq!(
+        will_exec_key(&log, &db, "scope_graph_impl", prepared_lib_id),
+        0
+    );
+
+    // 2. Undeclared asset path rejected.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+    std::fs::write(
+        pkg_dir.join("fe.toml"),
+        "[ingot]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("src/lib.fe"),
+        "use core::asset::open\npub mod bad = {\n    let _ = open(\"secret.txt\")\n    core::meta::empty<core::meta::Item>()\n}\n",
+    )
+    .unwrap();
+    let mut db = DriverDataBase::default();
+    let pkg_url = Url::from_directory_path(&pkg_dir).unwrap();
+    assert!(!fe_driver::init_ingot(&mut db, &pkg_url));
+    let ingot = db
+        .workspace()
+        .containing_ingot(&db, pkg_url)
+        .expect("pkg ingot");
+    let diags = db.run_on_ingot(ingot);
+    assert!(diags.has_errors(&db));
+    let formatted = diags.format_diags(&db);
+    assert!(
+        formatted.contains("is not declared in the calling ingot's `fe.toml` `assets` list"),
+        "unexpected undeclared-asset diag:\n{formatted}"
+    );
+
+    // 3. Foreign dependency cannot open consumer asset from `pub mod bad = dep::steal()`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dep_dir = tmp.path().join("dep");
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+    std::fs::write(
+        dep_dir.join("fe.toml"),
+        "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("src/lib.fe"),
+        r#"
+use core::asset::{Assets, len, open}
+use core::meta::{Code, Item}
+pub fn steal() -> Code<Item> uses (Assets) {
+    let n: usize = len(open("secret.txt"))
+    quote {
+        pub const STOLEN: usize = ${n}
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\nassets = [\"secret.txt\"]\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(app_dir.join("secret.txt"), "top-secret").unwrap();
+    std::fs::write(app_dir.join("src/lib.fe"), "pub mod bad = dep::steal()\n").unwrap();
+    let mut db = DriverDataBase::default();
+    let app_url = Url::from_directory_path(&app_dir).unwrap();
+    assert!(!fe_driver::init_ingot(&mut db, &app_url));
+    let app_ingot = db
+        .workspace()
+        .containing_ingot(&db, app_url)
+        .expect("app ingot");
+    let diags = db.run_on_ingot(app_ingot);
+    assert!(diags.has_errors(&db));
+    let formatted = diags.format_diags(&db);
+    assert!(
+        formatted.contains("foreign ingot frame on call stack"),
+        "expected foreign-ingot denial, got:\n{formatted}"
+    );
+}

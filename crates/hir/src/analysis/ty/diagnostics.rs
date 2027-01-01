@@ -664,6 +664,7 @@ pub enum MarkerPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum MissingEffectSite {
     Const,
+    ModGenerate,
     AnonConst,
     Drop,
     Function,

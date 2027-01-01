@@ -23,4 +23,5 @@ tree-sitter-language = "0.1"
 cc = "1.1.22"
 
 [dev-dependencies]
+streaming-iterator = "0.1"
 tree-sitter = "0.24.5"

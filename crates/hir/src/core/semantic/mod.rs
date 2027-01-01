@@ -2547,6 +2547,89 @@ fn const_provider_bindings_canonical<'db>(
         .collect()
 }
 
+fn mod_generate_effect_requirements_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: crate::hir_def::Mod<'db>,
+) -> Vec<EffectRequirement<'db>> {
+    use crate::analysis::ty::corelib::resolve_core_trait;
+    use crate::hir_def::{TypeId as HirTypeId, TypeKind};
+
+    let parent_scope = mod_.scope().parent(db).unwrap_or_else(|| mod_.scope());
+    let assumptions = PredicateListId::empty_list(db);
+    let Some(compile_time_ty) =
+        crate::analysis::ty::resolve_const_root_effect_ty(db, parent_scope, assumptions)
+    else {
+        return Vec::new();
+    };
+    let synthetic_path = |segments: &[&str]| {
+        let mut iter = segments.iter();
+        let mut path =
+            PathId::from_ident(db, IdentId::new(db, (*iter.next().unwrap()).to_string()));
+        for seg in iter {
+            path = path.push_str(db, seg);
+        }
+        HirTypeId::new(db, TypeKind::Path(Partial::Present(path)))
+    };
+    let mut reqs = vec![EffectRequirement {
+        binding_name: IdentId::new(db, "_compile_time".to_string()),
+        key: EffectRequirementKey::Type(compile_time_ty),
+        is_mut: false,
+        binding_site: EffectParamSite::ModGenerate(mod_),
+        binding_idx: 0,
+        binding_ty: synthetic_path(&["core", "reflect", "CompileTime"]),
+    }];
+    let mut next_idx = 1u32;
+    for (name, segments) in [
+        ("_reflect", &["reflect", "Reflect"][..]),
+        ("_assets", &["asset", "Assets"][..]),
+    ] {
+        if let Some(trait_def) = resolve_core_trait(db, parent_scope, segments) {
+            let inst = TraitInstId::new(
+                db,
+                trait_def,
+                vec![trait_def.self_param(db)],
+                IndexMap::new(),
+                ModeMarker::None,
+            );
+            let inst = canonicalize_effect_binding_trait_inst(db, inst);
+            let display_segments = ["core", segments[0], segments[1]];
+            reqs.push(EffectRequirement {
+                binding_name: IdentId::new(db, name.to_string()),
+                key: EffectRequirementKey::Trait(inst),
+                is_mut: false,
+                binding_site: EffectParamSite::ModGenerate(mod_),
+                binding_idx: next_idx,
+                binding_ty: synthetic_path(&display_segments),
+            });
+            next_idx += 1;
+        }
+    }
+    reqs
+}
+
+fn mod_generate_provider_bindings_canonical<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mod_: crate::hir_def::Mod<'db>,
+) -> Vec<ProviderBinding<'db>> {
+    registered_root_providers(db, EffectParamSite::ModGenerate(mod_))
+        .iter()
+        .cloned()
+        .map(|registration| {
+            let provider_ty = registration.provider_ty;
+            ProviderBinding {
+                provider_idx: registration.idx,
+                provider_ty,
+                is_mut: false,
+                source: ProviderSource::RootProvider {
+                    scope: RootProviderScope::ModGenerate(mod_),
+                    registration,
+                },
+                semantics: provider_semantics(db, provider_ty),
+            }
+        })
+        .collect()
+}
+
 pub fn effect_requirements_for_site<'db>(
     db: &'db dyn HirAnalysisDb,
     site: EffectParamSite<'db>,
@@ -2554,6 +2637,7 @@ pub fn effect_requirements_for_site<'db>(
     match site {
         EffectParamSite::Func(func, mode) => func.effect_requirements(db, mode).clone(),
         EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_),
+        EffectParamSite::ModGenerate(mod_) => mod_generate_effect_requirements_canonical(db, mod_),
         EffectParamSite::Contract(contract) => contract.effect_requirements(db).clone(),
         EffectParamSite::ContractInit { contract } => contract.init_effect_requirements(db).clone(),
         EffectParamSite::ContractRecvArm {
@@ -2635,6 +2719,7 @@ fn provider_bindings_for_site_query<'db>(
     match site {
         EffectParamSite::Func(func, mode) => func_provider_bindings_canonical(db, func, mode),
         EffectParamSite::Const(const_) => const_provider_bindings_canonical(db, const_),
+        EffectParamSite::ModGenerate(mod_) => mod_generate_provider_bindings_canonical(db, mod_),
         EffectParamSite::Contract(contract)
         | EffectParamSite::ContractInit { contract }
         | EffectParamSite::ContractRecvArm { contract, .. } => {
@@ -2665,6 +2750,13 @@ fn effect_resolutions_for_site_query<'db>(
     match site {
         EffectParamSite::Func(func, mode) => func_effect_resolutions_canonical(db, func, mode),
         EffectParamSite::Const(const_) => const_effect_requirements_canonical(db, const_)
+            .iter()
+            .map(|requirement| ResolvedEffectBinding {
+                requirement_idx: requirement.binding_idx,
+                provider_idx: 0,
+            })
+            .collect(),
+        EffectParamSite::ModGenerate(mod_) => mod_generate_effect_requirements_canonical(db, mod_)
             .iter()
             .map(|requirement| ResolvedEffectBinding {
                 requirement_idx: requirement.binding_idx,

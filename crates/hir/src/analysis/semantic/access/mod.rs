@@ -432,9 +432,13 @@ fn collect_semantic_access_with_blocked<'db>(
         match item {
             ItemKind::Func(func) => owners.extend(BodyOwner::func_bodies(db, *func)),
             ItemKind::Const(const_) => owners.push(BodyOwner::Const(*const_)),
+            ItemKind::Mod(mod_) => {
+                if let Some(body) = mod_.generate_body_item(db) {
+                    owners.push(BodyOwner::ModGenerate { mod_: *mod_, body });
+                }
+            }
             ItemKind::Contract(contract) => owners.extend(contract_bodies(db, *contract)),
-            ItemKind::Mod(_)
-            | ItemKind::Struct(_)
+            ItemKind::Struct(_)
             | ItemKind::Enum(_)
             | ItemKind::Trait(_)
             | ItemKind::Impl(_)
@@ -463,6 +467,7 @@ fn collect_semantic_access_with_blocked<'db>(
                 BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => true,
                 BodyOwner::Func(..)
                 | BodyOwner::Const(_)
+                | BodyOwner::ModGenerate { .. }
                 | BodyOwner::AnonConstBody { .. }
                 | BodyOwner::Closure { .. } => false,
             };

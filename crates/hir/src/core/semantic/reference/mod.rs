@@ -77,6 +77,13 @@ pub fn typed_body_for_body<'db>(
         return Some(&check_func_body(db, func).1);
     }
 
+    // Try expression-bodied generated module (`mod name = <expr>`)
+    if let Some(crate::analysis::ty::ty_check::BodyOwner::ModGenerate { mod_, .. }) =
+        crate::analysis::ty::ty_check::BodyOwner::mod_generate_for_body(db, body)
+    {
+        return Some(&crate::analysis::ty::ty_check::check_mod_generate_body(db, mod_).1);
+    }
+
     // Try contract bodies (init and recv arms)
     for &contract in body.top_mod(db).all_contracts(db) {
         // Check init body

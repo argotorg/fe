@@ -354,6 +354,14 @@ impl super::Parse for ModScope {
             let newline_as_trivia = parser.set_newline_as_trivia(false);
             let trailing_kind = parser.current_kind();
             parser.set_newline_as_trivia(newline_as_trivia);
+            if trailing_kind == Some(SyntaxKind::Eq) {
+                parser.error("generated `mod` cannot have both `with (...)` and `= <expr>`");
+                parser.bump();
+                let _ = parse_expr(parser);
+            }
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let trailing_kind = parser.current_kind();
+            parser.set_newline_as_trivia(newline_as_trivia);
             if trailing_kind == Some(SyntaxKind::WhereKw) {
                 parser.error("generated `mod` cannot have a `where` clause");
                 parse_where_clause_opt(parser, ItemBlock::Absent)?;
@@ -362,6 +370,29 @@ impl super::Parse for ModScope {
             let has_trailing_brace = parser.current_kind() == Some(SyntaxKind::LBrace);
             parser.set_newline_as_trivia(newline_as_trivia);
             if has_trailing_brace {
+                parser.error("generated `mod` cannot have a body `{ ... }`");
+                parser.parse(ItemListScope::new(true))?;
+            }
+            return Ok(());
+        }
+        if parser.current_kind() == Some(SyntaxKind::Eq) {
+            parser.bump();
+            parser.pop_recovery_stack();
+            parser.pop_recovery_stack();
+            parse_expr(parser)?;
+            let trailing_kind = parser.current_kind_same_line();
+            let has_trailing_provider =
+                trailing_kind == Some(SyntaxKind::Ident) && starts_with_provider(parser);
+            if has_trailing_provider {
+                parser.error("generated `mod` cannot have both `= <expr>` and `with (...)`");
+                parser.parse(WithProviderScope::default())?;
+                return Ok(());
+            }
+            if trailing_kind == Some(SyntaxKind::WhereKw) {
+                parser.error("generated `mod` cannot have a `where` clause");
+                parse_where_clause_opt(parser, ItemBlock::Absent)?;
+            }
+            if parser.current_kind_same_line() == Some(SyntaxKind::LBrace) {
                 parser.error("generated `mod` cannot have a body `{ ... }`");
                 parser.parse(ItemListScope::new(true))?;
             }

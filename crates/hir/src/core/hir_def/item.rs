@@ -663,6 +663,8 @@ pub struct Mod<'db> {
     pub vis: Visibility,
     #[returns(copy)]
     pub(in crate::core) generate_provider: Option<TypeId<'db>>,
+    #[returns(copy)]
+    pub(in crate::core) generate_body: Option<Body<'db>>,
     pub generate_request_key: Option<common::generation::RequestKey>,
     #[returns(copy)]
     pub(crate) is_pending_generated: bool,
@@ -686,8 +688,13 @@ impl<'db> Mod<'db> {
         self.generate_provider(db)
     }
 
-    /// Returns whether this module is an unexpanded `mod name with (Provider)`
-    /// request at the current stage.
+    /// Returns the generator expression body for a `mod name = <expr>` request.
+    pub fn generate_body_item(self, db: &'db dyn HirDb) -> Option<Body<'db>> {
+        self.generate_body(db)
+    }
+
+    /// Returns whether this module is an unexpanded generated module request
+    /// at the current stage.
     pub fn is_pending_mod(self, db: &'db dyn HirDb) -> bool {
         self.is_pending_generated(db)
     }
@@ -2003,6 +2010,7 @@ impl<'db> TrackedItemId<'db> {
 pub enum TrackedItemVariant<'db> {
     TopLevelMod(IdentId<'db>),
     Mod(Partial<IdentId<'db>>),
+    ModGenerateBody(Partial<IdentId<'db>>),
     Func(Partial<IdentId<'db>>),
     Struct(Partial<IdentId<'db>>),
     Contract(Partial<IdentId<'db>>),

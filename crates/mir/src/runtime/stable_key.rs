@@ -83,6 +83,9 @@ fn body_owner_identity<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -
             )
         }
         BodyOwner::Const(const_) => format!("const${}", item_identity(db, const_.into())),
+        BodyOwner::ModGenerate { mod_, .. } => {
+            format!("mod_gen${}", item_identity(db, mod_.into()))
+        }
         BodyOwner::AnonConstBody { body, expected } => format!(
             "anon_const${}${}",
             module_path_components_for_scope(db, body.scope()).join("$"),
@@ -381,6 +384,9 @@ fn root_provider_scope_identity<'db>(
     match scope {
         RootProviderScope::Func(func) => format!("func${}", item_identity(db, func.into())),
         RootProviderScope::Const(const_) => format!("const${}", item_identity(db, const_.into())),
+        RootProviderScope::ModGenerate(mod_) => {
+            format!("mod_gen${}", item_identity(db, mod_.into()))
+        }
         RootProviderScope::Contract(contract) => {
             format!("contract${}", item_identity(db, contract.into()))
         }
@@ -398,6 +404,9 @@ fn effect_param_site_identity<'db>(
             mode_identity(mode.or(mode_body(db, func)))
         ),
         EffectParamSite::Const(const_) => format!("const${}", item_identity(db, const_.into())),
+        EffectParamSite::ModGenerate(mod_) => {
+            format!("mod_gen${}", item_identity(db, mod_.into()))
+        }
         EffectParamSite::Contract(contract) => {
             format!("contract${}", item_identity(db, contract.into()))
         }

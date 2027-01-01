@@ -7803,6 +7803,7 @@ name = "tree-sitter-fe"
 version = "26.7.0"
 dependencies = [
  "cc",
+ "streaming-iterator",
  "tree-sitter",
  "tree-sitter-language",
 ]

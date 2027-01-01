@@ -754,32 +754,41 @@ fn collect_member_completions<'db>(
     cursor: parser::TextSize,
     items: &mut Vec<CompletionItem>,
 ) {
-    use hir::analysis::ty::ty_check::check_func_body;
     use hir::hir_def::Expr;
+    use hir::semantic::reference::typed_body_for_body;
     use hir::span::LazySpan;
 
-    // Find the enclosing function
-    let mut enclosing_func = None;
+    // Find the narrowest enclosing function or expression-bodied module generator.
+    let mut enclosing: Option<(Option<Func<'db>>, Body<'db>, parser::TextSize)> = None;
 
     for &item in top_mod.all_items(db) {
-        if let ItemKind::Func(func) = item
-            && let Some(span) = func.span().resolve(db)
-            && span.range.contains(cursor)
+        let candidate = match item {
+            ItemKind::Func(func) => func.body(db).and_then(|body| {
+                func.span()
+                    .resolve(db)
+                    .map(|span| (Some(func), body, span.range))
+            }),
+            ItemKind::Mod(mod_) => mod_
+                .generate_body_item(db)
+                .and_then(|body| mod_.span().resolve(db).map(|span| (None, body, span.range))),
+            _ => None,
+        };
+        if let Some((func, body, range)) = candidate
+            && (range.contains(cursor) || range.end() == cursor)
+            && enclosing.is_none_or(|(_, _, best_len)| range.len() < best_len)
         {
-            enclosing_func = Some(func);
+            enclosing = Some((func, body, range.len()));
         }
     }
 
-    let Some(func) = enclosing_func else {
-        return;
-    };
-
-    let Some(body) = func.body(db) else {
+    let Some((enclosing_func, body, _)) = enclosing else {
         return;
     };
 
     // Get typed body for type information
-    let (_, typed_body) = check_func_body(db, func);
+    let Some(typed_body) = typed_body_for_body(db, body) else {
+        return;
+    };
 
     // Strategy 1: Find Field expressions (field access like `foo.bar` or incomplete `foo.`)
     // that contain the cursor, and use their receiver's type
@@ -803,12 +812,14 @@ fn collect_member_completions<'db>(
 
                             // Special case: if the path is "self", get the self parameter's type
                             if ident_str == "self" {
-                                for param in func.params(db) {
-                                    if param.is_self_param(db) {
-                                        let self_ty = param.ty(db);
-                                        if !self_ty.has_invalid(db) {
-                                            ty = self_ty;
-                                            break;
+                                if let Some(func) = enclosing_func {
+                                    for param in func.params(db) {
+                                        if param.is_self_param(db) {
+                                            let self_ty = param.ty(db);
+                                            if !self_ty.has_invalid(db) {
+                                                ty = self_ty;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -832,8 +843,9 @@ fn collect_member_completions<'db>(
                         }
                     }
 
+                    let method_scope = enclosing_func.map_or_else(|| body.scope(), |f| f.scope());
                     collect_fields_for_type(db, ty, items);
-                    collect_methods_for_type(db, top_mod, ty, func.scope(), items);
+                    collect_methods_for_type(db, top_mod, ty, method_scope, items);
                     return;
                 }
             }
@@ -849,8 +861,9 @@ fn collect_member_completions<'db>(
             && resolved.range.end() == dot_pos
         {
             let ty = typed_body.expr_ty(db, expr_id);
+            let method_scope = enclosing_func.map_or_else(|| body.scope(), |f| f.scope());
             collect_fields_for_type(db, ty, items);
-            collect_methods_for_type(db, top_mod, ty, func.scope(), items);
+            collect_methods_for_type(db, top_mod, ty, method_scope, items);
             return;
         }
     }
@@ -1039,26 +1052,49 @@ fn collect_locals_in_scope<'db>(
     scope: ScopeId<'db>,
     items: &mut Vec<CompletionItem>,
 ) {
-    // Find the containing function (if any)
-    let func = match scope.to_item() {
-        Some(ItemKind::Func(f)) => f,
-        Some(ItemKind::Body(body)) => {
-            // Body scope - find the containing function
-            match body.containing_func(db) {
-                Some(f) => f,
-                None => return,
-            }
+    use hir::analysis::ty::ty_check::BodyOwner;
+
+    let body_owner_target = |body: Body<'db>| -> Option<(Option<Func<'db>>, Option<Body<'db>>)> {
+        if let Some(func) = body.containing_func(db) {
+            return Some((Some(func), Some(body)));
         }
+        if BodyOwner::mod_generate_for_body(db, body).is_some() {
+            return Some((None, Some(body)));
+        }
+        None
+    };
+
+    // Find the containing function or expression-bodied module generator.
+    let (enclosing_func, body) = match scope.to_item() {
+        Some(ItemKind::Func(f)) => (Some(f), f.body(db)),
+        Some(ItemKind::Body(body)) => match body_owner_target(body) {
+            Some(target) => target,
+            None => return,
+        },
+        Some(ItemKind::Mod(mod_)) => match mod_.generate_body_item(db) {
+            Some(body) => (None, Some(body)),
+            None => return,
+        },
         _ => {
-            // Try to find parent function by walking up scope chain
+            // Try to find parent function or generator body by walking up scope chain
             let mut current = scope;
             loop {
                 match current.parent_item(db) {
-                    Some(ItemKind::Func(f)) => break f,
-                    Some(ItemKind::Body(body)) => match body.containing_func(db) {
-                        Some(f) => break f,
+                    Some(ItemKind::Func(f)) => break (Some(f), f.body(db)),
+                    Some(ItemKind::Body(body)) => match body_owner_target(body) {
+                        Some(target) => break target,
                         None => return,
                     },
+                    Some(ItemKind::Mod(mod_)) => {
+                        if let Some(body) = mod_.generate_body_item(db) {
+                            break (None, Some(body));
+                        }
+                        if let Some(parent) = current.parent(db) {
+                            current = parent;
+                        } else {
+                            return;
+                        }
+                    }
                     Some(_) => {
                         if let Some(parent) = current.parent(db) {
                             current = parent;
@@ -1072,14 +1108,16 @@ fn collect_locals_in_scope<'db>(
         }
     };
 
-    // Add function parameters
-    collect_func_params(db, func, items);
+    // Add function parameters when inside a function
+    if let Some(func) = enclosing_func {
+        collect_func_params(db, func, items);
+    }
 
     // Add 'self' if this is a method
     // TODO: Detect if we're in a method context
 
-    // Add local bindings from the function body
-    if let Some(body) = func.body(db) {
+    // Add local bindings from the body
+    if let Some(body) = body {
         collect_let_bindings(db, body, items);
     }
 }
@@ -1124,13 +1162,11 @@ fn collect_let_bindings<'db>(
     body: Body<'db>,
     items: &mut Vec<CompletionItem>,
 ) {
-    use hir::analysis::ty::ty_check::check_func_body;
+    use hir::semantic::reference::typed_body_for_body;
 
-    // Get the containing function and type-checked body
-    let Some(func) = body.containing_func(db) else {
+    let Some(typed_body) = typed_body_for_body(db, body) else {
         return;
     };
-    let (_, typed_body) = check_func_body(db, func);
 
     let mut collector = LetBindingCollector {
         db,
@@ -1764,6 +1800,84 @@ mod tests {
         assert_eq!(
             detect_completion_context(source, cursor),
             CompletionContext::Expression
+        );
+    }
+
+    #[test]
+    fn mod_expr_generate_completion_includes_locals_and_members() {
+        let top_src = r#"struct Seed {
+    value: u256,
+}
+
+mod generated = {
+    let seed = Seed { value: 1 }
+    let x = seed.value
+    quote { pub const X: u256 = ${x} }
+}
+"#;
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            url::Url::parse("file:///mod_expr_top_completion.fe").unwrap(),
+            Some(top_src.to_string()),
+        );
+        let top_mod = map_file_to_mod(&db, file);
+        let dot_pos = top_src.find("seed.").unwrap() + "seed.".len();
+        let cursor = parser::TextSize::from(dot_pos as u32);
+
+        let mut member_items = Vec::new();
+        collect_member_completions(&db, top_mod, cursor, &mut member_items);
+        assert!(
+            member_items.iter().any(|item| item.label == "value"),
+            "expected `value` member completion in generator body, got: {member_items:#?}"
+        );
+
+        let generated_mod = top_mod
+            .all_items(&db)
+            .iter()
+            .find_map(|item| match item {
+                ItemKind::Mod(mod_) => Some(*mod_),
+                _ => None,
+            })
+            .expect("expected generated mod item");
+        let gen_body = generated_mod
+            .generate_body_item(&db)
+            .expect("expected generator body");
+        let mut local_items = Vec::new();
+        collect_locals_in_scope(&db, gen_body.scope(), &mut local_items);
+        assert!(
+            local_items.iter().any(|item| item.label == "seed"),
+            "expected `seed` local completion in generator body, got: {local_items:#?}"
+        );
+
+        let local_src = r#"struct Seed {
+    value: u256,
+}
+
+fn host() -> u256 {
+    mod local = {
+        let seed = Seed { value: 2 }
+        let x = seed.value
+        quote { pub const X: u256 = ${x} }
+    }
+    local::X
+}
+"#;
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            url::Url::parse("file:///mod_expr_local_completion.fe").unwrap(),
+            Some(local_src.to_string()),
+        );
+        let top_mod = map_file_to_mod(&db, file);
+        let dot_pos = local_src.find("seed.").unwrap() + "seed.".len();
+        let cursor = parser::TextSize::from(dot_pos as u32);
+
+        let mut member_items = Vec::new();
+        collect_member_completions(&db, top_mod, cursor, &mut member_items);
+        assert!(
+            member_items.iter().any(|item| item.label == "value"),
+            "expected `value` member completion in function-local generator body, got: {member_items:#?}"
         );
     }
 }

@@ -646,13 +646,28 @@ impl<'db> ItemKind<'db> {
 impl<'db> Mod<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Mod) -> Self {
         let name = lower_declared_name(ctxt, ast.name(), ast.name_hole());
-        let generate_provider = if ast.items().is_none() {
+        let is_malformed_dual = ast.generate_provider().is_some() && ast.generate_expr().is_some();
+        let generate_provider = if ast.items().is_none() && !is_malformed_dual {
             ast.generate_provider()
                 .and_then(|wp| wp.provider())
                 .map(|ty| TypeId::lower_ast(ctxt, ty))
         } else {
             None
         };
+        let generate_body =
+            if ast.items().is_none() && !is_malformed_dual && generate_provider.is_none() {
+                ast.generate_expr().map(|expr| {
+                    Body::lower_ast_with_variant(
+                        ctxt,
+                        Some(expr),
+                        None,
+                        TrackedItemVariant::ModGenerateBody(name),
+                        BodyKind::Anonymous,
+                    )
+                })
+            } else {
+                None
+            };
         let id = ctxt.joined_id(TrackedItemVariant::Mod(name));
         ctxt.enter_item_scope(id, true);
 
@@ -666,11 +681,15 @@ impl<'db> Mod<'db> {
         );
         let vis = super::lower_visibility(&ast);
 
-        let generate_request_key = if generate_provider.is_some() {
+        let is_generated = generate_provider.is_some() || generate_body.is_some();
+        let generate_request_key = if is_generated {
             if ctxt.generated_origin.is_some() {
-                ctxt.report_generation_error(
-                    "nested generated module `mod ... with (...)` inside generated output is not supported",
-                );
+                let msg = if generate_body.is_some() {
+                    "nested generated module `mod ... = ...` inside generated output is not supported"
+                } else {
+                    "nested generated module `mod ... with (...)` inside generated output is not supported"
+                };
+                ctxt.report_generation_error(msg);
                 None
             } else {
                 let db = ctxt.db();
@@ -686,7 +705,7 @@ impl<'db> Mod<'db> {
             None
         };
 
-        let mut is_pending_generated = generate_provider.is_some();
+        let mut is_pending_generated = is_generated;
         if generate_request_key.is_some() {
             let slot = ctxt.next_module_request_slot();
             let db = ctxt.db();
@@ -744,6 +763,7 @@ impl<'db> Mod<'db> {
             attributes,
             vis,
             generate_provider,
+            generate_body,
             generate_request_key,
             is_pending_generated,
             ctxt.top_mod(),

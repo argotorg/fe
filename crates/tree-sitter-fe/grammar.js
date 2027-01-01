@@ -662,6 +662,7 @@ module.exports = grammar({
       field('name', $._quoted_name),
       choice(
         seq(field('generate_provider', $.with_provider), $._terminator),
+        seq('=', field('generate_expr', $._expression), $._terminator),
         seq(
           '{',
           optional($.inner_attribute_list),

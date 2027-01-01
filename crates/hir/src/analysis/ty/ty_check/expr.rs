@@ -3468,6 +3468,7 @@ impl<'db> TyChecker<'db> {
         let db = self.db;
         let site = match self.env.owner() {
             BodyOwner::Const(_) => MissingEffectSite::Const,
+            BodyOwner::ModGenerate { .. } => MissingEffectSite::ModGenerate,
             BodyOwner::AnonConstBody { .. } => MissingEffectSite::AnonConst,
             _ if in_drop => MissingEffectSite::Drop,
             _ => MissingEffectSite::Function,

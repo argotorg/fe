@@ -84,6 +84,12 @@ impl Mod {
     pub fn generate_provider(&self) -> Option<WithProvider> {
         support::child(self.syntax())
     }
+
+    /// Returns the generator expression for an expression-bodied module
+    /// request `mod name = <expr>`.
+    pub fn generate_expr(&self) -> Option<super::Expr> {
+        support::child(self.syntax())
+    }
 }
 
 ast_node! {
